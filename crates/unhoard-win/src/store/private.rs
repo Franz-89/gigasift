@@ -13,21 +13,19 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::mem::{self, offset_of};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation,
-    FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
+    FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
-    HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    HANDLE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -38,36 +36,21 @@ use windows_sys::Win32::Security::{
     SetKernelObjectSecurity, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetDriveTypeW,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, QueryDosDeviceW, READ_CONTROL,
-    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_GUID, WRITE_DAC,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FileDispositionInfo,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, VOLUME_NAME_GUID,
+    WRITE_DAC,
 };
-use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
-use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
-use windows_sys::Win32::System::SystemServices::{
-    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
-};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::System::WindowsProgramming::{DRIVE_NO_ROOT_DIR, DRIVE_REMOTE};
 
-use crate::reparse::is_link;
+use crate::local::{resolve_local, u32_at};
+use crate::relative::{SHARE_ALL, SHARE_FOLDER, child_name, nt_result, open_or_make};
 
 const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
-/// Links followed on the way to the folder before giving up, as a loop would never end.
-const MOST_LINKS: u32 = 32;
-/// The most a reparse point can hold.
-const REPARSE_BYTES: usize = 16 * 1024;
-
-/// Every other program may keep using what is opened with this.
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-/// Without sharing deletion a folder cannot be renamed or removed while it is open.
-const SHARE_FOLDER: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
-
 /// The folder of the saved scans, open and checked.
 pub(super) struct Folder {
     /// While it is open neither it nor any folder above can be renamed.
@@ -326,21 +309,6 @@ fn wants_plain_rename(error: &io::Error) -> bool {
         .is_some_and(|code| unknown.contains(&(code as u32)))
 }
 
-/// The UTF-16 of the name of an entry in a folder: nothing that would lead elsewhere, to the
-/// folder itself or to a stream of a file.
-fn child_name(name: &OsStr) -> io::Result<Vec<u16>> {
-    let units: Vec<u16> = name.encode_wide().collect();
-    let forbidden = ['\\', '/', ':', '\0'].map(|c| c as u16);
-    if units.is_empty()
-        || name == "."
-        || name == ".."
-        || units.iter().any(|unit| forbidden.contains(unit))
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(units)
-}
-
 impl Drop for Provisional {
     fn drop(&mut self) {
         if !self.renamed {
@@ -361,53 +329,19 @@ fn open_at(
     options: u32,
     descriptor: Option<&Descriptor>,
 ) -> io::Result<File> {
-    let mut name = child_name(name)?;
-    let length =
-        u16::try_from(2 * name.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
-        Buffer: name.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: descriptor.map_or(ptr::null(), |d| d.0.cast_const().cast()),
-        SecurityQualityOfService: ptr::null(),
-    };
-    let mut handle: HANDLE = ptr::null_mut();
-    let mut status = IO_STATUS_BLOCK::default();
-    // SAFETY: the outputs are writable, `attributes` with the name, folder and descriptor it
-    // points to outlives the call, and there are no extended attributes.
-    let result = unsafe {
-        NtCreateFile(
-            &mut handle,
-            access | SYNCHRONIZE,
-            &attributes,
-            &mut status,
-            ptr::null(),
-            FILE_ATTRIBUTE_NORMAL,
+    let descriptor = descriptor.map_or(ptr::null(), |d| d.0.cast_const());
+    // SAFETY: null, or a valid descriptor borrowed for longer than the call.
+    unsafe {
+        open_or_make(
+            parent,
+            name,
+            access,
             share,
             disposition,
-            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            ptr::null(),
-            0,
+            options,
+            descriptor,
         )
-    };
-    nt_result(result)?;
-    // SAFETY: the call succeeded, so this is a handle that nothing else owns.
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) }.into())
-}
-
-fn nt_result(status: NTSTATUS) -> io::Result<()> {
-    if status >= 0 {
-        return Ok(());
     }
-    // SAFETY: takes any status.
-    let error = unsafe { RtlNtStatusToDosError(status) };
-    Err(io::Error::from_raw_os_error(error as i32))
 }
 
 /// What Windows takes to rename a file within its folder.
@@ -483,205 +417,9 @@ fn refused(path: &Path, what: &str) -> io::Error {
     io::Error::other(format!("{path} {what}"))
 }
 
-fn network() -> io::Error {
-    io::Error::other("the folder of the saved scans leads to a network path")
-}
-
 /// An elevated process makes files that belong to the administrators.
 fn trusted_owner(owner: &str, user: &str) -> bool {
     [user, ADMINISTRATORS, SYSTEM].contains(&owner)
-}
-
-/// Where `path`, an existing folder, really is, following links only to local volumes. Each
-/// link is read and judged before anything behind it is opened.
-fn resolve_local(path: &Path) -> io::Result<PathBuf> {
-    let mut path = path.to_path_buf();
-    let mut links = 0;
-    'link: loop {
-        let mut components = path.components();
-        let mut done = match local_root(components.next())? {
-            Root::Folder(root) => root,
-            // A substituted drive stands for a folder, which may hold links itself.
-            Root::Substitute(target) => {
-                links += 1;
-                if links > MOST_LINKS {
-                    return Err(refused(&path, "has too many links on the way"));
-                }
-                path = target.join(components.skip(1).collect::<PathBuf>());
-                continue;
-            }
-        };
-        while let Some(component) = components.next() {
-            let name = match component {
-                Component::RootDir | Component::CurDir => continue,
-                Component::Normal(name) => name,
-                _ => return Err(io::ErrorKind::InvalidInput.into()),
-            };
-            let next = done.join(name);
-            let Some(target) = link_target(&done, &next)? else {
-                done = next;
-                continue;
-            };
-            links += 1;
-            if links > MOST_LINKS {
-                return Err(refused(&next, "has too many links on the way"));
-            }
-            path = target.join(components.collect::<PathBuf>());
-            continue 'link;
-        }
-        return Ok(done);
-    }
-}
-
-enum Root {
-    /// The root of a local volume, in the `\\?\` spelling.
-    Folder(PathBuf),
-    Substitute(PathBuf),
-}
-
-/// The volume a path starts on, refused without touching it if it is not a local one.
-fn local_root(prefix: Option<Component<'_>>) -> io::Result<Root> {
-    let Some(Component::Prefix(prefix)) = prefix else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    let letter = match prefix.kind() {
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter),
-        Prefix::Verbatim(volume) if volume.to_string_lossy().starts_with("Volume{") => {
-            let mut root = prefix.as_os_str().to_os_string();
-            root.push("\\");
-            return Ok(Root::Folder(root.into()));
-        }
-        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return Err(network()),
-        _ => return Err(io::ErrorKind::InvalidInput.into()),
-    };
-
-    let device: Vec<u16> = format!("{letter}:\0").encode_utf16().collect();
-    let mut target = vec![0u16; 32 * 1024];
-    // SAFETY: `device` is null-terminated and `target` is writable for the length passed.
-    let len = unsafe { QueryDosDeviceW(device.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
-    if len == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let end = target.iter().position(|&unit| unit == 0).unwrap_or(0);
-    let target = &target[..end];
-    let starts = |prefix: &str| target.starts_with(&wide(prefix));
-    if starts(r"\??\") {
-        return nt_path(target).map(Root::Substitute);
-    }
-    let root = format!(r"{letter}:\");
-    let terminated: Vec<u16> = root.encode_utf16().chain([0]).collect();
-    // SAFETY: `terminated` is null-terminated.
-    let kind = unsafe { GetDriveTypeW(terminated.as_ptr()) };
-    if kind == DRIVE_REMOTE || starts(r"\Device\Mup") || starts(r"\Device\LanmanRedirector") {
-        return Err(network());
-    }
-    if kind == DRIVE_NO_ROOT_DIR {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    Ok(Root::Folder(format!(r"\\?\{root}").into()))
-}
-
-/// The path a `\??\` name stands for, if it is on a local volume.
-fn nt_path(name: &[u16]) -> io::Result<PathBuf> {
-    let rest = name.strip_prefix(&wide(r"\??\")[..]).unwrap_or_default();
-    let drive = matches!(rest, [letter, colon, ..]
-        if *colon == u16::from(b':') && u8::try_from(*letter).is_ok_and(|l| l.is_ascii_alphabetic()));
-    if drive || rest.starts_with(&wide("Volume{")) {
-        let mut path = OsString::from(r"\\?\");
-        path.push(OsString::from_wide(rest));
-        Ok(path.into())
-    } else if rest.starts_with(&wide(r"UNC\")) {
-        Err(network())
-    } else {
-        Err(io::Error::other(
-            "a link leads to something that is not a volume",
-        ))
-    }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
-}
-
-/// Where the link at `path`, an entry of `parent`, leads; `None` if it is not a link.
-fn link_target(parent: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
-    let entry = OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    if entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return Ok(None);
-    }
-    let mut data = vec![0u8; REPARSE_BYTES];
-    let mut written = 0;
-    // SAFETY: the handle is open, `data` is writable for the length passed and the call
-    // returns only when it has ended, as the handle is not one for overlapped use.
-    let read = unsafe {
-        DeviceIoControl(
-            entry.as_raw_handle(),
-            FSCTL_GET_REPARSE_POINT,
-            ptr::null(),
-            0,
-            data.as_mut_ptr().cast(),
-            data.len() as u32,
-            &mut written,
-            ptr::null_mut(),
-        )
-    };
-    if read == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    data.truncate(written as usize);
-    let unreadable = || refused(path, "is a link that cannot be read");
-    let tag = u32_at(&data, 0).ok_or_else(unreadable)?;
-    // Such as a folder kept in the cloud: it is where it seems to be.
-    if !is_link(tag) {
-        return Ok(None);
-    }
-    let (name, relative) = substitute_name(tag, &data).ok_or_else(unreadable)?;
-    if !relative {
-        return nt_path(&name).map(Some);
-    }
-    Ok(Some(joined(parent, &name)))
-}
-
-/// The name a junction or symbolic link leads to, and whether it is relative to its folder.
-/// `None` for other links and for data that does not hold together.
-fn substitute_name(tag: u32, data: &[u8]) -> Option<(Vec<u16>, bool)> {
-    let (names, relative) = match tag {
-        IO_REPARSE_TAG_MOUNT_POINT => (16, false),
-        IO_REPARSE_TAG_SYMLINK => (20, u32_at(data, 16)? & 1 != 0),
-        _ => return None,
-    };
-    let start = names + usize::from(u16_at(data, 8)?);
-    let bytes = data.get(start..start + usize::from(u16_at(data, 10)?))?;
-    let name = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| u16::from_le_bytes(pair))
-        .collect();
-    Some((name, relative))
-}
-
-/// A relative link followed from the folder that holds it.
-fn joined(parent: &Path, name: &[u16]) -> PathBuf {
-    let separator = u16::from(b'\\');
-    let mut path = parent.to_path_buf();
-    if name.first() == Some(&separator) {
-        // From the root of the same volume.
-        while path.pop() {}
-    }
-    for part in name.split(|&unit| unit == separator) {
-        match OsString::from_wide(part) {
-            part if part.is_empty() || part == "." => {}
-            part if part == ".." => {
-                path.pop();
-            }
-            part => path.push(part),
-        }
-    }
-    path
 }
 
 /// Fails unless the open folder is on a volume this computer has: only those have a GUID.
@@ -825,24 +563,14 @@ unsafe fn sid_text(sid: PSID) -> io::Result<String> {
     Ok(result)
 }
 
-fn u16_at(data: &[u8], at: usize) -> Option<u16> {
-    data.get(at..at + 2)
-        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn u32_at(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from(u16_at(data, at)?) | u32::from(u16_at(data, at + 2)?) << 16)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
-    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-
     use super::*;
+    use crate::junction::turn_into_junction;
 
     const USER: &str = "S-1-5-21-1-2-3-1001";
 
@@ -855,114 +583,6 @@ mod tests {
         for owner in ["S-1-5-21-1-2-3-1002", "S-1-1-0", "S-1-5-32-545", ""] {
             assert!(!trusted_owner(owner, USER), "{owner}");
         }
-    }
-
-    #[test]
-    fn a_link_may_lead_only_to_a_volume_of_this_computer() {
-        for (name, path) in [
-            (r"\??\C:\Users", r"\\?\C:\Users"),
-            (r"\??\Volume{0a}\", r"\\?\Volume{0a}\"),
-        ] {
-            assert_eq!(nt_path(&wide(name)).unwrap(), Path::new(path), "{name}");
-        }
-        for name in [
-            r"\??\UNC\server\share",
-            r"\??\GLOBALROOT\Device\Mup\server",
-            r"\Device\Mup\server\share",
-            r"\\server\share",
-            "",
-        ] {
-            assert!(nt_path(&wide(name)).is_err(), "{name}");
-        }
-    }
-
-    #[test]
-    fn a_path_of_a_server_is_refused_before_it_is_touched() {
-        for path in [r"\\server.invalid\share\a", r"\\?\UNC\server.invalid\share"] {
-            let error = resolve_local(Path::new(path)).unwrap_err();
-            assert!(error.to_string().contains("network"), "{path}: {error}");
-        }
-    }
-
-    #[test]
-    fn a_relative_link_starts_at_its_folder() {
-        let parent = Path::new(r"\\?\C:\a\b");
-        for (name, path) in [
-            ("c", r"\\?\C:\a\b\c"),
-            (r"..\c\.\d", r"\\?\C:\a\c\d"),
-            (r"\c", r"\\?\C:\c"),
-            (r"..\..\..\..\c", r"\\?\C:\c"),
-        ] {
-            assert_eq!(joined(parent, &wide(name)), Path::new(path), "{name}");
-        }
-    }
-
-    #[test]
-    fn what_a_link_says_is_not_taken_on_trust() {
-        let name: Vec<u8> = r"\??\C:\x"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let mut data = vec![0; 16];
-        data[..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-        data[10..12].copy_from_slice(&(name.len() as u16).to_le_bytes());
-        data.extend_from_slice(&name);
-
-        assert_eq!(
-            substitute_name(IO_REPARSE_TAG_MOUNT_POINT, &data),
-            Some((wide(r"\??\C:\x"), false))
-        );
-        for short in 0..data.len() {
-            assert_eq!(
-                substitute_name(IO_REPARSE_TAG_MOUNT_POINT, &data[..short]),
-                None
-            );
-            assert_eq!(
-                substitute_name(IO_REPARSE_TAG_SYMLINK, &data[..short.min(19)]),
-                None
-            );
-        }
-        assert_eq!(substitute_name(0x2000_0001, &data), None);
-    }
-
-    /// Makes the empty folder at `path` a junction to `target`, in place, as any program of
-    /// the user may while others hold it open.
-    fn turn_into_junction(path: &Path, target: &Path) {
-        let folder = OpenOptions::new()
-            .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .unwrap();
-        let name: Vec<u16> = std::ffi::OsStr::new(r"\??\")
-            .encode_wide()
-            .chain(target.as_os_str().encode_wide())
-            .collect();
-        let bytes = 2 * name.len() as u16;
-        let mut data = Vec::new();
-        data.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-        for field in [bytes + 12, 0, 0, bytes, bytes + 2, 0] {
-            data.extend(field.to_le_bytes());
-        }
-        data.extend(
-            name.iter()
-                .chain(&[0, 0])
-                .flat_map(|unit| unit.to_le_bytes()),
-        );
-        let mut written = 0;
-        // SAFETY: the handle is open for writing and `data` is readable for its length.
-        let set = unsafe {
-            DeviceIoControl(
-                folder.as_raw_handle(),
-                FSCTL_SET_REPARSE_POINT,
-                data.as_ptr().cast(),
-                data.len() as u32,
-                ptr::null_mut(),
-                0,
-                &mut written,
-                ptr::null_mut(),
-            )
-        };
-        assert_ne!(set, 0, "{}", io::Error::last_os_error());
     }
 
     #[test]
@@ -1034,19 +654,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_name_of_an_entry_is_taken() {
-        for name in ["scans", "0123.unhd", "...", ".a", "a b"] {
-            assert_eq!(child_name(OsStr::new(name)).unwrap(), wide(name), "{name}");
-        }
-        for name in [
-            "", ".", "..", r"a\b", r"\a", "a/b", "/", ":stream", "a::$DATA", "a\0b", "\0",
-        ] {
-            let error = child_name(OsStr::new(name)).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
-        }
-    }
-
-    #[test]
     fn a_system_without_the_newer_rename_gets_the_plain_one() {
         for code in [
             ERROR_INVALID_PARAMETER,
@@ -1100,15 +707,5 @@ mod tests {
 
         drop(folder);
         fs::rename(&top, temporary.path().join("moved")).unwrap();
-    }
-
-    #[test]
-    fn a_link_may_have_a_name_that_is_not_unicode() {
-        // Half of a surrogate pair, which NTFS allows.
-        let name = [&wide(r"\??\C:\a")[..], &[0xD800]].concat();
-        let path = nt_path(&name).unwrap();
-
-        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
-        assert_eq!(units.last(), Some(&0xD800));
     }
 }

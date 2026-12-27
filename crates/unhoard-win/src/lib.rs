@@ -1,7 +1,17 @@
 // Empty elsewhere, so that the whole workspace still checks on macOS.
 #![cfg(windows)]
 
+// A caller could make the actions see what is not on the disk.
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!("the feature test-hooks is only for tests, which are built without --release");
+
+pub mod act;
+#[cfg(test)]
+#[path = "../tests/support/junction.rs"]
+mod junction;
+mod local;
 pub mod ntfs;
+mod relative;
 mod reparse;
 pub mod scanner;
 pub mod store;
