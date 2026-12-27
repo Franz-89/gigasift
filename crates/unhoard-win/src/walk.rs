@@ -10,6 +10,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,24 +29,27 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileFullDirectoryInfo,
-    FileFullDirectoryRestartInfo, FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo,
-    GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemServices::{
-    FILE_SUPPORTS_HARD_LINKS, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK,
-    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    FILE_SUPPORTS_HARD_LINKS, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_DFS,
+    IO_REPARSE_TAG_DFSR,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::volume::{DriveKind, Volume};
+use crate::volume::{DriveKind, QuietErrors, Volume};
 
-/// The tree's id of the scanned folder; entries are numbered from the next one.
-const ROOT_ID: u64 = 0;
+/// The tree's id of the scanned folder. Entries that get no id from the file system are
+/// numbered downwards from here, far from the ids that file systems give.
+const ROOT_ID: u64 = u64::MAX - 1;
+/// Set in the tags of reparse points that stand for another name, as links do.
+const NAME_SURROGATE: u32 = 0x2000_0000;
 /// One read of a directory, in 8-byte units so that entries are aligned.
 const BUFFER_WORDS: usize = 8 * 1024;
 const MAX_THREADS: usize = 256;
@@ -84,6 +88,7 @@ pub fn peak_memory() -> u64 {
 
 impl Scanner for WalkScanner {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
+        let _quiet = QuietErrors::new();
         let taken_at = unix_now();
         if progress.is_cancelled() {
             return Err(ScanError::Cancelled);
@@ -91,7 +96,7 @@ impl Scanner for WalkScanner {
         let root = absolute(&self.root)?;
         let opened = verbatim(&root);
         // Followed even if it is a junction: it is what the user chose.
-        let directory = open_directory(&opened, 0).map_err(open_error)?;
+        let directory = open_root(&opened).map_err(open_error)?;
         let metadata = directory.metadata()?;
         if !metadata.is_dir() {
             return Err(ScanError::Unsupported(format!(
@@ -113,10 +118,11 @@ impl Scanner for WalkScanner {
         let walk = Walk {
             progress,
             hard_links: volume.hard_links,
+            without_ids: AtomicBool::new(false),
             state: Mutex::new(State {
                 builder,
                 ids: HashMap::new(),
-                next_id: ROOT_ID + 1,
+                next_id: ROOT_ID - 1,
                 pending: Vec::new(),
                 busy: 0,
                 stopped: false,
@@ -127,25 +133,34 @@ impl Scanner for WalkScanner {
 
         // Here, so that a root that cannot be listed is an error and not an empty result.
         let mut buffer = vec![0u64; BUFFER_WORDS];
+        let threads = self.threads.clamp(1, MAX_THREADS);
         walk.list(&directory, &Arc::new(opened.clone()), ROOT_ID, &mut buffer)
             .map_err(open_error)?;
         drop(directory);
-        walk.run(self.threads.clamp(1, MAX_THREADS))?;
+        walk.run(threads)?;
 
         if progress.is_cancelled() {
             return Err(ScanError::Cancelled);
         }
-        let state = walk
+        let State {
+            builder,
+            ids,
+            pending,
+            unreadable,
+            ..
+        } = walk
             .state
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
+        // Before the tree is linked, which needs memory of its own.
+        drop((ids, pending));
         // A drive unplugged on the way would otherwise look like many closed folders.
-        if state.unreadable > 0 {
-            open_directory(&opened, 0).map_err(open_error)?;
+        if unreadable > 0 {
+            open_root(&opened).map_err(open_error)?;
         }
-        let tree = state.builder.finish();
+        let tree = builder.finish();
         Ok(ScanOutcome {
-            unreadable: state.unreadable.saturating_add(tree.skipped()),
+            unreadable: unreadable.saturating_add(tree.skipped()),
             tree,
             meta: SnapshotMeta {
                 volume_id: volume.id,
@@ -172,13 +187,12 @@ struct Pending {
     parent: Arc<OsString>,
     name: OsString,
     id: u64,
-    /// Whether opening it must go through its reparse point, as for a cloud folder.
-    follow: bool,
 }
 
 struct State {
     builder: TreeBuilder,
-    /// The tree's id of every file seen, by the file system's id.
+    /// The tree's id of every file whose id does not fit 64 bits, as on ReFS. Elsewhere the
+    /// file system's id is the tree's, and nothing has to be remembered.
     ids: HashMap<[u8; 16], u64>,
     next_id: u64,
     /// A stack: going deep first keeps it short.
@@ -193,6 +207,8 @@ struct Walk<'a> {
     progress: &'a Progress,
     /// Without them a repeated id is not a second name of a file.
     hard_links: bool,
+    /// Set once the file system has refused to list ids.
+    without_ids: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -245,6 +261,7 @@ impl Walk<'_> {
     }
 
     fn work(&self) {
+        let _quiet = QuietErrors::new();
         let mut buffer = vec![0u64; BUFFER_WORDS];
         loop {
             let next = {
@@ -273,13 +290,7 @@ impl Walk<'_> {
             };
             let _busy = Busy(self);
             let path = Arc::new(join(&next.parent, &next.name));
-            // A junction put here since the listing is opened itself, not what it points to.
-            let through = if next.follow {
-                0
-            } else {
-                FILE_FLAG_OPEN_REPARSE_POINT
-            };
-            let listed = open_directory(&path, through)
+            let listed = open_below(&path)
                 .and_then(|directory| self.list(&directory, &path, next.id, &mut buffer));
             if listed.is_err() {
                 self.lock().unreadable += 1;
@@ -295,9 +306,12 @@ impl Walk<'_> {
         id: u64,
         buffer: &mut [u64],
     ) -> io::Result<()> {
-        let mut class = Class::Extended;
+        let mut class = if self.without_ids.load(Ordering::Relaxed) {
+            Class::Full
+        } else {
+            Class::Extended
+        };
         let mut first = true;
-        let mut damaged = false;
         while !self.progress.is_cancelled() {
             if let Err(error) = read_entries(directory, class.of(first), buffer) {
                 let code = error.raw_os_error().map(|code| code as u32);
@@ -312,52 +326,35 @@ impl Walk<'_> {
                         | ERROR_INVALID_FUNCTION,
                     ) if first && class == Class::Extended => {
                         class = Class::Full;
+                        self.without_ids.store(true, Ordering::Relaxed);
                         continue;
                     }
                     _ => return Err(error),
                 }
             }
             first = false;
-            let (mut entries, whole) = parse(bytes(buffer), class);
-            for entry in &mut entries {
-                if entry.needs_real_size()
-                    && let Some(allocated) = real_size(&join(path, &entry.name))
-                {
-                    entry.allocated = allocated;
-                }
-            }
-            self.add(&entries, path, id);
-            damaged |= !whole;
-        }
-        if damaged {
-            return Err(io::ErrorKind::InvalidData.into());
+            let (mut entries, damaged) = parse(bytes(buffer), class);
+            let unmeasured = measure(&mut entries, |name| real_size(&join(path, name)));
+            self.add(&entries, path, id, damaged.saturating_add(unmeasured));
         }
         Ok(())
     }
 
-    fn add(&self, entries: &[Entry], path: &Arc<OsString>, parent_id: u64) {
+    fn add(&self, entries: &[Entry], path: &Arc<OsString>, parent_id: u64, unreadable: u64) {
         let mut guard = self.lock();
         let state = &mut *guard;
+        state.unreadable = state.unreadable.saturating_add(unreadable);
         let waiting = state.pending.len();
         let mut allocated = 0u64;
         for entry in entries {
             let directory = entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
             let flags = flags(entry.attributes, entry.tag);
-            let known = entry.file_id.filter(|_| self.hard_links && !directory);
-            let (id, extra) = match known.and_then(|key| state.ids.get(&key)) {
-                Some(&id) => (id, true),
-                None => {
-                    let id = state.next_id;
-                    state.next_id += 1;
-                    if let Some(key) = known {
-                        state.ids.insert(key, id);
-                    }
-                    (id, false)
-                }
-            };
-            if !extra {
-                allocated = allocated.saturating_add(entry.allocated);
-            }
+            // Directories have one name, and a number of their own keeps a server that
+            // repeats ids from mixing up what they hold.
+            let shared = entry.file_id.filter(|_| self.hard_links && !directory);
+            let id = state.id_for(shared);
+            // Every name counts here: telling the second ones apart would need all ids.
+            allocated = allocated.saturating_add(entry.allocated);
             state.builder.add(&Record {
                 file_id: id,
                 links: &[Link {
@@ -370,26 +367,47 @@ impl Walk<'_> {
                 modified: entry.modified,
                 flags,
             });
-            if directory && !flags.contains(Flags::LINK) {
+            // Opening a folder that is all in the cloud would fetch it.
+            let remote = entry.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
+            if directory && !flags.contains(Flags::LINK) && !remote {
                 state.pending.push(Pending {
                     parent: Arc::clone(path),
                     name: entry.name.clone(),
                     id,
-                    follow: entry.attributes
-                        & (FILE_ATTRIBUTE_REPARSE_POINT
-                            | FILE_ATTRIBUTE_RECALL_ON_OPEN
-                            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
-                        != 0,
                 });
             }
         }
-        let found = state.pending.len() > waiting;
+        let found = state.pending.len() - waiting;
         drop(guard);
-        if found {
-            self.changed.notify_all();
+        for _ in 0..found.min(MAX_THREADS) {
+            self.changed.notify_one();
         }
         self.progress.add_items(entries.len() as u64);
         self.progress.add_bytes(allocated);
+    }
+}
+
+impl State {
+    /// The tree's id for a name, given the file system's id if names can share it.
+    fn id_for(&mut self, shared: Option<[u8; 16]>) -> u64 {
+        if let Some(wide) = shared {
+            let value = u128::from_le_bytes(wide);
+            // The tree keeps `u64::MAX` for itself.
+            if let Ok(narrow) = u64::try_from(value)
+                && narrow != u64::MAX
+            {
+                return narrow;
+            }
+            if let Some(&id) = self.ids.get(&wide) {
+                return id;
+            }
+        }
+        let id = self.next_id;
+        self.next_id -= 1;
+        if let Some(wide) = shared {
+            self.ids.insert(wide, id);
+        }
+        id
     }
 }
 
@@ -426,18 +444,33 @@ struct Entry {
 }
 
 impl Entry {
-    /// Whether the listed allocation can be wrong. Files compressed for programs show no
-    /// attribute at all, only content that takes no space.
+    /// Whether the listed allocation can be wrong. It is right for compressed and sparse
+    /// files, but zero for files compressed for programs, which show no attribute at all.
+    /// Of a file kept in the cloud only what is listed as local is in doubt.
     fn needs_real_size(&self) -> bool {
-        const SPECIAL: u32 = FILE_ATTRIBUTE_SPARSE_FILE
-            | FILE_ATTRIBUTE_COMPRESSED
-            | FILE_ATTRIBUTE_REPARSE_POINT
-            | FILE_ATTRIBUTE_RECALL_ON_OPEN
-            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-        self.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
-            && !flags(self.attributes, self.tag).contains(Flags::LINK)
-            && (self.attributes & SPECIAL != 0 || (self.allocated == 0 && self.logical > 0))
+        const RECALL: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        if self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            || flags(self.attributes, self.tag).contains(Flags::LINK)
+        {
+            false
+        } else if self.attributes & RECALL != 0 {
+            self.allocated > 0
+        } else {
+            self.allocated == 0 && self.logical > 0
+        }
     }
+}
+
+/// Asks for the sizes in doubt. Returns how many could not be had; those keep what was listed.
+fn measure(entries: &mut [Entry], ask: impl Fn(&OsStr) -> Option<u64>) -> u64 {
+    let mut failed = 0;
+    for entry in entries.iter_mut().filter(|entry| entry.needs_real_size()) {
+        match ask(&entry.name) {
+            Some(allocated) => entry.allocated = allocated,
+            None => failed += 1,
+        }
+    }
+    failed
 }
 
 fn flags(attributes: u32, tag: u32) -> Flags {
@@ -447,7 +480,11 @@ fn flags(attributes: u32, tag: u32) -> Flags {
     [
         (attributes & FILE_ATTRIBUTE_DIRECTORY != 0, Flags::DIRECTORY),
         (
-            reparse && matches!(tag, IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK),
+            // Junctions, symbolic links and every other name surrogate, and the referrals
+            // of a distributed file system, which lead to another server.
+            reparse
+                && (tag & NAME_SURROGATE != 0
+                    || matches!(tag, IO_REPARSE_TAG_DFS | IO_REPARSE_TAG_DFSR)),
             Flags::LINK,
         ),
         (cloud_tag || attributes & recall != 0, Flags::CLOUD),
@@ -463,26 +500,27 @@ fn flags(attributes: u32, tag: u32) -> Flags {
     .fold(Flags::default(), |all, (_, flag)| all | flag)
 }
 
-/// The entries in one filled buffer, `.` and `..` left out. The second value is false if
-/// something in it could not be understood: a server may send anything.
-fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, bool) {
+/// The entries in one filled buffer, `.` and `..` left out, and how many were damaged: a
+/// server may send anything.
+fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
     // The two layouts agree up to the size of the extended attributes.
     let name_at = match class {
         Class::Extended => offset_of!(FILE_ID_EXTD_DIR_INFO, FileName),
         Class::Full => offset_of!(FILE_FULL_DIR_INFO, FileName),
     };
     let mut entries = Vec::new();
-    let mut whole = true;
+    let mut damaged = 0;
     let mut rest = buffer;
     loop {
         if rest.len() < name_at {
-            return (entries, false);
+            return (entries, damaged + 1);
         }
         let next = u32_at(rest, offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset)) as usize;
         let length = u32_at(rest, offset_of!(FILE_FULL_DIR_INFO, FileNameLength)) as usize;
         let Some(name) = rest[name_at..].get(..length) else {
-            return (entries, false);
+            return (entries, damaged + 1);
         };
+        let even = length.is_multiple_of(2);
         let name: Vec<u16> = name
             .as_chunks::<2>()
             .0
@@ -490,13 +528,14 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, bool) {
             .map(|unit| u16::from_le_bytes(*unit))
             .collect();
 
-        let dots = matches!(name[..], [0x2e] | [0x2e, 0x2e]);
+        let dots = even && matches!(name[..], [0x2e] | [0x2e, 0x2e]);
         // A separator would make the path lead somewhere else.
-        let usable = !name.is_empty()
+        let usable = even
+            && !name.is_empty()
             && !name
                 .iter()
                 .any(|&unit| unit == 0 || unit == u16::from(b'\\') || unit == u16::from(b'/'));
-        whole &= dots || usable;
+        damaged += u64::from(!dots && !usable);
         if !dots && usable {
             let attributes = u32_at(rest, offset_of!(FILE_FULL_DIR_INFO, FileAttributes));
             let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
@@ -525,11 +564,12 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, bool) {
             });
         }
         if next == 0 {
-            return (entries, whole);
+            return (entries, damaged);
         }
+        // An entry that starts inside this one is made of its bytes.
         match rest.get(next..) {
-            Some(after) => rest = after,
-            None => return (entries, false),
+            Some(after) if next >= name_at + length => rest = after,
+            _ => return (entries, damaged + 1),
         }
     }
 }
@@ -571,6 +611,19 @@ fn read_entries(
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn open_root(path: &OsStr) -> io::Result<File> {
+    open_directory(path, FILE_FLAG_OPEN_NO_RECALL)
+}
+
+/// What is on this disk and nothing else: a reparse point is opened itself, so a junction put
+/// here since the listing is not followed, and nothing is fetched from elsewhere.
+fn open_below(path: &OsStr) -> io::Result<File> {
+    open_directory(
+        path,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+    )
 }
 
 fn open_directory(path: &OsStr, extra_flags: u32) -> io::Result<File> {
@@ -730,7 +783,9 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SPARSE_FILE,
+    };
 
     use super::*;
 
@@ -783,18 +838,18 @@ mod tests {
                 class,
                 "link",
                 FILE_ATTRIBUTE_REPARSE_POINT,
-                IO_REPARSE_TAG_SYMLINK,
+                0xA000_000C,
                 7,
                 0,
             ));
 
-            let (entries, whole) = parse(&buffer, class);
+            let (entries, damaged) = parse(&buffer, class);
 
-            assert!(whole, "{class:?}");
+            assert_eq!(damaged, 0, "{class:?}");
             assert_eq!(entries.len(), 1, "{class:?}");
             assert_eq!(entries[0].name, "link");
             assert_eq!(entries[0].file_id, id);
-            assert_eq!(entries[0].tag, IO_REPARSE_TAG_SYMLINK);
+            assert_eq!(entries[0].tag, 0xA000_000C);
             assert_eq!((entries[0].logical, entries[0].allocated), (10, 16));
         }
     }
@@ -809,36 +864,48 @@ mod tests {
     }
 
     #[test]
-    fn malformed_buffers_are_reported_without_a_panic() {
+    fn malformed_buffers_are_counted_without_a_panic() {
         let good = raw(Class::Extended, "a", 0, 0, 1, 0);
         let outside = raw(Class::Extended, "a", 0, 0, 1, u32::MAX);
+        let overlapping = raw(Class::Extended, "a", 0, 0, 1, 8);
+        let length_at = offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
         let mut long = good.clone();
-        long[offset_of!(FILE_FULL_DIR_INFO, FileNameLength)..][..4]
-            .copy_from_slice(&u32::MAX.to_le_bytes());
+        long[length_at..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
 
         for (buffer, read) in [
             (&good[..40], 0),
             (&long[..], 0),
             (&outside[..], 1),
-            (&raw(Class::Extended, r"..\up", 0, 0, 1, 0)[..], 0),
-            (&raw(Class::Extended, "", 0, 0, 1, 0)[..], 0),
+            (&overlapping[..], 1),
         ] {
-            let (entries, whole) = parse(buffer, Class::Extended);
+            let (entries, damaged) = parse(buffer, Class::Extended);
 
-            assert!(!whole);
-            assert_eq!(entries.len(), read);
+            assert_eq!((entries.len(), damaged), (read, 1));
         }
     }
 
     #[test]
-    fn a_bad_name_does_not_hide_the_ones_after_it() {
-        let size = raw(Class::Extended, "a/b", 0, 0, 1, 0).len() as u32;
-        let mut buffer = raw(Class::Extended, "a/b", 0, 0, 1, size);
+    fn a_bad_entry_does_not_hide_the_ones_after_it() {
+        let length_at = offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+        let mut odd = raw(Class::Extended, "abc", 0, 0, 1, 0);
+        odd[length_at..][..4].copy_from_slice(&5u32.to_le_bytes());
+        let mut bad = vec![
+            raw(Class::Extended, "a/b", 0, 0, 1, 0),
+            raw(Class::Extended, r"..\up", 0, 0, 1, 0),
+            raw(Class::Extended, "", 0, 0, 1, 0),
+            odd,
+        ];
+        let mut buffer = Vec::new();
+        for entry in &mut bad {
+            let size = entry.len() as u32;
+            entry[..4].copy_from_slice(&size.to_le_bytes());
+            buffer.extend_from_slice(entry);
+        }
         buffer.extend(raw(Class::Extended, "good", 0, 0, 2, 0));
 
-        let (entries, whole) = parse(&buffer, Class::Extended);
+        let (entries, damaged) = parse(&buffer, Class::Extended);
 
-        assert!(!whole);
+        assert_eq!(damaged, 4);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "good");
     }
@@ -853,10 +920,10 @@ mod tests {
         let mut buffer = vec![0u64; BUFFER_WORDS];
 
         read_entries(&directory, Class::Full.of(true), &mut buffer).unwrap();
-        let (mut entries, whole) = parse(bytes(&buffer), Class::Full);
+        let (mut entries, damaged) = parse(bytes(&buffer), Class::Full);
         entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-        assert!(whole);
+        assert_eq!(damaged, 0);
         let listed: Vec<_> = entries
             .iter()
             .map(|entry| (entry.name.to_str().unwrap(), entry.logical))
@@ -865,10 +932,18 @@ mod tests {
     }
 
     #[test]
-    fn only_junctions_and_symbolic_links_are_links() {
+    fn every_name_surrogate_and_dfs_referral_is_a_link() {
         let point = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
-        for tag in [IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK] {
-            assert!(flags(point, tag).contains(Flags::LINK));
+        // Junction, symbolic link, WSL link, container link, DFS and DFSR.
+        for tag in [
+            0xA000_0003,
+            0xA000_000C,
+            0xA000_001D,
+            0xA000_0027,
+            0x8000_000A,
+            0x8000_0012,
+        ] {
+            assert!(flags(point, tag).contains(Flags::LINK), "{tag:x}");
         }
         // The cloud tags differ in one nibble.
         for tag in [IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD | 0x7000] {
@@ -878,9 +953,8 @@ mod tests {
         assert_eq!(flags(point, 0x8000_0017), Flags::DIRECTORY);
     }
 
-    #[test]
-    fn only_doubtful_sizes_are_asked_again() {
-        let entry = |attributes, logical, allocated| Entry {
+    fn entry(attributes: u32, logical: u64, allocated: u64) -> Entry {
+        Entry {
             name: "a".into(),
             file_id: None,
             attributes,
@@ -888,14 +962,59 @@ mod tests {
             logical,
             allocated,
             modified: 0,
-        };
+        }
+    }
 
-        assert!(!entry(FILE_ATTRIBUTE_NORMAL, 10, 16).needs_real_size());
-        assert!(!entry(FILE_ATTRIBUTE_NORMAL, 0, 0).needs_real_size());
-        assert!(entry(FILE_ATTRIBUTE_NORMAL, 10, 0).needs_real_size());
-        assert!(entry(FILE_ATTRIBUTE_SPARSE_FILE, 10, 16).needs_real_size());
-        assert!(entry(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 10, 16).needs_real_size());
-        assert!(!entry(FILE_ATTRIBUTE_DIRECTORY, 10, 0).needs_real_size());
+    #[test]
+    fn only_sizes_the_listing_gets_wrong_are_asked_again() {
+        for (attributes, logical, allocated, asked) in [
+            (FILE_ATTRIBUTE_NORMAL, 10, 16, false),
+            (FILE_ATTRIBUTE_NORMAL, 0, 0, false),
+            (FILE_ATTRIBUTE_NORMAL, 10, 0, true),
+            (FILE_ATTRIBUTE_COMPRESSED, 10, 16, false),
+            (FILE_ATTRIBUTE_SPARSE_FILE, 10, 16, false),
+            (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 10, 0, false),
+            (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 10, 16, true),
+            (FILE_ATTRIBUTE_DIRECTORY, 10, 0, false),
+        ] {
+            let needed = entry(attributes, logical, allocated).needs_real_size();
+
+            assert_eq!(needed, asked, "{attributes:x} {logical} {allocated}");
+        }
+    }
+
+    #[test]
+    fn a_size_that_cannot_be_had_is_kept_and_counted() {
+        let mut entries = [entry(FILE_ATTRIBUTE_NORMAL, 10, 0)];
+        assert_eq!(measure(&mut entries, |_| None), 1);
+        assert_eq!(entries[0].allocated, 0);
+
+        assert_eq!(measure(&mut entries, |_| Some(4096)), 0);
+        assert_eq!(entries[0].allocated, 4096);
+    }
+
+    #[test]
+    fn ids_that_fit_are_kept_and_the_others_numbered() {
+        let mut state = State {
+            builder: TreeBuilder::new(ROOT_ID, b"root"),
+            ids: HashMap::new(),
+            next_id: ROOT_ID - 1,
+            pending: Vec::new(),
+            busy: 0,
+            stopped: false,
+            unreadable: 0,
+        };
+        let mut narrow = [0; 16];
+        narrow[0] = 7;
+        let mut wide = narrow;
+        wide[15] = 1;
+
+        assert_eq!(state.id_for(Some(narrow)), 7);
+        assert!(state.ids.is_empty());
+        let first = state.id_for(Some(wide));
+        assert_eq!(state.id_for(Some(wide)), first);
+        assert_ne!(state.id_for(None), first);
+        assert_eq!(state.ids.len(), 1);
     }
 
     #[test]

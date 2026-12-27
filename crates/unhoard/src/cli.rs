@@ -1,6 +1,7 @@
 //! The command line.
 
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,8 @@ use unhoard_core::record::Flags;
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::volume::{
-    DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, survey_volumes, volume_of,
+    DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, plain_root, survey_volumes,
+    volume_of,
 };
 use unhoard_win::walk::{WalkScanner, absolute, default_threads, peak_memory};
 
@@ -214,27 +216,32 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether `path` is the folder `root`, a root as the list of volumes spells it.
 fn same_folder(path: &Path, root: &str) -> bool {
-    let path = path.to_string_lossy();
-    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
-    path.trim_end_matches('\\')
-        .eq_ignore_ascii_case(root.trim_end_matches('\\'))
+    plain_root(&path.to_string_lossy()).eq_ignore_ascii_case(root)
 }
 
 /// The entries below the root that take the most space, the largest first.
 fn largest(tree: &Tree, count: usize, wanted: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
-    // Every parent has a lower id than its entries, so it comes first among equals.
-    let weight = |&id: &NodeId| (Reverse(tree.totals(id).allocated), id.0);
-    let mut ids: Vec<NodeId> = (0..tree.len() as u32)
-        .map(NodeId)
-        .filter(|&id| id != tree.root() && wanted(id))
-        .collect();
-    if count < ids.len() {
-        ids.select_nth_unstable_by_key(count, weight);
-        ids.truncate(count);
+    if count == 0 {
+        return Vec::new();
     }
-    ids.sort_unstable_by_key(weight);
-    ids
+    // The smallest of those kept is on top. Every parent has a lower id than its entries, so
+    // it comes first among equals.
+    let mut kept = BinaryHeap::new();
+    for id in (0..tree.len() as u32).map(NodeId) {
+        if id == tree.root() || !wanted(id) {
+            continue;
+        }
+        kept.push((Reverse(tree.totals(id).allocated), id.0));
+        if kept.len() > count {
+            kept.pop();
+        }
+    }
+    kept.into_sorted_vec()
+        .into_iter()
+        .map(|(_, id)| NodeId(id))
+        .collect()
 }
 
 fn full_path(tree: &Tree, id: NodeId) -> String {
@@ -444,8 +451,15 @@ mod tests {
 
     #[test]
     fn a_volume_is_recognised_however_its_root_is_spelled() {
-        for path in [r"C:\", r"c:", r"\\?\C:\"] {
-            assert!(same_folder(Path::new(path), r"C:\"), "{path}");
+        for (path, root) in [
+            (r"C:\", r"C:\"),
+            (r"c:\", r"C:\"),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\server\share", "\\\\server\\share\\"),
+            (r"\\?\UNC\server\Share", "\\\\server\\share\\"),
+            (r"\\?\Volume{0a}\", "\\\\?\\Volume{0a}\\"),
+        ] {
+            assert!(same_folder(Path::new(path), root), "{path}");
         }
         assert!(!same_folder(Path::new(r"C:\Windows"), r"C:\"));
     }

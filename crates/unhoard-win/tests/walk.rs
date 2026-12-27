@@ -3,8 +3,11 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -16,6 +19,12 @@ use unhoard_core::scan::{
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::volume::{DriveKind, Volume, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    GetFileInformationByHandle,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 
 fn scanner(root: &Path) -> WalkScanner {
     WalkScanner {
@@ -271,7 +280,11 @@ impl Unlistable {
         Self::icacls(&path, &["/deny", "*S-1-1-0:(RD)"]);
         let folder = Self(path);
         if fs::read_dir(&folder.0).is_ok() {
-            eprintln!("skipped: this process can list folders it has no right to list");
+            // Written past the capture of the test runner, which would hide it.
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped: this process can list folders it has no right to list"
+            );
             return None;
         }
         Some(folder)
@@ -377,6 +390,158 @@ fn cancel_stops_the_scan() {
 
     assert!(matches!(error, ScanError::Cancelled), "{error:?}");
     assert_eq!(progress.items(), 0);
+}
+
+/// Gives a directory a reparse point of the given tag.
+fn set_reparse_tag(directory: &Path, tag: u32) {
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(directory)
+        .unwrap();
+    // Tag, data length, reserved, the GUID that only third-party tags carry, data.
+    let mut point = Vec::new();
+    point.extend(tag.to_le_bytes());
+    point.extend(8u16.to_le_bytes());
+    point.extend(0u16.to_le_bytes());
+    if tag & 0x8000_0000 == 0 {
+        point.extend([0x5a; 16]);
+    }
+    point.extend(*b"\x02\0\0\0/tmp");
+    let mut returned = 0;
+    // SAFETY: the handle is open, `point` is readable for its length and nothing is returned.
+    let set = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            point.as_ptr().cast(),
+            point.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// A symbolic link made under WSL: a name surrogate that is neither a junction nor a Windows
+/// symbolic link.
+const LX_SYMLINK: u32 = 0xA000_001D;
+/// A third-party tag whose directories may hold entries.
+const PLAIN_WITH_ENTRIES: u32 = 0x1000_0042;
+
+#[test]
+fn any_name_surrogate_is_a_link_and_is_not_entered() {
+    let folder = TempDir::new().unwrap();
+    let elsewhere = folder.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    set_reparse_tag(&elsewhere, LX_SYMLINK);
+
+    let outcome = scan(folder.path());
+    let tree = &outcome.tree;
+    let link = child(tree, tree.root(), "elsewhere");
+
+    assert!(tree.flags(link).contains(Flags::LINK));
+    assert_eq!(tree.children(link).count(), 0);
+    assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn a_directory_with_another_tag_is_listed_as_it_is_on_disk() {
+    let folder = TempDir::new().unwrap();
+    let tagged = folder.path().join("tagged");
+    fs::create_dir(&tagged).unwrap();
+    write(&tagged.join("file"), 9);
+    set_reparse_tag(&tagged, PLAIN_WITH_ENTRIES);
+
+    let outcome = scan(folder.path());
+    let tree = &outcome.tree;
+    let tagged = child(tree, tree.root(), "tagged");
+
+    assert!(!tree.flags(tagged).contains(Flags::LINK));
+    assert_eq!(tree.totals(tagged).logical, 9);
+    assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn the_size_of_a_shared_file_goes_to_the_smallest_path() {
+    let folder = TempDir::new().unwrap();
+    let root = folder.path();
+    // Many files, so that the order in which the folders are listed varies.
+    for directory in ["b", "a"] {
+        fs::create_dir(root.join(directory)).unwrap();
+    }
+    for i in 0..50 {
+        write(&root.join("b").join(format!("{i}")), 1_000);
+        fs::hard_link(
+            root.join("b").join(format!("{i}")),
+            root.join("a").join(format!("{i}")),
+        )
+        .unwrap();
+    }
+
+    for threads in [1, 2, 8, 8, 8] {
+        let outcome = WalkScanner {
+            root: root.to_path_buf(),
+            threads,
+        }
+        .scan(&Progress::default())
+        .unwrap();
+        let tree = &outcome.tree;
+
+        assert_eq!(tree.totals(child(tree, tree.root(), "a")).logical, 50_000);
+        assert_eq!(tree.totals(child(tree, tree.root(), "b")).logical, 0);
+    }
+}
+
+#[test]
+fn file_ids_are_those_of_the_file_system() {
+    let folder = TempDir::new().unwrap();
+    write(&folder.path().join("file"), 1);
+    let file = fs::File::open(folder.path().join("file")).unwrap();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and `info` is writable.
+    let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    assert_ne!(read, 0);
+
+    let outcome = scan(folder.path());
+    let tree = &outcome.tree;
+
+    assert_eq!(
+        tree.file_id(child(tree, tree.root(), "file")),
+        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)
+    );
+}
+
+#[test]
+fn cancelling_in_the_middle_stops_the_workers() {
+    const FOLDERS: u64 = 3_000;
+    let folder = TempDir::new().unwrap();
+    for i in 0..FOLDERS {
+        let directory = folder.path().join(format!("{i}"));
+        fs::create_dir(&directory).unwrap();
+        write(&directory.join("file"), 1);
+    }
+    let progress = Progress::default();
+
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while progress.items() == 0 {
+                std::thread::yield_now();
+            }
+            progress.cancel();
+        });
+        WalkScanner {
+            root: folder.path().to_path_buf(),
+            threads: 2,
+        }
+        .scan(&progress)
+        .unwrap_err()
+    });
+
+    assert!(matches!(error, ScanError::Cancelled), "{error:?}");
+    assert!(progress.items() < 2 * FOLDERS, "{}", progress.items());
 }
 
 #[test]
