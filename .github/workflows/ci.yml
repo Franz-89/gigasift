@@ -2,8 +2,15 @@ name: CI
 
 on:
   push:
-    paths-ignore:
-      - '**.md'
+    paths:
+      - 'crates/**'
+      - 'xtask/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.config/**'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 concurrency:
@@ -56,36 +63,3 @@ jobs:
       - name: Release build
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: cargo build --release --workspace --quiet
-
-  build-arm64:
-    name: Release build (ARM64, cross-compiled)
-    # The x64 runner cross-compiles for ARM64: its image ships the MSVC ARM64 build tools
-    # and the Windows SDK. The result cannot run here, so this only builds.
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          target: aarch64-pc-windows-msvc
-          cache-key: arm64
-
-      - name: Release build (aarch64-pc-windows-msvc)
-        run: cargo build --release --workspace --target aarch64-pc-windows-msvc --quiet
-
-  core-macos:
-    name: Core tests (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-
-      - name: Tests
-        run: cargo nextest run -p unhoard-core

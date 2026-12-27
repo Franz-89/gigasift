@@ -1,0 +1,37 @@
+name: Core on macOS
+
+on:
+  push:
+    paths:
+      - 'crates/unhoard-core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.config/**'
+      - '.github/workflows/core-macos.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: core-macos-${{ github.ref }}
+  cancel-in-progress: ${{ !contains(fromJSON('["refs/heads/main","refs/heads/master","refs/heads/develop"]'), github.ref) }}
+
+permissions:
+  contents: read
+
+jobs:
+  core-macos:
+    name: Core tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Tests
+        run: cargo nextest run -p unhoard-core
