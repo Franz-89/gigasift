@@ -1045,8 +1045,10 @@ fn index_and_walk_agree_on_ntfs() {
         let (runs, across) = records_across_runs(&root, cluster, record);
         let of_fixture = indexed
             .values()
-            .filter(|&&id| across.contains(&(index.tree.file_id(id) & RECORD_NUMBER_MASK)))
-            .count();
+            .map(|&id| index.tree.file_id(id) & RECORD_NUMBER_MASK)
+            .filter(|number| across.contains(number))
+            .collect::<BTreeSet<_>>()
+            .len();
         println!(
             "file table: {runs} runs, {} records across two, {of_fixture} of them of the fixture",
             across.len()
@@ -1276,14 +1278,14 @@ const PASSED: u32 = 42;
 #[test]
 #[ignore = "needs a virtual disk, made only in CI"]
 fn standard_user_falls_back_to_walk() {
-    // Only where the other tests run: this is not a test for anyone's own PC.
-    drive();
     let system = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
     let volume = volume_of(Path::new(&format!("{system}\\"))).unwrap();
     assert_eq!(volume.file_system, "NTFS");
 
     // `--skip` with a name no test has only carries the mark.
     if !env::args().any(|argument| argument == AS_STANDARD_USER) {
+        // Only where the other tests run: this is not a test for anyone's own PC.
+        drive();
         let code = run_with_token(
             &restricted_token(),
             &format!(
@@ -1296,6 +1298,8 @@ fn standard_user_falls_back_to_walk() {
         return;
     }
 
+    // It only reads, but it is still not meant for anyone's own PC.
+    assert_eq!(expected("GITHUB_ACTIONS"), "true", "only in CI");
     assert!(!is_elevated(), "the restricted token counts as elevated");
     let refused = File::open(format!(r"\\.\{system}"))
         .map(drop)
