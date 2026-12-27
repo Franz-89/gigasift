@@ -892,6 +892,45 @@ fn a_list_outside_the_record_is_read_when_in_doubt() {
     assert_eq!(outcome.unreadable, 0);
 }
 
+#[test]
+fn lists_outside_the_records_are_not_read_without_end() {
+    // A thousand files share a list of the greatest length, which holds nonsense.
+    const FILES: u64 = 1_100;
+    let mut volume = TestVolume::with_layout(1024, CLUSTER, &[(4, 300)], 1_200);
+    volume.put(24, named(root(), "healthy").resident(DATA, "", &[1; 5]));
+    let clusters = 256 * 1024 / CLUSTER;
+    let list = NonResident {
+        last_vcn: clusters - 1,
+        allocated: clusters * CLUSTER,
+        real: clusters * CLUSTER,
+        runs: encode_runs(&[(Some(2100), clusters)]),
+        ..NonResident::default()
+    };
+    for number in 0..FILES {
+        let file = named(root(), &format!("file {number}"));
+        let file = file.non_resident(ATTRIBUTE_LIST, "", list.clone());
+        volume.put(64 + number, file);
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    volume.disk.hook = Box::new(move |offset| {
+        if offset == 2100 * CLUSTER {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let outcome = volume.scan();
+
+    // 256 MiB of them.
+    let reads = reads.load(Ordering::Relaxed);
+    assert!(reads <= 1024, "{reads} reads");
+    let files = placed(&outcome.tree);
+    assert_eq!(files.len() as u64, FILES + 1);
+    assert_eq!(files["healthy"], (5, 0));
+    assert_eq!(files["file 0"], (0, clusters * CLUSTER));
+    assert_eq!(outcome.unreadable, FILES);
+}
+
 /// Every record from 64 to 127 is a file named after its number, with one byte.
 fn dense() -> (TestVolume, BTreeMap<String, (u64, u64)>) {
     let mut volume = TestVolume::new();
