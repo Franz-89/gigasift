@@ -66,7 +66,7 @@ try {
     $volume = @($partition.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' })
     if ($volume.Count -ne 1) { throw "no single volume name for ${letter}:" }
 
-    if ($FileSystem -eq 'NTFS') {
+    if ($FileSystem -eq 'NTFS' -and $Binary -eq 'virtual_disk') {
         # The filter behind files compressed for programs does not attach to the new disk by
         # itself on the server image, and `compact /exe` needs it.
         fltmc attach wof "${letter}:" | Out-Host

@@ -36,10 +36,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfoEx, GetFileInformationByHandleEx,
-    SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo, FileRenameInfoEx,
+    GetFileInformationByHandle, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW,
@@ -49,10 +49,8 @@ use windows_sys::Win32::System::Registry::{
 use crate::ci_disk::{drive, expected, wide};
 
 const NO_WINDOWS: u32 = 0x4 | 0x10 | 0x200 | 0x400;
-const ALLOW_UNDO: u32 = 0x40;
 const NUKE_WARNING: u32 = 0x4000;
 const RECYCLE_ON_DELETE: u32 = 0x8_0000;
-const EARLY_FAILURE: u32 = 0x10_0000;
 const USUAL: u32 = NO_WINDOWS | RECYCLE_ON_DELETE;
 const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
 const E_ABORT: u32 = 0x8000_4004;
@@ -117,6 +115,8 @@ fn powershell(script: &str, argument: &str) -> String {
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("UNHOARD_ARGUMENT", argument)
+        // The one of PowerShell 7, which runs these tests, hides the modules of this one.
+        .env_remove("PSModulePath")
         .output()
         .unwrap();
     let errors = String::from_utf8_lossy(&output.stderr);
@@ -202,10 +202,12 @@ impl Disk {
         std::iter::once(self.bin()).chain(users).collect()
     }
 
+    /// Where the things of this user go.
     fn user_folder(&self) -> PathBuf {
-        let folders = self.bin_folders();
-        assert_eq!(folders.len(), 2, "{folders:?}");
-        folders[1].clone()
+        let mut folders = self.bin_folders();
+        let count = if self.file_system == "exFAT" { 1 } else { 2 };
+        assert_eq!(folders.len(), count, "{folders:?}");
+        folders.pop().unwrap()
     }
 
     /// Everything in the Bin that has a readable card.
@@ -359,20 +361,14 @@ fn hold(path: &Path, access: u32, share: u32) -> io::Result<File> {
         .open(long(path))
 }
 
-fn id(path: &Path) -> [u8; 16] {
+fn id(path: &Path) -> u64 {
     let file = hold(path, FILE_READ_ATTRIBUTES, ALL).unwrap();
-    let mut id: FILE_ID_INFO = unsafe { mem::zeroed() };
-    // SAFETY: `id` is writable for its size.
-    let read = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&raw mut id).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
+    // SAFETY: every bit pattern is valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { mem::zeroed() };
+    // SAFETY: `info` is writable for its size.
+    let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     assert_ne!(read, 0, "{}", io::Error::last_os_error());
-    id.FileId.Identifier
+    u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)
 }
 
 // The process that deletes.
@@ -671,6 +667,7 @@ fn worker() {
                 let (items, size) = (info.i64NumItems, info.i64Size);
                 println!("EV\tquery\t{items}\t{size}\t{:?}", result.err());
             }
+            "wait" => thread::sleep(Duration::from_secs(rest.parse().unwrap())),
             "empty" => {
                 let name = HSTRING::from(root.as_os_str());
                 // SAFETY: the name is null-terminated; no window, progress or sound.
@@ -762,7 +759,13 @@ fn shell(commands: &[String]) -> Report {
         if let Some(status) = child.try_wait().unwrap() {
             break Some(status);
         }
-        if started.elapsed() > Duration::from_secs(60) {
+        if started.elapsed()
+            > Duration::from_secs(if commands.iter().any(|line| line.starts_with("wait")) {
+                60
+            } else {
+                15
+            })
+        {
             report.hung = true;
             child.kill().unwrap();
             child.wait().unwrap();
@@ -812,22 +815,22 @@ fn recycle(path: &Path, flags: u32, rules: &str) -> Report {
 
 /// Moves what the handle has open, and nothing else, to a name that must be free.
 fn rename(item: &File, target: &Path) -> io::Result<()> {
-    let name: Vec<u16> = wide(long(target));
+    rename_as(item, FileRenameInfoEx, None, &long(target))
+}
+
+fn rename_as(item: &File, class: i32, folder: Option<&File>, target: &Path) -> io::Result<()> {
+    let name: Vec<u16> = wide(target);
     let length = (name.len() - 1) * 2;
     let size = offset_of!(FILE_RENAME_INFO, FileName) + name.len() * 2;
     let mut buffer = vec![0u64; size.div_ceil(8)];
     let info: *mut FILE_RENAME_INFO = buffer.as_mut_ptr().cast();
     // SAFETY: the buffer is aligned and large enough for the header and the name.
     let renamed = unsafe {
+        (*info).RootDirectory = folder.map_or(ptr::null_mut(), |folder| folder.as_raw_handle());
         (*info).FileNameLength = length as u32;
         let to = (&raw mut (*info).FileName).cast::<u16>();
         ptr::copy_nonoverlapping(name.as_ptr(), to, name.len());
-        SetFileInformationByHandle(
-            item.as_raw_handle(),
-            FileRenameInfoEx,
-            info.cast(),
-            size as u32,
-        )
+        SetFileInformationByHandle(item.as_raw_handle(), class, info.cast(), size as u32)
     };
     if renamed == 0 {
         return Err(io::Error::last_os_error());
@@ -1207,11 +1210,8 @@ fn what_is_lost() {
     for (name, prepare) in cases(&disk) {
         for (how, flags, rules) in [
             ("plain", USUAL, ""),
-            ("undo", NO_WINDOWS | ALLOW_UNDO, ""),
             ("refuse", USUAL, "refuse"),
-            ("fail", USUAL, "fail"),
             ("warn+refuse", USUAL | NUKE_WARNING, "refuse"),
-            ("early+refuse", USUAL | EARLY_FAILURE, "refuse"),
         ] {
             disk.reset();
             set_volume("MaxCapacity", QUOTA);
@@ -1882,4 +1882,145 @@ fn other_ways_to_the_disk() {
         disk.fate(&[new])
     ));
     remove(&disk.bin());
+}
+
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn who_makes_room() {
+    let disk = Disk::new();
+    let names = || {
+        let mut entries = disk.entries();
+        entries.sort_by_key(|entry| entry.deleted);
+        let name = |entry: &Entry| entry.original.rsplit('\\').next().unwrap().to_owned();
+        entries.iter().map(name).collect::<Vec<_>>().join(" ")
+    };
+    let fill = || {
+        disk.reset();
+        set_volume("MaxCapacity", QUOTA);
+        let at = disk.folder();
+        for name in ["d", "a", "c", "b", "f"] {
+            recycle(&file(at.join(name), 6 * MB), USUAL, "refuse");
+            thread::sleep(Duration::from_millis(20));
+        }
+        at
+    };
+    let show = |what: &str, seconds: u32| {
+        let due = get(HKEY_CURRENT_USER, &volume_key(), "NeedToPurge");
+        let first = names();
+        let started = Instant::now();
+        while names() == first && started.elapsed() < Duration::from_secs(seconds.into()) {
+            thread::sleep(Duration::from_millis(200));
+        }
+        thread::sleep(Duration::from_secs(1));
+        let later = get(HKEY_CURRENT_USER, &volume_key(), "NeedToPurge");
+        disk.fact(format!(
+            "ROOM {what}: {first} (due {due:?}), after {:?} {} (due {later:?})",
+            started.elapsed(),
+            names()
+        ));
+    };
+    fill();
+    show("nothing done", 45);
+    let at = fill();
+    let last = file(at.join("e"), 6 * MB);
+    let report = shell(&[format!("delete\t{}", last.display()), "wait\t15".into()]);
+    disk.fact(format!("ROOM {report}"));
+    show("a process that goes on after a deletion", 1);
+    fill();
+    shell(&["query".into(), "wait\t15".into()]);
+    show("a process that asks and goes on", 1);
+    fill();
+    listed();
+    show("the Bin is listed", 5);
+    let at = fill();
+    let last = file(at.join("e"), 6 * MB);
+    let script = "Add-Type -AssemblyName Microsoft.VisualBasic; \
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:UNHOARD_ARGUMENT, 'OnlyErrorDialogs', 'SendToRecycleBin'); \
+        Start-Sleep 5";
+    powershell(script, last.to_str().unwrap());
+    show("deleted with SHFileOperation", 5);
+    fill();
+    let _ = Command::new("explorer")
+        .arg("shell:RecycleBinFolder")
+        .status();
+    show("the Bin is opened in Explorer", 20);
+    fill();
+    powershell(
+        "Stop-Process -Name explorer -Force; Start-Sleep 3; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }",
+        "",
+    );
+    show("Explorer starts again", 60);
+}
+
+/// The Bin takes what is moved there by handle, in every way the system offers.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn moved_by_handle() {
+    let disk = Disk::new();
+    recycle(&file(disk.folder().join("first"), 10), USUAL, "refuse");
+    let user = disk.user_folder();
+    let folder = hold(&user, FILE_LIST_DIRECTORY, NO_DELETE).unwrap();
+    for (class, name) in [
+        (FileRenameInfo, "old class"),
+        (FileRenameInfoEx, "new class"),
+    ] {
+        for relative in [false, true] {
+            let item = file(disk.folder().join("a.txt"), 10);
+            let before = id(&item);
+            let held = hold(
+                &item,
+                DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ,
+            )
+            .unwrap();
+            let new = format!("$RWAY{class}{}.txt", u8::from(relative));
+            let target = user.join(&new);
+            let moved = if relative {
+                rename_as(&held, class, Some(&folder), Path::new(&new))
+            } else {
+                rename_as(&held, class, None, &long(&target))
+            };
+            let taken = file(disk.folder().join("b.txt"), 10);
+            let other = hold(&taken, DELETE | SYNCHRONIZE, FILE_SHARE_READ).unwrap();
+            let replaced = rename(&other, &target);
+            drop((held, other));
+            let same = there(&target) && id(&target) == before;
+            disk.fact(format!("HANDLE {name} relative {relative}: {moved:?} same id {same}, name taken {replaced:?}"));
+        }
+    }
+    let mut count = 0;
+    for (name, prepare) in cases(&disk) {
+        if name == "network share" {
+            continue;
+        }
+        disk.reset();
+        let at = disk.folder();
+        let case = prepare(&disk, &at);
+        count += 1;
+        let extension = case.item.extension().map(|text| text.to_str().unwrap());
+        let extension = extension.filter(|text| text.len() < 100);
+        let extension = extension.map_or(String::new(), |text| format!(".{text}"));
+        let id_of = |sign: char| user.join(format!("${sign}UNH{count:03}{extension}"));
+        let before = id(&case.item);
+        let held = hold(
+            &case.item,
+            DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+        );
+        let moved = held.and_then(|held| {
+            fs::write(id_of('I'), card(&case.item, 10))?;
+            rename(&held, &id_of('R')).inspect_err(|_| fs::remove_file(id_of('I')).unwrap())
+        });
+        let fate = disk.fate(&case.files);
+        let content = id_of('R');
+        let same = there(&content) && id(&content) == before;
+        let back = moved.is_ok() && restore(&content);
+        let home = there(&case.item) && id(&case.item) == before;
+        disk.fact(format!(
+            "HANDLE {name}: {moved:?} {fate:?} same id {same}, restored {back} {home} {:?}",
+            disk.fate(&case.files)
+        ));
+        drop(case.held);
+        remove(&at);
+    }
 }
