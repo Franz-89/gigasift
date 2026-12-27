@@ -8,6 +8,8 @@ use crate::snapshot::SnapshotError;
 
 const GROWTH: usize = 4;
 const FIRST_STEP: usize = 1 << 14;
+/// Every flag there is, `SYNTHETIC` being the highest.
+const DEFINED_FLAGS: u16 = (Flags::SYNTHETIC.0 << 1) - 1;
 
 /// Stands for "no node", as the parent of the root and as a missing orphans node.
 pub(crate) const NO_NODE: u32 = NONE;
@@ -207,6 +209,29 @@ impl Rebuilder {
         }
     }
 
+    /// Takes at once the room for every node claimed and its entry by file id,
+    /// for a claim already known to be in proportion to the input.
+    pub fn reserve_nodes(&mut self) -> Result<(), SnapshotError> {
+        let count = self.node_count as usize;
+        self.nodes
+            .try_reserve_exact(count)
+            .and_then(|()| self.by_file_id.try_reserve_exact(count))
+            .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
+    }
+
+    /// Name bytes of all the nodes taken.
+    pub fn names_len(&self) -> u64 {
+        self.names_len
+    }
+
+    /// Like [`reserve_nodes`](Self::reserve_nodes), for the names.
+    pub fn reserve_names(&mut self) -> Result<(), SnapshotError> {
+        let length = usize::try_from(self.names_len).unwrap_or(usize::MAX);
+        self.names
+            .try_reserve_exact(length)
+            .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
+    }
+
     /// Takes the next node, or refuses one that cannot be where it says.
     /// A parent must come first, which rules out cycles.
     pub fn push(&mut self, node: StoredNode) -> Result<(), SnapshotError> {
@@ -252,7 +277,13 @@ impl Rebuilder {
             !is_synthetic
         };
         let weighs_right = !is_extra || (own.logical, own.allocated) == (0, 0);
-        if !(placed && synthetic_as_expected && weighs_right) {
+        // The root is updated by its file id alone, so no other node may have it.
+        let own_id = self
+            .nodes
+            .first()
+            .is_none_or(|root| root.file_id != file_id);
+        let defined = flags.0 & !DEFINED_FLAGS == 0;
+        if !(placed && synthetic_as_expected && weighs_right && own_id && defined) {
             return Err(SnapshotError::Corrupt);
         }
 
@@ -293,7 +324,8 @@ impl Rebuilder {
     }
 
     /// Takes the next node in file id order: strictly increasing by file id and
-    /// index, so that the entries are distinct, and one primary name per file.
+    /// index, so that the entries are distinct, one primary name per file and
+    /// all names of it a directory's or none.
     pub fn push_file_id(&mut self, index: u32) -> Result<(), SnapshotError> {
         let Some(node) = self.nodes.get(index as usize) else {
             return Err(SnapshotError::Corrupt);
@@ -309,6 +341,13 @@ impl Rebuilder {
                 return Err(SnapshotError::Corrupt);
             }
             self.primary = false;
+        }
+        let is_directory = |flags: Flags| flags.contains(Flags::DIRECTORY);
+        if previous.is_some_and(|(file_id, other)| {
+            file_id == node.file_id
+                && is_directory(self.nodes[other as usize].flags) != is_directory(node.flags)
+        }) {
+            return Err(SnapshotError::Corrupt);
         }
         if !node.flags.contains(Flags::EXTRA_NAME) {
             if self.primary {
@@ -457,6 +496,17 @@ mod tests {
         let mut list = vec![0u8; 3];
         super::grow_towards(&mut list, 100_000, 1).unwrap();
         assert!(list.capacity() >= 100_003);
+    }
+
+    #[test]
+    fn room_reserved_for_a_claim_is_just_that() {
+        let mut tree = Rebuilder::new(NONE, 100_000);
+        tree.reserve_nodes().unwrap();
+        assert_eq!(tree.nodes.capacity(), 100_000);
+        assert_eq!(tree.by_file_id.capacity(), 100_000);
+        tree.names_len = 300_000;
+        tree.reserve_names().unwrap();
+        assert_eq!(tree.names.capacity(), 300_000);
     }
 
     #[test]

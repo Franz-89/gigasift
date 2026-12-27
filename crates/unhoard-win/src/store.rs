@@ -18,7 +18,7 @@ use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::snapshot::{self, SnapshotMeta};
-use unhoard_core::tree::Tree;
+use unhoard_core::tree::{NodeId, Tree};
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -37,6 +37,11 @@ const SIZE_SLACK: u64 = 1 << 20;
 const MEMORY_PER_BYTE: u64 = 3;
 /// A provisional file this old was left by a run that did not end.
 const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// The record of the root folder of an NTFS volume, in the lower bits of its file id.
+const ROOT_RECORD: u64 = 5;
+const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// The longest name NTFS holds, in UTF-16 units.
+const LONGEST_NAME: usize = 255;
 /// How long to wait for a file that another program holds for a moment: an instance replacing
 /// it, or a scanner for viruses reading what was just written.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -81,9 +86,13 @@ impl Store {
             return Err(unusable);
         }
         // No further than the length that was checked, even if the file grows meanwhile.
-        let (tree, meta) = snapshot::load(&mut file.take(length)).map_err(|_| unusable)?;
+        let (tree, meta) =
+            snapshot::load_sized(&mut file.take(length), length).map_err(|_| unusable)?;
         if meta.volume_id != volume_id {
             return Err(FullScanReason::VolumeChanged);
+        }
+        if !could_be_of_ntfs(&tree) {
+            return Err(unusable);
         }
         Ok((tree, meta))
     }
@@ -303,6 +312,26 @@ fn check_cancelled(progress: &Progress) -> Result<(), ScanError> {
     } else {
         Ok(())
     }
+}
+
+/// Only scans of NTFS are saved, while the format takes what any system allows: a tree that
+/// NTFS cannot have given is not one of ours. The root keeps the name of the volume.
+fn could_be_of_ntfs(tree: &Tree) -> bool {
+    tree.file_id(tree.root()) & RECORD_NUMBER_MASK == ROOT_RECORD
+        && (1..tree.id_limit() as u32)
+            .map(NodeId)
+            .all(|id| is_ntfs_name(tree.name(id)))
+}
+
+fn is_ntfs_name(name: &[u8]) -> bool {
+    // A unit takes a byte at least, so only a long name needs counting. In WTF-8 each
+    // character has one byte that is not a continuation, and two units from four bytes on.
+    let units = || {
+        name.iter()
+            .map(|&b| usize::from(b & 0xC0 != 0x80) + usize::from(b >= 0xF0))
+            .sum::<usize>()
+    };
+    !name.contains(&b'\\') && (name.len() <= LONGEST_NAME || units() <= LONGEST_NAME)
 }
 
 fn file_name(volume_id: u64) -> String {

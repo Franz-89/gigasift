@@ -981,3 +981,60 @@ fn paths_over_260_characters_work() {
     let (tree, saved) = store.load(VOLUME_ID).map_err(|r| format!("{r:?}")).unwrap();
     assert_eq!((tree.len(), saved.volume_id), (2, VOLUME_ID));
 }
+
+/// A tree as a scan of NTFS may give it, with one more file of this name.
+fn tree_naming(root_file_id: u64, name: &str) -> Tree {
+    let mut builder = TreeBuilder::new(root_file_id, b"T:\\");
+    builder.add(&Record {
+        file_id: reference(24, 1),
+        links: &[Link {
+            parent_id: root_file_id,
+            name: name.as_bytes(),
+        }],
+        logical: 10,
+        allocated: 4096,
+        modified: 0,
+        flags: Flags::default(),
+    });
+    builder.finish()
+}
+
+fn reloaded(tree: &Tree) -> Result<usize, FullScanReason> {
+    let (_folder, store) = temporary();
+    store.save(tree, &meta(VOLUME_ID)).unwrap();
+    store.load(VOLUME_ID).map(|(tree, _)| tree.len())
+}
+
+#[test]
+fn a_name_ntfs_does_not_allow_makes_a_saved_scan_unusable() {
+    // The limit is in UTF-16 units, whatever their length in the file.
+    let longest = [
+        "a".repeat(255),
+        "\u{e9}".repeat(255),
+        "\u{4e00}".repeat(255),
+        format!("{}a", "\u{1f600}".repeat(127)),
+    ];
+    for name in &longest {
+        assert_eq!(reloaded(&tree_naming(root(), name)), Ok(2), "{name}");
+    }
+    let too_long = longest.map(|name| name + "a");
+    for name in too_long.iter().map(String::as_str).chain([r"a\b"]) {
+        assert_eq!(
+            reloaded(&tree_naming(root(), name)),
+            Err(FullScanReason::SnapshotUnusable),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_saved_scan_starts_at_the_root_folder_of_ntfs() {
+    assert_eq!(reloaded(&tree_naming(root(), "a")), Ok(2));
+    for record in [0, 6, 1 << 32] {
+        assert_eq!(
+            reloaded(&tree_naming(reference(record, 5), "a")),
+            Err(FullScanReason::SnapshotUnusable),
+            "record {record}"
+        );
+    }
+}
