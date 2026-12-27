@@ -12,6 +12,7 @@ use crate::walk::{absolute, narrow_id, verbatim};
 
 mod hooks;
 mod item;
+pub mod places;
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
