@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unhoard_core::scan::{
-    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+    FullScanReason, Method, PreparedRefresh, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::snapshot::{self, SnapshotMeta};
 use unhoard_core::tree::{NodeId, Tree};
@@ -65,7 +65,7 @@ impl Store {
         })
     }
 
-    pub fn load(&self, volume_id: u64) -> Result<(Tree, SnapshotMeta), FullScanReason> {
+    pub fn load(&self, volume_id: u64) -> Loaded {
         self.find(volume_id, u64::MAX)?.read()
     }
 
@@ -123,6 +123,8 @@ impl Store {
     }
 }
 
+type Loaded = Result<(Tree, SnapshotMeta), FullScanReason>;
+
 /// The file of a saved scan, not read yet.
 struct Saved {
     volume_id: u64,
@@ -131,7 +133,7 @@ struct Saved {
 }
 
 impl Saved {
-    fn read(&self) -> Result<(Tree, SnapshotMeta), FullScanReason> {
+    fn read(&self) -> Loaded {
         let unusable = FullScanReason::SnapshotUnusable;
         // No further than the length that was checked, even if the file grows meanwhile.
         let (tree, meta) = snapshot::load_sized(&mut (&self.file).take(self.length), self.length)
@@ -146,19 +148,20 @@ impl Saved {
     }
 
     /// [`read`](Self::read), while the scanner prepares the refresh that follows.
-    fn read_preparing(
+    fn read_preparing<'a>(
         &self,
-        scanner: &dyn Scanner,
+        scanner: &'a dyn Scanner,
         progress: &Progress,
-    ) -> Result<(Tree, SnapshotMeta), FullScanReason> {
+    ) -> (Loaded, Option<Box<dyn PreparedRefresh + 'a>>) {
         thread::scope(|scope| {
             match thread::Builder::new().spawn_scoped(scope, || self.read()) {
                 Ok(reader) => {
-                    scanner.prepare(progress);
-                    reader.join().unwrap_or_else(|cause| resume_unwind(cause))
+                    let prepared = scanner.prepare(progress);
+                    let loaded = reader.join().unwrap_or_else(|cause| resume_unwind(cause));
+                    (loaded, prepared)
                 }
                 // Without a thread to spare, one after the other as the refresh does it.
-                Err(_) => self.read(),
+                Err(_) => (self.read(), None),
             }
         })
     }
@@ -273,9 +276,12 @@ fn refreshed(
         return Ok(Err(FullScanReason::NoSnapshot));
     }
     let started = Instant::now();
-    let loaded = store
-        .find(volume.volume_id, volume.total.saturating_add(SIZE_SLACK))
-        .and_then(|saved| saved.read_preparing(scanner, progress));
+    let largest = volume.total.saturating_add(SIZE_SLACK);
+    // Every way out of here but the refresh drops what was prepared, before any full scan.
+    let (loaded, prepared) = match store.find(volume.volume_id, largest) {
+        Ok(saved) => saved.read_preparing(scanner, progress),
+        Err(reason) => (Err(reason), None),
+    };
     seconds.load = Some(started.elapsed().as_secs_f64());
     let (mut tree, mut meta) = match loaded {
         Ok(loaded) => loaded,
@@ -289,7 +295,10 @@ fn refreshed(
 
     let saved_at = meta.taken_at;
     let started = Instant::now();
-    let refresh = scanner.refresh(&mut tree, &mut meta, progress);
+    let refresh = match prepared {
+        Some(prepared) => prepared.refresh(&mut tree, &mut meta, progress),
+        None => scanner.refresh(&mut tree, &mut meta, progress),
+    };
     seconds.refresh = Some(started.elapsed().as_secs_f64());
     let changed = match refresh {
         Ok(Refresh::Updated { changed }) => changed,

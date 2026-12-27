@@ -574,6 +574,7 @@ pub(crate) fn most_changed(entries: usize) -> usize {
 /// they belong to, and the largest ones. `None` if a full scan is the quicker way to so many.
 fn unannounced(tree: &Tree) -> Option<Vec<u64>> {
     let number = |id| tree.file_id(id) & RECORD_NUMBER_MASK;
+    let is_extend = |id| number(id) == EXTEND_RECORD && tree.flags(id).contains(Flags::DIRECTORY);
     let mut ids = Vec::new();
     // On a small volume the files of the file system can be more than its share.
     let most = most_changed(tree.len()) + LARGEST_REREAD;
@@ -598,26 +599,31 @@ fn unannounced(tree: &Tree) -> Option<Vec<u64>> {
     let mut largest = BinaryHeap::with_capacity(LARGEST_REREAD + 1);
     // In the order of the memory: from folder to folder takes several times as long.
     for id in (1..tree.id_limit() as u32).map(NodeId) {
+        if !tree.contains(id) {
+            continue;
+        }
         let flags = tree.flags(id);
-        if !tree.contains(id) || flags.contains(Flags::SYNTHETIC) {
+        if flags.contains(Flags::SYNTHETIC) {
             continue;
         }
         if number(id) < FIRST_USER_RECORD {
             add(id)?;
         }
-        if flags.contains(Flags::DIRECTORY) {
-            if number(id) == EXTEND_RECORD {
-                let mut pending = vec![id];
-                while let Some(folder) = pending.pop() {
-                    for id in tree.children(folder) {
-                        if number(id) >= FIRST_USER_RECORD {
-                            add(id)?;
-                        }
+        if is_extend(id) {
+            let mut pending = vec![id];
+            while let Some(folder) = pending.pop() {
+                for id in tree.children(folder) {
+                    if number(id) >= FIRST_USER_RECORD {
+                        add(id)?;
+                    }
+                    // A saved scan can have such folders inside each other. Each of them has a
+                    // turn of its own.
+                    if !is_extend(id) {
                         pending.push(id);
                     }
                 }
             }
-        } else if !flags.contains(Flags::EXTRA_NAME) {
+        } else if !flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::EXTRA_NAME) {
             let file = Reverse((tree.totals(id).allocated, tree.file_id(id)));
             if largest.len() < LARGEST_REREAD {
                 largest.push(file);
@@ -1178,7 +1184,12 @@ mod tests {
         for n in 0..255 {
             add(2_000 + n, &[40], 1_000 + n, FILE);
         }
-        let tree = builder.finish();
+        add(9, &[5], 0, FILE);
+        add(27, &[24], 0, FILE);
+        add(3_000, &[40], 1 << 30, FILE);
+        let mut tree = builder.finish();
+        // The places of removed files stay in between.
+        tree.apply(&[9, 27, 3_000].map(|file_id| Change::Remove { file_id }));
 
         let mut found = unannounced(&tree).unwrap();
         found.sort_unstable();
@@ -1188,6 +1199,49 @@ mod tests {
         expected.extend(2_000..2_255);
         expected.sort_unstable();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn folders_of_the_file_system_inside_each_other_are_walked_once() {
+        // What a saved scan can say, as nothing in it is taken on trust: the same record number
+        // again and again, each time with another sequence number.
+        const DEPTH: u64 = 2_000;
+        let extend = |n: u64| n << 48 | EXTEND_RECORD;
+        let mut builder = TreeBuilder::new(5, b"T:\\");
+        let mut add = |file_id, parent_id, flags| {
+            builder.add(&Record {
+                file_id,
+                links: &[Link {
+                    parent_id,
+                    name: b"name",
+                }],
+                logical: 0,
+                allocated: 0,
+                modified: 0,
+                flags,
+            });
+        };
+        for n in 0..DEPTH {
+            let parent = if n == 0 { 5 } else { 1_000 + n - 1 };
+            add(extend(n), parent, Flags::DIRECTORY);
+            add(1_000 + n, extend(n), Flags::DIRECTORY);
+        }
+        // So many that a share of them is more than the folders above.
+        for n in 0..20 * DEPTH {
+            add(100_000 + n, 5, Flags(0));
+        }
+        let tree = builder.finish();
+
+        let found = unannounced(&tree).unwrap();
+
+        let mut times = HashMap::new();
+        for id in found {
+            *times.entry(id).or_insert(0) += 1;
+        }
+        for n in 0..DEPTH {
+            assert_eq!(times.get(&extend(n)), Some(&1), "{n}");
+            assert_eq!(times.get(&(1_000 + n)), Some(&1), "{n}");
+        }
     }
 
     fn wide_entry(file: u64, parent: u64, reason: u32) -> Vec<u8> {

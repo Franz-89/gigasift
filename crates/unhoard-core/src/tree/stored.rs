@@ -219,10 +219,11 @@ impl Rebuilder {
     /// more is left for the changes to come: making room for them later would
     /// copy the whole tree.
     pub fn reserve_nodes(&mut self) -> Result<(), SnapshotError> {
-        let count = with_spare(self.node_count as usize);
+        let count = self.node_count as usize;
+        let ids = count.saturating_sub(usize::from(self.orphans != NONE));
         self.nodes
-            .try_reserve_exact(count)
-            .and_then(|()| self.by_file_id.try_reserve_exact(count))
+            .try_reserve_exact(with_spare(count))
+            .and_then(|()| self.by_file_id.try_reserve_exact(with_spare(ids)))
             .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
     }
 
@@ -514,6 +515,12 @@ mod tests {
         tree.names_len = 300_000;
         tree.reserve_names().unwrap();
         assert_eq!(tree.names.capacity(), 304_687);
+
+        // The folder without an id of its own takes no room among the ids.
+        let mut tree = Rebuilder::new(1, 100_033);
+        tree.reserve_nodes().unwrap();
+        assert_eq!(tree.nodes.capacity(), 101_596);
+        assert_eq!(tree.by_file_id.capacity(), 101_595);
     }
 
     #[test]

@@ -19,6 +19,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,12 +28,12 @@ use record_builder::*;
 use test_volume::*;
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{
-    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+    FullScanReason, Method, PreparedRefresh, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::snapshot::{self, SnapshotMeta};
 use unhoard_core::tree::{Tree, TreeBuilder};
 use unhoard_win::ntfs::journal::Cursor;
-use unhoard_win::scanner::Target;
+use unhoard_win::scanner::{NtfsScanner, Target};
 use unhoard_win::store::{Opened, Store, open, reopen};
 use unhoard_win::volume::{DriveKind, Volume};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, LocalFree};
@@ -206,6 +208,7 @@ struct Fake {
     cursor: bool,
     gone: bool,
     scanned: fn(&Progress),
+    prepared: fn(&Progress),
     /// What was asked of it, in this order.
     asked: RefCell<Vec<&'static str>>,
 }
@@ -219,6 +222,7 @@ impl Fake {
             cursor: true,
             gone: false,
             scanned: |_| {},
+            prepared: |_| {},
             asked: RefCell::default(),
         }
     }
@@ -240,8 +244,10 @@ impl Scanner for Fake {
         })
     }
 
-    fn prepare(&self, _progress: &Progress) {
+    fn prepare(&self, progress: &Progress) -> Option<Box<dyn PreparedRefresh + '_>> {
         self.asked.borrow_mut().push("prepare");
+        (self.prepared)(progress);
+        Some(Box::new(FakePrepared(self)))
     }
 
     fn refresh(
@@ -256,6 +262,25 @@ impl Scanner for Fake {
             return Err(ScanError::NotFound);
         }
         Ok(Refresh::Updated { changed: 0 })
+    }
+}
+
+struct FakePrepared<'a>(&'a Fake);
+
+impl PreparedRefresh for FakePrepared<'_> {
+    fn refresh(
+        self: Box<Self>,
+        tree: &mut Tree,
+        meta: &mut SnapshotMeta,
+        progress: &Progress,
+    ) -> Result<Refresh, ScanError> {
+        self.0.refresh(tree, meta, progress)
+    }
+}
+
+impl Drop for FakePrepared<'_> {
+    fn drop(&mut self) {
+        self.0.asked.borrow_mut().push("release");
     }
 }
 
@@ -296,8 +321,89 @@ fn only_a_saved_scan_has_the_refresh_prepared() {
     assert_eq!(asked(None, false), ["scan"]);
     assert_eq!(asked(Some(&store), false), ["scan"]);
     open_and_save(disk(30), &store);
-    assert_eq!(asked(Some(&store), false), ["prepare", "refresh"]);
+    assert_eq!(
+        asked(Some(&store), false),
+        ["prepare", "refresh", "release"]
+    );
     assert_eq!(asked(Some(&store), true), ["scan"]);
+}
+
+#[test]
+fn what_was_prepared_is_released_before_a_full_scan() {
+    let (_folder, store) = temporary();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    let good = fs::read(saved_file(&store)).unwrap();
+    let saved = |root_name, volume_id| {
+        let mut bytes = Vec::new();
+        snapshot::save(&small_tree(root_name), &meta(volume_id), &mut bytes).unwrap();
+        bytes
+    };
+    for unusable in [
+        b"not a saved scan".to_vec(),
+        saved("T:\\", VOLUME_ID + 1),
+        saved("U:\\", VOLUME_ID),
+    ] {
+        fs::write(saved_file(&store), unusable).unwrap();
+        let fake = Fake::new();
+        open_fake(&fake, &store).unwrap();
+        assert_eq!(fake.asked.into_inner(), ["prepare", "release", "scan"]);
+    }
+
+    fs::write(saved_file(&store), good).unwrap();
+    let mut fake = Fake::new();
+    fake.prepared = Progress::cancel;
+    let result = open_fake(&fake, &store);
+    assert!(matches!(result, Err(ScanError::Cancelled)));
+    assert_eq!(fake.asked.into_inner(), ["prepare", "release"]);
+}
+
+#[test]
+fn what_was_prepared_for_an_unusable_scan_is_not_used_later() {
+    let (_folder, store) = temporary();
+    open_and_save(disk(3), &store);
+    let times_read = |bad: Option<&[u8]>| {
+        fs::write(saved_file(&store), bad.unwrap_or_default()).unwrap();
+        // A file that cannot be read has a prepared refresh done again without what was prepared.
+        let mut now = disk(3);
+        now.disk.bad_records = vec![(24, CRC)];
+        let (scanner, disk) = now.scanner(None);
+        let store = bad.map(|_| &store);
+        let progress = Progress::default();
+        let opened = reopen(&a_volume(), &scanner, store, false, &progress).unwrap();
+        let ScanOutcome {
+            mut tree, mut meta, ..
+        } = opened.outcome;
+        disk.record_reads.lock().unwrap().clear();
+        scanner.refresh(&mut tree, &mut meta, &progress).unwrap();
+        let read = disk.record_reads.lock().unwrap();
+        read.iter().filter(|&&number| number == 24).count()
+    };
+    assert_eq!(times_read(None), 3);
+    assert_eq!(times_read(Some(b"not a saved scan")), 3);
+}
+
+#[test]
+fn a_volume_no_longer_mounted_in_its_folder_is_not_an_empty_one() {
+    let (folder, store) = temporary();
+    // What is left of the place it was mounted in.
+    let mounted = folder.path().join("mounted");
+    fs::create_dir(&mounted).unwrap();
+    let mut volume = a_volume();
+    volume.root = format!("{}\\", mounted.display());
+    store
+        .save(&small_tree(&volume.root), &meta(VOLUME_ID))
+        .unwrap();
+
+    for store in [None, Some(&store)] {
+        let told = Arc::new(AtomicBool::new(false));
+        let tell = Arc::clone(&told);
+        let scanner =
+            NtfsScanner::new(&volume).on_fallback(move |_| tell.store(true, Ordering::Relaxed));
+        let result = reopen(&volume, &scanner, store, false, &Progress::default());
+        let result = result.map(|opened| (opened.outcome.method, opened.outcome.tree.len()));
+        assert!(matches!(result, Err(ScanError::NotFound)), "{result:?}");
+        assert!(!told.load(Ordering::Relaxed));
+    }
 }
 
 #[test]

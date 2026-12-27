@@ -42,18 +42,19 @@ use windows_sys::Win32::Security::{
     SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileStandardInfo, GetDiskFreeSpaceW,
-    GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    QueryDosDeviceW, WofIsExternalFile,
+    DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileStandardInfo,
+    GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, QueryDosDeviceW, SetVolumeMountPointW, WofIsExternalFile,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     CREATE_USN_JOURNAL_DATA, DELETE_USN_JOURNAL_DATA, FILE_ALLOCATED_RANGE_BUFFER,
-    FILE_LAYOUT_ENTRY, FSCTL_CREATE_USN_JOURNAL, FSCTL_DELETE_USN_JOURNAL, FSCTL_GET_COMPRESSION,
-    FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS,
-    FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_QUERY_FILE_LAYOUT, FSCTL_QUERY_USN_JOURNAL,
-    NTFS_VOLUME_DATA_BUFFER, QUERY_FILE_LAYOUT_FILTER_TYPE_NONE, QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
+    FILE_LAYOUT_ENTRY, FSCTL_CREATE_USN_JOURNAL, FSCTL_DELETE_USN_JOURNAL, FSCTL_DISMOUNT_VOLUME,
+    FSCTL_GET_COMPRESSION, FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA,
+    FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_QUERY_FILE_LAYOUT,
+    FSCTL_QUERY_USN_JOURNAL, NTFS_VOLUME_DATA_BUFFER, QUERY_FILE_LAYOUT_FILTER_TYPE_NONE,
+    QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
     QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED, QUERY_FILE_LAYOUT_INPUT,
     QUERY_FILE_LAYOUT_OUTPUT, QUERY_FILE_LAYOUT_RESTART, STREAM_LAYOUT_ENTRY,
     STREAM_LAYOUT_ENTRY_NO_CLUSTERS_ALLOCATED, STREAM_LAYOUT_ENTRY_RESIDENT,
@@ -1871,6 +1872,64 @@ fn index_scan(volume: &Volume) -> ScanOutcome {
     NtfsScanner::new(volume).scan(&Progress::default()).unwrap()
 }
 
+/// The test disk mounted in an empty folder as well, until this is dropped.
+struct Mounted(String);
+
+impl Mounted {
+    fn new(folder: &Path) -> Self {
+        drive();
+        let root = format!("{}\\", folder.display());
+        let volume = wide(expected("UNHOARD_TEST_VOLUME"));
+        // SAFETY: both names are null-terminated.
+        done(unsafe { SetVolumeMountPointW(wide(&root).as_ptr(), volume.as_ptr()) });
+        Self(root)
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        // SAFETY: the name is null-terminated.
+        unsafe { DeleteVolumeMountPointW(wide(&self.0).as_ptr()) };
+    }
+}
+
+/// Refreshes the saved scan with what was prepared alone: once it is, the volume leaves the
+/// folder it was opened at, where another try finds nothing.
+fn refresh_as_prepared(volume: &Volume, mounted: Mounted, store: &Store) -> (Tree, Refresh) {
+    let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
+    let progress = Progress::default();
+    let scanner = NtfsScanner::new(&Volume {
+        root: mounted.0.clone(),
+        rotational: Some(false),
+        ..volume.clone()
+    });
+    let prepared = scanner.prepare(&progress).expect("nothing was prepared");
+    drop(mounted);
+    let refresh = prepared.refresh(&mut tree, &mut meta, &progress).unwrap();
+
+    let (mut other, mut meta) = store.load(volume.volume_id).unwrap();
+    let without = scanner.refresh(&mut other, &mut meta, &progress).unwrap();
+    let not_there = Refresh::FullScanNeeded(FullScanReason::NotSupported);
+    assert_eq!(without, not_there, "the volume is still in the folder");
+    // The folder it has left is empty, which is not what was asked for.
+    let scan = scanner.scan(&progress).map(|outcome| outcome.method);
+    assert!(matches!(scan, Err(ScanError::NotFound)), "{scan:?}");
+    (tree, refresh)
+}
+
+/// Refreshes the saved scan as on a disk that seeks, where nothing is prepared.
+fn refresh_unprepared(volume: &Volume, store: &Store) -> (Tree, Refresh) {
+    let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
+    let progress = Progress::default();
+    let scanner = NtfsScanner::new(&Volume {
+        rotational: Some(true),
+        ..volume.clone()
+    });
+    assert!(scanner.prepare(&progress).is_none());
+    let refresh = scanner.refresh(&mut tree, &mut meta, &progress).unwrap();
+    (tree, refresh)
+}
+
 /// The records of the files with an attribute list, which have further records.
 fn has_list(layout: &HashMap<u64, Vec<Stream>>, tree: &Tree, id: NodeId) -> bool {
     layout[&(tree.file_id(id) & RECORD_NUMBER_MASK)]
@@ -1882,6 +1941,11 @@ fn has_list(layout: &HashMap<u64, Vec<Stream>>, tree: &Tree, id: NodeId) -> bool
 #[ignore = "needs a virtual disk, made only in CI"]
 fn refresh_equals_full_scan_after_10000_changes() {
     let (root, volume) = drive();
+    // Whatever the virtual disk says of itself, so that its refreshes are prepared.
+    let volume = Volume {
+        rotational: Some(false),
+        ..volume
+    };
     assert_eq!(volume.file_system, "NTFS");
     let cluster = u64::from(ntfs_data(&root).BytesPerCluster);
     create_journal();
@@ -1980,6 +2044,32 @@ fn refresh_equals_full_scan_after_10000_changes() {
     println!("{used_again} record numbers used again");
     assert!(used_again > 0);
 
+    // Each way on its own, with a proof that it was the one taken.
+    let folder = temporary.path().join("mounted");
+    fs::create_dir(&folder).unwrap();
+    for prepared in [true, false] {
+        let (tree, refresh, full) = (0..5)
+            .find_map(|_| {
+                fs::write(&saved, &first_saved).unwrap();
+                let mounted = prepared.then(|| Mounted::new(&folder));
+                flush(&root);
+                let before = (ntfs_data(&root).FreeClusters, journal().NextUsn);
+                let (tree, refresh) = match mounted {
+                    Some(mounted) => refresh_as_prepared(&volume, mounted, &store),
+                    None => refresh_unprepared(&volume, &store),
+                };
+                let full = index_scan(&volume);
+                let after = (ntfs_data(&root).FreeClusters, journal().NextUsn);
+                (before == after).then_some((tree, refresh, full))
+            })
+            .expect("something keeps writing to the test disk");
+        assert!(
+            matches!(refresh, Refresh::Updated { changed } if changed > 0),
+            "prepared {prepared}: {refresh:?}"
+        );
+        same_trees(&format!("prepared {prepared}"), &tree, &full.tree);
+    }
+
     // A second refresh right after one, again only judged if nothing wrote to the disk.
     let (saved_tree, again, outcome, second) = (0..5)
         .find_map(|_| {
@@ -2010,4 +2100,18 @@ fn refresh_equals_full_scan_after_10000_changes() {
     assert!(anew.save_due);
     check_tree(&fixture, &anew.outcome.tree, "after another journal");
     assert_eq!(open_disk(&volume, &store).full_scan_reason, None);
+
+    // What was prepared is of no use once the volume was dismounted, but the volume is there.
+    let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
+    let progress = Progress::default();
+    let scanner = NtfsScanner::new(&volume);
+    let prepared = scanner.prepare(&progress).expect("nothing was prepared");
+    let handle = made_volume();
+    control::<()>(&handle, FSCTL_DISMOUNT_VOLUME, None, &mut [0u64; 1]).unwrap();
+    let mut answer = [0u64; 16];
+    let stale = control::<()>(&handle, FSCTL_QUERY_USN_JOURNAL, None, &mut answer);
+    assert!(stale.is_err(), "the handle still works");
+    let refresh = prepared.refresh(&mut tree, &mut meta, &progress).unwrap();
+    assert!(matches!(refresh, Refresh::Updated { .. }), "{refresh:?}");
+    check_tree(&fixture, &tree, "after the volume was dismounted");
 }
