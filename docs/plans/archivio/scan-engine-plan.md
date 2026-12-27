@@ -8,15 +8,15 @@
   - `unhoard-win` riempie l'albero in due modi: leggendo l'indice NTFS (MFT) dal volume, oppure attraversando le cartelle quando mancano i privilegi o il file system è diverso.
   - `unhoard` è l'eseguibile, per ora solo da riga di comando.
 - **Stack:** Rust 2024, Win32 tramite `windows-sys`, `crc32fast`, `serde_json`, `cargo-nextest`.
-- **Spec:** [2026-12-27-unhoard-design.md](../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 2, 4, 6, 7 e 13.
+- **Spec:** [2026-12-27-unhoard-design.md](../../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 2, 4, 6, 7 e 13.
 
 ## Piani successivi
 
 Un piano alla volta, scritto quando il precedente è concluso e archiviato in `docs/plans/archivio/`:
 
 1. **Motore di scansione** (questo).
-2. **Azioni:** protezioni, Cestino, registro delle operazioni. Regole dei suggerimenti e zip sono affidati al [secondo agente](../handoff/second-agent.md).
-3. **Duplicati:** ricerca affidata al [secondo agente](../handoff/second-agent.md); qui restano le cartelle di Windows da escludere.
+2. **Azioni:** protezioni, Cestino, registro delle operazioni. Regole dei suggerimenti e zip sono affidati al [secondo agente](../../handoff/second-agent.md).
+3. **Duplicati:** ricerca affidata al [secondo agente](../../handoff/second-agent.md); qui restano le cartelle di Windows da escludere.
 4. **Interfaccia Windows:** finestra, Cartelle, Mappa, Suggerimenti, Duplicati, revisione.
 5. **Programmi e compressione sul posto:** elenco, ultimo uso, disinstallazione, residui.
 6. **Pubblicazione:** installer, aggiornamenti, firma, pagina del progetto.
@@ -467,12 +467,12 @@ Un file per volume, `<volume_id in esadecimale>.unhd`, leggibile solo dall'utent
 - [x] **Passo 1:** implementare il comando e provarlo su un'unità, controllando che la cartella temporanea venga rimossa anche in caso di errore.
 - [x] **Passo 2:** eseguire `cargo xtask bench C:` da amministratore sul banco di prova e scrivere i risultati in `docs/bench.md`, senza nomi di file o cartelle.
 - [x] **Passo 3:** confrontare con gli obiettivi: scansione completa 10 s o meno e al massimo 1,2 volte la sola lettura; riapertura 1 s o meno; 120 byte o meno per elemento; non attribuito entro l'1%.
-- [ ] **Passo 4:** se un obiettivo manca, individuare con un profilo la parte più lenta, correggerla e ripetere la misura.
+- [x] **Passo 4:** se un obiettivo manca, individuare con un profilo la parte più lenta, correggerla e ripetere la misura. Riapertura portata sotto il secondo con la PR 35.
 - [x] **Passo 5:** commit `Add repeatable scan benchmarks`, push, CI verde.
 
 ### Task 5.2: decisione con l'utente
 
 - [x] **Passo 1:** chiedere all'utente se installare TreeSize Free e WizTree per il confronto; in caso affermativo, misurare sullo stesso disco e aggiungere i tempi a `docs/bench.md`.
 - [x] **Passo 2:** provare insieme all'utente la scansione senza privilegi (riuscita, con avvisi e cartelle non leggibili contate) e un disco di rete (riuscita). Unità USB e disco meccanico non disponibili: da provare prima della pubblicazione.
-- [ ] **Passo 3:** presentare i risultati. Se gli obiettivi non sono raggiunti, decidere con l'utente prima di scrivere il piano 2.
-- [ ] **Passo 4:** spostare questo piano in `docs/plans/archivio/`.
+- [x] **Passo 3:** presentare i risultati. Tutti e sei gli obiettivi sono raggiunti.
+- [x] **Passo 4:** spostare questo piano in `docs/plans/archivio/`.

@@ -6,7 +6,7 @@ Per un agente Claude che lavora su un altro PC. Il primo agente costruisce la sc
 
 1. Questo documento.
 2. [Documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md): è approvato dall'utente ed è l'autorità. Per te contano soprattutto le sezioni 1-3, 6, 8 (Zip e protezioni), 9 (suggerimenti e duplicati) e 13.
-3. [Piano di scansione](../plans/scan-engine-plan.md): solo "Vincoli globali", per lo stile comune.
+3. [Piano di scansione](../plans/archivio/scan-engine-plan.md): solo "Vincoli globali", per lo stile comune.
 4. `crates/unhoard-core/src/tree.rs`, `record.rs` e `scan.rs`: l'albero dei file da cui parti.
 
 ## Cosa costruire
