@@ -4,7 +4,7 @@
 
 - **Obiettivo:** ciò che l'utente ha scelto e confermato finisce nel Cestino di Windows, o viene eliminato per sempre solo dopo una seconda conferma, senza mai toccare altro.
 - **Architettura:** `unhoard-actions` (agente su Mac) decide, controlla e annota. Qui si realizzano su Windows i suoi contratti: `Platform`, i luoghi protetti, e quelli di `unhoard-archive` e `unhoard-dupes`. Il codice sta in `crates/unhoard-win/src/act/`, separato dalla scansione, che resta in sola lettura.
-- **Stack:** Rust 2024, `windows-sys` 0.101; `windows` solo per le interfacce COM del Cestino.
+- **Stack:** Rust 2024, `windows-sys` 0.101; `windows` solo nelle prove sul Cestino.
 - **Spec:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 4, 6, 8, 9 (duplicati) e 13. Contratti: documentazione di `crates/unhoard-actions/src/platform.rs`, `unhoard_archive::Platform`, `unhoard_dupes::Source`.
 
 ## Vincoli globali
@@ -113,15 +113,15 @@ pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesErr
 | Cartella di un programma registrato, solo dentro `Program Files` e mai la radice stessa o una cartella che contiene un altro luogo | `Program` |
 | Profili degli altri utenti, dall'elenco dei profili di Windows | `OtherProfile` |
 | Cartelle di sincronizzazione registrate in Windows e di OneDrive; tutto il volume se è un servizio cloud mostrato come disco | `Synced` |
-| Dati di Unhoard e cartella del suo eseguibile | `OwnData` |
+| Dati di Unhoard e file del suo eseguibile, non la cartella | `OwnData` |
 
 - I percorsi vengono dalle API di Windows (cartelle note, registro), mai da testo fisso come `C:\Windows`, e si cercano nell'albero con il nome vero sul disco.
 - Un luogo che non esiste su questo PC è normale. Uno che esiste dentro la radice scansionata ma non nell'albero è un errore: non si agisce su quella scansione finché non è aggiornata.
 
-- [ ] **Passo 1:** test con una sorgente di percorsi simulata: ogni riga della tabella, cartelle note spostate, percorsi con maiuscole diverse e nomi brevi, `InstallLocation` vuota, tra virgolette, uguale a `C:\` o a `Program Files`, luogo fuori dalla radice, luogo mancante.
-- [ ] **Passo 2:** test su questo Windows in sola lettura: i luoghi veri si trovano e nessuno viene stampato.
-- [ ] **Passo 3:** implementazione.
-- [ ] **Passo 4:** revisione, CI verde, merge.
+- [x] **Passo 1:** test con una sorgente di percorsi simulata: ogni riga della tabella, cartelle note spostate, percorsi con maiuscole diverse e nomi brevi, `InstallLocation` vuota, tra virgolette, uguale a `C:\` o a `Program Files`, luogo fuori dalla radice, luogo mancante.
+- [x] **Passo 2:** test su questo Windows in sola lettura: i luoghi veri si trovano e nessuno viene stampato.
+- [x] **Passo 3:** implementazione.
+- [x] **Passo 4:** revisione, CI verde, merge.
 
 ## Fase 2: agire
 
@@ -132,7 +132,8 @@ pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesErr
 **File:** crea `act/bin.rs`; modifica `act/mod.rs`, `tests/bin.rs`.
 
 - `bin_accepts` rifiuta quando Windows eliminerebbe per sempre o farebbe posto togliendo voci vecchie, con un margine del 5% della capienza e almeno 64 MiB. Impostazione non leggibile: `Unknown`. File solo nel cloud: `CloudOnly`.
-- `recycle` segue la decisione del Task 0.1. Dopo lo spostamento controlla che nel Cestino sia arrivato l'elemento aperto; se non è quello, lo rimette a posto e dà errore.
+- `recycle` sposta l'elemento per handle nella cartella del Cestino dell'utente, con una scheda `$I` scritta da noi, e rispetta tutte le condizioni di [recycle-bin.md](../recycle-bin.md). `IFileOperation` non si usa: elimina per sempre un file oltre la capienza e risponde che è andato tutto bene.
+- Ciò che non corrisponde a quel documento (versione della scheda, accessi della cartella, tipo di volume, utente diverso da quello della sessione) è `NoBin::Unknown`.
 - `Receipt` contiene volume, identificativo e nome nel Cestino.
 
 - [ ] **Passo 1:** test su disco virtuale, ciascuno verificando che nessun file sia sparito: file, cartella, collegamento e giunzione (la destinazione resta); Cestino disattivato, anche dopo `bin_accepts`; elemento oltre la capienza; Cestino quasi pieno con voci vecchie ancora presenti dopo; percorso troppo lungo; elemento scambiato subito prima dello spostamento; file in uso; ripristino da Windows riuscito.
@@ -200,5 +201,5 @@ pub fn operate(plan: &Plan<'_>, operation: &Operation<'_>, progress: &Progress) 
 
 - [ ] **Passo 1:** revisione finale di tutta la parte con Codex e Gemini, un solo giro di correzioni, una nuova revisione.
 - [ ] **Passo 2:** comando di prova con test su cartelle temporanee e Cestino finto.
-- [ ] **Passo 3:** con l'utente: elementi visibili nel Cestino, ripristino riuscito, `Libera subito` che toglie solo quelli.
+- [ ] **Passo 3:** con l'utente, su Windows 10, da amministratore e da utente normale: elementi visibili nel Cestino, ripristino riuscito, `Libera subito` che toglie solo quelli. Sul NAS, in sola lettura: `WinPlatform::new` riesce o rifiuta con un motivo chiaro.
 - [ ] **Passo 4:** decisioni in `docs/windows-actions-decisions.md`, piano in `docs/plans/archivio/`.
