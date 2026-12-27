@@ -120,6 +120,11 @@ impl TreeBuilder {
         builder
     }
 
+    /// The file id of each entry so far, the root included, in the order they were added.
+    pub fn file_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.nodes.iter().map(|node| node.file_id)
+    }
+
     /// Adds every name of a record. A file id may come more than once.
     ///
     /// What the tree cannot hold is counted in [`Tree::skipped`].
