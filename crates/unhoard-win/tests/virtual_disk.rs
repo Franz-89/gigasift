@@ -34,7 +34,7 @@ use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
 use unhoard_win::store::{Opened, Store, open};
-use unhoard_win::volume::{Volume, is_elevated, volume_of};
+use unhoard_win::volume::{Volume, is_elevated, list_volumes, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY, WAIT_OBJECT_0,
@@ -1145,6 +1145,110 @@ fn exfat_and_refs_use_walk() {
         }
     }
     report("allocated", differences);
+}
+
+/// A drive letter or a share that stands for a folder of the test disk, until this is dropped.
+struct Alias {
+    program: &'static str,
+    remove: [String; 3],
+}
+
+impl Alias {
+    fn new(program: &'static str, add: &[&str], remove: [&str; 3]) -> Self {
+        drive();
+        let status = Command::new(program).args(add).status().unwrap();
+        assert!(status.success(), "{program} {add:?}: {status}");
+        Self {
+            program,
+            remove: remove.map(String::from),
+        }
+    }
+}
+
+impl Drop for Alias {
+    fn drop(&mut self) {
+        let arguments = self.remove.iter().filter(|argument| !argument.is_empty());
+        let _ = Command::new(self.program).args(arguments).status();
+    }
+}
+
+fn free_drive() -> String {
+    ('H'..='R')
+        .map(|letter| format!("{letter}:"))
+        .find(|drive| !Path::new(&format!("{drive}\\")).exists())
+        .expect("no free drive letter")
+}
+
+/// The volume at `root` scanned folder by folder, as on any file system but NTFS and by
+/// anyone who is not an administrator. Fails unless the file made for the test is found.
+fn walk_volume_at(root: &str, path: &[&str]) -> Result<(), ScanError> {
+    // Listed for a drive, as the program has it; asked for a folder or a share, which are not.
+    let listed = list_volumes()
+        .into_iter()
+        .find(|volume| volume.root.eq_ignore_ascii_case(root));
+    let mut volume = match listed {
+        Some(volume) => volume,
+        None => volume_of(Path::new(root))?,
+    };
+    assert!(volume.root.eq_ignore_ascii_case(root), "{}", volume.root);
+    volume.file_system = "walked".to_string();
+    let outcome = choose_scanner(&Target::Volume(volume)).scan(&Progress::default())?;
+    assert_eq!(outcome.method, Method::Walk);
+    let tree = &outcome.tree;
+    let found = path.iter().try_fold(tree.root(), |parent, name| {
+        tree.children(parent)
+            .find(|&id| tree.name(id) == name.as_bytes())
+    });
+    assert!(found.is_some(), "{root}: {path:?} is not there");
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn a_volume_is_walked_however_it_is_reached_but_not_once_gone() {
+    let (root, volume) = drive();
+    let folder = root.join("reached");
+    fs::create_dir_all(folder.join("inside")).unwrap();
+    write_data(folder.join(r"inside\file"), 100);
+    let from_root = ["reached", "inside", "file"];
+    let from_folder = ["inside", "file"];
+    walk_volume_at(&volume.root, &from_root).unwrap();
+
+    let temporary = tempfile::TempDir::new().unwrap();
+    let mounted = Mounted::new(temporary.path());
+    walk_volume_at(&mounted.0, &from_root).unwrap();
+
+    let substituted = free_drive();
+    let _substituted = Alias::new(
+        "subst",
+        &[&substituted, folder.to_str().unwrap()],
+        [&substituted, "/d", ""],
+    );
+    walk_volume_at(&format!("{substituted}\\"), &from_folder).unwrap();
+
+    let name = "unhoard-walked";
+    let _share = Alias::new(
+        "net",
+        &["share", &format!("{name}={}", folder.display())],
+        ["share", name, "/delete"],
+    );
+    let share = format!(r"\\localhost\{name}");
+    walk_volume_at(&format!("{share}\\"), &from_folder).unwrap();
+    let mapped = free_drive();
+    let _mapped = Alias::new(
+        "net",
+        &["use", &mapped, &share, "/persistent:no"],
+        ["use", &mapped, "/delete"],
+    );
+    walk_volume_at(&format!("{mapped}\\"), &from_folder).unwrap();
+
+    // Listed while it was there, scanned once it is not.
+    let mut listed = volume_of(Path::new(&mounted.0)).unwrap();
+    listed.file_system = "walked".to_string();
+    drop(mounted);
+    let scan = choose_scanner(&Target::Volume(listed)).scan(&Progress::default());
+    let scan = scan.map(|outcome| outcome.tree.len());
+    assert!(matches!(scan, Err(ScanError::NotFound)), "{scan:?}");
 }
 
 /// The token of this process as an administrator who has not asked for elevation has it.

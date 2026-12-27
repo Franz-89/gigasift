@@ -62,7 +62,10 @@ pub fn choose_scanner_telling(
         (Method::FileIndex, Target::Volume(volume)) => {
             Box::new(NtfsScanner::new(volume).on_fallback(on_fallback))
         }
-        (_, Target::Volume(volume)) => Box::new(folder_scanner(volume)),
+        (_, Target::Volume(volume)) => Box::new(VolumeWalk {
+            root: volume.root.clone(),
+            folders: folder_scanner(volume),
+        }),
         (_, Target::Folder(folder)) => Box::new(WalkScanner {
             root: folder.clone(),
             // Without the facts about the volume the folder can still be scanned.
@@ -76,6 +79,59 @@ fn folder_scanner(volume: &Volume) -> WalkScanner {
         root: PathBuf::from(&volume.root),
         threads: default_threads(volume),
     }
+}
+
+/// A whole volume scanned folder by folder.
+struct VolumeWalk {
+    root: String,
+    folders: WalkScanner,
+}
+
+impl Scanner for VolumeWalk {
+    fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
+        walk_volume(&self.root, &self.folders, progress)
+    }
+
+    fn refresh(
+        &self,
+        tree: &mut Tree,
+        meta: &mut SnapshotMeta,
+        progress: &Progress,
+    ) -> Result<Refresh, ScanError> {
+        self.folders.refresh(tree, meta, progress)
+    }
+}
+
+/// The folder a volume is mounted in is still there without it, and empty: a walk of it
+/// would succeed and say there is nothing on the volume.
+fn walk_volume(
+    root: &str,
+    folders: &WalkScanner,
+    progress: &Progress,
+) -> Result<ScanOutcome, ScanError> {
+    // Only what is certainly gone: other failures are for the walk to meet, or not.
+    let mounted = || match check_mounted(root) {
+        Err(ScanError::NotFound) => Err(ScanError::NotFound),
+        _ => Ok(()),
+    };
+    walk_mounted(progress, mounted, || folders.scan(progress))
+}
+
+/// Asks before the walk, and again after it: a volume that leaves on the way takes its
+/// folders along, which then only count as unreadable.
+fn walk_mounted<T>(
+    progress: &Progress,
+    mounted: impl Fn() -> Result<(), ScanError>,
+    walk: impl FnOnce() -> Result<T, ScanError>,
+) -> Result<T, ScanError> {
+    check(progress)?;
+    mounted()?;
+    let result = walk();
+    if matches!(result, Err(ScanError::Cancelled)) {
+        return result;
+    }
+    mounted()?;
+    result
 }
 
 /// Taking a seeking disk for another kind costs far more than the reverse, so one that does not
@@ -382,7 +438,10 @@ impl Scanner for NtfsScanner {
                 if let Some(tell) = &self.on_fallback {
                     tell(&reason);
                 }
-                folders.scan(progress)
+                match self.source {
+                    None => walk_volume(&self.root, folders, progress),
+                    Some(_) => folders.scan(progress),
+                }
             }
             (result, _) => result,
         }
@@ -495,6 +554,40 @@ mod tests {
             kind: DriveKind::Fixed,
             rotational,
         }
+    }
+
+    /// Walks while the volume answers each question in turn as `mounted` says.
+    fn walked(mounted: [bool; 2], walk: Result<(), ScanError>) -> (Result<(), ScanError>, usize) {
+        let asked = std::cell::Cell::new(0);
+        let ran = std::cell::Cell::new(0);
+        let answer = || {
+            let there = mounted[asked.replace(asked.get() + 1)];
+            there.then_some(()).ok_or(ScanError::NotFound)
+        };
+        let result = walk_mounted(&Progress::default(), answer, || {
+            ran.set(ran.get() + 1);
+            walk
+        });
+        (result, ran.get())
+    }
+
+    #[test]
+    fn a_walk_counts_only_if_the_volume_was_there_before_and_after_it() {
+        assert!(matches!(walked([true, true], Ok(())), (Ok(()), 1)));
+        let gone_before = walked([false, true], Ok(()));
+        assert!(matches!(gone_before, (Err(ScanError::NotFound), 0)));
+        let gone_during = walked([true, false], Ok(()));
+        assert!(matches!(gone_during, (Err(ScanError::NotFound), 1)));
+    }
+
+    #[test]
+    fn a_walk_that_fails_says_why_unless_the_volume_is_gone() {
+        let refused = walked([true, true], Err(ScanError::AccessDenied));
+        assert!(matches!(refused, (Err(ScanError::AccessDenied), 1)));
+        let gone = walked([true, false], Err(ScanError::AccessDenied));
+        assert!(matches!(gone, (Err(ScanError::NotFound), 1)));
+        let cancelled = walked([true, false], Err(ScanError::Cancelled));
+        assert!(matches!(cancelled, (Err(ScanError::Cancelled), 1)));
     }
 
     #[test]
