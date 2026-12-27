@@ -11,8 +11,9 @@ mod record_builder;
 mod test_volume;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use record_builder::*;
 use test_volume::*;
@@ -22,6 +23,9 @@ use unhoard_core::scan::{FullScanReason, Progress, Refresh, ScanError, ScanOutco
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Own, Totals, Tree, TreeBuilder};
 use unhoard_win::ntfs::journal::{ChangeSource, Cursor, JournalInfo, refresh_tree};
+use unhoard_win::ntfs::layout::BlockSource;
+use unhoard_win::ntfs::reader::VolumeReader;
+use unhoard_win::scanner::NtfsScanner;
 use windows_sys::Win32::System::Ioctl::{
     USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
     USN_REASON_HARD_LINK_CHANGE, USN_REASON_NAMED_DATA_EXTEND, USN_REASON_RENAME_NEW_NAME,
@@ -839,22 +843,6 @@ fn a_cancelled_or_unreadable_refresh_changes_nothing() {
     let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
     assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
 
-    // A list of parts that leads nowhere.
-    let mut garbled = now();
-    let attribute = NonResident {
-        allocated: CLUSTER,
-        real: 64,
-        runs: encode_runs(&[(Some(3_000), 1)]),
-        ..NonResident::default()
-    };
-    garbled.put(
-        24,
-        named(root(), "new").non_resident(ATTRIBUTE_LIST, "", attribute),
-    );
-    let scanner = garbled.scanner(None).0;
-    let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
-    assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
-
     assert_eq!((everything(&old.tree), old.meta), before);
 }
 
@@ -1084,4 +1072,368 @@ fn failed_refresh_leaves_cursor_unchanged() {
 
     assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
     assert_eq!((everything(&tree), meta), before);
+}
+
+const CRC: i32 = 23;
+const DEVICE_NOT_READY: i32 = 21;
+
+/// Takes a record out of use.
+fn free(volume: &mut TestVolume, number: u64) {
+    let bytes = RecordBuilder::new().sequence(9).unused().build();
+    volume.write(number, &bytes);
+}
+
+/// The spread file of record 100, its sizes in record 160, with `size` bytes.
+fn spread(size: u64) -> TestVolume {
+    let mut v = volume();
+    put_spread_file(&mut v, 100, [30, 160]);
+    v.put(
+        160,
+        RecordBuilder::new()
+            .sequence(4)
+            .base(reference(100, 7))
+            .non_resident(DATA, "", NonResident::with_holes(COMPRESSED, 48, 6, size)),
+    );
+    v
+}
+
+fn named_entry() -> Vec<(i64, Vec<u8>)> {
+    vec![entry(2, 5_000, reference(100, 7), root(), GREW, "one")]
+}
+
+/// Ways for the record with the sizes not to be the one the list names.
+fn breakages() -> [fn(&mut TestVolume); 4] {
+    [
+        |v| free(v, 160),
+        |v| {
+            let at = v.offset(160 * 1024) as usize;
+            v.disk.bytes[at + 0x14] = 0xFF;
+        },
+        |v| {
+            let other = RecordBuilder::new()
+                .sequence(5)
+                .base(reference(100, 7))
+                .non_resident(DATA, "", NonResident::plain(3, 9_000));
+            v.put(160, other);
+        },
+        |v| v.disk.bad_records = vec![(160, CRC)],
+    ]
+}
+
+#[test]
+fn a_file_whose_parts_do_not_fit_keeps_its_entry_and_is_read_again_next_time() {
+    for (case, breakage) in breakages().into_iter().enumerate() {
+        let mut old = spread(70_000).scan();
+        let before = everything(&old.tree);
+        let mut now = spread(90_000);
+        breakage(&mut now);
+        let result = refresh(&mut old, now, named_entry()).unwrap();
+
+        assert_eq!(result, Refresh::Updated { changed: 1 }, "{case}");
+        assert_eq!(everything(&old.tree), before, "{case}");
+        assert_eq!(old.tree.skipped(), 0, "{case}");
+        // The journal is read from the same place again.
+        assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
+
+        refresh(&mut old, spread(90_000), named_entry()).unwrap();
+        assert_eq!(
+            everything(&old.tree),
+            everything(&spread(90_000).scan().tree),
+            "{case}"
+        );
+        assert_eq!(cursor(&old.meta), (77, 10_000), "{case}");
+    }
+}
+
+#[test]
+fn a_file_the_journal_did_not_name_does_not_hold_the_cursor() {
+    let mut old = spread(70_000).scan();
+    let before = everything(&old.tree);
+    let mut now = spread(90_000);
+    free(&mut now, 160);
+    refresh(&mut old, now, Vec::new()).unwrap();
+
+    assert_eq!(everything(&old.tree), before);
+    assert_eq!(cursor(&old.meta), (77, 10_000));
+}
+
+#[test]
+fn a_new_file_whose_parts_do_not_fit_is_added_by_its_base_alone() {
+    for (case, breakage) in breakages().into_iter().enumerate() {
+        let mut old = volume().scan();
+        let now = || {
+            let mut v = spread(90_000);
+            breakage(&mut v);
+            v
+        };
+        let mut scanned = now();
+        // What a full scan reads from the disk has to fail for it too.
+        if case == 3 {
+            scanned.damage(160, 0);
+        }
+        let expected = scanned.scan();
+        refresh(&mut old, now(), named_entry()).unwrap();
+
+        assert_eq!(everything(&old.tree), everything(&expected.tree), "{case}");
+        assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
+    }
+}
+
+#[test]
+fn an_extension_listed_under_two_sequences_is_not_counted_twice() {
+    let now = || {
+        let mut v = volume();
+        let own = reference(24, 1);
+        let list = [
+            list_entry(FILE_NAME, 0, reference(170, 0)),
+            list_entry(DATA, 0, reference(170, 1)),
+        ]
+        .concat();
+        v.put(
+            24,
+            named(root(), "file").resident(ATTRIBUTE_LIST, "", &list),
+        );
+        v.put(
+            170,
+            RecordBuilder::new()
+                .base(own)
+                .file_name(root(), "more", WIN32)
+                .non_resident(DATA, "", NonResident::plain(5, 20_000)),
+        );
+        v
+    };
+    let mut old = volume().scan();
+    let entries = vec![entry(2, 5_000, reference(24, 1), root(), CREATED, "file")];
+    refresh(&mut old, now(), entries).unwrap();
+
+    assert_eq!(everything(&old.tree), everything(&now().scan().tree));
+    assert_eq!(
+        old.tree.totals(old.tree.root()).files,
+        volume().scan().tree.totals(old.tree.root()).files + 1
+    );
+}
+
+#[test]
+fn a_record_that_is_changing_is_read_again() {
+    for times in [1, 2] {
+        let mut old = spread(70_000).scan();
+        let mut now = spread(90_000);
+        let early = RecordBuilder::new()
+            .sequence(3)
+            .base(reference(100, 7))
+            .non_resident(DATA, "", NonResident::plain(3, 9_000));
+        now.disk.early_records = Mutex::new(vec![(160, early.build(), times)]);
+        refresh(&mut old, now, named_entry()).unwrap();
+
+        let expected = spread(90_000).scan();
+        assert_eq!(everything(&old.tree), everything(&expected.tree), "{times}");
+        assert_eq!(cursor(&old.meta), (77, 10_000), "{times}");
+    }
+}
+
+#[test]
+fn an_attribute_list_elsewhere_that_cannot_be_used_keeps_the_entry() {
+    let file = || {
+        let mut v = volume();
+        v.put(24, named(root(), "file").resident(DATA, "", &[1; 10]));
+        v
+    };
+    let attribute = |runs: &[(Option<u64>, u64)], real| NonResident {
+        allocated: CLUSTER,
+        real,
+        runs: encode_runs(runs),
+        ..NonResident::default()
+    };
+    let listed = |attribute: NonResident| {
+        let mut v = file();
+        v.put(
+            24,
+            named(root(), "file").non_resident(ATTRIBUTE_LIST, "", attribute),
+        );
+        v
+    };
+    // Garbage, a list with a hole, one too long, and one on a damaged place.
+    let garbled = listed(attribute(&[(Some(3_000), 1)], 64));
+    let sparse = listed(attribute(&[(None, 1)], 64));
+    let long = listed(attribute(&[(Some(3_000), 1)], 1 << 30));
+    let mut damaged = listed(attribute(&[(Some(3_000), 1)], 64));
+    damaged.disk.hook = Box::new(|offset| {
+        if offset == 3_000 * CLUSTER {
+            return Err(std::io::Error::from_raw_os_error(CRC));
+        }
+        Ok(())
+    });
+    for (case, now) in [garbled, sparse, long, damaged].into_iter().enumerate() {
+        let mut old = file().scan();
+        let before = everything(&old.tree);
+        let entries = vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
+        let result = refresh(&mut old, now, entries);
+
+        assert!(result.is_ok(), "{case}: {result:?}");
+        assert_eq!(everything(&old.tree), before, "{case}");
+        assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
+    }
+}
+
+#[test]
+fn a_stray_extension_stays_apart() {
+    let now = || {
+        let mut v = spread(70_000);
+        let stray = RecordBuilder::new().base(reference(100, 7)).non_resident(
+            DATA,
+            "",
+            NonResident::plain(3, 9_000),
+        );
+        v.put(40, stray);
+        v
+    };
+    let mut old = now().scan();
+    assert!(old.tree.orphans().is_some());
+    refresh(&mut old, now(), Vec::new()).unwrap();
+    assert_eq!(everything(&old.tree), everything(&now().scan().tree));
+}
+
+#[test]
+fn a_record_on_a_damaged_place_is_left_out_as_a_full_scan_leaves_it() {
+    let file = || {
+        let mut v = volume();
+        v.put(24, named(root(), "file").resident(DATA, "", &[1; 5]));
+        v
+    };
+    let mut old = file().scan();
+    let mut now = file();
+    now.disk.bad_records = vec![(24, CRC)];
+    let mut scanned = file();
+    scanned.damage(24, 0);
+    let entries = vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
+    refresh(&mut old, now, entries).unwrap();
+
+    assert_eq!(everything(&old.tree), everything(&scanned.scan().tree));
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+}
+
+#[test]
+fn a_device_that_is_gone_or_a_volume_that_reads_nothing_is_an_error() {
+    for code in [DEVICE_NOT_READY, CRC] {
+        let error = refresh_error(|now| now.disk.all_records_fail = Some(code));
+        let ScanError::Io(error) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(error.raw_os_error(), Some(code));
+    }
+    let error = refresh_error(|now| now.disk.bad_records = vec![(24, DEVICE_NOT_READY)]);
+    assert!(matches!(error, ScanError::Io(_)), "{error}");
+}
+
+#[test]
+fn a_geometry_that_makes_no_sense_needs_a_full_scan() {
+    let spoils: [fn(&mut TestVolume); 5] = [
+        |v| v.geometry.bytes_per_sector = 0,
+        |v| v.geometry.bytes_per_cluster = 0,
+        |v| v.geometry.bytes_per_record = 0,
+        |v| v.geometry.bytes_per_record = u32::MAX,
+        |v| v.geometry.total_clusters = 0,
+    ];
+    for spoil in spoils {
+        assert_full_scan(spoil, FullScanReason::NotSupported);
+    }
+}
+
+#[test]
+fn a_refresh_that_is_already_cancelled_says_so() {
+    let mut old = volume().scan();
+    let progress = Progress::default();
+    progress.cancel();
+    for (cursor, volume_id) in [(Vec::new(), VOLUME_ID), (old.meta.cursor.clone(), 1)] {
+        let mut meta = SnapshotMeta {
+            cursor,
+            volume_id,
+            ..old.meta.clone()
+        };
+        let scanner = volume().scanner(None).0;
+        let result = scanner.refresh(&mut old.tree, &mut meta, &progress);
+        assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
+    }
+}
+
+#[test]
+fn a_read_that_is_stuck_is_cancelled() {
+    let mut old = volume().scan();
+    let before = (everything(&old.tree), old.meta.clone());
+    let mut now = volume();
+    now.put(24, named(root(), "new").resident(DATA, "", &[1; 5]));
+    now.disk.entries = vec![entry(2, 5_000, reference(24, 1), root(), CREATED, "new")];
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    let released = Arc::new(AtomicBool::new(false));
+    let waited_out = Arc::new(AtomicBool::new(false));
+    let is_stuck = Arc::new(AtomicBool::new(false));
+    let (gate, out, stuck) = (released.clone(), waited_out.clone(), is_stuck.clone());
+    now.disk.record_hook = Box::new(move |number| {
+        if number != 24 {
+            return Ok(());
+        }
+        stuck.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        while !gate.load(Ordering::Relaxed) {
+            if started.elapsed() > Duration::from_secs(3) {
+                out.store(true, Ordering::Relaxed);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // ERROR_OPERATION_ABORTED, what a cancelled request answers.
+        Err(std::io::Error::from_raw_os_error(995))
+    });
+    let geometry = now.geometry;
+    let source = Arc::new(Releases {
+        disk: now.disk,
+        released,
+    });
+    let scanner = NtfsScanner::with_source("T:\\", source, geometry, None);
+    let progress = Progress::default();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_stuck.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            progress.cancel();
+        });
+        scanner.refresh(&mut old.tree, &mut old.meta, &progress)
+    });
+    assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
+    assert!(!waited_out.load(Ordering::Relaxed), "never cancelled");
+    assert_eq!((everything(&old.tree), old.meta), before);
+}
+
+/// A volume whose reads in progress end when they are cancelled.
+struct Releases {
+    disk: Disk,
+    released: Arc<AtomicBool>,
+}
+
+impl BlockSource for Releases {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.disk.read_at(offset, buf)
+    }
+}
+
+impl VolumeReader for Releases {
+    fn volume_id(&self) -> u64 {
+        self.disk.volume_id()
+    }
+
+    fn journal_position(&self) -> Option<Cursor> {
+        self.disk.journal_position()
+    }
+
+    fn cancel_reads(&self) {
+        self.released.store(true, Ordering::Relaxed);
+    }
+
+    fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> std::io::Result<usize> {
+        self.disk.control(code, input, output)
+    }
 }

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_win::scanner::{Target, choose_scanner, method_for};
+use unhoard_win::scanner::{Target, choose_scanner_telling, method_for};
 use unhoard_win::volume::{
     DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, plain_root, survey_volumes,
     volume_of,
@@ -197,20 +197,18 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
         None => Target::Folder(root),
     };
     let has_index = method_for(&target, true) == Method::FileIndex;
-    let elevated = is_elevated();
-    if has_index && !elevated {
+    if has_index && !is_elevated() {
         let _ = writeln!(io::stderr(), "Not elevated: using the slower folder scan");
     }
 
-    let scanner = choose_scanner(&target);
-    let scanning = Instant::now();
-    let outcome = scanner.scan(&Progress::default()).map_err(fail)?;
-    if has_index && elevated && outcome.method == Method::Walk {
+    let scanner = choose_scanner_telling(&target, |reason| {
         let _ = writeln!(
             io::stderr(),
-            "The file index of the volume cannot be used: this is the slower folder scan"
+            "The file index of the volume cannot be used ({reason}): using the slower folder scan"
         );
-    }
+    });
+    let scanning = Instant::now();
+    let outcome = scanner.scan(&Progress::default()).map_err(fail)?;
     let report = Report {
         outcome,
         args,

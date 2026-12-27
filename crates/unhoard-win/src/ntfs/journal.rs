@@ -1,13 +1,14 @@
 //! The change journal of a volume, which tells what has changed since a scan.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
-use unhoard_core::record::{Flags, Record};
+use unhoard_core::change::{Change, OwnedRecord};
+use unhoard_core::record::Flags;
 use unhoard_core::scan::{FullScanReason, Progress, Refresh, ScanError};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::Tree;
@@ -21,9 +22,13 @@ use windows_sys::Win32::System::Ioctl::{
     USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
 
-use super::layout::{Geometry, read_attribute_list};
-use super::reader::{Collector, Sink, VolumeReader, thread_failed};
-use super::record::{AttributeList, ParsedRecord, list_entries, parse_restored_record};
+use super::assembly::Piece;
+use super::collect::{
+    ATTEMPTS, Again, Failures, Now, Reread, Slot, check, entry, look_closely, pause_for, stray_part,
+};
+use super::layout::Geometry;
+use super::reader::{VolumeReader, thread_failed};
+use super::record::ParsedRecord;
 use crate::volume::{QuietErrors, scan_error};
 use crate::walk::unix_now;
 
@@ -81,8 +86,41 @@ pub trait ChangeSource: Sync {
     fn changed_since(&self, cursor: &Cursor) -> Result<Vec<u64>, ScanError>;
 
     /// The file as it is now; `None` if it is gone or its record holds another one by now.
-    /// A record that cannot be made sense of comes back without any name.
+    /// A record that cannot be made sense of comes back without any name. If the records of a
+    /// file do not fit together it is what its base record holds, and
+    /// [`ChangeSource::aftermath`] names it.
     fn read_record(&self, file_id: u64) -> Result<Option<OwnedRecord>, ScanError>;
+
+    /// What reading records has turned up besides them, since the last call. An error if the
+    /// volume cannot be read at all.
+    fn aftermath(&self) -> Result<Aftermath, ScanError> {
+        Ok(Aftermath::default())
+    }
+
+    /// [`ScanError::Cancelled`] if the result is no longer wanted.
+    fn check_cancelled(&self) -> Result<(), ScanError> {
+        Ok(())
+    }
+
+    /// The most records that are worth reading at a time.
+    fn most_readers(&self) -> usize {
+        MOST_READERS
+    }
+}
+
+#[derive(Default)]
+pub struct Aftermath {
+    pub unsettled: Vec<Unsettled>,
+    /// Files that have to be read too.
+    pub also_read: Vec<u64>,
+}
+
+/// A file that could not be read as a whole, though it was tried more than once.
+#[derive(Clone, Copy, Debug)]
+pub struct Unsettled {
+    pub file_id: u64,
+    /// What the tree has of it says more than what was read.
+    pub keep_entry: bool,
 }
 
 /// Beyond this share of the entries, in percent, a full scan is the quicker way.
@@ -91,7 +129,7 @@ const MOST_CHANGED_PERCENT: usize = 10;
 /// are always looked at.
 const LARGEST_REREAD: usize = 256;
 /// The most threads that read records, and the records that make one more of them worth it.
-const READERS: usize = 32;
+pub(crate) const MOST_READERS: usize = 32;
 const RECORDS_PER_READER: usize = 64;
 /// What the answer to `FSCTL_QUERY_USN_JOURNAL` takes at least.
 const JOURNAL_DATA_LEN: usize = 56;
@@ -104,6 +142,10 @@ const EXTEND_RECORD: u64 = 11;
 /// Brings `tree` up to date with what the journal says has changed since `meta` was made. If it
 /// cannot, or fails, `tree` and `meta` are left as they were.
 ///
+/// A file whose records do not fit together, or cannot be read, keeps what the tree has of it.
+/// If the journal named it, the position in the journal stays where it was, so that the next
+/// refresh reads it again.
+///
 /// A file held open for writing can keep an old size and time until it is closed: the journal
 /// does not mention it again while it grows. Only the largest files are read anyway.
 pub fn refresh_tree(
@@ -111,7 +153,31 @@ pub fn refresh_tree(
     tree: &mut Tree,
     meta: &mut SnapshotMeta,
 ) -> Result<Refresh, ScanError> {
-    let full = |reason| Ok(Refresh::FullScanNeeded(reason));
+    let gathered = gather(source, tree, meta)?;
+    source.check_cancelled()?;
+    Ok(commit(gathered, tree, meta))
+}
+
+/// What a refresh has found out, before anything is changed.
+pub(crate) enum Gathered {
+    FullScanNeeded(FullScanReason),
+    Changes {
+        changes: Vec<Change>,
+        /// `None` to read the journal from the same place again.
+        cursor: Option<Cursor>,
+        taken_at: i64,
+        changed: u64,
+    },
+}
+
+/// Everything about a refresh that can fail.
+pub(crate) fn gather(
+    source: &dyn ChangeSource,
+    tree: &Tree,
+    meta: &SnapshotMeta,
+) -> Result<Gathered, ScanError> {
+    let full = |reason| Ok(Gathered::FullScanNeeded(reason));
+    source.check_cancelled()?;
     // Only a scan of the index leaves a position behind, and only its file ids are the
     // volume's own.
     if meta.cursor.is_empty() {
@@ -142,32 +208,84 @@ pub fn refresh_tree(
         return full(FullScanReason::TooManyChanges);
     }
 
+    source.check_cancelled()?;
     let mut ids = unannounced(tree);
     ids.extend_from_slice(&changed);
-    // By where the records are: the sequence number is above the record number in an id.
-    ids.sort_unstable_by_key(|&id| (id & RECORD_NUMBER_MASK, id));
-    ids.dedup();
-    let records = read_records(source, &ids)?;
+    by_place(&mut ids);
+    let mut records = read_records(source, &ids)?;
+    let mut aftermath = source.aftermath()?;
 
+    source.check_cancelled()?;
+    let read: HashSet<u64> = ids.iter().copied().collect();
+    let mut more = std::mem::take(&mut aftermath.also_read);
+    more.retain(|id| !read.contains(id));
+    by_place(&mut more);
+    if !more.is_empty() {
+        records.extend(read_records(source, &more)?);
+        ids.append(&mut more);
+        aftermath.unsettled.extend(source.aftermath()?.unsettled);
+    }
+
+    let unsettled: HashMap<u64, bool> = aftermath
+        .unsettled
+        .iter()
+        .map(|file| (file.file_id, file.keep_entry))
+        .collect();
+    let held = changed.iter().any(|id| unsettled.contains_key(id));
     let root = tree.file_id(tree.root());
-    let changes: Vec<Change> = ids
+    let changes = ids
         .into_iter()
         .zip(records)
-        .filter_map(|(file_id, record)| match record {
-            // The root keeps what it had rather than lose it to a damaged record.
-            record if file_id == root => record
-                .filter(|record| !record.links.is_empty())
-                .map(Change::Set),
-            Some(record) => Some(Change::Set(record)),
-            None => (!tree.nodes_of(file_id).is_empty()).then_some(Change::Remove { file_id }),
+        .filter_map(|(file_id, record)| {
+            let known = !tree.nodes_of(file_id).is_empty();
+            match unsettled.get(&file_id) {
+                Some(true) if known => return None,
+                // Nothing to take away, and it is read again.
+                Some(false) if !known => return None,
+                _ => {}
+            }
+            match record {
+                // The root keeps what it had rather than lose it to a damaged record.
+                record if file_id == root => record
+                    .filter(|record| !record.links.is_empty())
+                    .map(Change::Set),
+                Some(record) => Some(Change::Set(record)),
+                None => known.then_some(Change::Remove { file_id }),
+            }
         })
         .collect();
-    tree.apply(&changes);
-    meta.cursor = next.to_bytes();
-    meta.taken_at = taken_at;
-    Ok(Refresh::Updated {
+    Ok(Gathered::Changes {
+        changes,
+        cursor: (!held).then_some(next),
+        taken_at,
         changed: changed.len() as u64,
     })
+}
+
+/// Puts what was found into the tree.
+pub(crate) fn commit(gathered: Gathered, tree: &mut Tree, meta: &mut SnapshotMeta) -> Refresh {
+    match gathered {
+        Gathered::FullScanNeeded(reason) => Refresh::FullScanNeeded(reason),
+        Gathered::Changes {
+            changes,
+            cursor,
+            taken_at,
+            changed,
+        } => {
+            tree.apply(&changes);
+            if let Some(cursor) = cursor {
+                meta.cursor = cursor.to_bytes();
+            }
+            meta.taken_at = taken_at;
+            Refresh::Updated { changed }
+        }
+    }
+}
+
+/// By where the records are: the sequence number is above the record number in an id.
+fn by_place(ids: &mut Vec<u64>) {
+    ids.sort_unstable_by_key(|&id| (id & RECORD_NUMBER_MASK, id));
+    ids.dedup();
 }
 
 /// How many changed files a tree of this size is still refreshed with.
@@ -210,9 +328,9 @@ fn unannounced(tree: &Tree) -> Vec<u64> {
     ids
 }
 
-fn reader_threads(records: usize, processors: usize) -> usize {
+fn reader_threads(records: usize, processors: usize, readers: usize) -> usize {
     // A read mostly waits, so there can be more of them than processors.
-    let most = READERS.min(processors.saturating_mul(4)).max(1);
+    let most = readers.min(processors.saturating_mul(4)).max(1);
     (records / RECORDS_PER_READER).clamp(1, most)
 }
 
@@ -255,7 +373,7 @@ fn read_records(
         Ok(records)
     };
     let processors = thread::available_parallelism().map_or(1, usize::from);
-    let threads = reader_threads(ids.len(), processors);
+    let threads = reader_threads(ids.len(), processors, source.most_readers());
     thread::scope(|scope| {
         let mut workers = Vec::with_capacity(threads);
         let mut failure = None;
@@ -293,34 +411,56 @@ const CHANGES_THE_FOLDER: u32 = USN_REASON_FILE_CREATE
     | USN_REASON_HARD_LINK_CHANGE;
 /// Journal entries asked for at a time.
 const JOURNAL_BUFFER: usize = 64 * 1024;
-/// NTFS does not let an attribute list grow beyond this.
-const MAX_LIST_LEN: u64 = 256 * 1024;
 /// What precedes the record in the answer to `FSCTL_GET_NTFS_FILE_RECORD`.
 const RECORD_HEADER: usize = 12;
 
 /// The changes of an NTFS volume: its journal, and its records as the file system has them
 /// now, written to disk or not.
 pub(crate) struct VolumeChanges<'a> {
-    pub source: &'a dyn VolumeReader,
-    pub geometry: &'a Geometry,
-    pub progress: &'a Progress,
+    source: &'a dyn VolumeReader,
+    geometry: &'a Geometry,
+    progress: &'a Progress,
     /// Collecting stops once more files than this have changed.
-    pub limit: usize,
+    limit: usize,
+    readers: usize,
+    failures: Failures,
+    records_read: AtomicUsize,
+    /// The code of the last record read that failed.
+    last_failure: Mutex<Option<i32>>,
+    unsettled: Mutex<Vec<Unsettled>>,
+    also_read: Mutex<Vec<u64>>,
 }
 
-impl VolumeChanges<'_> {
-    fn check_cancelled(&self) -> Result<(), ScanError> {
-        if self.progress.is_cancelled() {
-            Err(ScanError::Cancelled)
-        } else {
-            Ok(())
+/// What one look at a file gives: what it is, or what to make of it if it stays unsettled.
+enum Look {
+    Settled(Option<OwnedRecord>),
+    Unsettled(Option<OwnedRecord>, bool),
+}
+
+impl<'a> VolumeChanges<'a> {
+    pub fn new(
+        source: &'a dyn VolumeReader,
+        geometry: &'a Geometry,
+        progress: &'a Progress,
+        limit: usize,
+        readers: usize,
+    ) -> Self {
+        Self {
+            source,
+            geometry,
+            progress,
+            limit,
+            readers,
+            failures: Failures::default(),
+            records_read: AtomicUsize::new(0),
+            last_failure: Mutex::default(),
+            unsettled: Mutex::default(),
+            also_read: Mutex::default(),
         }
     }
 
-    /// Record `number` with its bytes, or why it could not be made sense of; `None` if it is
-    /// not in use.
-    fn fetch(&self, number: u64) -> Result<Option<Fetched>, ScanError> {
-        self.check_cancelled()?;
+    /// Record `number` as the file system has it.
+    fn fetch(&self, number: u64) -> Result<Slot, ScanError> {
         let record_len = self.geometry.bytes_per_record as usize;
         // The structure ends in padding.
         let mut answer = vec![0; record_len + RECORD_HEADER + 4];
@@ -331,7 +471,10 @@ impl VolumeChanges<'_> {
                 &number.to_le_bytes(),
                 &mut answer,
             )
-            .map_err(scan_error)?;
+            .map_err(|error| {
+                *lock(&self.last_failure) = error.raw_os_error();
+                ScanError::Io(error)
+            })?;
         let answer = answer.get_mut(..written).unwrap_or_default();
         let invalid = || ScanError::Io(io::ErrorKind::InvalidData.into());
         let (header, bytes) = answer
@@ -340,92 +483,80 @@ impl VolumeChanges<'_> {
         if u32_at(header, 8) != Some(self.geometry.bytes_per_record) || bytes.len() < record_len {
             return Err(invalid());
         }
+        self.records_read.fetch_add(1, Ordering::Relaxed);
         // For a record that is free the nearest one in use before it is handed out.
         if u64_at(header, 0).is_none_or(|found| found & RECORD_NUMBER_MASK != number) {
-            return Ok(None);
+            return Ok(Slot::Free);
         }
-        let bytes = &mut bytes[..record_len];
         self.progress.add_items(1);
-        Ok(match parse_restored_record(bytes, number) {
-            Ok(None) => None,
-            Ok(Some(record)) => Some(Fetched::Record(record)),
-            Err(_) => Some(Fetched::Damaged),
+        Ok(look_closely(
+            &mut bytes[..record_len],
+            number,
+            Piece::parse_restored,
+        ))
+    }
+
+    /// The same rules as a full scan, for one file.
+    fn look(&self, again: &mut Again<'_>, file_id: u64) -> Result<Look, ScanError> {
+        let piece = match again.look(file_id & RECORD_NUMBER_MASK)? {
+            Slot::Free => return Ok(Look::Settled(None)),
+            // Its sequence number cannot be trusted either.
+            Slot::Damaged => return Ok(Look::Unsettled(Some(damaged(file_id)), false)),
+            Slot::Record(piece) if piece.record.file_id != file_id => {
+                return Ok(Look::Settled(None));
+            }
+            Slot::Record(piece) => piece,
+        };
+        if let Some(base_id) = piece.record.base_id {
+            let now = again.file(base_id)?;
+            match &now {
+                Now::Whole { listed, .. } if listed.binary_search(&file_id).is_ok() => {
+                    // The file may be missing, if it could not be read before.
+                    lock(&self.also_read).push(base_id);
+                }
+                // Whether it is a part of the file cannot be told.
+                Now::Broken { .. }
+                    if !matches!(again.look(base_id & RECORD_NUMBER_MASK)?, Slot::Damaged) =>
+                {
+                    return Ok(Look::Unsettled(None, true));
+                }
+                _ => {}
+            }
+            return Ok(Look::Settled(stray_part(piece, &now).map(owned)));
+        }
+        if piece.record.attribute_list.is_none() {
+            return Ok(Look::Settled(entry(piece.record).map(owned)));
+        }
+        Ok(match again.file(file_id)? {
+            Now::Gone => Look::Settled(None),
+            Now::Whole { file, .. } => Look::Settled(entry(file).map(owned)),
+            Now::Broken { .. } => Look::Unsettled(entry(piece.record).map(owned), true),
         })
     }
+}
 
-    /// The records that hold parts of `base`, which lists them.
-    fn extensions(
-        &self,
-        base: &ParsedRecord,
-        list: &AttributeList,
-    ) -> Result<Vec<ParsedRecord>, ScanError> {
-        let references = match list {
-            AttributeList::Resident(references) => references.clone(),
-            AttributeList::NonResident { runs, len } => {
-                if *len > MAX_LIST_LEN {
-                    return Err(bad_list());
-                }
-                let list = read_attribute_list(self.source, self.geometry, runs.clone(), *len)
-                    .map_err(|error| match error {
-                        ScanError::Unsupported(_) => bad_list(),
-                        error => error,
-                    })?;
-                let entries = list_entries(&list).map_err(|_| bad_list())?;
-                let mut references: Vec<u64> = entries.iter().map(|e| e.reference).collect();
-                references.sort_unstable();
-                references.dedup();
-                references
-            }
-        };
-        let own = base.file_id & RECORD_NUMBER_MASK;
-        let mut extensions = Vec::new();
-        for reference in references {
-            let number = reference & RECORD_NUMBER_MASK;
-            if number == own {
-                continue;
-            }
-            if let Some(Fetched::Record(record)) = self.fetch(number)?
-                && record.base_id == Some(base.file_id)
-            {
-                extensions.push(record);
-            }
-        }
-        Ok(extensions)
+/// The records as the file system hands them out.
+struct Live<'a>(&'a VolumeChanges<'a>);
+
+impl Reread for Live<'_> {
+    fn reread(&mut self, number: u64) -> Result<Slot, ScanError> {
+        self.0.fetch(number)
     }
 }
 
-enum Fetched {
-    Record(ParsedRecord),
-    Damaged,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keeps what the records of one file describe.
-impl Sink for Vec<OwnedRecord> {
-    fn add(&mut self, record: &Record<'_>) {
-        self.push(OwnedRecord {
-            file_id: record.file_id,
-            links: record
-                .links
-                .iter()
-                .map(|link| OwnedLink {
-                    parent_id: link.parent_id,
-                    name: link.name.to_vec(),
-                })
-                .collect(),
-            logical: record.logical,
-            allocated: record.allocated,
-            modified: record.modified,
-            flags: record.flags,
-        });
+fn owned(record: ParsedRecord) -> OwnedRecord {
+    OwnedRecord {
+        file_id: record.file_id,
+        links: record.links,
+        logical: record.logical,
+        allocated: record.allocated,
+        modified: record.modified.unwrap_or(i64::MIN),
+        flags: record.flags,
     }
-}
-
-/// Leaving the file out, or with part of its sizes, would be wrong: the refresh fails instead.
-fn bad_list() -> ScanError {
-    ScanError::Io(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "an attribute list cannot be made sense of",
-    ))
 }
 
 /// A file that is there and cannot be read: the tree counts what comes without a name.
@@ -441,6 +572,27 @@ fn damaged(file_id: u64) -> OwnedRecord {
 }
 
 impl ChangeSource for VolumeChanges<'_> {
+    fn check_cancelled(&self) -> Result<(), ScanError> {
+        check(self.progress)
+    }
+
+    fn most_readers(&self) -> usize {
+        self.readers
+    }
+
+    fn aftermath(&self) -> Result<Aftermath, ScanError> {
+        // A volume that gives no record at all is failing, not damaged in places.
+        if self.records_read.load(Ordering::Relaxed) == 0
+            && let Some(code) = *lock(&self.last_failure)
+        {
+            return Err(ScanError::Io(io::Error::from_raw_os_error(code)));
+        }
+        Ok(Aftermath {
+            unsettled: std::mem::take(&mut *lock(&self.unsettled)),
+            also_read: std::mem::take(&mut *lock(&self.also_read)),
+        })
+    }
+
     fn journal(&self) -> Result<Option<JournalInfo>, ScanError> {
         self.check_cancelled()?;
         let mut answer = [0; 80];
@@ -511,33 +663,27 @@ impl ChangeSource for VolumeChanges<'_> {
     }
 
     fn read_record(&self, file_id: u64) -> Result<Option<OwnedRecord>, ScanError> {
-        let record = match self.fetch(file_id & RECORD_NUMBER_MASK)? {
-            None => return Ok(None),
-            // Its sequence number cannot be trusted either.
-            Some(Fetched::Damaged) => return Ok(Some(damaged(file_id))),
-            Some(Fetched::Record(record)) if record.file_id != file_id => return Ok(None),
-            Some(Fetched::Record(record)) => record,
-        };
-        // The records are put together by the code of the full scan.
-        let mut collector = Collector::new(Vec::new());
-        if let Some(base_id) = record.base_id {
-            // A part of another file has no entry of its own, unless that file is not there to
-            // take it.
-            if let Some(Fetched::Record(base)) = self.fetch(base_id & RECORD_NUMBER_MASK)?
-                && base.file_id == base_id
-                && base.base_id.is_none()
-                && base.attribute_list.is_some()
-            {
-                return Ok(None);
-            }
-        } else if let Some(list) = &record.attribute_list {
-            for extension in self.extensions(&record, list)? {
-                collector.add(extension);
+        let mut again = Again::new(
+            self.source,
+            self.geometry,
+            Box::new(Live(self)),
+            &self.failures,
+            self.progress,
+        );
+        let mut last = (None, false);
+        for pause in ATTEMPTS {
+            pause_for(pause, self.progress)?;
+            match self.look(&mut again, file_id)? {
+                Look::Settled(record) => return Ok(record),
+                Look::Unsettled(record, keep_entry) => last = (record, keep_entry),
             }
         }
-        collector.add(record);
-        let (files, _) = collector.finish();
-        Ok(files.into_iter().find(|file| file.file_id == file_id))
+        let (record, keep_entry) = last;
+        lock(&self.unsettled).push(Unsettled {
+            file_id,
+            keep_entry,
+        });
+        Ok(record)
     }
 }
 
@@ -658,11 +804,13 @@ mod tests {
 
     #[test]
     fn the_readers_follow_the_batch_and_the_processors() {
-        assert_eq!(reader_threads(0, 8), 1);
-        assert_eq!(reader_threads(100, 8), 1);
-        assert_eq!(reader_threads(700, 8), 10);
-        assert_eq!(reader_threads(200_000, 8), 32);
-        assert_eq!(reader_threads(200_000, 2), 8);
+        assert_eq!(reader_threads(0, 8, MOST_READERS), 1);
+        assert_eq!(reader_threads(100, 8, MOST_READERS), 1);
+        assert_eq!(reader_threads(700, 8, MOST_READERS), 10);
+        assert_eq!(reader_threads(200_000, 8, MOST_READERS), 32);
+        assert_eq!(reader_threads(200_000, 2, MOST_READERS), 8);
+        // A disk that seeks is given no more reads at a time than a scan gives it.
+        assert_eq!(reader_threads(200_000, 8, 2), 2);
     }
 
     #[test]

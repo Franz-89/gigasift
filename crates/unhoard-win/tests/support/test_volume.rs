@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use unhoard_core::scan::{Progress, ScanOutcome, Scanner};
@@ -25,6 +26,8 @@ pub const VOLUME_ID: u64 = 0x1234_5678_9ABC_DEF0;
 /// Three stretches of 64 records, not in the order they have on the disk.
 pub const TABLE: [(u64, u64); 3] = [(4, 16), (900, 16), (300, 16)];
 pub const RECORDS: u64 = 192;
+/// What Windows answers for a damaged sector.
+pub const CRC: i32 = 23;
 
 pub type Hook = Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
 
@@ -34,6 +37,14 @@ pub struct Disk {
     pub journal: Option<Cursor>,
     /// Told the offset of every read before it is done.
     pub hook: Hook,
+    /// Told when the journal and the id of the volume are asked for.
+    pub query_hook: Box<dyn Fn(&'static str) + Send + Sync>,
+    /// Bytes that cannot be read, and the error they give.
+    pub bad: Vec<(Range<u64>, i32)>,
+    /// What the first reads of a place find there instead of `bytes`, and how many of them, as
+    /// if it changed during the scan.
+    pub before: Mutex<Vec<(u64, Vec<u8>, usize)>>,
+    pub failed_reads: AtomicUsize,
     /// "journal" and "read", in the order they were asked for.
     pub asked: Mutex<Vec<&'static str>>,
     pub cancels: AtomicU64,
@@ -60,6 +71,15 @@ pub struct Disk {
     pub journal_answer: Option<Vec<u8>>,
     /// (record, bytes handed back, record length stated) of a reply that is not right.
     pub reply: Option<(u64, usize, u32)>,
+    /// Records whose read fails, each with the code of the system.
+    pub bad_records: Vec<(u64, i32)>,
+    /// What every read of a single record fails with.
+    pub all_records_fail: Option<i32>,
+    /// What the first reads of a record find there, and how many of them, as if it changed
+    /// while the volume is read.
+    pub early_records: Mutex<Vec<(u64, Vec<u8>, usize)>>,
+    /// Told the number of every record that is asked for.
+    pub record_hook: Hook,
     record_len: usize,
     cluster: u64,
     runs: Vec<(u64, u64)>,
@@ -96,16 +116,7 @@ impl Disk {
             .find(|n| self.bytes[bitmap + (n / 8) as usize] >> (n % 8) & 1 != 0)
             .expect("a record in use");
         let at = self.record_offset(number);
-        let mut record = self.bytes[at..at + self.record_len].to_vec();
-        if record.starts_with(b"FILE") {
-            let usa = usize::from(u16::from_le_bytes([record[4], record[5]]));
-            for block in 1..=self.record_len / 512 {
-                let saved = usa + 2 * block;
-                if block * 512 - 2 < record.len() && saved + 2 <= record.len() {
-                    record.copy_within(saved..saved + 2, block * 512 - 2);
-                }
-            }
-        }
+        let record = restored(&self.bytes[at..at + self.record_len]);
         output[..8].copy_from_slice(&number.to_le_bytes());
         output[8..12].copy_from_slice(&(self.record_len as u32).to_le_bytes());
         output[12..12 + self.record_len].copy_from_slice(&record);
@@ -119,19 +130,36 @@ impl BlockSource for Disk {
         assert_eq!(buf.len() % 512, 0, "unaligned length");
         self.asked.lock().unwrap().push("read");
         (self.hook)(offset)?;
+        let end = offset + buf.len() as u64;
+        if let Some((_, code)) = self
+            .bad
+            .iter()
+            .find(|(bad, _)| bad.start < end && offset < bad.end)
+        {
+            self.failed_reads.fetch_add(1, Ordering::Relaxed);
+            return Err(io::Error::from_raw_os_error(*code));
+        }
         let start = offset as usize;
         buf.copy_from_slice(&self.bytes[start..start + buf.len()]);
+        for (at, bytes, times) in self.before.lock().unwrap().iter_mut() {
+            if *times > 0 && offset <= *at && *at + bytes.len() as u64 <= end {
+                *times -= 1;
+                buf[(*at - offset) as usize..][..bytes.len()].copy_from_slice(bytes);
+            }
+        }
         Ok(())
     }
 }
 
 impl VolumeReader for Disk {
     fn volume_id(&self) -> u64 {
+        (self.query_hook)("volume id");
         VOLUME_ID
     }
 
     fn journal_position(&self) -> Option<Cursor> {
         self.asked.lock().unwrap().push("journal");
+        (self.query_hook)("journal");
         self.journal
     }
 
@@ -146,10 +174,24 @@ impl VolumeReader for Disk {
             let asked = number(0);
             self.record_reads.lock().unwrap().push(asked);
             self.asked.lock().unwrap().push("record");
+            (self.record_hook)(asked)?;
+            let code = self.bad_records.iter().find(|bad| bad.0 == asked);
+            if let Some(code) = code.map(|bad| bad.1).or(self.all_records_fail) {
+                return Err(io::Error::from_raw_os_error(code));
+            }
             if self.broken_record == Some(asked) {
                 return Err(io::Error::other("unreadable"));
             }
-            let written = self.file_record(asked, output);
+            let mut written = self.file_record(asked, output);
+            for (number, bytes, times) in self.early_records.lock().unwrap().iter_mut() {
+                if *number == asked && *times > 0 {
+                    *times -= 1;
+                    output[..8].copy_from_slice(&asked.to_le_bytes());
+                    output[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    output[12..12 + bytes.len()].copy_from_slice(&restored(bytes));
+                    written = 12 + bytes.len();
+                }
+            }
             if let Some((record, written, stated)) = self.reply
                 && record == asked
             {
@@ -215,6 +257,21 @@ impl VolumeReader for Disk {
     }
 }
 
+/// A record with the bytes its update sequence had replaced back in place.
+fn restored(on_disk: &[u8]) -> Vec<u8> {
+    let mut record = on_disk.to_vec();
+    if record.starts_with(b"FILE") {
+        let usa = usize::from(u16::from_le_bytes([record[4], record[5]]));
+        for block in 1..=record.len() / 512 {
+            let saved = usa + 2 * block;
+            if saved + 2 <= record.len() {
+                record.copy_within(saved..saved + 2, block * 512 - 2);
+            }
+        }
+    }
+    record
+}
+
 pub struct TestVolume {
     pub disk: Disk,
     pub geometry: Geometry,
@@ -262,6 +319,14 @@ impl TestVolume {
                 stuck_at: None,
                 journal_answer: None,
                 reply: None,
+                bad_records: Vec::new(),
+                all_records_fail: None,
+                early_records: Mutex::default(),
+                query_hook: Box::new(|_| ()),
+                bad: Vec::new(),
+                before: Mutex::default(),
+                failed_reads: AtomicUsize::new(0),
+                record_hook: Box::new(|_| Ok(())),
                 record_len: record,
                 cluster,
                 runs: runs.to_vec(),
@@ -327,6 +392,19 @@ impl TestVolume {
         }
     }
 
+    /// Has the first `times` reads of a record find `bytes` in its place.
+    pub fn put_before(&mut self, number: u64, bytes: Vec<u8>, times: usize) {
+        let at = self.offset(number * bytes.len() as u64);
+        self.disk.before.get_mut().unwrap().push((at, bytes, times));
+    }
+
+    /// Damages one sector of a record.
+    pub fn damage(&mut self, number: u64, sector: u64) {
+        let record = u64::from(self.geometry.bytes_per_record);
+        let at = self.offset(number * record + sector * 512);
+        self.disk.bad.push((at..at + 512, CRC));
+    }
+
     /// Where a byte of the table is on the disk.
     pub fn offset(&self, stream: u64) -> u64 {
         let cluster = u64::from(self.geometry.bytes_per_cluster);
@@ -356,6 +434,18 @@ impl TestVolume {
     }
 }
 
+pub fn named_list_entry(kind: u32, name: &str, reference: u64) -> Vec<u8> {
+    let name = utf16(name);
+    let mut entry = list_entry(kind, 0, reference);
+    entry[6] = name.len() as u8;
+    entry.truncate(0x1A);
+    entry.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));
+    entry.resize(entry.len().next_multiple_of(8), 0);
+    let length = entry.len() as u16;
+    put16(&mut entry, 4, length);
+    entry
+}
+
 pub fn list_entry(kind: u32, start_vcn: u64, reference: u64) -> Vec<u8> {
     let mut entry = vec![0; 0x20];
     put32(&mut entry, 0, kind);
@@ -375,6 +465,7 @@ pub fn put_spread_file(volume: &mut TestVolume, base: u64, extensions: [u64; 2])
         list_entry(FILE_NAME, 0, own),
         list_entry(FILE_NAME, 0, reference(names, 2)),
         list_entry(DATA, 0, reference(sizes, 4)),
+        named_list_entry(DATA, "extra", reference(names, 2)),
     ]
     .concat();
     volume.put(
