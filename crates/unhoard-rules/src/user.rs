@@ -114,16 +114,19 @@ pub(crate) fn large_files(run: &mut Run<'_>) {
         .into_iter()
         .map(|n| run.span(n))
         .collect();
-    // Disjoint, so the one that may hold a position is the last to start before.
     internals.sort_unstable_by_key(|span| span.start);
-    let internal = |at: u32| {
-        let after = internals.partition_point(|span| span.start <= at);
-        internals[..after].last().is_some_and(|span| at < span.end)
+    let mut held = run.held.clone();
+    held.sort_unstable_by_key(|span| span.start);
+    // Disjoint within each list.
+    let inside = |spans: &[Range<u32>], at: u32| {
+        let after = spans.partition_point(|span| span.start <= at);
+        spans[..after].last().is_some_and(|span| at < span.end)
     };
     for node in run.nodes() {
         if run.tree.flags(node).contains(Flags::DIRECTORY)
             || !run.is_users_own(node)
-            || internal(run.span(node).start)
+            || inside(&internals, run.span(node).start)
+            || inside(&held, run.span(node).start)
             || !run.older_than(node, thresholds.large_file_days)
         {
             continue;

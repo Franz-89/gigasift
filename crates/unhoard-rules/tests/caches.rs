@@ -315,3 +315,35 @@ fn a_folder_named_like_a_thumbnail_cache_is_not_one() {
     scene.running = None;
     assert_eq!(scene.suggest(), Default::default());
 }
+
+#[test]
+fn a_file_named_like_a_cache_folder_is_not_one() {
+    let scene = scene(
+        &[
+            "Local/Google/Chrome/User Data/Default/Cache",
+            "Local/D3DSCache",
+            "Roaming/discord/Cache",
+            "Local/pip/Cache",
+        ],
+        0,
+    );
+    assert_eq!(scene.suggest(), Default::default());
+}
+
+#[test]
+fn a_cache_not_read_completely_is_not_proposed() {
+    let mut scene = scene(
+        &[
+            "Local/D3DSCache/locked/f",
+            "Local/NVIDIA/DXCache/f",
+            "Roaming/discord/Cache/locked/f",
+        ],
+        0,
+    );
+    scene.unreadable = vec![
+        scene.node("Local/D3DSCache/locked"),
+        scene.node("Local/NVIDIA/DXCache"),
+        scene.node("Roaming/discord/Cache/locked"),
+    ];
+    assert_eq!(scene.suggest(), Default::default());
+}

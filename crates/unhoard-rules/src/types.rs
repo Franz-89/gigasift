@@ -48,6 +48,11 @@ pub struct Thresholds {
     pub virtual_disk_bytes: u64,
     /// A project still for longer than this is no longer being worked on.
     pub project_still_days: u32,
+    /// A folder is worth zipping when still for longer than this, this large,
+    /// and shrinking by at least this share.
+    pub still_folder_days: u32,
+    pub still_folder_bytes: u64,
+    pub zip_saving_percent: u32,
 }
 
 impl Default for Thresholds {
@@ -63,6 +68,9 @@ impl Default for Thresholds {
             large_file_days: 365,
             virtual_disk_bytes: 1 << 30,
             project_still_days: 30,
+            still_folder_days: 365,
+            still_folder_bytes: 100 << 20,
+            zip_saving_percent: 30,
         }
     }
 }
@@ -93,19 +101,37 @@ pub enum PlaceKind {
 
 /// What only the disk can tell. The caller answers and calls
 /// [`suggest`](crate::suggest) again; without an answer the rule stays silent.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// A rule that needs another reading of the disk, such as how far a program
+/// would shrink if compressed in place, adds its variant here and in
+/// [`Answer`].
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Question {
     /// Whether the file, or anything in the folder, is open. A yes also rules
     /// out every folder that holds it.
     InUse(NodeId),
     /// Whether Git tracks anything in the folder.
     Versioned(NodeId),
+    /// How large an archive of the folder would be, without the folders in
+    /// `without`. At most 200 are open at a time, the largest folders.
+    ZipSaving {
+        folder: NodeId,
+        without: Vec<NodeId>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
     InUse(NodeId, bool),
     Versioned(NodeId, bool),
+    /// The expected size of the archive asked about. To be given again only
+    /// while the question's `without` stays the same.
+    ZipSaving {
+        folder: NodeId,
+        archive_bytes: u64,
+    },
+    /// No archive can be made of the folder, whatever it would save.
+    ZipRefused(NodeId),
 }
 
 /// The bytes of [`Level::Info`] suggestions are not space that can be freed
@@ -124,14 +150,22 @@ pub struct Suggestion {
     /// No node is below another one, here or in another suggestion. In the order
     /// of the tree; [`RuleId::LargeFiles`] has the largest first.
     pub nodes: Vec<NodeId>,
-    /// Allocated bytes freed, not counted by an earlier suggestion.
+    /// Allocated bytes freed, not counted by another suggestion. For a zip,
+    /// what the archive saves.
     pub bytes: u64,
+    /// Folders inside the nodes that must be removed first; [`bytes`](Self::bytes)
+    /// does not include them, their own suggestions do. Empty but for a zip.
+    pub after: Vec<NodeId>,
     pub evidence: Evidence,
     /// Deleting also deletes from a cloud service.
     pub synced: bool,
 }
 
 /// In the order suggestions are listed.
+///
+/// A new rule adds its variant where it should be listed and its entry in the
+/// rule table, whose order says which rule gets space two of them want. Rules on
+/// installed programs take their list from [`Facts`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum RuleId {
     TempFiles,
@@ -148,6 +182,8 @@ pub enum RuleId {
     Regenerable,
     /// Downloaded again by a package manager.
     PackageCache,
+    /// Zip what has not changed in a year.
+    StillFolders,
     LargeFiles,
     /// Page and swap files.
     VirtualMemory,
@@ -169,9 +205,13 @@ pub enum Level {
     Info,
 }
 
+/// What the caller does with the nodes. A rule that asks for something else,
+/// such as uninstalling a program or compressing it where it is, adds it here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Delete,
+    /// Put each node in an archive and remove it, after [`Suggestion::after`].
+    Zip,
     /// Empty it through the system; the folder stays. It cannot be undone.
     EmptyRecycleBin,
     /// The user decides what to do with each node.

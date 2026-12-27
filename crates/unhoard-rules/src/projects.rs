@@ -47,6 +47,9 @@ struct Kind {
     lock: Lock,
     /// Installed programs ship folders of this kind that nothing rebuilds.
     shipped: bool,
+    /// The user's own data is often found inside, such as a development
+    /// database: it is never removed as a step towards something else.
+    holds_data: bool,
 }
 
 const fn kind(
@@ -64,6 +67,7 @@ const fn kind(
         proof,
         lock,
         shipped: false,
+        holds_data: false,
     }
 }
 
@@ -114,16 +118,23 @@ const KINDS: &[Kind] = &[
     ),
     kind(".NET", "obj", DOTNET, Proof::Holds(DOTNET_OBJ), DOTNET_LOCK),
     // Never certain: development databases are often kept in `bin\Debug`.
-    kind(".NET", "bin", DOTNET, Proof::DotNetOutput, Lock::Never),
+    Kind {
+        holds_data: true,
+        ..kind(".NET", "bin", DOTNET, Proof::DotNetOutput, Lock::Never)
+    },
     // Compiling again downloads the dependencies, and Maven cannot pin them all:
-    // never certain that the same output comes back.
-    kind(
-        "Java",
-        "target",
-        "pom.xml",
-        Proof::Holds("classes|maven-status"),
-        Lock::Never,
-    ),
+    // never certain that the same output comes back. Embedded databases are
+    // often created there.
+    Kind {
+        holds_data: true,
+        ..kind(
+            "Java",
+            "target",
+            "pom.xml",
+            Proof::Holds("classes|maven-status"),
+            Lock::Never,
+        )
+    },
     kind(
         "Java",
         "build",
@@ -338,6 +349,11 @@ pub(crate) fn regenerable(run: &mut Run<'_>) {
     let unreadable: HashSet<NodeId> = run.facts.unreadable.iter().copied().collect();
     let walk = walk(run.tree, &unreadable);
     let days = run.facts.thresholds.project_still_days;
+    run.regenerable = walk
+        .found
+        .iter()
+        .map(|f| (f.node, f.kind.holds_data))
+        .collect();
     for found in &walk.found {
         let node = found.node;
         if !run.may_be_a_project(node, found.kind.shipped) {

@@ -13,7 +13,7 @@ use crate::types::PlaceKind::{
     self, LocalData, Profile, Programs, RoamingData, SharedData, Temp, Windows,
 };
 use crate::types::{Action, Level, RuleId, Thresholds};
-use crate::{projects, system, user};
+use crate::{projects, still, system, user};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Entry {
@@ -25,7 +25,6 @@ pub(crate) enum Entry {
 /// What the last component of a path may be.
 #[derive(Clone, Copy)]
 enum Only {
-    Any,
     Files,
     Folders,
 }
@@ -62,7 +61,7 @@ const fn row(rule: RuleId, place: PlaceKind, paths: &'static [&'static str]) -> 
         min_age: None,
         place,
         paths,
-        only: Only::Any,
+        only: Only::Folders,
     }
 }
 
@@ -337,6 +336,8 @@ pub(crate) const TABLE: &[Entry] = &[
     Entry::Custom(user::recycle_bin),
     // After the downloads: an old one is better removed whole.
     Entry::Custom(projects::regenerable),
+    // A zip keeps the data, so it goes before picking single files.
+    Entry::Custom(still::still_folders),
     // Last: it takes whatever no other rule has a better word for.
     Entry::Custom(user::large_files),
 ];
@@ -362,6 +363,10 @@ fn apply_row(row: &Row, run: &mut Run<'_>) {
                 Only::Files if folder => continue,
                 Only::Folders if !folder => continue,
                 _ => {}
+            }
+            // What was not read may not be a cache at all.
+            if run.partly_unread(node) {
+                continue;
             }
             let min_age = row.min_age.map(|days| days(&run.facts.thresholds));
             if min_age.is_some_and(|days| !run.older_than(node, days)) {
