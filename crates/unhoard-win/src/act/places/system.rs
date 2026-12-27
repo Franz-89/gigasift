@@ -41,7 +41,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
-use super::{Pc, Source};
+use super::{Mount, Pc, Source};
 use crate::reparse::is_link;
 use crate::store::Store;
 use crate::volume::volume_of;
@@ -80,7 +80,7 @@ pub(super) fn resolve(path: &Path, local_only: bool) -> Walked {
 fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
     let unknown = Looked::Blocked { above: None };
     let Some(mut path) = normal(path) else {
-        return Looked::Absent;
+        return unknown;
     };
     'link: for _ in 0..=MOST_LINKS {
         if local_only && is_remote(&path) {
@@ -216,7 +216,7 @@ fn substituted(path: &Path) -> Option<PathBuf> {
 
 pub(super) struct Entry {
     /// As the disk spells it.
-    name: OsString,
+    pub name: OsString,
     pub attributes: u32,
     /// Stands for another path: not a placeholder of a file in the cloud.
     pub link: bool,
@@ -408,12 +408,15 @@ pub(super) fn is_remote(path: &Path) -> bool {
 }
 
 /// A path as programs write them in the registry: perhaps quoted, with
-/// environment variables, forward slashes or separators at the end. `None` if it
-/// does not name one place wherever it is read from.
-pub(super) fn cleaned(raw: &OsStr) -> Option<PathBuf> {
+/// environment variables, forward slashes or separators at the end. `Ok(None)`
+/// if it is empty or cannot be a path of this PC, and an error if it may be one
+/// that cannot be told from here.
+pub(super) fn cleaned(raw: &OsStr) -> Result<Option<PathBuf>, ()> {
     let mut units: Vec<u16> = raw.encode_wide().take_while(|&unit| unit != 0).collect();
     let space = |unit: &u16| *unit == u16::from(b' ') || *unit == u16::from(b'\t');
-    let start = units.iter().position(|unit| !space(unit))?;
+    let Some(start) = units.iter().position(|unit| !space(unit)) else {
+        return Ok(None);
+    };
     units.drain(..start);
     let quote = u16::from(b'"');
     if units.first() == Some(&quote) {
@@ -424,22 +427,33 @@ pub(super) fn cleaned(raw: &OsStr) -> Option<PathBuf> {
     while units.last().is_some_and(space) {
         units.pop();
     }
-    let mut units = expanded(&units)?;
+    if units.is_empty() {
+        return Ok(None);
+    }
+    let mut units = expanded(&units).ok_or(())?;
     for unit in &mut units {
         if *unit == u16::from(b'/') {
             *unit = u16::from(b'\\');
         }
     }
     let path = PathBuf::from(OsString::from_wide(&units));
-    let prefix = match path.components().next() {
-        Some(Component::Prefix(prefix)) => prefix.kind(),
-        _ => return None,
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        // From the root of the current drive, or after a variable that is not
+        // set, it is somewhere; otherwise it is no path at all.
+        let somewhere = path.has_root() || units.first() == Some(&u16::from(b'%'));
+        return if somewhere { Err(()) } else { Ok(None) };
     };
-    // Not relative to a drive, and not a device.
-    if !path.has_root() || matches!(prefix, Prefix::DeviceNS(_) | Prefix::Verbatim(_)) {
-        return None;
+    // Not relative to a drive, and of the devices only the volumes.
+    let named = match prefix.kind() {
+        Prefix::DeviceNS(_) => false,
+        Prefix::Verbatim(name) => name.as_encoded_bytes().starts_with(b"Volume{"),
+        _ => true,
+    };
+    if !named || !path.has_root() {
+        return Err(());
     }
-    Some(std::path::absolute(&path).ok()?.components().collect())
+    let whole = std::path::absolute(&path).map_err(|_| ())?;
+    Ok(Some(whole.components().collect()))
 }
 
 fn expanded(units: &[u16]) -> Option<Vec<u16>> {
@@ -462,6 +476,20 @@ fn expanded(units: &[u16]) -> Option<Vec<u16>> {
     }
 }
 
+/// Where the volumes are mounted whose own folders count.
+pub(super) fn mounts(hops: &[PathBuf], windows: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let (links, folder) = hops.split_at(hops.len().saturating_sub(1));
+    let paths = links.iter().map(PathBuf::as_path).chain([windows]);
+    for path in paths.chain(folder.iter().map(PathBuf::as_path)) {
+        let root = path.ancestors().last().unwrap_or(path).to_path_buf();
+        if !found.contains(&root) {
+            found.push(root);
+        }
+    }
+    found
+}
+
 /// This PC.
 pub(super) struct Windows;
 
@@ -473,7 +501,7 @@ const ONEDRIVE: &str = r"SOFTWARE\Microsoft\OneDrive\Accounts";
 const ONEDRIVE_MOUNTS: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
 
 impl Source for Windows {
-    fn pc(&self, root: &Path) -> io::Result<Pc> {
+    fn pc(&self, hops: &[PathBuf]) -> io::Result<Pc> {
         let KnownFolders {
             windows,
             profile,
@@ -491,17 +519,20 @@ impl Source for Windows {
         let mut synced = sync_roots()?;
         synced.extend(known_folder(&FOLDERID_SkyDrive)?.map(PathBuf::into_os_string));
 
-        // `root` is a real position, so it starts at its volume.
-        let mount = root.ancestors().last().unwrap_or(root).to_path_buf();
-        let volume = volume_of(root).map_err(io::Error::other)?;
-        // Drives of cloud services that register no synced folder.
-        let cloud_volume =
-            volume.label.starts_with("Google Drive") || volume.file_system.starts_with("FUSE");
+        let volumes = mounts(hops, &windows)
+            .into_iter()
+            .map(|root| {
+                let volume = volume_of(&root).map_err(io::Error::other)?;
+                // Drives of cloud services that register no synced folder.
+                let cloud = volume.label.starts_with("Google Drive")
+                    || volume.file_system.starts_with("FUSE");
+                Ok(Mount { root, cloud })
+            })
+            .collect::<io::Result<_>>()?;
 
         Ok(Pc {
             windows,
-            volume_root: mount,
-            cloud_volume,
+            volumes,
             program_files,
             folders,
             profile,
@@ -653,7 +684,8 @@ impl Key {
         Ok(names)
     }
 
-    /// A value that is text; `None` if there is none.
+    /// A value that is text; `None` if there is none, and `InvalidData` if it is
+    /// of another type.
     fn text(&self, name: &OsStr) -> io::Result<Option<OsString>> {
         let name = wide(name);
         let mut data = vec![0u16; 512];
@@ -674,11 +706,8 @@ impl Key {
             };
             match code {
                 ERROR_SUCCESS => {
-                    let text = kind == REG_SZ || kind == REG_EXPAND_SZ;
-                    let units = &data[..size as usize / 2];
-                    let end = units.iter().position(|&unit| unit == 0);
-                    let units = &units[..end.unwrap_or(units.len())];
-                    return Ok(text.then(|| OsString::from_wide(units)));
+                    return value_text(kind, &data[..size as usize / 2])
+                        .map_err(|()| io::ErrorKind::InvalidData.into());
                 }
                 ERROR_FILE_NOT_FOUND => return Ok(None),
                 ERROR_MORE_DATA => data.resize(size as usize / 2 + 1, 0),
@@ -717,6 +746,16 @@ impl Key {
     }
 }
 
+/// The text of a value of the registry.
+pub(super) fn value_text(kind: u32, data: &[u16]) -> Result<Option<OsString>, ()> {
+    if kind != REG_SZ && kind != REG_EXPAND_SZ {
+        return if data.is_empty() { Ok(None) } else { Err(()) };
+    }
+    let end = data.iter().position(|&unit| unit == 0);
+    let data = &data[..end.unwrap_or(data.len())];
+    Ok(Some(OsString::from_wide(data)))
+}
+
 /// Each key below `path`, if it is there.
 fn each_subkey(
     hive: HKEY,
@@ -741,7 +780,11 @@ fn install_locations() -> io::Result<Vec<OsString>> {
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
             each_subkey(hive, UNINSTALL, view, |program| {
-                found.extend(program.text("InstallLocation".as_ref())?);
+                match program.text("InstallLocation".as_ref()) {
+                    // One program that wrote it wrong must not stop the others.
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                    folder => found.extend(folder?),
+                }
                 Ok(())
             })?;
         }
