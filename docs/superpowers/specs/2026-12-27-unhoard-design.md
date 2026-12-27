@@ -27,7 +27,7 @@ Destinatari: chiunque usi un PC, per qualsiasi scopo: casa, ufficio, gioco, graf
 
 ## 3. Cosa non fa
 
-**Fuori dalla prima versione:** app Mac (progetto successivo, sezione 12), duplicati, "cosa è cresciuto dall'ultima volta", lingue oltre a italiano e inglese, pulizia pianificata, dischi di rete ottimizzati.
+**Fuori dalla prima versione:** app Mac (progetto successivo, sezione 12), "cosa è cresciuto dall'ultima volta", lingue oltre a italiano e inglese, pulizia pianificata, dischi di rete ottimizzati.
 
 **Da fare prima della pubblicazione, dopo la prima versione completa:** installer, aggiornamenti, firma digitale, pagina del progetto. Fino ad allora il programma è un solo eseguibile senza installazione.
 
@@ -179,6 +179,21 @@ Le soglie sono valori iniziali, modificabili nelle impostazioni.
 - Lo stesso spazio non è mai contato due volte. In un progetto fermo si propone prima di togliere i file rigenerabili e poi lo zip di ciò che resta.
 - `Ignora sempre` esclude un elemento o una cartella dai suggerimenti futuri.
 
+### File duplicati
+
+Richiesti dall'utente, che ha escluso i file di sistema. **[Utente]** I dettagli sono proposte.
+
+- **Avvio:** solo su richiesta, perché bisogna leggere il contenuto dei file. Si può limitare a una cartella, annullare e riprendere.
+- **Dove cerca:** nei file personali. Esclusi Windows, cartelle dei programmi e dei giochi, dati delle app, file nascosti o di sistema, cartelle rigenerabili e `.git`, cartelle di altri utenti. Lì le copie identiche sono normali e toglierle romperebbe qualcosa.
+- **File nel cloud:** quelli non presenti sul disco sono esclusi, perché leggerli li scaricherebbe.
+- **Come li riconosce:** stessa dimensione, poi stesso inizio e stessa fine, infine stesso contenuto completo tramite impronta a 256 bit. Nome e data non contano. I nomi aggiuntivi dello stesso file non sono duplicati, perché non occupano spazio.
+- **Soglia:** da 1 MB in su, modificabile.
+- **Cartelle identiche:** se due cartelle hanno lo stesso contenuto, compaiono come un solo gruppo invece di migliaia di file.
+- **Dischi diversi:** il confronto resta nello stesso volume. Tra dischi diversi si attiva a scelta, con l'avviso che potrebbe trattarsi di un backup voluto.
+- **Scelta:** livello "Da valutare", nulla è preselezionato. `Seleziona le copie` propone quale tenere, preferendo quella fuori da Download, Desktop e cartelle temporanee e poi la più vecchia, e ne spiega il motivo.
+- **Protezione:** almeno una copia per gruppo resta sempre; non si possono selezionare tutte. Subito prima di eliminare si verifica di nuovo che la copia da tenere esista e sia identica.
+- **Impronte:** si conservano in locale e si ricalcolano solo per i file cambiati.
+
 ## 10. Programmi da disinstallare
 
 Richiesto dall'utente. **[Utente]** I dettagli sono proposte.
@@ -197,7 +212,7 @@ Moderna come quella di RustTaskManager **[Utente]**: stessi colori, metriche, ve
 
 ```
 +--------------------------------------------------------------------------+
-| [C: v]  ( Cartelle | Mappa | Suggerimenti | Programmi )   [Cerca]  [...] |
+| [C: v]  (Cartelle|Mappa|Suggerimenti|Duplicati|Programmi) [Cerca] [...] |
 +--------------------------------------------------------------------------+
 | Nome                         Dimensione    %      File      Modificato   |
 | [ ] v Games                     164 GB   ####       ...     12/12/2026   |
@@ -212,6 +227,7 @@ Moderna come quella di RustTaskManager **[Utente]**: stessi colori, metriche, ve
 - **Cartelle:** albero ordinabile, con percentuale rispetto alla cartella superiore. Menu contestuale: apri in Esplora file, copia percorso, elimina, zip, comprimi sul posto, ignora.
 - **Mappa:** rettangoli proporzionali allo spazio, colorati per tipo di file; clic per selezionare, doppio clic per entrare. La selezione è la stessa di Cartelle.
 - **Suggerimenti:** gruppi per livello, con motivo, spazio e casella.
+- **Duplicati:** gruppi ordinati per spazio recuperabile, con percorsi, date e anteprima per le immagini.
 - **Programmi:** tabella con dimensione, ultimo uso, data di installazione e `Disinstalla`. Qui non si usano le caselle: si procede uno alla volta.
 - La selezione è unica tra le viste, tranne Programmi. Selezionare una cartella include il contenuto, contato una volta sola.
 - Durante la prima scansione si vede l'avanzamento; le viste si riempiono alla fine.
@@ -230,6 +246,7 @@ Differenze note, da approfondire allora: non esiste un indice equivalente all'MF
 - **Ambienti:** NTFS, exFAT e ReFS su dischi virtuali creati nella CI, mai sul PC di qualcuno; utente senza privilegi; Windows 11 e disco meccanico a mano prima della pubblicazione.
 - **Azioni:** solo su cartelle create dai test. Mai sui dati reali dell'utente.
 - **Cestino:** elemento oltre la quota, percorso lungo, Cestino disattivato: nessuna eliminazione definitiva senza conferma.
+- **Duplicati:** stessa dimensione ma contenuto diverso, copia modificata dopo la ricerca, tentativo di eliminare tutte le copie, nomi multipli dello stesso file, segnaposto cloud mai letti.
 - **Interruzioni:** zip annullato, disco pieno, file in uso, file cambiato dopo la scansione.
 - **Prestazioni:** misure della sezione 2, ripetute a ogni versione.
 - **A mano, con l'utente:** disinstallazione di un programma vero, richiesta di elevazione, aspetto.

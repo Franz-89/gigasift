@@ -16,10 +16,11 @@ Un piano alla volta, scritto quando il precedente è concluso e archiviato in `d
 
 1. **Motore di scansione** (questo).
 2. **Suggerimenti e azioni:** regole, protezioni, Cestino, zip, registro delle operazioni.
-3. **Interfaccia Windows:** finestra, Cartelle, Mappa, Suggerimenti, revisione.
-4. **Programmi e compressione sul posto:** elenco, ultimo uso, disinstallazione, residui.
-5. **Pubblicazione:** installer, aggiornamenti, firma, pagina del progetto.
-6. **Mac:** con un proprio documento di progetto.
+3. **Duplicati:** ricerca nei file personali, scelta della copia da tenere.
+4. **Interfaccia Windows:** finestra, Cartelle, Mappa, Suggerimenti, Duplicati, revisione.
+5. **Programmi e compressione sul posto:** elenco, ultimo uso, disinstallazione, residui.
+6. **Pubblicazione:** installer, aggiornamenti, firma, pagina del progetto.
+7. **Mac:** con un proprio documento di progetto.
 
 ## Vincoli globali
 
