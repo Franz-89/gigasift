@@ -11,6 +11,7 @@ use unhoard_core::record::Flags;
 /// sector and record sizes are.
 const BLOCK: usize = 512;
 const END_OF_ATTRIBUTES: u32 = u32::MAX;
+const SMALLEST_CLUSTER: u64 = 512;
 
 const STANDARD_INFORMATION: u32 = 0x10;
 const ATTRIBUTE_LIST: u32 = 0x20;
@@ -367,24 +368,28 @@ fn repeats(
     Ok(false)
 }
 
-/// Walks a run list: it must end inside the attribute and cover exactly the
-/// clusters from `first` to `last`.
-fn check_runs(bytes: &[u8], first: u64, last: u64) -> Result<(), RecordError> {
+/// Walks the run list of a non-resident attribute: it must end inside the
+/// attribute and cover exactly the clusters that its header states.
+fn check_runs(bytes: &[u8], attribute: &[u8]) -> Result<(), RecordError> {
+    let first = u64_at(attribute, 0x10)?;
+    let last = u64_at(attribute, 0x18)?;
     let mut runs = Runs::new(bytes);
     for run in &mut runs {
         run?;
     }
     let covered = runs.covered.unsigned_abs();
-    // An empty attribute has the cluster before the first as its last one. In
-    // the first part, a last cluster of zero can also mean that none is stated.
-    let stated = last.wrapping_add(1).wrapping_sub(first);
-    let unstated = first == 0 && last == 0;
-    if covered != stated && !unstated {
-        return Err(RecordError::BadAttribute);
-    }
+    // In the first part, a last cluster of zero can mean that none is stated.
+    // The runs must still fit in the allocated size, and as the record does not
+    // tell the cluster size, the smallest one of NTFS gives the loosest count.
+    let fits = if first == 0 && last == 0 {
+        covered <= size_at(attribute, 0x28)? / SMALLEST_CLUSTER
+    } else {
+        // An empty attribute has the cluster before the first as its last one.
+        covered == last.wrapping_add(1).wrapping_sub(first)
+    };
     // The virtual cluster numbers are signed too.
     match first.checked_add(covered) {
-        Some(end) if i64::try_from(end).is_ok() => Ok(()),
+        Some(end) if fits && i64::try_from(end).is_ok() => Ok(()),
         _ => Err(RecordError::BadAttribute),
     }
 }
@@ -468,7 +473,7 @@ impl Parser {
             return Err(RecordError::BadAttribute);
         }
         let first = u64_at(attribute, 0x10)?;
-        check_runs(parts.body, first, u64_at(attribute, 0x18)?)?;
+        check_runs(parts.body, attribute)?;
         // A later part of an attribute: the sizes are in the first one.
         if first != 0 {
             return Ok(());
