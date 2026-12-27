@@ -1,10 +1,9 @@
 //! The change journal of a volume, which tells what has changed since a scan.
 
 use std::cmp::Reverse;
-use std::collections::hash_map::Entry;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -24,15 +23,13 @@ use windows_sys::Win32::System::Ioctl::{
     USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
 
-use super::assembly::Piece;
-use super::assembly::names;
-use super::assembly::starts;
+use super::assembly::{List, Piece, RECORD_NUMBER_MASK, names};
 use super::collect::{
-    Again, Failures, Now, Reread, Slot, apart, check, is_reserved_and_empty, look_closely,
+    Again, Batch, Failures, Now, Reread, Slot, check, look_closely, read_list, settle,
 };
-use super::layout::{BlockSource, Geometry};
+use super::layout::Geometry;
 use super::reader::{VolumeReader, discard, thread_failed, watch};
-use super::record::ParsedRecord;
+use super::record::{Held, ParsedRecord, Run};
 use crate::volume::{QuietErrors, scan_error};
 use crate::walk::unix_now;
 
@@ -89,16 +86,17 @@ pub trait ChangeSource: Sync {
     /// cannot tell.
     fn changed_since(&self, cursor: &Cursor) -> Result<Vec<u64>, ScanError>;
 
-    /// The file as it is now; `None` if it is gone or its record holds another one by now.
-    /// If the record cannot be read, or the records of a file do not fit together,
-    /// [`ChangeSource::aftermath`] names the file, and what comes back is only for a tree that
-    /// has nothing of it.
-    fn read_record(&self, file_id: u64) -> Result<Option<OwnedRecord>, ScanError>;
+    /// What is now in the record of a file, or of an extension of one.
+    fn read_record(&self, file_id: u64) -> Result<Found, ScanError>;
 
-    /// What reading records has turned up besides them, since the last call. An error if the
-    /// volume cannot be read at all.
-    fn aftermath(&self) -> Result<Aftermath, ScanError> {
-        Ok(Aftermath::default())
+    /// An error if no record at all could be read so far.
+    fn check_readable(&self) -> Result<(), ScanError> {
+        Ok(())
+    }
+
+    /// Needed for files of several records.
+    fn bytes_per_cluster(&self) -> u64 {
+        4096
     }
 
     /// [`ScanError::Cancelled`] if the result is no longer wanted.
@@ -112,12 +110,25 @@ pub trait ChangeSource: Sync {
     }
 }
 
-#[derive(Default)]
-pub struct Aftermath {
-    /// Files that could not be read as a whole. They are worth another look.
-    pub unsettled: Vec<u64>,
-    /// Files that have to be read too, each with the extension of it that led there.
-    pub also_read: Vec<(u64, u64)>,
+/// What is in the place of a record.
+pub struct Found(Slot);
+
+/// A file that a single record describes, or none if it is gone.
+impl From<Option<OwnedRecord>> for Found {
+    fn from(file: Option<OwnedRecord>) -> Self {
+        Self(file.map_or(Slot::Free, |file| {
+            Slot::Record(Piece::whole(ParsedRecord {
+                file_id: file.file_id,
+                base_id: None,
+                links: file.links,
+                logical: file.logical,
+                allocated: file.allocated,
+                modified: Some(file.modified),
+                flags: file.flags,
+                attribute_list: None,
+            }))
+        }))
+    }
 }
 
 /// Beyond this share of the entries, in percent, a full scan is the quicker way.
@@ -130,25 +141,34 @@ pub(crate) const MOST_READERS: usize = 32;
 const RECORDS_PER_READER: usize = 64;
 /// What the answer to `FSCTL_QUERY_USN_JOURNAL` takes at least.
 const JOURNAL_DATA_LEN: usize = 56;
-const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// Records below this number belong to the file system.
 const FIRST_USER_RECORD: u64 = 16;
 /// The folder of the file system's own files, the journal among them.
 const EXTEND_RECORD: u64 = 11;
 
-/// How long to wait before each further look at the files that did not fit together: Windows
-/// can take a moment to write down all the records it has changed.
-pub(crate) const RETRY_PAUSES: [Duration; 2] =
-    [Duration::from_millis(100), Duration::from_millis(400)];
-/// Records read again at most, over all the files of a refresh.
-pub(crate) const RECORDS_READ_AGAIN: u32 = 20_000;
+/// How often a refresh reads again what does not fit together.
+#[derive(Clone, Copy)]
+pub(crate) struct Retries {
+    /// How long to wait before each further round: Windows can take a moment to write down all
+    /// the records it has changed.
+    pub pauses: [Duration; 2],
+    /// Records read again at most, in all rounds.
+    pub records: usize,
+}
+
+pub(crate) const RETRIES: Retries = Retries {
+    pauses: [Duration::from_millis(100), Duration::from_millis(400)],
+    records: 20_000,
+};
 
 /// Brings `tree` up to date with what the journal says has changed since `meta` was made. If it
 /// cannot, or fails, `tree` and `meta` are left as they were.
 ///
-/// A file whose records do not fit together, or cannot be read, keeps what the tree has of it.
-/// If the journal named it, the position in the journal stays where it was, so that the next
-/// refresh reads it again. With too much that cannot be read a full scan is needed.
+/// Records are first only read, and settled all at once after the last read, so that a file and
+/// its extensions are always seen together. A file whose records do not fit together, or cannot
+/// be read, keeps what the tree has of it. If the journal named one of them, the position in the
+/// journal stays where it was, so that the next refresh reads it again. With too much that cannot
+/// be read a full scan is needed.
 ///
 /// A file held open for writing can keep an old size and time until it is closed: the journal
 /// does not mention it again while it grows. Only the largest files are read anyway.
@@ -157,7 +177,7 @@ pub fn refresh_tree(
     tree: &mut Tree,
     meta: &mut SnapshotMeta,
 ) -> Result<Refresh, ScanError> {
-    let gathered = gather(source, tree, meta, RETRY_PAUSES, &|| {})?;
+    let gathered = gather(source, tree, meta, RETRIES, &|| {})?;
     source.check_cancelled()?;
     Ok(commit(gathered, tree, meta))
 }
@@ -180,7 +200,7 @@ pub(crate) fn gather(
     source: &dyn ChangeSource,
     tree: &Tree,
     meta: &SnapshotMeta,
-    pauses: [Duration; 2],
+    retries: Retries,
     cancel_reads: &(dyn Fn() + Sync),
 ) -> Result<Gathered, ScanError> {
     let full = |reason| Ok(Gathered::FullScanNeeded(reason));
@@ -215,43 +235,19 @@ pub(crate) fn gather(
         return full(FullScanReason::TooManyChanges);
     }
 
-    source.check_cancelled()?;
     let mut ids = unannounced(tree);
     ids.extend_from_slice(&changed);
-    by_place(&mut ids);
-    let mut named: HashSet<u64> = changed.iter().copied().collect();
-    let read = match read_until_settled(source, ids, &mut named, pauses, cancel_reads) {
+    let (readings, doubtful) = match read_in_rounds(source, ids, retries, cancel_reads) {
         Ok(read) => read,
         Err(ScanError::Unsupported(_)) => return full(FullScanReason::TooManyChanges),
         Err(error) => return Err(error),
     };
-    let held = read
-        .unsettled
+    let named: HashSet<u64> = changed.iter().copied().collect();
+    let held = doubtful
         .iter()
-        .chain(&read.held_back)
-        .any(|id| named.contains(id));
-    let root = tree.file_id(tree.root());
-    let changes = read
-        .ids
-        .into_iter()
-        .zip(read.records)
-        .filter_map(|(file_id, record)| {
-            let known = !tree.nodes_of(file_id).is_empty();
-            if read.held_back.contains(&file_id) || known && read.unsettled.contains(&file_id) {
-                return None;
-            }
-            match record {
-                // The root keeps what it had rather than lose it to a damaged record.
-                record if file_id == root => record
-                    .filter(|record| !record.links.is_empty())
-                    .map(Change::Set),
-                Some(record) => Some(Change::Set(record)),
-                None => known.then_some(Change::Remove { file_id }),
-            }
-        })
-        .collect();
+        .any(|group| group.ids.iter().any(|id| named.contains(id)));
     Ok(Gathered::Changes {
-        changes,
+        changes: readings.changes(tree, &doubtful)?,
         cursor: (!held).then_some(next),
         taken_at,
         changed: changed.len() as u64,
@@ -278,114 +274,211 @@ pub(crate) fn commit(gathered: Gathered, tree: &mut Tree, meta: &mut SnapshotMet
     }
 }
 
-/// What has been read for a refresh.
-struct Read {
-    ids: Vec<u64>,
-    /// What each id is now, in the same order.
-    records: Vec<Option<OwnedRecord>>,
-    /// Those that stayed in doubt.
-    unsettled: HashSet<u64>,
-    /// Those that did not, but belong to one that did.
-    held_back: HashSet<u64>,
+/// The records read for a refresh. Nothing is decided while there is still something to read.
+struct Readings<'a> {
+    source: &'a dyn ChangeSource,
+    /// The round in which each record was read last, and what was there, by its number.
+    records: HashMap<u64, (u32, Slot)>,
+    /// Every file and extension that was asked for or that a record has named.
+    ids: HashSet<u64>,
+    round: u32,
 }
 
-/// Reads every file once, then those in doubt again, all of them after each pause. Files found
-/// through a file in `named` are added to it.
-///
-/// A file and its extensions settle together or not at all: a file is read after the
-/// extensions that lead to it, and one of them in doubt holds back them all.
-fn read_until_settled(
-    source: &dyn ChangeSource,
+/// A file with everything that says it is a part of it or that its list names.
+struct Group {
+    base_id: u64,
     ids: Vec<u64>,
-    named: &mut HashSet<u64>,
-    pauses: [Duration; 2],
+}
+
+/// Reads the files with these ids and whatever belongs to them, and then again, after each
+/// pause, those that are not consistent. Returns with the readings the files that never were.
+fn read_in_rounds<'a>(
+    source: &'a dyn ChangeSource,
+    mut ids: Vec<u64>,
+    retries: Retries,
     cancel_reads: &(dyn Fn() + Sync),
-) -> Result<Read, ScanError> {
-    let mut read = Read {
-        ids: Vec::with_capacity(ids.len()),
-        records: Vec::with_capacity(ids.len()),
-        unsettled: HashSet::new(),
-        held_back: HashSet::new(),
+) -> Result<(Readings<'a>, Vec<Group>), ScanError> {
+    let mut readings = Readings {
+        source,
+        records: HashMap::new(),
+        ids: HashSet::new(),
+        round: 0,
     };
-    // The file of each extension that was found to be a part of one, or could be.
-    let mut files = HashMap::new();
-    // Files to read again in this round, once their extensions have been.
-    let mut due = HashSet::new();
-    // Settled files that an extension has had read again.
-    let mut rechecked = HashSet::new();
-    let mut places = HashMap::with_capacity(ids.len());
-    let mut pauses = pauses.into_iter();
-    let mut wanted = ids;
+    let mut strays = HashSet::new();
+    let mut left = usize::MAX;
+    let mut pauses = retries.pauses.into_iter();
     loop {
-        while !wanted.is_empty() {
-            source.check_cancelled()?;
-            let records = read_records(source, &wanted, cancel_reads)?;
-            for (&id, record) in wanted.iter().zip(records) {
-                match places.entry(id) {
-                    Entry::Occupied(place) => read.records[*place.get()] = record,
-                    Entry::Vacant(place) => {
-                        place.insert(read.ids.len());
-                        read.ids.push(id);
-                        read.records.push(record);
+        readings.read_all(ids, &mut left, cancel_reads)?;
+        if readings.round == 0 {
+            source.check_readable()?;
+            left = retries.records;
+        }
+        let doubtful = readings.doubtful(&mut strays)?;
+        let pause = pauses.next().filter(|_| !doubtful.is_empty());
+        let Some(pause) = pause else {
+            return Ok((readings, doubtful));
+        };
+        wait(source, pause)?;
+        ids = doubtful.into_iter().flat_map(|group| group.ids).collect();
+        readings.round += 1;
+    }
+}
+
+impl Readings<'_> {
+    /// The record of a file or extension, if that is what is in its place.
+    fn piece(&self, id: u64) -> Option<&Piece> {
+        match self.records.get(&(id & RECORD_NUMBER_MASK)) {
+            Some((_, Slot::Record(piece))) if piece.record.file_id == id => Some(piece),
+            _ => None,
+        }
+    }
+
+    /// The round in which the record of `id` was read last.
+    fn round_of(&self, id: u64) -> Option<u32> {
+        let read = self.records.get(&(id & RECORD_NUMBER_MASK));
+        read.map(|&(round, _)| round)
+    }
+
+    /// Reads these in this round, with the file of each extension and the extensions in the list
+    /// of each file. `left` is how many records may still be read.
+    fn read_all(
+        &mut self,
+        mut pending: Vec<u64>,
+        left: &mut usize,
+        cancel_reads: &(dyn Fn() + Sync),
+    ) -> Result<(), ScanError> {
+        let mut followed = HashSet::new();
+        loop {
+            self.source.check_cancelled()?;
+            let mut unread = Vec::new();
+            while let Some(id) = pending.pop() {
+                if self.round_of(id) != Some(self.round) {
+                    unread.push(id);
+                } else if let Some(piece) = self.piece(id)
+                    && followed.insert(id)
+                {
+                    match piece.record.base_id {
+                        Some(base_id) => pending.push(base_id),
+                        None => pending.extend(listed(piece).iter().map(|held| held.reference)),
                     }
                 }
             }
-            let aftermath = source.aftermath()?;
-            read.unsettled.extend(aftermath.unsettled);
-            wanted.clear();
-            for (id, through) in aftermath.also_read {
-                files.insert(through, id);
-                if named.contains(&through) {
-                    named.insert(id);
-                }
-                let first = !places.contains_key(&id);
-                if due.remove(&id) || first || rechecked.insert(id) {
-                    wanted.push(id);
-                }
+            if unread.is_empty() {
+                return Ok(());
             }
-            if wanted.is_empty() {
-                wanted.extend(due.drain());
+            self.ids.extend(&unread);
+            pending.clone_from(&unread);
+            // By where the records are: the sequence number is above the record number in an id.
+            unread.sort_unstable_by_key(|&id| (id & RECORD_NUMBER_MASK, id));
+            unread.dedup_by_key(|id| *id & RECORD_NUMBER_MASK);
+            *left = left
+                .checked_sub(unread.len())
+                .ok_or_else(too_much_to_read)?;
+            let records = read_records(self.source, &unread, cancel_reads)?;
+            for (id, slot) in unread.into_iter().zip(records) {
+                self.records
+                    .insert(id & RECORD_NUMBER_MASK, (self.round, slot));
             }
-            by_place(&mut wanted);
-        }
-        if read.unsettled.is_empty() {
-            break;
-        }
-        let Some(pause) = pauses.next() else {
-            break;
-        };
-        wait(source, pause)?;
-        due = files
-            .iter()
-            .filter(|(extension, _)| read.unsettled.contains(extension))
-            .map(|(_, &file)| file)
-            .collect();
-        due.extend(files.values().filter(|file| read.unsettled.contains(file)));
-        wanted = read
-            .unsettled
-            .drain()
-            .filter(|id| !due.contains(id))
-            .collect();
-        if wanted.is_empty() {
-            wanted.extend(due.drain());
-        }
-        by_place(&mut wanted);
-    }
-    let in_doubt: HashSet<u64> = files
-        .iter()
-        .filter(|&(extension, file)| {
-            read.unsettled.contains(extension) || read.unsettled.contains(file)
-        })
-        .map(|(_, &file)| file)
-        .collect();
-    for (&extension, &file) in &files {
-        if in_doubt.contains(&file) {
-            let members = [extension, file].into_iter();
-            read.held_back
-                .extend(members.filter(|id| !read.unsettled.contains(id)));
         }
     }
-    Ok(read)
+
+    /// The files that are not consistent, or not readable, with what was read last of them.
+    /// `strays` are the extensions that their file did not name in an earlier round: only the
+    /// second time is it certain that it was not about to.
+    fn doubtful(&self, strays: &mut HashSet<u64>) -> Result<Vec<Group>, ScanError> {
+        let mut doubtful = Vec::new();
+        let mut spread: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for &id in &self.ids {
+            match self.records.get(&(id & RECORD_NUMBER_MASK)) {
+                Some((_, Slot::Damaged)) => doubtful.push(Group {
+                    base_id: id,
+                    ids: vec![id],
+                }),
+                Some((_, Slot::Record(piece)))
+                    if piece.record.file_id == id && !piece.is_whole() =>
+                {
+                    let base_id = piece.record.base_id.unwrap_or(id);
+                    spread.entry(base_id).or_default().push(id);
+                }
+                _ => {}
+            }
+        }
+        let progress = Progress::default();
+        let mut again = Again::known(self, self.source.bytes_per_cluster(), &progress);
+        for (base_id, mut ids) in spread {
+            let base = self.piece(base_id);
+            let list = base.map_or(&[][..], listed);
+            let broken = matches!(again.file(base_id)?, Now::Broken);
+            let round = self.round_of(base_id);
+            let mut in_doubt = broken || ids.iter().any(|&id| self.round_of(id) != round);
+            for &id in &ids {
+                if !broken && id != base_id && !names(list, id) {
+                    in_doubt |= strays.insert(id);
+                }
+            }
+            if in_doubt {
+                ids.push(base_id);
+                ids.extend(list.iter().map(|held| held.reference));
+                doubtful.push(Group { base_id, ids });
+            }
+        }
+        Ok(doubtful)
+    }
+
+    /// Settles everything that was read, but leaves the files in `doubtful` as they are in
+    /// `tree`. Those that are new come in by what is readable of them.
+    fn changes(&self, tree: &Tree, doubtful: &[Group]) -> Result<Vec<Change>, ScanError> {
+        let known = |id: u64| !tree.nodes_of(id).is_empty();
+        let mut kept = HashSet::new();
+        for group in doubtful {
+            let base = self.piece(group.base_id);
+            let readable = base.is_some_and(|base| base.record.base_id.is_none());
+            if readable && !group.ids.iter().any(|&id| known(id)) {
+                continue;
+            }
+            // A list may name what has become a part of another file.
+            kept.extend(group.ids.iter().filter(|&&id| {
+                let now = self.piece(id);
+                now.is_none_or(|now| now.record.base_id.unwrap_or(id) == group.base_id)
+            }));
+        }
+
+        let mut ids: Vec<u64> = self.ids.difference(&kept).copied().collect();
+        ids.sort_unstable_by_key(|&id| (id & RECORD_NUMBER_MASK, id));
+        let mut batch = Batch::default();
+        for piece in ids.iter().filter_map(|&id| self.piece(id)) {
+            if piece.is_whole() {
+                batch.whole.push(piece.record.clone());
+            } else {
+                batch.pieces.push(piece.clone());
+            }
+        }
+        let settled = settle(batch, self, self.source.bytes_per_cluster())?;
+        let present: HashSet<u64> = settled.iter().map(|file| file.file_id).collect();
+        ids.retain(|&id| !present.contains(&id) && known(id));
+        let gone = ids.into_iter().map(|file_id| Change::Remove { file_id });
+        Ok(gone.chain(settled.into_iter().map(Change::Set)).collect())
+    }
+}
+
+/// What has been read stays as it is. Attribute lists have been read with their records.
+impl Reread for &Readings<'_> {
+    fn record(&mut self, number: u64) -> Result<Slot, ScanError> {
+        let read = self.records.get(&number);
+        Ok(read.map_or(Slot::Damaged, |(_, slot)| slot.clone()))
+    }
+
+    fn list(&self, _runs: &[Run], _len: u64) -> Result<Option<Vec<Held>>, ScanError> {
+        Ok(None)
+    }
+}
+
+/// What the attribute list of a file says, as far as it could be read.
+fn listed(base: &Piece) -> &[Held] {
+    match &base.list {
+        Some(List::Here(listed)) => listed,
+        _ => &[],
+    }
 }
 
 fn wait(source: &dyn ChangeSource, mut pause: Duration) -> Result<(), ScanError> {
@@ -396,12 +489,6 @@ fn wait(source: &dyn ChangeSource, mut pause: Duration) -> Result<(), ScanError>
         pause -= step;
     }
     source.check_cancelled()
-}
-
-/// By where the records are: the sequence number is above the record number in an id.
-fn by_place(ids: &mut Vec<u64>) {
-    ids.sort_unstable_by_key(|&id| (id & RECORD_NUMBER_MASK, id));
-    ids.dedup();
 }
 
 /// How many changed files a tree of this size is still refreshed with.
@@ -482,7 +569,7 @@ fn read_records(
     source: &dyn ChangeSource,
     ids: &[u64],
     cancel_reads: &(dyn Fn() + Sync),
-) -> Result<Vec<Option<OwnedRecord>>, ScanError> {
+) -> Result<Vec<Slot>, ScanError> {
     let next = AtomicUsize::new(0);
     let stop = Stop::default();
     // Each thread takes the next id in turn, so that together they go along the file table.
@@ -496,7 +583,7 @@ fn read_records(
                 break;
             };
             match source.read_record(file_id) {
-                Ok(record) => records.push((at, record)),
+                Ok(Found(slot)) => records.push((at, slot)),
                 Err(error) => stop.fail(error),
             }
         }
@@ -504,7 +591,7 @@ fn read_records(
     };
     let processors = thread::available_parallelism().map_or(1, usize::from);
     let threads = reader_threads(ids.len(), processors, source.most_readers());
-    let mut records = vec![None; ids.len()];
+    let mut records = vec![Slot::Damaged; ids.len()];
     thread::scope(|scope| {
         // Each thread holds a sender, so that the channel closes when the last one ends.
         let (sender, ended) = mpsc::sync_channel::<()>(0);
@@ -528,8 +615,8 @@ fn read_records(
         for worker in workers {
             match worker.join() {
                 Ok(part) => {
-                    for (at, record) in part {
-                        records[at] = record;
+                    for (at, slot) in part {
+                        records[at] = slot;
                     }
                 }
                 Err(cause) => discard(cause),
@@ -560,23 +647,10 @@ pub(crate) struct VolumeChanges<'a> {
     /// Collecting stops once more files than this have changed.
     limit: usize,
     readers: usize,
-    /// Records read again at most, over all files, and those read again so far.
-    records_again: u32,
-    read_again: AtomicU32,
-    /// The files that have been in doubt: what is read for them now is read again.
-    in_doubt: Mutex<HashSet<u64>>,
     failures: Failures,
     records_read: AtomicUsize,
     /// The code of the last record read that failed.
     last_failure: Mutex<Option<i32>>,
-    unsettled: Mutex<Vec<u64>>,
-    also_read: Mutex<Vec<(u64, u64)>>,
-}
-
-/// What one look at a file gives: what it is, or what to make of it if it stays unsettled.
-enum Look {
-    Settled(Option<OwnedRecord>),
-    Unsettled(Option<OwnedRecord>),
 }
 
 impl<'a> VolumeChanges<'a> {
@@ -586,7 +660,6 @@ impl<'a> VolumeChanges<'a> {
         progress: &'a Progress,
         limit: usize,
         readers: usize,
-        records_again: u32,
     ) -> Self {
         Self {
             source,
@@ -594,14 +667,9 @@ impl<'a> VolumeChanges<'a> {
             progress,
             limit,
             readers,
-            records_again,
-            read_again: AtomicU32::new(0),
-            in_doubt: Mutex::default(),
             failures: Failures::default(),
             records_read: AtomicUsize::new(0),
             last_failure: Mutex::default(),
-            unsettled: Mutex::default(),
-            also_read: Mutex::default(),
         }
     }
 
@@ -642,58 +710,23 @@ impl<'a> VolumeChanges<'a> {
         ))
     }
 
-    /// The same rules as a full scan, for one file.
-    fn look(&self, again: &mut Again<'_, Live<'_>>, file_id: u64) -> Result<Look, ScanError> {
-        let piece = match again.look(file_id & RECORD_NUMBER_MASK)? {
-            Slot::Free => return Ok(Look::Settled(None)),
-            Slot::Damaged => return Ok(Look::Unsettled(None)),
-            Slot::Record(piece) if piece.record.file_id != file_id => {
-                return Ok(Look::Settled(None));
+    /// Record `number` with its attribute list, wherever that is.
+    fn look(&self, number: u64) -> Result<Slot, ScanError> {
+        let mut slot = match self.fetch(number) {
+            Err(ScanError::Io(error)) => {
+                self.failures.note(error).map_err(ScanError::Io)?;
+                Slot::Damaged
             }
-            Slot::Record(piece) => piece,
+            fetched => fetched?,
         };
-        if let Some(base_id) = piece.record.base_id {
-            let now = again.file(base_id)?;
-            let part = match &now {
-                // Whether it is a part of the file cannot be told.
-                Now::Broken => true,
-                Now::Whole(whole) => names(&whole.listed, file_id),
-                Now::Gone => false,
-            };
-            if part {
-                // The two settle together, and the file may be missing from the tree.
-                lock(&self.also_read).push((base_id, file_id));
-            }
-            return Ok(match now {
-                Now::Broken => Look::Unsettled(None),
-                now => Look::Settled(stray_part(piece, &now).map(owned)),
-            });
-        }
-        if piece.list.is_none() {
-            return Ok(Look::Settled(entry(piece.record).map(owned)));
-        }
-        Ok(match again.file(file_id)? {
-            Now::Gone => Look::Settled(None),
-            Now::Whole(whole) => Look::Settled(entry(whole.file).map(owned)),
-            Now::Broken => Look::Unsettled(entry(piece.record).map(owned)),
-        })
-    }
-}
-
-/// The records as the file system hands them out.
-struct Live<'a> {
-    changes: &'a VolumeChanges<'a>,
-    again: bool,
-}
-
-impl Reread for Live<'_> {
-    fn reread(&mut self, _source: &dyn BlockSource, number: u64) -> Result<Slot, ScanError> {
-        let changes = self.changes;
-        if self.again && changes.read_again.fetch_add(1, Ordering::Relaxed) >= changes.records_again
+        if let Slot::Record(piece) = &mut slot
+            && let Some(List::Elsewhere { runs, len }) = &piece.list
         {
-            return Err(too_much_to_read());
+            let list = read_list(self.source, self.geometry, &self.failures, runs, *len)?;
+            // Without it, the file is not consistent.
+            piece.list = list.map(List::Here).or(piece.list.take());
         }
-        self.changes.fetch(number)
+        Ok(slot)
     }
 }
 
@@ -706,45 +739,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a tree is given for the record of a whole file, if anything.
-fn entry(record: ParsedRecord) -> Option<ParsedRecord> {
-    if !record.links.is_empty() {
-        Some(record)
-    } else {
-        (!is_reserved_and_empty(&record)).then(|| apart(record))
-    }
-}
-
-/// What a tree is given for an extension that `now` does not name. `None` if the file of it
-/// cannot be told.
-fn stray_part(mut stray: Piece, now: &Now) -> Option<ParsedRecord> {
-    let taken = match now {
-        // The file has grown since it was read. What it was then is in the tree.
-        Now::Whole(whole) if names(&whole.listed, stray.record.file_id) => return None,
-        Now::Whole(whole) => Some(&whole.streams),
-        Now::Gone => None,
-        Now::Broken => return None,
-    };
-    // What the file has itself is counted there, whatever this record says.
-    if taken.is_some_and(|taken| !taken.is_disjoint(&starts([&stray]))) {
-        stray.record.allocated = 0;
-        stray.record.logical = 0;
-    }
-    stray.record.flags = Flags(stray.record.flags.0 & !Flags::DIRECTORY.0);
-    Some(apart(stray.record))
-}
-
-fn owned(record: ParsedRecord) -> OwnedRecord {
-    OwnedRecord {
-        file_id: record.file_id,
-        links: record.links,
-        logical: record.logical,
-        allocated: record.allocated,
-        modified: record.modified.unwrap_or(i64::MIN),
-        flags: record.flags,
-    }
-}
-
 impl ChangeSource for VolumeChanges<'_> {
     fn check_cancelled(&self) -> Result<(), ScanError> {
         check(self.progress)
@@ -754,17 +748,18 @@ impl ChangeSource for VolumeChanges<'_> {
         self.readers
     }
 
-    fn aftermath(&self) -> Result<Aftermath, ScanError> {
+    fn bytes_per_cluster(&self) -> u64 {
+        u64::from(self.geometry.bytes_per_cluster)
+    }
+
+    fn check_readable(&self) -> Result<(), ScanError> {
         // A volume that gives no record at all is failing, not damaged in places.
         if self.records_read.load(Ordering::Relaxed) == 0
             && let Some(code) = *lock(&self.last_failure)
         {
             return Err(ScanError::Io(io::Error::from_raw_os_error(code)));
         }
-        Ok(Aftermath {
-            unsettled: std::mem::take(&mut *lock(&self.unsettled)),
-            also_read: std::mem::take(&mut *lock(&self.also_read)),
-        })
+        Ok(())
     }
 
     fn journal(&self) -> Result<Option<JournalInfo>, ScanError> {
@@ -836,34 +831,16 @@ impl ChangeSource for VolumeChanges<'_> {
         Ok(changed)
     }
 
-    fn read_record(&self, file_id: u64) -> Result<Option<OwnedRecord>, ScanError> {
-        let live = Live {
-            changes: self,
-            again: lock(&self.in_doubt).contains(&file_id),
-        };
-        let mut again = Again::new(
-            self.source,
-            self.geometry,
-            live,
-            &self.failures,
-            self.progress,
-        );
-        match self.look(&mut again, file_id) {
-            Ok(Look::Settled(record)) => Ok(record),
-            Ok(Look::Unsettled(record)) => {
-                lock(&self.in_doubt).insert(file_id);
-                lock(&self.unsettled).push(file_id);
-                Ok(record)
-            }
+    fn read_record(&self, file_id: u64) -> Result<Found, ScanError> {
+        self.check_cancelled()?;
+        match self.look(file_id & RECORD_NUMBER_MASK) {
             // A volume that gives no record at all is failing, which is an error.
             Err(ScanError::Io(error))
-                if !Failures::is_fatal(&error)
-                    && self.failures.too_many()
-                    && self.records_read.load(Ordering::Relaxed) > 0 =>
+                if !Failures::is_fatal(&error) && self.records_read.load(Ordering::Relaxed) > 0 =>
             {
                 Err(too_much_to_read())
             }
-            Err(error) => Err(error),
+            slot => slot.map(Found),
         }
     }
 }
@@ -985,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_refresh_pauses_for_a_second_at_most() {
-        assert!(RETRY_PAUSES.iter().sum::<Duration>() <= Duration::from_secs(1));
+        assert!(RETRIES.pauses.iter().sum::<Duration>() <= Duration::from_secs(1));
     }
 
     #[test]

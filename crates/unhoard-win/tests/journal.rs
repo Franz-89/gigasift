@@ -22,7 +22,7 @@ use unhoard_core::record::{Flags, Record};
 use unhoard_core::scan::{FullScanReason, Progress, Refresh, ScanError, ScanOutcome, Scanner};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Own, Totals, Tree, TreeBuilder};
-use unhoard_win::ntfs::journal::{ChangeSource, Cursor, JournalInfo, refresh_tree};
+use unhoard_win::ntfs::journal::{ChangeSource, Cursor, Found, JournalInfo, refresh_tree};
 use unhoard_win::ntfs::layout::BlockSource;
 use unhoard_win::ntfs::reader::VolumeReader;
 use unhoard_win::scanner::NtfsScanner;
@@ -142,7 +142,7 @@ fn refresh(
 /// The refreshes of the tests do not wait between two looks at a file.
 const NO_PAUSES: [Duration; 2] = [Duration::ZERO; 2];
 /// More records read again than any test needs.
-const MANY: u32 = 20_000;
+const MANY: usize = 20_000;
 
 fn cursor(meta: &SnapshotMeta) -> (u64, i64) {
     let cursor = Cursor::from_bytes(&meta.cursor).unwrap();
@@ -958,7 +958,7 @@ impl ChangeSource for Told {
         Ok(self.changed.clone())
     }
 
-    fn read_record(&self, file_id: u64) -> Result<Option<OwnedRecord>, ScanError> {
+    fn read_record(&self, file_id: u64) -> Result<Found, ScanError> {
         self.read.lock().unwrap().insert(file_id);
         self.order.lock().unwrap().push(file_id);
         assert!(self.panics_on != Some(file_id), "as asked");
@@ -966,6 +966,7 @@ impl ChangeSource for Told {
             std::thread::sleep(delay);
         }
         let record = self.records.get(&file_id).cloned();
+        let record = record.map(Found::from);
         record.ok_or_else(|| ScanError::Io(std::io::Error::other("unreadable")))
     }
 }
@@ -1531,32 +1532,12 @@ fn too_many_failed_reads_or_records_read_again_need_a_full_scan() {
 
 #[test]
 fn a_file_found_through_an_extension_counts_as_named_by_the_journal() {
-    let file = || {
-        let mut v = volume();
-        v.put(
-            24,
-            named(root(), "file").resident(ATTRIBUTE_LIST, "", &sizes_in_170()),
-        );
-        v.put(
-            170,
-            RecordBuilder::new().base(reference(24, 1)).non_resident(
-                DATA,
-                "",
-                NonResident::plain(5, 20_000),
-            ),
-        );
-        v
-    };
     let mut old = volume().scan();
-    let mut now = file();
-    // Readable while the extension is looked at, and not any more after that.
-    let reads = AtomicUsize::new(0);
-    now.disk.record_hook = Box::new(move |number| {
-        if number == 24 && reads.fetch_add(1, Ordering::Relaxed) > 0 {
-            return Err(std::io::Error::from_raw_os_error(CRC));
-        }
-        Ok(())
-    });
+    let mut now = volume();
+    now.put(24, in_parts(24, "file", &[("a", 170), ("b", 171)]));
+    now.put(170, part(reference(24, 1), "a", 5));
+    // The record that keeps the file from being whole is not the one in the journal.
+    now.disk.bad_records = vec![(171, CRC)];
     let entries = vec![entry(2, 5_000, reference(170, 1), root(), GREW, "file")];
     refresh(&mut old, now, entries).unwrap();
 
@@ -1716,7 +1697,7 @@ fn a_file_that_can_be_read_again_takes_its_extension_back_once() {
     let mut now = in_two_records();
     let failed = AtomicUsize::new(0);
     now.disk.record_hook = Box::new(move |number| {
-        if number == 24 && failed.fetch_add(1, Ordering::Relaxed) < 3 {
+        if number == 24 && failed.fetch_add(1, Ordering::Relaxed) < 2 {
             return Err(std::io::Error::from_raw_os_error(CRC));
         }
         Ok(())
@@ -1752,4 +1733,374 @@ fn a_file_read_before_it_listed_its_extension_is_read_again() {
 
     let expected = in_two_records().scan();
     assert_eq!(everything(&old.tree), everything(&expected.tree));
+}
+
+/// An extension of `base` with a stream of so many clusters.
+fn part(base: u64, stream: &str, clusters: u64) -> RecordBuilder {
+    let content = NonResident::plain(clusters, clusters * CLUSTER);
+    RecordBuilder::new()
+        .base(base)
+        .non_resident(DATA, stream, content)
+}
+
+/// A file in record `number` with 100 bytes of its own, and these streams in the extensions
+/// with these numbers.
+fn in_parts(number: u64, name: &str, streams: &[(&str, u64)]) -> RecordBuilder {
+    let own = reference(number, 1);
+    let mut list = vec![
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+        list_entry(DATA, 0, own),
+    ];
+    for &(stream, extension) in streams {
+        list.push(named_list_entry(DATA, stream, reference(extension, 1)));
+    }
+    let file = named(root(), name);
+    let file = match streams {
+        [] => file,
+        _ => file.resident(ATTRIBUTE_LIST, "", &list.concat()),
+    };
+    file.resident(DATA, "", &[1; 100])
+}
+
+/// Counts the reads of each record: the first has number 1.
+fn counted() -> impl Fn(u64) -> usize + Send + Sync + 'static {
+    let counts = Mutex::new(BTreeMap::new());
+    move |number| {
+        let mut counts = counts.lock().unwrap();
+        let count = counts.entry(number).or_insert(0);
+        *count += 1;
+        *count
+    }
+}
+
+fn unreadable() -> std::io::Error {
+    std::io::Error::from_raw_os_error(CRC)
+}
+
+/// The clusters of everything in the tree that is not there to fill the volume.
+fn clusters(tree: &Tree) -> u64 {
+    let entries = everything(tree);
+    let others = entries.iter().filter(|(path, entry)| {
+        !path.starts_with("ballast")
+            && !path.starts_with('$')
+            && !entry.2.contains(Flags::DIRECTORY)
+    });
+    others.map(|(_, entry)| entry.1.allocated / CLUSTER).sum()
+}
+
+#[test]
+fn an_extension_that_heals_between_two_looks_is_counted_once() {
+    let mut old = scanned_without_the_base();
+    let before = everything(&old.tree);
+    assert_eq!(clusters(&old.tree), 5);
+    let mut now = in_two_records();
+    let read = counted();
+    now.disk.record_hook = Box::new(move |number| match number {
+        170 if read(number) <= 5 => Err(unreadable()),
+        _ => Ok(()),
+    });
+    refresh(&mut old, now, grew(24)).unwrap();
+
+    // It was not readable in any of the three rounds.
+    assert_eq!(clusters(&old.tree), 5);
+    assert_eq!(everything(&old.tree), before);
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+}
+
+#[test]
+fn a_second_extension_that_heals_later_is_not_left_out() {
+    let after = || {
+        let mut v = volume();
+        v.put(24, in_parts(24, "file", &[("a", 170), ("b", 171)]));
+        v.put(170, part(reference(24, 1), "a", 10));
+        v.put(171, part(reference(24, 1), "b", 20));
+        v
+    };
+    let mut old = {
+        let mut v = volume();
+        v.put(24, in_parts(24, "file", &[]));
+        v.scan()
+    };
+    let mut now = after();
+    // Record 24 is written in three steps: without a list, with one extension, and with both
+    // once record 171, which does not read at first, does.
+    let early = in_parts(24, "file", &[]).build();
+    let halfway = in_parts(24, "file", &[("a", 170)]).build();
+    let healed = Arc::new(AtomicBool::new(false));
+    let has_healed = healed.clone();
+    let read = counted();
+    now.disk.record_now = Box::new(move |number| match number {
+        24 if read(24) == 1 => Some(early.clone()),
+        24 if !has_healed.load(Ordering::Relaxed) => Some(halfway.clone()),
+        _ => None,
+    });
+    let read = counted();
+    now.disk.record_hook = Box::new(move |number| {
+        if number == 171 {
+            if read(171) == 1 {
+                return Err(unreadable());
+            }
+            healed.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let entries =
+        [24, 170, 171].map(|n| entry(2, 5_000 + n as i64, reference(n, 1), root(), GREW, "file"));
+    refresh(&mut old, now, entries.to_vec()).unwrap();
+
+    assert_eq!(clusters(&old.tree), 30);
+    assert_eq!(everything(&old.tree), everything(&after().scan().tree));
+    assert_eq!(cursor(&old.meta), (77, 10_000));
+}
+
+#[test]
+fn an_extension_its_file_does_not_name_yet_is_counted_once() {
+    // The extension comes first in the table, and is looked at first.
+    let after = || {
+        let mut v = volume();
+        v.put(170, in_parts(170, "file", &[("extra", 24)]));
+        v.put(24, part(reference(170, 1), "extra", 10));
+        v
+    };
+    let known = || {
+        let mut v = volume();
+        v.put(170, in_parts(170, "file", &[]));
+        v
+    };
+    // The file was there, or is as new as its extension.
+    for (old_volume, early) in [
+        (known(), in_parts(170, "file", &[]).build()),
+        (volume(), RecordBuilder::new().unused().build()),
+    ] {
+        let mut old = old_volume.scan();
+        let mut now = after();
+        let read = counted();
+        now.disk.record_now = Box::new(move |number| match number {
+            170 if read(170) == 1 => Some(early.clone()),
+            _ => None,
+        });
+        let entries =
+            [24, 170].map(|n| entry(2, 5_000 + n as i64, reference(n, 1), root(), GREW, "file"));
+        refresh(&mut old, now, entries.to_vec()).unwrap();
+
+        assert_eq!(clusters(&old.tree), 10);
+        assert_eq!(everything(&old.tree), everything(&after().scan().tree));
+        assert_eq!(cursor(&old.meta), (77, 10_000));
+    }
+}
+
+#[test]
+fn an_extension_of_a_file_in_doubt_that_did_not_name_it_holds_the_cursor() {
+    // One of the largest files, which are read without being named by the journal.
+    let own = || in_parts(170, "file", &[]).non_resident(DATA, "own", NonResident::plain(300, 1));
+    let mut old = {
+        let mut v = volume();
+        v.put(170, own());
+        v.scan()
+    };
+    let before = everything(&old.tree);
+    let mut now = volume();
+    now.put(170, in_parts(170, "file", &[("extra", 24), ("more", 25)]));
+    now.put(24, part(reference(170, 1), "extra", 10));
+    now.disk.bad_records = vec![(25, CRC)];
+    let early = own().build();
+    let read = counted();
+    now.disk.record_now = Box::new(move |number| match number {
+        170 if read(170) == 1 => Some(early.clone()),
+        _ => None,
+    });
+    refresh(&mut old, now, grew(24)).unwrap();
+
+    assert_eq!(everything(&old.tree), before);
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+}
+
+#[test]
+fn a_stray_is_not_settled_with_a_file_read_later() {
+    // Record 40 is a stray of the file in the first two rounds. In the third one record 160
+    // heals, and by then 40 has been freed.
+    let file = |streams: &'static [(&'static str, u64)]| in_parts(24, "file", streams);
+    let mut old = {
+        let mut v = volume();
+        v.put(24, file(&[]));
+        v.scan()
+    };
+    let before = everything(&old.tree);
+    let mut now = volume();
+    now.put(24, file(&[]));
+    now.put(40, part(reference(24, 1), "gone", 7));
+    now.put(160, part(reference(24, 1), "late", 9));
+    let free = RecordBuilder::new().sequence(2).unused().build();
+    let last = file(&[("late", 160)]).build();
+    let healed = Arc::new(AtomicBool::new(false));
+    let has_healed = healed.clone();
+    now.disk.record_now = Box::new(move |number| match number {
+        24 if has_healed.load(Ordering::Relaxed) => Some(last.clone()),
+        40 if has_healed.load(Ordering::Relaxed) => Some(free.clone()),
+        _ => None,
+    });
+    let read = counted();
+    now.disk.record_hook = Box::new(move |number| {
+        if number == 160 {
+            if read(160) <= 2 {
+                return Err(unreadable());
+            }
+            healed.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let entries =
+        [24, 40, 160].map(|n| entry(2, 5_000 + n as i64, reference(n, 1), root(), GREW, "file"));
+    refresh(&mut old, now, entries.to_vec()).unwrap();
+
+    assert_eq!(everything(&old.tree), before);
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+}
+
+#[test]
+fn a_file_with_a_stray_found_in_the_last_round_stays_as_it_was() {
+    let with = |clusters: u64| {
+        let content = NonResident::plain(clusters, clusters * CLUSTER);
+        let mut v = volume();
+        v.put(24, named(root(), "file").non_resident(DATA, "", content));
+        v
+    };
+    let mut old = with(2).scan();
+    let before = everything(&old.tree);
+    let mut now = with(3);
+    now.put(40, part(reference(24, 1), "more", 7));
+    let read = counted();
+    now.disk.record_hook = Box::new(move |number| match number {
+        40 if read(40) <= 2 => Err(unreadable()),
+        _ => Ok(()),
+    });
+    let entries = [24, 40].map(|n| entry(2, 5_000, reference(n, 1), root(), GREW, "file"));
+    refresh(&mut old, now, entries.to_vec()).unwrap();
+
+    assert_eq!(everything(&old.tree), before);
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+}
+
+#[test]
+fn an_extension_that_a_damaged_file_claims_too_is_counted_once() {
+    let parts = |v: &mut TestVolume| {
+        v.put(24, in_parts(24, "damaged", &[]));
+        v.put(170, part(reference(28, 1), "a", 5));
+    };
+    let mut old = {
+        let mut v = volume();
+        parts(&mut v);
+        v.scan()
+    };
+    assert_eq!(clusters(&old.tree), 5);
+    let mut now = volume();
+    parts(&mut now);
+    now.put(28, in_parts(28, "found", &[("a", 170)]));
+    now.put(24, in_parts(24, "damaged", &[("a", 170)]));
+    let entries = [24, 28].map(|n| entry(2, 5_000, reference(n, 1), root(), GREW, "file"));
+    refresh(&mut old, now, entries.to_vec()).unwrap();
+
+    assert_eq!(clusters(&old.tree), 5);
+    assert_eq!(everything(&old.tree)["found"].1.allocated, 5 * CLUSTER);
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+}
+
+/// How many reads of each of the records 24, 40, 100, 160, 170 and 171 fail at first.
+type Damage = [usize; 6];
+
+/// The journal of a volume in which files have gained and lost extensions, in this order.
+fn told_in(order: &[usize]) -> Vec<(i64, Vec<u8>)> {
+    let files = [24, 100, 28, 29, 170, 160, 40, 171];
+    let files = order.iter().map(|&at| reference(files[at], 1));
+    let entries = files.zip(5_000..);
+    entries
+        .map(|(file, usn)| entry(2, usn, file, root(), GREW, "file"))
+        .collect()
+}
+
+fn refresh_with_damage(damage: Damage, order: &[usize]) -> ScanOutcome {
+    let mut old = {
+        let mut v = volume();
+        v.put(24, in_parts(24, "grows", &[]));
+        v.put(100, in_parts(100, "shrinks", &[("lost", 40)]));
+        v.put(40, part(reference(100, 1), "lost", 3));
+        // Without its file, which could not be read.
+        v.put(171, part(reference(29, 1), "b", 8));
+        v.scan()
+    };
+    let mut now = changed_files();
+    let read = counted();
+    now.disk.record_hook = Box::new(move |number| {
+        let damaged = [24, 40, 100, 160, 170, 171];
+        match damaged.iter().position(|&n| n == number) {
+            Some(at) if read(number) <= damage[at] => Err(unreadable()),
+            _ => Ok(()),
+        }
+    });
+    refresh(&mut old, now, told_in(order)).unwrap();
+    old
+}
+
+fn changed_files() -> TestVolume {
+    let mut v = volume();
+    v.put(24, in_parts(24, "grows", &[("a", 170), ("b", 160)]));
+    v.put(170, part(reference(24, 1), "a", 5));
+    v.put(160, part(reference(24, 1), "b", 6));
+    v.put(100, in_parts(100, "shrinks", &[]));
+    // Now a part of a new file.
+    v.put(40, part(reference(28, 1), "c", 4).sequence(2));
+    let list = [
+        list_entry(STANDARD_INFORMATION, 0, reference(28, 1)),
+        list_entry(FILE_NAME, 0, reference(28, 1)),
+        named_list_entry(DATA, "c", reference(40, 2)),
+    ];
+    v.put(
+        28,
+        named(root(), "new").resident(ATTRIBUTE_LIST, "", &list.concat()),
+    );
+    v.put(29, in_parts(29, "found", &[("b", 171)]));
+    v.put(171, part(reference(29, 1), "b", 8));
+    v
+}
+
+#[test]
+fn neither_the_order_of_the_journal_nor_when_a_record_heals_matters() {
+    let healthy = everything(&changed_files().scan().tree);
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move |limit: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random % limit as u64) as usize
+    };
+    for case in 0..40 {
+        // Three failures are one in every round.
+        let worst = if case % 2 == 0 { 3 } else { 4 };
+        let damage: Damage = std::array::from_fn(|_| next(worst));
+        let mut order: Vec<usize> = (0..8).collect();
+        let first = refresh_with_damage(damage, &order);
+        let heals = damage.iter().all(|&times| times < 3);
+        let expected = (everything(&first.tree), cursor(&first.meta));
+        assert_eq!(
+            expected.1.1,
+            if heals { 10_000 } else { 4_096 },
+            "{damage:?}"
+        );
+        for _ in 0..5 {
+            for last in (1..order.len()).rev() {
+                order.swap(last, next(last + 1));
+            }
+            let shuffled = refresh_with_damage(damage, &order);
+            let found = (everything(&shuffled.tree), cursor(&shuffled.meta));
+            assert_eq!(found, expected, "{damage:?} {order:?}");
+        }
+        // What did not heal in time is put right by the next refresh.
+        let mut last = first;
+        if !heals {
+            refresh(&mut last, changed_files(), told_in(&order)).unwrap();
+        }
+        assert_eq!(everything(&last.tree), healthy, "{damage:?}");
+        assert_eq!(cursor(&last.meta), (77, 10_000), "{damage:?}");
+    }
 }

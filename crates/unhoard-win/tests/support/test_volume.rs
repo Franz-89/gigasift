@@ -83,6 +83,8 @@ pub struct Disk {
     pub early_records: Mutex<Vec<(u64, Vec<u8>, usize)>>,
     /// Told the number of every record that is asked for.
     pub record_hook: Hook,
+    /// Asked after that for what is in the record at this moment, if not what `bytes` has.
+    pub record_now: Box<dyn Fn(u64) -> Option<Vec<u8>> + Send + Sync>,
     record_len: usize,
     cluster: u64,
     runs: Vec<(u64, u64)>,
@@ -194,6 +196,12 @@ impl VolumeReader for Disk {
             let code = self.bad_records.iter().find(|bad| bad.0 == asked);
             if let Some(code) = code.map(|bad| bad.1).or(self.all_records_fail) {
                 return Err(io::Error::from_raw_os_error(code));
+            }
+            if let Some(bytes) = (self.record_now)(asked) {
+                output[..8].copy_from_slice(&asked.to_le_bytes());
+                output[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                output[12..12 + bytes.len()].copy_from_slice(&restored(&bytes));
+                return Ok(12 + bytes.len());
             }
             let mut written = self.file_record(asked, output);
             for (number, bytes, times) in self.early_records.lock().unwrap().iter_mut() {
@@ -371,6 +379,7 @@ impl TestVolume {
                 before: Mutex::default(),
                 failed_reads: AtomicUsize::new(0),
                 record_hook: Box::new(|_| Ok(())),
+                record_now: Box::new(|_| None),
                 record_len: record,
                 cluster,
                 runs: runs.to_vec(),
