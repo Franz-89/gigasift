@@ -1,0 +1,168 @@
+# Cuore delle azioni: piano di implementazione
+
+- **Obiettivo:** il crate `crates/unhoard-actions`: dice che cosa si può togliere, prepara l'elenco da rivedere, lo esegue tramite un trait e annota tutto in un registro.
+- **Autorità:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 1-3, 6, 8, 9 e 13; [incarico](../handoff/mac-actions.md).
+- **Dipendenze:** `unhoard-core`, `crc32fast` (già nel workspace, per il registro); `tempfile` nei test.
+
+## Regole comuni
+
+- Solo metodi pubblici di `Tree`. Nessuna ricorsione sulla profondità, nessun panic su dati del disco o del registro, nessun errore perso.
+- Nessuna chiamata di sistema, tranne il file del registro. Nessun codice per Windows.
+- Costo lineare (con un logaritmo dove si cerca un file per identificativo) nei nodi scelti e nel loro contenuto, anche con dati costruiti apposta: cartelle profonde un milione di livelli, un file con un milione di nomi.
+- I motivi sono dati (`enum`), mai testo da mostrare.
+- In dubbio si rifiuta o si salta: mai si elimina.
+- Un ramo e una PR per passo verso `initial-development`; revisione di un agente diverso da chi ha scritto; merge solo con la CI verde.
+
+## Decisioni di progetto
+
+- **Il piano prende in prestito l'albero** (`Plan<'t>`): finché esiste, l'albero non può essere aggiornato, quindi i nodi rivisti dall'utente sono gli stessi su cui si agisce. Ciò che sopravvive all'operazione (elementi nel Cestino, elementi messi da parte) non contiene riferimenti all'albero e porta con sé la propria identità.
+- **Identificativi inventati:** la scansione per cartelle numera da sé le cartelle, e i file quando il disco non dà identificativi adatti. `Platform::lasting_id` dice se un identificativo dell'albero viene dal disco. Se non viene dal disco, valgono posizione, tipo, dimensione, data e contenuto.
+- **Cosa si controlla:** per un file identificativo, tipo, dimensione e data; per un collegamento identificativo e tipo; per una cartella identificativo, tipo e *tutto il contenuto*. Un elemento nuovo, mai visto dalla scansione o cambiato dentro la cartella fa saltare la cartella intera. Un elemento sparito da dentro non la ferma: si elimina meno di quanto approvato, mai di più. La data delle cartelle non si confronta, perché cambia da sola.
+- **Eliminazione definitiva di una cartella:** prima il controllo completo, poi l'eliminazione voce per voce; ogni voce è approvata di nuovo dal crate appena prima di sparire. Ciò che non è approvato resta, con le cartelle che lo contengono.
+- **L'eliminazione definitiva riguarda solo** gli elementi messi da parte da un'operazione e quelli che la stessa operazione ha messo nel Cestino. Non esiste una funzione che la chieda per una selezione qualsiasi. Serve sempre un valore `Irrevocable`, consumato a ogni uso, che si crea solo dichiarando la conferma dell'utente.
+- **Cestino pieno:** Windows fa posto eliminando le voci più vecchie senza dirlo. Anche questo è un motivo per mettere da parte l'elemento (`NoBin::Full`).
+- **Cartella scelta dentro un'altra:** assorbita dalla più esterna. Eccezione: dentro una cartella da comprimere, ciò che va nel Cestino resta un elemento a sé e viene prima, come prevede la sezione 9 (prima i file rigenerabili, poi lo zip di ciò che resta).
+
+## Passo A. Protezioni (`actions-protections`)
+
+```rust
+pub struct Place { pub node: NodeId, pub kind: PlaceKind }
+pub enum PlaceKind {
+    Locked,        // with everything below
+    RootOnly,      // the folder itself; its content is free
+    Program,       // registered program, with everything below: points to its uninstaller
+    OtherProfile,  // with everything below
+    OwnData,       // Unhoard's data, with everything below
+    Synced,        // allowed with a warning, with everything below
+    FreeInside,    // exception: the content is free, the folder itself is not
+    Free,          // exception: the folder and its content are free
+}
+pub struct UnknownPlace(pub Place);
+impl<'t> Guard<'t> {
+    pub fn new(tree: &'t Tree, places: &[Place]) -> Result<Self, UnknownPlace>;
+    pub fn verdict(&self, node: NodeId) -> Verdict;   // constant time
+}
+pub enum Verdict { Allowed, Warned(Warning), Refused(Refusal) }
+pub enum Warning { InSynced(NodeId), HoldsSynced(NodeId) }
+pub enum Refusal { NotInTree, Root, Unplaced, Protected(Place), Holds(Place), ListedTwice }
+```
+
+- Un luogo che non è nell'albero è un errore: una protezione non si perde in silenzio.
+- Anche un luogo su un nodo senza posizione è un errore, di qualsiasi tipo: non proteggerebbe nulla di ciò che gli sta intorno.
+- Cartella elencata due volte (spostata durante la scansione): tutti i suoi nomi, tutto il loro contenuto e le cartelle che li contengono sono rifiutati con `ListedTwice`, dopo le protezioni e prima degli avvisi. Una protezione su un nome vale per tutti, così viene riportata come motivo.
+- Le eccezioni tolgono solo `Locked` e `Program` che stanno sopra di loro, mai `OtherProfile` e `OwnData`. Un luogo protetto dentro un'eccezione torna protetto. Sullo stesso nodo la protezione vince sull'eccezione.
+- `Holds` vale per ogni antenato di un luogo di qualsiasi tipo, tranne `Synced` e `Free`. `FreeInside` conta, perché la cartella stessa resta protetta.
+- Un luogo sulla radice dell'albero vale per tutto il contenuto: serve quando la scansione parte da dentro un luogo protetto.
+- Con più motivi si riporta sempre lo stesso, in quest'ordine: `OwnData`, `Locked`, `OtherProfile`, `Program`, `RootOnly`, `FreeInside`. `Holds` a parità di tipo riporta il primo dell'elenco ricevuto.
+- Il verdetto riguarda le azioni che tolgono l'elemento; la compressione sul posto avrà regole sue.
+
+- [x] Crate nuovo nel workspace e in `parts-macos.yml`
+- [ ] `Guard` con test: ogni tipo sul nodo, sul contenuto e sugli antenati; eccezioni e protezioni annidate; radice, nodo senza posizione, nodo inesistente; un milione di nodi in profondità e in larghezza
+- [ ] Revisione, CI verde, merge
+
+## Passo B. Piano delle operazioni (`actions-plan`)
+
+```rust
+pub struct Request { pub node: NodeId, pub choice: Choice }
+pub enum Choice { Recycle, Zip { archive: u64 } }        // expected size of the archive
+pub enum Action { Recycle, Zip { archive: u64 }, DeleteForGood }
+impl<'t> Plan<'t> {
+    pub fn new(guard: &Guard<'t>, requests: &[Request]) -> Self;
+    pub fn items(&self) -> &[Item];
+    pub fn refused(&self) -> &[Refused];     // node and Reason
+    pub fn included(&self) -> &[Included];   // node and the item that already covers it
+    pub fn shared(&self) -> &[Shared];
+    pub fn space(&self) -> u64;
+}
+pub struct Item { node, action, space, logical, entries, warnings }
+pub enum Reason { Guard(Refusal), Conflict }             // Conflict: both actions asked for one node
+pub struct Shared { pub allocated: u64, pub items: Vec<usize> }
+```
+
+- `space` è lo spazio allocato che l'elemento libera da solo quando sparisce davvero. Un file con più nomi conta solo se tutti i nomi sono nella selezione; se sono divisi tra più elementi sta in `Shared`, e conta quando sono spariti tutti.
+- Il totale toglie la dimensione prevista degli archivi. Le somme si fermano a `u64::MAX`.
+- Avvisi: quelli delle protezioni e `CloudPlaceholder`, se dentro ci sono file che stanno solo nel cloud.
+- Ordine: prima il Cestino, poi gli zip, ciascuno nell'ordine della richiesta.
+- La compressione sul posto si aggancerà con una nuova voce di `Choice` e `Action`.
+
+- [ ] `Plan` con test: cartella e contenuto, doppioni, richieste in conflitto, zip con dentro elementi da eliminare, nomi aggiuntivi dentro, fuori e divisi, collegamenti, avvisi, rifiuti, somme al limite
+- [ ] Un milione di nodi scelti in larghezza e in profondità, un file con moltissimi nomi: tempo lineare
+- [ ] Revisione, CI verde, merge
+
+## Passo C. Esecuzione (`actions-run`)
+
+```rust
+pub trait Platform {
+    type Held;      // an opened item: what is checked is what is acted on
+    type Receipt;   // finds again, with certainty, one item put in the Bin
+    fn lasting_id(&self, file_id: u64) -> bool;
+    fn open(&self, path: &[&[u8]]) -> Result<Self::Held, Failure>;
+    fn state(&self, held: &Self::Held) -> Result<State, Failure>;
+    fn contents(&self, held: &Self::Held, visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>) -> Result<(), Failure>;
+    fn bin_accepts(&self, held: &Self::Held, size: &Size) -> Result<(), NoBin>;
+    fn recycle(&self, held: Self::Held) -> Result<Option<Self::Receipt>, RecycleError>;
+    fn open_recycled(&self, receipt: &Self::Receipt) -> Result<Self::Held, Failure>;
+    fn delete(&self, held: Self::Held, approve: &mut dyn FnMut(&Entry<'_>) -> bool) -> Result<Deletion, Failure>;
+}
+pub struct State { pub file_id: u64, pub kind: Kind, pub logical: u64, pub modified: i64 }
+pub enum Kind { File, Directory, Link }
+pub struct Entry<'a> { pub folder: u64, pub name: &'a [u8], pub state: State }  // folder: 0 is the item, n the n-th entry of this walk
+pub enum NoBin { Disabled, TooLarge, Full, PathTooLong, Unsupported, Unknown }
+pub enum Failure { Missing, InUse, Denied, Other(String) }
+pub enum RecycleError { NoBin(NoBin), Failed(Failure) }
+pub enum Deletion { Whole, Partial { left: u64 } }
+
+pub trait Ledger {   // step D writes it to a file
+    fn intend(&mut self, intent: &Intent<'_>) -> io::Result<Ticket>;
+    fn settle(&mut self, ticket: Ticket, ending: &Ending) -> io::Result<()>;
+}
+pub type Before<'a> = dyn FnMut(&Item) -> Result<Prepared, Box<dyn Error + Send + Sync>> + 'a;
+pub struct Prepared { pub written: u64 }   // size of the archive just made; zero for a plain check
+
+pub fn run<P: Platform>(plan: &Plan<'_>, platform: &P, before: &mut Before<'_>, ledger: &mut dyn Ledger, progress: &Progress) -> Outcome<P::Receipt>;
+pub fn review_set_aside<'t>(guard: &Guard<'t>, items: &[SetAside]) -> FinalPlan<'t>;
+pub fn delete_for_good<P: Platform>(plan: FinalPlan<'_>, consent: Irrevocable, ...) -> Outcome<P::Receipt>;
+pub fn free_now<P: Platform>(bin: InBin<P::Receipt>, consent: Irrevocable, ...) -> Freed<P::Receipt>;
+```
+
+- **Un elemento alla volta:** intenzione nel registro → per gli zip, prima prova di apertura, stato e Cestino, così non si crea un archivio inutile → `before` → apertura, stato, contenuto, Cestino → azione → esito nel registro.
+- `before` viene sempre prima del controllo sul disco: può durare a lungo, e il controllo deve essere l'ultima cosa prima di agire.
+- `recycle` non elimina mai in modo definitivo: se non può, restituisce `NoBin` e l'elemento è messo da parte.
+- Contenuto: ogni voce si riconosce dal percorso relativo, con un'impronta a 64 bit dalla chiave casuale per ogni esecuzione. Dopo lo spostamento nel Cestino resta solo il riassunto del contenuto; `free_now` lo ricalcola nel Cestino e salta l'elemento se è diverso.
+- `review_set_aside` ritrova gli elementi nell'albero aggiornato per percorso e identità e li ricontrolla con le protezioni.
+- L'annullamento vale tra un elemento e l'altro e durante il controllo del contenuto, mai durante un'azione.
+- Registro: se l'intenzione non si scrive l'elemento non si tocca e l'operazione si ferma; se non si scrive l'esito l'operazione si ferma dopo quell'elemento e lo dice.
+- L'esito tiene separati `in_bin`, `freed` e `written` e contiene le `Change` per l'albero e i nodi da rileggere, quando non si sa che cosa è rimasto.
+
+- [ ] Disco simulato condiviso dai test, con Cestino, elementi scambiati, errori e chiamate annotate
+- [ ] `run`: elemento cambiato, sostituito, sparito, diventato collegamento; contenuto nuovo, cambiato, sparito; identificativi inventati; file in uso; Cestino disattivato, elemento troppo grande, Cestino pieno, percorso troppo lungo; `before` che fallisce; annullamento ed errore a metà; registro non scrivibile all'inizio e a metà
+- [ ] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; contenuto comparso durante l'eliminazione resta
+- [ ] `free_now`: non tocca ciò che era già nel Cestino, elementi ripristinati o cambiati
+- [ ] Modifiche per l'albero: l'albero aggiornato è uguale a una scansione nuova, anche con file a più nomi
+- [ ] Prove su cartelle temporanee vere, con una `Platform` di prova che ha un Cestino finto
+- [ ] Un milione di elementi e una cartella con un milione di voci: tempo lineare
+- [ ] Revisione, CI verde, merge
+
+## Passo D. Registro (`actions-journal`)
+
+```rust
+impl Journal {   // implements Ledger
+    pub fn open(path: &Path, limit: u64) -> io::Result<Self>;
+}
+pub fn read(path: &Path) -> io::Result<History>;
+pub struct History { pub operations: Vec<Logged>, pub damaged: u64 }
+pub struct Logged { started, path: Vec<Vec<u8>>, action, size, ending: Option<Ending> }  // None: interrupted
+```
+
+- Una riga di testo per intenzione e una per esito, ciascuna con il proprio CRC32. I byte che non sono testo leggibile sono scritti come `%XX`: il percorso torna identico.
+- L'intenzione arriva al file prima di agire. Su disco fisico (`sync_data`) la si forza sempre per le eliminazioni definitive; per il Cestino alla prima voce e poi al più una volta ogni 250 ms, perché lì l'elemento si può recuperare.
+- Se l'ultima riga è tronca, chi riapre il file va a capo prima di scrivere. Le righe rovinate si contano e si saltano.
+- Oltre il limite restano le voci più nuove, fino a metà del limite, scritte in un file accanto che poi prende il nome del registro. Un'intenzione e il suo esito restano o spariscono insieme.
+- Un solo programma alla volta scrive nel registro, con un file di blocco accanto: se è occupato, l'operazione non parte.
+
+- [ ] Formato e lettura: percorsi non Unicode, riga tronca, riga rovinata, byte qualsiasi, voce interrotta
+- [ ] Scrittura: file non scrivibile, blocco, limite, accorciamento interrotto
+- [ ] Operazione completa con registro vero, disco simulato e interruzione a metà
+- [ ] Esempio completo nella documentazione del crate
+- [ ] Test su macOS con `parts-macos.yml`; piano in `docs/plans/archivio/`; descrizione della PR con funzioni, decisioni, punti aperti e garanzie richieste a Windows
+- [ ] Revisione, CI verde, merge

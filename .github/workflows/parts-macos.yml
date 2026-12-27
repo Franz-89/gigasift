@@ -12,6 +12,7 @@ on:
           - unhoard-dupes
           - unhoard-archive
           - unhoard-rules
+          - unhoard-actions
 
 permissions:
   contents: read
