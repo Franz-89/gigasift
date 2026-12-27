@@ -1395,10 +1395,12 @@ fn what_arrives() {
         );
         assert_eq!(before.0 == after.0, lasting);
         assert_eq!(before.1, after.1);
-        let there_rights = access(&new);
+        let rights_there = access(&new);
+        // The Shell takes away what the item had from the folder around it.
+        assert_eq!(rights_there == rights, !lasting);
         assert!(restore(&new) && there(&item));
         disk.fact(format!(
-            "access {rights} | in the Bin {there_rights} | back {}",
+            "access {rights} | in the Bin {rights_there} | back {}",
             access(&item)
         ));
         // Restoring leaves the card behind.
@@ -1752,7 +1754,7 @@ fn an_entry_of_our_own() {
     assert_eq!(shell(&["query".into()]).query, [(3, 1030, 0)]);
     assert!(restore(&content) && restore(&folder_content));
     let back = [access(&single), access(&folder)];
-    disk.fact(format!("access before {rights:?}, after {back:?}"));
+    assert_eq!(back, rights);
     assert!(there(&info));
 
     // To a folder that is no longer there.
