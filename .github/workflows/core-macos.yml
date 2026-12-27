@@ -10,6 +10,7 @@ on:
       - '.cargo/**'
       - '.config/**'
       - '.github/workflows/core-macos.yml'
+      - '!**/*.md'
   workflow_dispatch:
 
 concurrency:
