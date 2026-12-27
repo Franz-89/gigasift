@@ -78,15 +78,17 @@ try {
     $env:UNHOARD_TEST_FILE_SYSTEM = $FileSystem
     $env:UNHOARD_TEST_CLUSTER = "$Cluster"
     # One run for each name, so that a test that is not there cannot pass unnoticed.
-    foreach ($name in $Tests -split ',') {
+    $failed = foreach ($name in $Tests -split ',') {
         cargo test -p unhoard-win --test $Binary -- --ignored --exact --nocapture $name |
             Tee-Object -Variable output | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "$name failed" }
-        if (@($output -match '^test result: ok\. 1 passed; 0 failed').Count -ne 1) {
-            throw "$name did not run"
+        if ($LASTEXITCODE -ne 0 -or
+            @($output -match '^test result: ok\. 1 passed; 0 failed').Count -ne 1) {
+            $name
+            continue
         }
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Passed on $FileSystem ($Cluster): $name"
     }
+    if ($failed) { throw "failed or did not run: $failed" }
 } finally {
     if (Test-Path -LiteralPath $image) {
         if ((Get-DiskImage -ImagePath $image).Attached) {

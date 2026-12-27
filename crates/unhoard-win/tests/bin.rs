@@ -1190,6 +1190,8 @@ fn first_use() {
         }
     }
     for entry in disk.entries() {
+        assert_eq!((entry.version, entry.size), (2, 10));
+        assert_eq!(entry.bytes, 28 + 2 * (entry.original.len() + 1));
         disk.fact(format!(
             "{entry:?} now {} access {}",
             now(),
