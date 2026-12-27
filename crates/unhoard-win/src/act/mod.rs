@@ -15,7 +15,7 @@ mod item;
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use hooks::{Listed, Step, at, forget_id, list_as, reopen_as};
+pub use hooks::{Listed, Step, at, forget_ids, list_as, reopen_as};
 pub use item::Held;
 use item::Mark;
 
@@ -39,6 +39,10 @@ impl WinPlatform {
     ///
     /// `method` is that of the [`ScanOutcome`](unhoard_core::scan::ScanOutcome), not the one
     /// that was asked for.
+    ///
+    /// Fails too where a path of this computer leads to a server through a link, which only a
+    /// root that is itself on one may do, and where nothing tells one file from another when it
+    /// is opened again, as on a server that gives no ids.
     ///
     /// The tree of a folder scan does not have the id of its root. There another folder put in
     /// its place on the same volume before this is called goes unnoticed here, and only the

@@ -32,7 +32,7 @@ use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
-use unhoard_win::act::{Step, WinPlatform, at};
+use unhoard_win::act::{Step, WinPlatform, at, forget_ids};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
@@ -2462,8 +2462,8 @@ fn check_mounted_in_a_folder(volume: &Volume) {
     assert!(new().is_err());
 }
 
-/// The volume of the temporary folders and the test disk with the same paths: only the volume
-/// tells what is on one from what is on the other.
+/// The volume of the temporary folders and the test disk with the same paths: these do not tell
+/// what is on one from what is on the other.
 struct TwoVolumes {
     _folder: tempfile::TempDir,
     here: PathBuf,
@@ -2568,22 +2568,43 @@ fn a_chosen_share_is_opened_like_a_folder() {
     );
     let root = PathBuf::from(format!(r"\\localhost\{name}"));
     let scan = walk(&root, &volume);
-    let new = WinPlatform::new(&root, &scan.tree, scan.meta.volume_id, scan.method);
-    println!("volume {:x}: {:?}", scan.meta.volume_id, new.as_ref().err());
-    let platform = new.unwrap();
-    let root = scan.tree.name(scan.tree.root());
+    let new = || WinPlatform::new(&root, &scan.tree, scan.meta.volume_id, scan.method);
+    let platform = new().unwrap();
+    let tree = &scan.tree;
+    let root_name = tree.name(tree.root());
+    let sub = tree.children(tree.root()).next().unwrap();
+    let file = tree.children(sub).next().unwrap();
+    // A folder scan makes up some ids.
+    let expected = |node| State {
+        file_id: 0,
+        ..scanned_state(tree, node)
+    };
+    let without_id = |state| State {
+        file_id: 0,
+        ..state
+    };
 
-    let file = platform.open(&[root, b"sub", b"file"]);
-    println!("file: {file:?}");
-    let state = file.map(|held| platform.state(&held));
-    println!("state: {state:?}");
-    let sub = platform.open(&[root, b"sub"]);
-    let mut seen = Vec::new();
-    let listing = sub.map(|held| {
-        platform.contents(&held, &mut |entry| {
-            seen.push(entry.state);
+    let held = platform.open(&[root_name, b"sub", b"file"]).unwrap();
+    let state = platform.state(&held).unwrap();
+    assert_eq!(without_id(state), expected(file));
+    assert!(!platform.lasting_id(state.file_id));
+    let held = platform.open(&[root_name, b"sub"]).unwrap();
+    assert_eq!(without_id(platform.state(&held).unwrap()), expected(sub));
+    let contents = || {
+        let mut seen = Vec::new();
+        let listing = platform.contents(&held, &mut |entry| {
+            seen.push((entry.name.to_vec(), without_id(entry.state)));
             ControlFlow::Continue(())
-        })
-    });
-    println!("listing: {listing:?} {seen:?}");
+        });
+        listing.map(|()| seen)
+    };
+    assert_eq!(contents(), Ok(vec![(b"file".to_vec(), expected(file))]));
+
+    // As from a server that gives no ids: nothing tells what is opened again from another.
+    forget_ids(u32::MAX);
+    let (again, listing) = (new().map(|_| ()), contents());
+    forget_ids(0);
+    let why = again.unwrap_err().to_string();
+    assert!(why.contains("does not tell"), "{why}");
+    assert!(matches!(listing, Err(Failure::Other(_))), "{listing:?}");
 }

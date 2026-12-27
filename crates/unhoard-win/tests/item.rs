@@ -189,45 +189,9 @@ fn assert_other<T: std::fmt::Debug>(result: Result<T, Failure>, what: &dyn std::
     );
 }
 
-/// A temporary folder where some names are such that only paths taken as they are lead to them:
-/// without them it could not be removed.
-struct Files {
-    folder: TempDir,
-    odd: Vec<PathBuf>,
-}
-
-impl Files {
-    fn new() -> Self {
-        Self {
-            folder: TempDir::new().unwrap(),
-            odd: Vec::new(),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.folder.path()
-    }
-
-    /// The path of an entry with such a name, to be removed with the rest.
-    fn odd(&mut self, below: &str) -> PathBuf {
-        let path = verbatim(self.path()).join(below);
-        self.odd.push(path.clone());
-        path
-    }
-}
-
-impl Drop for Files {
-    fn drop(&mut self) {
-        for path in &self.odd {
-            let _ = fs::remove_file(path);
-            let _ = fs::remove_dir_all(path);
-        }
-    }
-}
-
 /// `sub\file` of 5 bytes, `sub\deeper\other`, and `top`.
-fn some_files() -> Files {
-    let folder = Files::new();
+fn some_files() -> TempDir {
+    let folder = TempDir::new().unwrap();
     let root = folder.path();
     fs::create_dir_all(root.join(r"sub\deeper")).unwrap();
     write(&root.join(r"sub\file"), 5);
@@ -256,12 +220,12 @@ fn an_item_is_what_the_scan_saw() {
 
 #[test]
 fn a_name_that_is_not_exactly_that_of_the_disk_is_refused() {
-    let mut folder = some_files();
+    let folder = some_files();
     // Real names, which only paths taken as they are can lead to.
-    let dot = folder.odd("dot.");
+    let dot = verbatim(folder.path()).join("dot.");
     fs::create_dir(&dot).unwrap();
     write(&dot.join("file"), 1);
-    write(&folder.odd("space "), 1);
+    write(&verbatim(folder.path()).join("space "), 1);
     let root = folder.path();
     fs::create_dir(root.join("Größe")).unwrap();
     write(&root.join(r"Größe\file"), 1);
@@ -554,8 +518,8 @@ fn the_item_can_be_renamed_and_is_still_the_one_opened() {
 }
 
 /// A folder with one of each kind of entry.
-fn mixed() -> Files {
-    let mut folder = some_files();
+fn mixed() -> TempDir {
+    let folder = some_files();
     let sub = folder.path().join("sub");
     fs::create_dir(sub.join("empty folder")).unwrap();
     fs::create_dir(folder.path().join("away")).unwrap();
@@ -578,7 +542,7 @@ fn mixed() -> Files {
     fs::hard_link(sub.join("large"), sub.join(r"deeper\large too")).unwrap();
     fs::hard_link(sub.join("large"), folder.path().join("outside")).unwrap();
     fs::write(sub.join(OsString::from_wide(&[0xDC00, 0x20AC])), "x").unwrap();
-    write(&folder.odd(r"sub\file."), 3);
+    write(&verbatim(&sub).join("file."), 3);
     folder
 }
 
@@ -793,16 +757,6 @@ fn a_replaced_file_has_another_id() {
 }
 
 #[test]
-fn a_failed_test_leaves_no_odd_names_behind() {
-    let path = std::panic::catch_unwind(|| {
-        let folder = mixed();
-        std::panic::panic_any(folder.path().to_path_buf());
-    });
-    let path = path.unwrap_err().downcast::<PathBuf>().unwrap();
-    assert!(!path.exists());
-}
-
-#[test]
 fn a_refused_name_is_refused_behind_one_that_is_missing() {
     let folder = some_files();
     mklink(
@@ -819,6 +773,11 @@ fn a_refused_name_is_refused_behind_one_that_is_missing() {
         }
     }
     assert_eq!(disk.open(&["gone", "file"]).unwrap_err(), Failure::Missing);
+    // What stands for other names in a listing is no name of any of them.
+    for pattern in ["fil?", "*", "f*", "<", "fil>"] {
+        assert_other(disk.open(&["sub", pattern]), &pattern);
+        assert_other(disk.open(&["su?", "file"]), &"su?");
+    }
 }
 
 #[test]

@@ -12,6 +12,7 @@ use std::ptr;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    NtQueryDirectoryFile,
 };
 use windows_sys::Win32::Foundation::{
     HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
@@ -114,13 +115,7 @@ unsafe fn create_file(
     options: u32,
     descriptor: *const c_void,
 ) -> io::Result<File> {
-    let length =
-        u16::try_from(2 * name.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
-        Buffer: name.as_mut_ptr(),
-    };
+    let name = unicode(&mut name)?;
     let attributes = OBJECT_ATTRIBUTES {
         Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: from.as_raw_handle(),
@@ -153,6 +148,54 @@ unsafe fn create_file(
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) }.into())
 }
 
+/// Borrows `units`, though its type does not say so. A pointer to no units must be null, as some
+/// file systems look at it.
+fn unicode(units: &mut [u16]) -> io::Result<UNICODE_STRING> {
+    let length = u16::try_from(mem::size_of_val(units))
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    Ok(UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: if units.is_empty() {
+            ptr::null_mut()
+        } else {
+            units.as_mut_ptr()
+        },
+    })
+}
+
+/// Lists what is called `name` in an open folder, in the layout of `class`. `first` starts the
+/// listing, whose name then stays.
+pub(crate) fn list_named(
+    folder: &File,
+    name: &OsStr,
+    class: i32,
+    first: bool,
+    buffer: &mut [u64],
+) -> io::Result<()> {
+    let mut name = child_name(name)?;
+    let name = unicode(&mut name)?;
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is open and synchronous, so that the call returns only when it has
+    // ended, `buffer` is writable for the size passed and the name outlives the call.
+    let result = unsafe {
+        NtQueryDirectoryFile(
+            folder.as_raw_handle(),
+            ptr::null_mut(),
+            None,
+            ptr::null(),
+            &mut status,
+            buffer.as_mut_ptr().cast(),
+            mem::size_of_val(buffer) as u32,
+            class,
+            0,
+            &name,
+            first.into(),
+        )
+    };
+    nt_result(result)
+}
+
 pub(crate) fn nt_result(status: NTSTATUS) -> io::Result<()> {
     if status >= 0 {
         return Ok(());
@@ -165,6 +208,17 @@ pub(crate) fn nt_result(status: NTSTATUS) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_name_is_a_null_pointer() {
+        let mut name = [97, 98];
+        let start = name.as_mut_ptr();
+        let two = unicode(&mut name).unwrap();
+        assert_eq!((two.Length, two.Buffer), (4, start));
+        let none = unicode(&mut []).unwrap();
+        assert_eq!((none.Length, none.MaximumLength), (0, 0));
+        assert!(none.Buffer.is_null());
+    }
 
     #[test]
     fn only_a_plain_name_of_an_entry_is_taken() {

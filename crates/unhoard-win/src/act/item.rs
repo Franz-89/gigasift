@@ -11,6 +11,7 @@ use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 
 use unhoard_actions::{Entry, Failure, Kind, State};
 use unhoard_core::record::Flags;
@@ -23,20 +24,21 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_LIST_DIRECTORY,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_STANDARD_INFO,
-    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
 };
 
 use super::WinPlatform;
 use super::hooks::{self, Step};
+use crate::local::{resolve_local, starts_on_server};
 use crate::ntfs::record;
-use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at, reopen};
+use crate::relative::{SHARE_ALL, SHARE_FOLDER, child_name, open_at, reopen};
 use crate::volume::QuietErrors;
 use crate::walk::{
-    self, BUFFER_WORDS, INVENTED_MIN, Identity, Listing, VolumeFacts, flags, identity_of,
-    is_remote, matches_listing, narrow_id, os_name, query, volume_facts,
+    self, BUFFER_WORDS, INVENTED_MIN, Identity, Listing, Read, VolumeFacts, flags, identity_of,
+    is_remote, narrow_id, os_name, query, volume_facts,
 };
 
 /// What the scan needed too. Being allowed to list a folder is also what makes Windows mind how
@@ -47,6 +49,9 @@ const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
 /// itself, which are never compared.
 const NO_ID: u64 = INVENTED_MIN;
 
+/// Room for the listing of one entry, whose name has at most 255 characters.
+const ONE_ENTRY_WORDS: usize = 128;
+
 /// An opened item, and the folders around it.
 ///
 /// The folders cannot be renamed, moved or exchanged while this exists; reading and writing what
@@ -55,6 +60,9 @@ const NO_ID: u64 = INVENTED_MIN;
 #[derive(Debug)]
 pub struct Held {
     item: File,
+    /// Whether the folder of the item told, when this was opened, that its content is elsewhere.
+    /// Some of that shows only there.
+    away: bool,
     /// From the root to the folder of the item. Held, and not used.
     _around: Vec<File>,
 }
@@ -96,62 +104,108 @@ impl Grip {
     };
 }
 
-/// What tells a root from another one at the same path.
+/// What tells an open file, folder or link from any other, also from one at the same path.
 #[derive(PartialEq, Eq, Debug)]
-pub(super) struct Mark {
-    volume: u64,
+struct Same {
     /// `None` where the file system tells none.
     identity: Option<Identity>,
     /// Without an identity, the place of its entry on the disk. The date alone is not enough:
     /// exFAT counts it in steps of 10 ms, and a copy can be given that of the original.
     place: Option<u64>,
+    kind: Kind,
     created: i64,
+}
+
+impl Same {
+    /// Fails where nothing can tell: a server that gives no ids may give another place each
+    /// time, or the same one for something else.
+    fn of(file: &File) -> io::Result<Self> {
+        let told = ask(file)?;
+        let place = match told.identity {
+            Some(_) => None,
+            None if is_remote(file) => {
+                return Err(io::Error::other(
+                    "the server does not tell one file from another",
+                ));
+            }
+            None => Some(entry_place(file)?),
+        };
+        Ok(Self {
+            identity: told.identity,
+            place,
+            kind: told.kind,
+            created: told.created,
+        })
+    }
+}
+
+/// What tells a root from another one at the same path.
+#[derive(PartialEq, Eq, Debug)]
+pub(super) struct Mark {
+    volume: u64,
+    folder: Same,
 }
 
 impl Mark {
     pub(super) fn of(folder: &File, facts: &VolumeFacts) -> io::Result<Self> {
-        let identity = identity_of(folder);
-        // A server may give another place each time, and would never be the same again.
-        let place = if identity.is_none() && !is_remote(folder) {
-            Some(entry_place(folder)?)
-        } else {
-            None
-        };
+        let folder = Same::of(folder)?;
+        // FAT has neither. Any other volume must not count as one like it for want of an answer.
+        if folder.identity.is_none() && facts.hard_links {
+            return Err(io::Error::other("the volume does not tell its files apart"));
+        }
         Ok(Self {
             volume: facts.id,
-            identity,
-            place,
-            created: basic_info(folder)?.CreationTime,
+            folder,
         })
     }
 
     pub(super) fn id(&self) -> Option<[u8; 16]> {
-        self.identity.map(|identity| identity.id)
+        self.folder.identity.map(|identity| identity.id)
     }
 }
 
-/// Where the entry of an open folder is on the disk, on a file system without ids. A rename puts
-/// it elsewhere, so the folder may no longer count as the same even with its old name back.
-fn entry_place(folder: &File) -> io::Result<u64> {
+/// Where the entry of an open file is on the disk, on a file system without ids. A rename puts
+/// it elsewhere, so the file may no longer count as the same even with its old name back.
+fn entry_place(file: &File) -> io::Result<u64> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open and `info` is writable.
-    if unsafe { GetFileInformationByHandle(folder.as_raw_handle(), &mut info) } == 0 {
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
 }
 
-/// Opens the root of a scan by its path, followed as the scan did, and holds it in place.
+/// Opens the root of a scan by its path and holds it in place. Links are followed as the scan
+/// did, but none from a path of this computer to a server: only a root that is itself on a server
+/// is one that the user chose.
 pub(super) fn open_root(path: &OsStr) -> io::Result<(File, VolumeFacts)> {
-    let folder = OpenOptions::new()
-        .access_mode(FOLDER_ACCESS)
-        .share_mode(SHARE_FOLDER)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL)
-        .open(path)?;
-    if !folder.metadata()?.is_dir() {
+    let path = Path::new(path);
+    let mut options = OpenOptions::new();
+    options.access_mode(FOLDER_ACCESS).share_mode(SHARE_FOLDER);
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL;
+    let folder = if starts_on_server(path)? {
+        options.custom_flags(flags).open(path)?
+    } else {
+        // What is found has no links left, and one that takes its place now is not followed.
+        let folder = options
+            .custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(resolve_local(path)?)?;
+        if is_remote(&folder) {
+            return Err(io::Error::other("the folder is on a network volume"));
+        }
+        folder
+    };
+    let told = ask(&folder)?;
+    if told.kind != Kind::Directory {
         return Err(io::ErrorKind::NotADirectory.into());
     }
+    if told.cloud {
+        return Err(io::Error::other(CLOUD_ONLY));
+    }
     let facts = volume_facts(&folder).map_err(|error| io::Error::other(error.to_string()))?;
+    if !facts.told {
+        return Err(io::Error::other("the volume does not tell what it can do"));
+    }
     Ok((folder, facts))
 }
 
@@ -163,6 +217,8 @@ struct Told {
     logical: u64,
     /// As Windows counts: hundreds of nanoseconds since 1601.
     written: i64,
+    /// Counted in the same way.
+    created: i64,
     cloud: bool,
 }
 
@@ -186,6 +242,7 @@ fn ask(file: &File) -> io::Result<Told> {
         kind: kind_of(attributes, tag),
         logical: content(attributes, size),
         written: basic.LastWriteTime,
+        created: basic.CreationTime,
         cloud: is_away(attributes),
     })
 }
@@ -222,9 +279,16 @@ fn is_away(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
 }
 
-/// The same file, folder or link through a handle of its own, wherever it is by now.
-fn regrip(file: &File, grip: Grip) -> io::Result<File> {
-    reopen(file, grip.access, grip.share, FILE_OPEN_NO_RECALL).map(hooks::reopened)
+/// The same file, folder or link through a handle of its own, wherever it is by now. On a server
+/// opening again can go by the path and find another one, so it is asked who it is.
+fn regrip(file: &File, grip: Grip) -> Result<File, Failure> {
+    let same = Same::of(file).map_err(failure)?;
+    let again = reopen(file, grip.access, grip.share, FILE_OPEN_NO_RECALL).map(hooks::reopened);
+    let again = again.map_err(failure)?;
+    if Same::of(&again).map_err(failure)? != same {
+        return Err(refused("something else is in its place by now"));
+    }
+    Ok(again)
 }
 
 /// Where an open file is on its volume, spelled as on the disk: with the case each name has, and
@@ -253,24 +317,31 @@ fn place_of(file: &File) -> io::Result<Vec<u16>> {
     }
 }
 
-/// The place of the entry `name` of a folder.
-fn below(folder: &[u16], name: &OsStr) -> Vec<u16> {
+/// Makes the place of a folder that of its entry `name`.
+fn descend(place: &mut Vec<u16>, name: &OsStr) {
     let separator = u16::from(b'\\');
-    let mut place = folder.to_vec();
     if place.last() != Some(&separator) {
         place.push(separator);
     }
     place.extend(name.encode_wide());
-    place
 }
 
-/// Refuses what was opened by a name that is not its own, but another way to write it.
+/// Refuses what was opened by a name that is not its own, but another way to write it. The
+/// volume need not be compared: from an open folder Windows follows no link to another one.
 fn check_place(file: &File, place: &[u16]) -> Result<(), Failure> {
     if place_of(file).map_err(failure)? == place {
         Ok(())
     } else {
-        Err(refused("the disk has another name for it, or it has moved"))
+        Err(another_name())
     }
+}
+
+fn another_name() -> Failure {
+    refused("the disk has another name for it, or it has moved")
+}
+
+fn damaged() -> Failure {
+    refused("the listing of a folder is damaged")
 }
 
 /// The name of a component as the system takes it, unless there is any doubt about it.
@@ -285,8 +356,11 @@ fn exact_name(bytes: &[u8]) -> Result<OsString, Failure> {
     if matches!(bytes.last(), Some(b'.' | b' ')) {
         return Err(refused("the name ends in a dot or a space"));
     }
+    child_name(&name).map_err(|_| refused("the name is not one of an entry"))?;
     Ok(name)
 }
+
+const CLOUD_ONLY: &str = "only the cloud can tell what is in the folder";
 
 fn refused(why: &str) -> Failure {
     Failure::Other(why.to_string())
@@ -318,6 +392,8 @@ fn entry_failure(error: io::Error) -> Failure {
 /// A folder of a listing that has been read, and those in it still to be.
 struct Level {
     folder: File,
+    /// How much of the current place is that of this folder.
+    place: usize,
     pending: Vec<Pending>,
 }
 
@@ -332,12 +408,17 @@ struct Pending {
 impl WinPlatform {
     /// True only for ids that NTFS or ReFS give on a disk of this computer. A server may make
     /// them up, and on FAT an id is the place of an entry, which another one can have next.
+    ///
+    /// Where this is false, as on exFAT and for what has an id on ReFS that does not fit the
+    /// tree, an item is recognised only by its path, kind, size and date, to the second. Another
+    /// one put in its place on purpose, with all of them equal, goes unnoticed.
     pub fn lasting_id(&self, file_id: u64) -> bool {
         self.lasting && file_id < INVENTED_MIN
     }
 
     /// Names that end in a dot or a space are always refused, even where the disk has them.
-    /// So is what lies deeper than the 32,767 characters that Windows can tell a path in.
+    /// So is what lies deeper than the 32,767 characters that Windows can tell a path in, and
+    /// what is in a folder that only the cloud can list.
     pub fn open(&self, path: &[&[u8]]) -> Result<Held, Failure> {
         self.open_with(path, Grip::ASKING)
     }
@@ -360,20 +441,82 @@ impl WinPlatform {
         let mut place = place_of(&folder).map_err(failure)?;
         let mut around = Vec::with_capacity(path.len() - 1);
         for name in &folders {
-            place = below(&place, name);
-            let inner = hold_folder(&folder, name, &place)?;
+            descend(&mut place, name);
+            let inner = self.hold_folder(&folder, name, &place)?;
             around.push(folder);
             folder = inner;
         }
-        let place = below(&place, &item);
-        let opened = open_at(&folder, &item, grip.access, grip.share, FILE_OPEN_NO_RECALL);
-        let opened = opened.map_err(failure)?;
-        check_place(&opened, &place)?;
+        descend(&mut place, &item);
+        let (item, told) = self.open_entry(&folder, &item, &place, grip)?;
         around.push(folder);
         Ok(Held {
-            item: opened,
+            item,
+            away: told.cloud,
             _around: around,
         })
+    }
+
+    /// Opens the entry `name` of a held folder that has not been listed yet, which must be at
+    /// `place` and be what the folder lists.
+    fn open_entry(
+        &self,
+        folder: &File,
+        name: &OsStr,
+        place: &[u16],
+        grip: Grip,
+    ) -> Result<(File, Told), Failure> {
+        let listed = listed(folder, name)?;
+        let file = open_at(folder, name, grip.access, grip.share, FILE_OPEN_NO_RECALL);
+        let file = file.map_err(failure)?;
+        check_place(&file, place)?;
+        let mut told = ask(&file).map_err(failure)?;
+        let kind = kind_of(listed.attributes, listed.tag);
+        if !self.is_listed(&told, kind, listed.file_id) {
+            return Err(refused("it is not what its folder lists"));
+        }
+        // A handle does not tell all of it.
+        told.cloud |= is_away(listed.attributes);
+        Ok((file, told))
+    }
+
+    /// Opens the folder `name` of a held one and holds it in its place, which must be `place`.
+    fn hold_folder(&self, parent: &File, name: &OsStr, place: &[u16]) -> Result<File, Failure> {
+        // Asked first, as a link or file need not let itself be opened like a folder.
+        let (found, told) = self.open_entry(parent, name, place, Grip::ASKING)?;
+        if told.kind != Kind::Directory {
+            return Err(Failure::Missing);
+        }
+        if told.cloud {
+            return Err(refused(CLOUD_ONLY));
+        }
+        hooks::reached(Step::FolderAsked);
+        let holding = Grip {
+            access: FOLDER_ACCESS,
+            share: SHARE_FOLDER,
+        };
+        let folder = regrip(&found, holding)?;
+        // Until now it could still be moved, or become a link.
+        if ask(&folder).map_err(failure)?.kind != Kind::Directory {
+            return Err(refused("a folder on the way has become a link"));
+        }
+        check_place(&folder, place)?;
+        hooks::reached(Step::FolderHeld);
+        Ok(folder)
+    }
+
+    /// Whether what was opened is on the volume of the scan, as far as ids can tell: there none
+    /// that is missing is taken for a good one.
+    fn is_here(&self, told: &Told) -> bool {
+        self.checked
+            .is_none_or(|serial| told.identity.is_some_and(|found| found.serial == serial))
+    }
+
+    /// Whether what was opened is what a folder listed. Unlike a scan, which must not lose what
+    /// is healthy, this takes a missing id for a difference.
+    fn is_listed(&self, told: &Told, kind: Kind, id: Option<[u8; 16]>) -> bool {
+        told.kind == kind
+            && self.is_here(told)
+            && (self.checked.is_none() || id == told.identity.map(|found| found.id))
     }
 
     /// Opens the root again, which must still be what it was.
@@ -399,8 +542,15 @@ impl WinPlatform {
     /// and the listings give the same. Of a file open for writing it is the size it has reached,
     /// and of one with several names its own, whatever the folder of each name says. A scan may
     /// have had older ones, and then the file counts as changed.
+    ///
+    /// Whether the content is in the cloud is what the folder of the item said when it was
+    /// opened, or the item says now.
     pub fn state(&self, held: &Held) -> Result<State, Failure> {
-        let told = ask(&held.item).map_err(failure)?;
+        let mut told = ask(&held.item).map_err(failure)?;
+        if !self.is_here(&told) {
+            return Err(refused("it does not say which file of the volume it is"));
+        }
+        told.cloud |= held.away;
         Ok(self.state_of(&told))
     }
 
@@ -410,9 +560,9 @@ impl WinPlatform {
     /// it by this one. The tree has the real size of such a file, from the index or from the file
     /// itself, and would never match.
     ///
-    /// Only what is in the cloud is taken as listed, as it must not be opened. As in a scan, a
-    /// folder that is there as a whole is not entered, and one that is partly here is listed. Of
-    /// both [`State::cloud`] tells that there may be more in them.
+    /// Only what is in the cloud is taken as listed, as it must not be opened. A folder that is
+    /// there, as a whole or in part, is given as such and then is an error, whatever the scan
+    /// did: listing it could ask the provider, and leaving it out would look complete.
     ///
     /// An entry that is gone when its turn comes, or is something else, is an error.
     pub fn contents(
@@ -421,15 +571,20 @@ impl WinPlatform {
         visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
         let _quiet = QuietErrors::new();
-        if ask(&held.item).map_err(failure)?.kind != Kind::Directory {
+        let state = self.state(held)?;
+        if state.kind != Kind::Directory {
             return Err(refused("only a folder can be listed"));
+        }
+        if state.cloud {
+            return Err(refused(CLOUD_ONLY));
         }
         // Each listing needs a handle of its own, to start at the beginning.
         let listing = Grip {
             access: FOLDER_ACCESS,
             share: SHARE_ALL,
         };
-        let mut folder = regrip(&held.item, listing).map_err(failure)?;
+        let mut folder = regrip(&held.item, listing)?;
+        let mut place = place_of(&folder).map_err(failure)?;
         let mut number = 0;
         let mut count = 0;
         let mut buffer = vec![0u64; BUFFER_WORDS];
@@ -444,9 +599,10 @@ impl WinPlatform {
                     name: entry.name.as_encoded_bytes(),
                     state,
                 });
-                if state.kind == Kind::Directory
-                    && entry.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN == 0
-                {
+                if state.kind == Kind::Directory && flow.is_continue() {
+                    if state.cloud {
+                        return Err(refused(CLOUD_ONLY));
+                    }
                     pending.push(Pending {
                         name: entry.name,
                         id,
@@ -458,14 +614,20 @@ impl WinPlatform {
             if list(&folder, &mut buffer, &mut take)?.is_break() {
                 return Ok(());
             }
-            levels.push(Level { folder, pending });
+            levels.push(Level {
+                folder,
+                place: place.len(),
+                pending,
+            });
 
             let next = loop {
                 let Some(level) = levels.last_mut() else {
                     return Ok(());
                 };
                 if let Some(next) = level.pending.pop() {
-                    let opened = self.enter(&level.folder, &next)?;
+                    place.truncate(level.place);
+                    descend(&mut place, &next.name);
+                    let opened = self.enter(&level.folder, &next, &place)?;
                     break (opened, next.number);
                 }
                 levels.pop();
@@ -475,7 +637,7 @@ impl WinPlatform {
     }
 
     /// Opens a folder that has just been listed, by the name it had, for its own listing.
-    fn enter(&self, parent: &File, listed: &Pending) -> Result<File, Failure> {
+    fn enter(&self, parent: &File, listed: &Pending, place: &[u16]) -> Result<File, Failure> {
         let folder = open_at(
             parent,
             &listed.name,
@@ -485,10 +647,13 @@ impl WinPlatform {
         )
         .map_err(entry_failure)?;
         let told = ask(&folder).map_err(entry_failure)?;
-        if told.kind != Kind::Directory || !matches_listing(self.checked, listed.id, told.identity)
-        {
+        if !self.is_listed(&told, Kind::Directory, listed.id) {
             return Err(changed());
         }
+        if told.cloud {
+            return Err(refused(CLOUD_ONLY));
+        }
+        check_place(&folder, place)?;
         Ok(folder)
     }
 
@@ -501,11 +666,14 @@ impl WinPlatform {
         hooks::reached(Step::EntryListed);
         let kind = kind_of(entry.attributes, entry.tag);
         if is_away(entry.attributes) {
+            if self.checked.is_some() && entry.file_id.is_none() {
+                return Err(refused("the listing does not say which file it is"));
+            }
             let state = State {
                 file_id: tree_id(entry.file_id),
                 kind,
                 logical: content(entry.attributes, entry.logical),
-                modified: entry.modified,
+                modified: self.unix_time(entry.written),
                 cloud: true,
             };
             return Ok((state, entry.file_id));
@@ -519,7 +687,7 @@ impl WinPlatform {
         )
         .map_err(entry_failure)?;
         let told = ask(&file).map_err(entry_failure)?;
-        if told.kind != kind || !matches_listing(self.checked, entry.file_id, told.identity) {
+        if !self.is_listed(&told, kind, entry.file_id) {
             return Err(changed());
         }
         let id = told.identity.map(|identity| identity.id);
@@ -531,12 +699,16 @@ impl WinPlatform {
             file_id: tree_id(told.identity.map(|identity| identity.id)),
             kind: told.kind,
             logical: told.logical,
-            modified: match self.method {
-                // The two differ on files without a date.
-                Method::FileIndex => record::unix_time(told.written as u64),
-                Method::Walk => walk::unix_time(told.written),
-            },
+            modified: self.unix_time(told.written),
             cloud: told.cloud,
+        }
+    }
+
+    /// A date as the scan gave it: the two ways differ on files without one.
+    fn unix_time(&self, written: i64) -> i64 {
+        match self.method {
+            Method::FileIndex => record::unix_time(written as u64),
+            Method::Walk => walk::unix_time(written),
         }
     }
 }
@@ -547,31 +719,29 @@ fn tree_id(id: Option<[u8; 16]>) -> u64 {
     id.and_then(narrow_id).unwrap_or(NO_ID)
 }
 
-/// Opens the folder `name` of an open one and holds it in its place, which must be `place`.
-fn hold_folder(parent: &File, name: &OsStr, place: &[u16]) -> Result<File, Failure> {
-    // Asked first, as a link or file need not let itself be opened like a folder.
-    let found = open_at(
-        parent,
-        name,
-        FILE_READ_ATTRIBUTES,
-        SHARE_ALL,
-        FILE_OPEN_NO_RECALL,
-    );
-    let found = found.map_err(failure)?;
-    check_place(&found, place)?;
-    if ask(&found).map_err(failure)?.kind != Kind::Directory {
-        return Err(Failure::Missing);
+/// What a held folder that has not been listed yet lists as exactly `name`. Asked before the
+/// entry is opened, as only this tells all about the cloud.
+fn listed(folder: &File, name: &OsStr) -> Result<walk::Entry, Failure> {
+    let mut buffer = [0u64; ONE_ENTRY_WORDS];
+    let mut listing = Listing::new(true);
+    let mut other = false;
+    loop {
+        let entries = match listing.read_named(folder, name, &mut buffer) {
+            Ok(Read::Entries(entries, 0)) => entries,
+            Ok(Read::Entries(..)) => return Err(damaged()),
+            Ok(Read::IdsRefused) => continue,
+            Ok(Read::End) if other => return Err(another_name()),
+            Ok(Read::End) => return Err(Failure::Missing),
+            Err(error) => return Err(failure(error)),
+        };
+        for mut entry in entries {
+            if entry.name == name {
+                hooks::listed(&mut entry);
+                return Ok(entry);
+            }
+            other = true;
+        }
     }
-    hooks::reached(Step::FolderAsked);
-    let holding = Grip {
-        access: FOLDER_ACCESS,
-        share: SHARE_FOLDER,
-    };
-    let folder = regrip(&found, holding).map_err(failure)?;
-    // Until now it could still be moved.
-    check_place(&folder, place)?;
-    hooks::reached(Step::FolderHeld);
-    Ok(folder)
 }
 
 /// Gives every entry of an open folder to `take`, until that breaks.
@@ -581,10 +751,13 @@ fn list(
     take: &mut dyn FnMut(walk::Entry) -> Result<ControlFlow<()>, Failure>,
 ) -> Result<ControlFlow<()>, Failure> {
     let mut listing = Listing::new(true);
-    while let Some((entries, damaged)) = listing.read(folder, buffer).map_err(entry_failure)? {
-        if damaged > 0 {
-            return Err(refused("the listing of a folder is damaged"));
-        }
+    loop {
+        let entries = match listing.read(folder, buffer).map_err(entry_failure)? {
+            Read::Entries(entries, 0) => entries,
+            Read::Entries(..) => return Err(damaged()),
+            Read::IdsRefused => continue,
+            Read::End => return Ok(ControlFlow::Continue(())),
+        };
         for mut entry in entries {
             hooks::listed(&mut entry);
             if take(entry)?.is_break() {
@@ -592,14 +765,12 @@ fn list(
             }
         }
     }
-    Ok(ControlFlow::Continue(()))
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::mem;
-    use std::path::Path;
 
     use tempfile::TempDir;
     use unhoard_core::scan::{Progress, Scanner};
@@ -758,11 +929,9 @@ mod tests {
 
         let alone = regrip(&held.item, Grip::ALONE).unwrap();
         assert_eq!(identity_of(&alone), identity_of(&held.item));
-        assert!(
-            place_of(&alone)
-                .unwrap()
-                .ends_with(&below(&[], "renamed".as_ref()))
-        );
+        let mut renamed = Vec::new();
+        descend(&mut renamed, "renamed".as_ref());
+        assert!(place_of(&alone).unwrap().ends_with(&renamed));
         delete(&alone).unwrap();
         drop((alone, held));
 
@@ -826,6 +995,8 @@ mod tests {
     fn an_entry_that_became_something_else_is_an_error() {
         let (folder, disk) = some_items();
         let (root, _) = open_root(folder.path().as_os_str()).unwrap();
+        let mut place = place_of(&root).unwrap();
+        descend(&mut place, "folder".as_ref());
         let mut buffer = vec![0u64; BUFFER_WORDS];
         let mut entries = Vec::new();
         let all = list(&root, &mut buffer, &mut |entry| {
@@ -843,7 +1014,7 @@ mod tests {
             number: 1,
         };
         assert!(disk.entry_state(&root, &file).is_ok());
-        assert!(disk.enter(&root, &pending).is_ok());
+        assert!(disk.enter(&root, &pending, &place).is_ok());
 
         // Exchanged for others of the same kind and name.
         let path = |name: &str| folder.path().join(name);
@@ -853,13 +1024,13 @@ mod tests {
         fs::create_dir(path("folder")).unwrap();
         assert_eq!(disk.entry_state(&root, &file).unwrap_err(), changed());
         assert_eq!(disk.entry_state(&root, &inner).unwrap_err(), changed());
-        assert_eq!(disk.enter(&root, &pending).unwrap_err(), changed());
+        assert_eq!(disk.enter(&root, &pending, &place).unwrap_err(), changed());
 
         fs::remove_dir(path("folder")).unwrap();
-        assert_eq!(disk.enter(&root, &pending).unwrap_err(), changed());
+        assert_eq!(disk.enter(&root, &pending, &place).unwrap_err(), changed());
         fs::write(path("folder"), "a file now").unwrap();
         assert_eq!(disk.entry_state(&root, &inner).unwrap_err(), changed());
-        assert_eq!(disk.enter(&root, &pending).unwrap_err(), changed());
+        assert_eq!(disk.enter(&root, &pending, &place).unwrap_err(), changed());
     }
 
     #[test]
@@ -870,6 +1041,7 @@ mod tests {
             kind: Kind::File,
             logical: 1,
             written,
+            created: 0,
             cloud: false,
         };
         let day_one = 116_444_736_000_000_000;
@@ -912,8 +1084,9 @@ mod tests {
 
     fn hold(disk: &WinPlatform, name: &str) -> Result<File, Failure> {
         let root = disk.hold_root()?;
-        let place = below(&place_of(&root).unwrap(), name.as_ref());
-        hold_folder(&root, name.as_ref(), &place)
+        let mut place = place_of(&root).unwrap();
+        descend(&mut place, name.as_ref());
+        disk.hold_folder(&root, name.as_ref(), &place)
     }
 
     #[track_caller]
@@ -959,7 +1132,7 @@ mod tests {
         assert_other(listing);
 
         hooks::reopen_as(open(&other));
-        assert_other(regrip(&held.item, Grip::ACTING).map_err(failure));
+        assert_other(regrip(&held.item, Grip::ACTING));
         assert!(regrip(&held.item, Grip::ACTING).is_ok());
     }
 
@@ -969,19 +1142,40 @@ mod tests {
         let held = open_item(folder.path(), &disk, "folder", Grip::ASKING).unwrap();
         let mut ignore = |_: &Entry<'_>| ControlFlow::Continue(());
         assert_eq!(disk.contents(&held, &mut ignore), Ok(()));
-        hooks::at(Step::EntryListed, hooks::forget_id);
+        hooks::at(Step::EntryListed, || hooks::forget_ids(1));
         assert_other(disk.contents(&held, &mut ignore));
 
         // Nor one that is entered, or opened by itself.
         fs::create_dir(folder.path().join(r"folder\sub")).unwrap();
         fs::remove_file(folder.path().join(r"folder\inner")).unwrap();
         let entered = disk.contents(&held, &mut |_| {
-            hooks::forget_id();
+            hooks::forget_ids(1);
             ControlFlow::Continue(())
         });
         assert_other(entered);
-        hooks::forget_id();
+        hooks::forget_ids(1);
         assert_other(disk.state(&held));
+
+        // Nor one that must not be opened to be asked.
+        let (root, facts) = open_root(folder.path().as_os_str()).unwrap();
+        let mut away = walk::Entry {
+            name: "away".into(),
+            file_id: Some(77u128.to_le_bytes()),
+            attributes: FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            tag: 0,
+            logical: 1,
+            allocated: 0,
+            modified: 0,
+            written: 0,
+        };
+        assert!(disk.entry_state(&root, &away).is_ok());
+        away.file_id = None;
+        assert_other(disk.entry_state(&root, &away));
+
+        // Nor a root, which would count as one of a volume without ids.
+        assert!(Mark::of(&root, &facts).is_ok());
+        hooks::forget_ids(1);
+        assert!(Mark::of(&root, &facts).is_err());
     }
 
     #[test]
@@ -1012,6 +1206,7 @@ mod tests {
                     kind: Kind::File,
                     logical: 1,
                     written,
+                    created: 0,
                     cloud: true,
                 };
                 let (listed, _) = disk.entry_state(&root, &entry).unwrap();

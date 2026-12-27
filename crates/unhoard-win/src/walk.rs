@@ -22,7 +22,8 @@ use unhoard_core::scan::{
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Own, Tree, TreeBuilder};
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileFsDeviceInformation, NtQueryVolumeInformationFile,
+    FileFsDeviceInformation, FileFullDirectoryInformation, FileIdExtdDirectoryInformation,
+    NtQueryVolumeInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE,
@@ -47,6 +48,7 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::ntfs::reader::discard;
+use crate::relative::list_named;
 use crate::reparse::{is_cloud, is_link};
 use crate::volume::{DriveKind, QuietErrors, Volume};
 
@@ -376,12 +378,13 @@ impl Walk<'_> {
     ) -> io::Result<()> {
         let mut listing = Listing::new(!self.without_ids.load(Ordering::Relaxed));
         while !self.progress.is_cancelled() {
-            let more = listing.read(directory, buffer);
-            if listing.class == Class::Full {
-                self.without_ids.store(true, Ordering::Relaxed);
-            }
-            let Some((mut entries, damaged)) = more? else {
-                break;
+            let (mut entries, damaged) = match listing.read(directory, buffer)? {
+                Read::Entries(entries, damaged) => (entries, damaged),
+                Read::IdsRefused => {
+                    self.without_ids.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                Read::End => break,
             };
             let unmeasured = measure(&mut entries, |entry| {
                 real_size(&join(path, &entry.name), |file| {
@@ -525,29 +528,61 @@ impl Listing {
         }
     }
 
-    /// The next entries and how many were damaged; `None` at the end.
-    pub(crate) fn read(
+    /// Asks for more once.
+    pub(crate) fn read(&mut self, directory: &File, buffer: &mut [u64]) -> io::Result<Read> {
+        let answer = read_entries(directory, self.class.of(self.first), buffer);
+        self.answered(answer, buffer)
+    }
+
+    /// The same for the one entry `name`, and any that another spelling of it stands for. The
+    /// directory must not have been listed through this handle, which keeps to the first name
+    /// it is asked for.
+    pub(crate) fn read_named(
         &mut self,
         directory: &File,
+        name: &OsStr,
         buffer: &mut [u64],
-    ) -> io::Result<Option<(Vec<Entry>, u64)>> {
-        while let Err(error) = read_entries(directory, self.class.of(self.first), buffer) {
-            match error.raw_os_error().map(|code| code as u32) {
-                Some(ERROR_NO_MORE_FILES) => return Ok(None),
-                // What an empty directory without `.` and `..` may answer.
-                Some(ERROR_FILE_NOT_FOUND) if self.first => return Ok(None),
-                Some(
-                    ERROR_INVALID_PARAMETER
-                    | ERROR_NOT_SUPPORTED
-                    | ERROR_INVALID_LEVEL
-                    | ERROR_INVALID_FUNCTION,
-                ) if self.first && self.class == Class::Extended => self.class = Class::Full,
-                _ => return Err(error),
-            }
-        }
-        self.first = false;
-        Ok(Some(parse(bytes(buffer), self.class)))
+    ) -> io::Result<Read> {
+        buffer.fill(0);
+        let class = match self.class {
+            Class::Extended => FileIdExtdDirectoryInformation,
+            Class::Full => FileFullDirectoryInformation,
+        };
+        let answer = list_named(directory, name, class, self.first, buffer);
+        self.answered(answer, buffer)
     }
+
+    fn answered(&mut self, answer: io::Result<()>, buffer: &[u64]) -> io::Result<Read> {
+        let Err(error) = answer else {
+            self.first = false;
+            let (entries, damaged) = parse(bytes(buffer), self.class);
+            return Ok(Read::Entries(entries, damaged));
+        };
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_NO_MORE_FILES) => Ok(Read::End),
+            // What an empty directory without `.` and `..` may answer.
+            Some(ERROR_FILE_NOT_FOUND) if self.first => Ok(Read::End),
+            Some(
+                ERROR_INVALID_PARAMETER
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_LEVEL
+                | ERROR_INVALID_FUNCTION,
+            ) if self.first && self.class == Class::Extended => {
+                self.class = Class::Full;
+                Ok(Read::IdsRefused)
+            }
+            _ => Err(error),
+        }
+    }
+}
+
+/// What came of one question.
+pub(crate) enum Read {
+    /// The next entries and how many were damaged.
+    Entries(Vec<Entry>, u64),
+    /// Nothing yet: the next question is to be the first one without ids.
+    IdsRefused,
+    End,
 }
 
 /// What a listing says about one name.
@@ -563,7 +598,6 @@ pub(crate) struct Entry {
     pub(crate) allocated: u64,
     pub(crate) modified: i64,
     /// The same, as Windows counts it.
-    #[expect(dead_code, reason = "dates are not compared by it yet")]
     pub(crate) written: i64,
 }
 
@@ -887,7 +921,7 @@ pub(crate) unsafe fn query<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> 
 /// Who a file is, as far as it tells.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Identity {
-    serial: u64,
+    pub(crate) serial: u64,
     pub(crate) id: [u8; 16],
 }
 
@@ -930,6 +964,8 @@ pub(crate) fn matches_listing(
 
 pub(crate) struct VolumeFacts {
     pub(crate) id: u64,
+    /// Whether the volume told its features, without which nothing below relies on ids.
+    pub(crate) told: bool,
     /// The 64-bit number as the files of the volume tell it, if the root told one.
     serial: Option<u64>,
     /// See [`trusted_serial`].
@@ -976,6 +1012,7 @@ pub(crate) fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
             0,
         )
     };
+    let told = read != 0;
     // Some network file systems do not answer: their files then count name by name.
     let (serial, features) = if read == 0 {
         (0, 0)
@@ -1002,6 +1039,7 @@ pub(crate) fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
         } else {
             u64::from(serial)
         },
+        told,
         serial: (read != 0 && long != 0).then_some(long),
         checked: trusted_serial(is_remote(directory), features, identity_of(directory)),
         hard_links: features & FILE_SUPPORTS_HARD_LINKS != 0,

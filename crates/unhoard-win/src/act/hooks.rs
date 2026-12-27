@@ -3,7 +3,7 @@
 //! anything.
 
 #[cfg(any(test, feature = "test-hooks"))]
-pub use set::{Listed, at, forget_id, list_as, reopen_as};
+pub use set::{Listed, at, forget_ids, list_as, reopen_as};
 #[cfg(any(test, feature = "test-hooks"))]
 pub(super) use set::{identified, listed, reached, reopened};
 
@@ -59,7 +59,7 @@ mod set {
     thread_local! {
         static ACTS: RefCell<Vec<Act>> = const { RefCell::new(Vec::new()) };
         static LISTED: RefCell<Vec<(OsString, u32)>> = const { RefCell::new(Vec::new()) };
-        static FORGOTTEN: Cell<bool> = const { Cell::new(false) };
+        static FORGOTTEN: Cell<u32> = const { Cell::new(0) };
         static REOPENED: RefCell<Option<File>> = const { RefCell::new(None) };
     }
 
@@ -90,13 +90,15 @@ mod set {
         REOPENED.set(Some(file));
     }
 
-    /// The next thing that is asked who it is does not say.
-    pub fn forget_id() {
-        FORGOTTEN.set(true);
+    /// The next `count` times that something is asked who it is, it does not say.
+    pub fn forget_ids(count: u32) {
+        FORGOTTEN.set(count);
     }
 
     pub fn identified(identity: Option<Identity>) -> Option<Identity> {
-        identity.filter(|_| !FORGOTTEN.take())
+        let left = FORGOTTEN.get();
+        FORGOTTEN.set(left.saturating_sub(1));
+        identity.filter(|_| left == 0)
     }
 
     pub fn reached(step: Step) {

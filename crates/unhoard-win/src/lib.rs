@@ -5,6 +5,7 @@ pub mod act;
 #[cfg(test)]
 #[path = "../tests/support/junction.rs"]
 mod junction;
+mod local;
 pub mod ntfs;
 mod relative;
 mod reparse;
