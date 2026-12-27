@@ -3,6 +3,7 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
@@ -10,6 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 use unhoard_core::record::Flags;
@@ -583,4 +585,65 @@ fn threads_depend_on_the_disk() {
             (2 * cores).min(32)
         );
     }
+}
+
+/// Makes one file with a name in each folder, grows or shrinks it through one of them, and
+/// expects the new size whichever that was. NTFS brings only that name's entry up to date.
+fn resize_through_one_name(folders: &[&str], before: usize, after: usize) {
+    for through in folders {
+        let folder = TempDir::new().unwrap();
+        let root = folder.path();
+        let path = |directory: &str| root.join(directory).join("file");
+        for directory in folders {
+            fs::create_dir(root.join(directory)).unwrap();
+        }
+        write(&path(folders[0]), before);
+        for directory in &folders[1..] {
+            fs::hard_link(path(folders[0]), path(directory)).unwrap();
+        }
+        write(&path(through), after);
+        // Far from the times of the folders, so that it is the newest in each.
+        let later = SystemTime::now() + Duration::from_secs(1000);
+        let file = File::options().write(true).open(path(through)).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        let later = later.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+
+        let progress = Progress::default();
+        let outcome = scanner(root).scan(&progress).unwrap();
+        let tree = &outcome.tree;
+        let totals = tree.totals(tree.root());
+        let case = format!("{folders:?}, through {through}, {before} to {after}");
+
+        assert_eq!(totals.logical, after as u64, "{case}");
+        assert_eq!(totals.allocated, after as u64, "{case}");
+        assert_eq!(totals.files, 1, "{case}");
+        // The size is that of the smallest path, as for names that agree.
+        let first = folders.iter().min().unwrap();
+        let first = child(tree, child(tree, tree.root(), first), "file");
+        assert_eq!(tree.own(first).logical, after as u64, "{case}");
+        // The progress counts every name, each as large as the file is.
+        let counted = totals.allocated * folders.len() as u64;
+        assert_eq!(progress.bytes_done(), counted, "{case}");
+        for directory in folders {
+            let held = tree.totals(child(tree, tree.root(), directory));
+            assert_eq!(held.newest, later, "{case}, in {directory}");
+        }
+        assert_eq!(outcome.unreadable, 0, "{case}");
+    }
+}
+
+#[test]
+fn a_file_grown_through_one_name_has_its_new_size() {
+    resize_through_one_name(&["a", "b"], 4096, 1 << 20);
+}
+
+#[test]
+fn a_file_shrunk_through_one_name_has_its_new_size() {
+    resize_through_one_name(&["a", "b"], 1 << 20, 4096);
+}
+
+#[test]
+fn a_file_with_many_names_is_as_large_as_it_is_now() {
+    resize_through_one_name(&["c", "a", "d", "b"], 8192, 1 << 20);
 }
