@@ -10,6 +10,8 @@ version = "0.1.0"
 
 [workspace.dependencies]
 unhoard-core = { path = "crates/unhoard-core" }
+# `pure` avoids a C compiler.
+blake3 = { version = "1.8", features = ["pure"] }
 tempfile = "3.27"
 windows-sys = "0.101"
 

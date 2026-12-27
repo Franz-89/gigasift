@@ -57,13 +57,13 @@ pub fn verify(tree, source, group, keep: NodeId, doomed: &[NodeId], progress) ->
 
 ### Task 1.2: lettura e impronte
 
-- [ ] Inizio e fine, poi contenuto completo; file piccoli letti una sola volta
-- [ ] Differenza solo nel mezzo riconosciuta
-- [ ] Letture parallele con `readers`; con un lettore, un file alla volta in ordine di identificativo
-- [ ] File modificato durante la lettura o diverso dalla scansione: scartato e segnalato
-- [ ] Errore di lettura: segnalato, gli altri proseguono
-- [ ] Impronte note riutilizzate senza rileggere il contenuto; ignorate se il file è cambiato
-- [ ] Annullamento rapido, con le impronte già calcolate restituite
+- [x] Inizio e fine, poi contenuto completo; file piccoli letti una sola volta
+- [x] Differenza solo nel mezzo riconosciuta
+- [x] Letture parallele con `readers`; con un lettore, un file alla volta in ordine di identificativo
+- [x] File modificato durante la lettura o diverso dalla scansione: scartato e segnalato
+- [x] Errore di lettura: segnalato, gli altri proseguono
+- [x] Impronte note riutilizzate senza rileggere il contenuto; ignorate se il file è cambiato
+- [x] Annullamento rapido, con le impronte già calcolate restituite
 
 ## Fase 2: gruppi
 

@@ -1,0 +1,248 @@
+//! Trees built by hand and a disk held in memory, for the tests.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
+
+use unhoard_core::record::{Flags, Link, Record};
+use unhoard_core::scan::Progress;
+use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
+
+use crate::{Source, Stamp};
+
+pub(crate) const ROOT_FILE_ID: u64 = 1;
+pub(crate) const BIG: u64 = 2 << 20;
+
+/// Builds trees whose node ids follow the order of the additions.
+pub(crate) struct Fixture {
+    pub(crate) builder: TreeBuilder,
+    added: u32,
+}
+
+impl Fixture {
+    pub(crate) fn new() -> Self {
+        Self {
+            builder: TreeBuilder::new(ROOT_FILE_ID, b"root"),
+            added: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, parent: NodeId, file_id: u64, size: u64, flags: Flags) -> NodeId {
+        let parent_id = match parent.0 {
+            0 => ROOT_FILE_ID,
+            n => u64::from(n) + 100,
+        };
+        self.builder.add(&Record {
+            file_id,
+            links: &[Link {
+                parent_id,
+                name: b"n",
+            }],
+            logical: size,
+            allocated: size,
+            modified: 0,
+            flags,
+        });
+        self.added += 1;
+        NodeId(self.added)
+    }
+
+    pub(crate) fn next_file_id(&self) -> u64 {
+        u64::from(self.added) + 101
+    }
+
+    pub(crate) fn file(&mut self, parent: NodeId, size: u64, flags: Flags) -> NodeId {
+        self.add(parent, self.next_file_id(), size, flags)
+    }
+
+    pub(crate) fn dir(&mut self, parent: NodeId, flags: Flags) -> NodeId {
+        self.add(parent, self.next_file_id(), 0, flags | Flags::DIRECTORY)
+    }
+
+    pub(crate) fn finish(self) -> Tree {
+        self.builder.finish()
+    }
+}
+
+pub(crate) const TOP: NodeId = NodeId(0);
+
+/// What can go wrong with one file of the [`Disk`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Faults {
+    pub(crate) no_open: bool,
+    /// Reading fails once this many bytes of the file were served.
+    pub(crate) fail_after: Option<u64>,
+    /// The change time moves as soon as content is read.
+    pub(crate) touched_by_reading: bool,
+    /// The size reported by the stamp, when it is not the length of the content.
+    pub(crate) reported_size: Option<u64>,
+    /// The first read is interrupted.
+    pub(crate) interrupted: bool,
+    pub(crate) panics: bool,
+}
+
+#[derive(Default)]
+struct Entry {
+    content: Arc<Vec<u8>>,
+    modified: i64,
+    faults: Faults,
+    opens: u64,
+    served: u64,
+}
+
+#[derive(Default)]
+struct State {
+    files: HashMap<NodeId, Entry>,
+    /// Nodes in the order they were opened.
+    opened: Vec<NodeId>,
+    open_now: usize,
+    most_open: usize,
+    /// Cancels the progress once this many bytes were served in all.
+    cancel: Option<(u64, Arc<Progress>)>,
+    served: u64,
+}
+
+/// An in-memory [`Source`] that counts what is asked of it.
+#[derive(Default)]
+pub(crate) struct Disk(Arc<Mutex<State>>);
+
+pub(crate) struct Handle {
+    node: NodeId,
+    content: Arc<Vec<u8>>,
+    at: u64,
+    state: Arc<Mutex<State>>,
+}
+
+impl Disk {
+    pub(crate) fn put(&self, node: NodeId, content: Vec<u8>) {
+        self.entry(node, |entry| entry.content = Arc::new(content));
+    }
+
+    pub(crate) fn touch(&self, node: NodeId) {
+        self.entry(node, |entry| entry.modified += 1);
+    }
+
+    pub(crate) fn set_faults(&self, node: NodeId, faults: Faults) {
+        self.entry(node, |entry| entry.faults = faults);
+    }
+
+    pub(crate) fn cancel_after(&self, bytes: u64, progress: &Arc<Progress>) {
+        let mut state = self.0.lock().unwrap();
+        state.cancel = Some((state.served + bytes, Arc::clone(progress)));
+    }
+
+    pub(crate) fn opens(&self, node: NodeId) -> u64 {
+        self.entry(node, |entry| entry.opens)
+    }
+
+    /// Content bytes read from the node.
+    pub(crate) fn served(&self, node: NodeId) -> u64 {
+        self.entry(node, |entry| entry.served)
+    }
+
+    pub(crate) fn served_in_all(&self) -> u64 {
+        self.0.lock().unwrap().served
+    }
+
+    pub(crate) fn most_open(&self) -> usize {
+        self.0.lock().unwrap().most_open
+    }
+
+    pub(crate) fn opened(&self) -> Vec<NodeId> {
+        self.0.lock().unwrap().opened.clone()
+    }
+
+    fn entry<T>(&self, node: NodeId, f: impl FnOnce(&mut Entry) -> T) -> T {
+        f(self.0.lock().unwrap().files.entry(node).or_default())
+    }
+}
+
+impl Source for Disk {
+    type File = Handle;
+
+    fn open(&self, node: NodeId) -> io::Result<Handle> {
+        let mut state = self.0.lock().unwrap();
+        let entry = state.files.get_mut(&node).ok_or(io::ErrorKind::NotFound)?;
+        if entry.faults.no_open {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        entry.opens += 1;
+        let content = Arc::clone(&entry.content);
+        state.opened.push(node);
+        state.open_now += 1;
+        state.most_open = state.most_open.max(state.open_now);
+        Ok(Handle {
+            node,
+            content,
+            at: 0,
+            state: Arc::clone(&self.0),
+        })
+    }
+
+    fn stamp(&self, file: &Handle) -> io::Result<Stamp> {
+        let state = self.0.lock().unwrap();
+        let entry = &state.files[&file.node];
+        Ok(Stamp {
+            size: entry
+                .faults
+                .reported_size
+                .unwrap_or(file.content.len() as u64),
+            modified: entry.modified,
+            changed: i64::from(entry.faults.touched_by_reading && entry.served > 0),
+        })
+    }
+
+    fn list(&self, _node: NodeId) -> io::Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+}
+
+impl Read for Handle {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.files.get_mut(&self.node).unwrap();
+        if entry.faults.panics {
+            drop(state);
+            panic!("the source panicked");
+        }
+        if std::mem::take(&mut entry.faults.interrupted) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let start = (self.at as usize).min(self.content.len());
+        let mut len = buffer.len().min(self.content.len() - start);
+        if let Some(limit) = entry.faults.fail_after {
+            if entry.served >= limit {
+                return Err(io::Error::other("bad sector"));
+            }
+            len = len.min((limit - entry.served) as usize);
+        }
+        buffer[..len].copy_from_slice(&self.content[start..start + len]);
+        self.at += len as u64;
+        entry.served += len as u64;
+        state.served += len as u64;
+        if let Some((after, progress)) = &state.cancel
+            && state.served >= *after
+        {
+            progress.cancel();
+        }
+        Ok(len)
+    }
+}
+
+impl Seek for Handle {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let SeekFrom::Start(at) = to else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        self.at = at;
+        Ok(at)
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.open_now -= 1;
+        }
+    }
+}

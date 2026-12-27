@@ -1,0 +1,381 @@
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use unhoard_core::record::Flags;
+
+use super::*;
+use crate::UnreadCause;
+use crate::testing::{Disk, Faults, Fixture, TOP};
+
+const EDGE: usize = 64 << 10;
+const SMALL: usize = 1000;
+const LARGE: usize = 5 * EDGE;
+
+/// Bytes that depend on the position, with `seed` written at one of them.
+fn content(len: usize, at: usize, seed: u8) -> Vec<u8> {
+    let mut bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    bytes[at] = seed;
+    bytes
+}
+
+fn plain(len: usize) -> Vec<u8> {
+    content(len, 0, 0)
+}
+
+/// A tree with one file for each content, and the disk that holds them.
+fn world(contents: &[Vec<u8>]) -> (Tree, Disk, Vec<NodeId>) {
+    let mut fixture = Fixture::new();
+    let disk = Disk::default();
+    let nodes = contents
+        .iter()
+        .map(|bytes| {
+            let node = fixture.file(TOP, bytes.len() as u64, Flags::default());
+            disk.put(node, bytes.clone());
+            node
+        })
+        .collect();
+    (fixture.finish(), disk, nodes)
+}
+
+fn options(readers: usize) -> Options<'static> {
+    Options {
+        min_size: 1,
+        readers: NonZeroUsize::new(readers).unwrap(),
+        ..Options::default()
+    }
+}
+
+fn run(tree: &Tree, disk: &Disk, known: &[Fingerprint]) -> Report {
+    find(tree, disk, &options(1), known, &Progress::default()).expect("not cancelled")
+}
+
+fn members(report: &Report) -> Vec<Vec<NodeId>> {
+    report.groups.iter().map(|g| g.members.clone()).collect()
+}
+
+fn unread(report: &Report) -> Vec<(NodeId, bool)> {
+    report
+        .unread
+        .iter()
+        .map(|u| (u.node, matches!(u.cause, UnreadCause::Changed)))
+        .collect()
+}
+
+#[test]
+fn equal_files_are_grouped_by_content_the_largest_first() {
+    let (tree, disk, n) = world(&[plain(SMALL), plain(LARGE), plain(SMALL), plain(LARGE)]);
+    let report = run(&tree, &disk, &[]);
+    assert_eq!(members(&report), [vec![n[1], n[3]], vec![n[0], n[2]]]);
+    assert!(report.groups.iter().all(|g| g.kind == Kind::Files));
+    assert_eq!(
+        report.groups[0].digest,
+        *blake3::hash(&plain(LARGE)).as_bytes()
+    );
+    assert!(report.unread.is_empty());
+}
+
+#[test]
+fn one_difference_anywhere_separates_files() {
+    for at in [0, LARGE / 2, LARGE - 1] {
+        let (tree, disk, n) = world(&[plain(LARGE), content(LARGE, at, 255), plain(LARGE)]);
+        let report = run(&tree, &disk, &[]);
+        assert_eq!(members(&report), [vec![n[0], n[2]]], "byte {at}");
+    }
+}
+
+#[test]
+fn different_edges_spare_the_full_read() {
+    let (tree, disk, n) = world(&[plain(LARGE), content(LARGE, LARGE - 1, 255)]);
+    assert!(run(&tree, &disk, &[]).groups.is_empty());
+    for node in n {
+        assert_eq!((disk.opens(node), disk.served(node)), (1, 2 * EDGE as u64));
+    }
+}
+
+#[test]
+fn small_files_are_read_once() {
+    for len in [SMALL, 2 * EDGE] {
+        let (tree, disk, n) = world(&[plain(len), plain(len)]);
+        let report = run(&tree, &disk, &[]);
+        assert_eq!(report.groups.len(), 1);
+        for node in n {
+            assert_eq!((disk.opens(node), disk.served(node)), (1, len as u64));
+        }
+    }
+}
+
+#[test]
+fn files_that_cannot_match_are_never_opened() {
+    let mut fixture = Fixture::new();
+    let disk = Disk::default();
+    let unique = fixture.file(TOP, 7, Flags::default());
+    let cloud = fixture.file(TOP, SMALL as u64, Flags::CLOUD);
+    let first = fixture.add(TOP, 50, SMALL as u64, Flags::default());
+    let extra = fixture.add(TOP, 50, SMALL as u64, Flags::default());
+    let other = fixture.file(TOP, SMALL as u64, Flags::default());
+    for node in [unique, cloud, first, extra, other] {
+        disk.put(node, plain(SMALL));
+    }
+    let report = run(&fixture.finish(), &disk, &[]);
+    assert_eq!(members(&report), [vec![first, other]]);
+    for node in [unique, cloud, extra] {
+        assert_eq!(disk.opens(node), 0);
+    }
+}
+
+#[test]
+fn faulty_files_are_reported_once_and_the_others_compared() {
+    let no_open = Faults {
+        no_open: true,
+        ..Faults::default()
+    };
+    let breaks = Faults {
+        fail_after: Some(10),
+        ..Faults::default()
+    };
+    let breaks_later = Faults {
+        fail_after: Some(2 * EDGE as u64 + 10),
+        ..Faults::default()
+    };
+    let touched = Faults {
+        touched_by_reading: true,
+        ..Faults::default()
+    };
+    let resized = Faults {
+        reported_size: Some(LARGE as u64 - 1),
+        ..Faults::default()
+    };
+    for (faults, changed) in [
+        (no_open, false),
+        (breaks, false),
+        (breaks_later, false),
+        (touched, true),
+        (resized, true),
+    ] {
+        let (tree, disk, n) = world(&[plain(LARGE), plain(LARGE), plain(LARGE)]);
+        disk.set_faults(n[1], faults);
+        let report = run(&tree, &disk, &[]);
+        assert_eq!(unread(&report), [(n[1], changed)]);
+        assert_eq!(members(&report), [vec![n[0], n[2]]]);
+    }
+}
+
+#[test]
+fn content_shorter_or_longer_than_its_stamp_is_a_change() {
+    for (tree_len, real_len) in [
+        (SMALL, SMALL - 1),
+        (SMALL, SMALL + 1),
+        (LARGE, LARGE + 1),
+        (LARGE, SMALL),
+    ] {
+        let (tree, disk, n) = world(&[plain(tree_len), plain(tree_len)]);
+        disk.put(n[0], plain(real_len));
+        let lies = Faults {
+            reported_size: Some(tree_len as u64),
+            ..Faults::default()
+        };
+        disk.set_faults(n[0], lies);
+        let report = run(&tree, &disk, &[]);
+        assert_eq!(unread(&report), [(n[0], true)], "{tree_len} {real_len}");
+        assert!(report.groups.is_empty());
+    }
+}
+
+#[test]
+fn an_interrupted_read_is_retried() {
+    let (tree, disk, n) = world(&[plain(SMALL), plain(SMALL)]);
+    let faults = Faults {
+        interrupted: true,
+        ..Faults::default()
+    };
+    disk.set_faults(n[0], faults);
+    let report = run(&tree, &disk, &[]);
+    assert!(report.unread.is_empty());
+    assert_eq!(report.groups.len(), 1);
+}
+
+#[test]
+#[should_panic(expected = "the source panicked")]
+fn a_panic_of_the_source_reaches_the_caller() {
+    let (tree, disk, n) = world(&[plain(SMALL), plain(SMALL), plain(SMALL)]);
+    let faults = Faults {
+        panics: true,
+        ..Faults::default()
+    };
+    disk.set_faults(n[1], faults);
+    let _ = find(&tree, &disk, &options(4), &[], &Progress::default());
+}
+
+#[test]
+fn known_fingerprints_spare_reading_the_content() {
+    let (tree, disk, n) = world(&[plain(LARGE), plain(LARGE), plain(SMALL), plain(SMALL)]);
+    let first = run(&tree, &disk, &[]);
+    assert_eq!(first.fingerprints.len(), 4);
+    let read = disk.served_in_all();
+    let second = run(&tree, &disk, &first.fingerprints);
+    assert_eq!(disk.served_in_all(), read);
+    assert_eq!(second.groups, first.groups);
+    assert_eq!(second.fingerprints, first.fingerprints);
+    assert!(n.iter().all(|&node| disk.opens(node) >= 2));
+}
+
+#[test]
+fn known_edges_without_a_full_digest_are_still_used() {
+    let (tree, disk, n) = world(&[plain(LARGE), plain(LARGE)]);
+    let mut known = run(&tree, &disk, &[]).fingerprints;
+    for print in &mut known {
+        print.full = None;
+    }
+    let before = disk.served(n[0]);
+    let report = run(&tree, &disk, &known);
+    assert_eq!(disk.served(n[0]) - before, LARGE as u64);
+    assert_eq!(members(&report), [n]);
+}
+
+#[test]
+fn a_changed_stamp_ignores_and_replaces_the_known_fingerprint() {
+    let (tree, disk, n) = world(&[plain(SMALL), plain(SMALL)]);
+    let old = run(&tree, &disk, &[]).fingerprints;
+    disk.put(n[0], content(SMALL, 5, 255));
+    disk.touch(n[0]);
+    let report = run(&tree, &disk, &old);
+    assert!(report.groups.is_empty());
+    assert_eq!(disk.served(n[0]), 2 * SMALL as u64);
+    assert_eq!(disk.served(n[1]), SMALL as u64);
+    assert_eq!(report.fingerprints.len(), 2);
+    assert!(!report.fingerprints.contains(&old[0]));
+}
+
+#[test]
+fn any_known_entry_with_the_same_stamp_serves() {
+    let (tree, disk, _) = world(&[plain(SMALL), plain(SMALL)]);
+    let good = run(&tree, &disk, &[]).fingerprints;
+    let mut known = good.clone();
+    for mut stale in good.clone() {
+        stale.stamp.modified += 1;
+        known.insert(0, stale);
+    }
+    let read = disk.served_in_all();
+    let report = run(&tree, &disk, &known);
+    assert_eq!(disk.served_in_all(), read);
+    assert_eq!(report.fingerprints, good);
+}
+
+#[test]
+fn known_fingerprints_of_files_not_examined_are_kept() {
+    let (tree, disk, n) = world(&[plain(SMALL), plain(SMALL)]);
+    let mut known = run(&tree, &disk, &[]).fingerprints;
+    let mut elsewhere = known[0];
+    elsewhere.file_id = 9999;
+    known.push(elsewhere);
+    let excluded = [n[0]];
+    let narrowed = Options {
+        excluded: &excluded,
+        ..options(1)
+    };
+    let report = find(&tree, &disk, &narrowed, &known, &Progress::default()).unwrap();
+    assert_eq!(report.fingerprints, known);
+    let faults = Faults {
+        no_open: true,
+        ..Faults::default()
+    };
+    disk.set_faults(n[0], faults);
+    assert_eq!(run(&tree, &disk, &known).fingerprints, known);
+}
+
+#[test]
+fn a_cancelled_search_resumes_without_reading_finished_files_again() {
+    let contents = [
+        plain(LARGE),
+        plain(LARGE),
+        plain(LARGE),
+        plain(SMALL),
+        plain(SMALL),
+    ];
+    let (tree, disk, _) = world(&contents);
+    let uninterrupted = run(&tree, &disk, &[]);
+    let total = disk.served_in_all();
+    for stop_after in [1, 3 * EDGE as u64, total - 1] {
+        let (tree, disk, n) = world(&contents);
+        let progress = Arc::new(Progress::default());
+        disk.cancel_after(stop_after, &progress);
+        let cancelled = find(&tree, &disk, &options(1), &[], &progress).expect_err("cancelled");
+        let finished: Vec<NodeId> = n
+            .iter()
+            .copied()
+            .filter(|&node| {
+                let id = tree.file_id(node);
+                cancelled
+                    .fingerprints
+                    .iter()
+                    .any(|p| p.file_id == id && p.full.is_some())
+            })
+            .collect();
+        let before: Vec<u64> = finished.iter().map(|&node| disk.served(node)).collect();
+        let resumed = run(&tree, &disk, &cancelled.fingerprints);
+        let after: Vec<u64> = finished.iter().map(|&node| disk.served(node)).collect();
+        assert_eq!(after, before, "stopped after {stop_after}");
+        assert_eq!(resumed.groups, uninterrupted.groups);
+        assert_eq!(resumed.fingerprints, uninterrupted.fingerprints);
+    }
+}
+
+#[test]
+fn cancelling_keeps_the_known_fingerprints_not_yet_reached() {
+    let (tree, disk, _) = world(&[plain(SMALL), plain(SMALL)]);
+    let known = run(&tree, &disk, &[]).fingerprints;
+    let progress = Progress::default();
+    progress.cancel();
+    let opened = disk.opened().len();
+    let cancelled = find(&tree, &disk, &options(1), &known, &progress).expect_err("cancelled");
+    assert_eq!(cancelled.fingerprints, known);
+    assert_eq!(disk.opened().len(), opened);
+}
+
+#[test]
+fn many_readers_find_what_one_finds() {
+    let contents: Vec<Vec<u8>> = (0..40)
+        .map(|i| {
+            let len = if i % 2 == 0 { SMALL } else { LARGE };
+            content(len, len / 2, (i % 3) as u8)
+        })
+        .collect();
+    let (tree, disk, n) = world(&contents);
+    disk.set_faults(
+        n[7],
+        Faults {
+            no_open: true,
+            ..Faults::default()
+        },
+    );
+    let one = run(&tree, &disk, &[]);
+    let eight = find(&tree, &disk, &options(8), &[], &Progress::default()).unwrap();
+    assert_eq!(eight.groups.len(), 6);
+    assert_eq!(eight.groups, one.groups);
+    assert_eq!(eight.fingerprints, one.fingerprints);
+    assert_eq!(unread(&eight), unread(&one));
+}
+
+#[test]
+fn one_reader_opens_one_file_at_a_time_in_file_id_order() {
+    let mut fixture = Fixture::new();
+    let disk = Disk::default();
+    let nodes = [30, 10, 20].map(|file_id| {
+        let node = fixture.add(TOP, file_id, SMALL as u64, Flags::default());
+        disk.put(node, plain(SMALL));
+        node
+    });
+    run(&fixture.finish(), &disk, &[]);
+    assert_eq!(disk.most_open(), 1);
+    assert_eq!(disk.opened(), [nodes[1], nodes[2], nodes[0]]);
+}
+
+#[test]
+fn progress_counts_each_file_once_and_stays_within_the_total() {
+    let (tree, disk, _) = world(&[plain(LARGE), plain(LARGE), plain(SMALL), plain(SMALL)]);
+    let progress = Progress::default();
+    find(&tree, &disk, &options(2), &[], &progress).unwrap();
+    assert_eq!(progress.items(), 4);
+    assert_eq!(progress.bytes_done(), disk.served_in_all());
+    assert_eq!(progress.bytes_done(), progress.bytes_total());
+}
