@@ -4,6 +4,8 @@ name: Virtual disks
 
 on:
   workflow_dispatch:
+  push:
+    branches: [virtual-disk]
 
 concurrency:
   group: virtual-disk-${{ github.ref }}
