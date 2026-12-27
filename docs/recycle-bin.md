@@ -258,9 +258,11 @@ refused stays where it is.
 6. **The Bin is on**, by the policies and the two values, read now. `MaxCapacity` 0 is off, also for
    an empty file, which would otherwise fit (`what_is_lost`). Otherwise `NoBin::Disabled`.
 7. **There is room**, with a margin. Room taken is the sum of the sizes in the cards whose content
-   is there. A card without content counts nothing: restoring leaves it. A card with its content
-   that cannot be read, or is not exactly of version 2 with the length it says, makes the sum
-   unknown: `NoBin::Unknown`, never skipped (`cards_of_other_kinds`). If the item does not fit,
+   is there. A card without content counts nothing: restoring leaves it. A card of
+   version 1 counts like one of version 2: Windows itself lists and restores it, and a Bin in use
+   since before Windows 10 may hold some. A card with its content that cannot be read, is of
+   another version, or has not exactly the length of its version, makes the sum unknown:
+   `NoBin::Unknown`, never skipped (`cards_of_other_kinds`). We write only version 2. If the item does not fit,
    `NoBin::Full`.
 8. **The item and the folders around it are held**: the folders for listing, without
    `FILE_SHARE_DELETE`; the item with `DELETE`, sharing neither writing nor deletion. Close
