@@ -181,6 +181,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "unhoard-rules"
+version = "0.1.0"
+dependencies = [
+ "unhoard-core",
+]
+
+[[package]]
 name = "unhoard-win"
 version = "0.1.0"
 dependencies = [
