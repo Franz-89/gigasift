@@ -8,8 +8,11 @@ use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr;
 use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
@@ -23,7 +26,13 @@ use unhoard_dupes::{Kind, Mismatch, Options, Report, Source, find, verify};
 use unhoard_win::act::{ArchivePlatform, DupeSource, WinPlatform, list_as};
 use unhoard_win::volume::volume_of;
 use unhoard_win::walk::WalkScanner;
-use windows_sys::Win32::Storage::FileSystem::{EncryptFileW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS};
+use windows_sys::Win32::Storage::FileSystem::{
+    EncryptFileW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_FLAG_OPEN_REPARSE_POINT,
+    GetCompressedFileSizeW,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_DEDUP};
 
 /// Longer than the 260 characters of the old limit.
 fn deep(root: &Path) -> PathBuf {
@@ -458,4 +467,157 @@ fn what_is_in_the_cloud_or_behind_a_link_is_not_read() {
         .unwrap();
     assert!(made.status.success(), "{made:?}");
     assert!(scanned.source().open(inner).is_err());
+}
+
+/// Gives a file a reparse point of the given tag, with its content left as it is.
+fn set_reparse(path: &Path, tag: u32) {
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap();
+    let payload = [0u8; 16];
+    let mut data = Vec::new();
+    data.extend(tag.to_le_bytes());
+    data.extend((payload.len() as u16).to_le_bytes());
+    data.extend(0u16.to_le_bytes());
+    // Only the tags of others than Microsoft name their owner.
+    if tag & 0x8000_0000 == 0 {
+        data.extend([7u8; 16]);
+    }
+    data.extend(payload);
+    let mut written = 0;
+    // SAFETY: the handle is open for writing and `data` is readable for its length.
+    let set = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            data.as_ptr().cast(),
+            data.len() as u32,
+            ptr::null_mut(),
+            0,
+            &mut written,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(set, 0, "{}", io::Error::last_os_error());
+}
+
+/// The bytes a file takes on the disk.
+fn on_disk(path: &Path) -> u64 {
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0;
+    // SAFETY: `name` is null-terminated and `high` is writable.
+    let low = unsafe { GetCompressedFileSizeW(name.as_ptr(), &mut high) };
+    u64::from(high) << 32 | u64::from(low)
+}
+
+fn read_through(scanned: &Scanned, name: &str) -> Vec<u8> {
+    let mut content = Vec::new();
+    let mut file = scanned.source().open(scanned.node(name)).unwrap();
+    file.read_to_end(&mut content).unwrap();
+    content
+}
+
+#[test]
+fn files_compressed_for_programs_are_read_with_their_content() {
+    let (_temp, folder) = to_archive();
+    let contents = [
+        ("kept", b"abcdefgh".repeat(12_800)),
+        ("doomed", b"ijklmnop".repeat(12_800)),
+        ("zeros", vec![0; 102_400]),
+    ];
+    for (name, content) in &contents {
+        fs::write(folder.join(name), content).unwrap();
+    }
+    for name in ["kept", "doomed"] {
+        let made = Command::new("compact")
+            .args(["/c", "/exe:xpress4k"])
+            .arg(folder.join(name))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(on_disk(&folder.join(name)) < 102_400, "not compressed");
+    }
+
+    let scanned = Scanned::new(&folder);
+    for (name, content) in &contents {
+        assert!(read_through(&scanned, name) == *content, "{name}");
+        let told = facts(&folder.join(name));
+        assert_eq!((told.link, told.extra_streams), (false, false), "{name}");
+    }
+    assert!(scanned.find().groups.is_empty());
+    survey(&folder, &ArchivePlatform, &Progress::default()).unwrap();
+}
+
+/// Their filter is not on this PC, or there is none: what their stream holds need not be their
+/// content.
+#[test]
+fn a_reparse_point_that_is_no_link_is_never_read() {
+    let tags = [
+        ("others", 0x42),
+        ("deduplicated", IO_REPARSE_TAG_DEDUP),
+        ("special", IO_REPARSE_TAG_AF_UNIX),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    for (name, tag) in tags {
+        fs::write(temp.path().join(name), TEXT).unwrap();
+        set_reparse(&temp.path().join(name), tag);
+    }
+    fs::write(temp.path().join("plain"), TEXT).unwrap();
+    let scanned = Scanned::new(temp.path());
+    for (name, _) in tags {
+        let opened = scanned.source().open(scanned.node(name));
+        assert!(opened.is_err(), "{name}");
+    }
+    let report = scanned.find();
+    assert!(report.groups.is_empty(), "{:?}", report.groups);
+    assert_eq!(report.unread.len(), tags.len(), "{:?}", report.unread);
+}
+
+#[test]
+fn a_file_open_for_writing_is_in_use_and_its_writer_is_not_hindered() {
+    let (temp, first, _) = two_copies();
+    let scanned = Scanned::new(temp.path());
+    let node = scanned.node(&first);
+    let path = temp.path().join(&first);
+    let source = scanned.source();
+    let reading = source.open(node).unwrap();
+
+    // While it is being read.
+    let writer = OpenOptions::new().write(true).open(&path).unwrap();
+    let busy = |error: io::Error| assert_eq!(error.kind(), io::ErrorKind::ResourceBusy, "{error}");
+    busy(source.stamp(&reading).unwrap_err());
+    busy(source.open(node).unwrap_err());
+    let metadata = fs::symlink_metadata(&path).unwrap();
+    busy(ArchivePlatform.facts(&path, &metadata).unwrap_err());
+    let report = scanned.find();
+    assert!(report.groups.is_empty(), "{:?}", report.groups);
+    assert_eq!(report.unread.len(), 1, "{:?}", report.unread);
+    let error = survey(temp.path(), &ArchivePlatform, &Progress::default()).unwrap_err();
+    assert!(
+        matches!(&error.kind, ErrorKind::InUse(found) if *found == path),
+        "{error}"
+    );
+
+    drop(writer);
+    source.stamp(&reading).unwrap();
+    facts(&path);
+}
+
+#[test]
+fn a_new_name_is_not_taken_from_a_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let (from, link) = (temp.path().join("from"), temp.path().join("link"));
+    fs::write(&from, "new").unwrap();
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, &temp.path().join("nowhere")])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let taken = ArchivePlatform.rename_new(&from, &link).unwrap_err();
+    assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read(&from).unwrap(), b"new");
 }

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::mem::{self, offset_of};
 use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -27,12 +27,14 @@ use std::thread;
 use std::time::Duration;
 
 use unhoard_actions::{Failure, Kind, State};
+use unhoard_archive::{Platform, survey};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
-use unhoard_win::act::{Step, WinPlatform, at, forget_ids};
+use unhoard_dupes::{Options, Source, find, verify};
+use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, forget_ids};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
@@ -47,11 +49,11 @@ use windows_sys::Win32::Security::{
     SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
-    FileStandardInfo, GetDiskFreeSpaceW, GetFileInformationByHandleEx,
-    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, QueryDosDeviceW, SetVolumeMountPointW,
-    WofIsExternalFile,
+    DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileStandardInfo, GetDiskFreeSpaceW,
+    GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    QueryDosDeviceW, SetVolumeMountPointW, WofIsExternalFile,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -2613,4 +2615,138 @@ fn a_chosen_share_is_opened_like_a_folder() {
     let why = again.unwrap_err().to_string();
     assert!(why.contains("does not tell"), "{why}");
     assert!(matches!(listing, Err(Failure::Other(_))), "{listing:?}");
+}
+
+/// A folder of its own on the test disk, scanned, and what acts on it.
+fn scanned_folder(
+    root: &Path,
+    name: &str,
+    files: &[(&str, &[u8])],
+) -> (PathBuf, Tree, WinPlatform) {
+    let folder = root.join(name);
+    fs::create_dir(&folder).unwrap();
+    for (file, content) in files {
+        fs::write(folder.join(file), content).unwrap();
+    }
+    let scanner = WalkScanner {
+        root: folder.clone(),
+        threads: 1,
+    };
+    let scan = scanner.scan(&Progress::default()).unwrap();
+    let platform = WinPlatform::new(&folder, &scan.tree, scan.meta.volume_id, scan.method).unwrap();
+    (folder, scan.tree, platform)
+}
+
+fn child(tree: &Tree, name: &str) -> NodeId {
+    tree.children(tree.root())
+        .find(|&child| tree.name(child) == name.as_bytes())
+        .unwrap()
+}
+
+/// What the disk itself answers for the time of the last change.
+fn change_time(path: &Path) -> i64 {
+    let file = File::open(path).unwrap();
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open and `info` is writable for the size passed.
+    done(unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    });
+    info.ChangeTime
+}
+
+/// Minutes pass between reading a folder for its archive and the last look at it, so that only a
+/// disk that records changes will do. The copies of a duplicate are read again right before one
+/// is moved, and need none.
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn no_zip_without_a_time_of_last_change() {
+    let (root, volume) = drive();
+    let text: &[u8] = b"the same content";
+    let (folder, tree, platform) =
+        scanned_folder(&root, "changes", &[("one", text), ("two", text)]);
+    let one = folder.join("one");
+    eprintln!(
+        "{} answers {} for the time of the last change",
+        volume.file_system,
+        change_time(&one)
+    );
+    let fat = ["FAT32", "exFAT"].contains(&volume.file_system.as_str());
+
+    let metadata = fs::symlink_metadata(&one).unwrap();
+    let facts = ArchivePlatform.facts(&one, &metadata);
+    let surveyed = survey(&folder, &ArchivePlatform, &Progress::default());
+    if fat {
+        assert_eq!(facts.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(surveyed.is_err());
+    } else {
+        let facts = facts.unwrap();
+        assert!(facts.changed > 0);
+        assert_eq!(
+            (facts.names, facts.extra_streams, facts.link),
+            (1, false, false)
+        );
+        surveyed.unwrap();
+    }
+
+    let source = DupeSource::new(&platform, &tree);
+    let options = Options {
+        min_size: 1,
+        ..Options::default()
+    };
+    let report = find(&tree, &source, &options, &[], &Progress::default()).unwrap();
+    assert!(report.unread.is_empty(), "{:?}", report.unread);
+    let [group] = &report.groups[..] else {
+        panic!("{:?}", report.groups);
+    };
+    let (keep, doomed) = (group.members[0], group.members[1]);
+    let progress = Progress::default();
+    let checked = verify(&tree, &source, group, keep, &[doomed], &progress).unwrap();
+    assert!(checked[0].outcome.is_ok(), "{checked:?}");
+
+    let reading = source.open(child(&tree, "one")).unwrap();
+    let stamp = source.stamp(&reading).unwrap();
+    assert_eq!(stamp.size, text.len() as u64);
+    assert_eq!(stamp.changed > 0, !fat);
+    let writer = OpenOptions::new().write(true).open(&one).unwrap();
+    let busy = source.stamp(&reading).unwrap_err();
+    assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy, "{busy}");
+    drop(writer);
+    source.stamp(&reading).unwrap();
+}
+
+/// Without the filter that decompresses it, what the disk holds under the reparse point of a
+/// program compressed by `compact /exe` is not its content.
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn a_compressed_program_without_its_filter_is_not_read() {
+    let (root, volume) = drive();
+    assert_eq!(volume.file_system, "NTFS");
+    let drive = expected("UNHOARD_TEST_DRIVE");
+    let content = b"abcdefgh".repeat(12_800);
+    let (folder, tree, platform) = scanned_folder(&root, "compressed", &[("program", &content)]);
+    let program = folder.join("program");
+    run("compact", &["/c", "/exe:xpress4k"], &program);
+    assert!(external_compression(&program).is_some());
+    let source = DupeSource::new(&platform, &tree);
+    let node = child(&tree, "program");
+    let mut read = Vec::new();
+    source.open(node).unwrap().read_to_end(&mut read).unwrap();
+    assert!(read == content);
+    let metadata = fs::symlink_metadata(&program).unwrap();
+    let facts = ArchivePlatform.facts(&program, &metadata).unwrap();
+    assert_eq!((facts.link, facts.extra_streams), (false, false));
+
+    run("fltmc", &["detach", "wof"], Path::new(&drive));
+    let opened = source.open(node).map(drop);
+    let looked = ArchivePlatform.facts(&program, &fs::symlink_metadata(&program).unwrap());
+    run("fltmc", &["attach", "wof"], Path::new(&drive));
+    eprintln!("without the filter: {opened:?}, {looked:?}");
+    assert!(opened.is_err());
+    // The stream that holds the compressed content shows now, and is no stream to lose.
+    assert!(looked.map_or(true, |facts| !facts.extra_streams));
 }

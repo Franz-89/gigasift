@@ -1,25 +1,29 @@
 //! What archiving a folder asks of Windows.
 
+use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::mem;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 
 use unhoard_archive::{Facts, Platform};
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, FILETIME, SYSTEMTIME,
+    ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
+    ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
+    ERROR_SHARING_VIOLATION, FILETIME, SYSTEMTIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileAttributeTagInfo,
-    FileBasicInfo, FileStandardInfo, FileStreamInfo, GetDiskFreeSpaceExW,
-    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_STANDARD_INFO, FileAttributeTagInfo, FileStandardInfo, FileStreamInfo,
+    GetDiskFreeSpaceExW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::SystemServices::{
     FILE_NAMED_STREAMS, IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF,
@@ -29,8 +33,8 @@ use windows_sys::Win32::System::Time::{
     SystemTimeToTzSpecificLocalTimeEx,
 };
 
-use super::item::is_away;
-use crate::relative::SHARE_ALL;
+use super::item::{basic_info, is_away};
+use crate::relative::{SHARE_ALL, reopen};
 use crate::reparse::is_cloud;
 use crate::volume::QuietErrors;
 use crate::walk::{query, verbatim};
@@ -90,16 +94,58 @@ impl Platform for ArchivePlatform {
     }
 }
 
-/// The path with no length limit and every name as it is. A relative one is not completed, as
-/// that would drop dots and spaces at the end of names.
+/// The path with no length limit and every name as it is, for every function that takes one.
+/// Only `/` is rewritten. A relative path is not completed, as that would drop dots and spaces
+/// at the end of names, and `.` and `..` are not worked out.
 fn wide_absolute(path: &Path) -> io::Result<Vec<u16>> {
+    let refused = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     if !path.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the path is not absolute",
-        ));
+        return refused("the path is not absolute");
     }
-    Ok(verbatim(path).encode_wide().collect())
+    let separator = u16::from(b'\\');
+    let units: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| match unit {
+            0x2F => separator,
+            unit => unit,
+        })
+        .collect();
+    // Windows would stop at it, and act on what the start of the path names.
+    if units.contains(&0) {
+        return refused("the path has a null in it");
+    }
+    let dot = u16::from(b'.');
+    let mut names = units.split(|&unit| unit == separator);
+    if names.any(|name| name == [dot] || name == [dot, dot]) {
+        return refused("the path has a . or .. in it");
+    }
+    let path = OsString::from_wide(&units);
+    Ok(verbatim(Path::new(&path)).encode_wide().collect())
+}
+
+/// Fails while another program has the file open for writing. It is asked by opening the file to
+/// read without sharing writing, for that instant alone. A program that wrote through a mapping
+/// and then closed the file is not seen: Windows does not tell.
+///
+/// Never to be asked of a placeholder.
+pub(super) fn check_no_writer(file: &File) -> io::Result<()> {
+    let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    match reopen(file, FILE_GENERIC_READ, share, FILE_OPEN_NO_RECALL) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            ) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "another program has it open for writing",
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// `listed` are the attributes that the listing of the folder gave.
@@ -113,6 +159,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
         extra_streams: true,
         changed: 0,
     };
+    let path = OsString::from_wide(&wide_absolute(path)?);
     if is_away(listed) {
         return Ok(placeholder(listed));
     }
@@ -124,7 +171,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
         .custom_flags(
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
         )
-        .open(verbatim(path))?;
+        .open(path)?;
     let basic = basic_info(&file)?;
     let attributes = basic.FileAttributes;
     if is_away(attributes) {
@@ -134,20 +181,37 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
     if standard.NumberOfLinks == 0 {
         return Err(io::Error::other("the file is being deleted"));
     }
+    let tag = reparse_tag(&file, attributes)?;
+    let link = reparse_holds_data(attributes, tag);
+    if !link && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        check_no_writer(&file)?;
+    }
+    // Minutes can pass before the folder is looked at again, and size and date can be put back.
+    let changed = recorded_change(basic.ChangeTime, &volume_of_file(&file)?.name);
+    let changed = changed.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the disk keeps no time of the last change, so no change could be ruled out",
+        )
+    })?;
     Ok(Facts {
         names: u64::from(standard.NumberOfLinks),
-        link: reparse_holds_data(attributes, reparse_tag(&file, attributes)?),
+        link,
         encrypted: (attributes | listed) & FILE_ATTRIBUTE_ENCRYPTED != 0,
         cloud: false,
-        extra_streams: named_streams(&file)?,
-        changed: basic.ChangeTime,
+        // A link is refused as one, and need not answer anything more.
+        extra_streams: link || named_streams(&file, tag)?,
+        changed,
     })
 }
 
-pub(super) fn basic_info(file: &File) -> io::Result<FILE_BASIC_INFO> {
-    // SAFETY: the information class fills this type, which is made of integers only.
-    let info: Option<FILE_BASIC_INFO> = unsafe { query(file, FileBasicInfo) };
-    info.ok_or_else(io::Error::last_os_error)
+/// The time of the last change, if it is one. FAT and exFAT keep none, whatever is answered for
+/// them, and nobody can set the zero that stands for none.
+fn recorded_change(value: i64, file_system: &str) -> Option<i64> {
+    let kept = !["FAT", "FAT32", "exFAT"]
+        .iter()
+        .any(|without| file_system.eq_ignore_ascii_case(without));
+    (kept && value > 0).then_some(value)
 }
 
 pub(super) fn standard_info(file: &File) -> io::Result<FILE_STANDARD_INFO> {
@@ -174,9 +238,9 @@ pub(super) fn reparse_holds_data(attributes: u32, tag: u32) -> bool {
         && !(is_cloud(tag) || tag == IO_REPARSE_TAG_DEDUP || tag == IO_REPARSE_TAG_WOF)
 }
 
-/// Whether an open file or folder has a stream other than its content and the mark of a
-/// download.
-pub(super) fn named_streams(file: &File) -> io::Result<bool> {
+/// Whether an open file or folder, whose reparse point has `tag`, has a stream other than its
+/// content and the mark of a download.
+pub(super) fn named_streams(file: &File, tag: u32) -> io::Result<bool> {
     let mut buffer = vec![0u64; 512];
     loop {
         // SAFETY: the handle is open and `buffer` is writable for the size passed.
@@ -190,7 +254,7 @@ pub(super) fn named_streams(file: &File) -> io::Result<bool> {
         };
         if told != 0 {
             let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
-            return has_other_stream(&bytes);
+            return has_other_stream(&bytes, tag);
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error().map(|code| code as u32) {
@@ -201,16 +265,45 @@ pub(super) fn named_streams(file: &File) -> io::Result<bool> {
             }
             // A folder without any.
             Some(ERROR_HANDLE_EOF) => return Ok(false),
-            // A file system without named streams refuses the question.
-            _ if !keeps_streams(file)? => return Ok(false),
-            _ => return Err(error),
+            _ => return streams_refused(error, || keeps_streams(file)),
         }
     }
 }
 
+/// What the failure to list the streams says: there are none where the question is one that a
+/// file system without named streams does not know. Anything else is no answer.
+fn streams_refused(error: io::Error, keeps: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+    let unsupported = matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(
+            ERROR_INVALID_PARAMETER
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_LEVEL
+                | ERROR_INVALID_FUNCTION
+        )
+    );
+    if unsupported && !keeps()? {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
 fn keeps_streams(file: &File) -> io::Result<bool> {
+    Ok(volume_of_file(file)?.features & FILE_NAMED_STREAMS != 0)
+}
+
+/// What the volume of an open file says of itself.
+struct FileSystem {
+    name: String,
+    features: u32,
+}
+
+fn volume_of_file(file: &File) -> io::Result<FileSystem> {
     let mut features = 0;
-    // SAFETY: the handle is open, `features` is writable and the others may be null.
+    let mut name = [0u16; 64];
+    // SAFETY: the handle is open, `features` and `name` are writable for the length passed and
+    // the others may be null.
     let told = unsafe {
         GetVolumeInformationByHandleW(
             file.as_raw_handle(),
@@ -219,17 +312,24 @@ fn keeps_streams(file: &File) -> io::Result<bool> {
             ptr::null_mut(),
             ptr::null_mut(),
             &mut features,
-            ptr::null_mut(),
-            0,
+            name.as_mut_ptr(),
+            name.len() as u32,
         )
     };
     if told == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(features & FILE_NAMED_STREAMS != 0)
+    let length = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    Ok(FileSystem {
+        name: String::from_utf16_lossy(&name[..length]),
+        features,
+    })
 }
 
-fn has_other_stream(list: &[u8]) -> io::Result<bool> {
+fn has_other_stream(list: &[u8], tag: u32) -> io::Result<bool> {
     let damaged = || io::Error::new(io::ErrorKind::InvalidData, "the list of streams is damaged");
     let number = |entry: &[u8], at: usize| -> io::Result<usize> {
         let bytes = entry.get(at..at + 4).ok_or_else(damaged)?;
@@ -241,25 +341,24 @@ fn has_other_stream(list: &[u8]) -> io::Result<bool> {
         let name = rest
             .get(STREAM_HEADER..)
             .and_then(|name| name.get(..length));
-        let units: Vec<u16> = name
-            .ok_or_else(damaged)?
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair))
-            .collect();
+        let (pairs, half) = name.ok_or_else(damaged)?.as_chunks();
+        if !half.is_empty() || next != 0 && next < STREAM_HEADER + length {
+            return Err(damaged());
+        }
+        let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
         // Stream names, as file names, are told apart without regard to case.
         let ordinary = String::from_utf16(&units).is_ok_and(|name| {
-            name == "::$DATA" || name.eq_ignore_ascii_case(":Zone.Identifier:$DATA")
+            name == "::$DATA"
+                || name.eq_ignore_ascii_case(":Zone.Identifier:$DATA")
+                // Where the content of a compressed program is kept, which is read as content.
+                || tag == IO_REPARSE_TAG_WOF
+                    && name.eq_ignore_ascii_case(":WofCompressedData:$DATA")
         });
         if !ordinary {
             return Ok(true);
         }
         if next == 0 {
             return Ok(false);
-        }
-        if next < STREAM_HEADER {
-            return Err(damaged());
         }
         rest = rest.get(next..).ok_or_else(damaged)?;
     }
@@ -269,9 +368,11 @@ fn has_other_stream(list: &[u8]) -> io::Result<bool> {
 fn offset_at(zone: *const DYNAMIC_TIME_ZONE_INFORMATION, unix_seconds: i64) -> Option<i32> {
     /// Seconds from 1601, where Windows starts counting, to 1970.
     const EPOCH: i64 = 11_644_473_600;
+    /// The second day of 1601, the first that every zone can say.
+    const FIRST: i64 = 86_400 - EPOCH;
     /// The last moment a zip can date, in 2107.
     const LAST: i64 = 4_354_819_198;
-    let utc = (unix_seconds.clamp(0, LAST) + EPOCH) as u64 * 10_000_000;
+    let utc = (unix_seconds.clamp(FIRST, LAST) + EPOCH) as u64 * 10_000_000;
     let time = FILETIME {
         dwLowDateTime: utc as u32,
         dwHighDateTime: (utc >> 32) as u32,
@@ -296,6 +397,10 @@ fn offset_at(zone: *const DYNAMIC_TIME_ZONE_INFORMATION, unix_seconds: i64) -> O
 mod tests {
     use std::fs;
 
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
+        ERROR_IO_DEVICE, ERROR_NOT_SUPPORTED,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
         FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
@@ -373,7 +478,7 @@ mod tests {
 
     #[test]
     fn only_the_content_and_the_download_mark_are_no_extra_stream() {
-        let other = |names: &[&str]| has_other_stream(&streams(names)).unwrap();
+        let other = |names: &[&str]| has_other_stream(&streams(names), 0).unwrap();
         assert!(!other(&["::$DATA"]));
         assert!(!other(&["::$DATA", ":Zone.Identifier:$DATA"]));
         assert!(!other(&[":zone.identifier:$DATA"]));
@@ -383,13 +488,95 @@ mod tests {
             ":Zone.Identifier2:$DATA"
         ]));
         for damaged in [&[0u8; 3][..], &streams(&["::$DATA"])[..STREAM_HEADER]] {
-            assert!(has_other_stream(damaged).is_err());
+            assert!(has_other_stream(damaged, 0).is_err());
         }
         let mut lost = streams(&["::$DATA", "::$DATA"]);
         lost[0] = 200;
-        assert!(has_other_stream(&lost).is_err());
+        assert!(has_other_stream(&lost, 0).is_err());
         lost[0] = 4;
-        assert!(has_other_stream(&lost).is_err());
+        assert!(has_other_stream(&lost, 0).is_err());
+    }
+
+    #[test]
+    fn the_stream_of_a_compressed_program_is_extra_under_any_other_tag() {
+        let list = streams(&["::$DATA", ":WofCompressedData:$DATA"]);
+        assert!(!has_other_stream(&list, IO_REPARSE_TAG_WOF).unwrap());
+        for tag in [0, IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_CLOUD] {
+            assert!(has_other_stream(&list, tag).unwrap(), "{tag:x}");
+        }
+        let more = streams(&[":WofCompressedData:$DATA", ":notes:$DATA"]);
+        assert!(has_other_stream(&more, IO_REPARSE_TAG_WOF).unwrap());
+    }
+
+    #[test]
+    fn a_name_cut_in_half_or_run_over_is_damage() {
+        let mut odd = streams(&["::$DATA"]);
+        odd[4] -= 1;
+        assert!(has_other_stream(&odd, 0).is_err());
+        // The next entry starts within the name of this one.
+        let mut overlapping = streams(&["::$DATA", "::$DATA"]);
+        overlapping[0] = STREAM_HEADER as u8;
+        assert!(has_other_stream(&overlapping, 0).is_err());
+    }
+
+    #[test]
+    fn only_a_question_that_is_not_supported_means_there_are_no_streams() {
+        let asked = |code: u32, keeps: bool| {
+            streams_refused(io::Error::from_raw_os_error(code as i32), || Ok(keeps))
+        };
+        for code in [
+            ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_LEVEL,
+            ERROR_INVALID_FUNCTION,
+        ] {
+            assert!(!asked(code, false).unwrap(), "{code}");
+            assert!(asked(code, true).is_err(), "{code}");
+        }
+        for code in [ERROR_ACCESS_DENIED, ERROR_IO_DEVICE, ERROR_MORE_DATA] {
+            assert!(asked(code, false).is_err(), "{code}");
+        }
+        let unknown = io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED as i32);
+        let silent = || Err(io::ErrorKind::PermissionDenied.into());
+        assert!(streams_refused(unknown, silent).is_err());
+    }
+
+    #[test]
+    fn every_path_is_checked_and_spelled_in_one_way() {
+        let spelled = |path: &str| {
+            wide_absolute(Path::new(path)).map(|wide| String::from_utf16(&wide).unwrap())
+        };
+        assert_eq!(spelled("C:/a/b. ").unwrap(), r"\\?\C:\a\b. ");
+        assert_eq!(
+            spelled("//server/share/a").unwrap(),
+            r"\\?\UNC\server\share\a"
+        );
+        assert_eq!(spelled(r"\\?\C:\a").unwrap(), r"\\?\C:\a");
+        for path in [
+            "a",
+            r"C:a",
+            r"\a",
+            "C:\\a\0b",
+            r"C:\a\..\b",
+            r"C:\a\.\b",
+            "C:/a/..",
+        ] {
+            let refused = spelled(path).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{path:?}");
+            let facts = facts_of(Path::new(path), FILE_ATTRIBUTE_RECALL_ON_OPEN);
+            assert!(facts.is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_time_counts_only_where_the_disk_keeps_one() {
+        assert_eq!(recorded_change(7, "NTFS"), Some(7));
+        assert_eq!(recorded_change(7, "ReFS"), Some(7));
+        for name in ["FAT", "FAT32", "exFAT"] {
+            assert_eq!(recorded_change(7, name), None, "{name}");
+        }
+        assert_eq!(recorded_change(0, "NTFS"), None);
+        assert_eq!(recorded_change(-1, "NTFS"), None);
     }
 
     fn zone(key: &str) -> DYNAMIC_TIME_ZONE_INFORMATION {
@@ -420,6 +607,16 @@ mod tests {
         // 20 March: the United States moved their clocks in April until 2006.
         assert_eq!(offset_at(&pacific, 1_142_856_000), Some(-28_800));
         assert_eq!(offset_at(&pacific, 1_174_392_000), Some(-25_200));
+    }
+
+    #[test]
+    fn the_hour_that_comes_twice_and_dates_before_1970_have_their_offset() {
+        let rome = zone("W. Europe Standard Time");
+        // 00:30 and 01:30 UTC of 27 October 2024 are both half past two in Rome.
+        assert_eq!(offset_at(&rome, 1_729_989_000), Some(7_200));
+        assert_eq!(offset_at(&rome, 1_729_992_600), Some(3_600));
+        // 15 July 1969.
+        assert_eq!(offset_at(&rome, -14_644_800), Some(7_200));
     }
 
     #[test]

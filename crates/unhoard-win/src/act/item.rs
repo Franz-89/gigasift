@@ -34,7 +34,7 @@ use super::WinPlatform;
 use super::hooks::{self, Step};
 use crate::local::{resolve_local, starts_on_server};
 use crate::ntfs::record;
-use crate::relative::{SHARE_ALL, SHARE_FOLDER, child_name, open_at, reopen};
+use crate::relative::{SHARE_ALL, SHARE_FOLDER, child_name, open_at, reopen, reopen_through};
 use crate::volume::QuietErrors;
 use crate::walk::{
     self, BUFFER_WORDS, INVENTED_MIN, Identity, Listing, Read, VolumeFacts, flags, identity_of,
@@ -269,7 +269,7 @@ fn ask(file: &File) -> io::Result<Told> {
     })
 }
 
-fn basic_info(file: &File) -> io::Result<FILE_BASIC_INFO> {
+pub(super) fn basic_info(file: &File) -> io::Result<FILE_BASIC_INFO> {
     // SAFETY: the information class fills this type, which is made of integers only.
     let info: Option<FILE_BASIC_INFO> = unsafe { query(file, FileBasicInfo) };
     info.ok_or_else(io::Error::last_os_error)
@@ -304,8 +304,17 @@ pub(super) fn is_away(attributes: u32) -> bool {
 /// The same file, folder or link through a handle of its own, wherever it is by now. On a server
 /// opening again can go by the path and find another one, so it is asked who it is.
 fn regrip(file: &File, grip: Grip) -> Result<File, Failure> {
+    regrip_by(reopen, file, grip)
+}
+
+/// [`regrip`], with `open` to say what becomes of a reparse point.
+fn regrip_by(
+    open: fn(&File, u32, u32, u32) -> io::Result<File>,
+    file: &File,
+    grip: Grip,
+) -> Result<File, Failure> {
     let same = Same::of(file).map_err(failure)?;
-    let again = reopen(file, grip.access, grip.share, FILE_OPEN_NO_RECALL).map(hooks::reopened);
+    let again = open(file, grip.access, grip.share, FILE_OPEN_NO_RECALL).map(hooks::reopened);
     let again = again.map_err(failure)?;
     if Same::of(&again).map_err(failure)? != same {
         return Err(refused("something else is in its place by now"));
@@ -581,10 +590,12 @@ impl WinPlatform {
         Ok(self.state_of(&told))
     }
 
-    /// A handle that reads the content of a held file and holds nothing else.
-    pub(super) fn reading(held: &Held) -> Result<File, Failure> {
+    /// A handle that reads the content of a held file and holds nothing else. `filtered` is for
+    /// a file whose content only the filter behind its reparse point can give.
+    pub(super) fn reading(held: &Held, filtered: bool) -> Result<File, Failure> {
         let _quiet = QuietErrors::new();
-        regrip(&held.item, Grip::READING)
+        let open = if filtered { reopen_through } else { reopen };
+        regrip_by(open, &held.item, Grip::READING)
     }
 
     /// The names in a held folder, without opening anything in it.
