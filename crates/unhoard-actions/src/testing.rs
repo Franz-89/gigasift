@@ -1,4 +1,6 @@
-//! Small trees and repeatable random numbers for the tests.
+//! Small trees, a simulated disk and repeatable random numbers for the tests.
+
+pub mod sim;
 
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::{Flags, Link, Record};

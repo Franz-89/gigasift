@@ -1,0 +1,144 @@
+//! What the actions need from the system, to be implemented once for each.
+//!
+//! Whoever implements [`Platform`] decides what can be lost: the rest of the
+//! crate trusts every answer. When the system does not let an implementation be
+//! sure, it must answer with an error or a refusal.
+
+use std::ops::ControlFlow;
+
+/// The disk and the Bin of one system.
+pub trait Platform {
+    /// An opened item. What is checked through it is what is acted on: until it
+    /// is dropped or acted on, the item cannot be exchanged for something else.
+    type Held;
+    /// Finds again, with certainty, one item this operation put in the Bin.
+    type Receipt;
+
+    /// Whether this id, found in the tree, is the one the disk gives the item.
+    /// Some scans number the folders themselves, and the files too where the
+    /// disk has no suitable ids. Ids are compared only when this is true.
+    fn lasting_id(&self, file_id: u64) -> bool;
+
+    /// Opens the item at a path: the names of [`Tree::path`], the root first.
+    ///
+    /// No link is followed in any component below the root. A link as the last
+    /// component is opened itself, never its target; a link or a file where a
+    /// folder should be means nothing is at the path: [`Failure::Missing`].
+    ///
+    /// The names are bytes from a scan, maybe a saved and altered one. A
+    /// component below the root that the system would read as more than one
+    /// name, or as another name (such as one with `\` on Windows, or `..`),
+    /// must be refused.
+    ///
+    /// Opening must not download what is only in the cloud.
+    ///
+    /// [`Tree::path`]: unhoard_core::tree::Tree::path
+    fn open(&self, path: &[&[u8]]) -> Result<Self::Held, Failure>;
+
+    /// What the opened item is now, on the disk.
+    fn state(&self, held: &Self::Held) -> Result<State, Failure>;
+
+    /// Lists everything below an opened folder, each entry once and a folder
+    /// before what it holds. It never goes through a link, which is listed as
+    /// itself, and never opens what is only in the cloud.
+    ///
+    /// It fails if anything cannot be listed: a partial list must never look
+    /// complete. When `visit` returns [`ControlFlow::Break`], the listing ends
+    /// there and the call succeeds.
+    fn contents(
+        &self,
+        held: &Self::Held,
+        visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
+    ) -> Result<(), Failure>;
+
+    /// Whether the Bin would take the item, whose content is `size`.
+    ///
+    /// It must refuse whenever the system would delete for good instead, or
+    /// would drop older entries of the Bin to make room. If that cannot be told,
+    /// the answer is [`NoBin::Unknown`].
+    fn bin_accepts(&self, held: &Self::Held, size: &Size) -> Result<(), NoBin>;
+
+    /// Moves the opened item to the Bin: the whole of it or nothing.
+    ///
+    /// It never deletes for good, neither the item nor older entries of the
+    /// Bin, whatever changed since [`bin_accepts`](Self::bin_accepts): it then
+    /// returns [`RecycleError::NoBin`]. It never forces a file in use.
+    ///
+    /// What is added to a folder after its content was listed goes to the Bin
+    /// with it: where the system can hold the content still, it should.
+    ///
+    /// The receipt is `None` unless that very item can be found in the Bin
+    /// again. An error means the item was not moved, as far as can be told.
+    fn recycle(&self, held: Self::Held) -> Result<Option<Self::Receipt>, RecycleError>;
+}
+
+/// What an item is on the disk. All values must be those the scanner of the
+/// volume would report, or nothing will match.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct State {
+    pub file_id: u64,
+    pub kind: Kind,
+    /// Logical size in bytes. Every name of a file gives its full size.
+    pub logical: u64,
+    /// Unix seconds; `i64::MIN` if unknown.
+    pub modified: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    File,
+    Directory,
+    /// Symbolic link or junction, whatever it leads to.
+    Link,
+}
+
+/// One entry below an opened folder.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry<'a> {
+    /// The folder that holds it: 0 for the opened one, n for the folder that was
+    /// the n-th entry of this listing.
+    pub folder: u64,
+    /// The name as the scanner reports it.
+    pub name: &'a [u8],
+    pub state: State,
+}
+
+/// What an item holds, as found on the disk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Size {
+    /// Logical size of the item and everything below it. A file counts once for
+    /// each name it has there.
+    pub logical: u64,
+    /// Files, folders and links, the item included.
+    pub entries: u64,
+    /// Longest path below the item, relative to it, in bytes with the separators
+    /// counted: never less than in UTF-16 units. Zero if nothing is below.
+    pub longest: u64,
+}
+
+/// Why the Bin does not take an item.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoBin {
+    Disabled,
+    TooLarge,
+    /// Making room would drop older entries.
+    Full,
+    PathTooLong,
+    /// The volume has no Bin.
+    Unsupported,
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Failure {
+    Missing,
+    InUse,
+    Denied,
+    Other(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RecycleError {
+    NoBin(NoBin),
+    Failed(Failure),
+}
