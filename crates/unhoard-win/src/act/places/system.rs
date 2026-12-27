@@ -41,7 +41,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
-use super::{Mount, Pc, Source};
+use super::{Mount, Pc, Source, Written};
 use crate::reparse::is_link;
 use crate::store::Store;
 use crate::volume::volume_of;
@@ -436,11 +436,47 @@ pub(super) fn is_remote(path: &Path) -> bool {
     false
 }
 
-/// A path as programs write them in the registry: perhaps quoted, with
-/// environment variables, forward slashes or separators at the end. `Ok(None)`
+/// The path of a profile or of a synced folder. One whose variables are meant to
+/// be expanded, and that names one that is not set, cannot be told: whoever has
+/// it set may be led elsewhere than to a folder of that literal name.
+pub(super) fn located(value: &Written) -> Result<Option<PathBuf>, ()> {
+    if value.expands && names_unset_variable(&value.text) {
+        return Err(());
+    }
+    cleaned(&value.text, value.expands)
+}
+
+/// Whether some `%name%` of the text stands for nothing, read as
+/// `ExpandEnvironmentStringsW` reads it.
+fn names_unset_variable(text: &OsStr) -> bool {
+    let units: Vec<u16> = text.encode_wide().take_while(|&unit| unit != 0).collect();
+    let percent = |unit: &u16| *unit == u16::from(b'%');
+    let next = |from: usize| Some(from + units[from..].iter().position(percent)?);
+    let mut opening = next(0);
+    while let Some(start) = opening {
+        let Some(end) = next(start + 1) else {
+            break;
+        };
+        // Two signs side by side name nothing, and the second may open a name.
+        if end == start + 1 {
+            opening = Some(end);
+            continue;
+        }
+        let variable = &units[start..=end];
+        if expanded(variable).is_none_or(|value| value == variable) {
+            return true;
+        }
+        opening = next(end + 1);
+    }
+    false
+}
+
+/// A path as programs write them in the registry: perhaps quoted, with forward
+/// slashes or separators at the end, and with environment variables if
+/// `expands`. `Ok(None)`
 /// if it is empty or cannot be a path of this PC, and an error if it may be one
 /// that cannot be told from here.
-pub(super) fn cleaned(raw: &OsStr) -> Result<Option<PathBuf>, ()> {
+pub(super) fn cleaned(raw: &OsStr, expands: bool) -> Result<Option<PathBuf>, ()> {
     let mut units: Vec<u16> = raw.encode_wide().take_while(|&unit| unit != 0).collect();
     let space = |unit: &u16| *unit == u16::from(b' ') || *unit == u16::from(b'\t');
     let Some(start) = units.iter().position(|unit| !space(unit)) else {
@@ -459,7 +495,11 @@ pub(super) fn cleaned(raw: &OsStr) -> Result<Option<PathBuf>, ()> {
     if units.is_empty() {
         return Ok(None);
     }
-    let mut units = expanded(&units).ok_or(())?;
+    let mut units = if expands {
+        expanded(&units).ok_or(())?
+    } else {
+        units
+    };
     for unit in &mut units {
         if *unit == u16::from(b'/') {
             *unit = u16::from(b'\\');
@@ -467,10 +507,9 @@ pub(super) fn cleaned(raw: &OsStr) -> Result<Option<PathBuf>, ()> {
     }
     let path = known_case(PathBuf::from(OsString::from_wide(&units)));
     let Some(Component::Prefix(prefix)) = path.components().next() else {
-        // From the root of the current drive, or after a variable that is not
-        // set, it is somewhere; otherwise it is no path at all.
-        let somewhere = path.has_root() || units.first() == Some(&u16::from(b'%'));
-        return if somewhere { Err(()) } else { Ok(None) };
+        // From the root of the current drive it is somewhere; otherwise it is
+        // no path at all.
+        return if path.has_root() { Err(()) } else { Ok(None) };
     };
     // Not relative to a drive, and of the devices only the volumes.
     let named = match prefix.kind() {
@@ -483,16 +522,6 @@ pub(super) fn cleaned(raw: &OsStr) -> Result<Option<PathBuf>, ()> {
     }
     let whole = std::path::absolute(&path).map_err(|_| ())?;
     Ok(Some(whole.components().collect()))
-}
-
-/// Whether the path has text between percent signs, as a variable is written.
-pub(super) fn has_variable(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let first = bytes.iter().position(|&byte| byte == b'%');
-    let last = bytes.iter().rposition(|&byte| byte == b'%');
-    first
-        .zip(last)
-        .is_some_and(|(first, last)| last > first + 1)
 }
 
 fn expanded(units: &[u16]) -> Option<Vec<u16>> {
@@ -513,6 +542,15 @@ fn expanded(units: &[u16]) -> Option<Vec<u16>> {
         }
         buffer.resize(needed, 0);
     }
+}
+
+/// What the registry names, and the folder Windows names for OneDrive.
+pub(super) fn synced_folders(mut found: Vec<Written>, known: Option<PathBuf>) -> Vec<Written> {
+    found.extend(known.map(|folder| Written {
+        text: folder.into_os_string(),
+        expands: false,
+    }));
+    found
 }
 
 /// Where the volumes are mounted whose own folders count.
@@ -555,8 +593,7 @@ impl Source for Windows {
         }
         let program = std::env::current_exe()?;
 
-        let mut synced = sync_roots()?;
-        synced.extend(known_folder(&FOLDERID_SkyDrive)?.map(PathBuf::into_os_string));
+        let synced = synced_folders(sync_roots()?, known_folder(&FOLDERID_SkyDrive)?);
 
         let volumes = mounts(hops, &windows)
             .into_iter()
@@ -725,7 +762,7 @@ impl Key {
 
     /// A value that is text; `None` if there is none, and `InvalidData` if it is
     /// of another type.
-    fn text(&self, name: &OsStr) -> io::Result<Option<OsString>> {
+    fn text(&self, name: &OsStr) -> io::Result<Option<Written>> {
         let name = wide(name);
         let mut data = vec![0u16; 512];
         loop {
@@ -786,13 +823,16 @@ impl Key {
 }
 
 /// The text of a value of the registry.
-pub(super) fn value_text(kind: u32, data: &[u16]) -> Result<Option<OsString>, ()> {
+pub(super) fn value_text(kind: u32, data: &[u16]) -> Result<Option<Written>, ()> {
     if kind != REG_SZ && kind != REG_EXPAND_SZ {
         return if data.is_empty() { Ok(None) } else { Err(()) };
     }
     let end = data.iter().position(|&unit| unit == 0);
     let data = &data[..end.unwrap_or(data.len())];
-    Ok(Some(OsString::from_wide(data)))
+    Ok(Some(Written {
+        text: OsString::from_wide(data),
+        expands: kind == REG_EXPAND_SZ,
+    }))
 }
 
 /// Each key below `path`, if it is there.
@@ -822,7 +862,7 @@ fn install_locations() -> io::Result<Vec<OsString>> {
                 match program.text("InstallLocation".as_ref()) {
                     // One program that wrote it wrong must not stop the others.
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
-                    folder => found.extend(folder?),
+                    folder => found.extend(folder?.map(|folder| folder.text)),
                 }
                 Ok(())
             })?;
@@ -831,7 +871,7 @@ fn install_locations() -> io::Result<Vec<OsString>> {
     Ok(found)
 }
 
-fn profile_folders() -> io::Result<Vec<OsString>> {
+fn profile_folders() -> io::Result<Vec<Written>> {
     let mut found = Vec::new();
     each_subkey(HKEY_LOCAL_MACHINE, PROFILES, KEY_WOW64_64KEY, |profile| {
         found.extend(profile.text("ProfileImagePath".as_ref())?);
@@ -840,7 +880,7 @@ fn profile_folders() -> io::Result<Vec<OsString>> {
     Ok(found)
 }
 
-fn sync_roots() -> io::Result<Vec<OsString>> {
+fn sync_roots() -> io::Result<Vec<Written>> {
     let mut found = Vec::new();
     let view = KEY_WOW64_64KEY;
     each_subkey(HKEY_LOCAL_MACHINE, SYNC_ROOTS, view, |provider| {

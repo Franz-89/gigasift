@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_SYSTEM, GetShortPathNameW, SetFileAttributesW,
 };
 
-use super::{Mount, Pc, PlacesError, Protected, Source, protect, protected_places};
+use super::{Mount, Pc, PlacesError, Protected, Source, Written, protect, protected_places};
 use crate::walk::WalkScanner;
 
 /// A PC simulated in a temporary folder, which stands for the system volume.
@@ -104,9 +104,9 @@ impl Sim {
             .map(at)
             .to_vec(),
             profile: at(r"Users\me"),
-            profiles: vec![at(r"Users\me").into(), at(r"Users\other").into()],
+            profiles: vec![plain(at(r"Users\me")), plain(at(r"Users\other"))],
             installs: vec![at(r"Program Files\App").into()],
-            synced: vec![at(r"Users\me\OneDrive").into()],
+            synced: vec![plain(at(r"Users\me\OneDrive"))],
             data: vec![at(r"Users\me\AppData\Local\Unhoard")],
             program: Some(at(r"Tools\unhoard\unhoard.exe")),
         }
@@ -127,6 +127,22 @@ impl Sim {
 
 fn mount(root: PathBuf) -> Mount {
     Mount { root, cloud: false }
+}
+
+/// A value of the registry that is taken as written.
+fn plain(text: impl Into<OsString>) -> Written {
+    Written {
+        text: text.into(),
+        expands: false,
+    }
+}
+
+/// A value of the registry whose variables are to be expanded.
+fn expanding(text: impl Into<OsString>) -> Written {
+    Written {
+        text: text.into(),
+        expands: true,
+    }
 }
 
 fn once(pc: Pc) -> Simulated {
@@ -430,13 +446,13 @@ fn how_the_registry_spells_a_path_does_not_matter() {
 #[test]
 fn environment_variables_are_expanded() {
     let windows = std::env::var_os("SystemRoot").unwrap();
-    let cleaned = super::system::cleaned(OsStr::new(r"%SystemRoot%\Temp\")).unwrap();
+    let cleaned = super::system::cleaned(OsStr::new(r"%SystemRoot%\Temp\"), true).unwrap();
     assert_eq!(cleaned.unwrap(), Path::new(&windows).join("Temp"));
 }
 
 #[test]
 fn what_does_not_name_one_place_is_not_taken() {
-    let taken = |raw: &str| super::system::cleaned(OsStr::new(raw));
+    let taken = |raw: &str| super::system::cleaned(OsStr::new(raw), true);
     // Nothing, or no path at all.
     for raw in [
         "",
@@ -454,7 +470,7 @@ fn what_does_not_name_one_place_is_not_taken() {
     }
     let lone = OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]);
     assert_eq!(
-        super::system::cleaned(&lone),
+        super::system::cleaned(&lone, true),
         Ok(Some(PathBuf::from(lone.clone())))
     );
 }
@@ -520,7 +536,7 @@ fn a_folder_around_another_place_is_no_program() {
     let sim = Sim::new();
     let (tree, result) = sim.with(|pc| {
         pc.installs = vec![sim.at(r"Program Files\Vendor").into()];
-        pc.synced = vec![sim.at(r"Program Files\Vendor\Tool").into()];
+        pc.synced = vec![plain(sim.at(r"Program Files\Vendor\Tool"))];
     });
     assert!(kinds(&tree, &result.unwrap(), r"Program Files\Vendor").is_empty());
 
@@ -543,7 +559,7 @@ fn a_place_that_is_not_on_this_pc_is_told_as_missing() {
     let gone = sim.at(r"Users\me\Dropbox");
     let program = sim.at(r"Program Files\Gone");
     let (_, result) = sim.with(|pc| {
-        pc.synced = vec![gone.clone().into()];
+        pc.synced = vec![plain(gone.clone())];
         pc.installs = vec![program.clone().into()];
     });
     let protected = result.unwrap();
@@ -556,7 +572,7 @@ fn a_place_that_is_not_on_this_pc_is_told_as_missing() {
 fn a_server_is_not_asked_about_a_local_scan() {
     let sim = Sim::new();
     let share = PathBuf::from(r"\\server.invalid\share\folder");
-    let (_, result) = sim.with(|pc| pc.synced = vec![share.clone().into()]);
+    let (_, result) = sim.with(|pc| pc.synced = vec![plain(share.clone())]);
     assert_eq!(result.unwrap().missing, [share]);
 }
 
@@ -567,7 +583,7 @@ fn a_place_on_the_disk_and_not_in_the_tree_is_an_error() {
     let new = sim.at(r"Users\me\New Sync");
     fs::create_dir(&new).unwrap();
     let mut pc = sim.pc_value();
-    pc.synced = vec![new.into()];
+    pc.synced = vec![plain(new)];
     let result = protect(&tree, &sim.root, &once(pc));
     match result {
         Err(PlacesError::NotInTree(path)) => assert!(path.ends_with(r"Users\me\New Sync")),
@@ -583,7 +599,7 @@ fn a_place_is_covered_only_by_one_that_the_tree_has() {
     let new = sim.at(r"Users\late");
     fs::create_dir(&new).unwrap();
     let mut pc = sim.pc_value();
-    pc.profiles.push(new.into());
+    pc.profiles.push(plain(new));
     let result = protect(&tree, &sim.root, &once(pc));
     assert!(
         matches!(result, Err(PlacesError::NotInTree(_))),
@@ -595,7 +611,7 @@ fn a_place_is_covered_only_by_one_that_the_tree_has() {
     let tree = scan(&sim.root);
     fs::create_dir(&later).unwrap();
     let mut pc = sim.pc_value();
-    pc.synced = vec![later.into()];
+    pc.synced = vec![plain(later)];
     let protected = protect(&tree, &sim.root, &once(pc)).unwrap();
     assert_eq!(
         refused_as(&tree, &protected, r"Users\other"),
@@ -763,7 +779,7 @@ fn a_place_that_cannot_be_looked_at_is_an_error() {
         return;
     };
     let mut pc = sim.pc_value();
-    pc.synced = vec![sim.at(r"Data\closed\secret").into()];
+    pc.synced = vec![plain(sim.at(r"Data\closed\secret"))];
     let result = protect(&tree, &sim.root, &once(pc));
     assert!(
         matches!(result, Err(PlacesError::Unreadable(_))),
@@ -773,7 +789,7 @@ fn a_place_that_cannot_be_looked_at_is_an_error() {
     // Nor does a protection at the point where the way is lost excuse it.
     let _also_shut = Closed::new(sim.at(r"Users\other\closed\secret")).unwrap();
     let mut pc = sim.pc_value();
-    pc.synced = vec![sim.at(r"Users\other\closed\secret").into()];
+    pc.synced = vec![plain(sim.at(r"Users\other\closed\secret"))];
     let result = protect(&tree, &sim.root, &once(pc));
     assert!(
         matches!(result, Err(PlacesError::Unreadable(_))),
@@ -932,7 +948,7 @@ fn links_in_a_circle_are_never_covered() {
     junction(&sim.at(r"Data\b"), &sim.at(r"Data\a"));
     let tree = sim.scan("Windows");
     let mut pc = sim.pc_value();
-    pc.synced = vec![sim.at(r"Data\a").into()];
+    pc.synced = vec![plain(sim.at(r"Data\a"))];
     let result = protect(&tree, &sim.at("Windows"), &once(pc));
     assert!(
         matches!(result, Err(PlacesError::Unreadable(_))),
@@ -949,7 +965,7 @@ fn a_blocked_place_under_an_exception_is_not_covered_by_what_it_lifts() {
         return;
     };
     let mut pc = sim.pc_value();
-    pc.synced = vec![sim.at(r"Windows\Temp\secret").into()];
+    pc.synced = vec![plain(sim.at(r"Windows\Temp\secret"))];
     let result = protect(&tree, &sim.root, &once(pc));
     assert!(
         matches!(result, Err(PlacesError::Unreadable(_))),
@@ -1042,7 +1058,7 @@ fn a_link_deeper_than_the_old_limit_of_paths_is_followed() {
     fs::create_dir_all(sim.at(r"Data\target")).unwrap();
     let link = format!(r"{deep}\link");
     symlink_dir(&sim.at(&link), &sim.at(r"Data\target"));
-    let (tree, result) = sim.with(|pc| pc.synced = vec![sim.at(&link).into()]);
+    let (tree, result) = sim.with(|pc| pc.synced = vec![plain(sim.at(&link))]);
     let protected = result.unwrap();
     for path in [link.as_str(), r"Data\target"] {
         assert_eq!(
@@ -1064,7 +1080,7 @@ fn a_blocked_place_behind_a_link_is_looked_for_where_the_link_leads() {
         return;
     };
     let mut pc = sim.pc_value();
-    pc.synced = vec![sim.at(r"Data\Link\Sub").into()];
+    pc.synced = vec![plain(sim.at(r"Data\Link\Sub"))];
     let result = protect(&tree, &sim.at("Area"), &once(pc));
     assert!(
         matches!(result, Err(PlacesError::Unreadable(_))),
@@ -1084,7 +1100,7 @@ fn a_link_that_cannot_be_read_is_not_taken_for_its_target() {
         return;
     };
     let mut pc = sim.pc_value();
-    pc.synced = vec![link.into()];
+    pc.synced = vec![plain(link)];
     let result = protect(&tree, &sim.root, &once(pc));
     assert!(
         matches!(result, Err(PlacesError::Unreadable(_))),
@@ -1100,7 +1116,7 @@ fn a_link_to_a_server_is_not_followed() {
     symlink_dir(&link, Path::new(r"\\server.invalid\share\folder"));
     let tree = scan(&sim.root);
     let mut pc = sim.pc_value();
-    pc.synced = vec![link.into()];
+    pc.synced = vec![plain(link)];
     let protected = protect(&tree, &sim.root, &once(pc)).unwrap();
     assert_eq!(
         kinds(&tree, &protected, r"Users\me\RemoteLink"),
@@ -1238,8 +1254,8 @@ fn a_way_lost_elsewhere_is_an_error_for_every_scan() {
     };
     let hidden = sim.at(r"Users\other\closed\secret");
     let changes: [&dyn Fn(&mut Pc); 4] = [
-        &|pc| pc.synced = vec![hidden.clone().into()],
-        &|pc| pc.profiles = vec![hidden.clone().into()],
+        &|pc| pc.synced = vec![plain(hidden.clone())],
+        &|pc| pc.profiles = vec![plain(hidden.clone())],
         &|pc| pc.data = vec![hidden.clone()],
         &|pc| pc.folders.push(hidden.clone()),
     ];
@@ -1272,15 +1288,15 @@ fn a_profile_lost_inside_windows_stops_no_scan() {
 
     for (tree, scanned) in [(&whole, ""), (&other, "Users")] {
         let mut pc = sim.pc_value();
-        pc.profiles.push(profile.clone().into());
+        pc.profiles.push(plain(profile.clone()));
         let result = protect(tree, &sim.at(scanned), &once(pc));
         assert!(result.is_ok(), "refused: {scanned:?}");
     }
     // Where something may be freed, and for what is not a profile, it stays an
     // error.
     let changes: [&dyn Fn(&mut Pc); 3] = [
-        &|pc| pc.profiles.push(free.clone().into()),
-        &|pc| pc.synced.push(profile.clone().into()),
+        &|pc| pc.profiles.push(plain(free.clone())),
+        &|pc| pc.synced.push(plain(profile.clone())),
         &|pc| pc.data.push(profile.clone()),
     ];
     for (number, change) in changes.iter().enumerate() {
@@ -1346,7 +1362,7 @@ fn a_folder_written_with_the_name_of_its_volume_is_found() {
             .as_encoded_bytes()
             .starts_with(br"\\?\Volume{")
     );
-    let (tree, result) = sim.with(|pc| pc.profiles = vec![real.clone().into()]);
+    let (tree, result) = sim.with(|pc| pc.profiles = vec![plain(real.clone())]);
     assert_eq!(
         kinds(&tree, &result.unwrap(), r"Users\other"),
         [PlaceKind::OtherProfile]
@@ -1370,7 +1386,7 @@ fn a_folder_the_registry_names_and_that_cannot_be_followed_is_an_error() {
                 } else {
                     &mut pc.profiles
                 };
-                list.push(raw.into());
+                list.push(expanding(raw));
             });
             assert!(
                 matches!(result, Err(PlacesError::Unreadable(_))),
@@ -1380,8 +1396,8 @@ fn a_folder_the_registry_names_and_that_cannot_be_followed_is_an_error() {
     }
     for raw in ["", "   ", "\"\"", r"relative\path", "https://host/folder"] {
         let (_, result) = sim.with(|pc| {
-            pc.profiles.push(raw.into());
-            pc.synced.push(raw.into());
+            pc.profiles.push(plain(raw));
+            pc.synced.push(plain(raw));
         });
         assert!(result.is_ok(), "refused: {raw}");
     }
@@ -1395,12 +1411,14 @@ fn a_folder_the_registry_names_and_that_cannot_be_followed_is_an_error() {
 fn a_value_of_the_registry_that_is_not_text_is_not_silence() {
     use windows_sys::Win32::System::Registry::{REG_BINARY, REG_EXPAND_SZ, REG_SZ};
     let data: Vec<u16> = "C:\\x\0".encode_utf16().collect();
-    for kind in [REG_SZ, REG_EXPAND_SZ] {
-        assert_eq!(
-            super::system::value_text(kind, &data),
-            Ok(Some(OsString::from(r"C:\x")))
-        );
-    }
+    assert_eq!(
+        super::system::value_text(REG_SZ, &data),
+        Ok(Some(plain(r"C:\x")))
+    );
+    assert_eq!(
+        super::system::value_text(REG_EXPAND_SZ, &data),
+        Ok(Some(expanding(r"C:\x")))
+    );
     assert_eq!(super::system::value_text(REG_BINARY, &data), Err(()));
     assert_eq!(super::system::value_text(REG_BINARY, &[]), Ok(None));
 }
@@ -1456,7 +1474,7 @@ fn prefixes_are_read_in_any_case() {
         super::resolve(Path::new(&lower), true).looked,
         super::Looked::Found { .. }
     ));
-    let (tree, result) = sim.with(|pc| pc.profiles = vec![lower.clone().into()]);
+    let (tree, result) = sim.with(|pc| pc.profiles = vec![plain(lower.clone())]);
     assert_eq!(
         kinds(&tree, &result.expect("refused"), r"Users\other"),
         [PlaceKind::OtherProfile]
@@ -1467,7 +1485,7 @@ fn prefixes_are_read_in_any_case() {
         super::resolve(Path::new(share), true).looked,
         super::Looked::Remote
     ));
-    let (_, result) = sim.with(|pc| pc.synced.push(share.into()));
+    let (_, result) = sim.with(|pc| pc.synced.push(plain(share)));
     assert!(result.is_ok(), "refused");
 }
 
@@ -1475,29 +1493,62 @@ fn prefixes_are_read_in_any_case() {
 fn a_variable_that_is_not_set_leaves_a_place_untold() {
     let sim = Sim::new();
     let unset = sim.at(r"Users\%UNHOARD_NOT_SET%\Alice");
-    for synced in [false, true] {
-        let (_, result) = sim.with(|pc| {
-            let list = if synced {
-                &mut pc.synced
-            } else {
-                &mut pc.profiles
-            };
-            list.push(unset.clone().into());
-        });
-        assert!(
-            matches!(result, Err(PlacesError::Unreadable(_))),
-            "not refused: {synced}"
-        );
+    // Also when a folder has that very name: the variable may be the way to
+    // another one, for whoever has it set.
+    for exists in [false, true] {
+        if exists {
+            fs::create_dir_all(&unset).unwrap();
+        }
+        for synced in [false, true] {
+            let (_, result) = sim.with(|pc| {
+                let list = if synced {
+                    &mut pc.synced
+                } else {
+                    &mut pc.profiles
+                };
+                list.push(expanding(unset.clone()));
+            });
+            assert!(
+                matches!(result, Err(PlacesError::Unreadable(_))),
+                "not refused: {exists} {synced}"
+            );
+        }
     }
-    // A folder may have such a name.
-    for name in [r"Users\%UNHOARD_NOT_SET%", r"Users\50% of 100%"] {
-        fs::create_dir(sim.at(name)).unwrap();
-        let (tree, result) = sim.with(|pc| pc.profiles.push(sim.at(name).into()));
-        assert_eq!(
-            kinds(&tree, &result.expect("refused"), name),
-            [PlaceKind::OtherProfile]
-        );
-    }
+}
+
+#[test]
+fn a_text_that_is_not_to_be_expanded_is_the_name_of_a_folder() {
+    let sim = Sim::new();
+    // The variable is set, and is part of the name all the same.
+    assert!(std::env::var_os("USERNAME").is_some());
+    let name = r"Users\%USERNAME%\Alice";
+    fs::create_dir_all(sim.at(name)).unwrap();
+    let (tree, result) = sim.with(|pc| pc.profiles.push(plain(sim.at(name))));
+    assert_eq!(
+        kinds(&tree, &result.expect("refused"), name),
+        [PlaceKind::OtherProfile]
+    );
+}
+
+#[test]
+fn a_folder_with_percent_signs_that_is_not_there_is_only_missing() {
+    let sim = Sim::new();
+    let gone = sim.at(r"Sync\%USERNAME%\%UNHOARD_NOT_SET%");
+    let (_, result) = sim.with(|pc| pc.synced.push(plain(gone.clone())));
+    let protected = result.expect("refused");
+    assert!(
+        protected.missing.contains(&gone),
+        "not told as missing under its own name"
+    );
+}
+
+#[test]
+fn a_folder_windows_names_itself_is_not_expanded() {
+    let folder = PathBuf::from(r"C:\Users\%USERNAME%\OneDrive");
+    assert_eq!(
+        super::system::synced_folders(Vec::new(), Some(folder.clone())),
+        [plain(folder)]
+    );
 }
 
 /// Only reads, and prints numbers alone: the paths of a PC are private.
@@ -1519,8 +1570,11 @@ fn the_places_of_this_pc_are_found() {
     paths.extend(pc.folders.iter().cloned());
     paths.extend(pc.data.iter().cloned());
     paths.extend(pc.program.clone());
-    for raw in pc.profiles.iter().chain(&pc.installs).chain(&pc.synced) {
-        paths.extend(super::system::cleaned(raw).ok().flatten());
+    for value in pc.profiles.iter().chain(&pc.synced) {
+        paths.extend(super::system::located(value).ok().flatten());
+    }
+    for raw in &pc.installs {
+        paths.extend(super::system::cleaned(raw, true).ok().flatten());
     }
     let tree = listed_tree(&volume, &paths);
 

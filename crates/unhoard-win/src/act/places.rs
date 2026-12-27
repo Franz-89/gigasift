@@ -94,6 +94,14 @@ struct Mount {
     cloud: bool,
 }
 
+/// A folder as some source names it.
+#[derive(Debug, PartialEq)]
+struct Written {
+    text: OsString,
+    /// The variables in it are meant to be expanded.
+    expands: bool,
+}
+
 /// What Windows says about one PC. The lists from the registry are as written
 /// there.
 #[derive(Default)]
@@ -107,9 +115,9 @@ struct Pc {
     folders: Vec<PathBuf>,
     /// The profile of the user this process runs as.
     profile: PathBuf,
-    profiles: Vec<OsString>,
+    profiles: Vec<Written>,
     installs: Vec<OsString>,
-    synced: Vec<OsString>,
+    synced: Vec<Written>,
     data: Vec<PathBuf>,
     /// The executable alone: it is one file that people start from Downloads or
     /// the desktop, whose other content is theirs.
@@ -229,13 +237,6 @@ impl Finder {
                 above.is_some_and(|above| above.starts_with(windows))
             });
         }
-    }
-
-    /// A variable that is not set stays in the text as written: unless there is
-    /// a folder of that very name, what it stands for cannot be told.
-    fn untold(&self, path: &Path) -> bool {
-        system::has_variable(path)
-            && matches!(resolve(path, self.local_only).looked, Looked::Absent)
     }
 
     fn place(&mut self, path: &Path, kind: PlaceKind) {
@@ -430,22 +431,20 @@ fn user_places(finder: &mut Finder, pc: &Pc) {
     let own = finder.real(&pc.profile).map(|(real, _)| real);
     let windows = finder.real(&pc.windows).map(|(real, _)| real);
     for raw in &pc.profiles {
-        match system::cleaned(raw) {
-            Ok(Some(path)) if finder.untold(&path) => finder.lost(raw),
+        match system::located(raw) {
             Ok(Some(path)) => match finder.real(&path) {
                 Some((real, _)) if Some(&real) == own.as_ref() => {}
                 _ => finder.profile(&path, windows.as_deref()),
             },
             Ok(None) => {}
-            Err(()) => finder.lost(raw),
+            Err(()) => finder.lost(&raw.text),
         }
     }
     for raw in &pc.synced {
-        match system::cleaned(raw) {
-            Ok(Some(path)) if finder.untold(&path) => finder.lost(raw),
+        match system::located(raw) {
             Ok(Some(path)) => finder.place(&path, PlaceKind::Synced),
             Ok(None) => {}
-            Err(()) => finder.lost(raw),
+            Err(()) => finder.lost(&raw.text),
         }
     }
     for folder in &pc.data {
@@ -477,7 +476,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
     };
     let mut seen = HashSet::new();
     let installs = pc.installs.iter();
-    for mut path in installs.filter_map(|raw| system::cleaned(raw).ok().flatten()) {
+    for mut path in installs.filter_map(|raw| system::cleaned(raw, true).ok().flatten()) {
         // Some entries name the executable.
         if finder.real(&path).is_some_and(|(_, file)| file) {
             path.pop();
