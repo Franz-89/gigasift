@@ -563,6 +563,7 @@ pub(crate) struct Entry {
     pub(crate) allocated: u64,
     pub(crate) modified: i64,
     /// The same, as Windows counts it.
+    #[expect(dead_code, reason = "dates are not compared by it yet")]
     pub(crate) written: i64,
 }
 
