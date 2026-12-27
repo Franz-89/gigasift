@@ -10,5 +10,8 @@ version.workspace = true
 blake3.workspace = true
 unhoard-core.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

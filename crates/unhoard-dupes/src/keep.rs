@@ -53,7 +53,11 @@ impl<'a> Places<'a> {
     pub(crate) fn new(tree: &'a Tree, transient: &[NodeId]) -> Self {
         Self {
             tree,
-            marked: transient.iter().map(|&id| (id, TRANSIENT)).collect(),
+            marked: transient
+                .iter()
+                .filter(|&&id| tree.contains(id))
+                .map(|&id| (id, TRANSIENT))
+                .collect(),
             ancestors: HashMap::new(),
         }
     }

@@ -104,6 +104,17 @@ pub(crate) struct Faults {
     pub(crate) panics: bool,
     /// This call is interrupted every time, and the search gets cancelled.
     pub(crate) stuck: Option<Call>,
+    /// Data that the content does not cover.
+    pub(crate) extra_data: bool,
+    /// What happens to another node when this file is first read.
+    pub(crate) on_read: Option<(NodeId, Meanwhile)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Meanwhile {
+    Touch,
+    Remove,
+    AddName,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -126,6 +137,7 @@ struct Entry {
 #[derive(Default)]
 struct State {
     files: HashMap<NodeId, Entry>,
+    listings: HashMap<NodeId, Vec<Vec<u8>>>,
     /// Nodes in the order they were opened.
     opened: Vec<NodeId>,
     open_now: usize,
@@ -137,6 +149,16 @@ struct State {
 }
 
 impl State {
+    fn happen(&mut self, node: NodeId, action: Meanwhile) {
+        match action {
+            Meanwhile::Touch => self.files.entry(node).or_default().modified += 1,
+            Meanwhile::Remove => {
+                self.files.remove(&node);
+            }
+            Meanwhile::AddName => self.listings.entry(node).or_default().push(b"new".to_vec()),
+        }
+    }
+
     /// Cancels on the third interruption and gives up long after, so that a
     /// search that goes on retrying fails instead of hanging.
     fn check_stuck(&mut self, node: NodeId, call: Call) -> io::Result<()> {
@@ -170,6 +192,31 @@ pub(crate) struct Handle {
 impl Disk {
     pub(crate) fn put(&self, node: NodeId, content: Vec<u8>) {
         self.entry(node, |entry| entry.content = Arc::new(content));
+    }
+
+    /// Lists every directory of the tree as the tree has it.
+    pub(crate) fn mirror(&self, tree: &Tree) {
+        let mut state = self.0.lock().unwrap();
+        let ids = (0..tree.id_limit() as u32).map(NodeId);
+        for node in ids.filter(|&id| tree.contains(id)) {
+            if tree.flags(node).contains(Flags::DIRECTORY) {
+                let names = tree.children(node).map(|c| tree.name(c).to_vec());
+                state.listings.insert(node, names.collect());
+            }
+        }
+    }
+
+    pub(crate) fn set_listing(&self, node: NodeId, names: &[&str]) {
+        let names = names.iter().map(|name| name.as_bytes().to_vec());
+        let mut state = self.0.lock().unwrap();
+        state.listings.insert(node, names.collect());
+    }
+
+    /// The file or directory is no longer there.
+    pub(crate) fn remove(&self, node: NodeId) {
+        let mut state = self.0.lock().unwrap();
+        state.files.remove(&node);
+        state.listings.remove(&node);
     }
 
     pub(crate) fn touch(&self, node: NodeId) {
@@ -252,8 +299,15 @@ impl Source for Disk {
         })
     }
 
-    fn list(&self, _node: NodeId) -> io::Result<Vec<Vec<u8>>> {
-        Ok(Vec::new())
+    fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
+        let state = self.0.lock().unwrap();
+        let names = state.listings.get(&node);
+        names.cloned().ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    fn has_extra_data(&self, node: NodeId) -> io::Result<bool> {
+        let state = self.0.lock().unwrap();
+        Ok(state.files.get(&node).is_some_and(|e| e.faults.extra_data))
     }
 }
 
@@ -266,6 +320,13 @@ impl Read for Handle {
             drop(state);
             panic!("the source panicked");
         }
+        if let Some((node, action)) = entry.faults.on_read.take() {
+            state.happen(node, action);
+        }
+        let entry = state
+            .files
+            .get_mut(&self.node)
+            .ok_or(io::ErrorKind::NotFound)?;
         if std::mem::take(&mut entry.faults.interrupted) {
             return Err(io::ErrorKind::Interrupted.into());
         }

@@ -15,11 +15,11 @@ use crate::select::Selection;
 /// Keeps folder digests apart from file digests and from one another.
 const SHAPE: &str = "unhoard-dupes 2026-12-27 folder shape";
 const EDGES: &str = "unhoard-dupes 2026-12-27 folder edges";
-const CONTENT: &str = "unhoard-dupes 2026-12-27 folder content";
+pub(crate) const CONTENT: &str = "unhoard-dupes 2026-12-27 folder content";
 
 #[derive(Clone, Copy)]
-struct Folder {
-    digest: [u8; 32],
+pub(crate) struct Folder {
+    pub(crate) digest: [u8; 32],
     /// One more than the tallest folder inside.
     height: u32,
 }
@@ -147,7 +147,7 @@ fn whole_folders(tree: &Tree, selection: &Selection) -> (Vec<NodeId>, HashMap<No
 
 /// The `chosen` folders and all those inside them, each once.
 fn with_content(tree: &Tree, folders: &[NodeId], chosen: &[NodeId]) -> Vec<NodeId> {
-    let mut wanted = Bits::new(tree.len());
+    let mut wanted = Bits::new(tree.id_limit());
     for &folder in chosen {
         wanted.insert(folder);
     }
@@ -166,7 +166,7 @@ fn with_content(tree: &Tree, folders: &[NodeId], chosen: &[NodeId]) -> Vec<NodeI
 
 /// A digest of each folder over the names, kinds and values of what it holds.
 /// A folder has none if one of its files has no value.
-fn digests(
+pub(crate) fn digests(
     tree: &Tree,
     folders: &[NodeId],
     context: &str,
