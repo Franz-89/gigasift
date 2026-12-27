@@ -215,7 +215,7 @@ folder around it: seen in an earlier run, with no test that holds it.
 - Files that are only in the cloud, or in a folder that a cloud program looks after.
 - Known folders, such as Documents, moved to another disk: Windows may keep other settings for them.
 - Storage Sense, Disk Cleanup, and what happens at the next sign-in: any of them may clear the Bin.
-  Disk Cleanup was started once and changed nothing, but there was no proof that it had really run.
+  Disk Cleanup was started and changed nothing, but there was no proof that it had really run.
 - Whether open windows of Explorer and the icon of the Bin notice an entry of ours by themselves.
 - A loss of power during the move.
 
