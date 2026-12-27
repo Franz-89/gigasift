@@ -8,6 +8,9 @@ use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
 const ROOT: u64 = 5;
 
+/// One of each kind of name that is not a single path component.
+const REFUSED: [&str; 5] = ["", ".", "..", "a\0b", "a/b"];
+
 fn record(id: u64, links: &[(u64, &str)], size: u64, flags: Flags) -> OwnedRecord {
     OwnedRecord {
         file_id: id,
@@ -352,6 +355,65 @@ fn freed_slots_are_reused_and_dead_name_bytes_are_reported() {
     assert_eq!(tree.dead_name_bytes(), 3 + 4);
 }
 
+#[test]
+fn the_builder_leaves_out_a_name_that_is_not_one_component() {
+    for name in REFUSED {
+        let tree = build(&[
+            dir(10, ROOT, name),
+            file(11, 10, "below", 1),
+            file(12, ROOT, name, 2),
+            record(13, &[(ROOT, name), (ROOT, "kept")], 4, Flags::default()),
+        ]);
+        assert_eq!(tree.skipped(), 3, "{name:?}");
+        assert!(tree.nodes_of(10).is_empty() && tree.nodes_of(12).is_empty());
+        // The child of the refused directory has no parent left.
+        let below = node(&tree, 11);
+        assert_eq!(tree.parent(below), tree.orphans(), "{name:?}");
+        assert_eq!(tree.adopted_parent_id(below), Some(10));
+        // The name that stays is the one that carries the size.
+        let kept = node(&tree, 13);
+        assert_eq!(tree.name(kept), b"kept");
+        assert_eq!(tree.flags(kept), Flags::default());
+        assert_eq!(sums(&tree, tree.root()), (5, 2, 1), "{name:?}");
+    }
+}
+
+#[test]
+fn apply_leaves_out_a_name_that_is_not_one_component() {
+    for name in REFUSED {
+        let before = [
+            dir(10, ROOT, "a"),
+            file(11, 10, "below", 1),
+            file(12, ROOT, "f", 2),
+            file(13, ROOT, "g", 4),
+        ];
+        let after = [
+            dir(10, ROOT, name),
+            file(12, ROOT, name, 2),
+            record(13, &[(ROOT, name), (ROOT, "kept")], 4, Flags::default()),
+            file(14, ROOT, name, 8),
+        ];
+        let mut tree = build(&before);
+        tree.apply(&after.clone().map(set));
+
+        let mut disk = after.to_vec();
+        disk.push(before[1].clone());
+        assert_eq!(describe(&tree), describe(&build(&disk)), "{name:?}");
+        assert_eq!(tree.skipped(), 4, "{name:?}");
+        assert_eq!(tree.parent(node(&tree, 11)), tree.orphans());
+    }
+}
+
+/// The root is named by whoever chose what to scan.
+#[test]
+fn the_root_takes_any_name() {
+    for name in REFUSED {
+        let tree = TreeBuilder::new(ROOT, name.as_bytes()).finish();
+        assert_eq!(tree.name(tree.root()), name.as_bytes());
+        assert_eq!(tree.skipped(), 0);
+    }
+}
+
 struct Random(u64);
 
 impl Random {
@@ -397,7 +459,10 @@ impl Disk {
     fn link(&self, random: &mut Random) -> OwnedLink {
         OwnedLink {
             parent_id: self.parent(random),
-            name: format!("n{}", random.below(12)).into_bytes(),
+            name: match random.below(40) {
+                at @ 0..5 => REFUSED[at as usize].as_bytes().to_vec(),
+                _ => format!("n{}", random.below(12)).into_bytes(),
+            },
         }
     }
 
@@ -446,7 +511,12 @@ impl Disk {
         };
         let at = random.below(record.links.len() as u64) as usize;
         match random.below(10) {
-            0 => record.links[at].name = format!("r{}", random.below(12)).into_bytes(),
+            0 => {
+                record.links[at].name = match random.below(6) {
+                    0 => REFUSED[random.below(5) as usize].as_bytes().to_vec(),
+                    _ => format!("r{}", random.below(12)).into_bytes(),
+                }
+            }
             1 | 2 => record.links[at].parent_id = self.parent(random),
             3 => record.links.push(self.link(random)),
             4 => {
@@ -510,17 +580,23 @@ fn saved_and_loaded(tree: &Tree) -> Tree {
     snapshot::load(&mut &bytes[..]).unwrap().0
 }
 
-/// Files whose last change in the batch gives them no name.
+/// What the last change of each file in the batch leaves out: its refused
+/// names, or the file itself if it comes without any.
 fn left_out(changes: &[Change]) -> u64 {
     let mut seen = HashSet::new();
     let mut count = 0;
     for change in changes.iter().rev() {
-        let (id, nameless) = match change {
-            Change::Set(record) => (record.file_id, record.links.is_empty()),
-            Change::Remove { file_id } => (*file_id, false),
+        let (id, missing) = match change {
+            Change::Set(record) if record.links.is_empty() => (record.file_id, 1),
+            Change::Set(record) => {
+                let refused = |link: &&OwnedLink| REFUSED.iter().any(|n| n.as_bytes() == link.name);
+                let refused = record.links.iter().filter(refused).count();
+                (record.file_id, refused as u64)
+            }
+            Change::Remove { file_id } => (*file_id, 0),
         };
-        if seen.insert(id) && id != ROOT && nameless {
-            count += 1;
+        if seen.insert(id) && id != ROOT {
+            count += missing;
         }
     }
     count
@@ -537,7 +613,7 @@ fn applying_changes_equals_building_from_scratch() {
             disk.change(&mut random, &mut Vec::new());
         }
         let mut tree = disk.scan();
-        let mut skipped = 0;
+        let mut skipped = tree.skipped();
         let mut done = 0;
         while done < 500 {
             let batch = 1 + match random.below(3) {

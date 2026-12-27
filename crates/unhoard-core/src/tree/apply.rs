@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use super::stored::is_component;
 use super::{
     Directory, NAME_LIMIT, NONE, Node, ORPHANS_FILE_ID, ORPHANS_NAME, Own, ROOT, Tree, own_of,
 };
@@ -99,7 +100,7 @@ impl Tree {
             }
             let mut links = Vec::new();
             for link in record.iter().flat_map(|record| &record.links) {
-                if link.name.len() <= name_limit {
+                if link.name.len() <= name_limit && is_component(&link.name) {
                     links.push(link);
                 } else {
                     self.skipped += 1;

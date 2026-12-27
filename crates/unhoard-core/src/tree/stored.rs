@@ -15,7 +15,7 @@ pub(crate) fn node_limit(orphans: u32) -> u32 {
     NONE - u32::from(orphans == NONE)
 }
 
-/// Whether a name below the root can be saved: one component, on any system.
+/// Whether a name below the root can be in a tree: one component, on any system.
 /// `\` is left in, being a legal name on macOS.
 pub(crate) fn is_component(name: &[u8]) -> bool {
     // No early exit: the loop then works on many bytes at a time.
@@ -407,6 +407,38 @@ mod tests {
         match error {
             SnapshotError::Io(error) => assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_one_component_is_not_saved() {
+        for name in [&b""[..], b".", b"..", b"a\0b", b"a/b"] {
+            let mut builder = TreeBuilder::new(5, b"/");
+            builder.add(&Record {
+                file_id: 10,
+                links: &[Link {
+                    parent_id: 5,
+                    name: b"fine",
+                }],
+                logical: 1,
+                allocated: 1,
+                modified: 0,
+                flags: Flags::default(),
+            });
+            let mut tree = builder.finish();
+            tree.nodes[1].name_start = tree.names.len() as u64;
+            tree.nodes[1].name_len = name.len() as u32;
+            tree.names.extend_from_slice(name);
+
+            let meta = SnapshotMeta {
+                volume_id: 1,
+                taken_at: 2,
+                cursor: Vec::new(),
+            };
+            let mut bytes = Vec::new();
+            let error = save(&tree, &meta, &mut bytes).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name:?}");
+            assert!(bytes.is_empty(), "{name:?}");
         }
     }
 

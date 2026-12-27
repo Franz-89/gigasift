@@ -570,15 +570,32 @@ fn a_name_that_is_not_one_component_is_corrupt() {
 }
 
 #[test]
-fn a_name_that_is_not_one_component_is_not_saved() {
-    for name in [&b""[..], b".", b"..", b"a\0b", b"a/b"] {
-        let mut builder = TreeBuilder::new(ROOT, b"/");
-        add(&mut builder, 10, &[(ROOT, name)], 1, Flags::default());
-        let mut bytes = Vec::new();
-        let error = save(&builder.finish(), &meta(), &mut bytes).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name:?}");
-        assert!(bytes.is_empty(), "{name:?}");
+fn a_scan_that_met_refused_names_is_still_saved() {
+    let mut builder = TreeBuilder::new(ROOT, b"/");
+    for (id, name) in [(10, &b""[..]), (11, b"."), (12, b".."), (13, b"a\0b")] {
+        add(&mut builder, id, &[(ROOT, name)], 1, Flags::DIRECTORY);
+        add(
+            &mut builder,
+            id + 10,
+            &[(id, b"below")],
+            2,
+            Flags::default(),
+        );
     }
+    add(
+        &mut builder,
+        30,
+        &[(ROOT, b"a/b"), (ROOT, b"fine")],
+        4,
+        Flags::default(),
+    );
+    let tree = builder.finish();
+    assert_eq!(tree.skipped(), 5);
+
+    let (loaded, _) = load_bytes(&bytes_of(&tree, &meta())).unwrap();
+    assert_eq!(seen(&loaded), seen(&tree));
+    assert_eq!(loaded.skipped(), 5);
+    assert_eq!(loaded.totals(loaded.root()).files, 5);
 }
 
 #[test]

@@ -134,6 +134,10 @@ impl TreeBuilder {
         }
         let is_directory = flags.contains(Flags::DIRECTORY);
         for link in record.links {
+            if !stored::is_component(link.name) {
+                self.skipped += 1;
+                continue;
+            }
             let node = Node {
                 file_id: record.file_id,
                 logical: record.logical,
@@ -388,7 +392,8 @@ impl Tree {
         Some(self.adopted[found].1)
     }
 
-    /// Names that did not fit the tree (a root name is kept, cut short) and
+    /// Names that did not fit the tree (a root name is kept, cut short) or are
+    /// not one path component (empty, `.`, `..`, or with NUL or `/`), and
     /// records that came without any. The totals miss what was left out.
     ///
     /// The counter only grows: it tells that something was left out, not how
