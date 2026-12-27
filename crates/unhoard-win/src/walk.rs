@@ -562,6 +562,8 @@ pub(crate) struct Entry {
     pub(crate) logical: u64,
     pub(crate) allocated: u64,
     pub(crate) modified: i64,
+    /// The same, as Windows counts it.
+    pub(crate) written: i64,
 }
 
 impl Entry {
@@ -668,6 +670,7 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
                 Class::Full => (u32_at(rest, offset_of!(FILE_FULL_DIR_INFO, EaSize)), None),
             };
             let size = |at| u64::try_from(i64_at(rest, at)).unwrap_or(0);
+            let written = i64_at(rest, offset_of!(FILE_FULL_DIR_INFO, LastWriteTime));
             entries.push(Entry {
                 name: OsString::from_wide(&name),
                 file_id,
@@ -675,7 +678,8 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
                 tag: if reparse { tag } else { 0 },
                 logical: size(offset_of!(FILE_FULL_DIR_INFO, EndOfFile)),
                 allocated: size(offset_of!(FILE_FULL_DIR_INFO, AllocationSize)),
-                modified: unix_time(i64_at(rest, offset_of!(FILE_FULL_DIR_INFO, LastWriteTime))),
+                modified: unix_time(written),
+                written,
             });
         }
         if next == 0 {
@@ -713,6 +717,10 @@ fn read_entries(
 ) -> io::Result<()> {
     // Entries of an earlier read must not be taken for new ones.
     buffer.fill(0);
+    #[cfg(test)]
+    if let Some(error) = tests::answer(class) {
+        return Err(error);
+    }
     // SAFETY: the handle is open and `buffer` is writable for the size passed.
     let read = unsafe {
         GetFileInformationByHandleEx(
@@ -1252,6 +1260,7 @@ mod tests {
             logical,
             allocated,
             modified: 0,
+            written: 0,
         }
     }
 
@@ -1773,5 +1782,38 @@ mod tests {
         assert_eq!(unix_time(116_444_736_000_000_000), 0);
         assert_eq!(unix_time(116_444_736_000_000_000 - 1), -1);
         assert_eq!(unix_time(116_444_736_000_000_000 + 25_000_000), 2);
+    }
+
+    type Answer = Box<dyn FnMut(FILE_INFO_BY_HANDLE_CLASS) -> Option<io::Error>>;
+
+    thread_local! {
+        static ANSWER: std::cell::RefCell<Option<Answer>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// What a test wants a listing on its thread to fail with, if anything.
+    pub fn answer(class: FILE_INFO_BY_HANDLE_CLASS) -> Option<io::Error> {
+        ANSWER.with_borrow_mut(|answer| answer.as_mut()?(class))
+    }
+
+    #[test]
+    fn a_scan_cancelled_while_ids_are_refused_asks_nothing_more() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let progress = Arc::new(Progress::default());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (cancelled, seen) = (Arc::clone(&progress), Arc::clone(&asked));
+        ANSWER.set(Some(Box::new(move |class| {
+            seen.lock().unwrap().push(class);
+            cancelled.cancel();
+            Some(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED as i32))
+        })));
+        let scanner = WalkScanner {
+            root: folder.path().to_path_buf(),
+            threads: 1,
+        };
+
+        let scan = scanner.scan(&progress).map(|outcome| outcome.method);
+
+        assert!(matches!(scan, Err(ScanError::Cancelled)), "{scan:?}");
+        assert_eq!(*asked.lock().unwrap(), [FileIdExtdDirectoryInfo]);
     }
 }

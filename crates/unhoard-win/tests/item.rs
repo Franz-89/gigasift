@@ -15,14 +15,22 @@ use std::process::Command;
 
 use tempfile::TempDir;
 use unhoard_actions::{Failure, Kind, State};
-use unhoard_core::record::Flags;
 use unhoard_core::scan::{Method, Progress, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_win::act::{Held, WinPlatform};
+use unhoard_win::act::{Held, WinPlatform, list_as};
 use unhoard_win::walk::WalkScanner;
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, GetShortPathNameW,
+    DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_FLAG_BACKUP_SEMANTICS, GetShortPathNameW,
 };
+
+#[path = "support/junction.rs"]
+mod junction;
+#[path = "support/scanned.rs"]
+mod scanned;
+
+use junction::turn_into_junction;
+use scanned::scanned_state;
 
 /// A path below the root, one name per component.
 type Key = Vec<Vec<u8>>;
@@ -100,25 +108,6 @@ fn contents(platform: &WinPlatform, held: &Held) -> Result<BTreeMap<Key, State>,
     Ok(found)
 }
 
-/// The state a scan has for a node, as the actions read it.
-fn scanned(tree: &Tree, node: NodeId) -> State {
-    let flags = tree.flags(node);
-    let names = tree.nodes_of(tree.file_id(node));
-    State {
-        file_id: tree.file_id(node),
-        kind: if flags.contains(Flags::LINK) {
-            Kind::Link
-        } else if flags.contains(Flags::DIRECTORY) {
-            Kind::Directory
-        } else {
-            Kind::File
-        },
-        logical: names.iter().map(|&name| tree.own(name).logical).sum(),
-        modified: tree.own(node).modified,
-        cloud: flags.contains(Flags::CLOUD),
-    }
-}
-
 /// Everything a scan has below a node, by path.
 fn scanned_below(tree: &Tree, top: NodeId) -> BTreeMap<Key, State> {
     let mut found = BTreeMap::new();
@@ -127,7 +116,7 @@ fn scanned_below(tree: &Tree, top: NodeId) -> BTreeMap<Key, State> {
         for child in tree.children(folder) {
             let mut key: Key = path.clone();
             key.push(tree.name(child).to_vec());
-            found.insert(key.clone(), scanned(tree, child));
+            found.insert(key.clone(), scanned_state(tree, child));
             pending.push((child, key));
         }
     }
@@ -200,9 +189,45 @@ fn assert_other<T: std::fmt::Debug>(result: Result<T, Failure>, what: &dyn std::
     );
 }
 
+/// A temporary folder where some names are such that only paths taken as they are lead to them:
+/// without them it could not be removed.
+struct Files {
+    folder: TempDir,
+    odd: Vec<PathBuf>,
+}
+
+impl Files {
+    fn new() -> Self {
+        Self {
+            folder: TempDir::new().unwrap(),
+            odd: Vec::new(),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.folder.path()
+    }
+
+    /// The path of an entry with such a name, to be removed with the rest.
+    fn odd(&mut self, below: &str) -> PathBuf {
+        let path = verbatim(self.path()).join(below);
+        self.odd.push(path.clone());
+        path
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        for path in &self.odd {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 /// `sub\file` of 5 bytes, `sub\deeper\other`, and `top`.
-fn some_files() -> TempDir {
-    let folder = TempDir::new().unwrap();
+fn some_files() -> Files {
+    let folder = Files::new();
     let root = folder.path();
     fs::create_dir_all(root.join(r"sub\deeper")).unwrap();
     write(&root.join(r"sub\file"), 5);
@@ -220,7 +245,7 @@ fn an_item_is_what_the_scan_saw() {
     let written = fs::metadata(folder.path().join(r"sub\file")).unwrap();
     let written = written.modified().unwrap();
     let written = written.duration_since(std::time::UNIX_EPOCH).unwrap();
-    assert_eq!(file, scanned(&disk.tree, disk.node(&["sub", "file"])));
+    assert_eq!(file, scanned_state(&disk.tree, disk.node(&["sub", "file"])));
     assert_eq!((file.kind, file.logical), (Kind::File, 5));
     assert_eq!(file.modified, written.as_secs() as i64);
     assert!(!file.cloud);
@@ -231,14 +256,15 @@ fn an_item_is_what_the_scan_saw() {
 
 #[test]
 fn a_name_that_is_not_exactly_that_of_the_disk_is_refused() {
-    let folder = some_files();
+    let mut folder = some_files();
+    // Real names, which only paths taken as they are can lead to.
+    let dot = folder.odd("dot.");
+    fs::create_dir(&dot).unwrap();
+    write(&dot.join("file"), 1);
+    write(&folder.odd("space "), 1);
     let root = folder.path();
     fs::create_dir(root.join("Größe")).unwrap();
     write(&root.join(r"Größe\file"), 1);
-    // Real names, which only paths taken as they are can lead to.
-    fs::create_dir(verbatim(root).join("dot.")).unwrap();
-    write(&verbatim(root).join(r"dot.\file"), 1);
-    write(&verbatim(root).join("space "), 1);
     write(&root.join("sub:stream"), 3);
     let disk = Scanned::new(root);
     assert!(disk.open(&["sub", "file"]).is_ok());
@@ -287,9 +313,6 @@ fn a_name_that_is_not_exactly_that_of_the_disk_is_refused() {
     assert_other(disk.open(&[]), &"the root");
     assert_other(disk.platform.open(&[]), &"nothing");
     assert_other(disk.platform.open(&[b"C:\\other", b"sub"]), &"another root");
-
-    fs::remove_dir_all(verbatim(root).join("dot.")).unwrap();
-    fs::remove_file(verbatim(root).join("space ")).unwrap();
 }
 
 #[test]
@@ -531,8 +554,8 @@ fn the_item_can_be_renamed_and_is_still_the_one_opened() {
 }
 
 /// A folder with one of each kind of entry.
-fn mixed() -> TempDir {
-    let folder = some_files();
+fn mixed() -> Files {
+    let mut folder = some_files();
     let sub = folder.path().join("sub");
     fs::create_dir(sub.join("empty folder")).unwrap();
     fs::create_dir(folder.path().join("away")).unwrap();
@@ -555,8 +578,7 @@ fn mixed() -> TempDir {
     fs::hard_link(sub.join("large"), sub.join(r"deeper\large too")).unwrap();
     fs::hard_link(sub.join("large"), folder.path().join("outside")).unwrap();
     fs::write(sub.join(OsString::from_wide(&[0xDC00, 0x20AC])), "x").unwrap();
-    let verbatim = verbatim(&sub);
-    write(&verbatim.join("file."), 3);
+    write(&folder.odd(r"sub\file."), 3);
     folder
 }
 
@@ -585,8 +607,6 @@ fn what_a_folder_holds_is_what_the_scan_found() {
     let held = disk.open(&["sub"]).unwrap();
     assert_eq!(contents(&disk.platform, &held).unwrap(), found);
     assert_eq!(contents(&disk.platform, &held).unwrap(), found);
-
-    fs::remove_file(verbatim(folder.path()).join(r"sub\file.")).unwrap();
 }
 
 #[test]
@@ -604,7 +624,6 @@ fn a_listed_entry_and_the_same_item_opened_agree() {
         let held = disk.open_bytes(&below).unwrap();
         assert_eq!(disk.platform.state(&held).unwrap(), listed, "{path:?}");
     }
-    fs::remove_file(verbatim(folder.path()).join(r"sub\file.")).unwrap();
 }
 
 #[test]
@@ -623,7 +642,10 @@ fn a_file_written_through_another_name_has_its_real_size() {
 
     let file = &disk.contents(&["sub"]).unwrap()[&vec![b"file".to_vec()]];
     assert_eq!(file.logical, 90_000);
-    assert_eq!(*file, scanned(&disk.tree, disk.node(&["sub", "file"])));
+    assert_eq!(
+        *file,
+        scanned_state(&disk.tree, disk.node(&["sub", "file"]))
+    );
     assert_eq!(disk.state(&["sub", "file"]), *file);
 }
 
@@ -702,7 +724,6 @@ fn the_listing_stops_when_told() {
     }
     let file = disk.open(&["top"]).unwrap();
     assert_other(contents(&disk.platform, &file), &"a file");
-    fs::remove_file(verbatim(folder.path()).join(r"sub\file.")).unwrap();
 }
 
 #[test]
@@ -769,4 +790,137 @@ fn a_replaced_file_has_another_id() {
     write(&path, 5);
 
     assert_ne!(disk.state(&["sub", "file"]).file_id, before);
+}
+
+#[test]
+fn a_failed_test_leaves_no_odd_names_behind() {
+    let path = std::panic::catch_unwind(|| {
+        let folder = mixed();
+        std::panic::panic_any(folder.path().to_path_buf());
+    });
+    let path = path.unwrap_err().downcast::<PathBuf>().unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_refused_name_is_refused_behind_one_that_is_missing() {
+    let folder = some_files();
+    mklink(
+        "/J",
+        &folder.path().join("junction"),
+        &folder.path().join("sub"),
+    );
+    let disk = Scanned::new(folder.path());
+
+    for name in [r"a\b", "a/b", "x:stream", "a\0b", "", ".", "..", "a.", "a "] {
+        for before in ["gone", "top", "junction", "sub"] {
+            assert_other(disk.open(&[before, name]), &(before, name));
+            assert_other(disk.open(&[before, name, "file"]), &(before, name));
+        }
+    }
+    assert_eq!(disk.open(&["gone", "file"]).unwrap_err(), Failure::Missing);
+}
+
+#[test]
+fn a_folder_that_gets_another_name_while_it_is_listed_is_an_error() {
+    let folder = some_files();
+    let disk = Scanned::new(folder.path());
+    let held = disk.open(&["sub"]).unwrap();
+    let mut seen = Vec::new();
+
+    let listing = disk.platform.contents(&held, &mut |entry| {
+        seen.push(entry.name.to_vec());
+        if entry.name == b"deeper" {
+            let sub = folder.path().join("sub");
+            fs::rename(sub.join("deeper"), sub.join("DEEPER")).unwrap();
+        }
+        ControlFlow::Continue(())
+    });
+
+    assert_other(listing, &seen);
+    assert!(!seen.contains(&b"other".to_vec()));
+}
+
+/// Only a provider can make such entries, so here the listing alone says that they are.
+#[test]
+fn what_only_the_listing_says_of_the_cloud_is_told() {
+    let folder = some_files();
+    let disk = Scanned::new(folder.path());
+    assert!(!disk.state(&["sub", "file"]).cloud);
+
+    for attributes in [
+        FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    ] {
+        let _listed = list_as("file", attributes);
+        assert!(disk.state(&["sub", "file"]).cloud);
+        assert!(!disk.state(&["top"]).cloud);
+        // A file is not entered, and its folder is listed as a whole.
+        let below = disk.contents(&["sub"]).unwrap();
+        assert!(below[&vec![b"file".to_vec()]].cloud);
+        assert_eq!(below.len(), 3);
+    }
+}
+
+#[test]
+fn a_folder_that_only_the_cloud_can_list_is_never_listed() {
+    let folder = some_files();
+    let disk = Scanned::new(folder.path());
+
+    for attributes in [
+        FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    ] {
+        let _listed = list_as("deeper", attributes);
+        // By itself, within another one, and on the way to an item.
+        let held = disk.open(&["sub", "deeper"]).unwrap();
+        assert!(disk.platform.state(&held).unwrap().cloud);
+        assert_other(contents(&disk.platform, &held), &attributes);
+        let mut seen = Vec::new();
+        let around = disk.open(&["sub"]).unwrap();
+        let listing = disk.platform.contents(&around, &mut |entry| {
+            seen.push(entry.name.to_vec());
+            ControlFlow::Continue(())
+        });
+        assert_other(listing, &seen);
+        assert!(!seen.contains(&b"other".to_vec()));
+        assert_other(disk.open(&["sub", "deeper", "other"]), &attributes);
+    }
+}
+
+/// The server is this PC and has no such share: nothing would leave it even if it were asked.
+#[test]
+fn a_local_path_never_leads_to_a_server() {
+    let folder = some_files();
+    let root = folder.path().join("way").join("root");
+    fs::create_dir_all(&root).unwrap();
+    write(&root.join("file"), 3);
+    let outcome = scan(&root);
+    let platform = platform_for(&root, &outcome);
+    let path = [root.as_os_str().as_encoded_bytes(), b"file"];
+    assert!(platform.open(&path).is_ok());
+
+    let way = folder.path().join("way");
+    fs::remove_dir_all(&way).unwrap();
+    let volume_id = outcome.meta.volume_id;
+    let refused = |link: &str| {
+        let refusal = platform.open(&path).unwrap_err();
+        assert!(
+            matches!(&refusal, Failure::Other(why) if why.contains("network")),
+            "{link}: {refusal:?}"
+        );
+        let new = WinPlatform::new(&root, &outcome.tree, volume_id, outcome.method);
+        let why = new.err().unwrap().to_string();
+        assert!(why.contains("network"), "{link}: {why}");
+    };
+
+    fs::create_dir(&way).unwrap();
+    turn_into_junction(&way, Path::new(r"UNC\localhost\unhoard-no-such-share\"));
+    refused("a junction");
+    fs::remove_dir(&way).unwrap();
+    // Windows itself follows only this one to a server, and lets not everyone make it.
+    match std::os::windows::fs::symlink_dir(r"\\localhost\unhoard-no-such-share", &way) {
+        Ok(()) => refused("a symbolic link"),
+        Err(error) => skipped(&format!("no symbolic link to a server: {error}")),
+    }
 }

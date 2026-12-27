@@ -785,9 +785,8 @@ mod tests {
 
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
-    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-
     use super::*;
+    use crate::junction::turn_into_junction;
 
     const USER: &str = "S-1-5-21-1-2-3-1001";
 
@@ -868,46 +867,6 @@ mod tests {
             );
         }
         assert_eq!(substitute_name(0x2000_0001, &data), None);
-    }
-
-    /// Makes the empty folder at `path` a junction to `target`, in place, as any program of
-    /// the user may while others hold it open.
-    fn turn_into_junction(path: &Path, target: &Path) {
-        let folder = OpenOptions::new()
-            .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .unwrap();
-        let name: Vec<u16> = std::ffi::OsStr::new(r"\??\")
-            .encode_wide()
-            .chain(target.as_os_str().encode_wide())
-            .collect();
-        let bytes = 2 * name.len() as u16;
-        let mut data = Vec::new();
-        data.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-        for field in [bytes + 12, 0, 0, bytes, bytes + 2, 0] {
-            data.extend(field.to_le_bytes());
-        }
-        data.extend(
-            name.iter()
-                .chain(&[0, 0])
-                .flat_map(|unit| unit.to_le_bytes()),
-        );
-        let mut written = 0;
-        // SAFETY: the handle is open for writing and `data` is readable for its length.
-        let set = unsafe {
-            DeviceIoControl(
-                folder.as_raw_handle(),
-                FSCTL_SET_REPARSE_POINT,
-                data.as_ptr().cast(),
-                data.len() as u32,
-                ptr::null_mut(),
-                0,
-                &mut written,
-                ptr::null_mut(),
-            )
-        };
-        assert_ne!(set, 0, "{}", io::Error::last_os_error());
     }
 
     #[test]

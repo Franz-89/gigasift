@@ -2,6 +2,9 @@
 #![cfg(windows)]
 
 pub mod act;
+#[cfg(test)]
+#[path = "../tests/support/junction.rs"]
+mod junction;
 pub mod ntfs;
 mod relative;
 mod reparse;

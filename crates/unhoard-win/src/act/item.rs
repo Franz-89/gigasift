@@ -30,6 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::WinPlatform;
+use super::hooks::{self, Step};
 use crate::ntfs::record;
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at, reopen};
 use crate::volume::QuietErrors;
@@ -181,7 +182,7 @@ fn ask(file: &File) -> io::Result<Told> {
     let sizes = sizes.ok_or_else(io::Error::last_os_error)?;
     let size = u64::try_from(sizes.EndOfFile).map_err(|_| io::ErrorKind::InvalidData)?;
     Ok(Told {
-        identity: identity_of(file),
+        identity: hooks::identified(identity_of(file)),
         kind: kind_of(attributes, tag),
         logical: content(attributes, size),
         written: basic.LastWriteTime,
@@ -223,7 +224,7 @@ fn is_away(attributes: u32) -> bool {
 
 /// The same file, folder or link through a handle of its own, wherever it is by now.
 fn regrip(file: &File, grip: Grip) -> io::Result<File> {
-    reopen(file, grip.access, grip.share, FILE_OPEN_NO_RECALL)
+    reopen(file, grip.access, grip.share, FILE_OPEN_NO_RECALL).map(hooks::reopened)
 }
 
 /// Where an open file is on its volume, spelled as on the disk: with the case each name has, and
@@ -497,6 +498,7 @@ impl WinPlatform {
         folder: &File,
         entry: &walk::Entry,
     ) -> Result<(State, Option<[u8; 16]>), Failure> {
+        hooks::reached(Step::EntryListed);
         let kind = kind_of(entry.attributes, entry.tag);
         if is_away(entry.attributes) {
             let state = State {
@@ -560,6 +562,7 @@ fn hold_folder(parent: &File, name: &OsStr, place: &[u16]) -> Result<File, Failu
     if ask(&found).map_err(failure)?.kind != Kind::Directory {
         return Err(Failure::Missing);
     }
+    hooks::reached(Step::FolderAsked);
     let holding = Grip {
         access: FOLDER_ACCESS,
         share: SHARE_FOLDER,
@@ -567,6 +570,7 @@ fn hold_folder(parent: &File, name: &OsStr, place: &[u16]) -> Result<File, Failu
     let folder = regrip(&found, holding).map_err(failure)?;
     // Until now it could still be moved.
     check_place(&folder, place)?;
+    hooks::reached(Step::FolderHeld);
     Ok(folder)
 }
 
@@ -581,7 +585,8 @@ fn list(
         if damaged > 0 {
             return Err(refused("the listing of a folder is damaged"));
         }
-        for entry in entries {
+        for mut entry in entries {
+            hooks::listed(&mut entry);
             if take(entry)?.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
@@ -608,6 +613,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::junction::turn_into_junction;
     use crate::walk::WalkScanner;
 
     /// `file`, `other name` of the same file, and `folder` with a file in it.
@@ -795,6 +801,7 @@ mod tests {
             logical: 5_000,
             allocated: 0,
             modified: 1_700_000_000,
+            written: 133_444_736_000_000_000,
         };
 
         for attributes in [
@@ -888,5 +895,128 @@ mod tests {
         assert!(!disk.lasting_id(tree_id(None)));
         disk.lasting = false;
         assert!(!disk.lasting_id(narrow));
+    }
+
+    /// `file` and `inner` of 4 bytes in `folder`, which becomes a link to `elsewhere` with
+    /// another `inner` at the next `step`.
+    fn becomes_a_link(folder: &TempDir, step: Step) {
+        let path = folder.path().join("folder");
+        let elsewhere = folder.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("inner"), "else").unwrap();
+        hooks::at(step, move || {
+            fs::remove_file(path.join("inner")).unwrap();
+            turn_into_junction(&path, &elsewhere);
+        });
+    }
+
+    fn hold(disk: &WinPlatform, name: &str) -> Result<File, Failure> {
+        let root = disk.hold_root()?;
+        let place = below(&place_of(&root).unwrap(), name.as_ref());
+        hold_folder(&root, name.as_ref(), &place)
+    }
+
+    #[track_caller]
+    fn assert_other<T>(result: Result<T, Failure>) {
+        let result = result.map(|_| "accepted");
+        assert!(matches!(result, Err(Failure::Other(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_folder_that_becomes_a_link_before_it_is_held_is_refused() {
+        let (folder, disk) = some_items();
+        assert!(hold(&disk, "folder").is_ok());
+        becomes_a_link(&folder, Step::FolderAsked);
+        assert_other(hold(&disk, "folder"));
+    }
+
+    #[test]
+    fn nothing_is_opened_through_a_held_folder_that_becomes_a_link() {
+        let (folder, disk) = some_items();
+        becomes_a_link(&folder, Step::FolderHeld);
+        let root = folder.path().as_os_str().as_encoded_bytes();
+        let opened = disk.open(&[root, b"folder", b"inner"]);
+        assert!(opened.is_err(), "{opened:?}");
+    }
+
+    /// As on a server, where opening again goes by path and can find something else.
+    #[test]
+    fn a_handle_opened_again_must_be_on_the_same_thing() {
+        let (folder, disk) = some_items();
+        let other = folder.path().join("other folder");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("theirs"), "text").unwrap();
+        let open = |path: &Path| open_keeping(path, FOLDER_ACCESS).unwrap();
+
+        let held = open_item(folder.path(), &disk, "folder", Grip::ASKING).unwrap();
+        hooks::reopen_as(open(&other));
+        let mut seen = Vec::new();
+        let listing = disk.contents(&held, &mut |entry| {
+            seen.push(entry.name.to_vec());
+            ControlFlow::Continue(())
+        });
+        assert_eq!(seen, Vec::<Vec<u8>>::new());
+        assert_other(listing);
+
+        hooks::reopen_as(open(&other));
+        assert_other(regrip(&held.item, Grip::ACTING).map_err(failure));
+        assert!(regrip(&held.item, Grip::ACTING).is_ok());
+    }
+
+    #[test]
+    fn an_entry_that_does_not_say_who_it_is_is_an_error() {
+        let (folder, disk) = some_items();
+        let held = open_item(folder.path(), &disk, "folder", Grip::ASKING).unwrap();
+        let mut ignore = |_: &Entry<'_>| ControlFlow::Continue(());
+        assert_eq!(disk.contents(&held, &mut ignore), Ok(()));
+        hooks::at(Step::EntryListed, hooks::forget_id);
+        assert_other(disk.contents(&held, &mut ignore));
+
+        // Nor one that is entered, or opened by itself.
+        fs::create_dir(folder.path().join(r"folder\sub")).unwrap();
+        fs::remove_file(folder.path().join(r"folder\inner")).unwrap();
+        let entered = disk.contents(&held, &mut |_| {
+            hooks::forget_id();
+            ControlFlow::Continue(())
+        });
+        assert_other(entered);
+        hooks::forget_id();
+        assert_other(disk.state(&held));
+    }
+
+    #[test]
+    fn a_date_is_the_same_listed_and_asked() {
+        let (folder, mut disk) = some_items();
+        let (root, _) = open_root(folder.path().as_os_str()).unwrap();
+        for method in [Method::Walk, Method::FileIndex] {
+            disk.method = method;
+            for written in [
+                0,
+                -1,
+                1,
+                116_444_736_000_000_000 - 1,
+                133_000_000_000_000_000,
+            ] {
+                let entry = walk::Entry {
+                    name: "not there".into(),
+                    file_id: Some(77u128.to_le_bytes()),
+                    attributes: FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                    tag: 0,
+                    logical: 1,
+                    allocated: 0,
+                    modified: walk::unix_time(written),
+                    written,
+                };
+                let told = Told {
+                    identity: None,
+                    kind: Kind::File,
+                    logical: 1,
+                    written,
+                    cloud: true,
+                };
+                let (listed, _) = disk.entry_state(&root, &entry).unwrap();
+                assert_eq!(listed.modified, disk.state_of(&told).modified, "{written}");
+            }
+        }
     }
 }

@@ -32,7 +32,7 @@ use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
-use unhoard_win::act::WinPlatform;
+use unhoard_win::act::{Step, WinPlatform, at};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
@@ -77,6 +77,14 @@ use windows_sys::Win32::System::Threading::{
     OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
     WaitForSingleObject,
 };
+
+#[path = "support/junction.rs"]
+mod junction;
+#[path = "support/scanned.rs"]
+mod scanned;
+
+use junction::turn_into_junction;
+use scanned::scanned_state;
 
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// NTFS keeps its own files in the records below this one.
@@ -2251,25 +2259,6 @@ fn refresh_equals_full_scan_after_10000_changes() {
     check_tree(&fixture, &tree, "after the volume was dismounted");
 }
 
-/// The state a scan has for a node, as the actions read it.
-fn scanned_state(tree: &Tree, node: NodeId) -> State {
-    let flags = tree.flags(node);
-    let names = tree.nodes_of(tree.file_id(node));
-    State {
-        file_id: tree.file_id(node),
-        kind: if flags.contains(Flags::LINK) {
-            Kind::Link
-        } else if flags.contains(Flags::DIRECTORY) {
-            Kind::Directory
-        } else {
-            Kind::File
-        },
-        logical: names.iter().map(|&name| tree.own(name).logical).sum(),
-        modified: tree.own(node).modified,
-        cloud: flags.contains(Flags::CLOUD),
-    }
-}
-
 /// Opens everything of the fixture, which is in the folder `items` of the scanned root, and holds
 /// it against the scan: listed with its folder, and each entry as an item of its own.
 fn check_opened(fixture: &Fixture, scan: &ScanOutcome, root: &Path, what: &str) {
@@ -2471,4 +2460,130 @@ fn check_mounted_in_a_folder(volume: &Volume) {
     let opened = platform.open(&path);
     assert!(matches!(opened, Err(Failure::Other(_))), "{opened:?}");
     assert!(new().is_err());
+}
+
+/// The volume of the temporary folders and the test disk with the same paths: only the volume
+/// tells what is on one from what is on the other.
+struct TwoVolumes {
+    _folder: tempfile::TempDir,
+    here: PathBuf,
+    there: PathBuf,
+    scan: ScanOutcome,
+    platform: WinPlatform,
+}
+
+impl TwoVolumes {
+    /// `top\sub` with `file` and the folder `inner` on both, and `inner\foreign` on the test disk.
+    fn new(root: &Path, volume: &Volume) -> Self {
+        let folder = tempfile::TempDir::new().unwrap();
+        // Without short names, and as people write it.
+        let real = fs::canonicalize(folder.path()).unwrap();
+        let here = PathBuf::from(real.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let there = root.join(here.to_str().unwrap().get(3..).unwrap());
+        for place in [&here, &there] {
+            fs::create_dir_all(place.join(r"top\sub\inner")).unwrap();
+            write_data(place.join(r"top\sub\file"), 100);
+        }
+        write_data(there.join(r"top\sub\inner\foreign"), 100);
+        let scan = walk(&here, volume);
+        let platform = WinPlatform::new(&here, &scan.tree, scan.meta.volume_id, scan.method);
+        Self {
+            _folder: folder,
+            here,
+            there,
+            scan,
+            platform: platform.unwrap(),
+        }
+    }
+
+    fn open(&self, below: &[&str]) -> Result<unhoard_win::act::Held, Failure> {
+        let mut path = vec![self.scan.tree.name(self.scan.tree.root())];
+        path.extend(below.iter().map(|name| name.as_bytes()));
+        self.platform.open(&path)
+    }
+
+    /// Empties `top\sub` and makes it lead to the folder of the same path on the test disk.
+    fn swap(&self) -> impl Fn() + use<> {
+        let away = self.here.join("away");
+        let (here, there) = (self.here.join(r"top\sub"), self.there.join(r"top\sub"));
+        move || {
+            fs::create_dir(&away).unwrap();
+            for name in ["file", "inner"] {
+                fs::rename(here.join(name), away.join(name)).unwrap();
+            }
+            turn_into_junction(&here, &there);
+            assert!(here.join(r"inner\foreign").exists());
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn the_same_path_on_another_volume_is_not_the_item() {
+    let (root, volume) = drive();
+
+    // An item is opened below a folder that is already held.
+    let volumes = TwoVolumes::new(&root, &volume);
+    assert!(volumes.open(&["top", "sub", "file"]).is_ok());
+    at(Step::FolderHeld, || {});
+    at(Step::FolderHeld, volumes.swap());
+    let opened = volumes.open(&["top", "sub", "file"]);
+    let state = opened.map(|held| volumes.platform.state(&held));
+    println!("opened: {state:?}");
+    let on_another = matches!(&state, Err(Failure::Other(_) | Failure::Missing));
+
+    // A folder is entered that was listed before.
+    let volumes = TwoVolumes::new(&root, &volume);
+    let held = volumes.open(&["top"]).unwrap();
+    let swap = volumes.swap();
+    let mut seen = Vec::new();
+    let listing = volumes.platform.contents(&held, &mut |entry| {
+        seen.push(String::from_utf8_lossy(entry.name).into_owned());
+        // The last of the two in `sub`, in the order of their names.
+        if entry.name == b"inner" {
+            swap();
+        }
+        ControlFlow::Continue(())
+    });
+    println!("listed: {listing:?}, {seen:?}");
+
+    assert!(on_another, "{state:?}");
+    assert!(matches!(listing, Err(Failure::Other(_))), "{listing:?}");
+    assert!(!seen.contains(&"foreign".to_string()), "{seen:?}");
+}
+
+/// A share is what the user chose to scan, unlike a link to one.
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn a_chosen_share_is_opened_like_a_folder() {
+    let (root, volume) = drive();
+    let folder = root.join("shared items");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    write_data(folder.join(r"sub\file"), 5_000);
+    let name = "unhoard-items";
+    let _share = Alias::new(
+        "net",
+        &["share", &format!("{name}={}", folder.display())],
+        ["share", name, "/delete"],
+    );
+    let root = PathBuf::from(format!(r"\\localhost\{name}"));
+    let scan = walk(&root, &volume);
+    let new = WinPlatform::new(&root, &scan.tree, scan.meta.volume_id, scan.method);
+    println!("volume {:x}: {:?}", scan.meta.volume_id, new.as_ref().err());
+    let platform = new.unwrap();
+    let root = scan.tree.name(scan.tree.root());
+
+    let file = platform.open(&[root, b"sub", b"file"]);
+    println!("file: {file:?}");
+    let state = file.map(|held| platform.state(&held));
+    println!("state: {state:?}");
+    let sub = platform.open(&[root, b"sub"]);
+    let mut seen = Vec::new();
+    let listing = sub.map(|held| {
+        platform.contents(&held, &mut |entry| {
+            seen.push(entry.state);
+            ControlFlow::Continue(())
+        })
+    });
+    println!("listing: {listing:?} {seen:?}");
 }

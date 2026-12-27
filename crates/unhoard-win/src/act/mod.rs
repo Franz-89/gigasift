@@ -10,8 +10,12 @@ use unhoard_core::tree::Tree;
 use crate::volume::QuietErrors;
 use crate::walk::{absolute, narrow_id, verbatim};
 
+mod hooks;
 mod item;
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use hooks::{Listed, Step, at, forget_id, list_as, reopen_as};
 pub use item::Held;
 use item::Mark;
 
