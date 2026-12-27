@@ -96,14 +96,14 @@ impl Tree {
                 continue;
             }
             if record.is_some_and(|record| record.links.is_empty()) {
-                self.skipped += 1;
+                self.add_skipped(1);
             }
             let mut links = Vec::new();
             for link in record.iter().flat_map(|record| &record.links) {
                 if link.name.len() <= name_limit && is_component(&link.name) {
                     links.push(link);
                 } else {
-                    self.skipped += 1;
+                    self.add_skipped(1);
                 }
             }
             let mut old: Vec<u32> = self.nodes_of(file_id).iter().map(|id| id.0).collect();
@@ -203,7 +203,7 @@ impl Tree {
                         // One slot is kept for the orphans node.
                         let room = self.free.len() + node_limit.saturating_sub(self.nodes.len());
                         if room <= usize::from(self.orphans.is_none()) {
-                            self.skipped += 1;
+                            self.add_skipped(1);
                             continue;
                         }
                         let n = self.take_slot(blank(record.file_id));
@@ -612,6 +612,30 @@ mod tests {
         tree.apply_within(&[lost_file(12), remove], 3, NAME_LIMIT);
         assert_eq!((tree.len(), tree.skipped()), (3, 1));
         assert_eq!(tree.nodes_of(12).len(), 1);
+    }
+
+    #[test]
+    fn what_a_change_adds_to_skipped_never_wraps() {
+        let nameless = Change::Set(OwnedRecord {
+            file_id: 11,
+            links: Vec::new(),
+            logical: 1,
+            allocated: 1,
+            modified: 0,
+            flags: Flags::default(),
+        });
+        // A record without names, a name over the limit, no room for a node.
+        for (change, node_limit, name_limit) in [
+            (nameless, NONE as usize, NAME_LIMIT),
+            (lost_file(10), NONE as usize, 0),
+            (lost_file(10), 1, NAME_LIMIT),
+        ] {
+            let mut tree = TreeBuilder::new(5, b"root").finish();
+            // As a saved scan may say.
+            tree.add_skipped(u64::MAX);
+            tree.apply_within(&[change], node_limit, name_limit);
+            assert_eq!(tree.skipped(), u64::MAX);
+        }
     }
 
     #[test]

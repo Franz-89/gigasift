@@ -967,21 +967,56 @@ mod tests {
 
     #[test]
     fn a_folder_turned_into_a_junction_after_the_check_leads_nowhere() {
-        let temporary = tempfile::TempDir::new().unwrap();
-        let elsewhere = temporary.path().join("elsewhere");
-        fs::create_dir(&elsewhere).unwrap();
-        let dir = temporary.path().join("Unhoard").join("scans");
-        let user = current_user().unwrap();
-        let folder = open_folder(&dir, &user, true).unwrap();
+        // Were the name of an entry appended to the target, the two would differ.
+        for end in ["", r"\"] {
+            let temporary = tempfile::TempDir::new().unwrap();
+            let elsewhere = temporary.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            let dir = temporary.path().join("Unhoard").join("scans");
+            let user = current_user().unwrap();
+            let folder = open_folder(&dir, &user, true).unwrap();
+            // What an open or a removal that followed the junction would find.
+            fs::write(elsewhere.join("kept"), "theirs").unwrap();
+            // And what one that appended the name to the target would.
+            let sibling = temporary.path().join("elsewherekept");
+            fs::write(&sibling, "sibling").unwrap();
+            let names = |path: &Path| {
+                let mut names: Vec<_> = fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let untouched = || {
+                assert_eq!(names(&elsewhere), ["kept"], "{end:?}");
+                assert_eq!(fs::read(elsewhere.join("kept")).unwrap(), b"theirs");
+                let top = ["Unhoard", "elsewhere", "elsewherekept"];
+                assert_eq!(names(temporary.path()), top, "{end:?}");
+                assert_eq!(fs::read(&sibling).unwrap(), b"sibling", "{end:?}");
+            };
 
-        turn_into_junction(&dir, &elsewhere);
-        // Failing is as good as staying in the folder that was checked.
-        let created = folder.create_file(OsStr::new("probe"), &user);
-        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
-        if let Ok(mut file) = created {
-            let _ = file.rename(OsStr::new("kept"));
+            let mut target = elsewhere.clone().into_os_string();
+            target.push(end);
+            turn_into_junction(&dir, Path::new(&target));
+            // The junction does lead there by path.
+            assert_eq!(fs::read(dir.join("kept")).unwrap(), b"theirs", "{end:?}");
+
+            // Failing is as good as staying in the folder that was checked.
+            let created = folder.create_file(OsStr::new("probe"), &user);
+            untouched();
+            if let Ok(mut file) = created {
+                let _ = file.rename(OsStr::new("kept"));
+            }
+            untouched();
+            if let Ok(mut file) = folder.open_file(OsStr::new("kept"), &user) {
+                let mut read = String::new();
+                io::Read::read_to_string(&mut file, &mut read).unwrap();
+                assert!(read != "theirs" && read != "sibling", "{end:?}: {read}");
+            }
+            let _ = folder.remove_if(OsStr::new("kept"), &user, |_| true);
+            untouched();
         }
-        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]

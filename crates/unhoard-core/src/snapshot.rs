@@ -121,7 +121,27 @@ pub fn save(tree: &Tree, meta: &SnapshotMeta, out: &mut impl Write) -> io::Resul
 /// its root is empty, `.`, `..` or contains NUL or `/`. See [`Tree::path`] for
 /// what is left to check before acting on a path. Memory grows with the input
 /// that really arrives; running out of it is an [`SnapshotError::Io`].
+///
+/// It can be several times the input, if the input claims more than it holds:
+/// [`load_sized`] keeps it in proportion where the length is known.
 pub fn load(input: &mut impl Read) -> Result<(Tree, SnapshotMeta), SnapshotError> {
+    load_claiming(input, None)
+}
+
+/// [`load`] for an input of at most `length` bytes. Claims of more than that
+/// can hold are [`SnapshotError::Corrupt`], and the tree takes while loading at
+/// most three times `length`, apart from a fixed amount.
+pub fn load_sized(
+    input: &mut impl Read,
+    length: u64,
+) -> Result<(Tree, SnapshotMeta), SnapshotError> {
+    load_claiming(input, Some(length))
+}
+
+fn load_claiming(
+    input: &mut impl Read,
+    length: Option<u64>,
+) -> Result<(Tree, SnapshotMeta), SnapshotError> {
     let mut input = Input::new(input);
     match input.array() {
         Ok(MAGIC) => {}
@@ -163,10 +183,20 @@ pub fn load(input: &mut impl Read) -> Result<(Tree, SnapshotMeta), SnapshotError
         return Err(SnapshotError::Corrupt);
     }
 
-    // The length of the input is unknown, so no count is reserved for: the
+    // Without the length of the input no count is reserved for: the
     // vectors grow with the entries that really arrive and pass their checks,
     // the counts only capping how far.
     let mut tree = Rebuilder::new(orphans, node_count);
+    // With the length known the counts can be held against it, and the room
+    // taken at once: growing would hold the old and the new copy together.
+    if let Some(length) = length {
+        // Every node takes its own bytes and four in the order by file id; the
+        // orphans node has no such entry, but more than that in adopted ones.
+        if u64::from(node_count) > length / (NODE_SIZE as u64 + 4) {
+            return Err(SnapshotError::Corrupt);
+        }
+        tree.reserve_nodes()?;
+    }
     for _ in 0..node_count {
         tree.push(decode(&input.array()?))?;
     }
@@ -179,6 +209,12 @@ pub fn load(input: &mut impl Read) -> Result<(Tree, SnapshotMeta), SnapshotError
     tree.end_file_ids()?;
     for _ in 0..adopted_count {
         tree.push_adopted(input.u32()?, input.u64()?)?;
+    }
+    if let Some(length) = length {
+        if tree.names_len() > length {
+            return Err(SnapshotError::Corrupt);
+        }
+        tree.reserve_names()?;
     }
     for i in 0..tree.len() {
         let mut left = tree.name_len(i) as usize;
