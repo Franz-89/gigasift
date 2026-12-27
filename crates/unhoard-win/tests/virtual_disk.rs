@@ -1621,7 +1621,7 @@ fn change(model: &mut Model, files: &Files, cluster: u64) {
     for (_, path) in files.group(DELETED, 2_000) {
         model.remove(&path);
     }
-    for number in 0..2_000 {
+    for number in 0..2_200 {
         model.file(new.join(format!("new {number}")), number % 3 * 700);
     }
     for (_, path) in files.group(GROWN, 1_500) {
