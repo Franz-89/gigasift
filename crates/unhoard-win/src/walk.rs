@@ -937,9 +937,38 @@ fn identity(answer: Option<(u64, [u8; 16])>) -> Option<Identity> {
 }
 
 pub(crate) fn identity_of(file: &File) -> Option<Identity> {
+    #[cfg(test)]
+    if fault::id_fails() {
+        return None;
+    }
     // SAFETY: the information class fills this type, which is made of integers only.
     let info: Option<FILE_ID_INFO> = unsafe { query(file, FileIdInfo) };
     identity(info.map(|info| (info.VolumeSerialNumber, info.FileId.Identifier)))
+}
+
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LEFT: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Only the `nth` question for an id from now on fails, counted from one.
+    pub fn fail_id(nth: u32) {
+        LEFT.set(nth);
+    }
+
+    /// Whether the failure is still to come.
+    pub fn is_ahead() -> bool {
+        LEFT.get() > 0
+    }
+
+    pub fn id_fails() -> bool {
+        let left = LEFT.get();
+        LEFT.set(left.saturating_sub(1));
+        left == 1
+    }
 }
 
 /// The serial number that what is opened below the root is held against, only where ids can be
@@ -968,6 +997,10 @@ pub(crate) struct VolumeFacts {
     pub(crate) told: bool,
     /// The 64-bit number as the files of the volume tell it, if the root told one.
     serial: Option<u64>,
+    /// See [`is_remote`].
+    pub(crate) remote: bool,
+    /// Whether the volume says that it opens files by their ids, and so gives them lasting ones.
+    pub(crate) ids: bool,
     /// See [`trusted_serial`].
     pub(crate) checked: Option<u64>,
     pub(crate) hard_links: bool,
@@ -1032,6 +1065,7 @@ pub(crate) fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
     };
     // SAFETY: plain integers, zeroed before the call.
     let long = unsafe { info.assume_init() }.VolumeSerialNumber;
+    let remote = is_remote(directory);
     Ok(VolumeFacts {
         // The same number as for the volume list: 64 bits where the file system has them.
         id: if read != 0 && long != 0 {
@@ -1041,7 +1075,9 @@ pub(crate) fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
         },
         told,
         serial: (read != 0 && long != 0).then_some(long),
-        checked: trusted_serial(is_remote(directory), features, identity_of(directory)),
+        remote,
+        ids: features & FILE_SUPPORTS_OPEN_BY_FILE_ID != 0,
+        checked: trusted_serial(remote, features, identity_of(directory)),
         hard_links: features & FILE_SUPPORTS_HARD_LINKS != 0,
     })
 }

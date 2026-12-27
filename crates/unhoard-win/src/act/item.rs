@@ -149,6 +149,14 @@ pub(super) struct Mark {
 impl Mark {
     pub(super) fn of(folder: &File, facts: &VolumeFacts) -> io::Result<Self> {
         let folder = Same::of(folder)?;
+        // Asked twice, and both must agree: one answer that is missing would turn off every
+        // check by id from here on.
+        let serial = folder.identity.map(|identity| identity.serial);
+        if facts.ids && !facts.remote && facts.checked != serial {
+            return Err(io::Error::other(
+                "the volume did not tell the id of its root",
+            ));
+        }
         // FAT has neither. Any other volume must not count as one like it for want of an answer.
         if folder.identity.is_none() && facts.hard_links {
             return Err(io::Error::other("the volume does not tell its files apart"));
@@ -183,28 +191,29 @@ pub(super) fn open_root(path: &OsStr) -> io::Result<(File, VolumeFacts)> {
     let mut options = OpenOptions::new();
     options.access_mode(FOLDER_ACCESS).share_mode(SHARE_FOLDER);
     let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL;
-    let folder = if starts_on_server(path)? {
+    let chosen = starts_on_server(path)?;
+    let folder = if chosen {
         options.custom_flags(flags).open(path)?
     } else {
         // What is found has no links left, and one that takes its place now is not followed.
-        let folder = options
+        options
             .custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(resolve_local(path)?)?;
-        if is_remote(&folder) {
-            return Err(io::Error::other("the folder is on a network volume"));
-        }
-        folder
+            .open(resolve_local(path)?)?
     };
+    let facts = volume_facts(&folder).map_err(|error| io::Error::other(error.to_string()))?;
+    // Also where the volume does not say: its ids would not be relied on.
+    if facts.remote && !chosen {
+        return Err(io::Error::other("the folder is on a network volume"));
+    }
+    if !facts.told {
+        return Err(io::Error::other("the volume does not tell what it can do"));
+    }
     let told = ask(&folder)?;
     if told.kind != Kind::Directory {
         return Err(io::ErrorKind::NotADirectory.into());
     }
     if told.cloud {
         return Err(io::Error::other(CLOUD_ONLY));
-    }
-    let facts = volume_facts(&folder).map_err(|error| io::Error::other(error.to_string()))?;
-    if !facts.told {
-        return Err(io::Error::other("the volume does not tell what it can do"));
     }
     Ok((folder, facts))
 }
@@ -356,6 +365,10 @@ fn exact_name(bytes: &[u8]) -> Result<OsString, Failure> {
     if matches!(bytes.last(), Some(b'.' | b' ')) {
         return Err(refused("the name ends in a dot or a space"));
     }
+    // In a listing these stand for other characters, and no program of Windows can use them.
+    if bytes.iter().any(|byte| b"*?<>\"".contains(byte)) {
+        return Err(refused("the name has a character that stands for others"));
+    }
     child_name(&name).map_err(|_| refused("the name is not one of an entry"))?;
     Ok(name)
 }
@@ -416,7 +429,8 @@ impl WinPlatform {
         self.lasting && file_id < INVENTED_MIN
     }
 
-    /// Names that end in a dot or a space are always refused, even where the disk has them.
+    /// Names that end in a dot or a space, or have one of `*?<>"`, are always refused, even where
+    /// the disk has them.
     /// So is what lies deeper than the 32,767 characters that Windows can tell a path in, and
     /// what is in a folder that only the cloud can list.
     pub fn open(&self, path: &[&[u8]]) -> Result<Held, Failure> {
@@ -1176,6 +1190,34 @@ mod tests {
         assert!(Mark::of(&root, &facts).is_ok());
         hooks::forget_ids(1);
         assert!(Mark::of(&root, &facts).is_err());
+    }
+
+    #[test]
+    fn one_id_that_is_not_told_never_makes_a_platform_that_checks_none() {
+        let (folder, _) = some_items();
+        let scanner = WalkScanner {
+            root: folder.path().to_path_buf(),
+            threads: 1,
+        };
+        let scan = scanner.scan(&Progress::default()).unwrap();
+        let mut failed = 0;
+        loop {
+            walk::fault::fail_id(failed + 1);
+            let new = WinPlatform::new(folder.path(), &scan.tree, scan.meta.volume_id, scan.method);
+            if walk::fault::is_ahead() {
+                walk::fault::fail_id(0);
+                assert!(new.unwrap().checked.is_some());
+                break;
+            }
+            failed += 1;
+            let checked = new.map(|platform| (platform.checked, platform.lasting));
+            assert!(
+                matches!(checked, Err(_) | Ok((Some(_), true))),
+                "question {failed}: {checked:?}"
+            );
+        }
+        // That of the volume and that of the root itself, at least.
+        assert!(failed >= 2, "{failed}");
     }
 
     #[test]

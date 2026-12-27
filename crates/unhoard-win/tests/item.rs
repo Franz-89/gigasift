@@ -773,11 +773,24 @@ fn a_refused_name_is_refused_behind_one_that_is_missing() {
         }
     }
     assert_eq!(disk.open(&["gone", "file"]).unwrap_err(), Failure::Missing);
-    // What stands for other names in a listing is no name of any of them.
-    for pattern in ["fil?", "*", "f*", "<", "fil>"] {
-        assert_other(disk.open(&["sub", pattern]), &pattern);
-        assert_other(disk.open(&["su?", "file"]), &"su?");
+}
+
+#[test]
+fn a_name_that_a_listing_would_take_for_a_pattern_is_refused() {
+    let folder = some_files();
+    let disk = Scanned::new(folder.path());
+
+    // Those that match an entry, and those that match none.
+    for name in [
+        "*", "f*", "fil?", "<", "fil>", "file\"", "none*", "none?", "none<", "none>", "none\"",
+    ] {
+        for before in ["sub", "gone"] {
+            assert_other(disk.open(&[before, name]), &(before, name));
+            assert_other(disk.open(&[before, name, "file"]), &(before, name));
+        }
+        assert_other(disk.open(&[name]), &name);
     }
+    assert!(disk.open(&["sub", "file"]).is_ok());
 }
 
 #[test]
