@@ -2397,6 +2397,7 @@ fn check_replaced_root(root: &Path, volume: &Volume) {
 #[ignore = "needs a virtual disk, made only in CI"]
 fn opened_items_match_the_scans() {
     let (root, volume) = drive();
+    probe_replaced(&root);
     let items = root.join("items");
     fs::create_dir(&items).unwrap();
     let mut fixture = Fixture::new(&items);
@@ -2460,4 +2461,46 @@ fn check_mounted_in_a_folder(volume: &Volume) {
     let opened = platform.open(&path);
     assert!(matches!(opened, Err(Failure::Other(_))), "{opened:?}");
     assert!(new().is_err());
+}
+
+fn probe_replaced(root: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let ask = |path: &Path| {
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is open and the output writable.
+        done(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) });
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        (file.metadata().unwrap().creation_time() / 10_000, index)
+    };
+    for (round, wait) in [0, 0, 0, 5, 50, 3_000, 20_000].into_iter().enumerate() {
+        for removed in [false, true] {
+            let folder = root.join(format!("probe {round} {removed}"));
+            fs::create_dir(&folder).unwrap();
+            let first = ask(&folder);
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            let away = root.join(format!("probe {round} {removed} moved away"));
+            if removed {
+                fs::remove_dir(&folder).unwrap();
+            } else {
+                fs::rename(&folder, &away).unwrap();
+            }
+            fs::create_dir(&folder).unwrap();
+            let second = ask(&folder);
+            let moved = (!removed).then(|| ask(&away));
+            println!(
+                "probe wait {wait} ms removed {removed}: later by {} ms, index {:x} then {:x}, moved {moved:x?}",
+                second.0.wrapping_sub(first.0) as i64,
+                first.1,
+                second.1
+            );
+        }
+    }
 }
