@@ -1,18 +1,21 @@
 //! A disk with a Bin, held in memory, that answers as [`Platform`] requires.
 //!
-//! Nothing is ever destroyed: what a test takes away from the disk is kept
-//! aside, and on drop every file must still be somewhere.
+//! What a test takes away from the disk is kept aside, and what is deleted for
+//! good is noted: on drop every file must still be somewhere, except exactly
+//! those the test declared the user confirmed, as they were confirmed.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::thread;
 
 use unhoard_core::record::{Flags, Link, Record};
-use unhoard_core::tree::{Tree, TreeBuilder};
+use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
-use crate::platform::{Entry, Failure, Kind, NoBin, Platform, RecycleError, Size, State};
+use crate::contents::{LinkedSizes, scanned};
+use crate::platform::{Deletion, Entry, Failure, Kind, NoBin, Platform, RecycleError, Size, State};
+use crate::run::{Binned, InBin};
 
 const ROOT: usize = 0;
 /// The id of an inode is its index plus this.
@@ -33,7 +36,7 @@ pub struct Inode {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Binned {
+pub struct BinEntry {
     pub receipt: u64,
     /// Where it was, without the root.
     pub path: String,
@@ -45,7 +48,12 @@ pub struct Binned {
 
 pub struct Disk {
     pub inodes: Vec<Inode>,
-    pub bin: Vec<Binned>,
+    pub bin: Vec<BinEntry>,
+    next_receipt: u64,
+    /// Inodes a name of which was deleted for good.
+    destroyed: Vec<usize>,
+    /// Those names, as they were then.
+    pub deleted: Vec<(String, State)>,
     /// Taken away by someone else.
     pub limbo: Vec<usize>,
     pub bin_disabled: bool,
@@ -61,6 +69,9 @@ impl Disk {
         let mut disk = Self {
             inodes: Vec::new(),
             bin: Vec::new(),
+            next_receipt: 0,
+            destroyed: Vec::new(),
+            deleted: Vec::new(),
             limbo: Vec::new(),
             bin_disabled: false,
             max_item: u64::MAX,
@@ -245,6 +256,21 @@ pub enum Op {
     Contents,
     BinAccepts,
     Recycle,
+    OpenRecycled,
+    Delete,
+    /// Each entry of a deletion, before its state is read.
+    Approve,
+}
+
+/// A file or folder the user said yes to delete for good. The id is `None` where
+/// the scan made it up; size and date are only those of files.
+type Confirmed = (String, Kind, u64, i64, Option<u64>);
+
+fn confirmed(path: String, state: &State, id: Option<u64>) -> Confirmed {
+    let file = state.kind == Kind::File;
+    let logical = if file { state.logical } else { 0 };
+    let modified = if file { state.modified } else { 0 };
+    (path, state.kind, logical, modified, id)
 }
 
 pub struct Held {
@@ -253,6 +279,10 @@ pub struct Held {
     folder: usize,
     path: String,
     name: Vec<u8>,
+    /// The entry of the Bin, if it is one.
+    recycled: Option<u64>,
+    /// What `state` answered.
+    seen: Cell<Option<State>>,
 }
 
 type Hook<'a> = Box<dyn FnOnce(&mut Disk) + 'a>;
@@ -276,6 +306,7 @@ pub struct Sim<'a> {
     pub ignores_break: bool,
     /// The sizes the Bin was asked about.
     pub asked: RefCell<Vec<Size>>,
+    confirmed: RefCell<HashSet<Confirmed>>,
 }
 
 impl<'a> Sim<'a> {
@@ -295,6 +326,7 @@ impl<'a> Sim<'a> {
             no_lasting_ids: false,
             ignores_break: false,
             asked: RefCell::default(),
+            confirmed: RefCell::default(),
         }
     }
 
@@ -356,6 +388,67 @@ impl<'a> Sim<'a> {
         builder.finish()
     }
 
+    /// The user says yes to deleting these nodes, with all the tree has below
+    /// them.
+    pub fn confirm(&self, tree: &Tree, nodes: impl IntoIterator<Item = NodeId>) {
+        let mut linked = LinkedSizes::new();
+        let mut to_visit: Vec<NodeId> = nodes.into_iter().collect();
+        while let Some(node) = to_visit.pop() {
+            if self.quiet {
+                return;
+            }
+            let state = scanned(tree, node, &mut linked);
+            let path = tree.path(node)[1..].join(&b'/');
+            let id = (state.file_id < INVENTED).then_some(state.file_id);
+            let path = String::from_utf8_lossy(&path).into_owned();
+            self.confirmed
+                .borrow_mut()
+                .insert(confirmed(path, &state, id));
+            to_visit.extend(tree.children(node));
+        }
+    }
+
+    /// The user says yes to deleting what these items were when moved to the
+    /// Bin.
+    pub fn confirm_binned(&self, bin: &Binned<u64>) {
+        let receipts: HashSet<u64> = bin
+            .items()
+            .iter()
+            .filter_map(InBin::receipt)
+            .copied()
+            .collect();
+        let disk = self.disk.borrow();
+        let entries = disk.bin.iter().filter(|e| receipts.contains(&e.receipt));
+        for (path, state) in entries.flat_map(|entry| &entry.moved) {
+            let id = Some(state.file_id);
+            self.confirmed
+                .borrow_mut()
+                .insert(confirmed(path.clone(), state, id));
+        }
+    }
+
+    /// Notes that a name is gone for good.
+    fn destroy(&self, disk: &mut Disk, path: &str, inode: usize) {
+        disk.destroyed.push(inode);
+        if !self.quiet {
+            let state = disk.state(inode);
+            disk.deleted.push((path.to_owned(), state));
+        }
+    }
+
+    /// Takes the opened item from where it is, the disk or the Bin.
+    fn unplace(disk: &mut Disk, held: &Held) {
+        match held.recycled {
+            Some(receipt) => disk.bin.retain(|entry| entry.receipt != receipt),
+            None if disk.inodes[held.folder].children.get(&held.name) == Some(&held.inode) => {
+                disk.inodes[held.folder].children.remove(&held.name);
+            }
+            // Renamed or replaced during the deletion: what has the name now
+            // stays.
+            None => {}
+        }
+    }
+
     /// Runs the hooks of this call, then fails it if asked to.
     fn call(&self, op: Op, what: impl FnOnce() -> String) -> Result<(), Failure> {
         if !self.quiet {
@@ -413,12 +506,16 @@ impl Platform for Sim<'_> {
             folder,
             path: joined(),
             name: names.last().copied().unwrap_or_default().to_vec(),
+            recycled: None,
+            seen: Cell::new(None),
         })
     }
 
     fn state(&self, held: &Held) -> Result<State, Failure> {
         self.call(Op::State, || format!("state {}", held.number))?;
-        Ok(self.disk.borrow().state(held.inode))
+        let state = self.disk.borrow().state(held.inode);
+        held.seen.set(Some(state));
+        Ok(state)
     }
 
     fn contents(
@@ -466,12 +563,13 @@ impl Platform for Sim<'_> {
             .map_err(RecycleError::NoBin)?;
         disk.inodes[held.folder].children.remove(&held.name);
         disk.used += size.logical;
-        let receipt = disk.bin.len() as u64;
+        let receipt = disk.next_receipt;
+        disk.next_receipt += 1;
         let moved = match self.quiet {
             true => Vec::new(),
             false => disk.entries(&held.path, held.inode),
         };
-        disk.bin.push(Binned {
+        disk.bin.push(BinEntry {
             receipt,
             path: held.path,
             inode: held.inode,
@@ -479,10 +577,150 @@ impl Platform for Sim<'_> {
         });
         Ok((!self.no_receipts).then_some(receipt))
     }
+
+    fn open_recycled(&self, receipt: &u64) -> Result<Held, Failure> {
+        let number = self.opened.get();
+        self.opened.set(number + 1);
+        self.call(Op::OpenRecycled, || {
+            format!("open_recycled {number} {receipt}")
+        })?;
+        let disk = self.disk.borrow();
+        let entry = disk.bin.iter().find(|entry| entry.receipt == *receipt);
+        let entry = entry.ok_or(Failure::Missing)?;
+        Ok(Held {
+            number,
+            inode: entry.inode,
+            folder: ROOT,
+            path: entry.path.clone(),
+            name: Vec::new(),
+            recycled: Some(*receipt),
+            seen: Cell::new(None),
+        })
+    }
+
+    fn delete(
+        &self,
+        held: Held,
+        approve: &mut dyn FnMut(&Entry<'_>) -> bool,
+    ) -> Result<Deletion, Failure> {
+        self.call(Op::Delete, || format!("delete {}", held.number))?;
+        let kind = {
+            let disk = self.disk.borrow();
+            let there = match held.recycled {
+                Some(receipt) => disk.bin.iter().any(|entry| entry.receipt == receipt),
+                None => disk.inodes[held.folder].children.get(&held.name) == Some(&held.inode),
+            };
+            if !there {
+                return Err(Failure::Missing);
+            }
+            disk.inodes[held.inode].kind
+        };
+        if kind != Kind::Directory {
+            let mut disk = self.disk.borrow_mut();
+            // Written to since `state`: it must not go.
+            let written = held.seen.get() != Some(disk.state(held.inode));
+            if written || disk.inodes[held.inode].in_use {
+                return Err(Failure::InUse);
+            }
+            self.destroy(&mut disk, &held.path, held.inode);
+            Self::unplace(&mut disk, &held);
+            return Ok(Deletion::Whole);
+        }
+
+        struct Folder {
+            inode: usize,
+            number: u64,
+            path: String,
+            name: Vec<u8>,
+            /// Still to be dealt with.
+            names: std::vec::IntoIter<Vec<u8>>,
+        }
+        let listed = |inode: usize, number, path, name| {
+            let disk = self.disk.borrow();
+            let names: Vec<Vec<u8>> = disk.inodes[inode].children.keys().cloned().collect();
+            Folder {
+                inode,
+                number,
+                path,
+                name,
+                names: names.into_iter(),
+            }
+        };
+        let path = match self.quiet {
+            true => String::new(),
+            false => held.path.clone(),
+        };
+        let mut folders = vec![listed(held.inode, 0, path, Vec::new())];
+        let mut calls = 0;
+        while let Some(folder) = folders.last_mut() {
+            let Some(name) = folder.names.next() else {
+                let Some(done) = folders.pop() else { break };
+                let mut disk = self.disk.borrow_mut();
+                let node = &disk.inodes[done.inode];
+                if !node.children.is_empty() || node.in_use {
+                    continue;
+                }
+                match folders.last() {
+                    Some(above) => {
+                        if disk.inodes[above.inode].children.get(&done.name) != Some(&done.inode) {
+                            continue;
+                        }
+                        self.destroy(&mut disk, &done.path, done.inode);
+                        disk.inodes[above.inode].children.remove(&done.name);
+                    }
+                    None => {
+                        self.destroy(&mut disk, &held.path, done.inode);
+                        Self::unplace(&mut disk, &held);
+                        return Ok(Deletion::Whole);
+                    }
+                }
+                continue;
+            };
+            let (above, number) = (folder.inode, folder.number);
+            let path = match self.quiet {
+                true => String::new(),
+                false => format!("{}/{}", folder.path, String::from_utf8_lossy(&name)),
+            };
+            if self
+                .call(Op::Approve, || format!("approve {path}"))
+                .is_err()
+            {
+                continue;
+            }
+            let opened = {
+                let disk = self.disk.borrow();
+                let inode = disk.inodes[above].children.get(&name).copied();
+                inode.map(|inode| (inode, disk.state(inode)))
+            };
+            let Some((inode, state)) = opened else {
+                continue;
+            };
+            calls += 1;
+            let approved = approve(&Entry {
+                folder: number,
+                name: &name,
+                state,
+            });
+            if !approved {
+                continue;
+            }
+            if state.kind == Kind::Directory {
+                folders.push(listed(inode, calls, path, name));
+                continue;
+            }
+            let mut disk = self.disk.borrow_mut();
+            if !disk.inodes[inode].in_use {
+                self.destroy(&mut disk, &path, inode);
+                disk.inodes[above].children.remove(&name);
+            }
+        }
+        let (size, _) = self.disk.borrow().measure(held.inode);
+        Ok(Deletion::Partial { left: size.entries })
+    }
 }
 
-/// No action may lose a file: each is on the disk, in the Bin, or was taken
-/// away by the test itself.
+/// No action may lose a file: each is on the disk, in the Bin, was taken away
+/// by the test itself, or was deleted as the user confirmed.
 impl Drop for Sim<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
@@ -491,7 +729,8 @@ impl Drop for Sim<'_> {
         let disk = self.disk.borrow();
         let mut found = vec![false; disk.inodes.len()];
         let bin = disk.bin.iter().map(|binned| binned.inode);
-        let mut to_visit: Vec<usize> = bin.chain(disk.limbo.iter().copied()).collect();
+        let gone = disk.limbo.iter().chain(&disk.destroyed).copied();
+        let mut to_visit: Vec<usize> = bin.chain(gone).collect();
         to_visit.push(ROOT);
         while let Some(inode) = to_visit.pop() {
             if !std::mem::replace(&mut found[inode], true) {
@@ -499,5 +738,14 @@ impl Drop for Sim<'_> {
             }
         }
         assert!(found.iter().all(|&found| found), "a file has been lost");
+        let allowed = self.confirmed.borrow();
+        for (path, state) in &disk.deleted {
+            let exact = confirmed(path.clone(), state, Some(state.file_id));
+            let numbered = confirmed(path.clone(), state, None);
+            assert!(
+                allowed.contains(&exact) || allowed.contains(&numbered),
+                "{path} was deleted and nobody confirmed it as it was: {state:?}"
+            );
+        }
     }
 }

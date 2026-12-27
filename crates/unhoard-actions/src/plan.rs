@@ -40,12 +40,14 @@ pub enum Action {
         /// Expected size of the archive, as in [`Choice::Zip`].
         archive: u64,
     },
+    /// Only in a [`FinalPlan`](crate::FinalPlan): no [`Choice`] asks for it.
+    DeleteForGood,
 }
 
 impl Action {
     fn archive(self) -> u64 {
         match self {
-            Self::Recycle => 0,
+            Self::Recycle | Self::DeleteForGood => 0,
             Self::Zip { archive } => archive,
         }
     }
@@ -225,6 +227,14 @@ impl<'t> Plan<'t> {
             shared,
             tree,
         }
+    }
+
+    /// Turns a plan of items for the Bin into one that deletes them for good.
+    pub(crate) fn for_good(mut self) -> Self {
+        for item in &mut self.items {
+            item.action = Action::DeleteForGood;
+        }
+        self
     }
 
     /// The tree the plan was made from.
@@ -425,7 +435,9 @@ fn fates(tree: &Tree, asked: &[Asked], regions: &[Region]) -> Vec<Fate> {
             }
             (Ok(_), Some(by)) => Fate::Included(by),
             (Ok(None), None) => Fate::Refused(Reason::Conflict),
-            (Ok(Some(Action::Recycle)), None) => Fate::Item { out_of: None },
+            (Ok(Some(Action::Recycle | Action::DeleteForGood)), None) => {
+                Fate::Item { out_of: None }
+            }
             (Ok(Some(Action::Zip { .. })), None) => match no_zip(tree, node, held[index]) {
                 Some(why) => Fate::Refused(Reason::CannotZip(why)),
                 None => Fate::Item { out_of: None },

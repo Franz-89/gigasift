@@ -160,6 +160,8 @@ pub(crate) enum Mismatch {
 /// Checks the entries of one listing, in its order, and measures them.
 pub(crate) struct Walk<'a> {
     expected: &'a Expected,
+    /// Of the entries approved.
+    summary: Summary,
     /// By the number of the entry: the path hash and length of the folders
     /// approved, `None` for anything else.
     folders: Vec<Option<(u64, u64)>>,
@@ -171,6 +173,7 @@ impl<'a> Walk<'a> {
     pub(crate) fn new(expected: &'a Expected, top: &State) -> Self {
         Self {
             expected,
+            summary: Summary::new(expected.hasher.clone()),
             folders: vec![Some((0, 0))],
             size: Size {
                 logical: top.logical,
@@ -195,7 +198,7 @@ impl<'a> Walk<'a> {
         let path = self.expected.hasher.hash_one((above, entry.name));
         let scanned = self.expected.entries.get(&path);
         let scanned = scanned.ok_or(Mismatch::Unexpected)?;
-        if difference(scanned, &entry.state, lasting_id).is_some() {
+        if difference(scanned, &entry.state, &lasting_id).is_some() {
             return Err(Mismatch::Changed);
         }
 
@@ -210,11 +213,134 @@ impl<'a> Walk<'a> {
         self.size.entries += 1;
         self.size.cloud |= entry.state.cloud;
         self.size.longest = self.size.longest.max(length);
+        let seen = self.summary.entry(path, &entry.state, lasting_id);
+        self.summary.add(seen);
         Ok(())
+    }
+
+    pub(crate) fn summary(&self) -> &Summary {
+        &self.summary
     }
 
     /// Of the folder and the entries approved.
     pub(crate) fn size(&self) -> Size {
         self.size
+    }
+}
+
+/// All a folder holds on the disk, in little room and whatever the order it is
+/// listed in: to tell later whether it is still the same.
+#[derive(Clone, Debug)]
+pub(crate) struct Summary {
+    /// New every time, so that names cannot be made to collide.
+    key: RandomState,
+    sum: u64,
+    count: u64,
+}
+
+impl Summary {
+    fn new(key: RandomState) -> Self {
+        Self {
+            key,
+            sum: 0,
+            count: 0,
+        }
+    }
+
+    /// One number for all that is compared of an entry at a path.
+    fn entry(&self, path: u64, state: &State, lasting_id: impl Fn(u64) -> bool) -> u64 {
+        let id = lasting_id(state.file_id).then_some(state.file_id);
+        self.key
+            .hash_one((path, state.kind, state.logical, state.modified, id))
+    }
+
+    fn add(&mut self, entry: u64) {
+        self.sum = self.sum.wrapping_add(entry);
+        self.count += 1;
+    }
+}
+
+/// The entries of one listing or deletion of a folder whose summary was taken.
+struct Numbered {
+    /// By the number of the entry: the path hash of the folders accepted, `None`
+    /// for anything else.
+    folders: Vec<Option<u64>>,
+}
+
+impl Numbered {
+    fn new() -> Self {
+        Self {
+            folders: vec![Some(0)],
+        }
+    }
+
+    /// Every entry must be given, as later ones name their folder by its number.
+    fn take(
+        &mut self,
+        summary: &Summary,
+        entry: &Entry<'_>,
+        lasting_id: impl Fn(u64) -> bool,
+        accept: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let folder = usize::try_from(entry.folder).ok();
+        let above = folder.and_then(|at| self.folders.get(at).copied().flatten());
+        let number = self.folders.len();
+        self.folders.push(None);
+        let Some(above) = above else {
+            return false;
+        };
+        let path = summary.key.hash_one((above, entry.name));
+        let accepted = accept(summary.entry(path, &entry.state, lasting_id));
+        if accepted && entry.state.kind == Kind::Directory {
+            self.folders[number] = Some(path);
+        }
+        accepted
+    }
+}
+
+/// Compares a folder with the summary taken of it, and then approves only what
+/// the comparison saw.
+pub(crate) struct Again<'a> {
+    before: &'a Summary,
+    now: Summary,
+    seen: HashSet<u64>,
+    listing: Numbered,
+    deletion: Numbered,
+}
+
+impl<'a> Again<'a> {
+    pub(crate) fn new(before: &'a Summary) -> Self {
+        Self {
+            before,
+            now: Summary::new(before.key.clone()),
+            seen: HashSet::new(),
+            listing: Numbered::new(),
+            deletion: Numbered::new(),
+        }
+    }
+
+    /// Takes an entry of the listing. `false` if it names a folder that was not
+    /// listed.
+    pub(crate) fn list(&mut self, entry: &Entry<'_>, lasting_id: impl Fn(u64) -> bool) -> bool {
+        let (now, seen) = (&mut self.now, &mut self.seen);
+        self.listing.take(self.before, entry, lasting_id, |found| {
+            seen.insert(found);
+            now.add(found);
+            true
+        })
+    }
+
+    /// Whether the listing gave what the summary was taken of, no more and no
+    /// less.
+    pub(crate) fn same(&self) -> bool {
+        (self.now.sum, self.now.count) == (self.before.sum, self.before.count)
+    }
+
+    /// Takes an entry about to be deleted: whether the listing saw it.
+    pub(crate) fn approve(&mut self, entry: &Entry<'_>, lasting_id: impl Fn(u64) -> bool) -> bool {
+        let seen = &self.seen;
+        self.deletion.take(self.before, entry, lasting_id, |found| {
+            seen.contains(&found)
+        })
     }
 }

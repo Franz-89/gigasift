@@ -1,5 +1,6 @@
 //! Carries out a plan: one item at a time, each checked on the disk right before
-//! it is moved. Nothing here deletes for good.
+//! it is acted on. [`run`] only moves to the Bin; what deletes for good goes
+//! through the same steps, from [`crate::delete_for_good`].
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -13,13 +14,13 @@ use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 
 use crate::contents::{
-    Difference, Doubles, Expected, LinkedSizes, Mismatch, Walk, difference, scanned,
+    Difference, Doubles, Expected, LinkedSizes, Mismatch, Summary, Walk, difference, scanned,
 };
-use crate::plan::{Action, Item, Plan};
-use crate::platform::{Failure, Kind, NoBin, Platform, RecycleError, Size, State};
+use crate::plan::{Action, Item, Plan, Shared};
+use crate::platform::{Deletion, Entry, Failure, Kind, NoBin, Platform, RecycleError, Size, State};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Where each operation is written down, so that an interruption leaves a trace.
 pub trait Ledger {
@@ -47,6 +48,11 @@ pub struct Ticket(pub u64);
 #[derive(Clone, Debug)]
 pub enum Ending {
     InBin,
+    Deleted,
+    /// As in [`Status::Partial`].
+    Partial {
+        left: u64,
+    },
     SetAside(NoBin),
     Skipped(Skip),
     /// As in [`Status::Failed`].
@@ -78,8 +84,10 @@ pub enum Skip {
     Refused(Arc<dyn Error + Send + Sync>),
     /// For a zip: the Bin does not take the original, which stays.
     NoBin(NoBin),
-    /// Cancelled before the move.
+    /// Cancelled before it was acted on.
     Cancelled,
+    /// From the Bin: the item could not be found there again.
+    NoReceipt,
 }
 
 /// The check of the caller, run on each item before the last one on the disk.
@@ -94,21 +102,45 @@ pub struct Prepared {
 
 /// How an item was found, kept after the tree has changed.
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct Identity {
-    path: Vec<Vec<u8>>,
-    state: State,
+pub(crate) struct Identity {
+    pub(crate) path: Vec<Vec<u8>>,
+    /// As the scan saw it.
+    pub(crate) state: State,
 }
 
 /// An item now in the Bin.
 #[derive(Debug)]
 pub struct InBin<R> {
-    identity: Identity,
-    receipt: Option<R>,
+    pub(crate) path: Vec<Vec<u8>>,
+    pub(crate) action: Action,
+    pub(crate) space: u64,
+    pub(crate) logical: u64,
+    pub(crate) receipt: Option<R>,
+    /// The item as it was on the disk right before the move.
+    pub(crate) moved: State,
+    /// What a folder held then.
+    pub(crate) content: Option<Summary>,
 }
 
 impl<R> InBin<R> {
+    /// Where it was.
     pub fn path(&self) -> &[Vec<u8>] {
-        &self.identity.path
+        &self.path
+    }
+
+    /// What was done: a zip has an archive, which the caller knows.
+    pub fn action(&self) -> Action {
+        self.action
+    }
+
+    /// As [`Item::space`].
+    pub fn space(&self) -> u64 {
+        self.space
+    }
+
+    /// As [`Item::logical`].
+    pub fn logical(&self) -> u64 {
+        self.logical
     }
 
     /// `None` if the item could not be found in the Bin again.
@@ -117,10 +149,31 @@ impl<R> InBin<R> {
     }
 }
 
-/// An item the Bin does not take. It is where it was, for the user to decide.
+/// What one operation put in the Bin, and nothing else: only this can be freed
+/// right away, with [`free_now`](crate::free_now).
+#[derive(Debug)]
+pub struct Binned<R> {
+    pub(crate) items: Vec<InBin<R>>,
+    /// As [`Plan::shared`], with indices in the items here.
+    pub(crate) shared: Vec<Shared>,
+}
+
+impl<R> Binned<R> {
+    pub fn items(&self) -> &[InBin<R>] {
+        &self.items
+    }
+
+    /// Space of files split between items: freed only when all of these are.
+    pub fn shared(&self) -> &[Shared] {
+        &self.shared
+    }
+}
+
+/// An item the Bin does not take. It is where it was, for the user to decide:
+/// see [`review_set_aside`](crate::review_set_aside).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SetAside {
-    identity: Identity,
+    pub(crate) identity: Identity,
     why: NoBin,
 }
 
@@ -135,12 +188,19 @@ impl SetAside {
 }
 
 #[derive(Debug)]
-pub enum Status<R> {
-    InBin(InBin<R>),
-    SetAside(SetAside),
+pub enum Status {
+    InBin,
+    /// Deleted for good, the whole of it.
+    Deleted,
+    /// Only part of it was deleted for good: how much was freed is not known.
+    Partial {
+        /// Files, folders and links left, the item included.
+        left: u64,
+    },
+    SetAside(NoBin),
     Skipped(Skip),
-    /// The system gave an error. If it came from the move itself, it is not
-    /// known whether the item moved: see [`Outcome::rescan`].
+    /// The system gave an error. If it came from the action itself, it is not
+    /// known whether the item was moved or deleted: see [`Outcome::rescan`].
     Failed(Failure),
     /// The operation stopped before it.
     NotReached,
@@ -148,8 +208,8 @@ pub enum Status<R> {
 
 /// What happened to one item of the plan.
 #[derive(Debug)]
-pub struct Done<R> {
-    pub status: Status<R>,
+pub struct Done {
+    pub status: Status,
     /// Size of the archive made for it, zero if none. The archive stays even if
     /// the original then did too: it is never deleted here.
     pub written: u64,
@@ -170,11 +230,18 @@ pub enum Stop {
 #[derive(Debug)]
 pub struct Outcome<R> {
     /// One for each item of the plan, in the same order.
-    pub results: Vec<Done<R>>,
+    pub results: Vec<Done>,
+    /// What was moved to the Bin.
+    pub bin: Binned<R>,
+    /// What the Bin does not take.
+    pub set_aside: Vec<SetAside>,
     /// Disk space of what is now in the Bin: it is not free yet. It is an
     /// estimate from the scan, which counts what had already vanished from the
     /// items.
     pub in_bin: u64,
+    /// Disk space of what was deleted for good, estimated in the same way. What
+    /// was deleted in part is not counted.
+    pub freed: u64,
     /// Bytes of the archives made.
     pub written: u64,
     /// What [`Tree::apply`] needs to show what was taken away.
@@ -185,6 +252,56 @@ pub struct Outcome<R> {
     /// too: the archive is new.
     pub rescan: Vec<Vec<Vec<u8>>>,
     pub stopped: Option<Stop>,
+}
+
+/// Writes each item down before and after, and says when to stop.
+pub(crate) struct Book<'a> {
+    ledger: &'a mut dyn Ledger,
+    progress: &'a Progress,
+    pub(crate) stopped: Option<Stop>,
+}
+
+impl<'a> Book<'a> {
+    pub(crate) fn new(ledger: &'a mut dyn Ledger, progress: &'a Progress) -> Self {
+        Self {
+            ledger,
+            progress,
+            stopped: None,
+        }
+    }
+
+    /// `None` if the item must not be touched, nor any after it.
+    pub(crate) fn begin(&mut self, intent: &Intent<'_>) -> Option<Ticket> {
+        if self.stopped.is_none() && self.progress.is_cancelled() {
+            self.stopped = Some(Stop::Cancelled);
+        }
+        if self.stopped.is_some() {
+            return None;
+        }
+        let ticket = self.ledger.intend(intent);
+        ticket
+            .map_err(|error| {
+                self.stopped = Some(Stop::Ledger {
+                    error,
+                    unrecorded: false,
+                });
+            })
+            .ok()
+    }
+
+    pub(crate) fn end(&mut self, ticket: Ticket, status: &Status, size: u64) {
+        if let Err(error) = self.ledger.settle(ticket, &status.ending()) {
+            self.stopped = Some(Stop::Ledger {
+                error,
+                unrecorded: true,
+            });
+        }
+        if matches!(status, Status::Skipped(Skip::Cancelled)) && self.stopped.is_none() {
+            self.stopped = Some(Stop::Cancelled);
+        }
+        self.progress.add_items(1);
+        self.progress.add_bytes(size);
+    }
 }
 
 /// Moves the items of a plan to the Bin, and zips those that ask for it.
@@ -202,26 +319,34 @@ pub fn run<P: Platform>(
     ledger: &mut dyn Ledger,
     progress: &Progress,
 ) -> Outcome<P::Receipt> {
+    carry_out(plan, platform, before, ledger, progress)
+}
+
+/// Does to each item what its action says.
+pub(crate) fn carry_out<P: Platform>(
+    plan: &Plan<'_>,
+    platform: &P,
+    before: &mut Before<'_>,
+    ledger: &mut dyn Ledger,
+    progress: &Progress,
+) -> Outcome<P::Receipt> {
     let tree = plan.tree();
     let items = plan.items();
-    let mut results: Vec<Done<P::Receipt>> = Vec::with_capacity(items.len());
+    let mut results: Vec<Done> = Vec::with_capacity(items.len());
+    let mut bin = Vec::new();
+    // For each item in the Bin, where it is in `bin`.
+    let mut bin_index = HashMap::new();
+    let mut set_aside = Vec::new();
     let mut rescan = Vec::new();
-    let mut stopped = None;
+    let mut book = Book::new(ledger, progress);
     let mut linked = LinkedSizes::new();
     let mut doubles = Doubles::default();
 
-    for item in items {
-        if stopped.is_none() && progress.is_cancelled() {
-            stopped = Some(Stop::Cancelled);
-        }
-        if stopped.is_some() {
-            break;
-        }
-
+    for (index, item) in items.iter().enumerate() {
         // Those for the Bin come before the zips they are taken out of.
         let cleared = item.after.iter().all(|&first| {
             let status = results.get(first).map(|done| &done.status);
-            matches!(status, Some(Status::InBin(_)))
+            matches!(status, Some(Status::InBin))
         });
         let path = tree.path(item.node);
         let intent = Intent {
@@ -229,42 +354,35 @@ pub fn run<P: Platform>(
             action: item.action,
             size: item.logical,
         };
-        let ticket = match ledger.intend(&intent) {
-            Ok(ticket) => ticket,
-            Err(error) => {
-                stopped = Some(Stop::Ledger {
-                    error,
-                    unrecorded: false,
-                });
-                break;
-            }
+        let Some(ticket) = book.begin(&intent) else {
+            break;
         };
         let done = if cleared {
             let left_out = item.after.iter().map(|&first| items[first].node).collect();
             let doubled = doubles.on_path(tree, item.node);
             let target = Target::new(tree, item.node, &path, doubled, &left_out, &mut linked);
-            act(item, target, platform, before, progress)
+            let (done, moved) = act(item, &target, platform, before, progress);
+            if let Some(moved) = moved {
+                bin_index.insert(index, bin.len());
+                bin.push(moved);
+            }
+            if let Status::SetAside(why) = done.status {
+                set_aside.push(SetAside {
+                    identity: target.identity(),
+                    why,
+                });
+            }
+            done
         } else {
             Done {
                 status: Status::Skipped(Skip::NotCleared),
                 written: 0,
             }
         };
-        if let Err(error) = ledger.settle(ticket, &done.status.ending()) {
-            stopped = Some(Stop::Ledger {
-                error,
-                unrecorded: true,
-            });
-        }
-
+        book.end(ticket, &done.status, item.logical);
         if done.status.disk_differs() {
             rescan.push(owned(&path));
         }
-        if matches!(done.status, Status::Skipped(Skip::Cancelled)) && stopped.is_none() {
-            stopped = Some(Stop::Cancelled);
-        }
-        progress.add_items(1);
-        progress.add_bytes(item.logical);
         results.push(done);
     }
 
@@ -272,35 +390,53 @@ pub fn run<P: Platform>(
         status: Status::NotReached,
         written: 0,
     });
-    let gone = |item: usize| matches!(results[item].status, Status::InBin(_));
-    let taken = (0..items.len()).filter(|&item| gone(item));
-    let shared = plan.shared().iter();
-    let shared = shared.filter(|group| group.items.iter().all(|&item| gone(item)));
-    let in_bin = taken
-        .clone()
-        .map(|item| items[item].space)
-        .chain(shared.map(|group| group.allocated))
-        .fold(0, u64::saturating_add);
+    let deleted = |item: usize| matches!(results[item].status, Status::Deleted);
+    let space = |gone: &dyn Fn(usize) -> bool| {
+        let taken = (0..items.len()).filter(|&item| gone(item));
+        let shared = plan.shared().iter();
+        let shared = shared.filter(|group| group.items.iter().all(|&item| gone(item)));
+        taken
+            .map(|item| items[item].space)
+            .chain(shared.map(|group| group.allocated))
+            .fold(0, u64::saturating_add)
+    };
+    let in_bin = space(&|item| bin_index.contains_key(&item));
+    let freed = space(&deleted);
+    // A group with a name that stayed behind can never be freed from the Bin.
+    let shared = plan.shared().iter().filter_map(|group| {
+        let items = group.items.iter().map(|item| bin_index.get(item).copied());
+        Some(Shared {
+            allocated: group.allocated,
+            items: items.collect::<Option<_>>()?,
+        })
+    });
+    let shared = shared.collect();
     let written = results.iter().map(|done| done.written);
     let written = written.fold(0, u64::saturating_add);
+    let taken = (0..items.len()).filter(|&item| bin_index.contains_key(&item) || deleted(item));
     let changes = changes(tree, taken.map(|item| items[item].node));
 
     Outcome {
         results,
+        bin: Binned { items: bin, shared },
+        set_aside,
         in_bin,
+        freed,
         written,
         changes,
         rescan,
-        stopped,
+        stopped: book.stopped,
     }
 }
 
-impl<R> Status<R> {
+impl Status {
     /// Only for an item that was dealt with.
     fn ending(&self) -> Ending {
         match self {
-            Self::InBin(_) => Ending::InBin,
-            Self::SetAside(aside) => Ending::SetAside(aside.why),
+            Self::InBin => Ending::InBin,
+            Self::Deleted => Ending::Deleted,
+            Self::Partial { left } => Ending::Partial { left: *left },
+            Self::SetAside(why) => Ending::SetAside(*why),
             Self::Skipped(skip) => Ending::Skipped(skip.clone()),
             Self::Failed(failure) => Ending::Failed(failure.clone()),
             Self::NotReached => Ending::Skipped(Skip::Cancelled),
@@ -309,7 +445,7 @@ impl<R> Status<R> {
 
     fn disk_differs(&self) -> bool {
         match self {
-            Self::Failed(_) => true,
+            Self::Failed(_) | Self::Partial { .. } => true,
             Self::Skipped(skip) => matches!(
                 skip,
                 Skip::Missing
@@ -320,7 +456,7 @@ impl<R> Status<R> {
                     | Skip::Ambiguous
                     | Skip::Unreadable(_)
             ),
-            Self::InBin(_) | Self::SetAside(_) | Self::NotReached => false,
+            Self::InBin | Self::Deleted | Self::SetAside(_) | Self::NotReached => false,
         }
     }
 }
@@ -369,26 +505,29 @@ impl<'p> Target<'p> {
     }
 }
 
-/// Why an item does not get to the Bin.
+/// Why an item is not acted on.
 enum Problem {
     Skip(Skip),
     Failed(Failure),
     NoBin(NoBin),
 }
 
+/// What happened to the item, and what is now in the Bin.
 fn act<P: Platform>(
     item: &Item,
-    target: Target<'_>,
+    target: &Target<'_>,
     platform: &P,
     before: &mut Before<'_>,
     progress: &Progress,
-) -> Done<P::Receipt> {
+) -> (Done, Option<InBin<P::Receipt>>) {
     let zip = matches!(item.action, Action::Zip { .. });
     let mut written = 0;
+    let mut moved = None;
     let mut attempt = || {
         // So that no archive is made of what would not be acted on anyway.
         if zip {
-            drop(verify(&target, platform, progress)?);
+            let checked = verify(target, platform, progress)?;
+            accepted(platform, &checked)?;
         }
         let prepared = before(item).map_err(|error| Problem::Skip(Skip::Refused(error.into())))?;
         written = prepared.written;
@@ -397,39 +536,58 @@ fn act<P: Platform>(
             false => Ok(()),
         };
         go_on()?;
-        // The last thing before the move: the check of the caller can be long.
-        let held = verify(&target, platform, progress)?;
+        // The last thing before the action: the check of the caller can be long.
+        let checked = verify(target, platform, progress)?;
+        if item.action == Action::DeleteForGood {
+            go_on()?;
+            return delete(target, platform, checked);
+        }
+        accepted(platform, &checked)?;
         go_on()?;
-        platform.recycle(held).map_err(|error| match error {
-            RecycleError::NoBin(why) => Problem::NoBin(why),
-            RecycleError::Failed(failure) => Problem::Failed(failure),
-        })
+        let receipt = platform
+            .recycle(checked.held)
+            .map_err(|error| match error {
+                RecycleError::NoBin(why) => Problem::NoBin(why),
+                RecycleError::Failed(failure) => Problem::Failed(failure),
+            })?;
+        moved = Some(InBin {
+            path: owned(target.path),
+            action: item.action,
+            space: item.space,
+            logical: item.logical,
+            receipt,
+            moved: checked.found,
+            content: checked.content,
+        });
+        Ok(Status::InBin)
     };
     let status = match attempt() {
-        Ok(receipt) => Status::InBin(InBin {
-            identity: target.identity(),
-            receipt,
-        }),
+        Ok(status) => status,
         // Offering to delete for good a folder the user wanted to keep in an
         // archive would be wrong.
         Err(Problem::NoBin(why)) if zip => Status::Skipped(Skip::NoBin(why)),
-        Err(Problem::NoBin(why)) => Status::SetAside(SetAside {
-            identity: target.identity(),
-            why,
-        }),
+        Err(Problem::NoBin(why)) => Status::SetAside(why),
         Err(Problem::Skip(skip)) => Status::Skipped(skip),
         Err(Problem::Failed(failure)) => Status::Failed(failure),
     };
-    Done { status, written }
+    (Done { status, written }, moved)
 }
 
-/// Opens the item and checks it against the scan and the Bin. What is returned
-/// is what was checked.
+/// An item found as the scan saw it.
+struct Checked<H> {
+    held: H,
+    found: State,
+    size: Size,
+    content: Option<Summary>,
+}
+
+/// Opens the item and checks it against the scan. What is returned is what was
+/// checked.
 fn verify<P: Platform>(
     target: &Target<'_>,
     platform: &P,
     progress: &Progress,
-) -> Result<P::Held, Problem> {
+) -> Result<Checked<P::Held>, Problem> {
     let problem = |failure| match failure {
         Failure::Missing => Problem::Skip(Skip::Missing),
         failure => Problem::Failed(failure),
@@ -446,39 +604,89 @@ fn verify<P: Platform>(
         None => {}
     }
 
-    let size = if target.state.kind == Kind::Directory {
+    let (size, content) = if target.state.kind == Kind::Directory {
         let expected = target.content.as_ref();
         let expected = expected.ok_or(Problem::Skip(Skip::Ambiguous))?;
         let mut walk = Walk::new(expected, &found);
-        let mut wrong = None;
-        let listed = platform.contents(&held, &mut |entry| {
-            if wrong.is_none() {
-                wrong = if progress.is_cancelled() {
-                    Some(Skip::Cancelled)
-                } else {
-                    walk.check(entry, lasting_id).err().map(Skip::from)
-                };
-            }
-            match wrong {
-                Some(_) => ControlFlow::Break(()),
-                None => ControlFlow::Continue(()),
-            }
-        });
-        if let Some(skip) = wrong {
-            return Err(Problem::Skip(skip));
-        }
-        listed.map_err(|failure| Problem::Skip(Skip::Unreadable(failure)))?;
-        walk.size()
+        list(platform, &held, progress, |entry| {
+            walk.check(entry, lasting_id).map_err(Skip::from)
+        })
+        .map_err(Problem::Skip)?;
+        (walk.size(), Some(walk.summary().clone()))
     } else {
-        Size {
+        let size = Size {
             logical: found.logical,
             entries: 1,
             longest: 0,
             cloud: found.cloud,
-        }
+        };
+        (size, None)
     };
-    platform.bin_accepts(&held, &size).map_err(Problem::NoBin)?;
-    Ok(held)
+    Ok(Checked {
+        held,
+        found,
+        size,
+        content,
+    })
+}
+
+/// Lists a folder until the check of an entry says why to stop, or the
+/// operation is cancelled.
+pub(crate) fn list<P: Platform>(
+    platform: &P,
+    held: &P::Held,
+    progress: &Progress,
+    mut check: impl FnMut(&Entry<'_>) -> Result<(), Skip>,
+) -> Result<(), Skip> {
+    let mut wrong = None;
+    let listed = platform.contents(held, &mut |entry| {
+        if wrong.is_none() {
+            wrong = if progress.is_cancelled() {
+                Some(Skip::Cancelled)
+            } else {
+                check(entry).err()
+            };
+        }
+        match wrong {
+            Some(_) => ControlFlow::Break(()),
+            None => ControlFlow::Continue(()),
+        }
+    });
+    match wrong {
+        Some(skip) => Err(skip),
+        None => listed.map_err(Skip::Unreadable),
+    }
+}
+
+fn accepted<P: Platform>(platform: &P, checked: &Checked<P::Held>) -> Result<(), Problem> {
+    let accepted = platform.bin_accepts(&checked.held, &checked.size);
+    accepted.map_err(Problem::NoBin)
+}
+
+/// Deletes the checked item for good, entry by entry: each must still be as the
+/// tree has it.
+fn delete<P: Platform>(
+    target: &Target<'_>,
+    platform: &P,
+    checked: Checked<P::Held>,
+) -> Result<Status, Problem> {
+    let lasting_id = |file_id| platform.lasting_id(file_id);
+    let expected = target.content.as_ref();
+    let mut walk = expected.map(|expected| Walk::new(expected, &checked.found));
+    let deletion = platform.delete(checked.held, &mut |entry| {
+        let walk = walk.as_mut();
+        walk.is_some_and(|walk| walk.check(entry, lasting_id).is_ok())
+    });
+    deletion.map(Status::from).map_err(Problem::Failed)
+}
+
+impl From<Deletion> for Status {
+    fn from(deletion: Deletion) -> Self {
+        match deletion {
+            Deletion::Whole => Self::Deleted,
+            Deletion::Partial { left } => Self::Partial { left },
+        }
+    }
 }
 
 impl From<Mismatch> for Skip {
