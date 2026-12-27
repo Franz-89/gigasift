@@ -1,7 +1,7 @@
 # Cuore delle azioni: piano di implementazione
 
 - **Obiettivo:** il crate `crates/unhoard-actions`: dice che cosa si può togliere, prepara l'elenco da rivedere, lo esegue tramite un trait e annota tutto in un registro.
-- **Autorità:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 1-3, 6, 8, 9 e 13; [incarico](../handoff/mac-actions.md).
+- **Autorità:** [documento di progetto](../../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 1-3, 6, 8, 9 e 13; [incarico](../../handoff/mac-actions.md).
 - **Dipendenze:** `unhoard-core`, `crc32fast` (già nel workspace, per il registro); `tempfile` nei test.
 
 ## Regole comuni
@@ -190,10 +190,10 @@ pub fn free_now<P: Platform>(bin: Binned<P::Receipt>, consent: Irrevocable, plat
 - Un elemento eliminato a metà resta nel Cestino: si toglie solo svuotandolo.
 - Durante l'eliminazione definitiva lo stato di ogni voce si legge dalla voce aperta, mai dall'elenco della cartella.
 
-- [ ] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; albero aggiornato nel frattempo; contenuto comparso durante l'eliminazione resta
-- [ ] `free_now`: non tocca ciò che era già nel Cestino, elementi ripristinati, eliminati di nuovo o cambiati
-- [ ] Prove su cartelle temporanee vere, con una `Platform` di prova che ha un Cestino finto
-- [ ] Revisione, CI verde, merge
+- [x] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; albero aggiornato nel frattempo; contenuto comparso durante l'eliminazione resta
+- [x] `free_now`: non tocca ciò che era già nel Cestino, elementi ripristinati, eliminati di nuovo o cambiati
+- [x] Prove su cartelle temporanee vere, con una `Platform` di prova che ha un Cestino finto
+- [x] Revisione, CI verde, merge
 
 ## Passo D. Registro (`actions-journal`)
 
@@ -201,20 +201,25 @@ pub fn free_now<P: Platform>(bin: Binned<P::Receipt>, consent: Irrevocable, plat
 impl Journal {   // implements Ledger
     pub fn open(path: &Path, limit: u64) -> io::Result<Self>;
 }
-pub fn read(path: &Path) -> io::Result<History>;
+pub fn read_journal(path: &Path) -> io::Result<History>;
 pub struct History { pub operations: Vec<Logged>, pub damaged: u64 }
-pub struct Logged { started, path: Vec<Vec<u8>>, action, size, ending: Option<Ending> }  // None: interrupted
+pub struct Logged { started, ended: Option<i64>, path: Vec<Vec<u8>>, action, size, ending: Option<Ending> }  // None: interrupted
 ```
 
 - Una riga di testo per intenzione e una per esito, ciascuna con il proprio CRC32. I byte che non sono testo leggibile sono scritti come `%XX`: il percorso torna identico.
-- L'intenzione arriva al file prima di agire. Su disco fisico (`sync_data`) la si forza sempre per le eliminazioni definitive; per il Cestino alla prima voce e poi al più una volta ogni 250 ms, perché lì l'elemento si può recuperare.
-- Se l'ultima riga è tronca, chi riapre il file va a capo prima di scrivere. Le righe rovinate si contano e si saltano.
-- Oltre il limite restano le voci più nuove, fino a metà del limite, scritte in un file accanto che poi prende il nome del registro. Un'intenzione e il suo esito restano o spariscono insieme.
+- L'intenzione arriva al file prima di agire. Su disco fisico (`sync_data`) la si forza sempre per le eliminazioni definitive e per gli zip (creare l'archivio può durare minuti); per il Cestino alla prima voce e poi al più una volta ogni 250 ms, perché lì l'elemento si può recuperare.
+- Se l'ultima riga è tronca, chi riapre il file va a capo prima di scrivere. Le righe rovinate si contano e si saltano; un `\r` in fondo a una riga si ignora.
+- Un `Journal` per ogni operazione, non uno per tutta la vita dell'applicazione. Prima di ogni riga, se il file al percorso non c'è più o ha una lunghezza diversa da quello aperto, si riapre (o si ricrea) quello al percorso.
+- Il registro è quello del percorso canonico: blocco, `.new` e rinomina stanno lì, anche se si è passati da un collegamento. `.new` prende i permessi del registro prima di essere scritto.
+- Percorso vuoto e numeri di voce esauriti sono un errore.
+- Si presume che su Windows forzare il file nuovo renda duratura la rinomina: da verificare lì.
+- Oltre il limite restano le voci più nuove, fino a metà del limite, più quella in corso (solo l'ultima intenzione), scritte in un file accanto che poi prende il nome del registro. Un'intenzione e il suo esito restano o spariscono insieme. Si guardano solo gli ultimi due limiti di byte; il limite sensato è di almeno qualche centinaio di KB. Se l'accorciamento non riesce il registro resta com'è e si riprova più avanti.
+- Gli esiti si rileggono come `Ending`; il testo del sistema o del controllo (al più 4096 byte) è dentro `Failure::Other` e `Skip::Refused`. Righe oltre 4 MiB non si scrivono né si leggono.
 - Un solo programma alla volta scrive nel registro, con un file di blocco accanto: se è occupato, l'operazione non parte.
 
-- [ ] Formato e lettura: percorsi non Unicode, riga tronca, riga rovinata, byte qualsiasi, voce interrotta
-- [ ] Scrittura: file non scrivibile, blocco, limite, accorciamento interrotto
-- [ ] Operazione completa con registro vero, disco simulato e interruzione a metà
-- [ ] Esempio completo nella documentazione del crate
-- [ ] Test su macOS con `parts-macos.yml`; piano in `docs/plans/archivio/`; descrizione della PR con funzioni, decisioni, punti aperti e garanzie richieste a Windows
-- [ ] Revisione, CI verde, merge
+- [x] Formato e lettura: percorsi non Unicode, riga tronca, riga rovinata, byte qualsiasi, voce interrotta
+- [x] Scrittura: file non scrivibile, blocco, limite, accorciamento interrotto
+- [x] Operazione completa con registro vero, disco simulato e interruzione a metà
+- [x] Esempio completo nella documentazione del crate
+- [x] Test su macOS con `parts-macos.yml`; piano in `docs/plans/archivio/`; descrizione della PR con funzioni, decisioni, punti aperti e garanzie richieste a Windows
+- [x] Revisione, CI verde, merge

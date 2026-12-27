@@ -25,7 +25,7 @@ jobs:
           - name: NTFS, 4 KB clusters
             file-system: NTFS
             cluster: 4096
-            tests: index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes,opened_items_match_the_scans
+            tests: index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans
           - name: NTFS, 64 KB clusters
             file-system: NTFS
             cluster: 65536
@@ -37,11 +37,11 @@ jobs:
           - name: exFAT
             file-system: exFAT
             cluster: 32768
-            tests: exfat_and_refs_use_walk,opened_items_match_the_scans
+            tests: exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans
           - name: ReFS
             file-system: ReFS
             cluster: 4096
-            tests: exfat_and_refs_use_walk,opened_items_match_the_scans
+            tests: exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans
     steps:
       - uses: actions/checkout@v7
 
