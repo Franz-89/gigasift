@@ -134,22 +134,7 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
         name_tag: None,
     };
 
-    let used = u32_at(buf, 0x18)? as usize;
-    let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
-    let mut at = usize::from(u16_at(used, 0x14)?);
-    loop {
-        let kind = u32_at(used, at)?;
-        if kind == END_OF_ATTRIBUTES {
-            break;
-        }
-        let length = u32_at(used, at + 4)? as usize;
-        // The shortest header; it also makes every turn of the loop advance.
-        if length < 0x18 {
-            return Err(RecordError::BadAttribute);
-        }
-        parser.attribute(kind, bytes_at(used, at, length)?)?;
-        at += length;
-    }
+    for_each_attribute(buf, |kind, attribute| parser.attribute(kind, attribute))?;
 
     let mut record = parser.record;
     if record_flags & RECORD_IS_DIRECTORY != 0 {
@@ -176,6 +161,76 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
         }
     }
     Ok(Some(record))
+}
+
+/// The part of a non-resident attribute that one record holds.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AttributeExtent {
+    /// First cluster of the attribute that `runs` describes.
+    pub start_vcn: u64,
+    pub runs: Vec<Run>,
+    /// Bytes of the whole attribute, and how many of them have been written.
+    /// Only the extent that starts at cluster 0 has them.
+    pub real: u64,
+    pub initialized: u64,
+}
+
+/// The extents of the non-resident attribute with this type and name in a record
+/// that [`parse_record`] has accepted. A resident one is an error.
+pub fn attribute_runs(
+    buf: &[u8],
+    type_code: u32,
+    name: &str,
+) -> Result<Vec<AttributeExtent>, RecordError> {
+    let mut extents = Vec::new();
+    for_each_attribute(buf, |kind, attribute| {
+        if kind != type_code {
+            return Ok(());
+        }
+        let name_at = usize::from(u16_at(attribute, 0x0A)?);
+        let units = bytes_at(attribute, name_at, 2 * usize::from(attribute[9]))?;
+        let units = units.as_chunks::<2>().0.iter();
+        if !units
+            .map(|&unit| u16::from_le_bytes(unit))
+            .eq(name.encode_utf16())
+        {
+            return Ok(());
+        }
+        if attribute[8] == 0 || attribute.len() < 0x40 {
+            return Err(RecordError::BadAttribute);
+        }
+        extents.push(AttributeExtent {
+            start_vcn: u64_at(attribute, 0x10)?,
+            runs: decode_runs(run_bytes(attribute)?)?,
+            real: size_at(attribute, 0x30)?,
+            initialized: size_at(attribute, 0x38)?,
+        });
+        Ok(())
+    })?;
+    Ok(extents)
+}
+
+/// Calls `visit` with the type and bytes, header included, of every attribute.
+fn for_each_attribute(
+    buf: &[u8],
+    mut visit: impl FnMut(u32, &[u8]) -> Result<(), RecordError>,
+) -> Result<(), RecordError> {
+    let used = u32_at(buf, 0x18)? as usize;
+    let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
+    let mut at = usize::from(u16_at(used, 0x14)?);
+    loop {
+        let kind = u32_at(used, at)?;
+        if kind == END_OF_ATTRIBUTES {
+            return Ok(());
+        }
+        let length = u32_at(used, at + 4)? as usize;
+        // The shortest header; it also makes every turn of the loop advance.
+        if length < 0x18 {
+            return Err(RecordError::BadAttribute);
+        }
+        visit(kind, bytes_at(used, at, length)?)?;
+        at += length;
+    }
 }
 
 /// Decodes the run list of a non-resident attribute, up to its end marker.
@@ -375,7 +430,7 @@ fn run_bytes(attribute: &[u8]) -> Result<&[u8], RecordError> {
     attribute.get(offset..).ok_or(RecordError::BadAttribute)
 }
 
-fn list_references(mut entries: &[u8]) -> Result<Vec<u64>, RecordError> {
+pub(super) fn list_references(mut entries: &[u8]) -> Result<Vec<u64>, RecordError> {
     // Entries are 0x20 bytes unless the attribute they point to has a name.
     let mut references = Vec::with_capacity(entries.len() / 0x20);
     while !entries.is_empty() {
