@@ -15,11 +15,18 @@ pub(crate) fn open_surveyed(path: &Path, entry: &Entry) -> Result<File, Error> {
         return Err(ErrorKind::Changed(path.to_owned()).into());
     }
     let file = open_for_reading(path).map_err(failure)?;
+    check_same(&file, path, entry)?;
+    Ok(file)
+}
+
+/// Fails if the size or date of the open file is no longer what the survey saw.
+pub(crate) fn check_same(file: &File, path: &Path, entry: &Entry) -> Result<(), Error> {
+    let failure = |e| entry_failure(path, e);
     let metadata = file.metadata().map_err(failure)?;
     if metadata.len() != entry.size() || metadata.modified().map_err(failure)? != entry.modified() {
         return Err(ErrorKind::Changed(path.to_owned()).into());
     }
-    Ok(file)
+    Ok(())
 }
 
 /// On Windows, fails while another program has the file open for writing.

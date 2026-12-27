@@ -4,6 +4,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use unhoard_core::scan::Progress;
+
 use crate::refusal::Refusals;
 
 #[derive(Debug)]
@@ -67,6 +69,14 @@ impl std::error::Error for Error {
             ErrorKind::Io { source, .. } => Some(source),
             _ => None,
         }
+    }
+}
+
+pub(crate) fn check_cancelled(progress: &Progress) -> Result<(), Error> {
+    if progress.is_cancelled() {
+        Err(ErrorKind::Cancelled.into())
+    } else {
+        Ok(())
     }
 }
 

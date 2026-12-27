@@ -1,44 +1,20 @@
 //! Sampling with small limits, so that little data is more than gets read.
 
-use std::fs::{self, Metadata};
-use std::io::{self, Cursor, Write};
-use std::path::Path;
+use std::fs;
+use std::io::{Cursor, Write};
 
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use super::*;
-use crate::platform::{Facts, Platform};
 use crate::survey::survey;
+use crate::testing::Plain;
 
 const SMALL: Limits = Limits {
     samples: 256,
     chunk: 1024,
 };
-
-struct Plain;
-
-impl Platform for Plain {
-    fn facts(&self, _: &Path, _: &Metadata) -> io::Result<Facts> {
-        Ok(Facts {
-            names: 1,
-            link: false,
-            encrypted: false,
-            cloud: false,
-            extra_streams: false,
-            changed: 0,
-        })
-    }
-
-    fn free_space(&self, _: &Path) -> io::Result<u64> {
-        Ok(u64::MAX)
-    }
-
-    fn utc_offset(&self, _: i64) -> i32 {
-        0
-    }
-}
 
 /// Bytes that do not compress, the same on every run.
 fn noise(length: usize, seed: u64) -> Vec<u8> {
