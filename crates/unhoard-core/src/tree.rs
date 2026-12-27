@@ -4,6 +4,7 @@
 
 mod apply;
 
+use std::convert::Infallible;
 use std::iter;
 
 use crate::record::{Flags, Record};
@@ -78,6 +79,8 @@ pub struct TreeBuilder {
     node_limit: usize,
     name_limit: usize,
     skipped: u64,
+    /// The root is there from the start, its own values only with its record.
+    has_root_record: bool,
 }
 
 impl TreeBuilder {
@@ -97,6 +100,7 @@ impl TreeBuilder {
             node_limit: NONE as usize,
             name_limit,
             skipped: 0,
+            has_root_record: false,
         };
         let root = Node {
             file_id: root_file_id,
@@ -119,12 +123,20 @@ impl TreeBuilder {
         builder
     }
 
+    /// The file id of each entry added so far. The root comes first, once its record has been
+    /// added.
+    pub fn file_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        let nodes = self.nodes.iter().skip(usize::from(!self.has_root_record));
+        nodes.map(|node| node.file_id)
+    }
+
     /// Adds every name of a record. A file id may come more than once.
     ///
     /// What the tree cannot hold is counted in [`Tree::skipped`].
     pub fn add(&mut self, record: &Record<'_>) {
         let flags = Flags(record.flags.0 & !(Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0));
         if record.file_id == self.nodes[ROOT as usize].file_id {
+            self.has_root_record = true;
             let root = &mut self.nodes[ROOT as usize];
             root.logical = record.logical;
             root.allocated = record.allocated;
@@ -173,10 +185,21 @@ impl TreeBuilder {
     /// its sizes: the first link if a single record holds them all, or else the
     /// name with the smallest path, so that the order of arrival does not count.
     /// A directory that comes twice keeps its first.
-    pub fn finish(mut self) -> Tree {
+    pub fn finish(self) -> Tree {
+        let Ok(tree) = self.try_finish(|| Ok::<_, Infallible>(()));
+        tree
+    }
+
+    /// Like [`finish`](Self::finish), which can take seconds for millions of
+    /// entries, but asks `go_on` between the steps and stops at its error.
+    pub fn try_finish<E>(mut self, go_on: impl Fn() -> Result<(), E>) -> Result<Tree, E> {
+        go_on()?;
         let by_file_id = self.index_by_file_id();
+        go_on()?;
         let orphaned = self.resolve_parents(&by_file_id);
+        go_on()?;
         let orphaned_cycles = self.cycle_members();
+        go_on()?;
 
         let mut tree = Tree {
             nodes: self.nodes,
@@ -200,13 +223,15 @@ impl TreeBuilder {
         }
         // Once every node has the parent it will keep, as paths decide.
         tree.mark_extra_names(&self.further_links);
+        go_on()?;
         tree.link_children();
         // Before the sums, while every node still holds its own values.
         tree.keep_directory_values();
+        go_on()?;
         tree.sum_totals();
         tree.nodes.shrink_to_fit();
         tree.names.shrink_to_fit();
-        tree
+        Ok(tree)
     }
 
     fn push(&mut self, mut node: Node, name: &[u8], parent_id: u64) {

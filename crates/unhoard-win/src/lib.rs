@@ -2,5 +2,7 @@
 #![cfg(windows)]
 
 pub mod ntfs;
+mod reparse;
+pub mod scanner;
 pub mod volume;
 pub mod walk;

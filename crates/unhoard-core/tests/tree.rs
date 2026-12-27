@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
@@ -129,11 +131,67 @@ fn extra_names_count_once() {
 }
 
 #[test]
+fn building_can_be_stopped_between_any_two_steps() {
+    let builder = || {
+        let mut builder = TreeBuilder::new(ROOT, b"root");
+        let link = Link {
+            parent_id: ROOT,
+            name: b"a.txt",
+        };
+        add(&mut builder, 20, &[link], 10, Flags::default());
+        builder
+    };
+    let steps = Cell::new(0);
+    let tree = builder().try_finish(|| {
+        steps.set(steps.get() + 1);
+        Ok::<_, ()>(())
+    });
+    assert_eq!(tree.unwrap().len(), 2);
+    assert!(steps.get() >= 4);
+
+    for last in 1..=steps.get() {
+        let asked = Cell::new(0);
+        let result = builder().try_finish(|| {
+            asked.set(asked.get() + 1);
+            if asked.get() == last {
+                Err(last)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.err(), Some(last));
+        assert_eq!(asked.get(), last);
+    }
+}
+
+#[test]
 fn a_file_listed_twice_counts_once() {
     let tree = build(&[file(20, ROOT, b"one", 4096), file(20, ROOT, b"two", 4096)]);
     let root = tree.totals(tree.root());
     assert_eq!((root.files, root.allocated), (1, 4096));
     assert_eq!(tree.nodes_of(20).len(), 2);
+}
+
+#[test]
+fn the_builder_knows_what_it_has() {
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    let link = |name| Link {
+        parent_id: ROOT,
+        name,
+    };
+    add(
+        &mut builder,
+        11,
+        &[link(b"a"), link(b"b")],
+        1,
+        Flags::default(),
+    );
+    assert_eq!(builder.file_ids().collect::<Vec<_>>(), [11, 11]);
+    // The root is there from the start, but its record is not. What has no name never is.
+    add(&mut builder, ROOT, &[], 1, Flags::DIRECTORY);
+    add(&mut builder, 12, &[], 1, Flags::default());
+    add(&mut builder, 10, &[link(b"c")], 1, Flags::default());
+    assert_eq!(builder.file_ids().collect::<Vec<_>>(), [ROOT, 11, 11, 10]);
 }
 
 #[test]

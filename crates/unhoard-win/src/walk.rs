@@ -37,12 +37,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetVolumeInformationByHandleW,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::SystemServices::{
-    FILE_SUPPORTS_HARD_LINKS, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_DFS,
-    IO_REPARSE_TAG_DFSR,
-};
+use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_HARD_LINKS;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+use crate::reparse::{is_cloud, is_link};
 use crate::volume::{DriveKind, QuietErrors, Volume};
 
 /// Ids from here up are the scanner's to give. NTFS does not reach them, and a system that does
@@ -51,8 +49,6 @@ const INVENTED_MIN: u64 = 0xFFFF_FFFF_0000_0000;
 /// The tree's id of the scanned folder; entries without one are numbered downwards from here.
 /// The tree keeps the value above it for itself.
 const ROOT_ID: u64 = u64::MAX - 1;
-/// Set in the tags of reparse points that stand for another name, as links do.
-const NAME_SURROGATE: u32 = 0x2000_0000;
 /// One read of a directory, in 8-byte units so that entries are aligned.
 const BUFFER_WORDS: usize = 8 * 1024;
 const MAX_THREADS: usize = 256;
@@ -495,19 +491,14 @@ fn measure(entries: &mut [Entry], ask: impl Fn(&OsStr) -> Option<u64>) -> u64 {
 
 fn flags(attributes: u32, tag: u32) -> Flags {
     let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    let cloud_tag = reparse && tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD;
     let recall = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     [
         (attributes & FILE_ATTRIBUTE_DIRECTORY != 0, Flags::DIRECTORY),
+        (reparse && is_link(tag), Flags::LINK),
         (
-            // Junctions, symbolic links and every other name surrogate, and the referrals
-            // of a distributed file system, which lead to another server.
-            reparse
-                && (tag & NAME_SURROGATE != 0
-                    || matches!(tag, IO_REPARSE_TAG_DFS | IO_REPARSE_TAG_DFSR)),
-            Flags::LINK,
+            reparse && is_cloud(tag) || attributes & recall != 0,
+            Flags::CLOUD,
         ),
-        (cloud_tag || attributes & recall != 0, Flags::CLOUD),
         (
             attributes & FILE_ATTRIBUTE_COMPRESSED != 0,
             Flags::COMPRESSED,
@@ -795,7 +786,7 @@ fn unix_time(file_time: i64) -> i64 {
     (file_time - TO_1970).div_euclid(10_000_000)
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64)
@@ -806,6 +797,7 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SPARSE_FILE,
     };
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 
     use super::*;
 
