@@ -122,9 +122,18 @@ impl Progress {
 
     /// Takes back bytes that were counted and counts what turned out to be there instead.
     pub fn correct_bytes(&self, counted: u64, actual: u64) {
-        // Wrapping, so that one addition also takes away.
-        self.bytes_done
-            .fetch_add(actual.wrapping_sub(counted), Ordering::Relaxed);
+        // The difference alone is applied, so that only the end result can reach a limit.
+        let corrected = |done: u64| {
+            Some(if actual >= counted {
+                done.saturating_add(actual - counted)
+            } else {
+                done.saturating_sub(counted - actual)
+            })
+        };
+        // Cannot fail: the closure always gives a value.
+        let _ = self
+            .bytes_done
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, corrected);
     }
 
     pub fn set_bytes_total(&self, total: u64) {
@@ -163,4 +172,22 @@ pub trait Scanner {
         meta: &mut SnapshotMeta,
         progress: &Progress,
     ) -> Result<Refresh, ScanError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_correction_never_wraps_the_bytes_counted() {
+        let progress = Progress::default();
+        progress.add_bytes(100);
+
+        progress.correct_bytes(200, 50);
+        assert_eq!(progress.bytes_done(), 0);
+
+        progress.correct_bytes(0, u64::MAX);
+        progress.correct_bytes(5, 10);
+        assert_eq!(progress.bytes_done(), u64::MAX);
+    }
 }

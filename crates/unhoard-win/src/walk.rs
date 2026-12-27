@@ -29,12 +29,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileBasicInfo,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdExtdDirectoryInfo, FileIdInfo,
-    FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileAttributeTagInfo,
+    FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdExtdDirectoryInfo,
+    FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_HARD_LINKS;
@@ -165,7 +165,7 @@ impl Scanner for WalkScanner {
             ));
         }
         // Before the tree is linked, which needs memory of its own.
-        drop((ids, pending));
+        drop(pending);
         // A drive unplugged on the way would otherwise look like many closed folders.
         if unreadable > 0 {
             open_root(&opened).map_err(open_error)?;
@@ -179,7 +179,7 @@ impl Scanner for WalkScanner {
             if progress.is_cancelled() {
                 return None;
             }
-            settle(&opened, tree, names, progress)
+            settle(&opened, volume.id, &ids, tree, names, progress)
         })?;
         Ok(ScanOutcome {
             unreadable: unreadable.saturating_add(tree.skipped()),
@@ -359,9 +359,7 @@ impl Walk<'_> {
             }
             first = false;
             let (mut entries, damaged) = parse(bytes(buffer), class);
-            let unmeasured = measure(&mut entries, |name| {
-                Some(ask_file(&join(path, name))?.allocated)
-            });
+            let unmeasured = measure(&mut entries, |name| real_size(&join(path, name)));
             self.add(&entries, path, id, damaged.saturating_add(unmeasured));
         }
         Ok(())
@@ -422,16 +420,10 @@ impl State {
     /// The tree's id for a name, given the file system's id if names can share it. `None`
     /// once every invented id is taken.
     fn id_for(&mut self, shared: Option<[u8; 16]>) -> Option<u64> {
-        if let Some(wide) = shared {
-            let value = u128::from_le_bytes(wide);
-            if let Ok(narrow) = u64::try_from(value)
-                && narrow < INVENTED_MIN
-            {
-                return Some(narrow);
-            }
-            if let Some(&id) = self.ids.get(&wide) {
-                return Some(id);
-            }
+        if let Some(wide) = shared
+            && let Some(id) = known_id(&self.ids, wide)
+        {
+            return Some(id);
         }
         let id = self.next_id;
         if id < INVENTED_MIN {
@@ -443,6 +435,15 @@ impl State {
             self.ids.insert(wide, id);
         }
         Some(id)
+    }
+}
+
+/// The tree's id for an id of the file system, if it has one already: the same number where
+/// that fits.
+fn known_id(ids: &HashMap<[u8; 16], u64>, wide: [u8; 16]) -> Option<u64> {
+    match u64::try_from(u128::from_le_bytes(wide)) {
+        Ok(narrow) if narrow < INVENTED_MIN => Some(narrow),
+        _ => ids.get(&wide).copied(),
     }
 }
 
@@ -476,8 +477,6 @@ struct Entry {
     logical: u64,
     allocated: u64,
     modified: i64,
-    /// When anything about the file last changed, as the system counts it.
-    changed: i64,
 }
 
 impl Entry {
@@ -593,7 +592,6 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
                 logical: size(offset_of!(FILE_FULL_DIR_INFO, EndOfFile)),
                 allocated: size(offset_of!(FILE_FULL_DIR_INFO, AllocationSize)),
                 modified: unix_time(i64_at(rest, offset_of!(FILE_FULL_DIR_INFO, LastWriteTime))),
-                changed: i64_at(rest, offset_of!(FILE_FULL_DIR_INFO, ChangeTime)),
             });
         }
         if next == 0 {
@@ -666,81 +664,35 @@ fn open_directory(path: &OsStr, extra_flags: u32) -> io::Result<File> {
         .open(path)
 }
 
-/// The values of a file whose names disagree, for the first of them. Corrects `progress`, which
-/// has counted what each name listed.
-fn settle(root: &OsStr, tree: &Tree, names: &[(NodeId, Own)], progress: &Progress) -> Option<Own> {
-    let path_of = |node: NodeId| {
+/// The values of a file whose names disagree: its own, asked through the first name that still
+/// leads to it, or else those listed for the name modified last. Corrects `progress`, which has
+/// counted what each name listed.
+fn settle(
+    root: &OsStr,
+    volume: u64,
+    ids: &HashMap<[u8; 16], u64>,
+    tree: &Tree,
+    names: &[(NodeId, Own)],
+    progress: &Progress,
+) -> Option<Own> {
+    let asked = names.iter().find_map(|&(node, _)| {
+        if tree.is_unplaced(node) {
+            return None;
+        }
         let below = tree.path(node).into_iter().skip(1);
-        below.fold(root.to_os_string(), |path, name| {
+        let path = below.fold(root.to_os_string(), |path, name| {
             join(&path, &os_name(name))
-        })
-    };
-    let (first, _) = *names.first()?;
-    let actual = actual_values(
-        || ask_file(&path_of(first)),
-        || {
-            names
-                .iter()
-                .filter_map(|&(node, _)| listed_entry(&path_of(node)))
-                .collect()
-        },
-    )?;
-    let counted = names
-        .iter()
-        .fold(0u64, |sum, (_, own)| sum.saturating_add(own.allocated));
+        });
+        let (id, own) = ask_file(&path, volume)?;
+        (known_id(ids, id) == Some(tree.file_id(node))).then_some(own)
+    });
+    // The last of equals is taken, and so the first in the order of the paths.
+    let listed = || names.iter().rev().map(|&(_, own)| own);
+    let actual = asked.or_else(|| listed().max_by_key(|own| own.modified))?;
+    let counted = listed().fold(0u64, |sum, own| sum.saturating_add(own.allocated));
     let count = names.len() as u64;
     progress.correct_bytes(counted, actual.allocated.saturating_mul(count));
     Some(actual)
-}
-
-/// What the file says, or else its name that changed last.
-fn actual_values(
-    ask: impl FnOnce() -> Option<Own>,
-    list: impl FnOnce() -> Vec<Entry>,
-) -> Option<Own> {
-    ask().or_else(|| {
-        list()
-            .into_iter()
-            // Ties are broken by the values, so that the order of the names does not count.
-            .max_by_key(|entry| {
-                (
-                    entry.changed,
-                    entry.modified,
-                    entry.logical,
-                    entry.allocated,
-                )
-            })
-            .map(|entry| Own {
-                logical: entry.logical,
-                allocated: entry.allocated,
-                modified: entry.modified,
-            })
-    })
-}
-
-/// What the directory that holds `path` lists for it.
-fn listed_entry(path: &OsStr) -> Option<Entry> {
-    let path = Path::new(path);
-    let directory = open_below(path.parent()?.as_os_str()).ok()?;
-    let name = path.file_name()?;
-    let mut buffer = vec![0u64; BUFFER_WORDS];
-    let mut class = Class::Extended;
-    let mut first = true;
-    loop {
-        if let Err(error) = read_entries(&directory, class.of(first), &mut buffer) {
-            let done = error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32);
-            if done || !first || class == Class::Full {
-                return None;
-            }
-            class = Class::Full;
-            continue;
-        }
-        first = false;
-        let (entries, _) = parse(bytes(&buffer), class);
-        if let Some(entry) = entries.into_iter().find(|entry| entry.name == name) {
-            return Some(entry);
-        }
-    }
 }
 
 /// The reverse of `OsStr::as_encoded_bytes`, which is UTF-8 that also takes lone surrogates.
@@ -765,50 +717,68 @@ fn os_name(bytes: &[u8]) -> OsString {
     OsString::from_wide(&units)
 }
 
-/// What a file says about itself, asked without reading it and so without downloading it.
-fn ask_file(path: &OsStr) -> Option<Own> {
-    let file = OpenOptions::new()
+/// The id and values of a file on the given volume, asked without reading it and so without
+/// downloading it. `None` for folders and links too: they are not the file that was listed.
+fn ask_file(path: &OsStr, volume: u64) -> Option<([u8; 16], Own)> {
+    let file = open_attributes(path)?;
+    // SAFETY (here and below): the information class fills the type asked for, which is made
+    // of integers only.
+    let id: FILE_ID_INFO = unsafe { query(&file, FileIdInfo)? };
+    let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { query(&file, FileAttributeTagInfo)? };
+    let what = flags(tag.FileAttributes, tag.ReparseTag);
+    if id.VolumeSerialNumber != volume
+        || what.contains(Flags::DIRECTORY)
+        || what.contains(Flags::LINK)
+    {
+        return None;
+    }
+    let sizes: FILE_STANDARD_INFO = unsafe { query(&file, FileStandardInfo)? };
+    let times: FILE_BASIC_INFO = unsafe { query(&file, FileBasicInfo)? };
+    let own = Own {
+        logical: u64::try_from(sizes.EndOfFile).ok()?,
+        allocated: u64::try_from(sizes.AllocationSize).ok()?,
+        modified: unix_time(times.LastWriteTime),
+    };
+    Some((id.FileId.Identifier, own))
+}
+
+/// The space a file takes, asked the same way.
+fn real_size(path: &OsStr) -> Option<u64> {
+    let file = open_attributes(path)?;
+    // SAFETY: the information class fills this type, which is made of integers only.
+    let sizes: FILE_STANDARD_INFO = unsafe { query(&file, FileStandardInfo)? };
+    u64::try_from(sizes.AllocationSize).ok()
+}
+
+/// Opens what is at `path` itself, and only to ask about it.
+fn open_attributes(path: &OsStr) -> Option<File> {
+    OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
         )
         .open(path)
-        .ok()?;
-    let mut info = MaybeUninit::<FILE_STANDARD_INFO>::zeroed();
+        .ok()
+}
+
+/// One kind of information about an open file.
+///
+/// # Safety
+///
+/// `T` must be what Windows returns for `class`, and valid for any bytes.
+unsafe fn query<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
+    let mut info = MaybeUninit::<T>::zeroed();
     // SAFETY: the handle is open and `info` is writable for the size passed.
     let read = unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
-            FileStandardInfo,
+            class,
             info.as_mut_ptr().cast(),
-            mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            mem::size_of::<T>() as u32,
         )
     };
-    if read == 0 {
-        return None;
-    }
-    // SAFETY: integers and booleans that are zero or were set by the call.
-    let info = unsafe { info.assume_init() };
-    let mut basic = MaybeUninit::<FILE_BASIC_INFO>::zeroed();
-    // SAFETY: the handle is open and `basic` is writable for the size passed.
-    let read = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            basic.as_mut_ptr().cast(),
-            mem::size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    };
-    if read == 0 {
-        return None;
-    }
-    // SAFETY: plain integers that are zero or were set by the call.
-    let basic = unsafe { basic.assume_init() };
-    Some(Own {
-        logical: u64::try_from(info.EndOfFile).ok()?,
-        allocated: u64::try_from(info.AllocationSize).ok()?,
-        modified: unix_time(basic.LastWriteTime),
-    })
+    // SAFETY: zeroed, then filled by the call, and any bytes make a `T`.
+    (read != 0).then(|| unsafe { info.assume_init() })
 }
 
 struct VolumeFacts {
@@ -1115,39 +1085,115 @@ mod tests {
             logical,
             allocated,
             modified: 0,
-            changed: 0,
         }
     }
 
-    #[test]
-    fn a_file_that_cannot_be_asked_is_as_its_latest_name_says() {
-        let listed = |changed, logical| {
-            let mut entry = entry(FILE_ATTRIBUTE_NORMAL, logical, logical);
-            entry.changed = changed;
-            Some(entry)
-        };
-        for names in [
-            [listed(2, 10), listed(3, 20), None],
-            [None, listed(3, 20), listed(2, 30)],
-        ] {
-            let found = actual_values(|| None, || names.into_iter().flatten().collect());
-
-            assert_eq!(found.map(|own| own.logical), Some(20));
+    /// The ids of the scan and the entries `a/f` and `b/f` of one file that grew through its
+    /// second name, and what settling makes of them once `change` has been at the disk.
+    fn settled(change: impl FnOnce(&Path)) -> (u64, u64) {
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path();
+        for name in ["a", "b"] {
+            std::fs::create_dir(root.join(name)).unwrap();
         }
-        assert_eq!(actual_values(|| None, Vec::new), None);
+        std::fs::write(root.join(r"a\f"), [0; 2000]).unwrap();
+        std::fs::hard_link(root.join(r"a\f"), root.join(r"b\f")).unwrap();
+        std::fs::write(root.join(r"b\f"), [0; 5000]).unwrap();
+
+        let directory = open_directory(root.join("a").as_os_str(), 0).unwrap();
+        let mut buffer = vec![0u64; BUFFER_WORDS];
+        read_entries(&directory, Class::Extended.of(true), &mut buffer).unwrap();
+        let id = parse(bytes(&buffer), Class::Extended).0[0].file_id;
+        let id = u64::try_from(u128::from_le_bytes(id.unwrap())).unwrap();
+        let volume = volume_facts(&directory).unwrap().id;
+        drop(directory);
+
+        let mut builder = TreeBuilder::new(ROOT_ID, root.as_os_str().as_encoded_bytes());
+        let mut add = |file_id, parent_id, name: &str, logical, modified, flags| {
+            builder.add(&Record {
+                file_id,
+                links: &[Link {
+                    parent_id,
+                    name: name.as_bytes(),
+                }],
+                logical,
+                allocated: logical,
+                modified,
+                flags,
+            });
+        };
+        add(1, ROOT_ID, "a", 0, 0, Flags::DIRECTORY);
+        add(2, ROOT_ID, "b", 0, 0, Flags::DIRECTORY);
+        add(id, 1, "f", 100, 7, Flags::default());
+        add(id, 2, "f", 300, 8, Flags::default());
+
+        change(root);
+        let progress = Progress::default();
+        let Ok(tree) = builder.try_finish_settling(
+            || Ok::<_, std::convert::Infallible>(()),
+            |tree, names| {
+                settle(
+                    verbatim(root).as_os_str(),
+                    volume,
+                    &HashMap::new(),
+                    tree,
+                    names,
+                    &progress,
+                )
+            },
+        );
+        let totals = tree.totals(tree.root());
+        (totals.logical, totals.files)
+    }
+
+    fn replace(path: &Path) {
+        // Made before the old name goes, so that it cannot get the same record.
+        let new = path.with_extension("new");
+        std::fs::write(&new, [0; 9000]).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(new, path).unwrap();
     }
 
     #[test]
-    fn a_file_that_can_be_asked_is_not_listed_again() {
-        let asked = Own {
-            logical: 1,
-            allocated: 8,
-            modified: 2,
+    fn the_file_is_asked_by_its_first_name() {
+        assert_eq!(settled(|_| ()), (5000, 1));
+    }
+
+    #[test]
+    fn another_file_under_the_name_is_not_taken_for_it() {
+        assert_eq!(settled(|root| replace(&root.join(r"a\f"))), (5000, 1));
+    }
+
+    #[test]
+    fn a_folder_under_the_name_is_not_taken_for_the_file() {
+        let into_folder = |root: &Path| {
+            std::fs::remove_file(root.join(r"a\f")).unwrap();
+            std::fs::create_dir(root.join(r"a\f")).unwrap();
         };
 
-        let found = actual_values(|| Some(asked), || panic!("listed again"));
+        assert_eq!(settled(into_folder), (5000, 1));
+    }
 
-        assert_eq!(found, Some(asked));
+    #[test]
+    fn without_the_file_the_latest_listed_name_counts() {
+        let gone = |root: &Path| {
+            replace(&root.join(r"a\f"));
+            replace(&root.join(r"b\f"));
+        };
+
+        assert_eq!(settled(gone), (300, 1));
+    }
+
+    #[test]
+    fn only_a_file_of_the_same_volume_counts() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let file = folder.path().join("f");
+        std::fs::write(&file, [0; 10]).unwrap();
+        let volume = volume_facts(&open_directory(folder.path().as_os_str(), 0).unwrap()).unwrap();
+
+        assert!(ask_file(file.as_os_str(), volume.id).is_some());
+        assert!(ask_file(file.as_os_str(), volume.id.wrapping_add(1)).is_none());
+        assert!(ask_file(folder.path().as_os_str(), volume.id).is_none());
     }
 
     #[test]

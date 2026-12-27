@@ -3,6 +3,7 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
@@ -10,6 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 use unhoard_core::record::Flags;
@@ -600,6 +602,12 @@ fn resize_through_one_name(folders: &[&str], before: usize, after: usize) {
             fs::hard_link(path(folders[0]), path(directory)).unwrap();
         }
         write(&path(through), after);
+        // Far from the times of the folders, so that it is the newest in each.
+        let later = SystemTime::now() + Duration::from_secs(1000);
+        let file = File::options().write(true).open(path(through)).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        let later = later.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
 
         let progress = Progress::default();
         let outcome = scanner(root).scan(&progress).unwrap();
@@ -617,6 +625,10 @@ fn resize_through_one_name(folders: &[&str], before: usize, after: usize) {
         // The progress counts every name, each as large as the file is.
         let counted = totals.allocated * folders.len() as u64;
         assert_eq!(progress.bytes_done(), counted, "{case}");
+        for directory in folders {
+            let held = tree.totals(child(tree, tree.root(), directory));
+            assert_eq!(held.newest, later, "{case}, in {directory}");
+        }
         assert_eq!(outcome.unreadable, 0, "{case}");
     }
 }
