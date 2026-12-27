@@ -9,14 +9,13 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use unhoard_core::record::Flags;
 use unhoard_core::scan::{FullScanReason, Method, Progress, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::scanner::{NtfsScanner, Target, method_for};
 use unhoard_win::store::{Opened, Store, open_unsaved};
 use unhoard_win::volume::{
     DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, plain_root, survey_volumes,
-    volume_of,
+    used_space, volume_of,
 };
 use unhoard_win::walk::{absolute, peak_memory};
 
@@ -30,7 +29,7 @@ Usage:
 
 Options of scan:
   --json      print the result as JSON
-  --top N     list the N largest entries (default 10)
+  --top N     list the N largest entries, files and folders (default 10)
   --full      scan from the start, ignoring a saved scan
   --no-save   do not save the scan
 ";
@@ -79,6 +78,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     let command = match parse(args) {
         Ok(command) => command,
         Err(complaint) => {
+            let complaint = printable(&complaint);
             // Nothing is left to report to if standard error is gone.
             let _ = write!(io::stderr(), "unhoard: {complaint}\n\n{USAGE}");
             return ExitCode::from(2);
@@ -91,6 +91,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(Failure::Output(error)) => {
+            let error = printable(&error.to_string());
             let _ = writeln!(io::stderr(), "unhoard: cannot write the output: {error}");
             ExitCode::FAILURE
         }
@@ -105,6 +106,8 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         }
         Err(Failure::Scan(target, error)) => {
             let target = printable(&target.to_string_lossy());
+            // The reason can name the path again.
+            let error = printable(&error.to_string());
             let _ = writeln!(io::stderr(), "unhoard: cannot scan {target}: {error}");
             ExitCode::FAILURE
         }
@@ -282,6 +285,7 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
     };
     // Told before the long way begins, not after it.
     let on_fallback = |reason: &ScanError| {
+        let reason = printable(&reason.to_string());
         let _ = writeln!(
             io::stderr(),
             "The file index of the volume cannot be used ({reason}): using the slower folder scan"
@@ -299,7 +303,7 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
     let mut report = Report {
         opened,
         args,
-        volume_used: whole.map(|volume| volume.total.saturating_sub(volume.free)),
+        volume_used: whole.map(used_space),
         scan_seconds: scanning.elapsed().as_secs_f64(),
         started,
     };
@@ -380,15 +384,16 @@ fn same_folder(path: &Path, root: &str) -> bool {
 }
 
 /// The entries below the root that take the most space, the largest first.
-fn largest(tree: &Tree, count: usize, wanted: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
+fn largest(tree: &Tree, count: usize) -> Vec<NodeId> {
     if count == 0 {
         return Vec::new();
     }
-    // The smallest of those kept is on top. Every parent has a lower id than its entries, so
-    // it comes first among equals.
+    // The smallest of those kept is on top. Equals are taken by id, which only keeps the order
+    // stable: an entry can have a lower id than its folder.
     let mut kept = BinaryHeap::new();
-    for id in (0..tree.len() as u32).map(NodeId) {
-        if id == tree.root() || !wanted(id) {
+    // After changes some ids name nothing, and live ones can be above the number of entries.
+    for id in (0..tree.id_limit() as u32).map(NodeId) {
+        if id == tree.root() || !tree.contains(id) {
             continue;
         }
         kept.push((Reverse(tree.totals(id).allocated), id.0));
@@ -413,6 +418,12 @@ fn full_path(tree: &Tree, id: NodeId) -> String {
     String::from_utf8_lossy(&path).into_owned()
 }
 
+/// The space in use that no entry accounts for; negative if the entries add up to more than
+/// the volume uses.
+fn unattributed(used: u64, allocated: u64) -> i128 {
+    i128::from(used) - i128::from(allocated)
+}
+
 fn reason_name(reason: FullScanReason) -> &'static str {
     match reason {
         FullScanReason::NoSnapshot => "no_snapshot",
@@ -428,7 +439,7 @@ fn reason_name(reason: FullScanReason) -> &'static str {
 fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
     let tree = &report.opened.outcome.tree;
     let totals = tree.totals(tree.root());
-    let top: Vec<Value> = largest(tree, report.args.top, |_| true)
+    let top: Vec<Value> = largest(tree, report.args.top)
         .into_iter()
         .map(|id| json!({ "path": full_path(tree, id), "allocated": tree.totals(id).allocated }))
         .collect();
@@ -446,9 +457,10 @@ fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         "allocated": totals.allocated,
         "volume_used": report.volume_used,
         // Signed: a tree that counts more than the volume uses must show.
-        "unattributed": report
-            .volume_used
-            .map(|used| (used as i64).saturating_sub(totals.allocated as i64)),
+        "unattributed": report.volume_used.map(|used| {
+            let rest = unattributed(used, totals.allocated);
+            rest.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+        }),
         "unreadable": report.opened.outcome.unreadable,
         "entries": tree.len(),
         "tree_bytes": tree.heap_bytes(),
@@ -492,16 +504,22 @@ fn write_report_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
     }
     if let Some(used) = report.volume_used {
         line("Volume used", size(used))?;
-        line("Unattributed", size(used.saturating_sub(totals.allocated)))?;
+        let rest = unattributed(used, totals.allocated);
+        // Cannot be above what either of the two numbers can be.
+        let bytes = size(u64::try_from(rest.unsigned_abs()).unwrap_or(u64::MAX));
+        let text = if rest < 0 {
+            format!("-{bytes} (more counted than the volume uses)")
+        } else {
+            bytes
+        };
+        line("Unattributed", text)?;
     }
 
-    let folders = largest(tree, report.args.top, |id| {
-        tree.flags(id).contains(Flags::DIRECTORY)
-    });
-    if !folders.is_empty() {
-        writeln!(out, "\nLargest folders:")?;
+    let entries = largest(tree, report.args.top);
+    if !entries.is_empty() {
+        writeln!(out, "\nLargest entries:")?;
     }
-    for id in folders {
+    for id in entries {
         let allocated = size(tree.totals(id).allocated);
         writeln!(out, "{allocated:>12}  {}", printable(&full_path(tree, id)))?;
     }
@@ -621,7 +639,8 @@ fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use unhoard_core::record::{Link, Record};
+    use unhoard_core::change::Change;
+    use unhoard_core::record::{Flags, Link, Record};
     use unhoard_core::scan::ScanOutcome;
     use unhoard_core::snapshot::SnapshotMeta;
     use unhoard_core::tree::TreeBuilder;
@@ -740,7 +759,7 @@ mod tests {
                     json!({ "load": 0.25, "refresh": 0.5, "scan": null })
                 );
             } else {
-                assert!(text.contains("Largest folders") || text.contains("Method"));
+                assert!(text.contains("Largest entries"));
             }
         }
     }
@@ -815,24 +834,112 @@ mod tests {
         }
     }
 
+    /// A folder `d` with a file `b` in it, and a file `a`, of the sizes given.
+    fn tree_of(a: u64, b: u64) -> Tree {
+        let mut builder = TreeBuilder::new(5, b"T:\\");
+        for (file_id, parent_id, name, allocated, flags) in [
+            (10, 5, "a", a, Flags::default()),
+            (20, 5, "d", 0, Flags::DIRECTORY),
+            (21, 20, "b", b, Flags::default()),
+        ] {
+            builder.add(&Record {
+                file_id,
+                links: &[Link {
+                    parent_id,
+                    name: name.as_bytes(),
+                }],
+                logical: allocated,
+                allocated,
+                modified: 0,
+                flags,
+            });
+        }
+        builder.finish()
+    }
+
+    fn written(tree: Tree, used: Option<u64>, json: bool) -> String {
+        let args = ScanArgs {
+            json,
+            top: 10,
+            ..bench_args(Path::new("unused"))
+        };
+        let mut opened = opened(None);
+        opened.outcome.tree = tree;
+        let report = Report {
+            opened,
+            args: &args,
+            volume_used: used,
+            scan_seconds: 0.75,
+            started: Instant::now(),
+        };
+        let mut out = Vec::new();
+        if json {
+            write_report_json(&report, &mut out).unwrap();
+        } else {
+            write_report_text(&report, &mut out).unwrap();
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_largest_entries_are_those_of_a_tree_that_has_changed() {
+        let mut tree = tree_of(100, 50);
+        // Leaves a free slot below the ids of the entries that stay.
+        tree.apply(&[Change::Remove { file_id: 10 }]);
+
+        let listed: Vec<_> = largest(&tree, 10)
+            .into_iter()
+            .map(|id| full_path(&tree, id))
+            .collect();
+
+        assert_eq!(listed, [r"T:\d", r"T:\d\b"]);
+    }
+
+    #[test]
+    fn text_and_json_list_the_same_files_and_folders() {
+        let report: Value = serde_json::from_str(&written(tree_of(8192, 100), None, true)).unwrap();
+        let text = written(tree_of(8192, 100), None, false);
+
+        let in_json: Vec<_> = report["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        let (_, list) = text.split_once("\nLargest entries:\n").unwrap();
+        let in_text: Vec<_> = list
+            .lines()
+            .map(|line| line.trim_start().split_once("  ").unwrap().1)
+            .collect();
+        assert_eq!(in_json, [r"T:\a", r"T:\d", r"T:\d\b"]);
+        assert_eq!(in_text, in_json);
+    }
+
     #[test]
     fn unattributed_space_keeps_its_sign() {
-        for (used, unattributed) in [(10_000, 5_904), (1_000, -3_096)] {
-            let args = bench_args(Path::new("unused"));
-            // The one file of the tree takes 4096 bytes.
-            let report = Report {
-                opened: opened(None),
-                args: &args,
-                volume_used: Some(used),
-                scan_seconds: 0.75,
-                started: Instant::now(),
-            };
-            let mut out = Vec::new();
+        for (used, allocated, in_json, in_text) in [
+            (10_000, 4096, 5_904, "5.8 KiB"),
+            (
+                1_000,
+                4096,
+                -3_096,
+                "-3.0 KiB (more counted than the volume uses)",
+            ),
+            // Totals that have stopped at their limit do not turn into an excess of space.
+            (
+                100,
+                u64::MAX,
+                i64::MIN,
+                "-16.0 EiB (more counted than the volume uses)",
+            ),
+        ] {
+            let report = written(tree_of(allocated, 0), Some(used), true);
+            let text = written(tree_of(allocated, 0), Some(used), false);
 
-            write_report_json(&report, &mut out).unwrap();
-
-            let written: Value = serde_json::from_slice(&out).unwrap();
-            assert_eq!(written["unattributed"], unattributed);
+            let report: Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(report["unattributed"], in_json);
+            let line = text.lines().find_map(|l| l.strip_prefix("Unattributed"));
+            assert_eq!(line.map(str::trim), Some(in_text), "{text}");
         }
     }
 

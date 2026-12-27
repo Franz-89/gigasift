@@ -113,11 +113,11 @@ pub struct Progress {
 // Relaxed throughout: each value stands alone and publishes no other data.
 impl Progress {
     pub fn add_items(&self, count: u64) {
-        self.items.fetch_add(count, Ordering::Relaxed);
+        add(&self.items, count);
     }
 
     pub fn add_bytes(&self, count: u64) {
-        self.bytes_done.fetch_add(count, Ordering::Relaxed);
+        add(&self.bytes_done, count);
     }
 
     /// Takes back bytes that were counted and counts what turned out to be there instead.
@@ -162,6 +162,14 @@ impl Progress {
     }
 }
 
+/// Stops at `u64::MAX`: what is counted comes from the disk, and a count must not start over.
+fn add(counter: &AtomicU64, count: u64) {
+    // Cannot fail: the closure always gives a value.
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |done| {
+        Some(done.saturating_add(count))
+    });
+}
+
 pub trait Scanner {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError>;
 
@@ -177,6 +185,20 @@ pub trait Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counting_stops_at_the_limit() {
+        let progress = Progress::default();
+        for count in [u64::MAX, 5] {
+            progress.add_items(count);
+            progress.add_bytes(count);
+        }
+
+        assert_eq!(
+            (progress.items(), progress.bytes_done()),
+            (u64::MAX, u64::MAX)
+        );
+    }
 
     #[test]
     fn a_correction_never_wraps_the_bytes_counted() {
