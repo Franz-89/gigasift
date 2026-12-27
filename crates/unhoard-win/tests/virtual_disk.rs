@@ -79,6 +79,7 @@ fn write(path: &Path, size: usize) {
 
 fn run(program: &str, args: &[&str], path: &Path) {
     let output = Command::new(program).args(args).arg(path).output().unwrap();
+    println!("{}", String::from_utf8_lossy(&output.stdout));
     assert!(
         output.status.success(),
         "{program} {args:?} {}: {}",
@@ -806,9 +807,9 @@ fn standard_user_falls_back_to_walk() {
     set_permissions(&volume_device(&root, WRITE_DAC), &mut of_system);
 
     let restricted = StandardUser::new();
-    for path in [r"\\.\C:", r"\\.\PhysicalDrive0"] {
-        println!("{path}: {:?}", File::open(path).map(drop));
-    }
+    run("cmd", &["/c", "icacls"], &root);
+    let listing = fs::read_dir(&root).map(drop);
+    println!("root listed: {listing:?}");
     let device = format!(r"\\.\{}", &root.to_str().unwrap()[..2]);
     let refused = File::open(device).map(drop).map_err(|error| error.kind());
     let outcome = NtfsScanner::new(&volume).scan(&Progress::default());
