@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 version = "0.1.0"
 
 [workspace.dependencies]
+crc32fast = "1"
 unhoard-core = { path = "crates/unhoard-core" }
 windows-sys = "0.101"
 

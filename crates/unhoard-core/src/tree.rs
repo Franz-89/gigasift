@@ -8,6 +8,8 @@ use std::iter;
 
 use crate::record::{Flags, Record};
 
+pub(crate) mod stored;
+
 const NONE: u32 = u32::MAX;
 const ROOT: u32 = 0;
 /// Longest name a node's 32-bit length can describe.
@@ -136,6 +138,10 @@ impl TreeBuilder {
         let is_directory = flags.contains(Flags::DIRECTORY);
         let mut first = true;
         for link in record.links {
+            if !stored::is_component(link.name) {
+                self.skipped += 1;
+                continue;
+            }
             let node = Node {
                 file_id: record.file_id,
                 logical: record.logical,
@@ -343,6 +349,11 @@ impl Tree {
     }
 
     /// Name of every component, the root first.
+    ///
+    /// The names are bytes from the disk or from a saved scan. Before acting on
+    /// a path, platform code must refuse a component below the root that its
+    /// system would read as more than one name, such as one with `\` on
+    /// Windows: a saved scan keeps it, because it is a legal name elsewhere.
     pub fn path(&self, id: NodeId) -> Vec<&[u8]> {
         let mut path: Vec<&[u8]> = iter::successors(Some(id), |&n| self.parent(n))
             .map(|n| self.name(n))
@@ -379,7 +390,8 @@ impl Tree {
         Some(self.adopted[found].1)
     }
 
-    /// Names that did not fit the tree (a root name is kept, cut short) and
+    /// Names that did not fit the tree (a root name is kept, cut short) or are
+    /// not one path component (empty, `.`, `..`, or with NUL or `/`), and
     /// records that came without any. The totals miss what was left out.
     ///
     /// The counter only grows: it tells that something was left out, not how
@@ -549,18 +561,22 @@ impl Tree {
             next += 1;
         }
         for &NodeId(i) in order.iter().skip(1).rev() {
-            let child = &self.nodes[i as usize];
-            let (logical, allocated, newest) = (child.logical, child.allocated, child.newest);
-            let (files, dirs) = (child.files, child.dirs);
-            let parent = child.parent as usize;
-            let parent = &mut self.nodes[parent];
-            // Sizes come from the disk and are not trusted to add up.
-            parent.logical = parent.logical.saturating_add(logical);
-            parent.allocated = parent.allocated.saturating_add(allocated);
-            parent.files = parent.files.saturating_add(files);
-            parent.dirs = parent.dirs.saturating_add(dirs);
-            parent.newest = parent.newest.max(newest);
+            self.add_to_parent(i as usize);
         }
+    }
+
+    fn add_to_parent(&mut self, i: usize) {
+        let child = &self.nodes[i];
+        let (logical, allocated, newest) = (child.logical, child.allocated, child.newest);
+        let (files, dirs) = (child.files, child.dirs);
+        let parent = child.parent as usize;
+        let parent = &mut self.nodes[parent];
+        // Sizes come from the disk and are not trusted to add up.
+        parent.logical = parent.logical.saturating_add(logical);
+        parent.allocated = parent.allocated.saturating_add(allocated);
+        parent.files = parent.files.saturating_add(files);
+        parent.dirs = parent.dirs.saturating_add(dirs);
+        parent.newest = parent.newest.max(newest);
     }
 }
 
