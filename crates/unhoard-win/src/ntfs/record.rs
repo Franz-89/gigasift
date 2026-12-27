@@ -11,6 +11,7 @@ use unhoard_core::record::Flags;
 /// sector and record sizes are.
 const BLOCK: usize = 512;
 const END_OF_ATTRIBUTES: u32 = u32::MAX;
+const SMALLEST_CLUSTER: u64 = 512;
 
 const STANDARD_INFORMATION: u32 = 0x10;
 const ATTRIBUTE_LIST: u32 = 0x20;
@@ -236,7 +237,7 @@ pub fn attribute_runs(
             return Err(RecordError::BadAttribute);
         }
         let start_vcn = u64_at(attribute, 0x10)?;
-        check_runs(parts.body, start_vcn, u64_at(attribute, 0x18)?)?;
+        check_runs(parts.body, attribute)?;
         let (real, initialized) = if start_vcn == 0 {
             (size_at(attribute, 0x30)?, size_at(attribute, 0x38)?)
         } else {
@@ -277,46 +278,52 @@ impl<'a> Runs<'a> {
     }
 
     fn decode(&mut self) -> Result<Option<Run>, RecordError> {
-        let (&header, tail) = self.rest.split_first().ok_or(RecordError::BadAttribute)?;
-        if header == 0 {
-            return Ok(None);
-        }
-        let length_size = usize::from(header & 0x0F);
-        let offset_size = usize::from(header >> 4);
-        if !(1..=8).contains(&length_size) || offset_size > 8 {
-            return Err(RecordError::BadAttribute);
-        }
-        let (length, tail) = tail
-            .split_at_checked(length_size)
-            .ok_or(RecordError::BadAttribute)?;
-        let (offset, tail) = tail
-            .split_at_checked(offset_size)
-            .ok_or(RecordError::BadAttribute)?;
-        self.rest = tail;
-
-        // Lengths and cluster numbers are signed on disk, so none passes i64.
-        let length = signed(length);
-        if length <= 0 {
-            return Err(RecordError::BadAttribute);
-        }
-        self.covered = self
-            .covered
-            .checked_add(length)
-            .ok_or(RecordError::BadAttribute)?;
-        let lcn = if offset_size == 0 {
-            None
-        } else {
-            self.previous = self
-                .previous
-                .checked_add(signed(offset))
-                .filter(|&lcn| lcn >= 0 && lcn.checked_add(length).is_some())
+        loop {
+            let (&header, tail) = self.rest.split_first().ok_or(RecordError::BadAttribute)?;
+            if header == 0 {
+                return Ok(None);
+            }
+            let length_size = usize::from(header & 0x0F);
+            let offset_size = usize::from(header >> 4);
+            if !(1..=8).contains(&length_size) || offset_size > 8 {
+                return Err(RecordError::BadAttribute);
+            }
+            let (length, tail) = tail
+                .split_at_checked(length_size)
                 .ok_or(RecordError::BadAttribute)?;
-            Some(self.previous.unsigned_abs())
-        };
-        Ok(Some(Run {
-            lcn,
-            clusters: length.unsigned_abs(),
-        }))
+            let (offset, tail) = tail
+                .split_at_checked(offset_size)
+                .ok_or(RecordError::BadAttribute)?;
+            self.rest = tail;
+
+            // Lengths and cluster numbers are signed on disk, so none passes i64.
+            let length = signed(length);
+            // Windows accepts an empty hole; it stands for nothing.
+            if length == 0 && offset_size == 0 {
+                continue;
+            }
+            if length <= 0 {
+                return Err(RecordError::BadAttribute);
+            }
+            self.covered = self
+                .covered
+                .checked_add(length)
+                .ok_or(RecordError::BadAttribute)?;
+            let lcn = if offset_size == 0 {
+                None
+            } else {
+                self.previous = self
+                    .previous
+                    .checked_add(signed(offset))
+                    .filter(|&lcn| lcn >= 0 && lcn.checked_add(length).is_some())
+                    .ok_or(RecordError::BadAttribute)?;
+                Some(self.previous.unsigned_abs())
+            };
+            return Ok(Some(Run {
+                lcn,
+                clusters: length.unsigned_abs(),
+            }));
+        }
     }
 }
 
@@ -417,24 +424,28 @@ fn repeats(
     Ok(false)
 }
 
-/// Walks a run list: it must end inside the attribute and cover exactly the
-/// clusters from `first` to `last`.
-fn check_runs(bytes: &[u8], first: u64, last: u64) -> Result<(), RecordError> {
+/// Walks the run list of a non-resident attribute: it must end inside the
+/// attribute and cover exactly the clusters that its header states.
+fn check_runs(bytes: &[u8], attribute: &[u8]) -> Result<(), RecordError> {
+    let first = u64_at(attribute, 0x10)?;
+    let last = u64_at(attribute, 0x18)?;
     let mut runs = Runs::new(bytes);
     for run in &mut runs {
         run?;
     }
     let covered = runs.covered.unsigned_abs();
-    // An empty attribute has the cluster before the first as its last one; a
-    // last cluster of zero can also mean that none is stated.
-    let stated = last.wrapping_add(1).wrapping_sub(first);
-    let unstated = first == 0 && last == 0 && covered == 0;
-    if covered != stated && !unstated {
-        return Err(RecordError::BadAttribute);
-    }
+    // In the first part, a last cluster of zero can mean that none is stated.
+    // The runs must still fit in the allocated size, and as the record does not
+    // tell the cluster size, the smallest one of NTFS gives the loosest count.
+    let fits = if first == 0 && last == 0 {
+        covered <= size_at(attribute, 0x28)? / SMALLEST_CLUSTER
+    } else {
+        // An empty attribute has the cluster before the first as its last one.
+        covered == last.wrapping_add(1).wrapping_sub(first)
+    };
     // The virtual cluster numbers are signed too.
     match first.checked_add(covered) {
-        Some(end) if i64::try_from(end).is_ok() => Ok(()),
+        Some(end) if fits && i64::try_from(end).is_ok() => Ok(()),
         _ => Err(RecordError::BadAttribute),
     }
 }
@@ -518,7 +529,7 @@ impl Parser {
             return Err(RecordError::BadAttribute);
         }
         let first = u64_at(attribute, 0x10)?;
-        check_runs(parts.body, first, u64_at(attribute, 0x18)?)?;
+        check_runs(parts.body, attribute)?;
         // A later part of an attribute: the sizes are in the first one.
         if first != 0 {
             return Ok(());

@@ -662,6 +662,53 @@ fn negative_run_offsets_decode() {
 }
 
 #[test]
+fn a_last_cluster_of_zero_in_the_first_part_states_nothing() {
+    let mut data = NonResident::plain(2, 5000);
+    data.last_vcn = 0;
+    data.runs = vec![0x11, 0x02, 0x64, 0x00];
+    let record = parse(file().non_resident(DATA, "", data).build(), 40);
+    assert_eq!((record.logical, record.allocated), (5000, 8192));
+}
+
+#[test]
+fn runs_without_a_stated_end_fit_in_the_allocated_size() {
+    let list = |runs: &[u8]| {
+        let mut list = NonResident::plain(1, 100);
+        list.last_vcn = 0;
+        list.runs = runs.to_vec();
+        file().non_resident(ATTRIBUTE_LIST, "", list).build()
+    };
+    // 4096 bytes are at most 8 clusters, of 512 bytes each.
+    for clusters in [2, 8] {
+        let record = parse(list(&[0x11, clusters, 0x64, 0x00]), 40);
+        assert_eq!(record.allocated, 4096, "{clusters}");
+    }
+    assert_refused(list(&[0x11, 9, 0x64, 0x00]), "one too many");
+    assert_refused(list(&[0x14, 0, 0, 0, 1, 0x64, 0x00]), "16 million");
+    // Holes take up the span too.
+    assert_refused(list(&[0x01, 8, 0x11, 1, 0x64, 0x00]), "after a hole");
+}
+
+#[test]
+fn zero_length_holes_are_skipped() {
+    let bytes = [0x01, 0x00, 0x11, 0x02, 0x64, 0x00];
+    assert_eq!(
+        decode_runs(&bytes),
+        Ok(vec![Run {
+            lcn: Some(100),
+            clusters: 2
+        }])
+    );
+
+    let mut data = NonResident::plain(2, 5000);
+    data.flags = SPARSE;
+    data.compressed = 8192;
+    data.runs = bytes.to_vec();
+    let record = parse(file().non_resident(DATA, "", data).build(), 40);
+    assert_eq!((record.logical, record.allocated), (5000, 8192));
+}
+
+#[test]
 fn broken_runs_are_errors() {
     let cases: [&[u8]; 10] = [
         // No end marker.
