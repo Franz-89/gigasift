@@ -201,10 +201,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "unhoard-archive"
+version = "0.1.0"
+
+[[package]]
 name = "unhoard-core"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+]
+
+[[package]]
+name = "unhoard-dupes"
+version = "0.1.0"
+dependencies = [
+ "unhoard-core",
 ]
 
 [[package]]

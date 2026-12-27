@@ -1,0 +1,36 @@
+# Run by hand once a part is complete: gh workflow run parts-macos.yml --ref <branch> -f package=<crate>
+name: Part on macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Crate to test
+        required: true
+        type: choice
+        options:
+          - unhoard-dupes
+          - unhoard-archive
+          - unhoard-rules
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ inputs.package }} tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Tests
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: cargo nextest run -p "$PACKAGE"

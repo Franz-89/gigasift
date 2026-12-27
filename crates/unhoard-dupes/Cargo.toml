@@ -1,0 +1,13 @@
+[package]
+name = "unhoard-dupes"
+description = "Duplicate file search of the Unhoard disk space analyzer"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+unhoard-core.workspace = true
+
+[lints]
+workspace = true

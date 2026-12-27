@@ -1,0 +1,10 @@
+[package]
+name = "unhoard-archive"
+description = "Verified zip archives of the Unhoard disk space analyzer"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
