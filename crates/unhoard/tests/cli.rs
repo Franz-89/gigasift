@@ -207,7 +207,9 @@ fn scan_folder_prints_totals_and_largest_folders() {
     assert_eq!(value("Size on disk"), "1.0 MiB");
     let largest = text.lines().find(|line| line.ends_with("\\big")).unwrap();
     assert!(largest.contains("1.0 MiB"), "{largest}");
-    assert!(!text.contains("data"), "{text}");
+    // Files are listed with the folders.
+    assert!(text.contains("Largest entries:"), "{text}");
+    assert!(text.contains("\\big\\data"), "{text}");
 }
 
 #[test]
@@ -249,6 +251,41 @@ fn scan_wrong_usage_exits_with_2() {
     assert_usage_error(&["scan", "a", "--top"], "--top needs a number");
     assert_usage_error(&["scan", "a", "--top", "many"], "--top needs a number");
     assert_usage_error(&["scan", "--jsno"], "unexpected argument '--jsno'");
+}
+
+#[test]
+fn help_says_what_top_lists() {
+    let text = String::from_utf8(unhoard(&["--help"]).stdout).unwrap();
+
+    assert!(
+        text.contains("list the N largest entries, files and folders"),
+        "{text}"
+    );
+}
+
+#[test]
+fn arguments_reach_the_terminal_without_control_characters() {
+    for args in [&["a\u{1b}b"][..], &["scan", "x", "a\u{1b}b"]] {
+        let text = String::from_utf8(unhoard(args).stderr).unwrap();
+
+        assert!(text.contains("'a?b'"), "{args:?}: {text:?}");
+        assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
+    }
+}
+
+#[test]
+fn the_reason_a_scan_failed_is_printed_without_control_characters() {
+    let folder = tempfile::TempDir::new().unwrap();
+    // NTFS takes the C1 controls in names; a file is not a folder to scan.
+    let file = folder.path().join("a\u{9b}b");
+    std::fs::write(&file, b"1").unwrap();
+
+    let output = unhoard(&["scan", file.to_str().unwrap()]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("a?b is not a folder"), "{text:?}");
+    assert!(!text.contains('\u{9b}'), "{text:?}");
 }
 
 #[test]

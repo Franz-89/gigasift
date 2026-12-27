@@ -26,10 +26,11 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, FindFirstVolumeW, FindNextVolumeW,
-    FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    GetVolumePathNamesForVolumeNameW, QueryDosDeviceW,
+    DISK_SPACE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, FindFirstVolumeW,
+    FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDiskSpaceInformationW, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, GetVolumePathNamesForVolumeNameW,
+    QueryDosDeviceW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
@@ -387,18 +388,53 @@ pub(crate) fn volume_name(root: &str) -> io::Result<String> {
 }
 
 /// Whether the root is that of a drive which only stands for a folder, as `subst` makes them.
-pub(crate) fn is_substituted(root: &str) -> bool {
+pub fn is_substituted(root: &str) -> bool {
     let drive: Vec<u16> = root
         .trim_end_matches('\\')
         .encode_utf16()
         .chain([0])
         .collect();
-    let mut target = [0u16; 512];
-    // SAFETY: `drive` is null-terminated and `target` is writable for the length passed.
-    let length =
-        unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    leads_to_a_path(|target| {
+        // SAFETY: `drive` is null-terminated and `target` is writable for the length passed.
+        unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) }
+    })
+}
+
+/// Whether `ask`, which fills in what a drive letter stands for as `QueryDosDeviceW` does,
+/// names a path.
+fn leads_to_a_path(ask: impl FnOnce(&mut [u16]) -> u32) -> bool {
+    // The longest a path can be: the call gives nothing into a buffer that is too small.
+    let mut target = vec![0u16; 32 * 1024];
     // A volume leads to a device, a substituted drive to another path.
-    length != 0 && text(&target).starts_with(r"\??\")
+    ask(&mut target) != 0 && text(&target).starts_with(r"\??\")
+}
+
+/// The bytes in use on the whole volume. [`Volume::total`] and [`Volume::free`] are what this
+/// user sees, which under a quota is only their share; they are what is left to go by where the
+/// system cannot tell more.
+pub fn used_space(volume: &Volume) -> u64 {
+    let _quiet = QuietErrors::new();
+    let root = extended(Path::new(&volume.root));
+    let mut space = MaybeUninit::<DISK_SPACE_INFORMATION>::zeroed();
+    // SAFETY: `root` is null-terminated and `space` is writable for the structure expected.
+    let status = unsafe { GetDiskSpaceInformationW(root.as_ptr(), space.as_mut_ptr()) };
+    // SAFETY: plain integers, zeroed before the call.
+    let space = unsafe { space.assume_init() };
+    (status >= 0)
+        .then(|| used_bytes(&space))
+        .flatten()
+        .unwrap_or_else(|| volume.total.saturating_sub(volume.free))
+}
+
+/// `None` for figures that do not add up.
+fn used_bytes(space: &DISK_SPACE_INFORMATION) -> Option<u64> {
+    let unit = u64::from(space.SectorsPerAllocationUnit) * u64::from(space.BytesPerSector);
+    space
+        .ActualTotalAllocationUnits
+        .checked_sub(space.ActualAvailableAllocationUnits)?
+        .checked_sub(space.ActualPoolUnavailableAllocationUnits)?
+        .checked_mul(unit)
+        .filter(|_| unit > 0)
 }
 
 fn drive_roots() -> Vec<String> {
@@ -700,6 +736,48 @@ mod tests {
             run
         });
         (release, runs, ask)
+    }
+
+    #[test]
+    fn a_substituted_drive_is_told_however_long_its_folder_is() {
+        // As the system answers: nothing, if the buffer is too small for the target.
+        let answer = |target: String| {
+            move |buffer: &mut [u16]| {
+                let wide: Vec<u16> = target.encode_utf16().chain([0, 0]).collect();
+                let Some(room) = buffer.get_mut(..wide.len()) else {
+                    return 0;
+                };
+                room.copy_from_slice(&wide);
+                wide.len() as u32
+            }
+        };
+        let long = "a".repeat(600);
+
+        assert!(leads_to_a_path(answer(format!(r"\??\C:\{long}"))));
+        assert!(leads_to_a_path(answer(r"\??\C:\a".to_string())));
+        assert!(!leads_to_a_path(answer(
+            r"\Device\HarddiskVolume3".to_string()
+        )));
+    }
+
+    #[test]
+    fn used_space_is_that_of_the_volume_and_not_of_the_user() {
+        // SAFETY: plain integers.
+        let mut space: DISK_SPACE_INFORMATION = unsafe { mem::zeroed() };
+        space.SectorsPerAllocationUnit = 8;
+        space.BytesPerSector = 512;
+        space.ActualTotalAllocationUnits = 1000;
+        space.ActualAvailableAllocationUnits = 300;
+        // A quota leaves this user less of both.
+        space.CallerTotalAllocationUnits = 100;
+        space.CallerAvailableAllocationUnits = 40;
+
+        assert_eq!(used_bytes(&space), Some(700 * 4096));
+        // Space the pool behind the volume cannot give is not in use.
+        space.ActualPoolUnavailableAllocationUnits = 50;
+        assert_eq!(used_bytes(&space), Some(650 * 4096));
+        space.ActualAvailableAllocationUnits = 1001;
+        assert_eq!(used_bytes(&space), None);
     }
 
     #[test]
