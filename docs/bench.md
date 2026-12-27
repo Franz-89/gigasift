@@ -18,6 +18,9 @@ Without administrator rights it stops with exit code 2.
 
 For numbers worth keeping, close other programs and do not use the PC while it runs.
 
+The command builds and runs the code of the checkout as administrator: run it only from a folder
+that other users of the PC cannot change.
+
 ### What it writes
 
 - Everything goes in one new folder, `unhoard-bench-*`, at the root of the measured drive, never
@@ -70,8 +73,28 @@ unattributed space 1% or less.
 
 ## Results
 
-None yet.
+Medians of six rounds on a quiet PC. Goals missed are in the last column.
 
 | Date | Commit | Machine | Read (s) | Full scan (s) | Reopen (s) | Reopen after 10,000 files (s) | Peak memory (MiB) | Bytes per entry | Unattributed | Goals missed |
 |---|---|---|---|---|---|---|---|---|---|---|
-|  |  |  |  |  |  |  |  |  |  |  |
+| 2026-12-27, 14:00 | 0a39b41 | A | 9.71 | 10.80 | 0.79 | 0.83 | 404 | 107.4 | 0.83% | Full scan |
+| 2026-12-27, 19:00 | 91e0bcf | A | 8.98 | 9.37 | 1.14 | 1.22 | 405 | 107.1 | 0.76% | Both reopenings |
+
+Machine A: AMD Ryzen 5 3600, 32 GiB, SATA SSD of 1 TB, Windows 10; system volume with 2.4 to 2.5
+million entries and about 2,700 MiB of file table to read.
+
+The slower reopening of the second run is not in the code: right after it, the build before the
+last fixes and the measured one took the same time in turns (1.13 s and 1.11 s, eight runs each).
+
+### Compared with other programs
+
+Same machine and volume, time of the whole process, from the start to the end.
+
+| Program | Full scan (s) | Peak memory (MiB) | How |
+|---|---|---|---|
+| Unhoard 91e0bcf | 9.4, 11.4, 11.5 | 405 | `unhoard scan C:\ --full --no-save --json`, in turns with WizTree |
+| WizTree 4.35 | 22.0, 22.3, 23.5 | 978 | as administrator, with the export of the first level of folders, without which it cannot be timed |
+| TreeSize Free 4.8.1 | 45.0, 45.8, 57.3 | 392 | elevated, until its process stops working; measured five hours earlier |
+
+Unhoard has no window yet, so the time to draw one is not in its figures. The peak memory of
+WizTree is from an earlier run on the same day.

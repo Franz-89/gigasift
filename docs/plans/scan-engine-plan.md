@@ -462,17 +462,17 @@ Un file per volume, `<volume_id in esadecimale>.unhd`, leggibile solo dall'utent
 
 **File:** crea `xtask/{Cargo.toml,src/main.rs,src/bench.rs}`, `docs/bench.md`; modifica `cli.rs`.
 
-`cargo xtask bench <unità>` esegue la build release e riporta le mediane di 5 ripetizioni: sola lettura dell'MFT con lo stesso piano (`unhoard bench-read`, comando non documentato nell'aiuto), scansione completa, riapertura senza modifiche, riapertura dopo 10.000 file creati ed eliminati in una propria cartella temporanea. Aggiunge memoria di picco, byte per elemento e spazio non attribuito.
+`cargo xtask bench <unità>` esegue la build release e riporta le mediane di 6 giri: sola lettura dell'MFT con lo stesso piano (`unhoard bench-read`, comando non documentato nell'aiuto), scansione completa, riapertura senza modifiche, riapertura dopo 10.000 file creati ed eliminati in una propria cartella alla radice del disco misurato, accessibile solo agli amministratori. Aggiunge memoria di picco, byte per elemento e spazio non attribuito.
 
-- [ ] **Passo 1:** implementare il comando e provarlo su un'unità, controllando che la cartella temporanea venga rimossa anche in caso di errore.
-- [ ] **Passo 2:** eseguire `cargo xtask bench C:` da amministratore sul banco di prova e scrivere i risultati in `docs/bench.md`, senza nomi di file o cartelle.
-- [ ] **Passo 3:** confrontare con gli obiettivi: scansione completa 10 s o meno e al massimo 1,2 volte la sola lettura; riapertura 1 s o meno; 120 byte o meno per elemento; non attribuito entro l'1%.
+- [x] **Passo 1:** implementare il comando e provarlo su un'unità, controllando che la cartella temporanea venga rimossa anche in caso di errore.
+- [x] **Passo 2:** eseguire `cargo xtask bench C:` da amministratore sul banco di prova e scrivere i risultati in `docs/bench.md`, senza nomi di file o cartelle.
+- [x] **Passo 3:** confrontare con gli obiettivi: scansione completa 10 s o meno e al massimo 1,2 volte la sola lettura; riapertura 1 s o meno; 120 byte o meno per elemento; non attribuito entro l'1%.
 - [ ] **Passo 4:** se un obiettivo manca, individuare con un profilo la parte più lenta, correggerla e ripetere la misura.
-- [ ] **Passo 5:** commit `Add repeatable scan benchmarks`, push, CI verde.
+- [x] **Passo 5:** commit `Add repeatable scan benchmarks`, push, CI verde.
 
 ### Task 5.2: decisione con l'utente
 
-- [ ] **Passo 1:** chiedere all'utente se installare TreeSize Free e WizTree per il confronto; in caso affermativo, misurare sullo stesso disco e aggiungere i tempi a `docs/bench.md`.
+- [x] **Passo 1:** chiedere all'utente se installare TreeSize Free e WizTree per il confronto; in caso affermativo, misurare sullo stesso disco e aggiungere i tempi a `docs/bench.md`.
 - [ ] **Passo 2:** provare insieme all'utente la richiesta senza privilegi, un'unità USB e, se disponibile, un disco meccanico.
 - [ ] **Passo 3:** presentare i risultati. Se gli obiettivi non sono raggiunti, decidere con l'utente prima di scrivere il piano 2.
 - [ ] **Passo 4:** spostare questo piano in `docs/plans/archivio/`.
