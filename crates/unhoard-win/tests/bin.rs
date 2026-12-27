@@ -34,6 +34,13 @@ use windows::Win32::UI::Shell::{
     SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, GetFileSecurityW, OWNER_SECURITY_INFORMATION,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE,
@@ -45,7 +52,7 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 
-use crate::ci_disk::{drive, expected, wide};
+use crate::ci_disk::{done, drive, expected, wide};
 
 const NO_WINDOWS: u32 = 0x4 | 0x10 | 0x200 | 0x400;
 const NUKE_WARNING: u32 = 0x4000;
@@ -153,10 +160,37 @@ fn wait(child: &mut Child, seconds: u64) -> Option<ExitStatus> {
     None
 }
 
-/// The access list of a file or folder, in the language of Windows.
+/// The owner and the access list, as they are on the disk: other calls, `Get-Acl` included, work
+/// the inheritance out again from the folder around.
 fn access(path: &Path) -> String {
-    let script = "(Get-Acl -LiteralPath $env:UNHOARD_ARGUMENT).Sddl";
-    powershell(script, path.to_str().unwrap())
+    let name = wide(long(path));
+    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut buffer = [0u64; 512];
+    let descriptor = buffer.as_mut_ptr().cast();
+    let mut text = ptr::null_mut();
+    let mut needed = 0;
+    // SAFETY: the buffer is aligned and writable for the size passed, and the text that Windows
+    // allocates is null-terminated and freed once copied.
+    unsafe {
+        let size = size_of_val(&buffer) as u32;
+        done(GetFileSecurityW(
+            name.as_ptr(),
+            what,
+            descriptor,
+            size,
+            &mut needed,
+        ));
+        done(ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            what,
+            &mut text,
+            ptr::null_mut(),
+        ));
+        let copy = PCWSTR(text).to_string().unwrap();
+        LocalFree(text.cast());
+        copy
+    }
 }
 
 // The disk and what is on it.
@@ -1441,7 +1475,8 @@ fn where_the_settings_are() {
             set(user, POLICIES, "NoRecycleFiles", 0);
             set_volume("NukeOnDelete", 1);
         }),
-        ("machine policy allows, user forbids", 0, &|| {
+        // The value of the machine wins.
+        ("machine policy allows, user forbids", usual, &|| {
             set(user, POLICIES, "NoRecycleFiles", 1);
             set(machine, POLICIES, "NoRecycleFiles", 0);
         }),
@@ -1749,7 +1784,7 @@ fn an_entry_of_our_own() {
     assert_eq!(disk.fate(&[huge]), Fate::in_bin(1));
 }
 
-/// What Windows makes of a Bin whose folders it did not make.
+/// What Windows makes of a Bin whose folders are not as it makes them.
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn a_bin_of_our_own() {
@@ -1757,61 +1792,77 @@ fn a_bin_of_our_own() {
     shell(&["query".into()]);
     let user = disk.user_folder();
     let folders = disk.bin_folders();
+    let has_access = disk.file_system != "exFAT";
     let at = disk.folder();
     let rights: Vec<String> = folders.iter().map(|path| access(path)).collect();
     let ini = fs::read(user.join("desktop.ini")).unwrap();
-    let grant = "$a = Get-Acl -LiteralPath $env:UNHOARD_ARGUMENT.Split('|')[0]; \
-        $a.SetSecurityDescriptorSddlForm($env:UNHOARD_ARGUMENT.Split('|')[1]); \
-        Set-Acl -LiteralPath $env:UNHOARD_ARGUMENT.Split('|')[0] -AclObject $a";
-    for (count, what) in ["inherited access", "access of Windows", "no desktop.ini"]
-        .iter()
-        .enumerate()
-    {
+    let everyone = |folder: &Path| {
+        let mut command = Command::new("icacls");
+        command.arg(folder).args(["/grant", "*S-1-1-0:(OI)(CI)F"]);
+        assert!(command.output().unwrap().status.success());
+    };
+    let as_windows = |path: &Path, rights: &str| {
+        let script = "$path, $rights = $env:UNHOARD_ARGUMENT.Split('|'); \
+            $list = Get-Acl -LiteralPath $path; $list.SetSecurityDescriptorSddlForm($rights); \
+            Set-Acl -LiteralPath $path -AclObject $list";
+        powershell(script, &format!("{}|{rights}", path.display()));
+    };
+    for (what, good) in [
+        ("inherited access", !has_access),
+        ("access of Windows", true),
+        ("no desktop.ini", true),
+        ("open to everyone", !has_access),
+        ("only the outer folder open to everyone", !has_access),
+    ] {
         remove(&disk.bin());
         for (folder, rights) in folders.iter().zip(&rights) {
             fs::create_dir(folder).unwrap();
-            if count > 0 && disk.file_system != "exFAT" {
-                powershell(grant, &format!("{}|{rights}", folder.display()));
+            if has_access && what != "inherited access" {
+                as_windows(folder, rights);
             }
         }
-        if count < 2 {
+        if what != "no desktop.ini" {
             fs::write(user.join("desktop.ini"), &ini).unwrap();
         }
-        let item = file(at.join(format!("{count}.txt")), 7);
+        if has_access && what == "open to everyone" {
+            everyone(&user);
+        }
+        if has_access && what.starts_with("only") {
+            everyone(&disk.bin());
+        }
+        let item = file(at.join("item.txt"), 7);
         let (_, content) = own(&user, &item, "UNH030", 7).unwrap();
+        let query = shell(&["query".into()]).query;
+        let after = access(&user);
         let list = listed().map(|list| list.len());
-        let next = file(at.join(format!("next {count}.txt")), 10);
+        let next = file(at.join("next.txt"), 10);
         let report = recycle(&next, USUAL, "refuse");
-        let fate = disk.fate(&[item.clone(), next]);
+        let fate = disk.fate(&[item.clone(), next.clone()]);
+        let told = report.asked.first().is_some_and(|asked| !asked.recycles());
+        let back = there(&content) && restore(&content);
         disk.fact(format!(
-            "bin with {what}: listed {list:?} | {report}| {fate:?} restored {} | access {:?}",
-            there(&content) && restore(&content),
-            folders
-                .iter()
-                .map(|path| there(path).then(|| access(path)))
-                .collect::<Vec<_>>()
+            "bin with {what}: query {query:x?}, access after {after}, listed {list:?} | \
+             {report}| {fate:?} restored {back}"
         ));
-    }
-    // An entry of before when the access of the folder is no longer that of Windows.
-    if disk.file_system != "exFAT" {
-        let old = file(at.join("old.txt"), 10);
-        own(&user, &old, "UNH031", 10).unwrap();
-        let mut command = Command::new("icacls");
-        command.arg(&user).args(["/grant", "*S-1-1-0:(OI)(CI)F"]);
-        assert!(command.output().unwrap().status.success());
-        let new = file(at.join("new.txt"), 10);
-        let report = recycle(&new, USUAL, "refuse");
-        disk.fact(format!(
-            "bin open to everyone: {report}| {:?}",
-            disk.fate(&[old, new])
-        ));
+        if !what.starts_with("only") {
+            assert_eq!((list == Some(1), !told, back), (good, good, good), "{what}");
+        }
+        assert_eq!(fate.gone, 0, "{what}");
+        for path in [item, next] {
+            if there(&path) {
+                remove(&path);
+            }
+        }
     }
     // Something else in the place of the Bin.
     remove(&disk.bin());
     file(disk.bin(), 0);
     let new = file(at.join("no bin.txt"), 10);
+    let query = shell(&["query".into()]).query;
     let report = recycle(&new, USUAL, "refuse");
-    disk.fact(format!("a file instead of the Bin: {report}"));
+    disk.fact(format!(
+        "a file instead of the Bin: query {query:x?} | {report}"
+    ));
     assert_eq!(disk.fate(&[new]), Fate::left(1));
     remove(&disk.bin());
 }
@@ -1850,7 +1901,10 @@ fn other_ways_to_the_disk() {
     let report = recycle(&path, USUAL, "refuse");
     assert!(!report.asked[0].recycles() && there(&path));
     set_volume("NukeOnDelete", 0);
-    disk.fact(format!("query of the mounted folder {:?}", query(&mounted)));
+    disk.fact(format!(
+        "query of the mounted folder {:?}",
+        query(&mounted.join(""))
+    ));
     mountvol("/D");
 
     let mut letters = "QRPO".chars();
@@ -1890,7 +1944,8 @@ fn who_makes_room() {
     let restart = "Stop-Process -Name explorer -Force; Start-Sleep 3; \
         if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }";
     let clean = "Start-ScheduledTask -TaskPath '\\Microsoft\\Windows\\DiskCleanup\\' \
-        -TaskName SilentCleanup -ErrorAction SilentlyContinue";
+        -TaskName SilentCleanup -ErrorAction SilentlyContinue; \
+        \"started $?\"; exit 0";
     type Act<'a> = &'a dyn Fn(&Path) -> String;
     let ways: [(&str, u64, Act); 9] = [
         ("nothing", 10, &|_| String::new()),
@@ -1953,6 +2008,8 @@ fn who_makes_room() {
             "room, {what} ({told}): {before} | {time} s: {} | due {due:?}",
             names(&disk)
         ));
+        // Nothing was seen to do it.
+        assert!(names(&disk).starts_with(&before), "{what}");
         remove(&at);
     }
 }
