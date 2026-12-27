@@ -369,8 +369,9 @@ fn repeats(
 }
 
 /// Walks the run list of a non-resident attribute: it must end inside the
-/// attribute and cover exactly the clusters that its header states.
-fn check_runs(bytes: &[u8], attribute: &[u8]) -> Result<(), RecordError> {
+/// attribute and cover exactly the clusters that its header states. If the sizes
+/// of the attribute are not `trusted`, they are not read.
+fn check_runs(bytes: &[u8], attribute: &[u8], trusted: bool) -> Result<(), RecordError> {
     let first = u64_at(attribute, 0x10)?;
     let last = u64_at(attribute, 0x18)?;
     let mut runs = Runs::new(bytes);
@@ -382,7 +383,7 @@ fn check_runs(bytes: &[u8], attribute: &[u8]) -> Result<(), RecordError> {
     // The runs must still fit in the allocated size, and as the record does not
     // tell the cluster size, the smallest one of NTFS gives the loosest count.
     let fits = if first == 0 && last == 0 {
-        covered <= size_at(attribute, 0x28)? / SMALLEST_CLUSTER
+        !trusted || covered <= size_at(attribute, 0x28)? / SMALLEST_CLUSTER
     } else {
         // An empty attribute has the cluster before the first as its last one.
         covered == last.wrapping_add(1).wrapping_sub(first)
@@ -472,15 +473,12 @@ impl Parser {
         if kind == STANDARD_INFORMATION || kind == FILE_NAME {
             return Err(RecordError::BadAttribute);
         }
-        let first = u64_at(attribute, 0x10)?;
-        check_runs(parts.body, attribute)?;
-        // A later part of an attribute: the sizes are in the first one.
-        if first != 0 {
-            return Ok(());
-        }
         // `$BadClus:$Bad` states the size of the volume and takes none of it
         // that any file could free.
-        if self.bad_clusters && kind == DATA && parts.name == BAD_CLUSTERS_STREAM {
+        let bad_clusters = self.bad_clusters && kind == DATA && parts.name == BAD_CLUSTERS_STREAM;
+        check_runs(parts.body, attribute, !bad_clusters)?;
+        // A later part of an attribute: the sizes are in the first one.
+        if bad_clusters || u64_at(attribute, 0x10)? != 0 {
             return Ok(());
         }
         // Compressed and sparse attributes take less than their allocated size:
