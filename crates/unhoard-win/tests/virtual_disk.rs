@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::mem;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,13 +23,16 @@ use unhoard_core::scan::{Method, Progress, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::ntfs::layout::{load_layout, plan_reads};
 use unhoard_win::ntfs::reader::open_volume;
+use unhoard_win::ntfs::record::{AttributeList, parse_record};
 use unhoard_win::scanner::{NtfsScanner, Target, choose_scanner, method_for};
 use unhoard_win::volume::{Volume, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser,
-    RevertToSelf, SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
+    CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    GetKernelObjectSecurity, ImpersonateLoggedOnUser, RevertToSelf, SID_AND_ATTRIBUTES,
+    SetKernelObjectSecurity, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
 };
+use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -132,6 +136,20 @@ fn ntfs_data(root: &Path) -> NTFS_VOLUME_DATA_BUFFER {
     data
 }
 
+/// The clusters taken by the list of the records of a file, when it does not fit in its record.
+/// Zero for a file that has no such list outside. `file_id` is that of the index.
+fn attribute_list_clusters(root: &Path, file_id: u64) -> u64 {
+    let (source, geometry) = open_volume(root.to_str().unwrap()).unwrap();
+    let layout = load_layout(&source, &geometry).unwrap();
+    let number = file_id & RECORD_NUMBER_MASK;
+    let mut bytes = layout.read_record(&source, &geometry, number).unwrap();
+    let record = parse_record(&mut bytes, number).unwrap().unwrap();
+    match record.attribute_list {
+        Some(AttributeList::NonResident { runs, .. }) => runs.iter().map(|run| run.clusters).sum(),
+        _ => 0,
+    }
+}
+
 /// Every entry below the root, leaving out what `skip` names together with all it holds.
 fn entries(tree: &Tree, skip: impl Fn(NodeId) -> bool) -> BTreeMap<Key, NodeId> {
     let mut found = BTreeMap::new();
@@ -183,6 +201,8 @@ fn walk(root: &Path, volume: &Volume) -> ScanOutcome {
 struct Made {
     /// The sizes of the alternate streams of each file that has some.
     streams: HashMap<Key, Vec<u64>>,
+    /// Files with so many names or streams that they need more than one record.
+    extended: Vec<Key>,
     sparse: Key,
     compressed: Option<Key>,
     for_programs: Key,
@@ -307,6 +327,7 @@ fn populate(root: &Path, cluster: u64) -> Made {
         sparse: key(root, &sparse),
         compressed,
         for_programs: key(root, &for_programs),
+        extended: vec![key(root, &streams), key(root, &first)],
         many_names: key(root, &first),
         deep: key(root, &deep),
         surrogate: key(root, &surrogate),
@@ -450,6 +471,8 @@ fn index_and_walk_agree_on_ntfs() {
     };
 
     let mut differences = Vec::new();
+    // Files whose list of records was found outside.
+    let mut listed = 0;
     for (path, &by_index) in &indexed {
         let by_walk = walked[path];
         let (a, b) = (index.tree.flags(by_index), walk.tree.flags(by_walk));
@@ -515,11 +538,21 @@ fn index_and_walk_agree_on_ntfs() {
         let in_record = allocated == 0
             && walk_allocated < record
             && walk_allocated == logical.next_multiple_of(8);
-        // A listing does not count alternate streams.
-        if !in_record && allocated != walk_allocated + in_streams {
+        // A file with many names or streams needs several records, and a list of them that can
+        // take clusters of its own.
+        let in_list = if names.iter().any(|name| made.extended.contains(name)) {
+            let clusters = attribute_list_clusters(&root, index.tree.file_id(by_index));
+            assert!(clusters > 0, "{}: no list of records outside", shown(path));
+            listed += 1;
+            clusters * cluster
+        } else {
+            0
+        };
+        // A listing counts neither alternate streams nor that list.
+        if !in_record && allocated != walk_allocated + in_streams + in_list {
             differences.push(format!(
                 "{}: takes {allocated} in the index, {walk_allocated} in the folders, \
-                 {in_streams} in streams, size {logical}",
+                 {in_streams} in streams, {in_list} in the list of records, size {logical}",
                 shown(path)
             ));
         }
@@ -532,6 +565,7 @@ fn index_and_walk_agree_on_ntfs() {
         differences.join("\n")
     );
 
+    assert_eq!(listed, made.extended.len());
     // Every case that was made is there, and is what it was meant to be.
     let own = |key: &Key| index.tree.own(indexed[key]);
     let shrunk = |key: &Key| {
@@ -644,38 +678,6 @@ fn exfat_and_refs_use_walk() {
     }
 }
 
-fn dacl(path: &str) -> String {
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
-    };
-    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
-    let file = File::open(path).unwrap();
-    let mut descriptor = ptr::null_mut();
-    let mut text = ptr::null_mut();
-    let mut length = 0;
-    unsafe {
-        let code = GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut descriptor,
-        );
-        assert_eq!(code, 0);
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
-            1,
-            DACL_SECURITY_INFORMATION,
-            &mut text,
-            &mut length,
-        );
-        String::from_utf16_lossy(std::slice::from_raw_parts(text, length as usize))
-    }
-}
-
 /// The current thread without the rights of an administrator, until dropped.
 struct StandardUser;
 
@@ -740,10 +742,48 @@ impl Drop for StandardUser {
     }
 }
 
+/// Who may do what with the volume of a drive, as the security descriptor of its device.
+fn volume_device(drive: &Path, access: u32) -> File {
+    let device = format!(r"\\.\{}", &drive.to_str().unwrap()[..2]);
+    OpenOptions::new().access_mode(access).open(device).unwrap()
+}
+
+fn permissions(volume: &File) -> Vec<u64> {
+    let mut descriptor = vec![0u64; 512];
+    let mut needed = 0;
+    // SAFETY: the handle is open for reading its security and `descriptor` is writable for
+    // the length passed.
+    let read = unsafe {
+        GetKernelObjectSecurity(
+            volume.as_raw_handle(),
+            DACL_SECURITY_INFORMATION,
+            descriptor.as_mut_ptr().cast(),
+            mem::size_of_val(&descriptor[..]) as u32,
+            &mut needed,
+        )
+    };
+    assert_ne!(read, 0, "{}", io::Error::last_os_error());
+    descriptor
+}
+
+fn set_permissions(volume: &File, descriptor: &mut [u64]) {
+    // SAFETY: the handle is open for changing its security and `descriptor` was filled by
+    // `permissions`.
+    let set = unsafe {
+        SetKernelObjectSecurity(
+            volume.as_raw_handle(),
+            DACL_SECURITY_INFORMATION,
+            descriptor.as_mut_ptr().cast(),
+        )
+    };
+    assert_ne!(set, 0, "{}", io::Error::last_os_error());
+}
+
 /// The runner has no standard user to start a process as, so the calling thread gives up the
 /// rights of the administrators with a restricted token. The process still counts as elevated,
 /// so this shows what happens when the volume cannot be opened; the choice made for a process
-/// that is not elevated is `method_for`.
+/// that is not elevated is `method_for`. A new virtual disk lets everyone read its volume, so
+/// it is first given the permissions of the system disk, which lets only administrators.
 #[test]
 #[ignore = "needs a virtual disk, made only in CI"]
 fn standard_user_falls_back_to_walk() {
@@ -758,9 +798,13 @@ fn standard_user_falls_back_to_walk() {
         Method::Walk
     );
 
-    for path in [r"\\.\C:", &format!(r"\\.\{}", &root.to_str().unwrap()[..2])] {
-        println!("{path}: {}", dacl(path));
-    }
+    let system = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let mut of_system = permissions(&volume_device(
+        Path::new(&format!("{system}\\")),
+        READ_CONTROL,
+    ));
+    set_permissions(&volume_device(&root, WRITE_DAC), &mut of_system);
+
     let restricted = StandardUser::new();
     for path in [r"\\.\C:", r"\\.\PhysicalDrive0"] {
         println!("{path}: {:?}", File::open(path).map(drop));

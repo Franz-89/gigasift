@@ -54,10 +54,11 @@ try {
         return
     }
 
-    fltmc filters | Out-Host
-    fltmc instances -v "${letter}:" | Out-Host
-    fltmc attach wof "${letter}:" | Out-Host
-    cmd /c "icacls \\.\${letter}:" | Out-Host
+    if ($FileSystem -eq 'ntfs') {
+        # The filter behind files compressed for programs does not attach to the new disk by
+        # itself on the server image, and `compact /exe` needs it.
+        fltmc attach wof "${letter}:" | Out-Host
+    }
 
     $env:UNHOARD_TEST_DRIVE = "${letter}:"
     $names = $Tests -split ','
