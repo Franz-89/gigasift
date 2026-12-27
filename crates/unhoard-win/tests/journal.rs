@@ -2104,3 +2104,135 @@ fn neither_the_order_of_the_journal_nor_when_a_record_heals_matters() {
         assert_eq!(cursor(&last.meta), (77, 10_000), "{damage:?}");
     }
 }
+
+fn refresh_counting_reads(now: TestVolume, records_again: usize) -> (Refresh, Vec<u64>, Tree) {
+    let mut old = volume().scan();
+    let mut now = now;
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    let (scanner, disk) = now.scanner(None);
+    let scanner = scanner.with_refresh_limits(NO_PAUSES, records_again);
+    let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+    let reads = disk.record_reads.lock().unwrap().clone();
+    (result.unwrap(), reads, old.tree)
+}
+
+#[test]
+fn only_what_belongs_to_a_file_leads_further() {
+    // From record 24 on, each file lists the next one.
+    let mut files = volume();
+    // And here each extension says it is a part of the next one.
+    let mut extensions = volume();
+    for number in 24..180 {
+        files.put(
+            number,
+            in_parts(number, &format!("file {number}"), &[("a", number + 1)]),
+        );
+        extensions.put(number, part(reference(number + 1, 1), "a", 1));
+    }
+    for mut now in [files, extensions] {
+        now.disk.entries = grew(24);
+        let (result, reads, _) = refresh_counting_reads(now, MANY);
+        assert_eq!(result, Refresh::Updated { changed: 1 });
+        assert!(!reads.contains(&26), "{reads:?}");
+    }
+}
+
+#[test]
+fn lists_full_of_senseless_numbers_need_a_full_scan() {
+    const LISTED: u64 = 8_000;
+    let mut now = volume();
+    for file in 0..15 {
+        let first = 10_000 + file * LISTED;
+        let list: Vec<u8> = (first..first + LISTED)
+            .flat_map(|number| list_entry(DATA, 0, reference(number, 1)))
+            .collect();
+        let clusters = (list.len() as u64).div_ceil(CLUSTER);
+        let lcn = 3_000 + file * clusters;
+        let at = (lcn * CLUSTER) as usize;
+        now.disk.bytes[at..at + list.len()].copy_from_slice(&list);
+        let attribute = NonResident {
+            last_vcn: clusters - 1,
+            allocated: clusters * CLUSTER,
+            real: list.len() as u64,
+            runs: encode_runs(&[(Some(lcn), clusters)]),
+            ..NonResident::default()
+        };
+        let name = format!("file {file}");
+        now.put(
+            24 + file,
+            named(root(), &name).non_resident(ATTRIBUTE_LIST, "", attribute),
+        );
+    }
+    now.disk.entries = (24..39).flat_map(grew).collect();
+    let (result, reads, _) = refresh_counting_reads(now, MANY);
+
+    let reason = FullScanReason::TooManyChanges;
+    assert_eq!(result, Refresh::FullScanNeeded(reason));
+    assert!(reads.len() < 90_000, "{} of 120,000 read", reads.len());
+}
+
+#[test]
+fn the_extensions_a_file_really_has_are_never_too_many() {
+    let mut now = volume();
+    let streams: Vec<String> = (0..12).map(|n| format!("{n}")).collect();
+    let parts: Vec<(&str, u64)> = streams.iter().map(String::as_str).zip(100..).collect();
+    now.put(24, in_parts(24, "file", &parts));
+    for &(stream, number) in &parts {
+        now.put(number, part(reference(24, 1), stream, 2));
+    }
+    now.disk.entries = grew(24);
+    let (result, _, tree) = refresh_counting_reads(now, 0);
+
+    assert_eq!(result, Refresh::Updated { changed: 1 });
+    assert_eq!(clusters(&tree), 24);
+}
+
+#[test]
+fn an_extension_whose_number_was_read_for_an_older_file_is_still_of_the_round() {
+    // Record 170 was a file, and is now an extension of file 24. Both grow after the first
+    // round. In the second one only a damaged file that also lists record 170 is read again.
+    let mut old = {
+        let mut v = volume();
+        v.put(170, in_parts(170, "older", &[]));
+        v.put(24, in_parts(24, "file", &[]));
+        v.scan()
+    };
+    let file = |number: u64, name: &str, clusters: u64| {
+        let own = reference(number, 1);
+        let list = [
+            list_entry(STANDARD_INFORMATION, 0, own),
+            list_entry(FILE_NAME, 0, own),
+            named_list_entry(DATA, "a", reference(170, 2)),
+            named_list_entry(DATA, "b", own),
+        ];
+        named(root(), name)
+            .resident(ATTRIBUTE_LIST, "", &list.concat())
+            .non_resident(DATA, "b", NonResident::plain(clusters, clusters * CLUSTER))
+    };
+    let extension = |clusters| part(reference(24, 1), "a", clusters).sequence(2);
+    let mut now = volume();
+    now.put(24, file(24, "file", 30));
+    now.put(170, extension(9));
+    now.put(99, file(99, "damaged", 1));
+    let early = [file(24, "file", 10).build(), extension(5).build()];
+    let read = counted();
+    now.disk.record_now = Box::new(move |number| match number {
+        24 if read(24) == 1 => Some(early[0].clone()),
+        170 if read(170) == 1 => Some(early[1].clone()),
+        _ => None,
+    });
+    let read = counted();
+    now.disk.record_hook = Box::new(move |number| match number {
+        99 if read(99) == 1 => Err(unreadable()),
+        _ => Ok(()),
+    });
+    let entries = [170, 24, 99].map(|n| entry(2, 5_000, reference(n, 1), root(), GREW, "file"));
+    refresh(&mut old, now, entries.to_vec()).unwrap();
+
+    let after = everything(&old.tree);
+    assert!(!after.contains_key("older"));
+    assert_eq!(after["file"].1.allocated, 39 * CLUSTER);
+}
