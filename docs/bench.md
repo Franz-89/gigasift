@@ -23,7 +23,9 @@ For numbers worth keeping, close other programs and do not use the PC while it r
 - Everything goes in one new folder, `unhoard-bench-*`, at the root of the measured drive, never
   in the temporary folder or in `%LOCALAPPDATA%\Unhoard`: the saved scans and the 10,000 small
   files.
-- From the moment it exists only administrators and SYSTEM can change that folder. The saved
+- From the moment it exists only administrators and SYSTEM can change that folder; a drive whose
+  root lets others delete what is in it would let them move it, so nothing is deleted in it
+  unless it is held and was found to be the one made. The saved
   scans hold the names of the files; as with the program's own, the folder that holds them is
   also open to the user who runs the benchmark.
 - It is removed at the end, also after an error or Ctrl+C.

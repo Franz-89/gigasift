@@ -78,10 +78,10 @@ fn asked(args: &[OsString]) -> Result<(Volume, usize), String> {
 /// Why the volume of what was given cannot be measured.
 fn refusal(drive: &OsStr, volume: &Volume) -> Option<&'static str> {
     let drive = drive.to_string_lossy();
-    if !drive
-        .trim_end_matches('\\')
-        .eq_ignore_ascii_case(volume.root.trim_end_matches('\\'))
-    {
+    let drive = drive.trim_end_matches('\\');
+    // A volume mounted in a folder cannot be flushed by its path, and has no drive's root.
+    let letter = matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    if !letter || !drive.eq_ignore_ascii_case(volume.root.trim_end_matches('\\')) {
         Some("give the root of a drive, such as C:")
     } else if volume.kind == DriveKind::Network {
         Some("network drives are not measured")
@@ -433,6 +433,14 @@ mod tests {
             ("D:\\folder", &ntfs),
             ("D:", &volume("FAT32", DriveKind::Fixed)),
             ("D:", &volume("NTFS", DriveKind::Network)),
+            // A volume mounted in a folder is no drive.
+            (
+                "C:\\mnt\\data",
+                &Volume {
+                    root: "C:\\mnt\\data\\".to_string(),
+                    ..volume("NTFS", DriveKind::Fixed)
+                },
+            ),
         ] {
             assert!(refusal(OsStr::new(drive), volume).is_some(), "{drive}");
         }

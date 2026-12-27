@@ -2,7 +2,9 @@
 //!
 //! The run is elevated and what is in the folder is created and deleted by path. So there is one
 //! folder, at the root of the measured drive, that from its first moment only administrators and
-//! the system can change: nobody else can lead those paths elsewhere. The one exception is the
+//! the system can change. Where the root of the drive lets others delete what is in it, they
+//! could still put a link in its place, so anything is deleted by path only while the folder is
+//! held and has been found to be ours. The one exception to who may change it is the
 //! folder of the saved scans, which `unhoard` makes for the user as it does its own, and which
 //! is only ever removed as a whole, without following links.
 
@@ -70,20 +72,36 @@ impl Scratch {
             .map_or(0, |since| since.as_nanos());
         let dir = parent.join(format!("{PREFIX}{}-{nanos}", process::id()));
         create_closed(&dir)?;
+        Self::adopt(dir)
+    }
+
+    /// Takes charge of the folder just made, if it can be held and is closed. Only then may
+    /// anything in it be deleted.
+    fn adopt(dir: PathBuf) -> io::Result<Self> {
+        // A file system without access lists takes the request and keeps nothing of it.
+        let checked = hold(&dir).and_then(|held| match is_closed(&access_list_of(&held)?) {
+            true => Ok(held),
+            false => Err(io::Error::other("the drive does not keep access lists")),
+        });
+        let held = match checked {
+            Ok(held) => held,
+            Err(error) => {
+                let left = match remove_if_empty(&dir) {
+                    Ok(()) => "removed",
+                    Err(_) => "left there",
+                };
+                let dir = dir.display();
+                return Err(io::Error::other(format!("{error}; {dir} is {left}")));
+            }
+        };
         let mut scratch = Self {
             dir,
-            held: None,
+            held: Some(held),
             held_files: None,
             marker: None,
             files: Vec::new(),
             removed: false,
         };
-        let held = hold(&scratch.dir)?;
-        // A file system without access lists takes the request and keeps nothing of it.
-        if !is_closed(&access_list_of(&held)?) {
-            return Err(io::Error::other("the drive does not keep access lists"));
-        }
-        scratch.held = Some(held);
         let mut marker = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -136,6 +154,13 @@ impl Scratch {
         if self.removed {
             return Ok(());
         }
+        // Taken, so that only the first call deletes by path: once the folder is no longer
+        // held, its path may lead anywhere.
+        let Some(held) = self.held.take() else {
+            remove_if_empty(&self.dir)?;
+            self.removed = true;
+            return Ok(());
+        };
         // The saved scans first: they hold names, and must go whatever else stays.
         let store = patiently(|| remove_tree(&self.dir.join(STORE)));
         let files = patiently(|| self.delete_files());
@@ -147,8 +172,8 @@ impl Scratch {
             delete_on_close(marker)?;
         }
         self.marker = None;
-        self.held = None;
-        patiently(|| if_there(fs::remove_dir(&self.dir)))?;
+        drop(held);
+        patiently(|| remove_if_empty(&self.dir))?;
         self.removed = true;
         Ok(())
     }
@@ -442,6 +467,16 @@ fn delete_on_close(file: &File) -> io::Result<()> {
     }
 }
 
+/// Removes a folder that holds nothing and is not a link: all that may be done to one that is
+/// not held.
+fn remove_if_empty(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if !is_folder(&metadata) => Err(io::Error::other("it is not a folder")),
+        Ok(_) => if_there(fs::remove_dir(dir)),
+        Err(error) => if_there(Err(error)),
+    }
+}
+
 /// Removes a folder with its content; links in it are removed, never followed.
 fn remove_tree(dir: &Path) -> io::Result<()> {
     if_there(fs::remove_dir_all(dir))
@@ -487,6 +522,11 @@ mod tests {
     /// The folders are made for administrators only, which takes being one.
     fn root() -> Option<TempDir> {
         if !is_elevated() {
+            // Where the tests are what is relied on, they do not pass without having run.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "needs administrator rights"
+            );
             eprintln!("skipped: needs administrator rights");
             return None;
         }
@@ -623,6 +663,51 @@ mod tests {
         assert!(!files.join("a").exists());
         assert_eq!(fs::read(files.join("foreign")).unwrap(), b"keep");
         assert_eq!(fs::read(files.join("taken")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_folder_that_fails_the_check_loses_nothing() {
+        let Some(root) = root() else { return };
+        // Not closed: it has the usual access list.
+        let usual = root.path().join("usual");
+        fs::create_dir_all(usual.join(STORE)).unwrap();
+        fs::write(usual.join(STORE).join("precious"), b"keep").unwrap();
+        // A link put where the folder was made.
+        let link = root.path().join("link");
+        junction(&link, &usual);
+
+        for dir in [&usual, &link] {
+            let error = Scratch::adopt(dir.clone()).err().expect("refused");
+
+            assert!(error.to_string().contains(dir.to_str().unwrap()), "{error}");
+            assert!(dir.exists(), "{}", dir.display());
+            assert_eq!(
+                fs::read(usual.join(STORE).join("precious")).unwrap(),
+                b"keep"
+            );
+        }
+
+        // One with nothing in it is not left behind.
+        let empty = root.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(Scratch::adopt(empty.clone()).is_err());
+        assert!(!empty.exists());
+    }
+
+    #[test]
+    fn a_second_removal_deletes_nothing_in_the_folder() {
+        let Some(root) = root() else { return };
+        let mut scratch = Scratch::create(root.path()).unwrap();
+        let store = scratch.dir().join(STORE);
+        fs::write(scratch.dir().join(FILES).join("foreign"), b"keep").unwrap();
+        assert!(scratch.remove().is_err());
+        // The folder is no longer held: what is there now is not to be trusted.
+        fs::create_dir(&store).unwrap();
+        fs::write(store.join("precious"), b"keep").unwrap();
+
+        assert!(scratch.remove().is_err());
+
+        assert_eq!(fs::read(store.join("precious")).unwrap(), b"keep");
     }
 
     #[test]
