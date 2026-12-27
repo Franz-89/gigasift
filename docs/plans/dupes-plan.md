@@ -51,9 +51,9 @@ pub fn verify(tree, source, group, keep: NodeId, doomed: &[NodeId], progress) ->
 
 ### Task 1.1: candidati
 
-- [ ] Esclusioni: zone, `CLOUD`, `LINK`, `SYSTEM`, `HIDDEN`, `EXTRA_NAME`, `SYNTHETIC`, nodi senza posto, fuori da `within`; radice nascosta ammessa
-- [ ] File almeno pari alla soglia, raggruppati per dimensione, solo gruppi di due o più
-- [ ] Un albero profondo 100.000 livelli non esaurisce lo stack
+- [x] Esclusioni: zone, `CLOUD`, `LINK`, `SYSTEM`, `HIDDEN`, `EXTRA_NAME`, `SYNTHETIC`, nodi senza posto, fuori da `within`; radice nascosta ammessa
+- [x] File almeno pari alla soglia, raggruppati per dimensione, solo gruppi di due o più
+- [x] Un albero profondo 100.000 livelli non esaurisce lo stack
 
 ### Task 1.2: lettura e impronte
 
