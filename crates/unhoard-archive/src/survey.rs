@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use unhoard_core::scan::Progress;
 
-use crate::error::{Error, ErrorKind, entry_failure, io_failure};
+use crate::error::{Error, ErrorKind, check_cancelled, entry_failure, io_failure};
 use crate::names::{self, Siblings};
 use crate::platform::{Facts, Platform};
 use crate::refusal::{Reason, Refusals};
@@ -104,6 +104,25 @@ pub fn survey(
     platform: &dyn Platform,
     progress: &Progress,
 ) -> Result<Survey, Error> {
+    walk(folder, platform, progress, true)
+}
+
+/// Like [`survey`], for a second look: `progress` only serves to cancel, as its
+/// items were counted the first time.
+pub(crate) fn survey_uncounted(
+    folder: &Path,
+    platform: &dyn Platform,
+    progress: &Progress,
+) -> Result<Survey, Error> {
+    walk(folder, platform, progress, false)
+}
+
+fn walk(
+    folder: &Path,
+    platform: &dyn Platform,
+    progress: &Progress,
+    counted: bool,
+) -> Result<Survey, Error> {
     // Drops trailing separators, which would make a link be followed.
     let folder: PathBuf = folder.components().collect();
     let name = folder_name(&folder)?;
@@ -111,6 +130,7 @@ pub fn survey(
         folder: &folder,
         platform,
         progress,
+        counted,
         entries: Vec::new(),
         refusals: Refusals::default(),
         pending: Vec::new(),
@@ -147,6 +167,7 @@ struct Walk<'a> {
     folder: &'a Path,
     platform: &'a dyn Platform,
     progress: &'a Progress,
+    counted: bool,
     entries: Vec<Entry>,
     refusals: Refusals,
     /// Archive names of the folders still to be listed.
@@ -158,8 +179,8 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// The chosen folder, which has no directory listing to be looked up in.
     fn root(&mut self, name: &OsStr) -> Result<(), Error> {
-        self.check_cancelled()?;
-        self.progress.add_items(1);
+        check_cancelled(self.progress)?;
+        self.count();
         let folder = self.folder;
         // Before any lookup: Windows would drop a trailing dot or space.
         let name = match names::check(name) {
@@ -185,8 +206,8 @@ impl Walk<'_> {
         let path = below(self.folder, relative);
         let mut siblings = Siblings::default();
         for child in self.read(&path)? {
-            self.check_cancelled()?;
-            self.progress.add_items(1);
+            check_cancelled(self.progress)?;
+            self.count();
             let file_name = child.file_name();
             let path = path.join(&file_name);
             // Before any lookup: Windows would drop a trailing dot or space.
@@ -233,7 +254,7 @@ impl Walk<'_> {
         let failure = |e| entry_failure(directory, e);
         let mut children = Vec::new();
         for child in fs::read_dir(directory).map_err(failure)? {
-            self.check_cancelled()?;
+            check_cancelled(self.progress)?;
             children.push(child.map_err(failure)?);
         }
         children.sort_by_cached_key(DirEntry::file_name);
@@ -273,16 +294,14 @@ impl Walk<'_> {
         Ok(())
     }
 
-    fn check_cancelled(&self) -> Result<(), Error> {
-        if self.progress.is_cancelled() {
-            Err(ErrorKind::Cancelled.into())
-        } else {
-            Ok(())
+    fn count(&self) {
+        if self.counted {
+            self.progress.add_items(1);
         }
     }
 
     fn finish(mut self) -> Result<Survey, Error> {
-        self.check_cancelled()?;
+        check_cancelled(self.progress)?;
         if self.refusals.total() > 0 {
             return Err(ErrorKind::Refused(self.refusals).into());
         }

@@ -12,7 +12,7 @@ use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use unhoard_core::scan::Progress;
 
-use crate::error::{Error, ErrorKind, entry_failure};
+use crate::error::{Error, ErrorKind, check_cancelled, entry_failure};
 use crate::files::open_surveyed;
 use crate::survey::{Entry, Survey};
 
@@ -231,14 +231,6 @@ fn overhead(survey: &Survey, data: u64) -> u64 {
     let zip64 = survey.entries().len() >= usize::from(u16::MAX)
         || data.saturating_add(entries) >= u64::from(u32::MAX);
     entries.saturating_add(END + if zip64 { ZIP64_END } else { 0 })
-}
-
-fn check_cancelled(progress: &Progress) -> Result<(), Error> {
-    if progress.is_cancelled() {
-        Err(ErrorKind::Cancelled.into())
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]
