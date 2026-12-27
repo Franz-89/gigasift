@@ -11,7 +11,7 @@ mod record_builder;
 mod test_volume;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -135,9 +135,14 @@ fn refresh(
         journal_id: 77,
         next_usn: 10_000,
     });
-    let scanner = now.scanner(None).0;
+    let scanner = now.scanner(None).0.with_refresh_limits(NO_PAUSES, MANY);
     scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default())
 }
+
+/// The refreshes of the tests do not wait between two looks at a file.
+const NO_PAUSES: [Duration; 2] = [Duration::ZERO; 2];
+/// More records read again than any test needs.
+const MANY: u32 = 20_000;
 
 fn cursor(meta: &SnapshotMeta) -> (u64, i64) {
     let cursor = Cursor::from_bytes(&meta.cursor).unwrap();
@@ -847,24 +852,23 @@ fn a_cancelled_or_unreadable_refresh_changes_nothing() {
 }
 
 #[test]
-fn a_damaged_record_is_counted_and_left_out() {
+fn a_damaged_record_keeps_its_entry_and_is_read_again_next_time() {
     let with_file = || {
         let mut v = volume();
         v.put(24, named(root(), "file").resident(DATA, "", &[1; 5]));
         v
     };
-    let damaged = || {
-        let mut v = with_file();
-        let at = v.offset(24 * 1024) as usize;
-        v.disk.bytes[at + 0x14] = 0xFF;
-        v
-    };
+    let mut damaged = with_file();
+    let at = damaged.offset(24 * 1024) as usize;
+    damaged.disk.bytes[at + 0x14] = 0xFF;
     let mut old = with_file().scan();
+    let before = everything(&old.tree);
     let entries = vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
-    refresh(&mut old, damaged(), entries).unwrap();
+    refresh(&mut old, damaged, entries).unwrap();
 
-    assert_eq!(everything(&old.tree), everything(&damaged().scan().tree));
-    assert_eq!(old.tree.skipped(), 1);
+    assert_eq!(everything(&old.tree), before);
+    assert_eq!(old.tree.skipped(), 0);
+    assert_eq!(cursor(&old.meta), (77, 4_096));
 }
 
 #[test]
@@ -1294,22 +1298,24 @@ fn a_stray_extension_stays_apart() {
 }
 
 #[test]
-fn a_record_on_a_damaged_place_is_left_out_as_a_full_scan_leaves_it() {
+fn a_record_on_a_damaged_place_keeps_its_entry_and_a_new_one_is_not_added() {
     let file = || {
         let mut v = volume();
         v.put(24, named(root(), "file").resident(DATA, "", &[1; 5]));
         v
     };
-    let mut old = file().scan();
-    let mut now = file();
-    now.disk.bad_records = vec![(24, CRC)];
-    let mut scanned = file();
-    scanned.damage(24, 0);
-    let entries = vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
-    refresh(&mut old, now, entries).unwrap();
+    let entries = || vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
+    for (old_volume, case) in [(file(), "known"), (volume(), "new")] {
+        let mut old = old_volume.scan();
+        let before = everything(&old.tree);
+        let mut now = file();
+        now.disk.bad_records = vec![(24, CRC)];
+        refresh(&mut old, now, entries()).unwrap();
 
-    assert_eq!(everything(&old.tree), everything(&scanned.scan().tree));
-    assert_eq!(cursor(&old.meta), (77, 4_096));
+        assert_eq!(everything(&old.tree), before, "{case}");
+        assert_eq!(old.tree.skipped(), 0, "{case}");
+        assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
+    }
 }
 
 #[test]
@@ -1436,4 +1442,180 @@ impl VolumeReader for Releases {
     fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> std::io::Result<usize> {
         self.disk.control(code, input, output)
     }
+}
+
+/// A volume with 100 large files, each of which lists a record that is not there.
+fn many_broken() -> TestVolume {
+    let mut v = volume();
+    for number in 24..124 {
+        let list = list_entry(DATA, 0, reference(500, 1));
+        let size = NonResident::plain(200, 200 * CLUSTER);
+        v.put(
+            number,
+            named(root(), &format!("broken {number}"))
+                .resident(ATTRIBUTE_LIST, "", &list)
+                .non_resident(DATA, "", size),
+        );
+    }
+    v
+}
+
+#[test]
+fn many_broken_files_do_not_each_cost_their_own_wait() {
+    let mut old = many_broken().scan();
+    let before = everything(&old.tree);
+    let scanner = many_broken().scanner(None).0;
+    let started = Instant::now();
+    let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+
+    let taken = started.elapsed();
+    assert!(taken < Duration::from_secs(2), "{taken:?}");
+    assert_eq!(result.unwrap(), Refresh::Updated { changed: 0 });
+    assert_eq!(everything(&old.tree), before);
+}
+
+#[test]
+fn a_volume_that_fails_every_read_is_reported_after_one_look_at_each_file() {
+    let mut old = volume().scan();
+    let mut now = volume();
+    now.disk.all_records_fail = Some(CRC);
+    let (scanner, disk) = now.scanner(None);
+    let result = scanner.with_refresh_limits(NO_PAUSES, MANY).refresh(
+        &mut old.tree,
+        &mut old.meta,
+        &Progress::default(),
+    );
+
+    assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
+    let mut asked = disk.record_reads.lock().unwrap().clone();
+    let reads = asked.len();
+    asked.sort_unstable();
+    asked.dedup();
+    assert_eq!(reads, asked.len());
+}
+
+#[test]
+fn too_many_failed_reads_or_records_read_again_need_a_full_scan() {
+    // 200 damaged records, three looks each.
+    let damaged = || {
+        let mut v = volume();
+        v.disk.bad_records = (200..400).map(|number| (number, CRC)).collect();
+        v
+    };
+    for (before_it, now, again) in [
+        (volume(), damaged(), MANY),
+        (many_broken(), many_broken(), 10),
+    ] {
+        let mut old = before_it.scan();
+        let before = (everything(&old.tree), old.meta.clone());
+        let scanner = now.scanner(None).0.with_refresh_limits(NO_PAUSES, again);
+        let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+
+        let reason = FullScanReason::TooManyChanges;
+        assert_eq!(result.unwrap(), Refresh::FullScanNeeded(reason), "{again}");
+        assert_eq!((everything(&old.tree), old.meta), before, "{again}");
+    }
+}
+
+#[test]
+fn a_file_found_through_an_extension_counts_as_named_by_the_journal() {
+    let file = || {
+        let mut v = volume();
+        let list = list_entry(DATA, 0, reference(170, 1));
+        v.put(
+            24,
+            named(root(), "file").resident(ATTRIBUTE_LIST, "", &list),
+        );
+        v.put(
+            170,
+            RecordBuilder::new().base(reference(24, 1)).non_resident(
+                DATA,
+                "",
+                NonResident::plain(5, 20_000),
+            ),
+        );
+        v
+    };
+    let mut old = volume().scan();
+    let mut now = file();
+    // Readable while the extension is looked at, and not any more after that.
+    let reads = AtomicUsize::new(0);
+    now.disk.record_hook = Box::new(move |number| {
+        if number == 24 && reads.fetch_add(1, Ordering::Relaxed) > 0 {
+            return Err(std::io::Error::from_raw_os_error(CRC));
+        }
+        Ok(())
+    });
+    let entries = vec![entry(2, 5_000, reference(170, 1), root(), GREW, "file")];
+    refresh(&mut old, now, entries).unwrap();
+
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+}
+
+/// A refresh in which the read of record 250 is stuck until it is cancelled, and `then`
+/// happens while another thread reads record 400. Returns the result and whether the stuck
+/// read had to give up on its own.
+fn with_a_stuck_read(then: fn() -> std::io::Result<()>) -> (Result<Refresh, ScanError>, bool) {
+    let mut old = volume().scan();
+    let before = (everything(&old.tree), old.meta.clone());
+    let mut now = volume();
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    let released = Arc::new(AtomicBool::new(false));
+    let waited_out = Arc::new(AtomicBool::new(false));
+    let is_stuck = Arc::new(AtomicBool::new(false));
+    let (gate, out, stuck) = (released.clone(), waited_out.clone(), is_stuck.clone());
+    let wait = |flag: &AtomicBool| {
+        let started = Instant::now();
+        while !flag.load(Ordering::Relaxed) {
+            if started.elapsed() > Duration::from_secs(3) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    };
+    now.disk.record_hook = Box::new(move |number| match number {
+        250 => {
+            stuck.store(true, Ordering::Relaxed);
+            if !wait(&gate) {
+                out.store(true, Ordering::Relaxed);
+            }
+            Err(std::io::Error::from_raw_os_error(995))
+        }
+        400 => {
+            wait(&stuck);
+            then()
+        }
+        _ => Ok(()),
+    });
+    let geometry = now.geometry;
+    let source = Arc::new(Releases {
+        disk: now.disk,
+        released,
+    });
+    let scanner = NtfsScanner::with_source("T:\\", source, geometry, None);
+    let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+    assert_eq!((everything(&old.tree), old.meta), before);
+    (result, waited_out.load(Ordering::Relaxed))
+}
+
+#[test]
+fn a_fatal_error_cancels_the_reads_that_are_stuck() {
+    let (result, waited_out) =
+        with_a_stuck_read(|| Err(std::io::Error::from_raw_os_error(DEVICE_NOT_READY)));
+    assert!(!waited_out, "never cancelled");
+    let Err(ScanError::Io(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(error.raw_os_error(), Some(DEVICE_NOT_READY));
+}
+
+#[test]
+fn a_panic_cancels_the_reads_that_are_stuck() {
+    let (result, waited_out) = with_a_stuck_read(|| panic!("on purpose"));
+    assert!(!waited_out, "never cancelled");
+    assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
 }

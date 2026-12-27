@@ -570,7 +570,7 @@ pub(crate) fn cancellable<T: Send>(
 
 /// Waits until the other side of `ended` is gone, calling `cancel` again and again once the scan
 /// is cancelled: there may be a next operation after the one it has ended.
-fn watch(ended: &Receiver<()>, progress: &Progress, cancel: impl Fn()) {
+pub(super) fn watch(ended: &Receiver<()>, progress: &Progress, cancel: impl Fn()) {
     while ended.recv_timeout(TICK) == Err(RecvTimeoutError::Timeout) {
         if progress.is_cancelled() {
             cancel();

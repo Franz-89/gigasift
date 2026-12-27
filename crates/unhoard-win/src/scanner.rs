@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
@@ -9,7 +10,10 @@ use unhoard_core::scan::{
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::Tree;
 
-use crate::ntfs::journal::{Cursor, MOST_READERS, VolumeChanges, commit, gather, most_changed};
+use crate::ntfs::journal::{
+    Cursor, MOST_READERS, RECORDS_READ_AGAIN, RETRY_PAUSES, VolumeChanges, commit, gather,
+    most_changed,
+};
 use crate::ntfs::layout::{Geometry, MAX_GAP_LEN};
 use crate::ntfs::reader::{Pace, VolumeReader, cancellable, open_volume_for, read_index};
 use crate::volume::{DriveKind, QuietErrors, Volume, is_elevated, volume_of};
@@ -96,6 +100,8 @@ pub struct NtfsScanner {
     source: Option<(Arc<dyn VolumeReader>, Geometry)>,
     fallback: Option<WalkScanner>,
     on_fallback: Option<FallbackNotice>,
+    refresh_pauses: [Duration; 2],
+    records_again: u32,
 }
 
 /// Told why the index cannot be used.
@@ -115,7 +121,18 @@ impl NtfsScanner {
             source: None,
             fallback: Some(folder_scanner(volume)),
             on_fallback: None,
+            refresh_pauses: RETRY_PAUSES,
+            records_again: RECORDS_READ_AGAIN,
         }
+    }
+
+    /// Sets how long a refresh waits before each further look at the files that did not fit
+    /// together, and how many records it reads again at most.
+    #[doc(hidden)]
+    pub fn with_refresh_limits(mut self, pauses: [Duration; 2], records_again: u32) -> Self {
+        self.refresh_pauses = pauses;
+        self.records_again = records_again;
+        self
     }
 
     /// Scans a volume that is already open, or is not on a disk at all.
@@ -131,6 +148,8 @@ impl NtfsScanner {
             source: Some((source, geometry)),
             fallback,
             on_fallback: None,
+            refresh_pauses: RETRY_PAUSES,
+            records_again: RECORDS_READ_AGAIN,
         }
     }
 
@@ -235,8 +254,19 @@ impl Scanner for NtfsScanner {
             false => MOST_READERS,
         };
         let limit = most_changed(tree.len());
-        let changes = VolumeChanges::new(source, geometry, progress, limit, readers);
-        let gathered = cancellable(source, progress, || gather(&changes, tree, meta))?;
+        let changes = VolumeChanges::new(
+            source,
+            geometry,
+            progress,
+            limit,
+            readers,
+            self.records_again,
+        );
+        let cancel_reads = || source.cancel_reads();
+        let pauses = self.refresh_pauses;
+        let gathered = cancellable(source, progress, || {
+            gather(&changes, tree, meta, pauses, &cancel_reads)
+        })?;
         cancelled()?;
         Ok(commit(gathered, tree, meta))
     }

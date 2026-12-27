@@ -39,7 +39,7 @@ const MAX_FAILED_READS: usize = 512;
 const MAX_RECORDS_READ_AGAIN: u32 = 20_000;
 /// How long to wait before each attempt to read a file again: Windows can take a moment to write
 /// down all the records it has changed.
-pub(super) const ATTEMPTS: [Duration; 3] = [
+const ATTEMPTS: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(100),
     Duration::from_millis(400),
@@ -67,6 +67,11 @@ const DAMAGE: [u32; 12] = [
 pub(super) struct Failures(AtomicUsize);
 
 impl Failures {
+    /// Whether more reads have failed than a volume can lose.
+    pub fn too_many(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > MAX_FAILED_READS
+    }
+
     /// Gives the error back if the scan cannot go on after it: the device is gone, say, or this
     /// was one failure too many.
     pub fn note(&self, error: io::Error) -> io::Result<()> {
@@ -544,7 +549,7 @@ pub(super) fn check(progress: &Progress) -> Result<(), ScanError> {
     Ok(())
 }
 
-pub(super) fn pause_for(mut pause: Duration, progress: &Progress) -> Result<(), ScanError> {
+fn pause_for(mut pause: Duration, progress: &Progress) -> Result<(), ScanError> {
     while !pause.is_zero() {
         check(progress)?;
         let step = pause.min(Duration::from_millis(20));
