@@ -129,9 +129,19 @@ fn windows_volume() -> String {
     volume_name(&text(&mount)).unwrap()
 }
 
+/// Nothing here is meant for anyone's own PC, nor for a runner that someone looks after.
+fn only_on_hosted_runners() {
+    assert_eq!(expected("GITHUB_ACTIONS"), "true", "only in CI");
+    assert_eq!(
+        expected("RUNNER_ENVIRONMENT"),
+        "github-hosted",
+        "only on runners hosted by GitHub"
+    );
+}
+
 /// The test drive, refused unless it is the volume the script made.
 fn drive() -> (PathBuf, Volume) {
-    assert_eq!(expected("GITHUB_ACTIONS"), "true", "only in CI");
+    only_on_hosted_runners();
     let drive = expected("UNHOARD_TEST_DRIVE");
     let made = expected("UNHOARD_TEST_VOLUME");
     let bytes = drive.as_bytes();
@@ -614,7 +624,11 @@ fn file_layout(root: &Path) -> HashMap<u64, Vec<Stream>> {
                 });
                 next = u32_at(stream, offset_of!(STREAM_LAYOUT_ENTRY, NextStreamOffset)) as usize;
             }
-            files.insert(number & RECORD_NUMBER_MASK, streams);
+            // A file with many streams can come in more than one piece.
+            files
+                .entry(number & RECORD_NUMBER_MASK)
+                .or_insert_with(Vec::new)
+                .extend(streams);
             let step = u32_at(entry, offset_of!(FILE_LAYOUT_ENTRY, NextFileOffset)) as usize;
             at += step;
         }
@@ -914,7 +928,8 @@ fn index_and_walk_agree_on_ntfs() {
     // A folder scan learns sizes from the folders, and NTFS tells only the folder of the name a
     // file was written through. The other keeps the size the file had when it got that name,
     // and the folder scan counts that one if its path comes first: by any amount too little,
-    // or too much for a file that shrank. The index scan is not affected.
+    // or too much for a file that shrank. The index scan is not affected. The folder scan will
+    // be corrected in a separate change, which will also change what is asserted here.
     let mut seen_by_walk = Fixture {
         root: fixture.root.clone(),
         items: fixture.items.clone(),
@@ -1220,7 +1235,11 @@ fn run_with_token(token: &OwnedHandle, arguments: &str, limit: Duration) -> u32 
     let mut code = 0;
     // SAFETY: the handles are open and `code` is writable.
     unsafe {
-        ResumeThread(first_thread.as_raw_handle());
+        if ResumeThread(first_thread.as_raw_handle()) == u32::MAX {
+            let error = io::Error::last_os_error();
+            TerminateProcess(process.as_raw_handle(), 1);
+            panic!("the process does not start: {error}");
+        }
         let waited = WaitForSingleObject(process.as_raw_handle(), limit.as_millis() as u32);
         if waited != WAIT_OBJECT_0 {
             TerminateProcess(process.as_raw_handle(), 1);
@@ -1230,6 +1249,15 @@ fn run_with_token(token: &OwnedHandle, arguments: &str, limit: Duration) -> u32 
         done(GetExitCodeProcess(process.as_raw_handle(), &mut code));
     }
     code
+}
+
+/// Says that the scan has ended when dropped, also if it ended in a panic.
+struct Ended<'a>(&'a AtomicBool);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// Scans until the first entries are counted. Returns why the index was given up, if told.
@@ -1246,14 +1274,13 @@ fn scan_until_listing(
     let result = thread::scope(|scope| {
         scope.spawn(|| {
             // The index counts nothing before it is open, so what is counted is listed.
-            while progress.items() == 0 && !ended.load(Ordering::Relaxed) {
+            while progress.items() == 0 && !ended.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(1));
             }
             progress.cancel();
         });
-        let result = scanner.scan(&progress);
-        ended.store(true, Ordering::Relaxed);
-        result
+        let _ended = Ended(&ended);
+        scanner.scan(&progress)
     });
     assert!(progress.items() > 0, "no folder was listed: {result:?}");
     match result {
@@ -1298,8 +1325,8 @@ fn standard_user_falls_back_to_walk() {
         return;
     }
 
-    // It only reads, but it is still not meant for anyone's own PC.
-    assert_eq!(expected("GITHUB_ACTIONS"), "true", "only in CI");
+    // It only reads, but the same holds.
+    only_on_hosted_runners();
     assert!(!is_elevated(), "the restricted token counts as elevated");
     let refused = File::open(format!(r"\\.\{system}"))
         .map(drop)

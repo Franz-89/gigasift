@@ -26,18 +26,15 @@ $image = Join-Path $work 'disk.vhd'
 $letter = 'TUVWXYZ'.ToCharArray() | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
 if (-not $letter) { throw 'no free drive letter' }
 
-# Returns the exit code and what diskpart said.
 function Invoke-DiskPart([string[]]$Commands) {
     $script = Join-Path $work 'diskpart.txt'
     Set-Content -LiteralPath $script -Value $Commands -Encoding ascii
-    $said = (diskpart /s $script) -join "`n"
-    $code = $LASTEXITCODE
-    Write-Host $said
-    return $code, $said
+    diskpart /s $script | Out-Host
+    return $LASTEXITCODE
 }
 
 try {
-    $code, $null = Invoke-DiskPart @(
+    $code = Invoke-DiskPart @(
         "create vdisk file=`"$image`" maximum=$SizeMB type=expandable",
         "select vdisk file=`"$image`"",
         'attach vdisk',
@@ -45,22 +42,14 @@ try {
     )
     if ($code -ne 0) { throw "diskpart could not create the disk ($code)" }
 
-    $code, $said = Invoke-DiskPart @(
+    $code = Invoke-DiskPart @(
         "select vdisk file=`"$image`"",
         'select partition 1',
         "format fs=$($FileSystem.ToLower()) unit=$Cluster label=UNHOARDTEST quick"
     )
-    if ($code -ne 0) {
-        if ($FileSystem -eq 'ReFS' -and $said -match 'not supported') {
-            $message = "ReFS is not supported on this image (diskpart: $code): nothing was tested."
-            Write-Host "::warning::$message"
-            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message
-            return
-        }
-        throw "diskpart could not format the disk ($code)"
-    }
+    if ($code -ne 0) { throw "diskpart could not format the disk ($code)" }
 
-    $code, $null = Invoke-DiskPart @(
+    $code = Invoke-DiskPart @(
         "select vdisk file=`"$image`"",
         'select partition 1',
         "assign letter=$letter"
@@ -100,7 +89,7 @@ try {
 } finally {
     if (Test-Path -LiteralPath $image) {
         if ((Get-DiskImage -ImagePath $image).Attached) {
-            $code, $null = Invoke-DiskPart @("select vdisk file=`"$image`"", 'detach vdisk')
+            $code = Invoke-DiskPart @("select vdisk file=`"$image`"", 'detach vdisk')
             if ($code -ne 0 -or (Get-DiskImage -ImagePath $image).Attached) {
                 throw "the virtual disk is still attached ($code)"
             }
