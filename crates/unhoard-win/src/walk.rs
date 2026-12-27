@@ -20,7 +20,7 @@ use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::{Tree, TreeBuilder};
+use unhoard_core::tree::{NodeId, Own, Tree, TreeBuilder};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE,
     ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
@@ -29,17 +29,18 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
-    FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileBasicInfo,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdExtdDirectoryInfo, FileIdInfo,
+    FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_HARD_LINKS;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+use crate::ntfs::reader::discard;
 use crate::reparse::{is_cloud, is_link};
 use crate::volume::{DriveKind, QuietErrors, Volume};
 
@@ -54,6 +55,11 @@ const BUFFER_WORDS: usize = 8 * 1024;
 const MAX_THREADS: usize = 256;
 
 /// Scans a folder, or a volume, by listing its directories.
+///
+/// A file with several names has its size in the listing of each, but NTFS keeps up to date
+/// only the one it was written through. Where the names found disagree, the file itself is
+/// asked. A file with one name in the scanned folder is taken as listed, so its size can be
+/// old if it has other names outside: asking every file how many it has would cost an open each.
 pub struct WalkScanner {
     pub root: PathBuf,
     pub threads: usize,
@@ -164,7 +170,17 @@ impl Scanner for WalkScanner {
         if unreadable > 0 {
             open_root(&opened).map_err(open_error)?;
         }
-        let tree = builder.finish();
+        let cancelled = || match progress.is_cancelled() {
+            true => Err(ScanError::Cancelled),
+            false => Ok(()),
+        };
+        let tree = builder.try_finish_settling(cancelled, |tree, names| {
+            // Opening many files takes a while.
+            if progress.is_cancelled() {
+                return None;
+            }
+            settle(&opened, tree, names, progress)
+        })?;
         Ok(ScanOutcome {
             unreadable: unreadable.saturating_add(tree.skipped()),
             tree,
@@ -260,7 +276,8 @@ impl Walk<'_> {
                 failure = None;
             }
             for worker in workers {
-                if worker.join().is_err() {
+                if let Err(cause) = worker.join() {
+                    discard(cause);
                     failure = Some(ScanError::Io(io::Error::other("a scan thread failed")));
                 }
             }
@@ -342,7 +359,9 @@ impl Walk<'_> {
             }
             first = false;
             let (mut entries, damaged) = parse(bytes(buffer), class);
-            let unmeasured = measure(&mut entries, |name| real_size(&join(path, name)));
+            let unmeasured = measure(&mut entries, |name| {
+                Some(ask_file(&join(path, name))?.allocated)
+            });
             self.add(&entries, path, id, damaged.saturating_add(unmeasured));
         }
         Ok(())
@@ -457,6 +476,8 @@ struct Entry {
     logical: u64,
     allocated: u64,
     modified: i64,
+    /// When anything about the file last changed, as the system counts it.
+    changed: i64,
 }
 
 impl Entry {
@@ -572,6 +593,7 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
                 logical: size(offset_of!(FILE_FULL_DIR_INFO, EndOfFile)),
                 allocated: size(offset_of!(FILE_FULL_DIR_INFO, AllocationSize)),
                 modified: unix_time(i64_at(rest, offset_of!(FILE_FULL_DIR_INFO, LastWriteTime))),
+                changed: i64_at(rest, offset_of!(FILE_FULL_DIR_INFO, ChangeTime)),
             });
         }
         if next == 0 {
@@ -644,8 +666,107 @@ fn open_directory(path: &OsStr, extra_flags: u32) -> io::Result<File> {
         .open(path)
 }
 
-/// The space a file takes, asked without reading it and so without downloading it.
-fn real_size(path: &OsStr) -> Option<u64> {
+/// The values of a file whose names disagree, for the first of them. Corrects `progress`, which
+/// has counted what each name listed.
+fn settle(root: &OsStr, tree: &Tree, names: &[(NodeId, Own)], progress: &Progress) -> Option<Own> {
+    let path_of = |node: NodeId| {
+        let below = tree.path(node).into_iter().skip(1);
+        below.fold(root.to_os_string(), |path, name| {
+            join(&path, &os_name(name))
+        })
+    };
+    let (first, _) = *names.first()?;
+    let actual = actual_values(
+        || ask_file(&path_of(first)),
+        || {
+            names
+                .iter()
+                .filter_map(|&(node, _)| listed_entry(&path_of(node)))
+                .collect()
+        },
+    )?;
+    let counted = names
+        .iter()
+        .fold(0u64, |sum, (_, own)| sum.saturating_add(own.allocated));
+    let count = names.len() as u64;
+    progress.correct_bytes(counted, actual.allocated.saturating_mul(count));
+    Some(actual)
+}
+
+/// What the file says, or else its name that changed last.
+fn actual_values(
+    ask: impl FnOnce() -> Option<Own>,
+    list: impl FnOnce() -> Vec<Entry>,
+) -> Option<Own> {
+    ask().or_else(|| {
+        list()
+            .into_iter()
+            // Ties are broken by the values, so that the order of the names does not count.
+            .max_by_key(|entry| {
+                (
+                    entry.changed,
+                    entry.modified,
+                    entry.logical,
+                    entry.allocated,
+                )
+            })
+            .map(|entry| Own {
+                logical: entry.logical,
+                allocated: entry.allocated,
+                modified: entry.modified,
+            })
+    })
+}
+
+/// What the directory that holds `path` lists for it.
+fn listed_entry(path: &OsStr) -> Option<Entry> {
+    let path = Path::new(path);
+    let directory = open_below(path.parent()?.as_os_str()).ok()?;
+    let name = path.file_name()?;
+    let mut buffer = vec![0u64; BUFFER_WORDS];
+    let mut class = Class::Extended;
+    let mut first = true;
+    loop {
+        if let Err(error) = read_entries(&directory, class.of(first), &mut buffer) {
+            let done = error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32);
+            if done || !first || class == Class::Full {
+                return None;
+            }
+            class = Class::Full;
+            continue;
+        }
+        first = false;
+        let (entries, _) = parse(bytes(&buffer), class);
+        if let Some(entry) = entries.into_iter().find(|entry| entry.name == name) {
+            return Some(entry);
+        }
+    }
+}
+
+/// The reverse of `OsStr::as_encoded_bytes`, which is UTF-8 that also takes lone surrogates.
+fn os_name(bytes: &[u8]) -> OsString {
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut rest = bytes.iter();
+    while let Some(&lead) = rest.next() {
+        let (mut point, more) = match lead {
+            0..0x80 => (u32::from(lead), 0),
+            0x80..0xe0 => (u32::from(lead & 0x1f), 1),
+            0xe0..0xf0 => (u32::from(lead & 0x0f), 2),
+            _ => (u32::from(lead & 0x07), 3),
+        };
+        for _ in 0..more {
+            point = point << 6 | rest.next().map_or(0, |&byte| u32::from(byte & 0x3f));
+        }
+        match char::from_u32(point) {
+            Some(whole) => units.extend_from_slice(whole.encode_utf16(&mut [0; 2])),
+            None => units.push(point as u16),
+        }
+    }
+    OsString::from_wide(&units)
+}
+
+/// What a file says about itself, asked without reading it and so without downloading it.
+fn ask_file(path: &OsStr) -> Option<Own> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(
@@ -667,7 +788,27 @@ fn real_size(path: &OsStr) -> Option<u64> {
         return None;
     }
     // SAFETY: integers and booleans that are zero or were set by the call.
-    u64::try_from(unsafe { info.assume_init() }.AllocationSize).ok()
+    let info = unsafe { info.assume_init() };
+    let mut basic = MaybeUninit::<FILE_BASIC_INFO>::zeroed();
+    // SAFETY: the handle is open and `basic` is writable for the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            basic.as_mut_ptr().cast(),
+            mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    // SAFETY: plain integers that are zero or were set by the call.
+    let basic = unsafe { basic.assume_init() };
+    Some(Own {
+        logical: u64::try_from(info.EndOfFile).ok()?,
+        allocated: u64::try_from(info.AllocationSize).ok()?,
+        modified: unix_time(basic.LastWriteTime),
+    })
 }
 
 struct VolumeFacts {
@@ -974,7 +1115,47 @@ mod tests {
             logical,
             allocated,
             modified: 0,
+            changed: 0,
         }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_asked_is_as_its_latest_name_says() {
+        let listed = |changed, logical| {
+            let mut entry = entry(FILE_ATTRIBUTE_NORMAL, logical, logical);
+            entry.changed = changed;
+            Some(entry)
+        };
+        for names in [
+            [listed(2, 10), listed(3, 20), None],
+            [None, listed(3, 20), listed(2, 30)],
+        ] {
+            let found = actual_values(|| None, || names.into_iter().flatten().collect());
+
+            assert_eq!(found.map(|own| own.logical), Some(20));
+        }
+        assert_eq!(actual_values(|| None, Vec::new), None);
+    }
+
+    #[test]
+    fn a_file_that_can_be_asked_is_not_listed_again() {
+        let asked = Own {
+            logical: 1,
+            allocated: 8,
+            modified: 2,
+        };
+
+        let found = actual_values(|| Some(asked), || panic!("listed again"));
+
+        assert_eq!(found, Some(asked));
+    }
+
+    #[test]
+    fn names_are_read_back_from_their_bytes() {
+        let units = [0x61, 0xe9, 0x20ac, 0xd83d, 0xde00, 0xd800, 0x62, 0xdc00];
+        let name = OsString::from_wide(&units);
+
+        assert_eq!(os_name(name.as_encoded_bytes()), name);
     }
 
     #[test]

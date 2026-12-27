@@ -186,7 +186,21 @@ impl TreeBuilder {
 
     /// Like [`finish`](Self::finish), which can take seconds for millions of
     /// entries, but asks `go_on` between the steps and stops at its error.
-    pub fn try_finish<E>(mut self, go_on: impl Fn() -> Result<(), E>) -> Result<Tree, E> {
+    pub fn try_finish<E>(self, go_on: impl Fn() -> Result<(), E>) -> Result<Tree, E> {
+        self.try_finish_settling(go_on, |_, _| None)
+    }
+
+    /// Like [`try_finish`](Self::try_finish), for records that can be out of date.
+    ///
+    /// `settle` is called once for every file whose several records report
+    /// different values, with each name and what was reported for it, first the
+    /// name that carries the sizes. What it returns replaces that name's values.
+    /// The tree it is given only answers [`Tree::path`].
+    pub fn try_finish_settling<E>(
+        mut self,
+        go_on: impl Fn() -> Result<(), E>,
+        mut settle: impl FnMut(&Tree, &[(NodeId, Own)]) -> Option<Own>,
+    ) -> Result<Tree, E> {
         go_on()?;
         let by_file_id = self.index_by_file_id();
         go_on()?;
@@ -216,7 +230,14 @@ impl TreeBuilder {
             tree.adopt(adopted);
         }
         // Once every node has the parent it will keep, as paths decide.
-        tree.mark_extra_names(&self.further_links);
+        for names in tree.mark_extra_names(&self.further_links) {
+            if let Some(own) = settle(&tree, &names) {
+                let node = &mut tree.nodes[names[0].0.0 as usize];
+                node.logical = own.logical;
+                node.allocated = own.allocated;
+                node.newest = own.modified;
+            }
+        }
         go_on()?;
         tree.link_children();
         // Before the sums, while every node still holds its own values.
@@ -478,7 +499,10 @@ impl Tree {
     }
 
     /// One name of each file keeps the sizes; the others weigh nothing.
-    fn mark_extra_names(&mut self, further_links: &[u32]) {
+    ///
+    /// Returns the names of every file whose records differ, the one that keeps
+    /// the sizes first, each with what it had.
+    fn mark_extra_names(&mut self, further_links: &[u32]) -> Vec<Vec<(NodeId, Own)>> {
         let by_file_id = std::mem::take(&mut self.by_file_id);
         let same_file =
             |&a: &u32, &b: &u32| self.nodes[a as usize].file_id == self.nodes[b as usize].file_id;
@@ -507,10 +531,19 @@ impl Tree {
         };
 
         let mut extra = Vec::new();
+        let mut differing = Vec::new();
         for names in shared {
             // Names that were not ranked tie, and the first of equals is taken.
-            let kept = names.iter().copied().min_by_key(|&n| rank(n));
-            extra.extend(names.iter().copied().filter(|&n| Some(n) != kept));
+            let Some(kept) = names.iter().copied().min_by_key(|&n| rank(n)) else {
+                continue;
+            };
+            let others = names.iter().copied().filter(|&n| n != kept);
+            let own = |n: u32| own_of(&self.nodes[n as usize]);
+            if others.clone().any(|n| own(n) != own(kept)) {
+                let all = iter::once(kept).chain(others.clone());
+                differing.push(all.map(|n| (NodeId(n), own(n))).collect());
+            }
+            extra.extend(others);
         }
         for n in extra {
             let node = &mut self.nodes[n as usize];
@@ -521,6 +554,7 @@ impl Tree {
             node.dirs = 0;
         }
         self.by_file_id = by_file_id;
+        differing
     }
 
     /// The place of each given node, and of its ancestors, among their paths
@@ -633,6 +667,59 @@ fn some_node(index: u32) -> Option<NodeId> {
 mod tests {
     use super::*;
     use crate::record::Link;
+
+    #[test]
+    fn records_that_differ_are_settled_once_for_the_name_with_the_sizes() {
+        let mut builder = TreeBuilder::new(1, b"root");
+        for (file_id, name, logical) in [
+            (7, "b", 100),
+            (8, "same", 5),
+            (7, "a", 200),
+            (8, "as", 5),
+            (7, "c", 100),
+        ] {
+            builder.add(&Record {
+                file_id,
+                links: &[Link {
+                    parent_id: 1,
+                    name: name.as_bytes(),
+                }],
+                logical,
+                allocated: logical,
+                modified: 0,
+                flags: Flags::default(),
+            });
+        }
+        let mut asked = Vec::new();
+
+        let Ok(tree) = builder.try_finish_settling(
+            || Ok::<_, Infallible>(()),
+            |tree, names| {
+                let listed: Vec<_> = names
+                    .iter()
+                    .map(|&(n, own)| (tree.path(n)[1].to_vec(), own.logical))
+                    .collect();
+                asked.push(listed);
+                Some(Own {
+                    logical: 300,
+                    allocated: 400,
+                    modified: 9,
+                })
+            },
+        );
+
+        assert_eq!(
+            asked,
+            [vec![
+                (b"a".to_vec(), 200),
+                (b"b".to_vec(), 100),
+                (b"c".to_vec(), 100)
+            ]]
+        );
+        let totals = tree.totals(tree.root());
+        assert_eq!((totals.logical, totals.allocated), (305, 405));
+        assert_eq!((totals.files, totals.newest), (2, 9));
+    }
 
     fn add_lost_file(builder: &mut TreeBuilder, file_id: u64) {
         builder.add(&Record {

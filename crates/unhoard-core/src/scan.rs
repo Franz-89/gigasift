@@ -120,6 +120,13 @@ impl Progress {
         self.bytes_done.fetch_add(count, Ordering::Relaxed);
     }
 
+    /// Takes back bytes that were counted and counts what turned out to be there instead.
+    pub fn correct_bytes(&self, counted: u64, actual: u64) {
+        // Wrapping, so that one addition also takes away.
+        self.bytes_done
+            .fetch_add(actual.wrapping_sub(counted), Ordering::Relaxed);
+    }
+
     pub fn set_bytes_total(&self, total: u64) {
         self.bytes_total.store(total, Ordering::Relaxed);
     }
