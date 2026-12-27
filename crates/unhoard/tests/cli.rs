@@ -125,3 +125,84 @@ fn executable_carries_the_application_manifest() {
         assert!(executable.contains(expected), "{expected}");
     }
 }
+
+#[test]
+fn scan_folder_json_has_all_fields() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let big = folder.path().join("big");
+    std::fs::create_dir(&big).unwrap();
+    std::fs::write(big.join("data"), vec![1; 200_000]).unwrap();
+    std::fs::write(folder.path().join("note"), vec![1; 100_000]).unwrap();
+    let root = folder.path().to_str().unwrap();
+
+    let output = unhoard(&["scan", root, "--json", "--top", "2", "--full", "--no-save"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["method"], "walk");
+    assert_eq!(report["full_scan_reason"], "requested");
+    let scan_seconds = report["scan_seconds"].as_f64().unwrap();
+    assert!(scan_seconds >= 0.0);
+    assert!(report["total_seconds"].as_f64().unwrap() >= scan_seconds);
+    assert_eq!(report["files"], 2);
+    assert_eq!(report["dirs"], 2);
+    assert_eq!(report["logical"], 300_000);
+    assert!(report["allocated"].as_u64().unwrap() >= 300_000);
+    assert!(report["volume_used"].is_null());
+    assert!(report["unattributed"].is_null());
+    assert_eq!(report["unreadable"], 0);
+    assert!(report["peak_memory"].as_u64().unwrap() > 1 << 20);
+    let top = report["top"].as_array().unwrap();
+    assert_eq!(top.len(), 2);
+    // The folder and its only file weigh the same.
+    assert_eq!(top[0]["path"], format!("{root}\\big"));
+    assert_eq!(top[1]["path"], format!("{root}\\big\\data"));
+    assert!(top[0]["allocated"].as_u64().unwrap() >= 200_000);
+}
+
+#[test]
+fn scan_folder_prints_totals_and_largest_folders() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(folder.path().join("big")).unwrap();
+    std::fs::write(folder.path().join("big").join("data"), vec![1; 1 << 20]).unwrap();
+
+    let output = unhoard(&["scan", folder.path().to_str().unwrap()]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let value = |label: &str| {
+        let line = text.lines().find(|line| line.starts_with(label));
+        line.unwrap_or_else(|| panic!("{label}: {text}"))[label.len()..].trim()
+    };
+    assert_eq!(value("Files"), "1");
+    assert_eq!(value("Folders"), "2");
+    assert_eq!(value("File sizes"), "1.0 MiB");
+    assert_eq!(value("Size on disk"), "1.0 MiB");
+    let largest = text.lines().find(|line| line.ends_with("\\big")).unwrap();
+    assert!(largest.contains("1.0 MiB"), "{largest}");
+    assert!(!text.contains("data"), "{text}");
+}
+
+#[test]
+fn scan_missing_folder_exits_with_1() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let missing = folder.path().join("missing");
+
+    let output = unhoard(&["scan", missing.to_str().unwrap(), "--json"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("not found"), "{text}");
+}
+
+#[test]
+fn scan_wrong_usage_exits_with_2() {
+    assert_usage_error(&["scan"], "nothing to scan");
+    assert_usage_error(&["scan", "a", "b"], "unexpected argument 'b'");
+    assert_usage_error(&["scan", "a", "--top"], "--top needs a number");
+    assert_usage_error(&["scan", "a", "--top", "many"], "--top needs a number");
+    assert_usage_error(&["scan", "--jsno"], "unexpected argument '--jsno'");
+}
