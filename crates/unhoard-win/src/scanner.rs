@@ -129,7 +129,18 @@ impl NtfsScanner {
     /// together, and how many records it reads again at most.
     #[doc(hidden)]
     pub fn with_refresh_limits(mut self, pauses: [Duration; 2], records: usize) -> Self {
-        self.retries = Retries { pauses, records };
+        self.retries = Retries {
+            pauses,
+            records,
+            ..self.retries
+        };
+        self
+    }
+
+    /// Sets how many entries of attribute lists a refresh keeps at most.
+    #[doc(hidden)]
+    pub fn with_list_limit(mut self, listed: usize) -> Self {
+        self.retries.listed = listed;
         self
     }
 
@@ -278,7 +289,8 @@ impl Scanner for NtfsScanner {
             false => MOST_READERS,
         };
         let limit = most_changed(tree.len());
-        let changes = VolumeChanges::new(source, geometry, progress, limit, readers);
+        let listed = self.retries.listed;
+        let changes = VolumeChanges::new(source, geometry, progress, limit, readers, listed);
         let cancel_reads = || source.cancel_reads();
         let gathered = cancellable(source, progress, || {
             gather(&changes, tree, meta, self.retries, &cancel_reads)

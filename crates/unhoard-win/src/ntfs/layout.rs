@@ -22,7 +22,7 @@ const DATA: u32 = 0x80;
 const BITMAP: u32 = 0xB0;
 
 /// NTFS does not let an attribute list grow beyond this.
-const MAX_LIST_LEN: u64 = 256 * 1024;
+pub(super) const MAX_LIST_LEN: u64 = 256 * 1024;
 const MAX_CHUNK_LEN: u64 = 4 * 1024 * 1024;
 /// Reading through a free stretch up to this long is quicker than seeking over it.
 pub const MAX_GAP_LEN: u64 = 256 * 1024;

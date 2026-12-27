@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Ioctl::{
 
 use super::assembly::{List, Piece, RECORD_NUMBER_MASK, names};
 use super::collect::{Again, Batch, Failures, Now, Reread, Slot, look_closely, read_list, settle};
-use super::layout::{Geometry, check};
+use super::layout::{Geometry, MAX_LIST_LEN, check};
 use super::reader::{VolumeReader, discard, thread_failed, watch};
 use super::record::{Held, ParsedRecord, Run};
 use crate::volume::{QuietErrors, scan_error};
@@ -155,11 +155,16 @@ pub(crate) struct Retries {
     /// Records read again at most, in all rounds. Those that a file lists without having them
     /// count from the first round on.
     pub records: usize,
+    /// Entries of attribute lists that are kept at most.
+    pub listed: usize,
 }
 
 pub(crate) const RETRIES: Retries = Retries {
     pauses: [Duration::from_millis(100), Duration::from_millis(400)],
     records: 20_000,
+    // Some 350 MB with what is made of them. The largest files alone, which are always read, can
+    // have lists of eight thousand each.
+    listed: 4_000_000,
 };
 
 /// Brings `tree` up to date with what the journal says has changed since `meta` was made. If it
@@ -238,7 +243,9 @@ pub(crate) fn gather(
         return full(FullScanReason::TooManyChanges);
     }
 
-    let mut ids = unannounced(tree);
+    let Some(mut ids) = unannounced(tree) else {
+        return full(FullScanReason::TooManyChanges);
+    };
     ids.extend_from_slice(&changed);
     let (readings, doubtful) = match read_in_rounds(source, ids, retries, cancel_reads) {
         Ok(read) => read,
@@ -382,7 +389,10 @@ impl Readings<'_> {
                     continue;
                 }
                 if from.is_some_and(|from| !self.fits(from, id)) {
-                    spend(1)?;
+                    // Later rounds have paid for reading it.
+                    if self.round == 0 {
+                        spend(1)?;
+                    }
                     continue;
                 }
                 self.ids.insert(id);
@@ -538,20 +548,22 @@ pub(crate) fn most_changed(entries: usize) -> usize {
 
 /// The files that can change without an entry in the journal: those of the file system, those
 /// a scan could not place, as it may have caught them half made, with the folders or files
-/// they belong to, and the largest ones.
-fn unannounced(tree: &Tree) -> Vec<u64> {
+/// they belong to, and the largest ones. `None` if a full scan is the quicker way to so many.
+fn unannounced(tree: &Tree) -> Option<Vec<u64>> {
     let mut ids = Vec::new();
     // The smallest of the largest is on top.
     let mut largest = BinaryHeap::with_capacity(LARGEST_REREAD + 1);
     let mut pending = vec![(tree.root(), false)];
     while let Some((folder, within)) = pending.pop() {
+        // What is in a folder that has no place itself is where it belongs.
+        let unplaced = tree.flags(folder).contains(Flags::SYNTHETIC);
         for id in tree.children(folder) {
             let file_id = tree.file_id(id);
             let number = file_id & RECORD_NUMBER_MASK;
             let flags = tree.flags(id);
             let synthetic = flags.contains(Flags::SYNTHETIC);
-            let special = within || synthetic || number == EXTEND_RECORD;
-            if !synthetic && (special || number < FIRST_USER_RECORD) {
+            let special = within || number == EXTEND_RECORD;
+            if !synthetic && (special || unplaced || number < FIRST_USER_RECORD) {
                 ids.push(file_id);
                 // What could not be read then would not have an entry of its own now.
                 ids.extend(tree.adopted_parent_id(id));
@@ -566,9 +578,13 @@ fn unannounced(tree: &Tree) -> Vec<u64> {
             }
         }
     }
+    // On a small volume the files of the file system can be more than its share.
+    if ids.len() > most_changed(tree.len()) + LARGEST_REREAD {
+        return None;
+    }
     ids.push(tree.file_id(tree.root()));
     ids.extend(largest.into_iter().map(|Reverse((_, file_id))| file_id));
-    ids
+    Some(ids)
 }
 
 fn reader_threads(records: usize, processors: usize, readers: usize) -> usize {
@@ -675,6 +691,8 @@ const CHANGES_THE_FOLDER: u32 = USN_REASON_FILE_CREATE
     | USN_REASON_HARD_LINK_CHANGE;
 /// Journal entries asked for at a time.
 const JOURNAL_BUFFER: usize = 64 * 1024;
+/// Of an attribute list, for an attribute without a name.
+const SMALLEST_LIST_ENTRY: usize = 0x1A;
 /// What precedes the record in the answer to `FSCTL_GET_NTFS_FILE_RECORD`.
 const RECORD_HEADER: usize = 12;
 
@@ -687,6 +705,8 @@ pub(crate) struct VolumeChanges<'a> {
     /// Collecting stops once more files than this have changed.
     limit: usize,
     readers: usize,
+    /// How many entries of attribute lists may still be kept.
+    listed_left: AtomicUsize,
     failures: Failures,
     records_read: AtomicUsize,
     /// The code of the last record read that failed.
@@ -700,6 +720,7 @@ impl<'a> VolumeChanges<'a> {
         progress: &'a Progress,
         limit: usize,
         readers: usize,
+        listed: usize,
     ) -> Self {
         Self {
             source,
@@ -707,6 +728,7 @@ impl<'a> VolumeChanges<'a> {
             progress,
             limit,
             readers,
+            listed_left: AtomicUsize::new(listed),
             failures: Failures::default(),
             records_read: AtomicUsize::new(0),
             last_failure: Mutex::default(),
@@ -759,9 +781,22 @@ impl<'a> VolumeChanges<'a> {
             }
             fetched => fetched?,
         };
-        if let Slot::Record(piece) = &mut slot
-            && let Some(List::Elsewhere { runs, len }) = &piece.list
-        {
+        let Slot::Record(piece) = &mut slot else {
+            return Ok(slot);
+        };
+        let entries = match &piece.list {
+            None => 0,
+            Some(List::Here(listed)) => listed.len(),
+            // Before it is read, and not less than the read is worth.
+            Some(List::Elsewhere { len, .. }) => {
+                1 + (*len).min(MAX_LIST_LEN) as usize / SMALLEST_LIST_ENTRY
+            }
+        };
+        let take = |left: usize| left.checked_sub(entries);
+        self.listed_left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
+            .map_err(|_| too_much_to_read())?;
+        if let Some(List::Elsewhere { runs, len }) = &piece.list {
             let list = read_list(self.source, self.geometry, &self.failures, runs, *len)?;
             // Without it, the file is not consistent.
             piece.list = list.map(List::Here).or(piece.list.take());
@@ -770,9 +805,10 @@ impl<'a> VolumeChanges<'a> {
     }
 }
 
-/// A full scan is the quicker way through a volume with so much that will not read.
+/// A full scan is the quicker way through a volume with so much that will not read, or files in
+/// so many pieces.
 fn too_much_to_read() -> ScanError {
-    ScanError::Unsupported("too much of the volume does not read".to_string())
+    ScanError::Unsupported("too much of the volume to read one by one".to_string())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

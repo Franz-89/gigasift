@@ -1123,6 +1123,68 @@ fn large_open_file_is_updated_without_a_journal_entry() {
     assert_eq!(*read, largest);
 }
 
+/// [`told`] with 400 files and these further ones, of no size, each with the id of its parent.
+fn told_with(entries: impl Iterator<Item = (u64, u64, Flags)>) -> (Tree, SnapshotMeta, Told) {
+    let (_, meta, mut source) = told(400);
+    let mut builder = TreeBuilder::new(TOLD_ROOT, b"T:\\");
+    for (file_id, parent_id, flags) in entries {
+        let mut record = told_record(file_id, 0);
+        record.links[0].parent_id = parent_id;
+        record.flags = flags;
+        source.records.insert(file_id, Some(record));
+    }
+    for record in source.records.values().flatten() {
+        if record.file_id != TOLD_ROOT {
+            record.with_record(|record: &Record<'_>| builder.add(record));
+        }
+    }
+    (builder.finish(), meta, source)
+}
+
+#[test]
+fn what_is_in_a_folder_without_a_place_is_not_read_every_time() {
+    const EXTEND: u64 = 11;
+    const LOST: u64 = 9_999;
+    let folder = [
+        (EXTEND, TOLD_ROOT, Flags::DIRECTORY),
+        (3_000, EXTEND, Flags::DIRECTORY),
+        (3_001, 3_000, Flags::default()),
+        (2_000, LOST, Flags::DIRECTORY),
+        (2_001, 2_000, Flags::DIRECTORY),
+    ];
+    let files = (2_002..2_050).map(|id| (id, 2_000 + id % 2, Flags::default()));
+    let (mut tree, mut meta, mut source) = told_with(folder.into_iter().chain(files));
+    source.records.insert(LOST, None);
+    assert_eq!(tree.children(tree.orphans().unwrap()).count(), 1);
+    let result = refresh_tree(&source, &mut tree, &mut meta).unwrap();
+
+    assert_eq!(result, Refresh::Updated { changed: 0 });
+    let lost = tree.orphans().unwrap();
+    assert_eq!((tree.len(), tree.totals(lost).files), (455, 48));
+    let read = source.read.lock().unwrap();
+    let largest = 1_144..1_400;
+    let others = [TOLD_ROOT, EXTEND, 3_000, 3_001, 2_000, LOST];
+    let expected: BTreeSet<u64> = largest.chain(others).collect();
+    assert_eq!(*read, expected);
+}
+
+#[test]
+fn too_many_files_without_a_place_need_a_full_scan() {
+    // The largest files and a tenth of all are read in any case.
+    for (lost, enough) in [(150, true), (400, false)] {
+        let files = (0..lost).map(|n| (2_000 + n, 9_999, Flags::default()));
+        let (mut tree, mut meta, mut source) = told_with(files);
+        source.records.insert(9_999, None);
+        let result = refresh_tree(&source, &mut tree, &mut meta).unwrap();
+        let expected = match enough {
+            true => Refresh::Updated { changed: 0 },
+            false => Refresh::FullScanNeeded(FullScanReason::TooManyChanges),
+        };
+        assert_eq!(result, expected, "{lost}");
+        assert_eq!(source.read.lock().unwrap().is_empty(), !enough, "{lost}");
+    }
+}
+
 #[test]
 fn failed_refresh_leaves_cursor_unchanged() {
     let (mut tree, mut meta, mut source) = told(50);
@@ -2224,6 +2286,68 @@ fn lists_full_of_senseless_numbers_need_a_full_scan() {
     let reason = FullScanReason::TooManyChanges;
     assert_eq!(result, Refresh::FullScanNeeded(reason));
     assert!(reads.len() < 90_000, "{} of 120,000 read", reads.len());
+}
+
+#[test]
+fn a_reference_that_does_not_belong_is_charged_once_for_each_look() {
+    // Record 170 is another file. In the first round it is one record read for nothing. In each
+    // of the other two it is read again, and so is record 24.
+    for (enough, again) in [(true, 5), (false, 4)] {
+        let mut now = volume();
+        now.put(24, in_parts(24, "file", &[("a", 170)]));
+        now.put(170, named(root(), "other"));
+        now.disk.entries = grew(24);
+        let (result, ..) = refresh_counting_reads(now, again);
+        let expected = match enough {
+            true => Refresh::Updated { changed: 1 },
+            false => Refresh::FullScanNeeded(FullScanReason::TooManyChanges),
+        };
+        assert_eq!(result, expected, "{again}");
+    }
+}
+
+#[test]
+fn attribute_lists_with_too_many_entries_need_a_full_scan() {
+    // One file has its list in its record, with three entries for itself and one for each of two
+    // extensions. The other has a list elsewhere, which counts by its length.
+    let len = 3_200;
+    let needed = 3 + 1 + len / 0x1A;
+    for (limit, enough) in [(needed, true), (needed - 1, false)] {
+        let mut now = volume();
+        now.put(24, in_parts(24, "file", &[("a", 100), ("b", 101)]));
+        now.put(100, part(reference(24, 1), "a", 2));
+        now.put(101, part(reference(24, 1), "b", 3));
+        let own = reference(25, 1);
+        let mut last = list_entry(FILE_NAME, 0, own);
+        last.resize(len - 0x20, 0);
+        put16(&mut last, 4, len as u16 - 0x20);
+        let list = [list_entry(STANDARD_INFORMATION, 0, own), last].concat();
+        let at = (3_000 * CLUSTER) as usize;
+        now.disk.bytes[at..at + list.len()].copy_from_slice(&list);
+        let attribute = NonResident {
+            allocated: CLUSTER,
+            real: len as u64,
+            runs: encode_runs(&[(Some(3_000), 1)]),
+            ..NonResident::default()
+        };
+        let other = named(root(), "other").non_resident(ATTRIBUTE_LIST, "", attribute);
+        now.put(25, other);
+        now.disk.entries = [24, 25].into_iter().flat_map(grew).collect();
+        now.disk.journal = Some(Cursor {
+            journal_id: 77,
+            next_usn: 10_000,
+        });
+        let mut old = volume().scan();
+        let scanner = now.scanner(None).0.with_list_limit(limit);
+        // Without a second look, which would count again.
+        let scanner = scanner.with_refresh_limits(NO_PAUSES, 0);
+        let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+        let expected = match enough {
+            true => Refresh::Updated { changed: 2 },
+            false => Refresh::FullScanNeeded(FullScanReason::TooManyChanges),
+        };
+        assert_eq!(result.unwrap(), expected, "{limit}");
+    }
 }
 
 #[test]
