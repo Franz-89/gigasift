@@ -12,7 +12,7 @@ use unhoard_core::record::Flags;
 
 use super::record::{
     AttributeList, Held, ParsedRecord, RecordError, Run, StreamPart, listed_records, parse_record,
-    resident_attribute_list, stream_parts,
+    parse_restored_record, resident_attribute_list, stream_parts,
 };
 
 pub(super) const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -43,18 +43,36 @@ impl Piece {
     /// Interprets a record like [`parse_record`]. Most files are whole, and need no looking
     /// after: for them this is all.
     pub fn parse(buf: &mut [u8], number: u64) -> Result<Option<Self>, RecordError> {
-        let Some(record) = parse_record(buf, number)? else {
-            return Ok(None);
-        };
-        if record.base_id.is_some() || record.attribute_list.is_some() {
-            return Self::with_parts(record, buf, number).map(Some);
+        Self::of(parse_record(buf, number)?, buf, number)
+    }
+
+    /// [`Piece::parse`] for a record whose replaced bytes are already back in place, as the file
+    /// system hands it out.
+    pub fn parse_restored(buf: &mut [u8], number: u64) -> Result<Option<Self>, RecordError> {
+        Self::of(parse_restored_record(buf, number)?, buf, number)
+    }
+
+    fn of(
+        record: Option<ParsedRecord>,
+        buf: &[u8],
+        number: u64,
+    ) -> Result<Option<Self>, RecordError> {
+        match record {
+            Some(record) if record.base_id.is_some() || record.attribute_list.is_some() => {
+                Self::with_parts(record, buf, number).map(Some)
+            }
+            record => Ok(record.map(Self::whole)),
         }
-        Ok(Some(Self {
+    }
+
+    /// A file that `record` describes entirely.
+    pub fn whole(record: ParsedRecord) -> Self {
+        Self {
             record,
             parts: Vec::new(),
             attributes: 0,
             list: None,
-        }))
+        }
     }
 
     /// Adds to `record` the parts of streams that `buf`, from which it comes, says it holds.

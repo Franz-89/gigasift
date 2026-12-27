@@ -97,6 +97,19 @@ pub enum RecordError {
 /// Interprets record `number`, restoring in `buf` the bytes that the update
 /// sequence replaced. `None`: the record is not in use.
 pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>, RecordError> {
+    parse(buf, number, true)
+}
+
+/// [`parse_record`] for a record as the file system hands it out, with those bytes already in
+/// place.
+pub(super) fn parse_restored_record(
+    buf: &mut [u8],
+    number: u64,
+) -> Result<Option<ParsedRecord>, RecordError> {
+    parse(buf, number, false)
+}
+
+fn parse(buf: &mut [u8], number: u64, on_disk: bool) -> Result<Option<ParsedRecord>, RecordError> {
     if !buf.starts_with(b"FILE") {
         // A slot that was never written holds nothing that could be lost.
         return if !buf.is_empty() && buf.iter().all(|&byte| byte == 0) {
@@ -113,7 +126,9 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
     if record_flags & RECORD_IN_USE == 0 {
         return Ok(None);
     }
-    apply_fixup(buf)?;
+    if on_disk {
+        apply_fixup(buf)?;
+    }
 
     let base = u64_at(buf, 0x20)?;
     let base_id = (base != 0).then_some(base);

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
@@ -9,7 +10,9 @@ use unhoard_core::scan::{
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::Tree;
 
-use crate::ntfs::journal::Cursor;
+use crate::ntfs::journal::{
+    Cursor, MOST_READERS, RETRIES, Retries, VolumeChanges, commit, gather, most_changed,
+};
 use crate::ntfs::layout::{Geometry, MAX_GAP_LEN};
 use crate::ntfs::reader::{Pace, VolumeReader, cancellable, open_volume_for, read_index};
 use crate::volume::{DriveKind, QuietErrors, Volume, is_elevated, volume_of};
@@ -96,6 +99,7 @@ pub struct NtfsScanner {
     source: Option<(Arc<dyn VolumeReader>, Geometry)>,
     fallback: Option<WalkScanner>,
     on_fallback: Option<FallbackNotice>,
+    retries: Retries,
 }
 
 /// Told why the index cannot be used.
@@ -115,7 +119,16 @@ impl NtfsScanner {
             source: None,
             fallback: Some(folder_scanner(volume)),
             on_fallback: None,
+            retries: RETRIES,
         }
+    }
+
+    /// Sets how long a refresh waits before each further look at the files that did not fit
+    /// together, and how many records it reads again at most.
+    #[doc(hidden)]
+    pub fn with_refresh_limits(mut self, pauses: [Duration; 2], records: usize) -> Self {
+        self.retries = Retries { pauses, records };
+        self
     }
 
     /// Scans a volume that is already open, or is not on a disk at all.
@@ -131,6 +144,7 @@ impl NtfsScanner {
             source: Some((source, geometry)),
             fallback,
             on_fallback: None,
+            retries: RETRIES,
         }
     }
 
@@ -188,13 +202,58 @@ impl Scanner for NtfsScanner {
         }
     }
 
+    /// Brings the tree of an earlier index scan up to date from the change journal, much
+    /// faster than a new scan.
+    ///
+    /// A file held open for writing can keep an old size and time until it is closed, as the
+    /// journal does not mention it again while it grows.
     fn refresh(
         &self,
-        _tree: &mut Tree,
-        _meta: &mut SnapshotMeta,
-        _progress: &Progress,
+        tree: &mut Tree,
+        meta: &mut SnapshotMeta,
+        progress: &Progress,
     ) -> Result<Refresh, ScanError> {
-        Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported))
+        let _quiet = QuietErrors::new();
+        let cancelled = || match progress.is_cancelled() {
+            true => Err(ScanError::Cancelled),
+            false => Ok(()),
+        };
+        cancelled()?;
+        let opened;
+        let (source, geometry) = match &self.source {
+            Some((source, geometry)) => (&**source, geometry),
+            None => match open_volume_for(&self.root, progress) {
+                Ok(volume) => {
+                    opened = volume;
+                    (&opened.0 as &dyn VolumeReader, &opened.1)
+                }
+                Err(ScanError::Unsupported(_) | ScanError::AccessDenied) => {
+                    return Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported));
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        if meta.volume_id != source.volume_id() {
+            return Ok(Refresh::FullScanNeeded(FullScanReason::VolumeChanged));
+        }
+        // The check the layout of a full scan makes before anything is sized after these.
+        if geometry.check().is_err() {
+            return Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported));
+        }
+        let source = &*source.for_one_scan();
+        // On a disk that seeks, more reads at a time only make it go back and forth.
+        let readers = match self.pace == PACE_ROTATIONAL {
+            true => self.pace.reads,
+            false => MOST_READERS,
+        };
+        let limit = most_changed(tree.len());
+        let changes = VolumeChanges::new(source, geometry, progress, limit, readers);
+        let cancel_reads = || source.cancel_reads();
+        let gathered = cancellable(source, progress, || {
+            gather(&changes, tree, meta, self.retries, &cancel_reads)
+        })?;
+        cancelled()?;
+        Ok(commit(gathered, tree, meta))
     }
 }
 

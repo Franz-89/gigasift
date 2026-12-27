@@ -738,7 +738,7 @@ impl Geometry {
         Ok(())
     }
 
-    fn check(&self) -> Result<(), ScanError> {
+    pub(crate) fn check(&self) -> Result<(), ScanError> {
         self.check_sizes()?;
         let volume = self
             .total_clusters

@@ -5,6 +5,7 @@
 //! than interpret records, it always has the next read at hand.
 
 use std::any::Any;
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem;
@@ -68,6 +69,11 @@ pub trait VolumeReader: BlockSource + Send {
 
     /// The same volume for one scan alone: cancelling its reads leaves those of others in peace.
     fn for_one_scan(&self) -> Box<dyn VolumeReader + '_>;
+
+    /// Sends a control code that only reads and returns the bytes written to `output`.
+    fn control(&self, _code: u32, _input: &[u8], _output: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// An NTFS volume opened for reading only.
@@ -284,6 +290,35 @@ impl VolumeSource {
         Ok(transferred as usize)
     }
 
+    fn control_on(
+        &self,
+        operations: &Operations,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> io::Result<usize> {
+        let in_len = u32::try_from(input.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let out_len = u32::try_from(output.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let (input, output) = (in_buffer(input), out_buffer(output));
+        self.wait_for(operations, 0, |handle, state| {
+            // SAFETY: `input` is readable and `output` writable for the lengths given, or null
+            // for a length of zero, and they, like `state`, outlive the call: `wait_for`
+            // returns only when it has ended.
+            unsafe {
+                DeviceIoControl(
+                    handle,
+                    code,
+                    input,
+                    in_len,
+                    output,
+                    out_len,
+                    ptr::null_mut(),
+                    state,
+                )
+            }
+        })
+    }
+
     fn journal(&self, operations: &Operations) -> Option<Cursor> {
         let journal: USN_JOURNAL_DATA_V0 = self.query(operations, FSCTL_QUERY_USN_JOURNAL).ok()?;
         Some(Cursor {
@@ -380,6 +415,27 @@ impl VolumeReader for VolumeSource {
             operations: Operations::default(),
         })
     }
+
+    fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+        self.control_on(&self.operations, code, input, output)
+    }
+}
+
+/// Windows wants a null pointer for a buffer of no length, which an empty slice does not give.
+fn in_buffer(bytes: &[u8]) -> *const c_void {
+    if bytes.is_empty() {
+        ptr::null()
+    } else {
+        bytes.as_ptr().cast()
+    }
+}
+
+fn out_buffer(bytes: &mut [u8]) -> *mut c_void {
+    if bytes.is_empty() {
+        ptr::null_mut()
+    } else {
+        bytes.as_mut_ptr().cast()
+    }
 }
 
 /// A volume that others may be reading too.
@@ -409,6 +465,11 @@ impl VolumeReader for OneScan<'_> {
 
     fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
         self.volume.for_one_scan()
+    }
+
+    fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+        self.volume
+            .control_on(&self.operations, code, input, output)
     }
 }
 
@@ -511,7 +572,7 @@ pub(crate) fn cancellable<T: Send>(
 
 /// Waits until the other side of `ended` is gone, calling `cancel` again and again once the scan
 /// is cancelled: there may be a next operation after the one it has ended.
-fn watch(ended: &Receiver<()>, progress: &Progress, cancel: impl Fn()) {
+pub(super) fn watch(ended: &Receiver<()>, progress: &Progress, cancel: impl Fn()) {
     while ended.recv_timeout(TICK) == Err(RecvTimeoutError::Timeout) {
         if progress.is_cancelled() {
             cancel();
@@ -532,7 +593,7 @@ pub(crate) fn discard(cause: Box<dyn Any + Send>) {
     mem::forget(cause);
 }
 
-fn thread_failed() -> ScanError {
+pub(super) fn thread_failed() -> ScanError {
     ScanError::Io(io::Error::other("a scan thread failed"))
 }
 
@@ -824,6 +885,15 @@ mod tests {
 
     fn content(sectors: usize) -> Vec<u8> {
         (0..sectors * 4096).map(|at| (at / 7 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_buffer_of_no_length_is_passed_as_null() {
+        assert!(in_buffer(&[]).is_null());
+        assert!(out_buffer(&mut []).is_null());
+        let mut bytes = [0; 4];
+        assert_eq!(out_buffer(&mut bytes), bytes.as_mut_ptr().cast());
+        assert_eq!(in_buffer(&bytes), bytes.as_ptr().cast());
     }
 
     #[test]
