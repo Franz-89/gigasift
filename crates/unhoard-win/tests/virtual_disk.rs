@@ -31,12 +31,15 @@ use unhoard_win::scanner::{NtfsScanner, Target, choose_scanner, method_for};
 use unhoard_win::volume::{Volume, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser,
-    RevertToSelf, SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
+    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
+    TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken,
+    PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+};
 
 /// The label the script gives the disk it creates. No other drive is written to.
 const LABEL: &str = "UNHOARDTEST";
@@ -679,72 +682,104 @@ fn exfat_and_refs_use_walk() {
     }
 }
 
-/// The current thread without the rights of an administrator, until dropped.
-struct StandardUser;
+/// The token of this process without the rights of an administrator.
+fn restricted_token() -> OwnedHandle {
+    let mut process = ptr::null_mut();
+    // SAFETY: the pseudo handle of this process is valid and `process` is writable.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut process) };
+    assert_ne!(opened, 0, "{}", io::Error::last_os_error());
+    // SAFETY: the call succeeded, so the handle is owned by nothing else.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
 
-impl StandardUser {
-    fn new() -> Self {
-        let mut process = ptr::null_mut();
-        // SAFETY: the pseudo handle of this process is valid and `process` is writable.
-        let opened =
-            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut process) };
-        assert_ne!(opened, 0, "{}", io::Error::last_os_error());
-        // SAFETY: the call succeeded, so the handle is owned by nothing else.
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
-
-        // Room for the longest identifier, aligned as one must be.
-        let mut administrators = [0u32; 17];
-        let mut length = mem::size_of_val(&administrators) as u32;
-        // SAFETY: `administrators` is writable for `length` bytes.
-        let made = unsafe {
-            CreateWellKnownSid(
-                WinBuiltinAdministratorsSid,
-                ptr::null_mut(),
-                administrators.as_mut_ptr().cast(),
-                &mut length,
-            )
-        };
-        assert_ne!(made, 0, "{}", io::Error::last_os_error());
-        let disabled = SID_AND_ATTRIBUTES {
-            Sid: administrators.as_mut_ptr().cast(),
-            Attributes: 0,
-        };
-        let mut restricted = ptr::null_mut();
-        // SAFETY: one identifier is passed, the other lists are empty, `restricted` is writable.
-        let made = unsafe {
-            CreateRestrictedToken(
-                process.as_raw_handle(),
-                DISABLE_MAX_PRIVILEGE,
-                1,
-                &disabled,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                &mut restricted,
-            )
-        };
-        assert_ne!(made, 0, "{}", io::Error::last_os_error());
-        // SAFETY: the call succeeded, so the handle is owned by nothing else.
-        let restricted = unsafe { OwnedHandle::from_raw_handle(restricted) };
-        // SAFETY: the token is open with all access.
-        let done = unsafe { ImpersonateLoggedOnUser(restricted.as_raw_handle()) };
-        assert_ne!(done, 0, "{}", io::Error::last_os_error());
-        Self
-    }
+    // Room for the longest identifier, aligned as one must be.
+    let mut administrators = [0u32; 17];
+    let mut length = mem::size_of_val(&administrators) as u32;
+    // SAFETY: `administrators` is writable for `length` bytes.
+    let made = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            ptr::null_mut(),
+            administrators.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    assert_ne!(made, 0, "{}", io::Error::last_os_error());
+    let disabled = SID_AND_ATTRIBUTES {
+        Sid: administrators.as_mut_ptr().cast(),
+        Attributes: 0,
+    };
+    let mut restricted = ptr::null_mut();
+    // SAFETY: one identifier is passed, the other lists are empty, `restricted` is writable.
+    let made = unsafe {
+        CreateRestrictedToken(
+            process.as_raw_handle(),
+            DISABLE_MAX_PRIVILEGE,
+            1,
+            &disabled,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut restricted,
+        )
+    };
+    assert_ne!(made, 0, "{}", io::Error::last_os_error());
+    // SAFETY: the call succeeded, so the handle is owned by nothing else.
+    unsafe { OwnedHandle::from_raw_handle(restricted) }
 }
 
-impl Drop for StandardUser {
-    fn drop(&mut self) {
-        // SAFETY: takes no arguments.
-        let reverted = unsafe { RevertToSelf() };
-        // A thread must not carry on with a token it was not meant to keep.
-        assert_ne!(reverted, 0, "{}", io::Error::last_os_error());
-    }
+/// Runs this test program once more with `token`, and returns the exit code.
+fn run_with_token(token: &OwnedHandle, arguments: &str) -> u32 {
+    let program = env::current_exe().unwrap();
+    let line = format!("\"{}\" {arguments}", program.display());
+    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    let startup = STARTUPINFOW {
+        cb: mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut started = PROCESS_INFORMATION::default();
+    // SAFETY: the token is open with all access, `line` is null-terminated and writable,
+    // `startup` and `started` outlive the call, and null stands for the defaults.
+    let created = unsafe {
+        CreateProcessAsUserW(
+            token.as_raw_handle(),
+            ptr::null(),
+            line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            0,
+            ptr::null(),
+            ptr::null(),
+            &startup,
+            &mut started,
+        )
+    };
+    assert_ne!(created, 0, "{}", io::Error::last_os_error());
+    // SAFETY: the call succeeded, so both handles are owned by nothing else.
+    let (process, _thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(started.hProcess),
+            OwnedHandle::from_raw_handle(started.hThread),
+        )
+    };
+    let mut code = 0;
+    // SAFETY: the handle is open and `code` is writable.
+    let read = unsafe {
+        WaitForSingleObject(process.as_raw_handle(), INFINITE);
+        GetExitCodeProcess(process.as_raw_handle(), &mut code)
+    };
+    assert_ne!(read, 0, "{}", io::Error::last_os_error());
+    code
 }
 
-/// The runner has no standard user to start a process as, so the calling thread gives up the
-/// rights of the administrators with a restricted token. The process still counts as elevated,
+/// Marks the run of this program that has the restricted token.
+const AS_STANDARD_USER: &str = "as-standard-user";
+/// What that run exits with once all it checks holds.
+const PASSED: u32 = 42;
+
+/// The runner has no standard user, so the test runs itself again in a process whose token
+/// has given up the rights of the administrators. That process may still count as elevated,
 /// so this shows what happens when the volume cannot be opened; the choice made for a process
 /// that is not elevated is `method_for`.
 ///
@@ -759,10 +794,25 @@ fn standard_user_falls_back_to_walk() {
     let system = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
     let volume = volume_of(Path::new(&format!("{system}\\"))).unwrap();
     assert_eq!(volume.file_system, "NTFS");
-    assert_eq!(
-        method_for(&Target::Volume(volume.clone()), false),
-        Method::Walk
-    );
+
+    // `--skip` with a name no test has only carries the mark.
+    if !env::args().any(|argument| argument == AS_STANDARD_USER) {
+        assert_eq!(method_for(&Target::Volume(volume), false), Method::Walk);
+        let code = run_with_token(
+            &restricted_token(),
+            &format!(
+                "--exact standard_user_falls_back_to_walk --ignored --nocapture \
+                 --skip {AS_STANDARD_USER}"
+            ),
+        );
+        assert_eq!(code, PASSED, "the run without administrator rights failed");
+        return;
+    }
+
+    let refused = File::open(format!(r"\\.\{system}"))
+        .map(drop)
+        .map_err(|error| error.kind());
+    assert_eq!(refused, Err(io::ErrorKind::PermissionDenied));
 
     let reason = Arc::new(Mutex::new(None));
     let told = Arc::clone(&reason);
@@ -771,7 +821,7 @@ fn standard_user_falls_back_to_walk() {
     });
     let progress = Progress::default();
     let ended = AtomicBool::new(false);
-    let (refused, result) = thread::scope(|scope| {
+    let result = thread::scope(|scope| {
         scope.spawn(|| {
             // The index counts nothing before it is open, so what is counted is listed.
             while progress.items() == 0 && !ended.load(Ordering::Relaxed) {
@@ -779,20 +829,15 @@ fn standard_user_falls_back_to_walk() {
             }
             progress.cancel();
         });
-        let restricted = StandardUser::new();
-        let refused = File::open(format!(r"\\.\{system}"))
-            .map(drop)
-            .map_err(|error| error.kind());
         let result = scanner.scan(&progress);
-        drop(restricted);
         ended.store(true, Ordering::Relaxed);
-        (refused, result)
+        result
     });
 
-    assert_eq!(refused, Err(io::ErrorKind::PermissionDenied));
     assert_eq!(
         reason.lock().unwrap().as_deref(),
-        Some(ScanError::AccessDenied.to_string().as_str())
+        Some(ScanError::AccessDenied.to_string().as_str()),
+        "{result:?}"
     );
     assert!(progress.items() > 0, "no folder was listed: {result:?}");
     match result {
@@ -800,4 +845,5 @@ fn standard_user_falls_back_to_walk() {
         Ok(outcome) => assert_eq!(outcome.method, Method::Walk),
         Err(error) => panic!("{error}"),
     }
+    std::process::exit(PASSED as i32);
 }
