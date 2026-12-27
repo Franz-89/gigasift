@@ -45,8 +45,11 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::volume::{DriveKind, QuietErrors, Volume};
 
-/// The tree's id of the scanned folder. Entries that get no id from the file system are
-/// numbered downwards from here, far from the ids that file systems give.
+/// Ids from here up are the scanner's to give. NTFS does not reach them, and a system that does
+/// has its id replaced like one that does not fit 64 bits.
+const INVENTED_MIN: u64 = 0xFFFF_FFFF_0000_0000;
+/// The tree's id of the scanned folder; entries without one are numbered downwards from here.
+/// The tree keeps the value above it for itself.
 const ROOT_ID: u64 = u64::MAX - 1;
 /// Set in the tags of reparse points that stand for another name, as links do.
 const NAME_SURROGATE: u32 = 0x2000_0000;
@@ -126,6 +129,7 @@ impl Scanner for WalkScanner {
                 pending: Vec::new(),
                 busy: 0,
                 stopped: false,
+                out_of_ids: false,
                 unreadable: 0,
             }),
             changed: Condvar::new(),
@@ -147,11 +151,17 @@ impl Scanner for WalkScanner {
             ids,
             pending,
             unreadable,
+            out_of_ids,
             ..
         } = walk
             .state
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
+        if out_of_ids {
+            return Err(ScanError::Unsupported(
+                "too many entries without a file id".to_string(),
+            ));
+        }
         // Before the tree is linked, which needs memory of its own.
         drop((ids, pending));
         // A drive unplugged on the way would otherwise look like many closed folders.
@@ -200,6 +210,8 @@ struct State {
     /// Workers that may still add to `pending`.
     busy: usize,
     stopped: bool,
+    /// An entry needed an id and none was left: the tree would be wrong.
+    out_of_ids: bool,
     unreadable: u64,
 }
 
@@ -352,7 +364,11 @@ impl Walk<'_> {
             // Directories have one name, and a number of their own keeps a server that
             // repeats ids from mixing up what they hold.
             let shared = entry.file_id.filter(|_| self.hard_links && !directory);
-            let id = state.id_for(shared);
+            let Some(id) = state.id_for(shared) else {
+                state.out_of_ids = true;
+                state.stopped = true;
+                break;
+            };
             // Every name counts here: telling the second ones apart would need all ids.
             allocated = allocated.saturating_add(entry.allocated);
             state.builder.add(&Record {
@@ -388,26 +404,30 @@ impl Walk<'_> {
 }
 
 impl State {
-    /// The tree's id for a name, given the file system's id if names can share it.
-    fn id_for(&mut self, shared: Option<[u8; 16]>) -> u64 {
+    /// The tree's id for a name, given the file system's id if names can share it. `None`
+    /// once every invented id is taken.
+    fn id_for(&mut self, shared: Option<[u8; 16]>) -> Option<u64> {
         if let Some(wide) = shared {
             let value = u128::from_le_bytes(wide);
-            // The tree keeps `u64::MAX` for itself.
             if let Ok(narrow) = u64::try_from(value)
-                && narrow != u64::MAX
+                && narrow < INVENTED_MIN
             {
-                return narrow;
+                return Some(narrow);
             }
             if let Some(&id) = self.ids.get(&wide) {
-                return id;
+                return Some(id);
             }
         }
         let id = self.next_id;
+        if id < INVENTED_MIN {
+            return None;
+        }
+        // Cannot wrap: the lowest invented id is far above zero.
         self.next_id -= 1;
         if let Some(wide) = shared {
             self.ids.insert(wide, id);
         }
-        id
+        Some(id)
     }
 }
 
@@ -994,6 +1014,75 @@ mod tests {
     }
 
     #[test]
+    fn system_ids_never_land_on_invented_ones() {
+        let mut state = State {
+            builder: TreeBuilder::new(ROOT_ID, b"root"),
+            ids: HashMap::new(),
+            next_id: ROOT_ID - 1,
+            pending: Vec::new(),
+            busy: 0,
+            stopped: false,
+            out_of_ids: false,
+            unreadable: 0,
+        };
+        let narrow = |id: u64| Some(u128::from(id).to_le_bytes());
+        const LIMIT: u64 = 0xFFFF_FFFF_0000_0000;
+        assert_eq!(state.id_for(narrow(LIMIT - 1)), Some(LIMIT - 1));
+        assert!(state.ids.is_empty());
+
+        let mut given = vec![Some(ROOT_ID), state.id_for(None), state.id_for(None)];
+        assert_eq!(given[1..], [Some(ROOT_ID - 1), Some(ROOT_ID - 2)]);
+        for system in [
+            LIMIT,
+            LIMIT + 1,
+            ROOT_ID,
+            ROOT_ID - 1,
+            ROOT_ID - 2,
+            u64::MAX,
+        ] {
+            let id = state.id_for(narrow(system));
+            assert_eq!(state.id_for(narrow(system)), id, "{system:x}");
+            assert!(!given.contains(&id), "{system:x} got {id:x?}");
+            given.push(id);
+        }
+    }
+
+    #[test]
+    fn running_out_of_invented_ids_stops_the_scan_without_reusing_one() {
+        let progress = Progress::default();
+        let walk = Walk {
+            progress: &progress,
+            hard_links: true,
+            without_ids: AtomicBool::new(false),
+            state: Mutex::new(State {
+                builder: TreeBuilder::new(ROOT_ID, b"root"),
+                ids: HashMap::new(),
+                next_id: INVENTED_MIN,
+                pending: Vec::new(),
+                busy: 0,
+                stopped: false,
+                out_of_ids: false,
+                unreadable: 0,
+            }),
+            changed: Condvar::new(),
+        };
+        let entries = [
+            entry(FILE_ATTRIBUTE_NORMAL, 1, 8),
+            entry(FILE_ATTRIBUTE_NORMAL, 1, 8),
+        ];
+
+        walk.add(&entries, &Arc::new(OsString::from("x")), ROOT_ID, 0);
+
+        let mut state = walk.lock();
+        assert!(state.out_of_ids && state.stopped);
+        assert_eq!(state.id_for(None), None);
+        let builder = mem::replace(&mut state.builder, TreeBuilder::new(ROOT_ID, b"root"));
+        let tree = builder.finish();
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree.nodes_of(INVENTED_MIN).len(), 1);
+    }
+
+    #[test]
     fn ids_that_fit_are_kept_and_the_others_numbered() {
         let mut state = State {
             builder: TreeBuilder::new(ROOT_ID, b"root"),
@@ -1002,6 +1091,7 @@ mod tests {
             pending: Vec::new(),
             busy: 0,
             stopped: false,
+            out_of_ids: false,
             unreadable: 0,
         };
         let mut narrow = [0; 16];
@@ -1009,7 +1099,7 @@ mod tests {
         let mut wide = narrow;
         wide[15] = 1;
 
-        assert_eq!(state.id_for(Some(narrow)), 7);
+        assert_eq!(state.id_for(Some(narrow)), Some(7));
         assert!(state.ids.is_empty());
         let first = state.id_for(Some(wide));
         assert_eq!(state.id_for(Some(wide)), first);

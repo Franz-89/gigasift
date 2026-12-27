@@ -20,7 +20,11 @@ fn volumes_json_lists_the_system_drive() {
     let output = unhoard(&["volumes", "--json"]);
 
     assert_eq!(output.status.code(), Some(0));
-    assert!(output.stderr.is_empty());
+    // A locked or offline drive of this PC is reported, and nothing else.
+    let warnings = String::from_utf8(output.stderr).unwrap();
+    for line in warnings.lines() {
+        assert!(line.starts_with("unhoard: warning: "), "{warnings}");
+    }
     let volumes: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     let system = volumes
         .iter()

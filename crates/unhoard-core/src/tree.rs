@@ -492,6 +492,7 @@ impl Tree {
                 at = self.nodes[at as usize].parent;
             }
         }
+        drop(taken);
         let parent = |n: u32| self.nodes[n as usize].parent;
         let key = |n: u32| (parent(n), self.name(NodeId(n)), n);
         branch.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
@@ -506,7 +507,10 @@ impl Tree {
         let mut to_visit: Vec<u32> = children(ROOT).collect();
         while let Some(n) = to_visit.pop() {
             ranks.push((n, ranks.len() as u32));
-            to_visit.extend(children(n));
+            // Most of a branch is the files at its ends, which hold nothing.
+            if self.nodes[n as usize].flags.contains(Flags::DIRECTORY) {
+                to_visit.extend(children(n));
+            }
         }
         ranks.sort_unstable();
         ranks
