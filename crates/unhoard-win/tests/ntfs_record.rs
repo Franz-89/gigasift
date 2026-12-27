@@ -662,6 +662,34 @@ fn negative_run_offsets_decode() {
 }
 
 #[test]
+fn a_last_cluster_of_zero_in_the_first_part_states_nothing() {
+    let mut data = NonResident::plain(2, 5000);
+    data.last_vcn = 0;
+    data.runs = vec![0x11, 0x02, 0x64, 0x00];
+    let record = parse(file().non_resident(DATA, "", data).build(), 40);
+    assert_eq!((record.logical, record.allocated), (5000, 8192));
+}
+
+#[test]
+fn zero_length_holes_are_skipped() {
+    let bytes = [0x01, 0x00, 0x11, 0x02, 0x64, 0x00];
+    assert_eq!(
+        decode_runs(&bytes),
+        Ok(vec![Run {
+            lcn: Some(100),
+            clusters: 2
+        }])
+    );
+
+    let mut data = NonResident::plain(2, 5000);
+    data.flags = SPARSE;
+    data.compressed = 8192;
+    data.runs = bytes.to_vec();
+    let record = parse(file().non_resident(DATA, "", data).build(), 40);
+    assert_eq!((record.logical, record.allocated), (5000, 8192));
+}
+
+#[test]
 fn broken_runs_are_errors() {
     let cases: [&[u8]; 10] = [
         // No end marker.

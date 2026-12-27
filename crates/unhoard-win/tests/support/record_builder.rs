@@ -90,7 +90,8 @@ impl NonResident {
     pub fn with_holes(flags: u16, clusters: u64, mapped: u64, real: u64) -> Self {
         let mut runs = Vec::new();
         if mapped > 0 {
-            runs.push((Some(100), mapped));
+            // Away from the clusters of `plain`, so that two streams never share any.
+            runs.push((Some(200), mapped));
         }
         runs.push((None, clusters - mapped));
         Self {

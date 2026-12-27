@@ -221,46 +221,52 @@ impl<'a> Runs<'a> {
     }
 
     fn decode(&mut self) -> Result<Option<Run>, RecordError> {
-        let (&header, tail) = self.rest.split_first().ok_or(RecordError::BadAttribute)?;
-        if header == 0 {
-            return Ok(None);
-        }
-        let length_size = usize::from(header & 0x0F);
-        let offset_size = usize::from(header >> 4);
-        if !(1..=8).contains(&length_size) || offset_size > 8 {
-            return Err(RecordError::BadAttribute);
-        }
-        let (length, tail) = tail
-            .split_at_checked(length_size)
-            .ok_or(RecordError::BadAttribute)?;
-        let (offset, tail) = tail
-            .split_at_checked(offset_size)
-            .ok_or(RecordError::BadAttribute)?;
-        self.rest = tail;
-
-        // Lengths and cluster numbers are signed on disk, so none passes i64.
-        let length = signed(length);
-        if length <= 0 {
-            return Err(RecordError::BadAttribute);
-        }
-        self.covered = self
-            .covered
-            .checked_add(length)
-            .ok_or(RecordError::BadAttribute)?;
-        let lcn = if offset_size == 0 {
-            None
-        } else {
-            self.previous = self
-                .previous
-                .checked_add(signed(offset))
-                .filter(|&lcn| lcn >= 0 && lcn.checked_add(length).is_some())
+        loop {
+            let (&header, tail) = self.rest.split_first().ok_or(RecordError::BadAttribute)?;
+            if header == 0 {
+                return Ok(None);
+            }
+            let length_size = usize::from(header & 0x0F);
+            let offset_size = usize::from(header >> 4);
+            if !(1..=8).contains(&length_size) || offset_size > 8 {
+                return Err(RecordError::BadAttribute);
+            }
+            let (length, tail) = tail
+                .split_at_checked(length_size)
                 .ok_or(RecordError::BadAttribute)?;
-            Some(self.previous.unsigned_abs())
-        };
-        Ok(Some(Run {
-            lcn,
-            clusters: length.unsigned_abs(),
-        }))
+            let (offset, tail) = tail
+                .split_at_checked(offset_size)
+                .ok_or(RecordError::BadAttribute)?;
+            self.rest = tail;
+
+            // Lengths and cluster numbers are signed on disk, so none passes i64.
+            let length = signed(length);
+            // Windows accepts an empty hole; it stands for nothing.
+            if length == 0 && offset_size == 0 {
+                continue;
+            }
+            if length <= 0 {
+                return Err(RecordError::BadAttribute);
+            }
+            self.covered = self
+                .covered
+                .checked_add(length)
+                .ok_or(RecordError::BadAttribute)?;
+            let lcn = if offset_size == 0 {
+                None
+            } else {
+                self.previous = self
+                    .previous
+                    .checked_add(signed(offset))
+                    .filter(|&lcn| lcn >= 0 && lcn.checked_add(length).is_some())
+                    .ok_or(RecordError::BadAttribute)?;
+                Some(self.previous.unsigned_abs())
+            };
+            return Ok(Some(Run {
+                lcn,
+                clusters: length.unsigned_abs(),
+            }));
+        }
     }
 }
 
@@ -369,10 +375,10 @@ fn check_runs(bytes: &[u8], first: u64, last: u64) -> Result<(), RecordError> {
         run?;
     }
     let covered = runs.covered.unsigned_abs();
-    // An empty attribute has the cluster before the first as its last one; a
-    // last cluster of zero can also mean that none is stated.
+    // An empty attribute has the cluster before the first as its last one. In
+    // the first part, a last cluster of zero can also mean that none is stated.
     let stated = last.wrapping_add(1).wrapping_sub(first);
-    let unstated = first == 0 && last == 0 && covered == 0;
+    let unstated = first == 0 && last == 0;
     if covered != stated && !unstated {
         return Err(RecordError::BadAttribute);
     }
