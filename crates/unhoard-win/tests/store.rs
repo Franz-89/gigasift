@@ -10,6 +10,7 @@ mod record_builder;
 #[path = "support/test_volume.rs"]
 mod test_volume;
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -205,6 +206,8 @@ struct Fake {
     cursor: bool,
     gone: bool,
     scanned: fn(&Progress),
+    /// What was asked of it, in this order.
+    asked: RefCell<Vec<&'static str>>,
 }
 
 impl Fake {
@@ -216,12 +219,14 @@ impl Fake {
             cursor: true,
             gone: false,
             scanned: |_| {},
+            asked: RefCell::default(),
         }
     }
 }
 
 impl Scanner for Fake {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
+        self.asked.borrow_mut().push("scan");
         (self.scanned)(progress);
         let mut meta = meta(self.volume_id);
         if !self.cursor {
@@ -235,12 +240,17 @@ impl Scanner for Fake {
         })
     }
 
+    fn prepare(&self, _progress: &Progress) {
+        self.asked.borrow_mut().push("prepare");
+    }
+
     fn refresh(
         &self,
         _tree: &mut Tree,
         _meta: &mut SnapshotMeta,
         progress: &Progress,
     ) -> Result<Refresh, ScanError> {
+        self.asked.borrow_mut().push("refresh");
         (self.scanned)(progress);
         if self.gone {
             return Err(ScanError::NotFound);
@@ -273,6 +283,21 @@ fn second_open_refreshes_instead_of_scanning() {
     assert!(second.seconds.scan.is_none());
     // One entry in a handful is more than 1%.
     assert!(second.save_due);
+}
+
+#[test]
+fn only_a_saved_scan_has_the_refresh_prepared() {
+    let (_folder, store) = temporary();
+    let asked = |store, force_full| {
+        let fake = Fake::new();
+        reopen(&a_volume(), &fake, store, force_full, &Progress::default()).unwrap();
+        fake.asked.into_inner()
+    };
+    assert_eq!(asked(None, false), ["scan"]);
+    assert_eq!(asked(Some(&store), false), ["scan"]);
+    open_and_save(disk(30), &store);
+    assert_eq!(asked(Some(&store), false), ["prepare", "refresh"]);
+    assert_eq!(asked(Some(&store), true), ["scan"]);
 }
 
 #[test]

@@ -173,6 +173,11 @@ fn add(counter: &AtomicU64, count: u64) {
 pub trait Scanner {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError>;
 
+    /// Does ahead what a [`refresh`](Self::refresh) would have to wait for, while the earlier
+    /// scan is still being loaded. The refresh takes longer without it, and what fails here is
+    /// for the refresh to find out.
+    fn prepare(&self, _progress: &Progress) {}
+
     /// Brings an earlier scan up to date, or says why only a full scan can.
     fn refresh(
         &self,

@@ -310,6 +310,131 @@ fn a_file_that_gained_an_attribute_list_outside_its_record_is_put_together() {
     assert_eq!(all["file"].1.logical, 25_000);
 }
 
+/// File 24 with its attribute list in cluster 3,000, which names `named` as the record with its
+/// data. Records 170 and 171 both say they are that, with sizes of their own.
+fn listed_outside(listed: u64) -> TestVolume {
+    let mut v = volume();
+    let list = list_naming(listed);
+    let at = 3_000 * CLUSTER as usize;
+    v.disk.bytes[at..at + list.len()].copy_from_slice(&list);
+    let attribute = NonResident {
+        last_vcn: 0,
+        allocated: CLUSTER,
+        real: list.len() as u64,
+        runs: encode_runs(&[(Some(3_000), 1)]),
+        ..NonResident::default()
+    };
+    v.put(
+        24,
+        named(root(), "file").non_resident(ATTRIBUTE_LIST, "", attribute),
+    );
+    for (number, size) in [(170, 25_000), (171, 90_000)] {
+        let data = NonResident::plain(size / CLUSTER + 1, size);
+        let extension = RecordBuilder::new().base(reference(24, 1));
+        v.put(number, extension.non_resident(DATA, "", data));
+    }
+    v
+}
+
+fn list_naming(extension: u64) -> Vec<u8> {
+    let own = reference(24, 1);
+    [
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+        list_entry(DATA, 0, reference(extension, 1)),
+    ]
+    .concat()
+}
+
+/// A scan of file 24 before it grew, prepared and refreshed against `now`, whose journal ends
+/// at 10,000 when the refresh is prepared. Returns the size the file has then.
+fn prepared_refresh(mut now: TestVolume, entry_at: i64) -> (u64, (u64, i64), Arc<Disk>) {
+    let mut before = volume();
+    before.put(24, named(root(), "file").resident(DATA, "", &[1; 10]));
+    let mut old = before.scan();
+    now.disk.entries = vec![entry(2, entry_at, reference(24, 1), root(), GREW, "file")];
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    // The boot sector is handed out at once, and the next read is the one that waits.
+    now.disk.hook = Box::new(|offset| {
+        assert_ne!(offset, 0);
+        Ok(())
+    });
+    // Long enough to notice that one was made.
+    let pauses = [Duration::from_secs(20); 2];
+    let (scanner, disk) = now.scanner(None);
+    let scanner = scanner.with_refresh_limits(pauses, MANY);
+    let progress = Progress::default();
+    let started = Instant::now();
+    scanner.prepare(&progress);
+    assert_eq!(*disk.asked.lock().unwrap(), ["journal", "read"]);
+    let result = scanner.refresh(&mut old.tree, &mut old.meta, &progress);
+    assert_eq!(result.unwrap(), Refresh::Updated { changed: 1 });
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let file = old.tree.own(node(&old.tree, reference(24, 1)));
+    (file.logical, cursor(&old.meta), disk)
+}
+
+fn times_read(disk: &Disk, record: u64) -> usize {
+    let read = disk.record_reads.lock().unwrap();
+    read.iter().filter(|&&number| number == record).count()
+}
+
+#[test]
+fn a_prepared_refresh_reads_each_file_once() {
+    let (size, cursor, disk) = prepared_refresh(listed_outside(171), 5_000);
+    assert_eq!((size, cursor), (90_000, (77, 10_000)));
+    assert_eq!((times_read(&disk, 24), times_read(&disk, 171)), (1, 1));
+}
+
+#[test]
+fn a_list_that_changed_since_the_preparation_is_read_again() {
+    let now = listed_outside(171);
+    // Not written to the disk yet, although the journal tells of it. What the old list says is
+    // still true of the records.
+    let stale = (3_000 * CLUSTER, list_naming(170), 1);
+    *now.disk.before.lock().unwrap() = vec![stale];
+    let (size, cursor, _) = prepared_refresh(now, 10_500);
+    assert_eq!((size, cursor), (90_000, (77, 10_501)));
+}
+
+#[test]
+fn what_does_not_fit_after_a_preparation_is_read_again_without_a_pause() {
+    let mut now = listed_outside(171);
+    free(&mut now, 170);
+    let stale = (3_000 * CLUSTER, list_naming(170), 1);
+    *now.disk.before.lock().unwrap() = vec![stale];
+    let (size, cursor, _) = prepared_refresh(now, 5_000);
+    assert_eq!((size, cursor), (90_000, (77, 10_000)));
+}
+
+#[test]
+fn a_preparation_that_fails_or_is_cancelled_changes_nothing() {
+    let refreshed = |change: fn(&mut TestVolume), cancel: bool| {
+        let mut old = listed_outside(170).scan();
+        let mut now = listed_outside(170);
+        change(&mut now);
+        let (scanner, _) = now.scanner(None);
+        let progress = Progress::default();
+        if cancel {
+            progress.cancel();
+        }
+        scanner.prepare(&progress);
+        scanner.refresh(&mut old.tree, &mut old.meta, &progress)
+    };
+    let no_journal = refreshed(|v| v.disk.journal = None, false);
+    let needed = Refresh::FullScanNeeded(FullScanReason::NotSupported);
+    assert_eq!(no_journal.unwrap(), needed);
+
+    let damaged = refreshed(|v| v.disk.bad = vec![(0..5 * CLUSTER, CRC)], false);
+    assert_eq!(damaged.unwrap(), Refresh::Updated { changed: 0 });
+
+    let cancelled = refreshed(|_| (), true);
+    assert!(matches!(cancelled, Err(ScanError::Cancelled)));
+}
+
 #[test]
 fn reused_record_number_removes_the_old_file() {
     let docs = reference(150, 3);
