@@ -384,10 +384,10 @@ folder_target_uses_walk; non_elevated_uses_walk
 
 Lo script crea un disco virtuale da 2 GB con `diskpart`, lo formatta e lo scollega alla fine. Si rifiuta di partire se la variabile `GITHUB_ACTIONS` non è `true`. I test hanno `#[ignore]` e leggono l'unità da `UNHOARD_TEST_DRIVE`.
 
-- [ ] **Passo 1:** scrivere i test: `index_and_walk_agree_on_ntfs` (5.000 file con nomi multipli, sparsi, compressi, flussi alternativi, giunzioni, un file con 300 nomi: stessi percorsi e stesse dimensioni logiche), `exfat_and_refs_use_walk`, `standard_user_falls_back_to_walk`.
-- [ ] **Passo 2:** aggiungere il workflow `virtual-disk.yml`, avviato a mano, su `windows-latest`: NTFS con cluster da 4 KB, NTFS con cluster da 64 KB, exFAT, e ReFS se l'immagine lo consente. Se ReFS non è disponibile, il job lo scrive nel riepilogo.
-- [ ] **Passo 3:** push. Atteso: job verde. Correggere le differenze nel codice, non nel test.
-- [ ] **Passo 4:** commit `Compare both scan methods on virtual disks`.
+- [x] **Passo 1:** scrivere i test: `index_and_walk_agree_on_ntfs` (5.000 file con nomi multipli, sparsi, compressi, flussi alternativi, giunzioni, un file con 300 nomi: stessi percorsi e stesse dimensioni logiche), `exfat_and_refs_use_walk`, `standard_user_falls_back_to_walk`.
+- [x] **Passo 2:** aggiungere il workflow `virtual-disk.yml`, avviato a mano, su `windows-latest`: NTFS con cluster da 4 KB, NTFS con cluster da 64 KB, exFAT, NTFS con cluster da 512 byte e ReFS. Ogni errore fa fallire il job, anche per ReFS.
+- [x] **Passo 3:** push. Atteso: job verde. Correggere le differenze nel codice, non nel test.
+- [x] **Passo 4:** commit `Compare both scan methods on virtual disks`.
 
 ## Fase 4: riapertura veloce
 
