@@ -19,8 +19,9 @@ assumption.
 - `IFileOperation` cannot be made safe with its sink. A single file larger than the Bin may hold is
   announced as going to the Bin, the sink agrees, and the file is **deleted for good** with a result
   that says success.
-- A move by handle into the folder of the Bin, with a card written by us, never deletes anything. It
-  moves the opened item, all of it or nothing, and Windows lists and restores the entry as its own.
+- A move by handle into the folder of the Bin, with a card written by us, lost nothing in any case
+  tried. It moves the opened item, all of it or nothing, and Windows lists and restores the entry as
+  its own.
 - The price is that we must judge by ourselves whether the Bin is there, sound, on, and has room.
 
 ## 1. Does `IFileOperation` work elevated, without windows and without a message loop?
@@ -28,9 +29,11 @@ assumption.
 **Yes**, from a single-threaded and from a multithreaded COM apartment, with `FOFX_RECYCLEONDELETE`,
 `FOF_SILENT`, `FOF_NOCONFIRMATION`, `FOF_NOCONFIRMMKDIR` and `FOF_NOERRORUI` (`first_use`).
 
-"Without windows" holds only while the Bin is sound. With a file in the place of `$RECYCLE.BIN` the
-deletion waited forever, most likely for an answer to a window, in spite of all those flags. In
-other runs it said that it would delete for good instead (`a_bin_of_our_own`).
+"Without windows" holds only while the Bin is sound. With a file in the place of `$RECYCLE.BIN`, NTFS
+and ReFS say in advance that they would delete for good (`a_bin_of_our_own`). On exFAT the deletion
+did not end in four of the earlier runs, most likely because a window waited for an answer in spite of
+all those flags; when it does not wait, it is told in advance too. The test holds only that the file
+stays when the sink refuses.
 
 ## 2. Does the sink know before something is deleted for good?
 
@@ -79,8 +82,8 @@ lists the entry. What is inside a moved folder keeps its number there.
 
 A Bin of 20 MB held 36 MB, and one took two files of 20 MB each, without losing anything. After each
 deletion the Shell sets `NeedToPurge` to 1 beside the settings of the volume, also when there is
-room: it leaves the clearing to somebody else, later. None of these did it: 10 seconds of waiting
-(45 in an earlier run), a process that lives on after its deletion, a deletion with
+room: it leaves the clearing to somebody else, later. None of these did it: 10 seconds of waiting, a
+process that lives on after its deletion, a deletion with
 `SHFileOperation`, one asked of Explorer itself, listing or opening the Bin, a disk with 3 MB left,
 and Explorer started again, with 200 seconds to act.
 
@@ -102,8 +105,8 @@ of the volume name `\\?\Volume{guid}\` (`where_the_settings_are`):
 
 - The same holds if the whole key is missing. The Shell writes both values the first time it looks at
   the Bin of the volume, which may be just a question (`SHQueryRecycleBinW`).
-- The formula gave the right number for volumes of 4 GB, 100 GB (`what_the_size_gives`) and, read from
-  the registry of the machines, 150 GB and 256 GB.
+- The formula gave the right number for volumes of 4 GB, 100 GB (`what_the_size_gives`) and, read
+  from the registry of the machines in earlier runs, 150 GB and 256 GB.
 - A capacity above that of the formula is accepted.
 - `NoRecycleFiles` = 1 in `Software\Microsoft\Windows\CurrentVersion\Policies\Explorer` turns the Bin
   off, in `HKCU` or in `HKLM`. If both have the value, the one of `HKLM` wins, also when it is 0. A
@@ -179,7 +182,8 @@ with an entry more everything worked. On exFAT there is no access to compare.
 
 If the folder is missing, `SHQueryRecycleBinW` for the root makes it, the right way (`first_use`). It
 answers `0x80070003` for a share and for a `subst` drive, which have no Bin
-(`other_ways_to_the_disk`); it also did once for a file in the place of the Bin.
+(`other_ways_to_the_disk`), and on NTFS and ReFS also when a file is in the place of the Bin. In that
+last case on exFAT it does not return.
 
 **Access of the items.** The Shell works out again what the item inherits, so that in the Bin only
 Administrators, SYSTEM and the user can open it, and does the same on restoring (`what_arrives`). A
@@ -211,6 +215,7 @@ folder around it: seen in an earlier run, with no test that holds it.
 - Files that are only in the cloud, or in a folder that a cloud program looks after.
 - Known folders, such as Documents, moved to another disk: Windows may keep other settings for them.
 - Storage Sense, Disk Cleanup, and what happens at the next sign-in: any of them may clear the Bin.
+  Disk Cleanup was started once and changed nothing, but there was no proof that it had really run.
 - Whether open windows of Explorer and the icon of the Bin notice an entry of ours by themselves.
 - A loss of power during the move.
 
@@ -218,9 +223,9 @@ folder around it: seen in an earlier run, with no test that holds it.
 
 To be taken by the coordinator. The evidence for each way:
 
-- **`IFileOperation`**: question 3 gives a guarantee and question 6 too, question 2 does not. The gap
-  is one case, but it is a loss for good that nothing announces, and our own check of the size cannot
-  close it, because the process may use a capacity it read earlier.
+- **`IFileOperation`**: it answers questions 1, 3 and 6 as we need, and keeps to the format of Windows
+  by itself. It fails question 2: one case, but a loss for good that nothing announces, and our own
+  check of the size cannot close it, because the process may use a capacity it read earlier.
 - **Move by handle**: no way was found to lose anything, and the item moved is the one that was
   opened. What it asks for in exchange is above. It writes a format that Microsoft does not document,
   so a new version of Windows needs these tests before it is trusted.
