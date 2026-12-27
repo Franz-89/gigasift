@@ -1,0 +1,404 @@
+use unhoard_core::record::{Flags, Link, Record};
+use unhoard_core::snapshot::{SnapshotError, SnapshotMeta, load, save};
+use unhoard_core::tree::{NodeId, Own, Totals, Tree, TreeBuilder};
+
+const ROOT: u64 = 5;
+
+// Offsets in a saved scan, for crafting files that pass the checksum.
+const VERSION: usize = 4;
+const CURSOR_LEN: usize = 24;
+const NODE_SIZE: usize = 42;
+
+fn add(builder: &mut TreeBuilder, id: u64, links: &[(u64, &[u8])], size: u64, flags: Flags) {
+    let links: Vec<Link<'_>> = links
+        .iter()
+        .map(|&(parent_id, name)| Link { parent_id, name })
+        .collect();
+    builder.add(&Record {
+        file_id: id,
+        links: &links,
+        logical: size,
+        allocated: size * 2,
+        modified: id as i64,
+        flags,
+    });
+}
+
+/// Nested directories, a file with two names, a link and two unplaced entries.
+/// Children come before their parents, so saving has to reorder the nodes.
+fn sample() -> Tree {
+    let mut builder = TreeBuilder::new(ROOT, b"C:");
+    add(
+        &mut builder,
+        12,
+        &[(11, b"deep.bin")],
+        100,
+        Flags::default(),
+    );
+    add(&mut builder, 11, &[(10, b"inner")], 7, Flags::DIRECTORY);
+    add(&mut builder, 10, &[(ROOT, b"outer")], 3, Flags::DIRECTORY);
+    let two_names: [(u64, &[u8]); 2] = [(10, b"first"), (ROOT, b"second\xff")];
+    add(&mut builder, 13, &two_names, 50, Flags::HIDDEN);
+    add(
+        &mut builder,
+        14,
+        &[(ROOT, b"junction")],
+        0,
+        Flags::DIRECTORY | Flags::LINK,
+    );
+    add(&mut builder, 15, &[(999, b"lost")], 9, Flags::default());
+    add(&mut builder, 16, &[(998, b"lost dir")], 0, Flags::DIRECTORY);
+    add(&mut builder, 17, &[(16, b"below lost")], 4, Flags::SYSTEM);
+    builder.finish()
+}
+
+fn meta() -> SnapshotMeta {
+    SnapshotMeta {
+        volume_id: 0x0123_4567_89ab_cdef,
+        taken_at: -42,
+        cursor: vec![1, 2, 3],
+    }
+}
+
+fn bytes_of(tree: &Tree, meta: &SnapshotMeta) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    save(tree, meta, &mut bytes).expect("saving to memory");
+    bytes
+}
+
+fn load_bytes(bytes: &[u8]) -> Result<(Tree, SnapshotMeta), SnapshotError> {
+    load(&mut &bytes[..])
+}
+
+/// Everything the tree tells about one node, by path so that ids may change.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    path: Vec<Vec<u8>>,
+    file_id: u64,
+    flags: Flags,
+    own: Own,
+    totals: Totals,
+    adopted_parent_id: Option<u64>,
+    unplaced: bool,
+    names_of_file: usize,
+}
+
+/// Every node, parents before children and siblings in the order of the tree.
+fn seen(tree: &Tree) -> Vec<Seen> {
+    let mut queue: Vec<NodeId> = vec![tree.root()];
+    let mut next = 0;
+    while let Some(&id) = queue.get(next) {
+        for child in tree.children(id) {
+            assert_eq!(tree.parent(child), Some(id));
+            queue.push(child);
+        }
+        next += 1;
+    }
+    queue
+        .into_iter()
+        .map(|id| Seen {
+            path: tree.path(id).iter().map(|name| name.to_vec()).collect(),
+            file_id: tree.file_id(id),
+            flags: tree.flags(id),
+            own: tree.own(id),
+            totals: tree.totals(id),
+            adopted_parent_id: tree.adopted_parent_id(id),
+            unplaced: tree.is_unplaced(id),
+            names_of_file: tree.nodes_of(tree.file_id(id)).len(),
+        })
+        .collect()
+}
+
+/// Rewrites the checksum after a change, as a deliberate forger would.
+fn seal(bytes: &mut [u8]) {
+    let body = bytes.len() - 4;
+    let crc = crc32fast::hash(&bytes[..body]);
+    bytes[body..].copy_from_slice(&crc.to_le_bytes());
+}
+
+struct Layout {
+    nodes: usize,
+    node_count: usize,
+    by_file_id: usize,
+    adopted: usize,
+}
+
+fn layout(bytes: &[u8]) -> Layout {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let counts = CURSOR_LEN + 4 + word(CURSOR_LEN);
+    let node_count = word(counts);
+    let orphans = word(counts + 4);
+    let nodes = counts + 20;
+    let by_file_id = nodes + node_count * NODE_SIZE;
+    let listed = node_count - usize::from(orphans != u32::MAX as usize);
+    Layout {
+        nodes,
+        node_count,
+        by_file_id,
+        adopted: by_file_id + listed * 4,
+    }
+}
+
+/// Offset of one field of one node: 0 file id, 8 logical, 32 parent, 36 name
+/// length, 40 flags.
+fn field(bytes: &[u8], node: usize, offset: usize) -> usize {
+    layout(bytes).nodes + node * NODE_SIZE + offset
+}
+
+fn patched(at: usize, value: &[u8]) -> Result<(Tree, SnapshotMeta), SnapshotError> {
+    let mut bytes = bytes_of(&sample(), &meta());
+    bytes[at..at + value.len()].copy_from_slice(value);
+    seal(&mut bytes);
+    load_bytes(&bytes)
+}
+
+fn assert_corrupt(result: Result<(Tree, SnapshotMeta), SnapshotError>, what: &str) {
+    match result {
+        Err(SnapshotError::Corrupt) => {}
+        Err(other) => panic!("{what}: {other:?}"),
+        Ok(_) => panic!("{what}: loaded"),
+    }
+}
+
+/// Index in the saved order of the only node with this name.
+fn saved_index(name: &[u8]) -> usize {
+    let tree = sample();
+    let found: Vec<usize> = seen(&tree)
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.path.last().is_some_and(|last| last == name))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(found.len(), 1);
+    found[0]
+}
+
+#[test]
+fn round_trip_keeps_tree_and_meta() {
+    let tree = sample();
+    let (loaded, loaded_meta) = load_bytes(&bytes_of(&tree, &meta())).unwrap();
+    assert_eq!(loaded_meta, meta());
+    assert_eq!(seen(&loaded), seen(&tree));
+    assert_eq!(loaded.len(), tree.len());
+    assert_eq!(loaded.skipped(), tree.skipped());
+    let root = loaded.totals(loaded.root());
+    // 100 + 7 + 3 + 50 + 9 + 4, the second name weighing nothing.
+    assert_eq!((root.logical, root.allocated, root.files), (173, 346, 4));
+    let orphans = loaded.orphans().expect("orphans");
+    assert_eq!(loaded.children(orphans).count(), 2);
+    assert_eq!(loaded.nodes_of(13).len(), 2);
+    // A second trip changes nothing.
+    assert_eq!(bytes_of(&loaded, &loaded_meta), bytes_of(&tree, &meta()));
+}
+
+#[test]
+fn a_tree_with_only_its_root_round_trips() {
+    let tree = TreeBuilder::new(ROOT, b"").finish();
+    let empty = SnapshotMeta {
+        volume_id: 0,
+        taken_at: 0,
+        cursor: Vec::new(),
+    };
+    let (loaded, loaded_meta) = load_bytes(&bytes_of(&tree, &empty)).unwrap();
+    assert_eq!(loaded_meta, empty);
+    assert_eq!(seen(&loaded), seen(&tree));
+}
+
+#[test]
+fn truncated_at_every_length_is_an_error() {
+    let bytes = bytes_of(&sample(), &meta());
+    for length in 0..bytes.len() {
+        assert!(load_bytes(&bytes[..length]).is_err(), "length {length}");
+    }
+}
+
+#[test]
+fn any_flipped_byte_is_an_error() {
+    let bytes = bytes_of(&sample(), &meta());
+    for at in 0..bytes.len() {
+        for mask in [0x01, 0x80, 0xff] {
+            let mut flipped = bytes.clone();
+            flipped[at] ^= mask;
+            assert!(load_bytes(&flipped).is_err(), "byte {at} mask {mask}");
+        }
+    }
+}
+
+#[test]
+fn bytes_after_the_checksum_are_corrupt() {
+    let mut bytes = bytes_of(&sample(), &meta());
+    bytes.push(0);
+    assert_corrupt(load_bytes(&bytes), "trailing byte");
+}
+
+#[test]
+fn a_foreign_file_is_not_a_snapshot() {
+    for bytes in [&b""[..], b"UNH", b"PK\x03\x04 and more"] {
+        assert!(matches!(
+            load_bytes(bytes),
+            Err(SnapshotError::NotASnapshot)
+        ));
+    }
+}
+
+#[test]
+fn newer_version_is_unsupported() {
+    assert!(matches!(
+        patched(VERSION, &2u32.to_le_bytes()),
+        Err(SnapshotError::UnsupportedVersion(2))
+    ));
+}
+
+#[test]
+fn valid_crc_with_out_of_range_index_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let at = layout(&bytes);
+    let count = (at.node_count as u32).to_le_bytes();
+    let parent = field(&bytes, 1, 32);
+    assert_corrupt(patched(parent, &count), "parent");
+    assert_corrupt(patched(at.by_file_id, &count), "file id order");
+    assert_corrupt(patched(at.adopted, &count), "adopted node");
+    // The orphans index follows the node count.
+    assert_corrupt(patched(at.nodes - 16, &count), "orphans");
+}
+
+#[test]
+fn valid_crc_with_cycle_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let outer = saved_index(b"outer");
+    let inner = saved_index(b"inner");
+    let parent = field(&bytes, outer, 32);
+    assert_corrupt(patched(parent, &(inner as u32).to_le_bytes()), "two nodes");
+    assert_corrupt(patched(parent, &(outer as u32).to_le_bytes()), "own parent");
+    let root_parent = field(&bytes, 0, 32);
+    assert_corrupt(patched(root_parent, &0u32.to_le_bytes()), "root");
+}
+
+#[test]
+fn valid_crc_with_impossible_parents_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let below_lost = field(&bytes, saved_index(b"below lost"), 32);
+    for name in [&b"junction"[..], b"lost"] {
+        let parent = saved_index(name) as u32;
+        assert_corrupt(patched(below_lost, &parent.to_le_bytes()), "parent");
+    }
+    let second_root = field(&bytes, 1, 32);
+    assert_corrupt(patched(second_root, &u32::MAX.to_le_bytes()), "no parent");
+}
+
+#[test]
+fn valid_crc_with_impossible_flags_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let deep = saved_index(b"deep.bin");
+    let synthetic = Flags::SYNTHETIC.0.to_le_bytes();
+    let at = field(&bytes, deep, 40);
+    assert_corrupt(patched(at, &synthetic), "second synthetic node");
+    let root = field(&bytes, 0, 40);
+    assert_corrupt(patched(root, &0u16.to_le_bytes()), "root is a file");
+    let orphans = field(&bytes, saved_index(b"<orphans>"), 40);
+    let plain = Flags::DIRECTORY.0.to_le_bytes();
+    assert_corrupt(patched(orphans, &plain), "orphans not synthetic");
+}
+
+#[test]
+fn valid_crc_with_a_file_counted_twice_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let second = field(&bytes, saved_index(b"second\xff"), 40);
+    assert_corrupt(patched(second, &Flags::HIDDEN.0.to_le_bytes()), "two names");
+    // A further name must weigh nothing.
+    let size = field(&bytes, saved_index(b"second\xff"), 8);
+    assert_corrupt(patched(size, &1u64.to_le_bytes()), "heavy extra name");
+}
+
+#[test]
+fn valid_crc_with_a_wrong_file_id_order_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let at = layout(&bytes).by_file_id;
+    let first = bytes[at..at + 4].to_vec();
+    assert_corrupt(patched(at + 4, &first), "repeated node");
+    let id = field(&bytes, 1, 0);
+    assert_corrupt(patched(id, &u64::MAX.to_le_bytes()), "unsorted");
+}
+
+#[test]
+fn valid_crc_with_unverified_lengths_is_an_error() {
+    let bytes = bytes_of(&sample(), &meta());
+    let counts = layout(&bytes).nodes - 20;
+    let huge = (u32::MAX - 1).to_le_bytes();
+    assert_corrupt(patched(counts, &huge), "node count");
+    assert_corrupt(patched(counts + 8, &huge), "adopted count");
+    assert_corrupt(patched(field(&bytes, 1, 36), &huge), "name length");
+    assert_corrupt(patched(CURSOR_LEN, &4097u32.to_le_bytes()), "cursor");
+    assert_corrupt(patched(counts, &0u32.to_le_bytes()), "no root");
+}
+
+#[test]
+fn totals_are_recomputed_from_the_nodes() {
+    let bytes = bytes_of(&sample(), &meta());
+    let size = field(&bytes, saved_index(b"deep.bin"), 8);
+    let (tree, _) = patched(size, &1000u64.to_le_bytes()).unwrap();
+    assert_eq!(tree.totals(tree.root()).logical, 1073);
+}
+
+#[test]
+fn a_cursor_over_the_limit_is_not_saved() {
+    let tree = sample();
+    let mut too_long = meta();
+    too_long.cursor = vec![0; 4097];
+    let error = save(&tree, &too_long, &mut Vec::new()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    too_long.cursor.truncate(4096);
+    let (_, loaded) = load_bytes(&bytes_of(&tree, &too_long)).unwrap();
+    assert_eq!(loaded.cursor.len(), 4096);
+}
+
+#[test]
+fn read_errors_are_passed_on() {
+    struct Failing;
+    impl std::io::Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    match load(&mut Failing) {
+        Err(SnapshotError::Io(error)) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        _ => panic!("expected the read error"),
+    }
+}
+
+#[test]
+fn a_snapshot_of_many_blocks_survives_short_reads() {
+    /// Hands out a few thousand bytes at a time, never the same amount twice.
+    struct Trickle<'a>(&'a [u8], usize);
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = self.1 % 8191 + 1;
+            let now = self.1.min(buffer.len()).min(self.0.len());
+            buffer[..now].copy_from_slice(&self.0[..now]);
+            self.0 = &self.0[now..];
+            Ok(now)
+        }
+    }
+
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    for id in 100..30_100u64 {
+        let name = format!("{id:0100}");
+        add(
+            &mut builder,
+            id,
+            &[(ROOT, name.as_bytes())],
+            1,
+            Flags::default(),
+        );
+    }
+    let tree = builder.finish();
+    let bytes = bytes_of(&tree, &meta());
+    assert!(bytes.len() > 4 << 20);
+    let (loaded, loaded_meta) = load(&mut Trickle(&bytes, 0)).unwrap();
+    assert_eq!(bytes_of(&loaded, &loaded_meta), bytes);
+    assert_eq!(loaded.totals(loaded.root()).logical, 30_000);
+    let last = loaded.nodes_of(30_099)[0];
+    assert_eq!(loaded.name(last), format!("{:0100}", 30_099).as_bytes());
+}

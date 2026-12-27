@@ -6,6 +6,8 @@ use std::iter;
 
 use crate::record::{Flags, Record};
 
+pub(crate) mod stored;
+
 const NONE: u32 = u32::MAX;
 const ROOT: u32 = 0;
 const ORPHANS_FILE_ID: u64 = u64::MAX;
