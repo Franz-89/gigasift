@@ -27,7 +27,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
-    HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -373,7 +374,8 @@ fn open_at(
         Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: parent.as_raw_handle(),
         ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE,
+        // A link on the way, even one set on `parent` since it was checked, is an error.
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         SecurityDescriptor: descriptor.map_or(ptr::null(), |d| d.0.cast_const().cast()),
         SecurityQualityOfService: ptr::null(),
     };
@@ -967,21 +969,51 @@ mod tests {
 
     #[test]
     fn a_folder_turned_into_a_junction_after_the_check_leads_nowhere() {
-        let temporary = tempfile::TempDir::new().unwrap();
-        let elsewhere = temporary.path().join("elsewhere");
-        fs::create_dir(&elsewhere).unwrap();
-        let dir = temporary.path().join("Unhoard").join("scans");
-        let user = current_user().unwrap();
-        let folder = open_folder(&dir, &user, true).unwrap();
+        // Were the name of an entry appended to the target, the two would differ.
+        for end in ["", r"\"] {
+            let temporary = tempfile::TempDir::new().unwrap();
+            let elsewhere = temporary.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            let dir = temporary.path().join("Unhoard").join("scans");
+            let user = current_user().unwrap();
+            let folder = open_folder(&dir, &user, true).unwrap();
+            // What an open or a removal that followed the junction would find.
+            fs::write(elsewhere.join("kept"), "theirs").unwrap();
+            let names = |path: &Path| {
+                let mut names: Vec<_> = fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let untouched = || {
+                assert_eq!(names(&elsewhere), ["kept"], "{end:?}");
+                assert_eq!(fs::read(elsewhere.join("kept")).unwrap(), b"theirs");
+                assert_eq!(names(temporary.path()), ["Unhoard", "elsewhere"], "{end:?}");
+            };
 
-        turn_into_junction(&dir, &elsewhere);
-        // Failing is as good as staying in the folder that was checked.
-        let created = folder.create_file(OsStr::new("probe"), &user);
-        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
-        if let Ok(mut file) = created {
-            let _ = file.rename(OsStr::new("kept"));
+            let mut target = elsewhere.clone().into_os_string();
+            target.push(end);
+            turn_into_junction(&dir, Path::new(&target));
+            // The junction does lead there by path.
+            assert_eq!(fs::read(dir.join("kept")).unwrap(), b"theirs", "{end:?}");
+
+            // Failing is as good as staying in the folder that was checked.
+            let created = folder.create_file(OsStr::new("probe"), &user);
+            untouched();
+            if let Ok(mut file) = created {
+                let _ = file.rename(OsStr::new("kept"));
+            }
+            untouched();
+            if let Ok(mut file) = folder.open_file(OsStr::new("kept"), &user) {
+                let mut read = String::new();
+                io::Read::read_to_string(&mut file, &mut read).unwrap();
+                assert_ne!(read, "theirs", "{end:?}");
+            }
+            let _ = folder.remove_if(OsStr::new("kept"), &user, |_| true);
+            untouched();
         }
-        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]
