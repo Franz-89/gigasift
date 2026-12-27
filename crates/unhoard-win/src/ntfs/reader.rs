@@ -59,6 +59,11 @@ pub trait VolumeReader: BlockSource + Send {
 
     /// Ends the reads in progress with an error. They may still take a moment.
     fn cancel_reads(&self);
+
+    /// Sends a control code that only reads and returns the bytes written to `output`.
+    fn control(&self, _code: u32, _input: &[u8], _output: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// An NTFS volume opened for reading only.
@@ -243,6 +248,27 @@ impl VolumeReader for VolumeSource {
         // SAFETY: the handle is open; a null pointer stands for all of its operations.
         unsafe { CancelIoEx(self.handle.as_raw_handle(), ptr::null()) };
     }
+
+    fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+        let in_len = u32::try_from(input.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let out_len = u32::try_from(output.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        self.wait_for(0, |handle, state| {
+            // SAFETY: `input` is readable and `output` writable for the lengths given, and
+            // they, like `state`, outlive the call: `wait_for` returns only when it has ended.
+            unsafe {
+                DeviceIoControl(
+                    handle,
+                    code,
+                    input.as_ptr().cast(),
+                    in_len,
+                    output.as_mut_ptr().cast(),
+                    out_len,
+                    ptr::null_mut(),
+                    state,
+                )
+            }
+        })
+    }
 }
 
 fn memory_alignment(geometry: &Geometry) -> usize {
@@ -313,7 +339,10 @@ pub(crate) fn read_index(
     if progress.is_cancelled() {
         return Err(ScanError::Cancelled);
     }
-    Ok(collector.finish())
+    let (builder, unplaced) = collector.finish();
+    let tree = builder.finish();
+    let unreadable = unplaced.saturating_add(tree.skipped());
+    Ok((tree, unreadable))
 }
 
 /// Does what reads from `source` on another thread, so that this one can cancel the reads.
@@ -344,7 +373,7 @@ fn cancellable<T: Send>(
     })
 }
 
-fn thread_failed() -> ScanError {
+pub(super) fn thread_failed() -> ScanError {
     ScanError::Io(io::Error::other("a scan thread failed"))
 }
 
@@ -385,7 +414,7 @@ struct Reading<'a> {
 
 impl Reading<'_> {
     /// Reads the whole plan on `threads` threads. When it returns, they have all ended.
-    fn run(&self, threads: usize, collector: &mut Collector) -> Result<(), ScanError> {
+    fn run(&self, threads: usize, collector: &mut Collector<TreeBuilder>) -> Result<(), ScanError> {
         thread::scope(|scope| {
             // Bounded, so that records do not pile up if collecting them is the slow part.
             let (sender, receiver) = mpsc::sync_channel(threads);
@@ -407,7 +436,7 @@ impl Reading<'_> {
             let mut failure = None;
             loop {
                 match receiver.recv_timeout(TICK) {
-                    Ok(Ok(batch)) if failure.is_none() => collector.add(batch),
+                    Ok(Ok(batch)) if failure.is_none() => collector.add_batch(batch),
                     // The first failure is the cause; the others are reads it cancelled.
                     Ok(Err(error)) if failure.is_none() => failure = Some(ScanError::Io(error)),
                     Ok(_) | Err(RecvTimeoutError::Timeout) => {}
@@ -505,39 +534,55 @@ fn is_in_use(bitmap: &[u8], number: u64) -> bool {
         .is_none_or(|bits| bits >> (number % 8) & 1 != 0)
 }
 
-/// Puts the records of a volume into a tree, in whatever order they come.
-struct Collector {
-    builder: TreeBuilder,
+/// What takes the files the records of a volume describe.
+pub(super) trait Sink {
+    fn add(&mut self, record: &Record<'_>);
+}
+
+impl Sink for TreeBuilder {
+    fn add(&mut self, record: &Record<'_>) {
+        TreeBuilder::add(self, record);
+    }
+}
+
+/// Puts together the records of a volume into files, in whatever order they come.
+pub(super) struct Collector<S> {
+    sink: S,
     /// Records that have parts elsewhere, and those parts: they are put together at the end.
     bases: Vec<ParsedRecord>,
     extensions: Vec<ParsedRecord>,
     unreadable: u64,
 }
 
-impl Collector {
-    fn new(builder: TreeBuilder) -> Self {
+impl<S: Sink> Collector<S> {
+    pub(super) fn new(sink: S) -> Self {
         Self {
-            builder,
+            sink,
             bases: Vec::new(),
             extensions: Vec::new(),
             unreadable: 0,
         }
     }
 
-    fn add(&mut self, batch: Batch) {
+    fn add_batch(&mut self, batch: Batch) {
         self.unreadable += batch.unreadable;
         for record in batch.records {
-            if record.base_id.is_some() {
-                self.extensions.push(record);
-            } else if record.attribute_list.is_some() {
-                self.bases.push(record);
-            } else {
-                self.place(record);
-            }
+            self.add(record);
         }
     }
 
-    fn finish(mut self) -> (Tree, u64) {
+    pub(super) fn add(&mut self, record: ParsedRecord) {
+        if record.base_id.is_some() {
+            self.extensions.push(record);
+        } else if record.attribute_list.is_some() {
+            self.bases.push(record);
+        } else {
+            self.place(record);
+        }
+    }
+
+    /// Returns the sink with the number of records that could not be placed by name.
+    pub(super) fn finish(mut self) -> (S, u64) {
         let mut bases = mem::take(&mut self.bases);
         let mut extensions = mem::take(&mut self.extensions);
         bases.sort_unstable_by_key(|base| base.file_id);
@@ -556,9 +601,7 @@ impl Collector {
         for base in bases {
             self.place(base);
         }
-        let tree = self.builder.finish();
-        let unreadable = self.unreadable.saturating_add(tree.skipped());
-        (tree, unreadable)
+        (self.sink, self.unreadable)
     }
 
     fn place(&mut self, record: ParsedRecord) {
@@ -567,7 +610,7 @@ impl Collector {
                 .links
                 .iter()
                 .map(|link| (link.parent_id, &link.name[..]));
-            add_to_tree(&mut self.builder, &record, links);
+            add_to_sink(&mut self.sink, &record, links);
             return;
         }
         // The records NTFS reserves for later are in use, without a name or content.
@@ -584,7 +627,7 @@ impl Collector {
         let name = format!("<record {}>", record.file_id & RECORD_NUMBER_MASK);
         let parent_id = record.base_id.unwrap_or(record.file_id);
         let link = (parent_id, name.as_bytes());
-        add_to_tree(&mut self.builder, &record, [link].into_iter());
+        add_to_sink(&mut self.sink, &record, [link].into_iter());
     }
 }
 
@@ -599,14 +642,14 @@ fn merge(base: &mut ParsedRecord, extension: ParsedRecord) {
     base.flags = base.flags | Flags(flags);
 }
 
-fn add_to_tree<'a>(
-    builder: &mut TreeBuilder,
+fn add_to_sink<'a>(
+    sink: &mut impl Sink,
     record: &ParsedRecord,
     mut links: impl ExactSizeIterator<Item = (u64, &'a [u8])>,
 ) {
     let link = |(parent_id, name)| Link { parent_id, name };
     let mut add = |links: &[Link<'_>]| {
-        builder.add(&Record {
+        sink.add(&Record {
             file_id: record.file_id,
             links,
             logical: record.logical,

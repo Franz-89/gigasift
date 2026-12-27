@@ -9,7 +9,7 @@ use unhoard_core::scan::{
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::Tree;
 
-use crate::ntfs::journal::Cursor;
+use crate::ntfs::journal::{Cursor, VolumeChanges, most_changed, refresh_tree};
 use crate::ntfs::layout::{Geometry, MAX_GAP_LEN};
 use crate::ntfs::reader::{Pace, VolumeReader, open_volume, read_index};
 use crate::volume::{DriveKind, QuietErrors, Volume, is_elevated, volume_of};
@@ -156,11 +156,35 @@ impl Scanner for NtfsScanner {
 
     fn refresh(
         &self,
-        _tree: &mut Tree,
-        _meta: &mut SnapshotMeta,
-        _progress: &Progress,
+        tree: &mut Tree,
+        meta: &mut SnapshotMeta,
+        progress: &Progress,
     ) -> Result<Refresh, ScanError> {
-        Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported))
+        let _quiet = QuietErrors::new();
+        let opened;
+        let (source, geometry) = match &self.source {
+            Some((source, geometry)) => (&**source, geometry),
+            None => match open_volume(&self.root) {
+                Ok(volume) => {
+                    opened = volume;
+                    (&opened.0 as &dyn VolumeReader, &opened.1)
+                }
+                Err(ScanError::Unsupported(_) | ScanError::AccessDenied) => {
+                    return Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported));
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        if meta.volume_id != source.volume_id() {
+            return Ok(Refresh::FullScanNeeded(FullScanReason::VolumeChanged));
+        }
+        let changes = VolumeChanges {
+            source,
+            geometry,
+            progress,
+            limit: most_changed(tree.len()),
+        };
+        refresh_tree(&changes, tree, meta)
     }
 }
 

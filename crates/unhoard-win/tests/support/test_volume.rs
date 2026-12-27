@@ -1,0 +1,375 @@
+//! A volume in memory, with its file table, records and change journal.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use unhoard_core::scan::{Progress, ScanOutcome, Scanner};
+use unhoard_win::ntfs::journal::Cursor;
+use unhoard_win::ntfs::layout::{BlockSource, Geometry};
+use unhoard_win::ntfs::reader::VolumeReader;
+use unhoard_win::scanner::NtfsScanner;
+use unhoard_win::walk::WalkScanner;
+use windows_sys::Win32::Foundation::{ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE};
+use windows_sys::Win32::System::Ioctl::{
+    FSCTL_GET_NTFS_FILE_RECORD, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
+};
+
+use crate::record_builder::*;
+
+pub const FILETIME: u64 = (1_000_000_000 + 11_644_473_600) * 10_000_000;
+pub const CLUSTER: u64 = 4096;
+pub const TOTAL_CLUSTERS: u64 = 4096;
+pub const VOLUME_ID: u64 = 0x1234_5678_9ABC_DEF0;
+/// Three stretches of 64 records, not in the order they have on the disk.
+pub const TABLE: [(u64, u64); 3] = [(4, 16), (900, 16), (300, 16)];
+pub const RECORDS: u64 = 192;
+
+pub type Hook = Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
+
+/// A volume in memory that refuses what an unbuffered handle would refuse.
+pub struct Disk {
+    pub bytes: Vec<u8>,
+    pub journal: Option<Cursor>,
+    /// Told the offset of every read before it is done.
+    pub hook: Hook,
+    /// "journal" and "read", in the order they were asked for.
+    pub asked: Mutex<Vec<&'static str>>,
+    pub cancels: AtomicU64,
+    /// Journal entries with their positions, in order.
+    pub entries: Vec<(i64, Vec<u8>)>,
+    /// Entries written only once a record has been read.
+    pub late: Mutex<Vec<(i64, Vec<u8>)>>,
+    pub first_usn: i64,
+    /// Entries handed out by one read of the journal.
+    pub page: usize,
+    /// Reads of the journal and of single records.
+    pub journal_reads: AtomicU64,
+    pub record_reads: Mutex<Vec<u64>>,
+    /// The record whose read fails.
+    pub broken_record: Option<u64>,
+    /// What reading the journal fails with.
+    pub journal_error: Option<u32>,
+    record_len: usize,
+    cluster: u64,
+    runs: Vec<(u64, u64)>,
+}
+
+impl Disk {
+    /// Where the journal ends, late entries that have been written included.
+    fn next_usn(&self, journal: Cursor) -> i64 {
+        let written = self.record_reads.lock().unwrap().is_empty();
+        let late = self.late.lock().unwrap();
+        let late = late.iter().filter(|_| !written);
+        let last = self.entries.iter().chain(late).map(|e| e.0 + 1).max();
+        journal.next_usn.max(last.unwrap_or(0))
+    }
+
+    fn record_offset(&self, number: u64) -> usize {
+        let mut stream = number * self.record_len as u64;
+        for &(lcn, clusters) in &self.runs {
+            if stream < clusters * self.cluster {
+                return (lcn * self.cluster + stream) as usize;
+            }
+            stream -= clusters * self.cluster;
+        }
+        panic!("beyond the table");
+    }
+
+    /// Like the file system, hands out the nearest record in use at or before `number`, with
+    /// the bytes its update sequence had replaced back in place.
+    fn file_record(&self, number: u64, output: &mut [u8]) -> usize {
+        let records: u64 = self.runs.iter().map(|r| r.1).sum::<u64>() * self.cluster;
+        let bitmap = (2000 * self.cluster) as usize;
+        let number = (0..=number.min(records / self.record_len as u64 - 1))
+            .rev()
+            .find(|n| self.bytes[bitmap + (n / 8) as usize] >> (n % 8) & 1 != 0)
+            .expect("a record in use");
+        let at = self.record_offset(number);
+        let mut record = self.bytes[at..at + self.record_len].to_vec();
+        if record.starts_with(b"FILE") {
+            let usa = usize::from(u16::from_le_bytes([record[4], record[5]]));
+            for block in 1..=self.record_len / 512 {
+                let saved = usa + 2 * block;
+                if block * 512 - 2 < record.len() && saved + 2 <= record.len() {
+                    record.copy_within(saved..saved + 2, block * 512 - 2);
+                }
+            }
+        }
+        output[..8].copy_from_slice(&number.to_le_bytes());
+        output[8..12].copy_from_slice(&(self.record_len as u32).to_le_bytes());
+        output[12..12 + self.record_len].copy_from_slice(&record);
+        12 + self.record_len
+    }
+}
+
+impl BlockSource for Disk {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        assert_eq!(offset % 512, 0, "unaligned offset");
+        assert_eq!(buf.len() % 512, 0, "unaligned length");
+        self.asked.lock().unwrap().push("read");
+        (self.hook)(offset)?;
+        let start = offset as usize;
+        buf.copy_from_slice(&self.bytes[start..start + buf.len()]);
+        Ok(())
+    }
+}
+
+impl VolumeReader for Disk {
+    fn volume_id(&self) -> u64 {
+        VOLUME_ID
+    }
+
+    fn journal_position(&self) -> Option<Cursor> {
+        self.asked.lock().unwrap().push("journal");
+        self.journal
+    }
+
+    fn cancel_reads(&self) {
+        self.cancels.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+        let number = |at: usize| u64::from_le_bytes(input[at..at + 8].try_into().unwrap());
+        let windows = |code: u32| io::Error::from_raw_os_error(code as i32);
+        if code == FSCTL_GET_NTFS_FILE_RECORD {
+            let asked = number(0);
+            self.record_reads.lock().unwrap().push(asked);
+            self.asked.lock().unwrap().push("record");
+            if self.broken_record == Some(asked) {
+                return Err(io::Error::other("unreadable"));
+            }
+            return Ok(self.file_record(asked, output));
+        }
+        let journal = self
+            .journal
+            .ok_or_else(|| windows(ERROR_JOURNAL_NOT_ACTIVE))?;
+        let next_usn = self.next_usn(journal);
+        if code == FSCTL_QUERY_USN_JOURNAL {
+            self.asked.lock().unwrap().push("journal");
+            let fields = [
+                journal.journal_id,
+                self.first_usn as u64,
+                next_usn as u64,
+                self.first_usn as u64,
+                u64::MAX >> 1,
+                1 << 25,
+                1 << 20,
+            ];
+            for (field, out) in fields.iter().zip(output.chunks_mut(8)) {
+                out.copy_from_slice(&field.to_le_bytes());
+            }
+            return Ok(8 * fields.len());
+        }
+        assert_eq!(code, FSCTL_READ_USN_JOURNAL);
+        self.journal_reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(error) = self.journal_error {
+            return Err(windows(error));
+        }
+        assert_eq!(number(32), journal.journal_id);
+        // Versions 2 and 3 are asked for.
+        assert_eq!(input[40..44], [2, 0, 3, 0]);
+        let start = number(0) as i64;
+        if start < self.first_usn {
+            return Err(windows(ERROR_JOURNAL_ENTRY_DELETED));
+        }
+        let mut wanted = self.entries.iter().filter(|e| e.0 >= start);
+        let mut at = 8;
+        let mut next = next_usn;
+        for (usn, entry) in wanted.by_ref().take(self.page) {
+            output[at..at + entry.len()].copy_from_slice(entry);
+            at += entry.len();
+            next = usn + 1;
+        }
+        if wanted.next().is_none() {
+            next = next_usn;
+        }
+        output[..8].copy_from_slice(&next.to_le_bytes());
+        Ok(at)
+    }
+}
+
+pub struct TestVolume {
+    pub disk: Disk,
+    pub geometry: Geometry,
+    pub runs: Vec<(u64, u64)>,
+    pub in_use: BTreeSet<u64>,
+}
+
+pub fn root() -> u64 {
+    reference(5, 5)
+}
+
+pub fn named(parent: u64, name: &str) -> RecordBuilder {
+    RecordBuilder::new()
+        .standard_information(FILETIME, 0)
+        .file_name(parent, name, WIN32)
+}
+
+impl TestVolume {
+    /// Holds `$MFT` and the root, which every volume has.
+    pub fn new() -> Self {
+        Self::with_layout(1024, CLUSTER, &TABLE, RECORDS)
+    }
+
+    pub fn with_layout(record: usize, cluster: u64, runs: &[(u64, u64)], records: u64) -> Self {
+        let mut volume = Self {
+            disk: Disk {
+                bytes: vec![0; (TOTAL_CLUSTERS * cluster) as usize],
+                journal: Some(Cursor {
+                    journal_id: 77,
+                    next_usn: 4_096,
+                }),
+                hook: Box::new(|_| Ok(())),
+                asked: Mutex::new(Vec::new()),
+                cancels: AtomicU64::new(0),
+                entries: Vec::new(),
+                late: Mutex::new(Vec::new()),
+                first_usn: 0,
+                page: usize::MAX,
+                journal_reads: AtomicU64::new(0),
+                record_reads: Mutex::new(Vec::new()),
+                broken_record: None,
+                journal_error: None,
+                record_len: record,
+                cluster,
+                runs: runs.to_vec(),
+            },
+            geometry: Geometry {
+                bytes_per_cluster: cluster as u32,
+                bytes_per_record: record as u32,
+                bytes_per_sector: 512,
+                mft_start_lcn: runs[0].0,
+                mft_valid_len: records * record as u64,
+                total_clusters: TOTAL_CLUSTERS,
+            },
+            runs: runs.to_vec(),
+            in_use: BTreeSet::new(),
+        };
+        let extent = |runs: &[(u64, u64)], real: u64| {
+            let clusters: u64 = runs.iter().map(|run| run.1).sum();
+            let runs: Vec<_> = runs.iter().map(|&(lcn, n)| (Some(lcn), n)).collect();
+            NonResident {
+                last_vcn: clusters - 1,
+                allocated: clusters * cluster,
+                real,
+                runs: encode_runs(&runs),
+                ..NonResident::default()
+            }
+        };
+        let table = extent(runs, records * record as u64);
+        volume.put(
+            0,
+            RecordBuilder::with_size(record)
+                .standard_information(FILETIME, 6)
+                .file_name(root(), "$MFT", WIN32_AND_DOS)
+                .non_resident(DATA, "", table)
+                .non_resident(BITMAP, "", extent(&[(2000, 1)], records.div_ceil(8))),
+        );
+        volume.put(
+            5,
+            RecordBuilder::with_size(record)
+                .sequence(5)
+                .directory()
+                .standard_information(FILETIME, 6)
+                .file_name(root(), ".", WIN32_AND_DOS),
+        );
+        volume
+    }
+
+    pub fn put(&mut self, number: u64, record: RecordBuilder) {
+        self.write(number, &record.build());
+        self.set_in_use(number);
+    }
+
+    pub fn set_in_use(&mut self, number: u64) {
+        self.in_use.insert(number);
+        let at = 2000 * u64::from(self.geometry.bytes_per_cluster) + number / 8;
+        self.disk.bytes[at as usize] |= 1 << (number % 8);
+    }
+
+    pub fn write(&mut self, number: u64, bytes: &[u8]) {
+        for (i, sector) in bytes.chunks(512).enumerate() {
+            let at = number * bytes.len() as u64 + i as u64 * 512;
+            let at = self.offset(at) as usize;
+            self.disk.bytes[at..at + 512].copy_from_slice(sector);
+        }
+    }
+
+    /// Where a byte of the table is on the disk.
+    pub fn offset(&self, stream: u64) -> u64 {
+        let cluster = u64::from(self.geometry.bytes_per_cluster);
+        let mut start = 0;
+        for &(lcn, clusters) in &self.runs {
+            if stream < start + clusters * cluster {
+                return lcn * cluster + (stream - start);
+            }
+            start += clusters * cluster;
+        }
+        panic!("beyond the table");
+    }
+
+    pub fn scanner(self, fallback: Option<WalkScanner>) -> (NtfsScanner, Arc<Disk>) {
+        let disk = Arc::new(self.disk);
+        let scanner = NtfsScanner::with_source(
+            "T:\\",
+            Arc::clone(&disk) as Arc<dyn VolumeReader>,
+            self.geometry,
+            fallback,
+        );
+        (scanner, disk)
+    }
+
+    pub fn scan(self) -> ScanOutcome {
+        self.scanner(None).0.scan(&Progress::default()).unwrap()
+    }
+}
+
+pub fn list_entry(kind: u32, start_vcn: u64, reference: u64) -> Vec<u8> {
+    let mut entry = vec![0; 0x20];
+    put32(&mut entry, 0, kind);
+    put16(&mut entry, 4, 0x20);
+    entry[7] = 0x1A;
+    put64(&mut entry, 0x08, start_vcn);
+    put64(&mut entry, 0x10, reference);
+    entry
+}
+
+/// A file whose base is record `base` and whose names and size are in two others.
+pub fn put_spread_file(volume: &mut TestVolume, base: u64, extensions: [u64; 2]) {
+    let own = reference(base, 7);
+    let [names, sizes] = extensions;
+    let list = [
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+        list_entry(FILE_NAME, 0, reference(names, 2)),
+        list_entry(DATA, 0, reference(sizes, 4)),
+    ]
+    .concat();
+    volume.put(
+        base,
+        RecordBuilder::new()
+            .sequence(7)
+            .standard_information(FILETIME, 0)
+            .resident(ATTRIBUTE_LIST, "", &list)
+            .file_name(root(), "one", WIN32),
+    );
+    volume.put(
+        names,
+        RecordBuilder::new()
+            .sequence(2)
+            .base(own)
+            .file_name(root(), "two", WIN32)
+            .file_name(root(), "three", WIN32)
+            .non_resident(DATA, "extra", NonResident::plain(1, 9)),
+    );
+    volume.put(
+        sizes,
+        RecordBuilder::new().sequence(4).base(own).non_resident(
+            DATA,
+            "",
+            NonResident::with_holes(COMPRESSED, 32, 4, 70_000),
+        ),
+    );
+}

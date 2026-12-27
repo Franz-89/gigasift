@@ -1,0 +1,782 @@
+//! Refreshing a scan from the change journal, on volumes that exist only in memory and with a
+//! made-up source of changes.
+
+#![cfg(windows)]
+
+#[allow(dead_code)]
+#[path = "support/record_builder.rs"]
+mod record_builder;
+#[allow(dead_code)]
+#[path = "support/test_volume.rs"]
+mod test_volume;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use record_builder::*;
+use test_volume::*;
+use unhoard_core::change::{OwnedLink, OwnedRecord};
+use unhoard_core::record::{Flags, Record};
+use unhoard_core::scan::{FullScanReason, Progress, Refresh, ScanError, ScanOutcome, Scanner};
+use unhoard_core::snapshot::SnapshotMeta;
+use unhoard_core::tree::{NodeId, Own, Totals, Tree, TreeBuilder};
+use unhoard_win::ntfs::journal::{ChangeSource, Cursor, JournalInfo, refresh_tree};
+use windows_sys::Win32::System::Ioctl::{
+    USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+    USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
+};
+
+const GREW: u32 = USN_REASON_DATA_EXTEND | USN_REASON_CLOSE;
+const CREATED: u32 = USN_REASON_FILE_CREATE | USN_REASON_CLOSE;
+const DELETED: u32 = USN_REASON_FILE_DELETE | USN_REASON_CLOSE;
+/// Records of the files that are there only so that the others are not among the largest.
+const BALLAST: std::ops::Range<u64> = 200..460;
+
+fn entry(
+    version: u16,
+    usn: i64,
+    file: u64,
+    parent: u64,
+    reason: u32,
+    name: &str,
+) -> (i64, Vec<u8>) {
+    let (parent_at, reason_at, name_at, header) = match version {
+        2 => (16, 40, 56, 60),
+        _ => (24, 56, 72, 76),
+    };
+    let name: Vec<u8> = utf16(name).iter().flat_map(|u| u.to_le_bytes()).collect();
+    let length = (header + name.len()).next_multiple_of(8);
+    let mut bytes = vec![0; length];
+    put32(&mut bytes, 0, length as u32);
+    put16(&mut bytes, 4, version);
+    put64(&mut bytes, 8, file);
+    put64(&mut bytes, parent_at, parent);
+    put64(&mut bytes, reason_at - 16, usn as u64);
+    put32(&mut bytes, reason_at, reason);
+    put16(&mut bytes, name_at, name.len() as u16);
+    put16(&mut bytes, name_at + 2, header as u16);
+    bytes[header..header + name.len()].copy_from_slice(&name);
+    (usn, bytes)
+}
+
+/// A volume large enough to have files that only the journal can point to.
+fn volume() -> TestVolume {
+    let runs = [(4, 48), (900, 48), (300, 32)];
+    let mut volume = TestVolume::with_layout(1024, CLUSTER, &runs, 512);
+    for number in BALLAST {
+        let record = named(root(), &format!("ballast {number}")).non_resident(
+            DATA,
+            "",
+            NonResident::plain(100, 100 * CLUSTER),
+        );
+        volume.put(number, record);
+    }
+    volume
+}
+
+fn folder(number: u64, sequence: u16, parent: u64, name: &str, index: u64) -> (u64, RecordBuilder) {
+    let record = RecordBuilder::new()
+        .sequence(sequence)
+        .directory()
+        .standard_information(FILETIME, 0)
+        .file_name(parent, name, WIN32)
+        .non_resident(
+            INDEX_ALLOCATION,
+            "$I30",
+            NonResident::plain(index, index * CLUSTER),
+        );
+    (number, record)
+}
+
+fn put_folder(volume: &mut TestVolume, (number, record): (u64, RecordBuilder)) {
+    volume.put(number, record);
+}
+
+/// Everything a tree says about each entry, by its path.
+type Entry = (u64, Own, Flags, Totals, Option<u64>);
+
+fn everything(tree: &Tree) -> BTreeMap<String, Entry> {
+    let mut all = BTreeMap::new();
+    let mut pending = vec![tree.root()];
+    while let Some(id) = pending.pop() {
+        let names = tree.path(id).into_iter().skip(1);
+        let path: Vec<_> = names.map(String::from_utf8_lossy).collect();
+        let entry = (
+            tree.file_id(id),
+            tree.own(id),
+            tree.flags(id),
+            tree.totals(id),
+            tree.adopted_parent_id(id),
+        );
+        assert!(
+            all.insert(path.join("/"), entry).is_none(),
+            "one path twice"
+        );
+        pending.extend(tree.children(id));
+    }
+    assert_eq!(all.len(), tree.len(), "entries out of reach of the root");
+    all
+}
+
+/// Refreshes `old` against the volume as it is in `now`, with these journal entries.
+fn refresh(
+    old: &mut ScanOutcome,
+    mut now: TestVolume,
+    entries: Vec<(i64, Vec<u8>)>,
+) -> Result<Refresh, ScanError> {
+    now.disk.entries = entries;
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    let scanner = now.scanner(None).0;
+    scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default())
+}
+
+fn cursor(meta: &SnapshotMeta) -> (u64, i64) {
+    let cursor = Cursor::from_bytes(&meta.cursor).unwrap();
+    (cursor.journal_id, cursor.next_usn)
+}
+
+#[test]
+fn create_grow_rename_move_delete_match_a_full_scan() {
+    let docs = reference(150, 3);
+    let other = reference(151, 1);
+    let gone = reference(152, 1);
+
+    let before = || {
+        let mut v = volume();
+        put_folder(&mut v, folder(150, 3, root(), "docs", 1));
+        put_folder(&mut v, folder(151, 1, root(), "other", 1));
+        put_folder(&mut v, folder(152, 1, docs, "gone", 1));
+        v.put(24, named(docs, "grows").resident(DATA, "", &[1; 100]));
+        v.put(25, named(docs, "old name").resident(DATA, "", &[1; 5]));
+        v.put(26, named(docs, "moves").resident(DATA, "", &[1; 6]));
+        v.put(27, named(docs, "doomed").resident(DATA, "", &[1; 7]));
+        v.put(28, named(gone, "doomed too").resident(DATA, "", &[1; 8]));
+        v.put(
+            29,
+            named(docs, "kept link").file_name(other, "lost link", WIN32),
+        );
+        put_spread_file(&mut v, 100, [30, 160]);
+        v
+    };
+    let after = || {
+        let mut v = volume();
+        // One entry more has grown the index of this folder.
+        put_folder(&mut v, folder(150, 3, root(), "docs", 2));
+        put_folder(&mut v, folder(151, 1, root(), "other", 3));
+        v.put(
+            24,
+            named(docs, "grows").non_resident(DATA, "", NonResident::plain(4, 15_000)),
+        );
+        v.put(25, named(docs, "new name").resident(DATA, "", &[1; 5]));
+        v.put(26, named(other, "moves").resident(DATA, "", &[1; 6]));
+        v.put(29, named(docs, "kept link"));
+        v.put(40, named(docs, "created").resident(DATA, "", &[1; 9]));
+        put_folder(&mut v, folder(41, 1, other, "made", 1));
+        v.put(
+            42,
+            named(reference(41, 1), "inside").resident(DATA, "", &[1; 10]),
+        );
+        put_spread_file(&mut v, 100, [30, 160]);
+        // The part with the size is the one that changed.
+        v.put(
+            160,
+            RecordBuilder::new()
+                .sequence(4)
+                .base(reference(100, 7))
+                .non_resident(DATA, "", NonResident::with_holes(COMPRESSED, 48, 6, 90_000)),
+        );
+        v
+    };
+    let (old, new) = (reference(25, 1), reference(29, 1));
+    let entries = vec![
+        entry(2, 5_000, reference(24, 1), docs, GREW, "grows"),
+        entry(3, 5_001, old, docs, USN_REASON_RENAME_OLD_NAME, "old name"),
+        entry(3, 5_002, old, docs, USN_REASON_RENAME_NEW_NAME, "new name"),
+        entry(
+            2,
+            5_003,
+            reference(26, 1),
+            docs,
+            USN_REASON_RENAME_OLD_NAME,
+            "moves",
+        ),
+        entry(
+            2,
+            5_004,
+            reference(26, 1),
+            other,
+            USN_REASON_RENAME_NEW_NAME,
+            "moves",
+        ),
+        entry(3, 5_005, reference(27, 1), docs, DELETED, "doomed"),
+        entry(2, 5_006, reference(28, 1), gone, DELETED, "doomed too"),
+        entry(2, 5_007, gone, docs, DELETED, "gone"),
+        entry(
+            2,
+            5_008,
+            new,
+            other,
+            USN_REASON_HARD_LINK_CHANGE,
+            "lost link",
+        ),
+        entry(3, 5_009, reference(40, 1), docs, CREATED, "created"),
+        entry(2, 5_010, reference(41, 1), other, CREATED, "made"),
+        entry(
+            2,
+            5_011,
+            reference(42, 1),
+            reference(41, 1),
+            CREATED,
+            "inside",
+        ),
+        entry(2, 5_012, reference(100, 7), root(), GREW, "one"),
+        // Made and deleted between the two scans.
+        entry(2, 5_013, reference(43, 1), docs, CREATED, "brief"),
+        entry(2, 5_014, reference(43, 1), docs, DELETED, "brief"),
+    ];
+
+    let mut old = before().scan();
+    let expected = after().scan();
+    let refreshed = refresh(&mut old, after(), entries).unwrap();
+
+    // Twelve files, and two more folders that are only named as the parent of one.
+    assert!(
+        matches!(refreshed, Refresh::Updated { changed: 14 }),
+        "{refreshed:?}"
+    );
+    assert_eq!(everything(&old.tree), everything(&expected.tree));
+    assert_eq!(cursor(&old.meta), (77, 10_000));
+}
+
+#[test]
+fn a_file_that_gained_an_attribute_list_outside_its_record_is_put_together() {
+    let before = || {
+        let mut v = volume();
+        v.put(24, named(root(), "file").resident(DATA, "", &[1; 10]));
+        v
+    };
+    let after = || {
+        let mut v = volume();
+        let own = reference(24, 1);
+        let list = [
+            list_entry(STANDARD_INFORMATION, 0, own),
+            list_entry(DATA, 0, reference(170, 1)),
+        ]
+        .concat();
+        let at = 3_000 * CLUSTER as usize;
+        v.disk.bytes[at..at + list.len()].copy_from_slice(&list);
+        let attribute = NonResident {
+            last_vcn: 0,
+            allocated: CLUSTER,
+            real: list.len() as u64,
+            runs: encode_runs(&[(Some(3_000), 1)]),
+            ..NonResident::default()
+        };
+        v.put(
+            24,
+            named(root(), "file").non_resident(ATTRIBUTE_LIST, "", attribute),
+        );
+        v.put(
+            170,
+            RecordBuilder::new()
+                .base(own)
+                .non_resident(DATA, "", NonResident::plain(7, 25_000)),
+        );
+        v
+    };
+    let mut old = before().scan();
+    let expected = after().scan();
+    let entries = vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
+    refresh(&mut old, after(), entries).unwrap();
+
+    let all = everything(&old.tree);
+    assert_eq!(all, everything(&expected.tree));
+    assert_eq!(all["file"].1.logical, 25_000);
+}
+
+#[test]
+fn reused_record_number_removes_the_old_file() {
+    let docs = reference(150, 3);
+    let before = || {
+        let mut v = volume();
+        put_folder(&mut v, folder(150, 3, root(), "docs", 1));
+        v.put(25, named(docs, "victim").resident(DATA, "", &[1; 5]));
+        v
+    };
+    let after = || {
+        let mut v = volume();
+        put_folder(&mut v, folder(150, 3, root(), "docs", 1));
+        v.put(
+            25,
+            named(root(), "successor")
+                .sequence(2)
+                .resident(DATA, "", &[1; 6]),
+        );
+        v
+    };
+    let entries = vec![
+        entry(2, 5_000, reference(25, 1), docs, DELETED, "victim"),
+        entry(2, 5_001, reference(25, 2), root(), CREATED, "successor"),
+    ];
+    let mut old = before().scan();
+    let expected = after().scan();
+    refresh(&mut old, after(), entries).unwrap();
+
+    assert_eq!(everything(&old.tree), everything(&expected.tree));
+    assert_eq!(old.tree.nodes_of(reference(25, 1)), []);
+    assert_eq!(old.tree.nodes_of(reference(25, 2)).len(), 1);
+}
+
+/// What a refresh that only a full scan can answer must say, and leave alone.
+fn assert_full_scan(change: impl FnOnce(&mut TestVolume), reason: FullScanReason) {
+    let mut old = volume().scan();
+    let before = (everything(&old.tree), old.meta.clone());
+    let mut now = volume();
+    now.put(24, named(root(), "new").resident(DATA, "", &[1; 5]));
+    now.disk.entries = vec![entry(2, 5_000, reference(24, 1), root(), CREATED, "new")];
+    change(&mut now);
+    let scanner = now.scanner(None).0;
+    let result = scanner
+        .refresh(&mut old.tree, &mut old.meta, &Progress::default())
+        .unwrap();
+    assert_eq!(result, Refresh::FullScanNeeded(reason));
+    assert_eq!((everything(&old.tree), old.meta), before);
+}
+
+#[test]
+fn other_journal_id_is_history_lost() {
+    assert_full_scan(
+        |now| {
+            now.disk.journal = Some(Cursor {
+                journal_id: 78,
+                next_usn: 10_000,
+            });
+        },
+        FullScanReason::HistoryLost,
+    );
+}
+
+#[test]
+fn trimmed_journal_is_history_lost() {
+    // The scan left off at 4096.
+    assert_full_scan(
+        |now| now.disk.first_usn = 4_097,
+        FullScanReason::HistoryLost,
+    );
+    // A journal that ends before that position is not the one that was read.
+    assert_full_scan(
+        |now| {
+            now.disk.entries = Vec::new();
+            now.disk.journal = Some(Cursor {
+                journal_id: 77,
+                next_usn: 100,
+            });
+        },
+        FullScanReason::HistoryLost,
+    );
+    // Trimmed between the question and the read.
+    assert_full_scan(
+        |now| now.disk.journal_error = Some(1181),
+        FullScanReason::HistoryLost,
+    );
+}
+
+#[test]
+fn entries_this_program_does_not_know_are_history_lost() {
+    let good = entry(2, 5_000, reference(24, 1), root(), CREATED, "new").1;
+    let spoil = |spoil: fn(&mut Vec<u8>)| {
+        let mut bytes = good.clone();
+        spoil(&mut bytes);
+        assert_full_scan(
+            |now| now.disk.entries = vec![(5_000, bytes)],
+            FullScanReason::HistoryLost,
+        );
+    };
+    spoil(|bytes| put16(bytes, 4, 4));
+    spoil(|bytes| put32(bytes, 0, 0));
+    spoil(|bytes| put32(bytes, 0, 4_000));
+    spoil(|bytes| put16(bytes, 56, 500));
+    spoil(|bytes| put16(bytes, 58, 4));
+    // A version 3 id that does not fit the 64 bits of NTFS.
+    let mut wide = entry(3, 5_000, reference(24, 1), root(), CREATED, "new").1;
+    put64(&mut wide, 16, 1);
+    assert_full_scan(
+        |now| now.disk.entries = vec![(5_000, wide)],
+        FullScanReason::HistoryLost,
+    );
+}
+
+#[test]
+fn a_volume_that_lost_its_journal_or_was_replaced_needs_a_full_scan() {
+    assert_full_scan(|now| now.disk.journal = None, FullScanReason::NotSupported);
+
+    let mut old = volume().scan();
+    for (cursor, volume_id, reason) in [
+        (Vec::new(), VOLUME_ID, FullScanReason::NotSupported),
+        (vec![1; 5], VOLUME_ID, FullScanReason::SnapshotUnusable),
+        (old.meta.cursor.clone(), 1, FullScanReason::VolumeChanged),
+    ] {
+        let mut meta = SnapshotMeta {
+            cursor,
+            volume_id,
+            ..old.meta.clone()
+        };
+        let scanner = volume().scanner(None).0;
+        let result = scanner.refresh(&mut old.tree, &mut meta, &Progress::default());
+        assert_eq!(result.unwrap(), Refresh::FullScanNeeded(reason));
+    }
+}
+
+#[test]
+fn the_journal_is_read_page_by_page_and_no_further_than_needed() {
+    let mut old = volume().scan();
+    let many = |count: u64| {
+        let ids = (0..count).map(|i| reference(BALLAST.start + i, 1));
+        let entries = ids.zip(5_000..);
+        entries
+            .map(|(id, usn)| entry(2, usn, id, root(), GREW, "ballast"))
+            .collect::<Vec<_>>()
+    };
+    let limit = old.tree.len() as u64 / 10;
+    for (count, too_many) in [(limit, false), (200, true)] {
+        let mut now = volume();
+        now.disk.entries = many(count);
+        now.disk.page = 2;
+        now.disk.journal = Some(Cursor {
+            journal_id: 77,
+            next_usn: 10_000,
+        });
+        let (scanner, disk) = now.scanner(None);
+        let mut meta = old.meta.clone();
+        let result = scanner
+            .refresh(&mut old.tree, &mut meta, &Progress::default())
+            .unwrap();
+        let reads = disk
+            .journal_reads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if too_many {
+            assert_eq!(
+                result,
+                Refresh::FullScanNeeded(FullScanReason::TooManyChanges)
+            );
+            assert_eq!(reads, limit / 2 + 1);
+        } else {
+            assert_eq!(result, Refresh::Updated { changed: count });
+            assert_eq!(reads, count.div_ceil(2));
+        }
+    }
+}
+
+#[test]
+fn file_changed_during_refresh_is_seen_next_time() {
+    let with = |late: bool| {
+        let mut v = volume();
+        v.put(24, named(root(), "first").resident(DATA, "", &[1; 5]));
+        if late {
+            v.put(25, named(root(), "late").resident(DATA, "", &[1; 6]));
+        }
+        v
+    };
+    let mut old = volume().scan();
+    let mut now = with(false);
+    now.disk.entries = vec![entry(2, 5_000, reference(24, 1), root(), CREATED, "first")];
+    now.disk.late = Mutex::new(vec![entry(
+        2,
+        12_000,
+        reference(25, 1),
+        root(),
+        CREATED,
+        "late",
+    )]);
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    let (scanner, disk) = now.scanner(None);
+    let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+    assert!(matches!(result, Ok(Refresh::Updated { .. })), "{result:?}");
+    // The position is the one from before any record was read.
+    assert_eq!(cursor(&old.meta), (77, 10_000));
+    assert_eq!(disk.asked.lock().unwrap()[0], "journal");
+    assert_eq!(old.tree.nodes_of(reference(25, 1)), []);
+
+    let late = vec![entry(2, 12_000, reference(25, 1), root(), CREATED, "late")];
+    let mut now = with(true);
+    now.disk.entries = late;
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 13_000,
+    });
+    let scanner = now.scanner(None).0;
+    scanner
+        .refresh(&mut old.tree, &mut old.meta, &Progress::default())
+        .unwrap();
+    assert_eq!(everything(&old.tree), everything(&with(true).scan().tree));
+}
+
+#[test]
+fn a_cancelled_or_unreadable_refresh_changes_nothing() {
+    let mut old = volume().scan();
+    let before = (everything(&old.tree), old.meta.clone());
+    let now = || {
+        let mut now = volume();
+        now.put(24, named(root(), "new").resident(DATA, "", &[1; 5]));
+        now.disk.entries = vec![entry(2, 5_000, reference(24, 1), root(), CREATED, "new")];
+        now.disk.journal = Some(Cursor {
+            journal_id: 77,
+            next_usn: 10_000,
+        });
+        now
+    };
+    let progress = Progress::default();
+    progress.cancel();
+    let result = now()
+        .scanner(None)
+        .0
+        .refresh(&mut old.tree, &mut old.meta, &progress);
+    assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
+
+    let mut broken = now();
+    broken.disk.broken_record = Some(24);
+    let scanner = broken.scanner(None).0;
+    let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+    assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
+
+    // A list of parts that leads nowhere.
+    let mut garbled = now();
+    let attribute = NonResident {
+        allocated: CLUSTER,
+        real: 64,
+        runs: encode_runs(&[(Some(3_000), 1)]),
+        ..NonResident::default()
+    };
+    garbled.put(
+        24,
+        named(root(), "new").non_resident(ATTRIBUTE_LIST, "", attribute),
+    );
+    let scanner = garbled.scanner(None).0;
+    let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+    assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
+
+    assert_eq!((everything(&old.tree), old.meta), before);
+}
+
+#[test]
+fn a_damaged_record_is_counted_and_left_out() {
+    let with_file = || {
+        let mut v = volume();
+        v.put(24, named(root(), "file").resident(DATA, "", &[1; 5]));
+        v
+    };
+    let damaged = || {
+        let mut v = with_file();
+        let at = v.offset(24 * 1024) as usize;
+        v.disk.bytes[at + 0x14] = 0xFF;
+        v
+    };
+    let mut old = with_file().scan();
+    let entries = vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
+    refresh(&mut old, damaged(), entries).unwrap();
+
+    assert_eq!(everything(&old.tree), everything(&damaged().scan().tree));
+    assert_eq!(old.tree.skipped(), 1);
+}
+
+#[test]
+fn directory_moved_during_scan_has_no_cycle() {
+    let (a, b) = (reference(150, 1), reference(151, 1));
+    // The scan saw one folder before the move and the other after it.
+    let caught = || {
+        let mut v = volume();
+        put_folder(&mut v, folder(150, 1, b, "a", 1));
+        put_folder(&mut v, folder(151, 1, a, "b", 1));
+        v
+    };
+    let after = || {
+        let mut v = volume();
+        put_folder(&mut v, folder(150, 1, b, "a", 1));
+        put_folder(&mut v, folder(151, 1, root(), "b", 1));
+        v
+    };
+    let mut old = caught().scan();
+    assert!(old.tree.orphans().is_some());
+    let expected = after().scan();
+    refresh(&mut old, after(), Vec::new()).unwrap();
+
+    assert!(old.tree.orphans().is_none());
+    assert_eq!(everything(&old.tree), everything(&expected.tree));
+}
+
+#[test]
+fn what_a_scan_could_not_place_is_looked_at_again() {
+    // The scan read a part of a file before the file itself was there.
+    let caught = || {
+        let mut v = volume();
+        v.put(
+            170,
+            RecordBuilder::new().base(reference(24, 1)).non_resident(
+                DATA,
+                "",
+                NonResident::plain(5, 20_000),
+            ),
+        );
+        v
+    };
+    let after = || {
+        let mut v = caught();
+        let list = [list_entry(DATA, 0, reference(170, 1))].concat();
+        v.put(
+            24,
+            named(root(), "file").resident(ATTRIBUTE_LIST, "", &list),
+        );
+        v
+    };
+    let mut old = caught().scan();
+    assert!(old.tree.orphans().is_some());
+    let entries = vec![entry(2, 5_000, reference(24, 1), root(), CREATED, "file")];
+    refresh(&mut old, after(), entries).unwrap();
+
+    assert!(old.tree.orphans().is_none());
+    assert_eq!(everything(&old.tree), everything(&after().scan().tree));
+}
+
+/// Changes told by hand.
+struct Told {
+    journal: Option<JournalInfo>,
+    changed: Vec<u64>,
+    /// `None` for a file that is gone; a file not listed cannot be read.
+    records: BTreeMap<u64, Option<OwnedRecord>>,
+    read: Mutex<BTreeSet<u64>>,
+}
+
+impl ChangeSource for Told {
+    fn journal(&self) -> Result<Option<JournalInfo>, ScanError> {
+        Ok(self.journal)
+    }
+
+    fn changed_since(&self, _cursor: &Cursor) -> Result<Vec<u64>, ScanError> {
+        Ok(self.changed.clone())
+    }
+
+    fn read_record(&self, file_id: u64) -> Result<Option<OwnedRecord>, ScanError> {
+        self.read.lock().unwrap().insert(file_id);
+        let record = self.records.get(&file_id).cloned();
+        record.ok_or_else(|| ScanError::Io(std::io::Error::other("unreadable")))
+    }
+}
+
+const TOLD_ROOT: u64 = 5;
+
+fn told_record(file_id: u64, size: u64) -> OwnedRecord {
+    OwnedRecord {
+        file_id,
+        links: vec![OwnedLink {
+            parent_id: TOLD_ROOT,
+            name: format!("file {file_id}").into_bytes(),
+        }],
+        logical: size,
+        allocated: size,
+        modified: 0,
+        flags: Flags::default(),
+    }
+}
+
+/// A tree of `files` files, the one with id `1000 + n` of size `n`, and a source that says
+/// each is as it was.
+fn told(files: u64) -> (Tree, SnapshotMeta, Told) {
+    let mut builder = TreeBuilder::new(TOLD_ROOT, b"T:\\");
+    let mut records = BTreeMap::new();
+    for n in 0..files {
+        let record = told_record(1_000 + n, n);
+        record.with_record(|record: &Record<'_>| builder.add(record));
+        records.insert(record.file_id, Some(record));
+    }
+    let root = OwnedRecord {
+        links: vec![OwnedLink {
+            parent_id: TOLD_ROOT,
+            name: b".".to_vec(),
+        }],
+        flags: Flags::DIRECTORY,
+        ..told_record(TOLD_ROOT, 0)
+    };
+    records.insert(TOLD_ROOT, Some(root));
+    let cursor = Cursor {
+        journal_id: 1,
+        next_usn: 10,
+    };
+    let meta = SnapshotMeta {
+        volume_id: 1,
+        taken_at: 0,
+        cursor: cursor.to_bytes(),
+    };
+    let source = Told {
+        journal: Some(JournalInfo {
+            id: 1,
+            first_usn: 0,
+            next_usn: 20,
+        }),
+        changed: Vec::new(),
+        records,
+        read: Mutex::new(BTreeSet::new()),
+    };
+    (builder.finish(), meta, source)
+}
+
+fn node(tree: &Tree, file_id: u64) -> NodeId {
+    tree.nodes_of(file_id)[0]
+}
+
+#[test]
+fn eleven_percent_changed_is_too_many() {
+    // A hundred entries, the root among them.
+    let (mut tree, mut meta, mut source) = told(99);
+    source.changed = (1_000..1_011).collect();
+    let before = (everything(&tree), meta.clone());
+    let result = refresh_tree(&source, &mut tree, &mut meta).unwrap();
+    assert_eq!(
+        result,
+        Refresh::FullScanNeeded(FullScanReason::TooManyChanges)
+    );
+    assert_eq!((everything(&tree), meta.clone()), before);
+    assert!(source.read.lock().unwrap().is_empty());
+
+    source.changed.truncate(10);
+    let result = refresh_tree(&source, &mut tree, &mut meta).unwrap();
+    assert_eq!(result, Refresh::Updated { changed: 10 });
+}
+
+#[test]
+fn large_open_file_is_updated_without_a_journal_entry() {
+    let (mut tree, mut meta, mut source) = told(400);
+    // The largest has grown, and so has one of the smallest.
+    source
+        .records
+        .insert(1_399, Some(told_record(1_399, 5_000)));
+    source
+        .records
+        .insert(1_003, Some(told_record(1_003, 5_000)));
+    let result = refresh_tree(&source, &mut tree, &mut meta).unwrap();
+
+    assert_eq!(result, Refresh::Updated { changed: 0 });
+    assert_eq!(tree.own(node(&tree, 1_399)).allocated, 5_000);
+    assert_eq!(tree.own(node(&tree, 1_003)).allocated, 3);
+    let read = source.read.lock().unwrap();
+    let largest: BTreeSet<u64> = (1_144..1_400).chain([TOLD_ROOT]).collect();
+    assert_eq!(*read, largest);
+}
+
+#[test]
+fn failed_refresh_leaves_cursor_unchanged() {
+    let (mut tree, mut meta, mut source) = told(50);
+    source.changed = vec![1_001, 1_002];
+    source.records.insert(1_001, None);
+    source.records.remove(&1_002);
+    let before = (everything(&tree), meta.clone());
+    let result = refresh_tree(&source, &mut tree, &mut meta);
+
+    assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
+    assert_eq!((everything(&tree), meta), before);
+}

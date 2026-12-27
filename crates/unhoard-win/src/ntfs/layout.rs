@@ -588,7 +588,7 @@ fn check_overlaps<'a>(runs: impl Iterator<Item = &'a Run>) -> Result<(), ScanErr
     Ok(())
 }
 
-fn read_attribute_list(
+pub(super) fn read_attribute_list(
     source: &dyn BlockSource,
     geometry: &Geometry,
     runs: Vec<Run>,
