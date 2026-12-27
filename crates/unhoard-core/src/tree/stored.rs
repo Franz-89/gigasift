@@ -245,6 +245,8 @@ impl Rebuilder {
                 && parent == ROOT
                 && flags == Flags::DIRECTORY | Flags::SYNTHETIC
                 && file_id == ORPHANS_FILE_ID
+                // Checked here, before any name byte is read.
+                && name_len as usize == ORPHANS_NAME.len()
                 && (own.logical, own.allocated, own.modified) == (0, 0, i64::MIN)
         } else {
             !is_synthetic
@@ -314,7 +316,9 @@ impl Rebuilder {
             }
             self.primary = true;
         }
-        grow_towards(&mut self.by_file_id, 1, self.node_count.into())?;
+        // Every node the header claims has one entry, except the orphans node.
+        let claim = self.node_count - u32::from(self.orphans != NONE);
+        grow_towards(&mut self.by_file_id, 1, claim.into())?;
         self.by_file_id.push(index);
         Ok(())
     }
@@ -419,6 +423,7 @@ impl Rebuilder {
 
 #[cfg(test)]
 mod tests {
+    use super::{NONE, Own, Rebuilder};
     use crate::record::{Flags, Link, Record};
     use crate::snapshot::{SnapshotError, SnapshotMeta, load, save};
     use crate::tree::TreeBuilder;
@@ -452,6 +457,29 @@ mod tests {
         let mut list = vec![0u8; 3];
         super::grow_towards(&mut list, 100_000, 1).unwrap();
         assert!(list.capacity() >= 100_003);
+    }
+
+    #[test]
+    fn the_id_list_takes_room_for_the_file_ids_only() {
+        let node = |file_id, parent, flags| super::StoredNode {
+            file_id,
+            own: Own {
+                logical: 0,
+                allocated: 0,
+                modified: i64::MIN,
+            },
+            parent,
+            name_len: super::ORPHANS_NAME.len() as u32,
+            flags,
+        };
+        let mut tree = Rebuilder::new(1, 3);
+        tree.push(node(5, NONE, Flags::DIRECTORY)).unwrap();
+        let orphans = Flags::DIRECTORY | Flags::SYNTHETIC;
+        tree.push(node(u64::MAX, 0, orphans)).unwrap();
+        tree.push(node(10, 1, Flags::default())).unwrap();
+        tree.push_file_id(0).unwrap();
+        tree.push_file_id(2).unwrap();
+        assert_eq!(tree.by_file_id.capacity(), 2);
     }
 
     #[test]

@@ -780,3 +780,57 @@ fn seen_ids(tree: &Tree) -> Vec<u32> {
     }
     queue.into_iter().map(|id| id.0).collect()
 }
+
+#[test]
+fn files_in_several_records_with_refused_names_keep_one_primary_name_and_are_saved() {
+    type Names = Vec<(u64, &'static [u8])>;
+    let dir = |id, name: &'static [u8]| (id, vec![(ROOT, name)], Flags::DIRECTORY);
+    let file = |id, links: Names| (id, links, Flags::default());
+    let records: [(u64, Names, Flags); 9] = [
+        dir(10, b"a"),
+        dir(11, b"b"),
+        // Its refused first link does not make the next one a further link.
+        file(30, vec![(ROOT, b".."), (11, b"later")]),
+        file(30, vec![(10, b"earliest"), (ROOT, b"")]),
+        file(30, vec![(ROOT, b"a/b")]),
+        // Below a name that sorts first, and listed twice.
+        dir(12, b"0"),
+        dir(12, b"1"),
+        file(31, vec![(12, b"below"), (ROOT, b".")]),
+        file(31, vec![(10, b"beside")]),
+    ];
+    let mut reversed = records.clone();
+    reversed[2..5].reverse();
+    reversed[7..].reverse();
+
+    for records in [records, reversed] {
+        let mut builder = TreeBuilder::new(ROOT, b"C:");
+        for (id, links, flags) in &records {
+            add(&mut builder, *id, links, 8, *flags);
+        }
+        let tree = builder.finish();
+        assert_eq!(tree.skipped(), 4);
+        for (file_id, primary) in [(30, &b"earliest"[..]), (31, b"below")] {
+            let names = tree.nodes_of(file_id);
+            assert_eq!(names.len(), 2);
+            let counted: Vec<&[u8]> = names
+                .iter()
+                .filter(|&&n| !tree.flags(n).contains(Flags::EXTRA_NAME))
+                .map(|&n| tree.name(n))
+                .collect();
+            assert_eq!(counted, [primary]);
+        }
+        let (loaded, _) = load_bytes(&bytes_of(&tree, &meta())).unwrap();
+        assert_eq!(seen(&loaded), seen(&tree));
+        assert_eq!(loaded.skipped(), 4);
+    }
+}
+
+#[test]
+fn an_orphans_name_of_the_wrong_length_is_refused_before_it_is_read() {
+    let bytes = bytes_of(&sample(), &meta());
+    let mut forged = bytes.clone();
+    let name_len = field(&bytes, saved_index(b"<orphans>"), 36);
+    put(&mut forged, name_len, 1_000_000_000);
+    assert_refused_within(&forged[..layout(&bytes).by_file_id], "orphans name length");
+}
