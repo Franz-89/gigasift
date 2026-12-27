@@ -263,24 +263,62 @@ pub(super) struct StreamPart {
     pub allocated: Option<u64>,
 }
 
-/// The attributes in record `number`, which [`parse_record`] has accepted. Names
-/// of the file are left out, as it can have several.
-pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<Vec<StreamPart>, RecordError> {
+/// Which attributes a record holds: a sum over their types, names and first
+/// clusters, so that their order does not matter. An attribute list says the same
+/// of each record it refers to, itself left out.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) struct Held {
+    pub reference: u64,
+    pub attributes: u64,
+}
+
+fn stream_hash(kind: u32, name: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (kind, name).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn part_hash(stream: u64, start: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (stream, start).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What an attribute list says about each of its records, by their references.
+pub(super) fn listed_records(list: &[u8]) -> Result<Vec<Held>, RecordError> {
+    let mut records: Vec<_> = list_entries(list)?
+        .iter()
+        .map(|entry| Held {
+            reference: entry.reference,
+            attributes: part_hash(stream_hash(entry.kind, entry.name), entry.start_vcn),
+        })
+        .collect();
+    records.sort_unstable();
+    records.dedup_by(|next, record| {
+        let same = next.reference == record.reference;
+        if same {
+            record.attributes = record.attributes.wrapping_add(next.attributes);
+        }
+        same
+    });
+    Ok(records)
+}
+
+/// The attributes in record `number`, which [`parse_record`] has accepted, with
+/// their sum for [`Held`]. Names of the file are only in the sum, as it can have
+/// several.
+pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<(Vec<StreamPart>, u64), RecordError> {
     let used = u32_at(buf, 0x18)? as usize;
     let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
     let mut at = usize::from(u16_at(used, 0x14)?);
     let owner = owner(number, u64_at(buf, 0x20)?);
     let mut found = Vec::new();
+    let mut sum = 0_u64;
     while let Some((kind, attribute)) = attribute_at(used, at)? {
         at += attribute.len();
-        if kind == FILE_NAME {
-            continue;
-        }
         let parts = parts(attribute)?;
-        let mut hasher = DefaultHasher::new();
-        (kind, parts.name).hash(&mut hasher);
         let mut part = StreamPart {
-            stream: hasher.finish(),
+            stream: stream_hash(kind, parts.name),
             start: 0,
             end: 0,
             allocated: Some(0),
@@ -302,9 +340,14 @@ pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<Vec<StreamPart>, R
                 None
             };
         }
-        found.push(part);
+        if kind != ATTRIBUTE_LIST {
+            sum = sum.wrapping_add(part_hash(part.stream, part.start));
+        }
+        if kind != FILE_NAME {
+            found.push(part);
+        }
     }
-    Ok(found)
+    Ok((found, sum))
 }
 
 /// The number of the file that record `number` describes, itself or through

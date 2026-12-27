@@ -148,8 +148,7 @@ impl NtfsScanner {
                 (&opened.0 as &dyn VolumeReader, &opened.1)
             }
         };
-        let own = source.for_one_scan();
-        let source = own.as_deref().unwrap_or(source);
+        let source = &*source.for_one_scan();
         // Before the first read: what changes from here on may or may not be in the tree, and
         // a later refresh looks at it again.
         let cursor = cancellable(source, progress, || Ok(source.journal_position()))?;

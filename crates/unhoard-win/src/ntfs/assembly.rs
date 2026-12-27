@@ -2,15 +2,17 @@
 //!
 //! The records of a volume in use are read at different moments, so the parts of a file may not
 //! belong together: a record can be freed and used again in between. Parts are only put together
-//! if they agree with each other, and otherwise left to the caller to read again.
+//! if they are those the attribute list of the file names and agree with each other. Otherwise it
+//! is left to the caller to read them again.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use unhoard_core::change::OwnedLink;
 use unhoard_core::record::Flags;
 
 use super::record::{
-    AttributeList, ParsedRecord, RecordError, StreamPart, parse_record, stream_parts,
+    AttributeList, Held, ParsedRecord, RecordError, Run, StreamPart, listed_records, parse_record,
+    resident_attribute_list, stream_parts,
 };
 
 pub(super) const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -18,62 +20,107 @@ pub(super) const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// A record that is only a part of a file, and what tells whether it fits the others.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Piece {
+    /// Its attribute list is moved to `list`.
     pub record: ParsedRecord,
     pub parts: Vec<StreamPart>,
+    /// The sum of its attributes, as in [`Held`].
+    pub attributes: u64,
+    pub list: Option<List>,
+}
+
+/// The attribute list of a file.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum List {
+    Here(Vec<Held>),
+    /// Outside of the record: `len` bytes in these clusters.
+    Elsewhere {
+        runs: Vec<Run>,
+        len: u64,
+    },
 }
 
 impl Piece {
-    /// Interprets a record like [`parse_record`].
+    /// Interprets a record like [`parse_record`]. Most files are whole, and need no looking
+    /// after: for them this is all.
     pub fn parse(buf: &mut [u8], number: u64) -> Result<Option<Self>, RecordError> {
         let Some(record) = parse_record(buf, number)? else {
             return Ok(None);
         };
-        // Most files are whole, and need no looking after.
-        let parts = if record.base_id.is_some() || record.attribute_list.is_some() {
-            stream_parts(buf, number)?
-        } else {
-            Vec::new()
+        if record.base_id.is_some() || record.attribute_list.is_some() {
+            return Self::with_parts(record, buf, number).map(Some);
+        }
+        Ok(Some(Self {
+            record,
+            parts: Vec::new(),
+            attributes: 0,
+            list: None,
+        }))
+    }
+
+    /// Adds to `record` the parts of streams that `buf`, from which it comes, says it holds.
+    pub fn with_parts(
+        mut record: ParsedRecord,
+        buf: &[u8],
+        number: u64,
+    ) -> Result<Self, RecordError> {
+        let (parts, attributes) = stream_parts(buf, number)?;
+        let list = match record.attribute_list.take() {
+            None => None,
+            Some(AttributeList::Resident(_)) => {
+                let list = resident_attribute_list(buf)?.ok_or(RecordError::BadAttribute)?;
+                Some(List::Here(listed_records(list)?))
+            }
+            Some(AttributeList::NonResident { runs, len }) => Some(List::Elsewhere { runs, len }),
         };
-        Ok(Some(Self { record, parts }))
+        Ok(Self {
+            record,
+            parts,
+            attributes,
+            list,
+        })
     }
 
     pub fn is_whole(&self) -> bool {
-        self.record.base_id.is_none() && self.record.attribute_list.is_none()
+        self.record.base_id.is_none() && self.list.is_none()
     }
-}
 
-/// The extensions that the records named by a list are, without the base itself. `None` if the
-/// list is that of another file.
-pub(super) fn listed_extensions(base_id: u64, references: &[u64]) -> Option<Vec<u64>> {
-    let number = |id: u64| id & RECORD_NUMBER_MASK;
-    let mut extensions = Vec::with_capacity(references.len());
-    for &reference in references {
-        if number(reference) != number(base_id) {
-            extensions.push(reference);
-        } else if reference != base_id {
-            return None;
+    fn held(&self) -> Held {
+        Held {
+            reference: self.record.file_id,
+            attributes: self.attributes,
         }
     }
-    extensions.sort_unstable();
-    extensions.dedup();
-    Some(extensions)
 }
 
-/// Puts a file together, or returns `None` if its records do not belong together. `listed` are
-/// the extensions its attribute list names, if they are known.
+/// The streams that start in some records.
+pub(super) fn starts<'a>(pieces: impl IntoIterator<Item = &'a Piece>) -> HashSet<u64> {
+    let parts = pieces.into_iter().flat_map(|piece| &piece.parts);
+    let first = parts.filter(|part| part.start == 0);
+    first.map(|part| part.stream).collect()
+}
+
+/// Whether an attribute list, sorted by the references, names a record.
+pub(super) fn names(listed: &[Held], reference: u64) -> bool {
+    let found = listed.binary_search_by_key(&reference, |held| held.reference);
+    found.is_ok()
+}
+
+/// Puts a file together, or returns `None` if its records do not belong together or are not
+/// exactly those of its attribute list. `listed` is empty for a file that has no list.
 pub(super) fn assemble(
     base: Piece,
     mut extensions: Vec<Piece>,
-    listed: Option<&[u64]>,
+    listed: &[Held],
     bytes_per_cluster: u64,
 ) -> Option<ParsedRecord> {
     let base_id = base.record.file_id;
     if extensions.iter().any(|e| e.record.base_id != Some(base_id)) {
         return None;
     }
-    if let Some(listed) = listed {
-        extensions.sort_unstable_by_key(|extension| extension.record.file_id);
-        if !extensions.iter().map(|e| &e.record.file_id).eq(listed) {
+    if base.list.is_some() || !extensions.is_empty() {
+        let mut held: Vec<_> = extensions.iter().chain([&base]).map(Piece::held).collect();
+        held.sort_unstable();
+        if held != listed {
             return None;
         }
     }
@@ -125,125 +172,142 @@ fn names_differ(links: &[OwnedLink]) -> bool {
     names.windows(2).all(|pair| pair[0] != pair[1])
 }
 
-/// The files of which some records are still to come.
-///
-/// On some volumes most files have an extension, and it may be read long after its base. So what
-/// waits is packed into a few bytes, and a file is released as soon as it is complete. If its
-/// attribute list is stored elsewhere, only the end of the scan tells.
-pub(super) struct Groups {
-    bytes_per_cluster: u64,
-    /// By the reference of the base record.
-    waiting: HashMap<u64, Waiting>,
-    /// Complete, and yet the parts do not belong together.
-    doubtful: Vec<(u64, Box<[u8]>)>,
+/// A piece in a fraction of the memory, to wait for the others of its file. On some volumes most
+/// files have an extension.
+#[derive(Debug)]
+pub(super) struct Packed {
+    /// The reference of the base record, also if this is it.
+    pub base_id: u64,
+    pub file_id: u64,
+    bytes: Box<[u8]>,
 }
 
-struct Waiting {
-    pieces: Vec<u8>,
-    extensions: u32,
-    /// How many extensions the attribute list names, once it is known.
-    expected: Option<u32>,
-}
-
-impl Groups {
-    pub fn new(bytes_per_cluster: u64) -> Self {
-        Self {
-            bytes_per_cluster,
-            waiting: HashMap::new(),
-            doubtful: Vec::new(),
-        }
-    }
-
-    /// Takes a record that is part of a file, and returns the file if this completes it.
-    pub fn add(&mut self, piece: &Piece) -> Option<ParsedRecord> {
-        let record = &piece.record;
-        let base_id = record.base_id.unwrap_or(record.file_id);
-        let waiting = self.waiting.entry(base_id).or_insert(Waiting {
-            pieces: Vec::new(),
-            extensions: 0,
-            expected: None,
-        });
-        pack(piece, &mut waiting.pieces);
-        if record.base_id.is_some() {
-            waiting.extensions += 1;
-        } else if let Some(AttributeList::Resident(references)) = &record.attribute_list {
-            let others = references
-                .iter()
-                .filter(|&reference| (reference ^ base_id) & RECORD_NUMBER_MASK != 0);
-            waiting.expected = Some(others.count() as u32);
-        }
-        if waiting.expected != Some(waiting.extensions) {
-            return None;
-        }
-
-        let packed = self.waiting.remove(&base_id)?.pieces;
-        let (base, extensions) = split(unpack(&packed));
-        let file = base.and_then(|base| {
-            let listed = match &base.record.attribute_list {
-                Some(AttributeList::Resident(list)) => listed_extensions(base_id, list)?,
-                _ => Vec::new(),
-            };
-            assemble(base, extensions, Some(&listed), self.bytes_per_cluster)
-        });
-        if file.is_none() {
-            self.doubtful.push((base_id, packed.into()));
-        }
-        file
-    }
-
-    /// What is left at the end: the base records, by their reference, with the packed pieces.
-    pub fn into_rest(self) -> impl Iterator<Item = (u64, Box<[u8]>)> {
-        let waiting = self.waiting.into_iter();
-        self.doubtful
-            .into_iter()
-            .chain(waiting.map(|(id, waiting)| (id, waiting.pieces.into())))
-    }
-}
-
-/// Tells the base from the extensions.
-pub(super) fn split(pieces: Vec<Piece>) -> (Option<Piece>, Vec<Piece>) {
-    let (mut bases, extensions): (Vec<_>, Vec<_>) = pieces
-        .into_iter()
-        .partition(|piece| piece.record.base_id.is_none());
-    (bases.pop(), extensions)
-}
+const BASE: u8 = 0;
+const EXTENSION: u8 = 1;
 
 const LIST_NONE: u8 = 0;
-const LIST_RESIDENT: u8 = 1;
+const LIST_HERE: u8 = 1;
 const LIST_ELSEWHERE: u8 = 2;
 
-/// Appends a piece in a form that takes a fraction of the memory. Where an attribute list is
-/// stored is left out: by the time it matters, the base is read again.
-fn pack(piece: &Piece, out: &mut Vec<u8>) {
-    let record = &piece.record;
-    out.extend(record.file_id.to_le_bytes());
-    out.extend(record.base_id.unwrap_or(0).to_le_bytes());
-    out.extend(record.modified.unwrap_or(i64::MIN).to_le_bytes());
-    out.extend(record.flags.0.to_le_bytes());
-    pack_number(record.logical, out);
-    pack_number(record.allocated, out);
-    pack_number(record.links.len() as u64, out);
-    for link in &record.links {
-        out.extend(link.parent_id.to_le_bytes());
-        pack_number(link.name.len() as u64, out);
-        out.extend(&link.name);
-    }
-    match &record.attribute_list {
-        None => out.push(LIST_NONE),
-        Some(AttributeList::NonResident { .. }) => out.push(LIST_ELSEWHERE),
-        Some(AttributeList::Resident(references)) => {
-            out.push(LIST_RESIDENT);
-            pack_number(references.len() as u64, out);
-            out.extend(references.iter().flat_map(|id| id.to_le_bytes()));
+impl Packed {
+    pub fn new(piece: &Piece) -> Self {
+        let record = &piece.record;
+        let mut out = Vec::new();
+        out.push(if record.base_id.is_some() {
+            EXTENSION
+        } else {
+            BASE
+        });
+        out.extend(record.modified.unwrap_or(i64::MIN).to_le_bytes());
+        out.extend(record.flags.0.to_le_bytes());
+        pack_number(record.logical, &mut out);
+        pack_number(record.allocated, &mut out);
+        pack_number(record.links.len() as u64, &mut out);
+        for link in &record.links {
+            out.extend(link.parent_id.to_le_bytes());
+            pack_number(link.name.len() as u64, &mut out);
+            out.extend(&link.name);
+        }
+        pack_number(piece.parts.len() as u64, &mut out);
+        for part in &piece.parts {
+            out.extend(part.stream.to_le_bytes());
+            pack_number(part.start, &mut out);
+            pack_number(part.end, &mut out);
+            // Sizes are signed on the disk, so there is room for one more value.
+            pack_number(part.allocated.map_or(0, |size| size + 1), &mut out);
+        }
+        out.extend(piece.attributes.to_le_bytes());
+        match &piece.list {
+            None => out.push(LIST_NONE),
+            Some(List::Here(records)) => {
+                out.push(LIST_HERE);
+                pack_number(records.len() as u64, &mut out);
+                for held in records {
+                    out.extend(held.reference.to_le_bytes());
+                    out.extend(held.attributes.to_le_bytes());
+                }
+            }
+            Some(List::Elsewhere { runs, len }) => {
+                out.push(LIST_ELSEWHERE);
+                pack_number(*len, &mut out);
+                pack_number(runs.len() as u64, &mut out);
+                for run in runs {
+                    // No volume has a cluster with the highest number.
+                    pack_number(run.lcn.map_or(0, |lcn| lcn.saturating_add(1)), &mut out);
+                    pack_number(run.clusters, &mut out);
+                }
+            }
+        }
+        Self {
+            base_id: record.base_id.unwrap_or(record.file_id),
+            file_id: record.file_id,
+            bytes: out.into(),
         }
     }
-    pack_number(piece.parts.len() as u64, out);
-    for part in &piece.parts {
-        out.extend(part.stream.to_le_bytes());
-        pack_number(part.start, out);
-        pack_number(part.end, out);
-        // Sizes are signed on the disk, so there is room for one more value.
-        pack_number(part.allocated.map_or(0, |size| size + 1), out);
+
+    /// `None` never comes: what has been packed is complete.
+    pub fn unpack(&self) -> Option<Piece> {
+        let mut rest = Rest(&self.bytes);
+        let base_id = match rest.bytes()? {
+            [BASE] => None,
+            _ => Some(self.base_id),
+        };
+        let modified = Some(i64::from_le_bytes(rest.bytes()?)).filter(|&time| time != i64::MIN);
+        let flags = Flags(u16::from_le_bytes(rest.bytes()?));
+        let logical = rest.number()?;
+        let allocated = rest.number()?;
+        let links = rest.many(|rest| {
+            let parent_id = rest.id()?;
+            let length = rest.number()? as usize;
+            let (name, after) = rest.0.split_at_checked(length)?;
+            rest.0 = after;
+            Some(OwnedLink {
+                parent_id,
+                name: name.to_vec(),
+            })
+        })?;
+        let parts = rest.many(|rest| {
+            Some(StreamPart {
+                stream: rest.id()?,
+                start: rest.number()?,
+                end: rest.number()?,
+                allocated: rest.number()?.checked_sub(1),
+            })
+        })?;
+        let attributes = rest.id()?;
+        let list = match rest.bytes()? {
+            [LIST_NONE] => None,
+            [LIST_HERE] => Some(List::Here(rest.many(|rest| {
+                Some(Held {
+                    reference: rest.id()?,
+                    attributes: rest.id()?,
+                })
+            })?)),
+            _ => Some(List::Elsewhere {
+                len: rest.number()?,
+                runs: rest.many(|rest| {
+                    Some(Run {
+                        lcn: rest.number()?.checked_sub(1),
+                        clusters: rest.number()?,
+                    })
+                })?,
+            }),
+        };
+        Some(Piece {
+            record: ParsedRecord {
+                file_id: self.file_id,
+                base_id,
+                links,
+                logical,
+                allocated,
+                modified,
+                flags,
+                attribute_list: None,
+            },
+            parts,
+            attributes,
+            list,
+        })
     }
 }
 
@@ -256,20 +320,10 @@ fn pack_number(mut number: u64, out: &mut Vec<u8>) {
     out.push(number as u8);
 }
 
-pub(super) fn unpack(packed: &[u8]) -> Vec<Piece> {
-    let mut rest = Packed(packed);
-    let mut pieces = Vec::new();
-    while !rest.0.is_empty() {
-        // What `pack` has written is always complete.
-        let Some(piece) = rest.piece() else { break };
-        pieces.push(piece);
-    }
-    pieces
-}
+/// What is left to unpack.
+struct Rest<'a>(&'a [u8]);
 
-struct Packed<'a>(&'a [u8]);
-
-impl Packed<'_> {
+impl Rest<'_> {
     fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
         let (bytes, rest) = self.0.split_first_chunk::<N>()?;
         self.0 = rest;
@@ -295,54 +349,6 @@ impl Packed<'_> {
     fn many<T>(&mut self, mut item: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
         (0..self.number()?).map(|_| item(self)).collect()
     }
-
-    fn piece(&mut self) -> Option<Piece> {
-        let file_id = self.id()?;
-        let base_id = Some(self.id()?).filter(|&id| id != 0);
-        let modified = Some(i64::from_le_bytes(self.bytes()?)).filter(|&time| time != i64::MIN);
-        let flags = Flags(u16::from_le_bytes(self.bytes()?));
-        let logical = self.number()?;
-        let allocated = self.number()?;
-        let links = self.many(|packed| {
-            let parent_id = packed.id()?;
-            let length = packed.number()? as usize;
-            let (name, rest) = packed.0.split_at_checked(length)?;
-            packed.0 = rest;
-            Some(OwnedLink {
-                parent_id,
-                name: name.to_vec(),
-            })
-        })?;
-        let attribute_list = match self.bytes()? {
-            [LIST_NONE] => None,
-            [LIST_RESIDENT] => Some(AttributeList::Resident(self.many(Self::id)?)),
-            _ => Some(AttributeList::NonResident {
-                runs: Vec::new(),
-                len: 0,
-            }),
-        };
-        let parts = self.many(|packed| {
-            Some(StreamPart {
-                stream: packed.id()?,
-                start: packed.number()?,
-                end: packed.number()?,
-                allocated: packed.number()?.checked_sub(1),
-            })
-        })?;
-        Some(Piece {
-            record: ParsedRecord {
-                file_id,
-                base_id,
-                links,
-                logical,
-                allocated,
-                modified,
-                flags,
-                attribute_list,
-            },
-            parts,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -352,7 +358,7 @@ mod tests {
     const BASE: u64 = 7 << 48 | 100;
     const EXTENSION: u64 = 2 << 48 | 30;
 
-    fn piece(file_id: u64, base_id: Option<u64>, list: Option<AttributeList>) -> Piece {
+    fn piece(file_id: u64, base_id: Option<u64>, list: Option<List>) -> Piece {
         Piece {
             record: ParsedRecord {
                 file_id,
@@ -365,7 +371,7 @@ mod tests {
                 allocated: 73_728,
                 modified: Some(1_000_000_000),
                 flags: Flags::HIDDEN | Flags::COMPRESSED,
-                attribute_list: list,
+                attribute_list: None,
             },
             parts: vec![StreamPart {
                 stream: file_id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
@@ -373,15 +379,22 @@ mod tests {
                 end: 18,
                 allocated: Some(73_728),
             }],
+            attributes: !file_id,
+            list,
         }
     }
 
+    fn listed() -> Vec<Held> {
+        [EXTENSION, BASE]
+            .map(|reference| Held {
+                reference,
+                attributes: !reference,
+            })
+            .to_vec()
+    }
+
     fn base() -> Piece {
-        piece(
-            BASE,
-            None,
-            Some(AttributeList::Resident(vec![EXTENSION, BASE])),
-        )
+        piece(BASE, None, Some(List::Here(listed())))
     }
 
     fn extension() -> Piece {
@@ -398,70 +411,55 @@ mod tests {
         odd.record.links.clear();
         odd.parts[0].allocated = None;
         odd.parts[0].end = i64::MAX as u64;
-        let pieces = vec![base(), odd, extension()];
-        let mut packed = Vec::new();
-        for piece in &pieces {
-            pack(piece, &mut packed);
+        let mut elsewhere = base();
+        let run = |lcn, clusters| Run { lcn, clusters };
+        elsewhere.list = Some(List::Elsewhere {
+            runs: vec![run(Some(0), 1), run(None, 300), run(Some(1 << 40), 2)],
+            len: 70_000,
+        });
+        for piece in [base(), odd, extension(), elsewhere] {
+            let packed = Packed::new(&piece);
+            assert_eq!(packed.base_id, BASE);
+            assert_eq!(packed.file_id, piece.record.file_id);
+            assert_eq!(packed.unpack(), Some(piece));
         }
-        assert_eq!(unpack(&packed), pieces);
 
-        // Unpacked, a file with one extension takes some 500 bytes.
-        let mut packed = Vec::new();
-        pack(&base(), &mut packed);
-        pack(&extension(), &mut packed);
-        assert!(packed.len() < 200, "{} bytes", packed.len());
+        // Unpacked, a file with one extension takes some 600 bytes.
+        let packed = [base(), extension()].map(|piece| Packed::new(&piece));
+        let size = |packed: &Packed| size_of::<Packed>() + packed.bytes.len();
+        let bytes: usize = packed.iter().map(size).sum();
+        assert!(bytes < 280, "{bytes} bytes");
     }
 
     #[test]
-    fn a_file_is_released_once_it_is_complete() {
-        for pieces in [[base(), extension()], [extension(), base()]] {
-            let mut groups = Groups::new(4096);
-            assert_eq!(groups.add(&pieces[0]), None);
-            let file = groups.add(&pieces[1]).unwrap();
-            assert_eq!((file.file_id, file.links.len()), (BASE, 2));
-            assert_eq!(file.allocated, 2 * 73_728);
-            assert!(groups.waiting.is_empty());
-            assert_eq!(groups.into_rest().count(), 0);
+    fn only_the_records_of_the_list_make_a_file() {
+        let file = assemble(base(), vec![extension()], &listed(), 4096).unwrap();
+        assert_eq!((file.file_id, file.links.len()), (BASE, 2));
+        assert_eq!(file.allocated, 2 * 73_728);
+
+        let mut reused = extension();
+        reused.record.file_id += 1 << 48;
+        let mut changed = extension();
+        changed.attributes += 1;
+        for extensions in [vec![], vec![reused], vec![changed]] {
+            assert_eq!(assemble(base(), extensions, &listed(), 4096), None);
         }
+        let mut changed = base();
+        changed.attributes += 1;
+        assert_eq!(assemble(changed, vec![extension()], &listed(), 4096), None);
     }
 
     #[test]
-    fn a_file_whose_list_names_only_itself_does_not_wait() {
-        let mut groups = Groups::new(4096);
-        let list = AttributeList::Resident(vec![BASE]);
-        assert!(groups.add(&piece(BASE, None, Some(list))).is_some());
-    }
-
-    #[test]
-    fn what_does_not_fit_is_left_for_the_end() {
-        let mut groups = Groups::new(4096);
-        let mut other = extension();
-        other.record.file_id += 1 << 48;
-        assert_eq!(groups.add(&base()), None);
-        assert_eq!(groups.add(&other), None);
-        let rest: Vec<_> = groups.into_rest().collect();
-        assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].0, BASE);
-        assert_eq!(unpack(&rest[0].1), [base(), other]);
+    fn a_list_that_names_the_base_with_another_sequence_is_not_its_own() {
+        let mut listed = listed();
+        listed[1].reference += 1 << 48;
+        assert_eq!(assemble(base(), vec![extension()], &listed, 4096), None);
     }
 
     #[test]
     fn a_name_that_comes_twice_is_not_two_names() {
         let mut twin = extension();
         twin.record.links = base().record.links;
-        assert_eq!(assemble(base(), vec![twin], None, 4096), None);
-        assert!(assemble(base(), vec![extension()], None, 4096).is_some());
-    }
-
-    #[test]
-    fn a_list_that_names_the_base_with_another_sequence_is_not_its_own() {
-        assert_eq!(
-            listed_extensions(BASE, &[EXTENSION, BASE]),
-            Some(vec![EXTENSION])
-        );
-        assert_eq!(
-            listed_extensions(BASE, &[EXTENSION, BASE + (1 << 48)]),
-            None
-        );
+        assert_eq!(assemble(base(), vec![twin], &listed(), 4096), None);
     }
 }
