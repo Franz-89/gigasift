@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::{Directory, NONE, Node, ORPHANS_FILE_ID, ORPHANS_NAME, Own, ROOT, Tree, own_of};
+use super::{
+    Directory, NAME_LIMIT, NONE, Node, ORPHANS_FILE_ID, ORPHANS_NAME, Own, ROOT, Tree, own_of,
+};
 use crate::change::{Change, OwnedLink, OwnedRecord};
 use crate::record::Flags;
 
@@ -35,7 +37,7 @@ impl Tree {
     /// nodes are given to later ones. The order of children is not kept.
     pub fn apply(&mut self, changes: &[Change]) {
         // Indices are 32-bit and `NONE` is reserved.
-        self.apply_within(changes, NONE as usize);
+        self.apply_within(changes, NONE as usize, NAME_LIMIT);
     }
 
     /// Bytes of names no node uses any more. They stay until the tree is rebuilt.
@@ -43,9 +45,12 @@ impl Tree {
         self.dead_name_bytes
     }
 
-    fn apply_within(&mut self, changes: &[Change], node_limit: usize) {
+    fn apply_within(&mut self, changes: &[Change], node_limit: usize, name_limit: usize) {
+        if changes.is_empty() {
+            return;
+        }
         let mut update = Update::default();
-        let edits = self.edits(changes, &mut update);
+        let edits = self.edits(changes, name_limit, &mut update);
         self.remove_names(&edits, &mut update);
         self.write_names(&edits, node_limit, &mut update);
         self.reindex(&update);
@@ -58,7 +63,12 @@ impl Tree {
 
     /// One edit per file, in the order of the changes that count. The root is
     /// updated here, as it has no names to change.
-    fn edits<'a>(&mut self, changes: &'a [Change], update: &mut Update) -> Vec<Edit<'a>> {
+    fn edits<'a>(
+        &mut self,
+        changes: &'a [Change],
+        name_limit: usize,
+        update: &mut Update,
+    ) -> Vec<Edit<'a>> {
         let id_of = |change: &Change| match change {
             Change::Set(record) => record.file_id,
             Change::Remove { file_id } => *file_id,
@@ -84,9 +94,12 @@ impl Tree {
                 }
                 continue;
             }
+            if record.is_some_and(|record| record.links.is_empty()) {
+                self.skipped += 1;
+            }
             let mut links = Vec::new();
             for link in record.iter().flat_map(|record| &record.links) {
-                if u32::try_from(link.name.len()).is_ok() {
+                if link.name.len() <= name_limit {
                     links.push(link);
                 } else {
                     self.skipped += 1;
@@ -148,6 +161,7 @@ impl Tree {
         for &n in &update.freed {
             for child in self.child_indices(n) {
                 self.nodes[child as usize].parent = NONE;
+                self.nodes[child as usize].next_sibling = NONE;
             }
             self.nodes[n as usize].first_child = NONE;
         }
@@ -163,7 +177,17 @@ impl Tree {
             .iter()
             .map(|edit| edit.links.len().saturating_sub(edit.old.len()))
             .sum::<usize>();
-        grow(&mut self.nodes, new.saturating_sub(self.free.len()) + 1);
+        grow(&mut self.nodes, new.saturating_sub(self.free.len()));
+        let mut name_bytes = 0;
+        for edit in edits {
+            for (i, link) in edit.links.iter().enumerate() {
+                let old = edit.old.get(i);
+                if old.is_none_or(|&n| self.name(super::NodeId(n)) != link.name) {
+                    name_bytes += link.name.len();
+                }
+            }
+        }
+        grow(&mut self.names, name_bytes);
 
         for edit in edits {
             let Some(record) = edit.record else {
@@ -475,12 +499,12 @@ impl Tree {
         self.free.push(n);
     }
 
+    /// Room for the name must have been made.
     fn rename(&mut self, n: u32, name: &[u8]) {
         if self.name(super::NodeId(n)) == name {
             return;
         }
         self.dead_name_bytes += u64::from(self.nodes[n as usize].name_len);
-        grow(&mut self.names, name.len());
         let node = &mut self.nodes[n as usize];
         node.name_start = self.names.len() as u64;
         node.name_len = name.len() as u32;
@@ -492,6 +516,10 @@ impl Tree {
         if let Some(orphans) = self.orphans {
             return orphans.0;
         }
+        if self.free.is_empty() {
+            grow(&mut self.nodes, 1);
+        }
+        grow(&mut self.names, ORPHANS_NAME.len());
         let n = self.take_slot(Node {
             parent: ROOT,
             next_sibling: self.nodes[ROOT as usize].first_child,
@@ -574,14 +602,21 @@ mod tests {
     #[test]
     fn entries_over_the_node_limit_are_counted_and_the_orphans_still_fit() {
         let mut tree = TreeBuilder::new(5, b"root").finish();
-        tree.apply_within(&[lost_file(10), lost_file(11)], 3);
+        tree.apply_within(&[lost_file(10), lost_file(11)], 3, NAME_LIMIT);
         assert_eq!((tree.len(), tree.skipped()), (3, 1));
         assert_eq!(tree.totals(tree.root()).files, 1);
 
         // A removal in the same batch makes room for a new entry.
         let remove = Change::Remove { file_id: 10 };
-        tree.apply_within(&[lost_file(12), remove], 3);
+        tree.apply_within(&[lost_file(12), remove], 3, NAME_LIMIT);
         assert_eq!((tree.len(), tree.skipped()), (3, 1));
         assert_eq!(tree.nodes_of(12).len(), 1);
+    }
+
+    #[test]
+    fn a_name_too_long_to_store_is_skipped() {
+        let mut tree = TreeBuilder::new(5, b"root").finish();
+        tree.apply_within(&[lost_file(10)], NONE as usize, 0);
+        assert_eq!((tree.len(), tree.skipped()), (1, 1));
     }
 }

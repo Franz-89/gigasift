@@ -383,6 +383,9 @@ impl Tree {
 
     /// Names that did not fit the tree (a root name is kept, cut short) and
     /// records that came without any. The totals miss what was left out.
+    ///
+    /// The counter only grows: it tells that something was left out, not how
+    /// many files are missing now.
     pub fn skipped(&self) -> u64 {
         self.skipped
     }

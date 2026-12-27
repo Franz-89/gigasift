@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
@@ -268,11 +268,42 @@ fn the_last_change_of_a_file_wins() {
 }
 
 #[test]
-fn a_record_without_names_removes_the_file() {
+fn a_record_without_names_removes_the_file_and_is_counted_as_skipped() {
+    let nameless = |id| set(record(id, &[], 1, Flags::default()));
     let mut tree = build(&[file(10, ROOT, "f", 1)]);
-    tree.apply(&[set(record(10, &[], 1, Flags::default()))]);
+
+    tree.apply(&[nameless(10)]);
     assert!(tree.nodes_of(10).is_empty());
     assert_eq!(sums(&tree, tree.root()), (0, 0, 1));
+    assert_eq!(tree.skipped(), 1);
+
+    // Unknown before or not, a record without names is left out.
+    tree.apply(&[nameless(11)]);
+    assert_eq!((tree.len(), tree.skipped()), (1, 2));
+
+    // Only the last change of a file counts, and the root needs no name.
+    tree.apply(&[nameless(12), remove(12), nameless(ROOT)]);
+    assert_eq!(tree.skipped(), 2);
+
+    // The counter only grows.
+    tree.apply(&[set(file(10, ROOT, "f", 1))]);
+    assert_eq!(tree.skipped(), 2);
+}
+
+#[test]
+fn changes_that_add_nothing_reserve_nothing() {
+    let records: Vec<OwnedRecord> = (0..1000)
+        .map(|i| file(100 + i, ROOT, &format!("f{i}"), 1))
+        .collect();
+    let mut tree = build(&records);
+    let reserved = tree.heap_bytes();
+
+    tree.apply(&[]);
+    assert_eq!(tree.heap_bytes(), reserved);
+
+    tree.apply(&[set(file(100, ROOT, "f0", 2))]);
+    assert_eq!(tree.heap_bytes(), reserved);
+    assert_eq!(tree.totals(tree.root()).allocated, 1001);
 }
 
 #[test]
@@ -398,8 +429,6 @@ impl Disk {
         if random.below(25) == 0 {
             let mut root = self.new_record(random, ROOT);
             root.links.clear();
-            // The scan root is what the user chose: it is never a link.
-            root.flags = Flags(root.flags.0 & !Flags::LINK.0);
             self.root = Some(root.clone());
             changes.push(set(root));
             return;
@@ -445,7 +474,14 @@ impl Disk {
                 return;
             }
             // The entry alone, even if it still holds others.
-            _ => record.links.clear(),
+            8 => record.links.clear(),
+            // The journal names it, but none of its names could be read.
+            _ => {
+                record.links.clear();
+                self.files.remove(&id);
+                changes.push(set(record));
+                return;
+            }
         }
         if record.links.is_empty() {
             self.files.remove(&id);
@@ -462,6 +498,22 @@ impl Disk {
     }
 }
 
+/// Files whose last change in the batch gives them no name.
+fn left_out(changes: &[Change]) -> u64 {
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    for change in changes.iter().rev() {
+        let (id, nameless) = match change {
+            Change::Set(record) => (record.file_id, record.links.is_empty()),
+            Change::Remove { file_id } => (*file_id, false),
+        };
+        if seen.insert(id) && id != ROOT && nameless {
+            count += 1;
+        }
+    }
+    count
+}
+
 #[test]
 fn applying_changes_equals_building_from_scratch() {
     for seed in 0..200u64 {
@@ -473,6 +525,7 @@ fn applying_changes_equals_building_from_scratch() {
             disk.change(&mut random, &mut Vec::new());
         }
         let mut tree = disk.scan();
+        let mut skipped = 0;
         let mut done = 0;
         while done < 500 {
             let batch = 1 + match random.below(3) {
@@ -486,6 +539,7 @@ fn applying_changes_equals_building_from_scratch() {
             }
             done += batch;
             tree.apply(&changes);
+            skipped += left_out(&changes);
 
             let fresh = disk.scan();
             assert_eq!(
@@ -494,6 +548,12 @@ fn applying_changes_equals_building_from_scratch() {
                 "seed {seed}, after {done}"
             );
             assert_eq!(tree.orphans().is_some(), fresh.orphans().is_some());
+            assert_eq!(tree.skipped(), skipped, "seed {seed}, after {done}");
+            // Ids nothing has any more, and the one free slots hold.
+            let gone = (100..100 + IDS).filter(|id| !disk.files.contains_key(id));
+            for id in gone.chain([0]) {
+                assert!(tree.nodes_of(id).is_empty(), "seed {seed}, id {id}");
+            }
         }
     }
 }
