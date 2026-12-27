@@ -644,6 +644,38 @@ fn exfat_and_refs_use_walk() {
     }
 }
 
+fn dacl(path: &str) -> String {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    let file = File::open(path).unwrap();
+    let mut descriptor = ptr::null_mut();
+    let mut text = ptr::null_mut();
+    let mut length = 0;
+    unsafe {
+        let code = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        );
+        assert_eq!(code, 0);
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            &mut length,
+        );
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, length as usize))
+    }
+}
+
 /// The current thread without the rights of an administrator, until dropped.
 struct StandardUser;
 
@@ -726,6 +758,9 @@ fn standard_user_falls_back_to_walk() {
         Method::Walk
     );
 
+    for path in [r"\\.\C:", &format!(r"\\.\{}", &root.to_str().unwrap()[..2])] {
+        println!("{path}: {}", dacl(path));
+    }
     let restricted = StandardUser::new();
     for path in [r"\\.\C:", r"\\.\PhysicalDrive0"] {
         println!("{path}: {:?}", File::open(path).map(drop));
