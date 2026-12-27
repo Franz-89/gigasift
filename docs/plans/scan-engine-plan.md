@@ -361,7 +361,7 @@ pub fn choose_scanner(target: &Target) -> Box<dyn Scanner>; // NtfsScanner: whol
 
 Un thread legge con 4 richieste in volo; gli altri interpretano e producono blocchi di record; l'unione finale collega i record estesi al record principale. La posizione del registro modifiche si annota prima della prima lettura e finisce in `cursor`. Se il registro è disattivato, `cursor` resta vuoto. Se la lettura veloce fallisce con `Unsupported`, si passa alla scansione per cartelle.
 
-- [ ] **Passo 1:** scrivere i test con un volume in memoria:
+- [x] **Passo 1:** scrivere i test con un volume in memoria:
 
 ```rust
 small_volume_builds_the_expected_tree
@@ -372,11 +372,11 @@ cancel_midway_returns_cancelled
 folder_target_uses_walk; non_elevated_uses_walk
 ```
 
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `reader.rs` e `scanner.rs`; collegare `unhoard scan`. Senza privilegi il comando scrive su stderr `Not elevated: using the slower folder scan`.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** da terminale amministratore, eseguire `target\release\unhoard.exe scan C: --full --no-save --json`. Atteso: `method` uguale a `file_index`, `unattributed` entro l'1% di `volume_used`. Se è oltre, cercare la causa prima di proseguire.
-- [ ] **Passo 6:** commit `Scan NTFS volumes from the file table`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `reader.rs` e `scanner.rs`; collegare `unhoard scan`. Senza privilegi il comando scrive su stderr `Not elevated: using the slower folder scan`.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** da terminale amministratore, eseguire `target\release\unhoard.exe scan C: --full --no-save --json`. Atteso: `method` uguale a `file_index`, `unattributed` entro l'1% di `volume_used`. Se è oltre, cercare la causa prima di proseguire.
+- [x] **Passo 6:** commit `Scan NTFS volumes from the file table`, push, CI verde.
 
 ### Task 3.4: confronto su dischi virtuali nella CI
 
