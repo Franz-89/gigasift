@@ -33,7 +33,7 @@ use unhoard_core::scan::{
 use unhoard_core::snapshot::{self, SnapshotMeta};
 use unhoard_core::tree::{Tree, TreeBuilder};
 use unhoard_win::ntfs::journal::Cursor;
-use unhoard_win::scanner::{NtfsScanner, Target};
+use unhoard_win::scanner::{NtfsScanner, Target, choose_scanner};
 use unhoard_win::store::{Opened, Store, open, reopen};
 use unhoard_win::volume::{DriveKind, Volume};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, LocalFree};
@@ -411,6 +411,30 @@ fn a_volume_no_longer_mounted_in_its_folder_is_not_an_empty_one() {
         assert!(matches!(result, Err(ScanError::NotFound)), "{result:?}");
         assert!(!told.load(Ordering::Relaxed));
     }
+}
+
+/// Without an administrator, and on anything but NTFS, a volume is scanned folder by folder.
+#[test]
+fn a_volume_no_longer_mounted_is_not_an_empty_one_to_the_walk_either() {
+    let (folder, store) = temporary();
+    let mounted = folder.path().join("mounted");
+    fs::create_dir(&mounted).unwrap();
+    let mut volume = a_volume();
+    volume.root = format!("{}\\", mounted.display());
+    volume.file_system = "exFAT".to_string();
+    let target = Target::Volume(volume);
+
+    let opened = open(&target, Some(&store), false, &Progress::default());
+    let opened = opened.map(|opened| opened.outcome.tree.len());
+    assert!(matches!(opened, Err(ScanError::NotFound)), "{opened:?}");
+    let scanned = choose_scanner(&target).scan(&Progress::default());
+    let scanned = scanned.map(|outcome| outcome.tree.len());
+    assert!(matches!(scanned, Err(ScanError::NotFound)), "{scanned:?}");
+
+    // The same folder chosen as a folder is just an empty one.
+    let chosen = choose_scanner(&Target::Folder(mounted));
+    let outcome = chosen.scan(&Progress::default()).unwrap();
+    assert_eq!(outcome.tree.len(), 1);
 }
 
 #[test]

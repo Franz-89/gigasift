@@ -68,9 +68,9 @@ I tre task sono indipendenti e procedono in parallelo.
 
 **File:** `crates/unhoard-win/src/scanner.rs`, `walk.rs`, `tests/virtual_disk.rs`.
 
-- [ ] **Passo 1:** test: un volume montato in una cartella e smontato dopo l'elenco dei volumi dà `ScanError::NotFound`, non un albero vuoto, anche con `WalkScanner`. Una cartella scelta dall'utente, una cartella vuota vera e una condivisione di rete continuano a funzionare.
-- [ ] **Passo 2:** correzione con `check_mounted`, solo per `Target::Volume`.
-- [ ] **Passo 3:** revisione, CI e dischi virtuali verdi, merge.
+- [x] **Passo 1:** test: un volume montato in una cartella e smontato dopo l'elenco dei volumi dà `ScanError::NotFound`, non un albero vuoto, anche con `WalkScanner`. Una cartella scelta dall'utente, una cartella vuota vera e una condivisione di rete continuano a funzionare.
+- [x] **Passo 2:** correzione con `check_mounted`, solo per `Target::Volume`.
+- [x] **Passo 3:** revisione, CI e dischi virtuali verdi, merge.
 
 ### Task 1.2: apertura, stato e contenuto
 
