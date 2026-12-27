@@ -25,9 +25,13 @@ use windows_sys::Win32::System::Ioctl::{
 };
 
 use super::assembly::Piece;
-use super::collect::{Again, Failures, Now, Reread, Slot, check, entry, look_closely, stray_part};
-use super::layout::Geometry;
-use super::reader::{VolumeReader, thread_failed, watch};
+use super::assembly::names;
+use super::assembly::starts;
+use super::collect::{
+    Again, Failures, Now, Reread, Slot, apart, check, is_reserved_and_empty, look_closely,
+};
+use super::layout::{BlockSource, Geometry};
+use super::reader::{VolumeReader, discard, thread_failed, watch};
 use super::record::ParsedRecord;
 use crate::volume::{QuietErrors, scan_error};
 use crate::walk::unix_now;
@@ -521,9 +525,14 @@ fn read_records(
         }
         drop(sender);
         watch(&ended, &stop.stopped, cancel_reads);
-        for part in workers.into_iter().filter_map(|worker| worker.join().ok()) {
-            for (at, record) in part {
-                records[at] = record;
+        for worker in workers {
+            match worker.join() {
+                Ok(part) => {
+                    for (at, record) in part {
+                        records[at] = record;
+                    }
+                }
+                Err(cause) => discard(cause),
             }
         }
     });
@@ -634,7 +643,7 @@ impl<'a> VolumeChanges<'a> {
     }
 
     /// The same rules as a full scan, for one file.
-    fn look(&self, again: &mut Again<'_>, file_id: u64) -> Result<Look, ScanError> {
+    fn look(&self, again: &mut Again<'_, Live<'_>>, file_id: u64) -> Result<Look, ScanError> {
         let piece = match again.look(file_id & RECORD_NUMBER_MASK)? {
             Slot::Free => return Ok(Look::Settled(None)),
             Slot::Damaged => return Ok(Look::Unsettled(None)),
@@ -647,8 +656,8 @@ impl<'a> VolumeChanges<'a> {
             let now = again.file(base_id)?;
             let part = match &now {
                 // Whether it is a part of the file cannot be told.
-                Now::Broken { .. } => true,
-                Now::Whole { listed, .. } => listed.binary_search(&file_id).is_ok(),
+                Now::Broken => true,
+                Now::Whole(whole) => names(&whole.listed, file_id),
                 Now::Gone => false,
             };
             if part {
@@ -656,17 +665,17 @@ impl<'a> VolumeChanges<'a> {
                 lock(&self.also_read).push((base_id, file_id));
             }
             return Ok(match now {
-                Now::Broken { .. } => Look::Unsettled(None),
+                Now::Broken => Look::Unsettled(None),
                 now => Look::Settled(stray_part(piece, &now).map(owned)),
             });
         }
-        if piece.record.attribute_list.is_none() {
+        if piece.list.is_none() {
             return Ok(Look::Settled(entry(piece.record).map(owned)));
         }
         Ok(match again.file(file_id)? {
             Now::Gone => Look::Settled(None),
-            Now::Whole { file, .. } => Look::Settled(entry(file).map(owned)),
-            Now::Broken { .. } => Look::Unsettled(entry(piece.record).map(owned)),
+            Now::Whole(whole) => Look::Settled(entry(whole.file).map(owned)),
+            Now::Broken => Look::Unsettled(entry(piece.record).map(owned)),
         })
     }
 }
@@ -678,7 +687,7 @@ struct Live<'a> {
 }
 
 impl Reread for Live<'_> {
-    fn reread(&mut self, number: u64) -> Result<Slot, ScanError> {
+    fn reread(&mut self, _source: &dyn BlockSource, number: u64) -> Result<Slot, ScanError> {
         let changes = self.changes;
         if self.again && changes.read_again.fetch_add(1, Ordering::Relaxed) >= changes.records_again
         {
@@ -695,6 +704,34 @@ fn too_much_to_read() -> ScanError {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a tree is given for the record of a whole file, if anything.
+fn entry(record: ParsedRecord) -> Option<ParsedRecord> {
+    if !record.links.is_empty() {
+        Some(record)
+    } else {
+        (!is_reserved_and_empty(&record)).then(|| apart(record))
+    }
+}
+
+/// What a tree is given for an extension that `now` does not name. `None` if the file of it
+/// cannot be told.
+fn stray_part(mut stray: Piece, now: &Now) -> Option<ParsedRecord> {
+    let taken = match now {
+        // The file has grown since it was read. What it was then is in the tree.
+        Now::Whole(whole) if names(&whole.listed, stray.record.file_id) => return None,
+        Now::Whole(whole) => Some(&whole.streams),
+        Now::Gone => None,
+        Now::Broken => return None,
+    };
+    // What the file has itself is counted there, whatever this record says.
+    if taken.is_some_and(|taken| !taken.is_disjoint(&starts([&stray]))) {
+        stray.record.allocated = 0;
+        stray.record.logical = 0;
+    }
+    stray.record.flags = Flags(stray.record.flags.0 & !Flags::DIRECTORY.0);
+    Some(apart(stray.record))
 }
 
 fn owned(record: ParsedRecord) -> OwnedRecord {
@@ -807,7 +844,7 @@ impl ChangeSource for VolumeChanges<'_> {
         let mut again = Again::new(
             self.source,
             self.geometry,
-            Box::new(live),
+            live,
             &self.failures,
             self.progress,
         );
@@ -820,7 +857,7 @@ impl ChangeSource for VolumeChanges<'_> {
             }
             // A volume that gives no record at all is failing, which is an error.
             Err(ScanError::Io(error))
-                if Failures::is_damage(&error)
+                if !Failures::is_fatal(&error)
                     && self.failures.too_many()
                     && self.records_read.load(Ordering::Relaxed) > 0 =>
             {

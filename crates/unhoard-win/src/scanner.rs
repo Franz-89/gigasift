@@ -167,8 +167,7 @@ impl NtfsScanner {
                 (&opened.0 as &dyn VolumeReader, &opened.1)
             }
         };
-        let own = source.for_one_scan();
-        let source = own.as_deref().unwrap_or(source);
+        let source = &*source.for_one_scan();
         // Before the first read: what changes from here on may or may not be in the tree, and
         // a later refresh looks at it again.
         let cursor = cancellable(source, progress, || Ok(source.journal_position()))?;
@@ -246,8 +245,7 @@ impl Scanner for NtfsScanner {
         if geometry.check().is_err() {
             return Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported));
         }
-        let own = source.for_one_scan();
-        let source = own.as_deref().unwrap_or(source);
+        let source = &*source.for_one_scan();
         // On a disk that seeks, more reads at a time only make it go back and forth.
         let readers = match self.pace == PACE_ROTATIONAL {
             true => self.pace.reads,

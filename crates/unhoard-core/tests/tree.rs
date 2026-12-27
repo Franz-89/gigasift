@@ -173,6 +173,27 @@ fn a_file_listed_twice_counts_once() {
 }
 
 #[test]
+fn the_builder_knows_what_it_has() {
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    let link = |name| Link {
+        parent_id: ROOT,
+        name,
+    };
+    add(
+        &mut builder,
+        11,
+        &[link(b"a"), link(b"b")],
+        1,
+        Flags::default(),
+    );
+    // The root is there from the start, and what has no name is not.
+    add(&mut builder, ROOT, &[], 1, Flags::DIRECTORY);
+    add(&mut builder, 12, &[], 1, Flags::default());
+    add(&mut builder, 10, &[link(b"c")], 1, Flags::default());
+    assert_eq!(builder.file_ids().collect::<Vec<_>>(), [ROOT, 11, 11, 10]);
+}
+
+#[test]
 fn a_directory_listed_twice_counts_once() {
     // A directory moved while the scan runs is seen at both places.
     let tree = build(&[

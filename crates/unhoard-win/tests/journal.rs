@@ -274,6 +274,7 @@ fn a_file_that_gained_an_attribute_list_outside_its_record_is_put_together() {
         let own = reference(24, 1);
         let list = [
             list_entry(STANDARD_INFORMATION, 0, own),
+            list_entry(FILE_NAME, 0, own),
             list_entry(DATA, 0, reference(170, 1)),
         ]
         .concat();
@@ -518,12 +519,20 @@ fn a_journal_answer_that_cannot_be_right_is_an_error() {
     }
 }
 
+/// The attribute list of a file in record 24, made by `named`, whose sizes are in record 170.
+fn sizes_in_170() -> Vec<u8> {
+    let own = reference(24, 1);
+    [
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+        list_entry(DATA, 0, reference(170, 1)),
+    ]
+    .concat()
+}
+
 #[test]
 fn a_base_a_scan_could_not_read_is_looked_at_with_its_parts() {
-    let base = || {
-        let list = [list_entry(DATA, 0, reference(170, 1))].concat();
-        named(root(), "file").resident(ATTRIBUTE_LIST, "", &list)
-    };
+    let base = || named(root(), "file").resident(ATTRIBUTE_LIST, "", &sizes_in_170());
     let after = || {
         let mut v = volume();
         v.put(24, base());
@@ -843,7 +852,7 @@ fn a_cancelled_or_unreadable_refresh_changes_nothing() {
     assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
 
     let mut broken = now();
-    broken.disk.broken_record = Some(24);
+    broken.disk.bad_records = vec![(24, DEVICE_NOT_READY)];
     let scanner = broken.scanner(None).0;
     let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
     assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
@@ -913,10 +922,9 @@ fn what_a_scan_could_not_place_is_looked_at_again() {
     };
     let after = || {
         let mut v = caught();
-        let list = [list_entry(DATA, 0, reference(170, 1))].concat();
         v.put(
             24,
-            named(root(), "file").resident(ATTRIBUTE_LIST, "", &list),
+            named(root(), "file").resident(ATTRIBUTE_LIST, "", &sizes_in_170()),
         );
         v
     };
@@ -1439,6 +1447,10 @@ impl VolumeReader for Releases {
         self.released.store(true, Ordering::Relaxed);
     }
 
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+        Box::new(Only(self))
+    }
+
     fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> std::io::Result<usize> {
         self.disk.control(code, input, output)
     }
@@ -1521,10 +1533,9 @@ fn too_many_failed_reads_or_records_read_again_need_a_full_scan() {
 fn a_file_found_through_an_extension_counts_as_named_by_the_journal() {
     let file = || {
         let mut v = volume();
-        let list = list_entry(DATA, 0, reference(170, 1));
         v.put(
             24,
-            named(root(), "file").resident(ATTRIBUTE_LIST, "", &list),
+            named(root(), "file").resident(ATTRIBUTE_LIST, "", &sizes_in_170()),
         );
         v.put(
             170,
@@ -1628,13 +1639,14 @@ fn a_volume_that_goes_away_after_many_damaged_records_is_an_error() {
         let mut old = volume().scan();
         let before = (everything(&old.tree), old.meta.clone());
         let mut now = volume();
-        // The 256 largest files, read twice, use up the failures a volume can have.
+        // The 256 largest files, read twice, use up all but one of the failures a volume can
+        // have.
         let failed = AtomicUsize::new(0);
         now.disk.record_hook = Box::new(move |number| {
             if number < 204 {
                 return Ok(());
             }
-            if failed.fetch_add(1, Ordering::Relaxed) < 512 {
+            if failed.fetch_add(1, Ordering::Relaxed) < 511 {
                 return Err(std::io::Error::from_raw_os_error(CRC));
             }
             Err(then())
@@ -1652,10 +1664,9 @@ fn a_volume_that_goes_away_after_many_damaged_records_is_an_error() {
 /// A volume with file 24, whose sizes are in record 170.
 fn in_two_records() -> TestVolume {
     let mut v = volume();
-    let list = list_entry(DATA, 0, reference(170, 1));
     v.put(
         24,
-        named(root(), "file").resident(ATTRIBUTE_LIST, "", &list),
+        named(root(), "file").resident(ATTRIBUTE_LIST, "", &sizes_in_170()),
     );
     v.put(
         170,
