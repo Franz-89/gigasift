@@ -3,15 +3,17 @@
 //! No link is followed and no file is opened. Depth is unbounded, so the walk
 //! keeps its own stack.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirEntry, Metadata};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use unhoard_core::scan::Progress;
 
-use crate::error::{Error, ErrorKind, entry_failure, io_failure};
+use crate::error::{Error, ErrorKind, check_cancelled, entry_failure, io_failure};
+use crate::estimate::{Estimate, estimate};
 use crate::names::{self, Siblings};
 use crate::platform::{Facts, Platform};
 use crate::refusal::{Reason, Refusals};
@@ -104,13 +106,57 @@ pub fn survey(
     platform: &dyn Platform,
     progress: &Progress,
 ) -> Result<Survey, Error> {
+    walk(folder, &[], platform, progress, true)
+}
+
+/// Like [`survey`], for a second look: `progress` only serves to cancel, as its
+/// items were counted the first time.
+pub(crate) fn survey_uncounted(
+    folder: &Path,
+    platform: &dyn Platform,
+    progress: &Progress,
+) -> Result<Survey, Error> {
+    walk(folder, &[], platform, progress, false)
+}
+
+/// Estimates the archive of `folder` as it will be once the folders in `without`,
+/// absolute paths below it, are gone. They are skipped entirely: not listed,
+/// counted or refused for anything inside them.
+///
+/// Fails if one of them is not a folder strictly below `folder`, lies inside
+/// another of them, or is not found.
+///
+/// Only the estimate comes out. The partial survey behind it must never reach
+/// [`create`](crate::create), whose archive would lack what was left out, and
+/// with the originals moved away it would be lost. Survey the folder again, in
+/// full, once the folders are gone.
+pub fn estimate_without(
+    folder: &Path,
+    without: &[PathBuf],
+    platform: &dyn Platform,
+    progress: &Progress,
+) -> Result<Estimate, Error> {
+    let partial = walk(folder, without, platform, progress, true)?;
+    estimate(&partial, progress)
+}
+
+fn walk(
+    folder: &Path,
+    without: &[PathBuf],
+    platform: &dyn Platform,
+    progress: &Progress,
+    counted: bool,
+) -> Result<Survey, Error> {
     // Drops trailing separators, which would make a link be followed.
     let folder: PathBuf = folder.components().collect();
     let name = folder_name(&folder)?;
+    let left_out = left_out(&folder, without)?;
     let mut walk = Walk {
         folder: &folder,
         platform,
         progress,
+        counted,
+        left_out,
         entries: Vec::new(),
         refusals: Refusals::default(),
         pending: Vec::new(),
@@ -136,6 +182,29 @@ fn folder_name(folder: &Path) -> Result<OsString, Error> {
         .ok_or_else(|| invalid("a volume root or a path ending in `..` has no name to archive"))
 }
 
+/// The folders to skip, which have to be below `folder`, none inside another.
+fn left_out(folder: &Path, without: &[PathBuf]) -> Result<HashSet<PathBuf>, Error> {
+    let paths: HashSet<PathBuf> = without.iter().cloned().collect();
+    let strictly_below = |path: &Path| {
+        path.strip_prefix(folder).is_ok_and(|below| {
+            let mut parts = below.components().peekable();
+            parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
+        })
+    };
+    for path in &paths {
+        let nested = path.ancestors().skip(1).any(|above| paths.contains(above));
+        if !strictly_below(path) || nested {
+            return Err(not_left_out(path));
+        }
+    }
+    Ok(paths)
+}
+
+fn not_left_out(path: &Path) -> Error {
+    let message = "only separate folders below the chosen one can be left out";
+    io_failure(path, io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
 /// Joined part by part: verbatim Windows paths do not accept `/`.
 fn below(folder: &Path, relative: &str) -> PathBuf {
     let mut path = folder.to_owned();
@@ -147,6 +216,9 @@ struct Walk<'a> {
     folder: &'a Path,
     platform: &'a dyn Platform,
     progress: &'a Progress,
+    counted: bool,
+    /// Folders to skip that have not been met yet.
+    left_out: HashSet<PathBuf>,
     entries: Vec<Entry>,
     refusals: Refusals,
     /// Archive names of the folders still to be listed.
@@ -158,8 +230,8 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// The chosen folder, which has no directory listing to be looked up in.
     fn root(&mut self, name: &OsStr) -> Result<(), Error> {
-        self.check_cancelled()?;
-        self.progress.add_items(1);
+        check_cancelled(self.progress)?;
+        self.count();
         let folder = self.folder;
         // Before any lookup: Windows would drop a trailing dot or space.
         let name = match names::check(name) {
@@ -185,10 +257,18 @@ impl Walk<'_> {
         let path = below(self.folder, relative);
         let mut siblings = Siblings::default();
         for child in self.read(&path)? {
-            self.check_cancelled()?;
-            self.progress.add_items(1);
+            check_cancelled(self.progress)?;
             let file_name = child.file_name();
             let path = path.join(&file_name);
+            if self.left_out.remove(&path) {
+                // From the listing, which opens nothing.
+                let kind = child.file_type().map_err(|e| entry_failure(&path, e))?;
+                if !kind.is_dir() {
+                    return Err(not_left_out(&path));
+                }
+                continue;
+            }
+            self.count();
             // Before any lookup: Windows would drop a trailing dot or space.
             let name = names::check(&file_name).and_then(|name| {
                 if siblings.insert(name) {
@@ -233,7 +313,7 @@ impl Walk<'_> {
         let failure = |e| entry_failure(directory, e);
         let mut children = Vec::new();
         for child in fs::read_dir(directory).map_err(failure)? {
-            self.check_cancelled()?;
+            check_cancelled(self.progress)?;
             children.push(child.map_err(failure)?);
         }
         children.sort_by_cached_key(DirEntry::file_name);
@@ -273,18 +353,19 @@ impl Walk<'_> {
         Ok(())
     }
 
-    fn check_cancelled(&self) -> Result<(), Error> {
-        if self.progress.is_cancelled() {
-            Err(ErrorKind::Cancelled.into())
-        } else {
-            Ok(())
+    fn count(&self) {
+        if self.counted {
+            self.progress.add_items(1);
         }
     }
 
     fn finish(mut self) -> Result<Survey, Error> {
-        self.check_cancelled()?;
+        check_cancelled(self.progress)?;
         if self.refusals.total() > 0 {
             return Err(ErrorKind::Refused(self.refusals).into());
+        }
+        if let Some(missing) = self.left_out.iter().min() {
+            return Err(ErrorKind::Changed(missing.clone()).into());
         }
         self.entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(Survey {

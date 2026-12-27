@@ -20,8 +20,9 @@ fn is_ambiguous(name: &str) -> bool {
     name.contains(forbidden) || name.ends_with([' ', '.']) || is_device(name)
 }
 
-/// The longest name a zip entry can have, in bytes.
-const ARCHIVE_NAME_LIMIT: usize = u16::MAX as usize;
+/// The longest archive name, in bytes. A header in the central directory must fit
+/// in 65,535: 46 fixed bytes, the name, up to 28 of 64-bit values and 9 of time.
+const ARCHIVE_NAME_LIMIT: usize = u16::MAX as usize - 46 - 28 - 9;
 
 /// Checks a whole archive name, the trailing `/` of a folder included.
 pub(crate) fn check_length(archive_name: &str) -> Result<(), Reason> {
@@ -141,10 +142,10 @@ mod tests {
     }
 
     #[test]
-    fn refuses_archive_names_beyond_the_zip_limit() {
-        assert_eq!(check_length(&"a".repeat(65_535)), Ok(()));
-        assert_eq!(check_length(&"a".repeat(65_536)), Err(Reason::NameTooLong));
+    fn refuses_archive_names_a_header_cannot_hold() {
+        assert_eq!(check_length(&"a".repeat(65_452)), Ok(()));
+        assert_eq!(check_length(&"a".repeat(65_453)), Err(Reason::NameTooLong));
         // Bytes count, not characters.
-        assert_eq!(check_length(&"à".repeat(32_768)), Err(Reason::NameTooLong));
+        assert_eq!(check_length(&"à".repeat(32_727)), Err(Reason::NameTooLong));
     }
 }

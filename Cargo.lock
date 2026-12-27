@@ -369,6 +369,7 @@ dependencies = [
 name = "unhoard-archive"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "flate2",
  "tempfile",
  "unhoard-core",

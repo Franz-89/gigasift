@@ -1,0 +1,60 @@
+# Both ways of scanning on virtual disks. Run by hand at the end of each phase:
+# gh workflow run virtual-disk.yml --ref <branch>
+name: Virtual disks
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: virtual-disk-${{ github.ref }}
+  # A cancelled job would not detach its disk.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: NTFS, 4 KB clusters
+            file-system: NTFS
+            cluster: 4096
+            tests: index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes
+          - name: NTFS, 64 KB clusters
+            file-system: NTFS
+            cluster: 65536
+            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes
+          - name: NTFS, 512 byte clusters
+            file-system: NTFS
+            cluster: 512
+            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes
+          - name: exFAT
+            file-system: exFAT
+            cluster: 32768
+            tests: exfat_and_refs_use_walk
+          - name: ReFS
+            file-system: ReFS
+            cluster: 4096
+            tests: exfat_and_refs_use_walk
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: virtual-disk
+
+      - name: Tests on a virtual disk
+        shell: pwsh
+        env:
+          FILE_SYSTEM: ${{ matrix.file-system }}
+          CLUSTER: ${{ matrix.cluster }}
+          TESTS: ${{ matrix.tests }}
+        run: >-
+          ./.github/scripts/virtual-disk.ps1
+          -FileSystem $env:FILE_SYSTEM -Cluster $env:CLUSTER -Tests $env:TESTS

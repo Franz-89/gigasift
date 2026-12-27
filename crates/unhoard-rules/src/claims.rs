@@ -8,11 +8,20 @@ use std::ops::Range;
 pub(crate) struct Claims(BTreeMap<u32, u32>);
 
 impl Claims {
-    /// Whether the subtree is inside a taken one, is one or holds one.
-    pub(crate) fn overlaps(&self, span: &Range<u32>) -> bool {
+    /// Whether the subtree is inside a taken one or is one.
+    pub(crate) fn covers(&self, span: &Range<u32>) -> bool {
         let before = self.0.range(..=span.start).next_back();
         before.is_some_and(|(_, &end)| end > span.start)
-            || self.0.range(span.clone()).next().is_some()
+    }
+
+    /// Whether the subtree starting there is taken.
+    pub(crate) fn starts_at(&self, start: u32) -> bool {
+        self.0.contains_key(&start)
+    }
+
+    /// Whether the subtree is inside a taken one, is one or holds one.
+    pub(crate) fn overlaps(&self, span: &Range<u32>) -> bool {
+        self.covers(span) || self.0.range(span.clone()).next().is_some()
     }
 
     /// Takes a subtree that overlaps no other.

@@ -4,9 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
-use common::Fake;
+use common::{Answer, Fake, PLAIN};
 use tempfile::TempDir;
-use unhoard_archive::{ErrorKind, Estimate, Survey, estimate, survey};
+use unhoard_archive::{ErrorKind, Estimate, Facts, Survey, estimate, estimate_without, survey};
 use unhoard_core::scan::Progress;
 use zip::write::FullFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -233,4 +233,79 @@ fn a_file_being_written_is_in_use() {
     let error = estimate(&survey, &Progress::default()).unwrap_err();
 
     assert!(matches!(error.kind, ErrorKind::InUse(found) if found == path));
+}
+
+fn without(folder: &Path, left_out: &[PathBuf]) -> Result<Estimate, ErrorKind> {
+    estimate_without(folder, left_out, &Fake::default(), &Progress::default()).map_err(|e| e.kind)
+}
+
+#[test]
+fn left_out_folders_do_not_matter_at_all() {
+    let (_temp, data) = folder();
+    fs::create_dir(data.join("kept")).unwrap();
+    fs::write(data.join("kept/a.txt"), text(100_000)).unwrap();
+    let alone = estimated(&surveyed(&data));
+    let cache = data.join("kept/cache");
+    fs::create_dir_all(cache.join("deep")).unwrap();
+    fs::write(cache.join("deep/noise"), noise(50_000, 4)).unwrap();
+    fs::write(cache.join("locked"), "x").unwrap();
+    // It would be refused, if it were looked at.
+    let encrypted = Facts {
+        encrypted: true,
+        ..PLAIN
+    };
+    let platform = Fake::new("locked", Answer::Facts(encrypted));
+    let progress = Progress::default();
+
+    let found = estimate_without(&data, std::slice::from_ref(&cache), &platform, &progress);
+
+    assert_eq!(found.unwrap(), alone);
+    assert_eq!(progress.items(), 3);
+    assert_eq!(progress.bytes_done(), 100_000);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_left_out_folder_is_not_refused() {
+    let (_temp, data) = folder();
+    let cache = data.join("cache");
+    fs::create_dir(&cache).unwrap();
+    std::os::unix::fs::symlink("nowhere", cache.join("link")).unwrap();
+
+    assert!(without(&data, &[cache]).is_ok());
+}
+
+#[test]
+fn leaving_nothing_out_is_the_plain_estimate() {
+    let (_temp, data) = folder();
+    fs::write(data.join("a"), text(1_000)).unwrap();
+    assert_eq!(without(&data, &[]).unwrap(), estimated(&surveyed(&data)));
+}
+
+#[test]
+fn what_cannot_be_left_out_is_an_error() {
+    let (temp, data) = folder();
+    fs::create_dir_all(data.join("a/b")).unwrap();
+    fs::write(data.join("file"), "x").unwrap();
+    let invalid = [
+        vec![data.clone()],
+        vec![temp.path().to_owned()],
+        vec![temp.path().join("elsewhere")],
+        vec![PathBuf::from("a")],
+        vec![data.join("a/../a")],
+        vec![data.join("file")],
+        // One inside the other would never be met.
+        vec![data.join("a"), data.join("a/b")],
+    ];
+    for left_out in invalid {
+        let found = without(&data, &left_out);
+        assert!(
+            matches!(&found, Err(ErrorKind::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidInput),
+            "{left_out:?}: {found:?}"
+        );
+    }
+    let missing = data.join("a/missing");
+    let found = without(&data, std::slice::from_ref(&missing));
+    assert!(matches!(found, Err(ErrorKind::Changed(path)) if path == missing));
 }

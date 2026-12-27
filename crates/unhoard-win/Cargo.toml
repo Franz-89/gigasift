@@ -29,7 +29,9 @@ windows-sys = { workspace = true, features = [
 tempfile = "3"
 windows-sys = { workspace = true, features = [
     "Win32_Security_Authorization",
+    "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
 ] }
 
 [lints]

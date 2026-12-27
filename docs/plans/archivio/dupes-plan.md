@@ -1,7 +1,7 @@
 # Ricerca dei duplicati: piano di implementazione
 
 - **Obiettivo:** dato un `Tree`, trovare file e cartelle con lo stesso contenuto, dire quanto si recupera e quale copia tenere. Il crate non elimina nulla.
-- **Autorità:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezione 9 "File duplicati"; [incarico](../handoff/second-agent.md), parte A.
+- **Autorità:** [documento di progetto](../../superpowers/specs/2026-12-27-unhoard-design.md), sezione 9 "File duplicati"; [incarico](../../handoff/second-agent.md), parte A.
 - **Dipendenze:** `unhoard-core`, `blake3` (solo Rust, senza compilatore C); `tempfile` nei test.
 
 ## Regole comuni
@@ -20,6 +20,8 @@ pub trait Source: Sync {
     fn stamp(&self, file: &Self::File) -> io::Result<Stamp>;
     /// Names in a directory as they are on the disk now. Used only before a deletion.
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>>;
+    /// Data the comparison does not cover, such as alternate streams.
+    fn has_extra_data(&self, node: NodeId) -> io::Result<bool>;
 }
 pub struct Stamp { pub size: u64, pub modified: i64, pub changed: i64 } // system units, compared only for equality
 pub struct Options<'a> {
@@ -77,8 +79,8 @@ pub fn verify(tree, source, group, keep: NodeId, doomed: &[NodeId], progress) ->
 
 ### Task 2.2: verifica prima di eliminare e consegna
 
-- [ ] Copia da tenere sparita, cambiata o inclusa tra quelle da eliminare: rifiuto
-- [ ] Copia da eliminare cambiata, o cartella con un file in più: quella copia è rifiutata, le altre no
-- [ ] Prova completa su file veri in una cartella temporanea
-- [ ] Test verdi su Windows (CI) e macOS (workflow a mano)
-- [ ] Piano spostato in `docs/plans/archivio/`
+- [x] Copia da tenere sparita, cambiata o inclusa tra quelle da eliminare: rifiuto
+- [x] Copia da eliminare cambiata, o cartella con un file in più: quella copia è rifiutata, le altre no
+- [x] Prova completa su file veri in una cartella temporanea
+- [x] Test verdi su Windows (CI) e macOS (workflow a mano)
+- [x] Piano spostato in `docs/plans/archivio/`

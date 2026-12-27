@@ -11,8 +11,7 @@ use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::Tree;
 
 use crate::ntfs::journal::{
-    Cursor, MOST_READERS, RECORDS_READ_AGAIN, RETRY_PAUSES, VolumeChanges, commit, gather,
-    most_changed,
+    Cursor, MOST_READERS, RETRIES, Retries, VolumeChanges, commit, gather, most_changed,
 };
 use crate::ntfs::layout::{Geometry, MAX_GAP_LEN};
 use crate::ntfs::reader::{
@@ -102,8 +101,7 @@ pub struct NtfsScanner {
     source: Option<(Arc<dyn VolumeReader>, Geometry)>,
     fallback: Option<WalkScanner>,
     on_fallback: Option<FallbackNotice>,
-    refresh_pauses: [Duration; 2],
-    records_again: u32,
+    retries: Retries,
 }
 
 /// Told why the index cannot be used.
@@ -123,17 +121,15 @@ impl NtfsScanner {
             source: None,
             fallback: Some(folder_scanner(volume)),
             on_fallback: None,
-            refresh_pauses: RETRY_PAUSES,
-            records_again: RECORDS_READ_AGAIN,
+            retries: RETRIES,
         }
     }
 
     /// Sets how long a refresh waits before each further look at the files that did not fit
     /// together, and how many records it reads again at most.
     #[doc(hidden)]
-    pub fn with_refresh_limits(mut self, pauses: [Duration; 2], records_again: u32) -> Self {
-        self.refresh_pauses = pauses;
-        self.records_again = records_again;
+    pub fn with_refresh_limits(mut self, pauses: [Duration; 2], records: usize) -> Self {
+        self.retries = Retries { pauses, records };
         self
     }
 
@@ -150,8 +146,7 @@ impl NtfsScanner {
             source: Some((source, geometry)),
             fallback,
             on_fallback: None,
-            refresh_pauses: RETRY_PAUSES,
-            records_again: RECORDS_READ_AGAIN,
+            retries: RETRIES,
         }
     }
 
@@ -189,8 +184,7 @@ impl NtfsScanner {
                 (&opened.0 as &dyn VolumeReader, &opened.1)
             }
         };
-        let own = source.for_one_scan();
-        work(own.as_deref().unwrap_or(source), geometry)
+        work(&*source.for_one_scan(), geometry)
     }
 
     fn scan_volume(
@@ -205,7 +199,7 @@ impl NtfsScanner {
         let cursor = cancellable(source, progress, || Ok(source.journal_position()))?;
         let (tree, unreadable) =
             read_index(source, geometry, self.root.as_bytes(), self.pace, progress)?;
-        let outcome = ScanOutcome {
+        Ok(ScanOutcome {
             tree,
             meta: SnapshotMeta {
                 volume_id: source.volume_id(),
@@ -214,18 +208,18 @@ impl NtfsScanner {
             },
             method: Method::FileIndex,
             unreadable,
-        };
-        // The last moment: whoever has cancelled does not expect a result.
-        if progress.is_cancelled() {
-            return Err(ScanError::Cancelled);
-        }
-        Ok(outcome)
+        })
     }
 }
 
 impl Scanner for NtfsScanner {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
-        match (self.scan_index(progress), &self.fallback) {
+        let result = self.scan_index(progress);
+        // Whoever has cancelled expects neither a result nor another cause.
+        if progress.is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
+        match (result, &self.fallback) {
             (
                 Err(reason @ (ScanError::Unsupported(_) | ScanError::AccessDenied)),
                 Some(folders),
@@ -277,26 +271,17 @@ impl Scanner for NtfsScanner {
         if geometry.check().is_err() {
             return Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported));
         }
-        let own = source.for_one_scan();
-        let source = own.as_deref().unwrap_or(source);
+        let source = &*source.for_one_scan();
         // On a disk that seeks, more reads at a time only make it go back and forth.
         let readers = match self.pace == PACE_ROTATIONAL {
             true => self.pace.reads,
             false => MOST_READERS,
         };
         let limit = most_changed(tree.len());
-        let changes = VolumeChanges::new(
-            source,
-            geometry,
-            progress,
-            limit,
-            readers,
-            self.records_again,
-        );
+        let changes = VolumeChanges::new(source, geometry, progress, limit, readers);
         let cancel_reads = || source.cancel_reads();
-        let pauses = self.refresh_pauses;
         let gathered = cancellable(source, progress, || {
-            gather(&changes, tree, meta, pauses, &cancel_reads)
+            gather(&changes, tree, meta, self.retries, &cancel_reads)
         })?;
         cancelled()?;
         Ok(commit(gathered, tree, meta))

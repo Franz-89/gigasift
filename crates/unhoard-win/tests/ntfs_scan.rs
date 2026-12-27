@@ -10,7 +10,7 @@ mod record_builder;
 #[path = "support/test_volume.rs"]
 mod test_volume;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -144,7 +144,6 @@ fn a_volume_without_a_journal_has_no_cursor() {
     );
 }
 
-/// A file whose base is record `base` and whose names and size are in two others.
 #[test]
 fn extension_records_are_merged() {
     // Before the base and after it, and each in a read of its own.
@@ -308,8 +307,8 @@ fn fallback_folder() -> (tempfile::TempDir, WalkScanner) {
 
 #[test]
 fn read_error_midway_returns_io_error() {
-    // ERROR_DEVICE_NOT_CONNECTED, and one that Rust would take for a lack of rights.
-    for code in [1167, 5] {
+    // ERROR_DEVICE_NOT_CONNECTED and others that say that there is no disk any more.
+    for code in [1167, 21, 55, 433, 1006, 1617] {
         let mut volume = populated();
         let failing = volume.offset(64 * 1024);
         volume.disk.hook = Box::new(move |offset| {
@@ -329,14 +328,40 @@ fn read_error_midway_returns_io_error() {
     }
 }
 
+/// The cause of a panic that panics again when it is thrown away.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        // Twice at once would end the process.
+        if !std::thread::panicking() {
+            panic!("thrown away");
+        }
+    }
+}
+
+fn panic_with(bomb: bool) -> ! {
+    if bomb {
+        std::panic::panic_any(Bomb);
+    }
+    panic!("on purpose");
+}
+
 #[test]
 fn a_reader_that_panics_is_an_error() {
     // In the table, and in its bitmap.
-    for failing in [populated().offset(64 * 1024), 2000 * CLUSTER] {
+    let table = populated().offset(64 * 1024);
+    for (failing, bomb) in [
+        (table, false),
+        (table, true),
+        (2000 * CLUSTER, false),
+        (2000 * CLUSTER, true),
+    ] {
         let mut volume = populated();
         volume.disk.hook = Box::new(move |offset| {
-            let hit = (failing..failing + 16 * CLUSTER).contains(&offset);
-            assert!(!hit, "on purpose");
+            if (failing..failing + 16 * CLUSTER).contains(&offset) {
+                panic_with(bomb);
+            }
             Ok(())
         });
 
@@ -414,6 +439,10 @@ impl VolumeReader for Cancellable {
         self.disk.cancel_reads();
         *self.released.0.lock().unwrap() = true;
         self.released.1.notify_all();
+    }
+
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+        Box::new(Only(self))
     }
 }
 
@@ -579,6 +608,12 @@ const WHOLE: [(&str, (u64, u64)); 3] = [
 
 #[test]
 fn a_panic_ends_the_reads_that_are_stuck() {
+    for bomb in [false, true] {
+        panic_beside_a_stuck_read(bomb);
+    }
+}
+
+fn panic_beside_a_stuck_read(bomb: bool) {
     let mut volume = populated();
     let [panics, stuck] = [volume.offset(64 * 1024), volume.offset(128 * 1024)];
     let released = Arc::new((Mutex::new(false), Condvar::new()));
@@ -602,7 +637,7 @@ fn a_panic_ends_the_reads_that_are_stuck() {
         }
         if (panics..panics + 16 * CLUSTER).contains(&offset) {
             wait(&is_stuck);
-            panic!("on purpose");
+            panic_with(bomb);
         }
         Ok(())
     });
@@ -932,9 +967,9 @@ fn a_disk_with_too_much_damage_ends_the_scan() {
 
 #[test]
 fn errors_keep_their_code_wherever_they_happen() {
-    let table = populated().offset(64 * 1024);
-    // Record 0, the bitmap, and the table. Among the codes, "access denied" and "not ready".
-    for at in [4 * CLUSTER, 2000 * CLUSTER, table] {
+    // Without record 0 and the bitmap there is nothing to go on with, whatever the reason.
+    // Among the codes, "access denied" and "not ready".
+    for at in [4 * CLUSTER, 2000 * CLUSTER] {
         for code in [5, 21, 1167] {
             let mut volume = populated();
             volume.disk.bad.push((at..at + 16 * CLUSTER, code));
@@ -1066,4 +1101,293 @@ fn a_fallback_is_told_before_it_begins() {
     let told = told.lock().unwrap();
     assert_eq!(told.len(), 1);
     assert!(told[0].starts_with("not supported"), "{told:?}");
+}
+
+/// ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, one that has no name, and less than was asked for.
+const FAILURES: [Option<i32>; 5] = [Some(CRC), Some(5), Some(38), Some(9_999), None];
+
+#[test]
+fn a_read_that_fails_once_costs_nothing() {
+    for code in FAILURES {
+        let (mut volume, files) = dense();
+        volume.damage_at_first(77, code, 1);
+        let outcome = volume.scan();
+        assert_eq!(placed(&outcome.tree), files, "{code:?}");
+        assert_eq!(outcome.unreadable, 0, "{code:?}");
+    }
+}
+
+#[test]
+fn whatever_the_error_a_place_costs_only_its_record() {
+    for code in FAILURES {
+        let (mut volume, mut files) = dense();
+        volume.damage_at_first(77, code, usize::MAX);
+        files.remove("77");
+        let outcome = volume.scan();
+        assert_eq!(placed(&outcome.tree), files, "{code:?}");
+        assert_eq!(outcome.unreadable, 1, "{code:?}");
+    }
+}
+
+#[test]
+fn a_split_record_is_tried_as_often_as_others() {
+    for code in FAILURES {
+        let mut volume = TestVolume::with_layout(4096, 1024, &[(8, 101), (300, 27)], 32);
+        let record = RecordBuilder::with_size(4096)
+            .standard_information(FILETIME, 0)
+            .file_name(root(), "split", WIN32);
+        volume.put(25, record);
+        volume.damage_at_first(25, code, 1);
+        let outcome = volume.scan();
+        let files = expected([("split", (0, 0))]);
+        assert_eq!(placed(&outcome.tree), files, "{code:?}");
+        assert_eq!(outcome.unreadable, 0, "{code:?}");
+    }
+}
+
+#[test]
+fn cancelling_wins_over_the_errors_it_meets() {
+    // While a damaged place is read again, and in the read that fails.
+    for reads_before in [0, 1] {
+        let (mut volume, _) = dense();
+        let (at, end) = (volume.offset(64 * 1024), volume.offset(127 * 1024));
+        let progress = Arc::new(Progress::default());
+        let watched = Arc::clone(&progress);
+        let reads = AtomicUsize::new(0);
+        volume.disk.hook = Box::new(move |offset| {
+            if !(at..end).contains(&offset) {
+                return Ok(());
+            }
+            if reads.fetch_add(1, Ordering::Relaxed) == reads_before {
+                // The rest of the table has been collected by then.
+                std::thread::sleep(Duration::from_millis(100));
+                watched.cancel();
+            }
+            Err(io::Error::from_raw_os_error(CRC))
+        });
+        let result = volume.scanner(None).0.scan(&progress);
+        assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
+    }
+}
+
+#[test]
+fn a_record_named_in_a_list_elsewhere_must_be_there() {
+    let mut volume = TestVolume::new();
+    put_file_with_outside_list(&mut volume, [(30, part(0, 6)), (160, part(6, 10))]);
+    add_to_outside_list(
+        &mut volume,
+        &named_list_entry(DATA, "extra", reference(40, 1)),
+    );
+    let outcome = volume.scan();
+    // The streams that are there join up, but one is missing.
+    assert_eq!(placed(&outcome.tree), expected([("large", (0, CLUSTER))]));
+    assert_eq!(outcome.unreadable, 1);
+}
+
+/// Appends to the list of the file from [`put_file_with_outside_list`].
+fn add_to_outside_list(volume: &mut TestVolume, entry: &[u8]) {
+    let at = (2100 * CLUSTER) as usize;
+    let end = at + 4 * 0x20;
+    volume.disk.bytes[end..end + entry.len()].copy_from_slice(entry);
+    let extent = NonResident {
+        allocated: CLUSTER,
+        real: (end - at + entry.len()) as u64,
+        runs: encode_runs(&[(Some(2100), 1)]),
+        ..NonResident::default()
+    };
+    let base = RecordBuilder::new()
+        .sequence(7)
+        .standard_information(FILETIME, 0)
+        .non_resident(ATTRIBUTE_LIST, "", extent)
+        .file_name(root(), "large", WIN32);
+    volume.put(100, base);
+}
+
+#[test]
+fn records_must_hold_what_the_list_says() {
+    let own = reference(100, 7);
+    let extension = || {
+        RecordBuilder::new()
+            .sequence(2)
+            .base(own)
+            .file_name(root(), "two", WIN32)
+    };
+    let stream = || NonResident::plain(1, 9);
+    for (case, other) in [
+        (
+            "another name",
+            extension()
+                .file_name(root(), "three", WIN32)
+                .non_resident(DATA, "other", stream()),
+        ),
+        (
+            "another type",
+            extension()
+                .file_name(root(), "three", WIN32)
+                .non_resident(BITMAP, "extra", stream()),
+        ),
+        ("one less", extension().file_name(root(), "three", WIN32)),
+        (
+            "one more",
+            extension()
+                .non_resident(DATA, "extra", stream())
+                .non_resident(DATA, "more", stream()),
+        ),
+    ] {
+        let other = other.build();
+        let mut volume = TestVolume::new();
+        put_spread_file(&mut volume, 100, [30, 160]);
+        volume.put_before(30, other.clone(), 1);
+        let outcome = volume.scan();
+        assert_eq!(placed(&outcome.tree), expected(WHOLE), "{case}");
+        assert_eq!(outcome.unreadable, 0, "{case}");
+
+        let mut volume = TestVolume::new();
+        put_spread_file(&mut volume, 100, [30, 160]);
+        volume.put_before(30, other, usize::MAX);
+        let outcome = volume.scan();
+        let alone = expected([("one", (0, 0))]);
+        assert_eq!(placed(&outcome.tree), alone, "{case}");
+        assert_eq!(outcome.unreadable, 1, "{case}");
+    }
+}
+
+#[test]
+fn parts_must_start_where_the_list_says() {
+    let mut volume = TestVolume::new();
+    put_file_with_outside_list(&mut volume, [(30, part(0, 6)), (160, part(6, 10))]);
+    // They join up, and yet are not those of the list.
+    for (number, part) in [(30, part(0, 5)), (160, part(5, 10))] {
+        let record = RecordBuilder::new()
+            .base(reference(100, 7))
+            .non_resident(DATA, "", part);
+        volume.put(number, record);
+    }
+    let outcome = volume.scan();
+    assert_eq!(placed(&outcome.tree), expected([("large", (0, CLUSTER))]));
+    assert_eq!(outcome.unreadable, 1);
+}
+
+#[test]
+fn a_file_that_can_be_read_in_the_end_is_whole() {
+    // The base, and one of the others: each is lost at first.
+    for lost in [100, 30, 160] {
+        let mut volume = TestVolume::new();
+        put_spread_file(&mut volume, 100, [30, 160]);
+        // The read of its stretch, and the one of the record alone.
+        volume.damage_at_first(lost, Some(CRC), 2);
+        let outcome = volume.scan();
+        assert_eq!(placed(&outcome.tree), expected(WHOLE), "{lost}");
+        assert_eq!(orphaned(&outcome.tree), (0, 0), "{lost}");
+        assert_eq!(outcome.unreadable, 0, "{lost}");
+    }
+}
+
+/// A disk that several scans share. The reads of a scan that has been cancelled end; those of
+/// the others wait until that has happened.
+struct Shared {
+    disk: Disk,
+    /// The scans that have begun to read.
+    reading: Mutex<BTreeSet<usize>>,
+    /// Whether each scan has been cancelled.
+    cancelled: Mutex<Vec<bool>>,
+    changed: Condvar,
+}
+
+struct OneOfThem<'a>(&'a Shared, usize);
+
+impl BlockSource for Shared {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.disk.read_at(offset, buf)
+    }
+}
+
+impl BlockSource for OneOfThem<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let Self(shared, own) = self;
+        shared.reading.lock().unwrap().insert(*own);
+        let patience = Duration::from_secs(5);
+        let none = |cancelled: &mut Vec<bool>| !cancelled.contains(&true);
+        let cancelled = shared.cancelled.lock().unwrap();
+        let (cancelled, _) = shared
+            .changed
+            .wait_timeout_while(cancelled, patience, none)
+            .unwrap();
+        if cancelled[*own] {
+            return Err(io::Error::from_raw_os_error(995));
+        }
+        drop(cancelled);
+        shared.disk.read_at(offset, buf)
+    }
+}
+
+impl VolumeReader for OneOfThem<'_> {
+    fn volume_id(&self) -> u64 {
+        VOLUME_ID
+    }
+
+    fn journal_position(&self) -> Option<Cursor> {
+        None
+    }
+
+    fn cancel_reads(&self) {
+        self.0.cancelled.lock().unwrap()[self.1] = true;
+        self.0.changed.notify_all();
+    }
+
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+        self.0.for_one_scan()
+    }
+}
+
+impl VolumeReader for Shared {
+    fn volume_id(&self) -> u64 {
+        VOLUME_ID
+    }
+
+    fn journal_position(&self) -> Option<Cursor> {
+        None
+    }
+
+    fn cancel_reads(&self) {
+        self.cancelled.lock().unwrap().fill(true);
+        self.changed.notify_all();
+    }
+
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+        let mut cancelled = self.cancelled.lock().unwrap();
+        cancelled.push(false);
+        Box::new(OneOfThem(self, cancelled.len() - 1))
+    }
+}
+
+#[test]
+fn a_volume_serves_several_scans_and_each_is_cancelled_alone() {
+    let volume = populated();
+    let geometry = volume.geometry;
+    let shared = Arc::new(Shared {
+        disk: volume.disk,
+        reading: Mutex::default(),
+        cancelled: Mutex::default(),
+        changed: Condvar::new(),
+    });
+    let scan = |progress: Arc<Progress>| {
+        let source = Arc::clone(&shared) as Arc<dyn VolumeReader>;
+        let scanner = NtfsScanner::with_source("T:\\", source, geometry, None);
+        std::thread::spawn(move || scanner.scan(&progress))
+    };
+    let progress = Arc::new(Progress::default());
+    let (one, other) = (scan(Arc::clone(&progress)), scan(Arc::default()));
+    while shared.reading.lock().unwrap().len() < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let started = Instant::now();
+    progress.cancel();
+    assert!(matches!(one.join().unwrap(), Err(ScanError::Cancelled)));
+    let outcome = other.join().unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "never cancelled"
+    );
+    assert_eq!(entries(&outcome.tree), populated_entries());
 }

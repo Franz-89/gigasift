@@ -17,6 +17,12 @@ pub trait Platform: Sync {
 
     /// Seconds to add to UTC to get the local time at that moment: zip dates are local.
     fn utc_offset(&self, unix_seconds: i64) -> i32;
+
+    /// Renames a file to a name that must be free, in one atomic system call that
+    /// fails with [`io::ErrorKind::AlreadyExists`] if `to` exists: `MoveFileExW`
+    /// without `MOVEFILE_REPLACE_EXISTING` on Windows, `renamex_np` with
+    /// `RENAME_EXCL` on macOS.
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

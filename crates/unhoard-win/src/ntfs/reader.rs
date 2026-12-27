@@ -4,6 +4,7 @@
 //! collects what they found. The disk is the bottleneck: as long as more threads wait for it
 //! than interpret records, it always has the next read at hand.
 
+use std::any::Any;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -15,7 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -67,10 +68,7 @@ pub trait VolumeReader: BlockSource + Send {
     fn cancel_reads(&self);
 
     /// The same volume for one scan alone: cancelling its reads leaves those of others in peace.
-    /// `None` if the volume serves only one scan at a time.
-    fn for_one_scan(&self) -> Option<Box<dyn VolumeReader + '_>> {
-        None
-    }
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_>;
 
     /// Sends a control code that only reads and returns the bytes written to `output`.
     fn control(&self, _code: u32, _input: &[u8], _output: &mut [u8]) -> io::Result<usize> {
@@ -153,7 +151,7 @@ fn open_device_for(root: &str, progress: &Progress) -> Result<VolumeSource, Scan
         // SAFETY: the handle of the thread stays open until it is joined.
         unsafe { CancelSynchronousIo(opener.as_raw_handle()) };
     });
-    let result = opener.join().unwrap_or_else(|_| Err(thread_failed()));
+    let result = result_of(opener.join());
     check(progress)?;
     result
 }
@@ -378,7 +376,7 @@ impl Operations {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<usize>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<usize>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -411,11 +409,11 @@ impl VolumeReader for VolumeSource {
         self.operations.cancel(self.handle.as_raw_handle());
     }
 
-    fn for_one_scan(&self) -> Option<Box<dyn VolumeReader + '_>> {
-        Some(Box::new(OneScan {
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+        Box::new(OneScan {
             volume: self,
             operations: Operations::default(),
-        }))
+        })
     }
 
     fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
@@ -463,6 +461,10 @@ impl VolumeReader for OneScan<'_> {
 
     fn cancel_reads(&self) {
         self.operations.cancel(self.volume.handle.as_raw_handle());
+    }
+
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+        self.volume.for_one_scan()
     }
 
     fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
@@ -517,7 +519,7 @@ pub(crate) fn read_index(
 ) -> Result<(Tree, u64), ScanError> {
     let Planned { layout, root, plan } = planned(source, geometry, pace, progress)?;
     let failures = Failures::default();
-    let mut collector = Collector::new(TreeBuilder::new(root, root_name), geometry);
+    let mut collector = Collector::new(TreeBuilder::new(root, root_name));
     Reading {
         source,
         geometry,
@@ -526,7 +528,7 @@ pub(crate) fn read_index(
         progress,
         failures: &failures,
         next: AtomicUsize::new(0),
-        stopped: AtomicBool::new(false),
+        stop: Stop::default(),
         interpret: true,
     }
     .run(pace.reads.max(1), |batch| collector.add(batch))?;
@@ -553,7 +555,7 @@ pub(crate) fn read_index_only(
         progress,
         failures: &Failures::default(),
         next: AtomicUsize::new(0),
-        stopped: AtomicBool::new(false),
+        stop: Stop::default(),
         interpret: false,
     }
     .run(pace.reads.max(1), |_| ())
@@ -602,7 +604,7 @@ pub(crate) fn cancellable<T: Send>(
             })
             .map_err(ScanError::Io)?;
         watch(&ended, progress, || source.cancel_reads());
-        let result = worker.join().unwrap_or_else(|_| Err(thread_failed()));
+        let result = result_of(worker.join());
         // What a cancelled read has to say is not the cause.
         check(progress)?;
         result
@@ -617,6 +619,19 @@ pub(super) fn watch(ended: &Receiver<()>, progress: &Progress, cancel: impl Fn()
             cancel();
         }
     }
+}
+
+/// What a thread has to say, or that it has panicked.
+fn result_of<T>(ended: thread::Result<Result<T, ScanError>>) -> Result<T, ScanError> {
+    ended.unwrap_or_else(|cause| {
+        discard(cause);
+        Err(thread_failed())
+    })
+}
+
+/// The cause of a panic can be anything, even something that panics again when it is dropped.
+pub(crate) fn discard(cause: Box<dyn Any + Send>) {
+    mem::forget(cause);
 }
 
 pub(super) fn thread_failed() -> ScanError {
@@ -649,9 +664,26 @@ struct Reading<'a> {
     failures: &'a Failures,
     /// The next part of the plan to read: its chunks, then its split records.
     next: AtomicUsize,
-    stopped: AtomicBool,
+    stop: Stop,
     /// Off if only the reads are wanted.
     interpret: bool,
+}
+
+/// Tells all threads that there is no point in going on.
+#[derive(Default)]
+struct Stop {
+    /// Why. The first to know says so, as the others then fail because of it.
+    cause: Mutex<Option<ScanError>>,
+    /// Set only once the cause is known.
+    is_set: AtomicBool,
+}
+
+/// Why a thread ends before its work is done.
+#[derive(Debug)]
+enum End {
+    /// It has been told to: the cause is known already.
+    Stopped,
+    Failed(io::Error),
 }
 
 impl Reading<'_> {
@@ -676,60 +708,77 @@ impl Reading<'_> {
             }
             drop(sender);
 
-            let mut failure = None;
             loop {
                 match receiver.recv_timeout(TICK) {
-                    Ok(Ok(batch)) if failure.is_none() => {
+                    Ok(batch) if !self.is_stopped() => {
                         // Unwinding from here would wait for reads that nobody cancels.
-                        if catch_unwind(AssertUnwindSafe(|| collect(batch))).is_err() {
-                            failure = Some(thread_failed());
+                        if let Err(cause) = catch_unwind(AssertUnwindSafe(|| collect(batch))) {
+                            self.stop(thread_failed());
+                            discard(cause);
                         }
                     }
-                    // The first failure is the cause; the others are reads it cancelled.
-                    Ok(Err(error)) if failure.is_none() => failure = Some(error),
                     Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
-                if failure.is_none() && self.progress.is_cancelled() {
-                    failure = Some(ScanError::Cancelled);
-                }
-                if failure.is_some() {
-                    self.stopped.store(true, Ordering::Relaxed);
+                if self.is_stopped() {
                     // Every time: a thread may have started a read since the last one.
                     self.source.cancel_reads();
                 }
             }
             if let (Some(error), 0) = (not_started, started) {
-                failure = Some(ScanError::Io(error));
+                self.stop(ScanError::Io(error));
             }
-            failure.map_or(Ok(()), Err)
+            // Whatever else has happened, and in whatever order the threads have seen it.
+            check(self.progress)?;
+            self.stop.cause().take().map_or(Ok(()), Err)
         })
     }
 
-    fn work(&self, sender: &SyncSender<Result<Batch, ScanError>>) {
+    /// Ends the reading. The first cause counts.
+    fn stop(&self, cause: ScanError) {
+        self.stop.cause().get_or_insert(cause);
+        self.stop.is_set.store(true, Ordering::Release);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.is_set.load(Ordering::Acquire) || self.progress.is_cancelled()
+    }
+
+    /// Takes note of a failed read. Gives the error back if it ends the scan.
+    fn failed(&self, error: io::Error) -> Result<(), End> {
+        if self.is_stopped() {
+            return Err(End::Stopped);
+        }
+        self.failures.note(error).map_err(End::Failed)
+    }
+
+    fn work(&self, sender: &SyncSender<Batch>) {
         // A panic is told like any failure: the other threads may be in reads that end only
         // when they are cancelled.
-        let ended = catch_unwind(AssertUnwindSafe(|| self.read_parts(sender)));
-        if let Err(error) = ended.unwrap_or_else(|_| Err(thread_failed())) {
-            self.stopped.store(true, Ordering::Relaxed);
-            // The other side listens until every thread has ended.
-            let _ = sender.send(Err(error));
+        match catch_unwind(AssertUnwindSafe(|| self.read_parts(sender))) {
+            Ok(Ok(()) | Err(End::Stopped)) => {}
+            Ok(Err(End::Failed(error))) => self.stop(ScanError::Io(error)),
+            Err(cause) => {
+                self.stop(thread_failed());
+                discard(cause);
+            }
         }
     }
 
-    fn read_parts(&self, sender: &SyncSender<Result<Batch, ScanError>>) -> Result<(), ScanError> {
+    fn read_parts(&self, sender: &SyncSender<Batch>) -> Result<(), End> {
         let _quiet = QuietErrors::new();
         let chunks = self.plan.chunks.iter().map(|c| c.byte_len(self.geometry));
         // Chunks have a limit, so no plan makes this large.
         let largest = chunks.max().unwrap_or(0) as usize;
         let largest = largest.max(self.geometry.bytes_per_record as usize);
         let mut buffer = AlignedBuffer::new(largest, memory_alignment(self.geometry));
-        while !self.stopped.load(Ordering::Relaxed) {
+        while !self.is_stopped() {
             let part = self.next.fetch_add(1, Ordering::Relaxed);
-            let batch = self.read_part(part, &mut buffer).map_err(ScanError::Io)?;
-            let Some(batch) = batch else { break };
+            let Some(batch) = self.read_part(part, &mut buffer)? else {
+                break;
+            };
             self.progress.add_items(batch.names() as u64);
-            if sender.send(Ok(batch)).is_err() {
+            if sender.send(batch).is_err() {
                 break;
             }
         }
@@ -737,12 +786,15 @@ impl Reading<'_> {
     }
 
     /// Reads one part of the plan and interprets its records; `None` past the last part.
-    fn read_part(&self, part: usize, buffer: &mut AlignedBuffer) -> io::Result<Option<Batch>> {
+    fn read_part(&self, part: usize, buffer: &mut AlignedBuffer) -> Result<Option<Batch>, End> {
         let record_len = self.geometry.bytes_per_record as usize;
         let mut batch = Batch::default();
         if let Some(chunk) = self.plan.chunks.get(part) {
             let bytes = buffer.get(chunk.byte_len(self.geometry) as usize);
-            let left_out = self.read_around(chunk.disk_offset, bytes, chunk.first_record)?;
+            let smallest = record_len.max(self.geometry.bytes_per_sector as usize);
+            let left_out = self.read_around(chunk.disk_offset, bytes, smallest, |range| {
+                self.any_in_use(chunk.first_record, range)
+            })?;
             self.progress.add_bytes(bytes.len() as u64);
             if !self.interpret {
                 return Ok(Some(batch));
@@ -756,7 +808,9 @@ impl Reading<'_> {
                 let at = index * record_len;
                 while left_out.next_if(|range| range.end <= at).is_some() {}
                 if left_out.peek().is_some_and(|range| range.start <= at) {
-                    batch.unreadable += u64::from(in_use);
+                    if in_use {
+                        batch.lost.push(number);
+                    }
                 } else {
                     batch.add(record, number, in_use);
                 }
@@ -771,10 +825,11 @@ impl Reading<'_> {
         self.progress.add_bytes(record_len as u64);
         for extent in &record.parts {
             let (piece, after) = rest.split_at_mut(extent.len as usize);
-            if let Err(error) = self.source.read_at(extent.disk_offset, piece) {
+            let sector = self.geometry.bytes_per_sector as usize;
+            let left_out = self.read_around(extent.disk_offset, piece, sector, |_| true)?;
+            if !left_out.is_empty() {
                 // Without one of its parts the record is of no use, whatever the others hold.
-                self.failures.note(error)?;
-                batch.unreadable = 1;
+                batch.lost.push(record.record);
                 return Ok(Some(batch));
             }
             rest = after;
@@ -785,26 +840,28 @@ impl Reading<'_> {
         Ok(Some(batch))
     }
 
-    /// Fills `bytes` with the records from `first` on. If the disk cannot read them all it finds
-    /// out which, and returns the ranges that have not been filled: they are damaged, or hold no
-    /// record in use. An error means that there is no point in going on.
+    /// Whether a stretch of the records from `first` on touches one in use.
+    fn any_in_use(&self, first: u64, range: &Range<usize>) -> bool {
+        let record_len = self.geometry.bytes_per_record as usize;
+        let mut records = range.start / record_len..range.end.div_ceil(record_len);
+        records.any(|index| is_in_use(self.in_use, first + index as u64))
+    }
+
+    /// Fills `bytes`. If the disk cannot read them all it finds out which, down to pieces of
+    /// `smallest`, and returns the ranges that have not been filled: they are damaged, or not
+    /// `wanted`.
     fn read_around(
         &self,
         offset: u64,
         bytes: &mut [u8],
-        first: u64,
-    ) -> io::Result<Vec<Range<usize>>> {
+        smallest: usize,
+        wanted: impl Fn(&Range<usize>) -> bool,
+    ) -> Result<Vec<Range<usize>>, End> {
         let Err(error) = self.source.read_at(offset, bytes) else {
             return Ok(Vec::new());
         };
-        self.failures.note(error)?;
+        self.failed(error)?;
 
-        let record_len = self.geometry.bytes_per_record as usize;
-        let smallest = record_len.max(self.geometry.bytes_per_sector as usize);
-        let wanted = |range: &Range<usize>| {
-            let mut records = range.start / record_len..range.end.div_ceil(record_len);
-            records.any(|index| is_in_use(self.in_use, first + index as u64))
-        };
         let mut left_out = Vec::new();
         let mut pieces = vec![(0..bytes.len(), RETRY_LEN.max(smallest))];
         // No use in reading the same again.
@@ -818,13 +875,12 @@ impl Reading<'_> {
                     left_out.push(piece);
                     continue;
                 }
-                if self.stopped.load(Ordering::Relaxed) || self.progress.is_cancelled() {
-                    // Someone else has the reason.
-                    return Err(io::ErrorKind::Interrupted.into());
+                if self.is_stopped() {
+                    return Err(End::Stopped);
                 }
                 let at = offset + piece.start as u64;
                 if let Err(error) = self.source.read_at(at, &mut bytes[piece.clone()]) {
-                    self.failures.note(error)?;
+                    self.failed(error)?;
                     if size > smallest {
                         pieces.push((piece, smallest));
                     } else {
@@ -835,6 +891,12 @@ impl Reading<'_> {
         }
         left_out.sort_unstable_by_key(|range| range.start);
         Ok(left_out)
+    }
+}
+
+impl Stop {
+    fn cause(&self) -> MutexGuard<'_, Option<ScanError>> {
+        self.cause.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -871,6 +933,15 @@ mod tests {
 
     fn content(sectors: usize) -> Vec<u8> {
         (0..sectors * 4096).map(|at| (at / 7 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_buffer_of_no_length_is_passed_as_null() {
+        assert!(in_buffer(&[]).is_null());
+        assert!(out_buffer(&mut []).is_null());
+        let mut bytes = [0; 4];
+        assert_eq!(out_buffer(&mut bytes), bytes.as_mut_ptr().cast());
+        assert_eq!(in_buffer(&bytes), bytes.as_ptr().cast());
     }
 
     #[test]
@@ -985,10 +1056,7 @@ mod tests {
     #[test]
     fn cancelling_one_scan_leaves_the_others_alone() {
         let (source, client) = silent_source();
-        let (one, other) = (
-            source.for_one_scan().unwrap(),
-            source.for_one_scan().unwrap(),
-        );
+        let (one, other) = (source.for_one_scan(), source.for_one_scan());
         thread::scope(|scope| {
             let cancelled = scope.spawn(|| read_one(&*one));
             let left_alone = scope.spawn(|| read_one(&*other));
@@ -1037,6 +1105,10 @@ mod tests {
         fn cancel_reads(&self) {
             self.cancelled.store(true, Ordering::Relaxed);
         }
+
+        fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+            unreachable!("only one scan reads it");
+        }
     }
 
     /// A disk full of ones with a damaged sector.
@@ -1066,6 +1138,10 @@ mod tests {
         }
 
         fn cancel_reads(&self) {}
+
+        fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+            unreachable!("only one scan reads it");
+        }
     }
 
     #[test]
@@ -1096,12 +1172,13 @@ mod tests {
                 progress: &Progress::default(),
                 failures: &Failures::default(),
                 next: AtomicUsize::new(0),
-                stopped: AtomicBool::new(false),
+                stop: Stop::default(),
                 interpret: true,
             };
             // What an earlier read has left behind must not pass for records.
             let mut bytes = vec![9; records * 1024];
-            let left_out = reading.read_around(0, &mut bytes, 0).unwrap();
+            let in_use = |range: &_| reading.any_in_use(0, range);
+            let left_out = reading.read_around(0, &mut bytes, 1024, in_use).unwrap();
             let mut expected = free;
             expected.push(bad as usize);
             expected.sort_unstable();
@@ -1115,8 +1192,25 @@ mod tests {
         }
     }
 
+    /// The cause of a panic that panics again when it is thrown away.
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            // Twice at once would end the process.
+            if !thread::panicking() {
+                panic!("thrown away");
+            }
+        }
+    }
+
     #[test]
     fn a_panic_while_collecting_ends_the_reads() {
+        collect_with(|| panic!("on purpose"));
+        collect_with(|| std::panic::panic_any(Bomb));
+    }
+
+    fn collect_with(fail: impl Fn()) {
         let source = Stuck {
             reads: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
@@ -1147,12 +1241,175 @@ mod tests {
             progress: &Progress::default(),
             failures: &Failures::default(),
             next: AtomicUsize::new(0),
-            stopped: AtomicBool::new(false),
+            stop: Stop::default(),
             interpret: true,
         }
-        .run(2, |_| panic!("on purpose"));
+        .run(2, |_| fail());
         assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    fn spin(time: Duration) {
+        let started = Instant::now();
+        while started.elapsed() < time {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Its last stretch is gone. Those before are damaged, which shows once that one has
+    /// failed, and the first ones are fine.
+    struct Leaving(AtomicBool);
+
+    impl BlockSource for Leaving {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            match offset / (64 * 1024) {
+                0..16 => {
+                    buf.fill(0);
+                    return Ok(());
+                }
+                23 => {
+                    self.0.store(true, Ordering::Release);
+                    return Err(io::Error::from_raw_os_error(1167));
+                }
+                _ => {}
+            }
+            while !self.0.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            spin(Duration::from_micros(offset / 512 % 7 * 10));
+            Err(io::Error::from_raw_os_error(23))
+        }
+    }
+
+    impl VolumeReader for Leaving {
+        fn volume_id(&self) -> u64 {
+            0
+        }
+
+        fn journal_position(&self) -> Option<Cursor> {
+            None
+        }
+
+        fn cancel_reads(&self) {}
+
+        fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+            unreachable!("only one scan reads it");
+        }
+    }
+
+    #[test]
+    fn the_first_fatal_error_is_the_one_told() {
+        let geometry = Geometry {
+            bytes_per_cluster: 4096,
+            bytes_per_record: 1024,
+            bytes_per_sector: 512,
+            mft_start_lcn: 0,
+            mft_valid_len: 1536 * 1024,
+            total_clusters: 384,
+        };
+        let chunk = |first_record| ReadChunk {
+            disk_offset: first_record * 1024,
+            first_record,
+            records: 64,
+        };
+        let plan = ReadPlan {
+            chunks: (0..1536).step_by(64).map(chunk).collect(),
+            split: Vec::new(),
+        };
+        // The other threads end at about the same moment, and all wait to be heard.
+        for round in 0..500 {
+            let result = Reading {
+                source: &Leaving(AtomicBool::new(false)),
+                geometry: &geometry,
+                in_use: &[0xFF; 192],
+                plan: &plan,
+                progress: &Progress::default(),
+                failures: &Failures::default(),
+                next: AtomicUsize::new(0),
+                stop: Stop::default(),
+                interpret: true,
+            }
+            .run(8, |_| spin(Duration::from_micros(100)));
+            match result {
+                Err(ScanError::Io(error)) if error.raw_os_error() == Some(1167) => {}
+                other => panic!("round {round}: {other:?}"),
+            }
+        }
+    }
+
+    /// Its reads meet the wish of the user to end the scan: at once, or after the disk is gone
+    /// and the other reads are being ended.
+    struct Unwanted<'a> {
+        progress: &'a Progress,
+        ending: AtomicBool,
+    }
+
+    impl BlockSource for Unwanted<'_> {
+        fn read_at(&self, offset: u64, _: &mut [u8]) -> io::Result<()> {
+            if offset > 0 {
+                return Err(io::Error::from_raw_os_error(1167));
+            }
+            assert!(in_time(|| self.ending.load(Ordering::Relaxed), || ()));
+            self.progress.cancel();
+            Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as i32))
+        }
+    }
+
+    impl VolumeReader for Unwanted<'_> {
+        fn volume_id(&self) -> u64 {
+            0
+        }
+
+        fn journal_position(&self) -> Option<Cursor> {
+            None
+        }
+
+        fn cancel_reads(&self) {
+            self.ending.store(true, Ordering::Relaxed);
+        }
+
+        fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+            unreachable!("only one scan reads it");
+        }
+    }
+
+    #[test]
+    fn threads_that_end_because_of_the_user_have_not_finished() {
+        let geometry = Geometry {
+            bytes_per_cluster: 4096,
+            bytes_per_record: 1024,
+            bytes_per_sector: 512,
+            mft_start_lcn: 0,
+            mft_valid_len: 8 * 1024,
+            total_clusters: 2,
+        };
+        let chunk = |first_record| ReadChunk {
+            disk_offset: first_record * 1024,
+            first_record,
+            records: 4,
+        };
+        for (chunks, ending) in [(vec![chunk(0)], true), (vec![chunk(0), chunk(4)], false)] {
+            let progress = Progress::default();
+            let result = Reading {
+                source: &Unwanted {
+                    progress: &progress,
+                    ending: AtomicBool::new(ending),
+                },
+                geometry: &geometry,
+                in_use: &[0xFF],
+                plan: &ReadPlan {
+                    chunks,
+                    split: Vec::new(),
+                },
+                progress: &progress,
+                failures: &Failures::default(),
+                next: AtomicUsize::new(0),
+                stop: Stop::default(),
+                interpret: true,
+            }
+            .run(2, |_| ());
+            assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
+        }
     }
 
     #[test]

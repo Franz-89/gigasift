@@ -31,12 +31,16 @@ pub enum Answer<'a> {
 #[derive(Default)]
 pub struct Fake<'a> {
     pub answers: HashMap<String, Answer<'a>>,
+    pub offset: i32,
+    /// Unlimited if absent.
+    pub free: Option<u64>,
 }
 
 impl<'a> Fake<'a> {
     pub fn new(name: &str, answer: Answer<'a>) -> Self {
         Self {
             answers: HashMap::from([(name.to_owned(), answer)]),
+            ..Self::default()
         }
     }
 }
@@ -62,10 +66,15 @@ impl Platform for Fake<'_> {
     }
 
     fn free_space(&self, _: &Path) -> io::Result<u64> {
-        Ok(u64::MAX)
+        Ok(self.free.unwrap_or(u64::MAX))
+    }
+
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)
     }
 
     fn utc_offset(&self, _: i64) -> i32 {
-        0
+        self.offset
     }
 }
