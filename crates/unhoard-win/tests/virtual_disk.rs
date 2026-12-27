@@ -666,7 +666,7 @@ fn compression(path: &Path) -> u16 {
 fn external_compression(path: &Path) -> Option<(u32, u32)> {
     let mut external = 0;
     let mut provider = 0;
-    // Version and algorithm of the file provider.
+    // The file provider answers with the algorithm and flags.
     let mut info = [0u32; 4];
     let mut length = mem::size_of_val(&info) as u32;
     // SAFETY: the path is null-terminated and every output is writable for its size.
@@ -680,7 +680,7 @@ fn external_compression(path: &Path) -> Option<(u32, u32)> {
         )
     };
     assert_eq!(result, 0, "{}", path.display());
-    (external != 0).then_some((provider, info[1]))
+    (external != 0).then_some((provider, info[0]))
 }
 
 /// The records of the file table that begin in one of its runs and end in the next, as the
