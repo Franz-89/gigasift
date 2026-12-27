@@ -262,6 +262,10 @@ impl<'t> Guard<'t> {
         })
     }
 
+    pub(crate) fn tree(&self) -> &'t Tree {
+        self.tree
+    }
+
     /// Takes constant time. Any id may be asked about.
     pub fn verdict(&self, node: NodeId) -> Verdict {
         let zone = self.zone_of.get(node.0 as usize);
