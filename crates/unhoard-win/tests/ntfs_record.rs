@@ -7,7 +7,7 @@ use record_builder::*;
 use unhoard_core::change::OwnedLink;
 use unhoard_core::record::Flags;
 use unhoard_win::ntfs::record::{
-    AttributeList, ParsedRecord, RecordError, Run, decode_runs, parse_record,
+    AttributeList, ParsedRecord, RecordError, Run, attribute_runs, decode_runs, parse_record,
 };
 
 /// 2001-09-09T01:46:40Z as a FILETIME.
@@ -345,6 +345,54 @@ fn broken_attribute_list_is_an_error() {
         put16(&mut list, 4, length);
         let mut buf = file().resident(ATTRIBUTE_LIST, "", &list).build();
         assert_eq!(parse_record(&mut buf, 40), Err(RecordError::BadAttribute));
+    }
+}
+
+#[test]
+fn attribute_runs_give_the_instance() {
+    let mut buf = file()
+        .instance(9)
+        .non_resident(DATA, "", NonResident::plain(1, 100))
+        .build();
+    parse_record(&mut buf, 40).unwrap();
+    assert_eq!(attribute_runs(&buf, DATA, "").unwrap()[0].instance, 9);
+}
+
+#[test]
+fn a_record_has_one_unnamed_attribute_list() {
+    let list = list_entry(DATA, 1);
+    let mut non_resident = NonResident::plain(1, 32);
+    non_resident.runs = encode_runs(&[(Some(5000), 1)]);
+    let mut later_part = non_resident.clone();
+    later_part.start_vcn = 1;
+    later_part.last_vcn = 1;
+    let cases = [
+        ("named", file().resident(ATTRIBUTE_LIST, "x", &list)),
+        (
+            "named first",
+            file()
+                .resident(ATTRIBUTE_LIST, "x", &list)
+                .resident(ATTRIBUTE_LIST, "", &list),
+        ),
+        (
+            "twice",
+            file()
+                .resident(ATTRIBUTE_LIST, "", &list)
+                .resident(ATTRIBUTE_LIST, "", &list),
+        ),
+        (
+            "in two parts",
+            file()
+                .non_resident(ATTRIBUTE_LIST, "", non_resident)
+                .non_resident(ATTRIBUTE_LIST, "", later_part.clone()),
+        ),
+        (
+            "a later part alone",
+            file().non_resident(ATTRIBUTE_LIST, "", later_part),
+        ),
+    ];
+    for (what, record) in cases {
+        assert_refused(record.build(), what);
     }
 }
 

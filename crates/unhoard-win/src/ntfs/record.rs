@@ -136,6 +136,7 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
         },
         bad_clusters: owner == BAD_CLUSTERS_RECORD,
         file_attributes: 0,
+        has_attribute_list: false,
         resident_tag: None,
         name_tag: None,
     };
@@ -200,6 +201,8 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
 /// The part of a non-resident attribute that one record holds.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AttributeExtent {
+    /// The number by which an attribute list tells the attribute apart.
+    pub instance: u16,
     /// First cluster of the attribute that `runs` describes.
     pub start_vcn: u64,
     pub runs: Vec<Run>,
@@ -244,6 +247,7 @@ pub fn attribute_runs(
             (0, 0)
         };
         extents.push(AttributeExtent {
+            instance: u16_at(attribute, 0x0E)?,
             start_vcn,
             runs: decode_runs(parts.body)?,
             real,
@@ -476,6 +480,7 @@ struct Parser {
     bad_clusters: bool,
     /// From `$STANDARD_INFORMATION`.
     file_attributes: u32,
+    has_attribute_list: bool,
     resident_tag: Option<u32>,
     /// The copy of the reparse tag in `$FILE_NAME`.
     name_tag: Option<u32>,
@@ -492,6 +497,15 @@ impl Parser {
         let flags = u16_at(attribute, 0x0C)?;
         if kind == DATA && flags & COMPRESSION_MASK != 0 {
             self.record.flags = self.record.flags | Flags::COMPRESSED;
+        }
+        if kind == ATTRIBUTE_LIST {
+            // One, unnamed and whole: anything else would leave open which list
+            // to follow.
+            let later_part = attribute[8] != 0 && u64_at(attribute, 0x10)? != 0;
+            if !unnamed || later_part || self.has_attribute_list {
+                return Err(RecordError::BadAttribute);
+            }
+            self.has_attribute_list = true;
         }
         if attribute[8] != 0 {
             return self.non_resident(kind, flags, attribute, parts);
@@ -617,6 +631,8 @@ pub(super) struct ListEntry<'a> {
     pub start_vcn: u64,
     /// The record that holds the part.
     pub reference: u64,
+    /// That of the attribute in that record.
+    pub instance: u16,
 }
 
 pub(super) fn list_entries(mut bytes: &[u8]) -> Result<Vec<ListEntry<'_>>, RecordError> {
@@ -634,6 +650,7 @@ pub(super) fn list_entries(mut bytes: &[u8]) -> Result<Vec<ListEntry<'_>>, Recor
             name,
             start_vcn: u64_at(entry, 0x08)?,
             reference: u64_at(entry, 0x10)?,
+            instance: u16_at(entry, 0x18)?,
         });
     }
     Ok(entries)

@@ -821,6 +821,118 @@ fn extension_record_of_an_earlier_table_is_an_error() {
     assert!(refused(&volume).contains("record 3"));
 }
 
+/// A table whose second half record 3 describes, as `extension` has it, and the
+/// attribute list as `entries` have it.
+fn two_part_volume(
+    base: RecordBuilder,
+    entries: &[[u8; 0x20]],
+    extension: RecordBuilder,
+) -> (Volume, [Run; 2]) {
+    let data = [run(4, 4), run(60, 4)];
+    let mut volume = Volume::new(4, 32);
+    volume.record(
+        &data,
+        0,
+        base.resident(ATTRIBUTE_LIST, "", &entries.concat())
+            .non_resident(DATA, "", extent(0, &data[..1], 8 * CLUSTER))
+            .non_resident(BITMAP, "", extent(0, &[run(1000, 1)], 4)),
+    );
+    volume.record(&data, 3, extension);
+    (volume, data)
+}
+
+fn second_half() -> NonResident {
+    extent(4, &[run(60, 4)], 0)
+}
+
+#[test]
+fn the_instance_of_an_attribute_must_match_the_list() {
+    for (listed, held, found) in [(5, 5, true), (7, 0, false), (0, 7, false)] {
+        let mut entry = list_entry(DATA, 4, 3);
+        put16(&mut entry, 0x18, listed);
+        let extension = RecordBuilder::new()
+            .base(reference(0, 1))
+            .instance(held)
+            .non_resident(DATA, "", second_half());
+        let (volume, data) = two_part_volume(RecordBuilder::new(), &[entry], extension);
+        if found {
+            assert_eq!(volume.load().unwrap().runs, data);
+        } else {
+            assert!(refused(&volume).contains("record 3"), "{listed} {held}");
+        }
+    }
+}
+
+#[test]
+fn two_attributes_for_one_list_entry_are_an_error() {
+    let extension = RecordBuilder::new()
+        .base(reference(0, 1))
+        .non_resident(DATA, "", extent(4, &[run(80, 4)], 0))
+        .non_resident(DATA, "", second_half());
+    let entries = [list_entry(DATA, 4, 3)];
+    let (volume, _) = two_part_volume(RecordBuilder::new(), &entries, extension);
+    assert!(refused(&volume).contains("record 3"));
+}
+
+#[test]
+fn only_a_listed_sequence_of_zero_matches_any_record() {
+    // (listed for record 3, of record 3, in its base reference, of record 0)
+    let cases = [
+        (0, 2, 1, 1, true),
+        (1, 0, 1, 1, false),
+        (2, 1, 1, 1, false),
+        (1, 1, 1, 0, false),
+        (1, 1, 2, 1, false),
+    ];
+    for (listed, own, in_base, of_base, accepted) in cases {
+        let mut entry = list_entry(DATA, 4, 3);
+        put64(&mut entry, 0x10, reference(3, listed));
+        let extension = RecordBuilder::new()
+            .sequence(own)
+            .base(reference(0, in_base))
+            .non_resident(DATA, "", second_half());
+        let base = RecordBuilder::new().sequence(of_base);
+        let (volume, _) = two_part_volume(base, &[entry], extension);
+        assert_eq!(
+            volume.load().is_ok(),
+            accepted,
+            "{listed} {own} {in_base} {of_base}"
+        );
+    }
+}
+
+#[test]
+fn record_zero_listed_with_a_sequence_it_does_not_have_is_an_error() {
+    // `list_entry` gives the sequence 1.
+    let extension = RecordBuilder::new().unused();
+    let entries = [list_entry(DATA, 0, 0)];
+    let (mut volume, data) = two_part_volume(RecordBuilder::new().sequence(0), &entries, extension);
+    volume.geometry.mft_valid_len = 16 * RECORD;
+    assert!(refused(&volume).contains("record 0"), "{data:?}");
+}
+
+#[test]
+fn a_named_attribute_list_is_not_taken_for_the_list() {
+    // The named one, first, would lead to record 4 and its other clusters.
+    let base = RecordBuilder::new().resident(ATTRIBUTE_LIST, "x", &list_entry(DATA, 4, 4));
+    let extension =
+        RecordBuilder::new()
+            .base(reference(0, 1))
+            .non_resident(DATA, "", second_half());
+    let entries = [list_entry(DATA, 4, 3)];
+    let (mut volume, data) = two_part_volume(base, &entries, extension);
+    volume.record(
+        &data,
+        4,
+        RecordBuilder::new().base(reference(0, 1)).non_resident(
+            DATA,
+            "",
+            extent(4, &[run(80, 4)], 0),
+        ),
+    );
+    assert!(refused(&volume).contains("record 0"));
+}
+
 #[test]
 fn a_record_listed_twice_is_read_once() {
     let data = [run(4, 4), run(60, 4)];

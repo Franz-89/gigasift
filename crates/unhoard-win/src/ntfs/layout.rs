@@ -154,7 +154,7 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
     // can only extend: in ascending order, a record out of reach stays so.
     for (number, listed) in listed_records(&list)? {
         if number == 0 {
-            if !same_sequence(listed.sequence, sequence) {
+            if !refers_to(listed.sequence, sequence) {
                 return Err(refused("record 0 is listed with another sequence number"));
             }
             continue;
@@ -178,8 +178,8 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
             .map_err(|error| invalid(number, error))?
             .is_some_and(|record| {
                 record.base_id.is_some_and(|base| {
-                    base & RECORD_NUMBER_MASK == 0 && same_sequence(base >> 48, sequence)
-                }) && same_sequence(listed.sequence, record.file_id >> 48)
+                    base & RECORD_NUMBER_MASK == 0 && refers_to(base >> 48, sequence)
+                }) && refers_to(listed.sequence, record.file_id >> 48)
             });
         if !extends {
             return Err(refused(format!(
@@ -187,24 +187,24 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
             )));
         }
 
-        // Only the parts the list names are taken, each once.
-        let mut data_parts = runs_of(&buf, DATA, number)?;
-        let mut bitmap_parts = runs_of(&buf, BITMAP, number)?;
-        for (kind, start_vcn) in listed.parts {
-            let (held, chain) = if kind == DATA {
-                (&mut data_parts, &mut data)
+        // Only the parts the list names are taken, and each name must fit one.
+        let data_parts = runs_of(&buf, DATA, number)?;
+        let bitmap_parts = runs_of(&buf, BITMAP, number)?;
+        for part in listed.parts {
+            let (held, chain) = if part.kind == DATA {
+                (&data_parts, &mut data)
             } else {
-                (&mut bitmap_parts, &mut bitmap)
+                (&bitmap_parts, &mut bitmap)
             };
-            let at = held
-                .iter()
-                .position(|extent| extent.start_vcn == start_vcn)
-                .ok_or_else(|| {
-                    refused(format!(
-                        "record {number} does not hold what the attribute list says"
-                    ))
-                })?;
-            chain.add(held.swap_remove(at))?;
+            let mut found = held.iter().filter(|extent| {
+                extent.start_vcn == part.start_vcn && extent.instance == part.instance
+            });
+            let (Some(extent), None) = (found.next(), found.next()) else {
+                return Err(refused(format!(
+                    "record {number} does not hold what the attribute list says"
+                )));
+            };
+            chain.add(extent.clone())?;
         }
     }
 
@@ -577,8 +577,14 @@ fn read_attribute_list(
 struct Listed {
     /// 0 stands for any.
     sequence: u64,
-    /// Attribute type and first cluster of each part of `$MFT` the record holds.
-    parts: Vec<(u32, u64)>,
+    /// The parts of `$MFT` the record holds.
+    parts: Vec<ListedPart>,
+}
+
+struct ListedPart {
+    kind: u32,
+    start_vcn: u64,
+    instance: u16,
 }
 
 /// The records of an attribute list by their number, each once however often and
@@ -595,6 +601,7 @@ fn listed_records(list: &[u8]) -> Result<BTreeMap<u64, Listed>, ScanError> {
         name,
         start_vcn,
         reference,
+        instance,
     } in entries
     {
         let number = reference & RECORD_NUMBER_MASK;
@@ -603,21 +610,27 @@ fn listed_records(list: &[u8]) -> Result<BTreeMap<u64, Listed>, ScanError> {
             sequence,
             parts: Vec::new(),
         });
-        if !same_sequence(listed.sequence, sequence) {
+        if listed.sequence != 0 && !(sequence == 0 || sequence == listed.sequence) {
             return Err(refused(format!(
                 "record {number} is listed with two sequence numbers"
             )));
         }
         listed.sequence = listed.sequence.max(sequence);
         if name.is_empty() && (kind == DATA || kind == BITMAP) {
-            listed.parts.push((kind, start_vcn));
+            listed.parts.push(ListedPart {
+                kind,
+                start_vcn,
+                instance,
+            });
         }
     }
     Ok(records)
 }
 
-fn same_sequence(one: u64, other: u64) -> bool {
-    one == 0 || other == 0 || one == other
+/// Whether a reference with sequence number `reference` points to a record that
+/// has `record`: only 0 in the reference stands for any.
+fn refers_to(reference: u64, record: u64) -> bool {
+    reference == 0 || reference == record
 }
 
 fn runs_of(buf: &[u8], kind: u32, number: u64) -> Result<Vec<AttributeExtent>, ScanError> {
