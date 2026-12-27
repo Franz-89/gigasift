@@ -646,7 +646,9 @@ fn a_file_that_nobody_may_open_is_still_told_about() {
     let folder = some_files();
     let disk = Scanned::new(folder.path());
     let path = folder.path().join(r"sub\file");
-    let _alone = OpenOptions::new().read(true).share_mode(0).open(path);
+    let alone = OpenOptions::new().read(true).share_mode(0).open(&path);
+    let _alone = alone.unwrap();
+    assert!(fs::File::open(&path).is_err());
 
     assert_eq!(disk.state(&["sub", "file"]).logical, 5);
     assert_eq!(disk.contents(&["sub"]).unwrap().len(), 3);
