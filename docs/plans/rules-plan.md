@@ -24,6 +24,7 @@ pub struct Facts<'a> {
     pub running: Option<&'a [&'a str]>,    // executable names; None = unknown
     pub ignored: &'a [NodeId],
     pub unreadable: &'a [NodeId],          // folders the scan could not read completely
+    pub whole_volume: bool,                // false: a `.git` above the scanned folder cannot be ruled out
     pub answers: &'a [Answer],
 }
 pub enum PlaceKind { Temp, Downloads, Desktop, Personal, Profile, LocalData, RoamingData, SharedData, Windows, Programs, OtherProfile, Synced, RecycleBin }
@@ -36,7 +37,7 @@ pub struct Suggestion {
     pub rule: RuleId, pub level: Level /* Safe | Review | Info */, pub action: Action /* Delete | Zip | EmptyRecycleBin | Choose | Explain */,
     pub nodes: Vec<NodeId>, pub bytes: u64, pub evidence: Evidence, pub synced: bool,
 }
-pub fn regenerable_folders(tree: &Tree) -> Vec<NodeId>   // also useful to exclude them from the duplicate search
+pub fn project_internals(tree: &Tree) -> Vec<NodeId>   // regenerable folders and `.git`, to exclude them from the duplicate search
 ```
 
 ## Decisioni
@@ -75,10 +76,10 @@ pub fn regenerable_folders(tree: &Tree) -> Vec<NodeId>   // also useful to exclu
 
 ### Task 2.1: file rigenerabili
 
-- [ ] Riconosciuti dal file di progetto accanto: Rust, Node, .NET, Java, Python
-- [ ] Sicuri solo con progetto fermo da 30 giorni, file di lock e non versionati
-- [ ] Versionamento: nessuna cartella `.git` sopra vale "no"; altrimenti si chiede
-- [ ] Cache dei gestori di pacchetti, solo parti riscaricabili
+- [x] Riconosciuti dal file di progetto accanto: Rust, Node, .NET, Java, Python
+- [x] Sicuri solo con progetto fermo da 30 giorni, file di lock accanto e non versionati; `bin` di .NET, Maven e `.tox` sempre da valutare
+- [x] Versionamento: nessuna cartella `.git` sopra vale "no" solo se è stato scansionato l'intero volume; altrimenti si chiede. Un repository dentro la cartella la esclude sempre
+- [x] Cache dei gestori di pacchetti, solo parti riscaricabili
 
 ### Task 2.2: cartelle ferme e consegna
 

@@ -3,6 +3,7 @@
 mod common;
 
 use common::{DAY, Fixture, NOW, Scene};
+use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 use unhoard_core::tree::NodeId;
 use unhoard_rules::{Answer, Place, PlaceKind, Question, RuleId};
@@ -354,4 +355,108 @@ fn the_same_input_gives_the_same_order() {
     assert_eq!(first, scene.suggest());
     let paths: Vec<_> = first.suggestions.iter().map(|s| scene.paths(s)).collect();
     assert_eq!(paths, [vec!["Temp/b", "Temp/a"], vec!["Temp/z"]]);
+}
+
+/// What a scene suggests, free of node ids and of their order.
+fn described(scene: &Scene) -> Vec<String> {
+    let mut found: Vec<String> = scene
+        .suggest()
+        .suggestions
+        .iter()
+        .map(|s| {
+            let mut paths = scene.paths(s);
+            paths.sort();
+            format!(
+                "{:?} {:?} {paths:?} {} {:?}",
+                s.rule, s.level, s.bytes, s.evidence
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_changed_tree_suggests_what_one_built_afresh_does() {
+    let kept = [
+        ("Temp/a", 10),
+        ("proj/package.json", 10),
+        ("proj/node_modules/f", 20),
+        ("Downloads/old.zip", 100 << 20),
+        ("free.mkv", 2 << 30),
+        ("swapfile.sys", 10),
+    ];
+    let gone = ["Temp/gone/x", "Temp/gone/y", "Temp/gone", "big.mkv"];
+    let build = |files: &[(&str, u64)]| {
+        let mut fixture = Fixture::new();
+        fixture.dir("Temp").dir("Downloads");
+        for &(path, size) in files {
+            fixture.file(path, size, 400);
+        }
+        fixture.build()
+    };
+    let places = |scene: &mut Scene| {
+        scene
+            .place("Temp", PlaceKind::Temp)
+            .place("Downloads", PlaceKind::Downloads)
+            .unused("Temp/a");
+    };
+
+    let mut before = kept.to_vec();
+    before.extend([("Temp/gone/x", 1), ("Temp/gone/y", 1), ("big.mkv", 3 << 30)]);
+    let mut changed = build(&before);
+    let removed: Vec<NodeId> = gone.iter().map(|path| changed.node(path)).collect();
+    let mut changes: Vec<Change> = gone
+        .iter()
+        .map(|path| Change::Remove {
+            file_id: changed.file_id(path),
+        })
+        .collect();
+    changes.push(Change::Set(OwnedRecord {
+        file_id: 1000,
+        links: vec![OwnedLink {
+            parent_id: changed.file_id("Temp"),
+            name: b"new".to_vec(),
+        }],
+        logical: 5,
+        allocated: 5,
+        modified: NOW - 400 * DAY,
+        flags: Flags::default(),
+    }));
+    changed.apply(&changes);
+
+    let mut after = kept.to_vec();
+    after.push(("Temp/new", 5));
+    let mut fresh = build(&after);
+    for scene in [&mut changed, &mut fresh] {
+        places(scene);
+        scene.unused("Temp/new");
+    }
+    assert!(changed.tree.id_limit() > changed.tree.len());
+    assert_eq!(described(&changed), described(&fresh));
+    assert_eq!(described(&fresh).len(), 4);
+
+    let dead: Vec<NodeId> = removed
+        .into_iter()
+        .filter(|&n| !changed.tree.contains(n))
+        .collect();
+    assert!(!dead.is_empty());
+    for node in dead {
+        for kind in [PlaceKind::Temp, PlaceKind::Windows] {
+            changed.places.push(Place { node, kind });
+        }
+        changed.ignored.push(node);
+        changed.unreadable.push(node);
+        changed.answers.push(Answer::InUse(node, true));
+        changed.answers.push(Answer::Versioned(node, true));
+    }
+    // A Windows place that is gone must not pass for Windows being installed.
+    assert_eq!(described(&changed), described(&fresh));
+    assert!(
+        changed
+            .suggest()
+            .suggestions
+            .iter()
+            .all(|s| s.rule != RuleId::VirtualMemory)
+    );
 }

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use unhoard_core::change::Change;
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 use unhoard_rules::{Answer, Facts, Outcome, Place, PlaceKind, RuleId, Suggestion, Thresholds};
@@ -104,6 +105,7 @@ impl Fixture {
             answers: Vec::new(),
             unreadable: Vec::new(),
             cloud_drive: false,
+            whole_volume: true,
         }
     }
 }
@@ -117,11 +119,35 @@ pub struct Scene {
     pub answers: Vec<Answer>,
     pub unreadable: Vec<NodeId>,
     pub cloud_drive: bool,
+    pub whole_volume: bool,
 }
 
 impl Scene {
     pub fn node(&self, path: &str) -> NodeId {
         self.entries[path].0
+    }
+
+    pub fn file_id(&self, path: &str) -> u64 {
+        self.entries[path].1
+    }
+
+    /// Changes the tree as the disk did and finds the paths again.
+    pub fn apply(&mut self, changes: &[Change]) {
+        self.tree.apply(changes);
+        self.entries.clear();
+        let mut stack = vec![(self.tree.root(), String::new())];
+        while let Some((folder, path)) = stack.pop() {
+            for child in self.tree.children(folder) {
+                let name = String::from_utf8_lossy(self.tree.name(child));
+                let below = match path.as_str() {
+                    "" => name.into_owned(),
+                    _ => format!("{path}/{name}"),
+                };
+                self.entries
+                    .insert(below.clone(), (child, self.tree.file_id(child)));
+                stack.push((child, below));
+            }
+        }
     }
 
     pub fn place(&mut self, path: &str, kind: PlaceKind) -> &mut Self {
@@ -143,6 +169,7 @@ impl Scene {
                 now: NOW,
                 thresholds: Thresholds::default(),
                 cloud_drive: self.cloud_drive,
+                whole_volume: self.whole_volume,
                 places: &self.places,
                 running: self.running.as_deref(),
                 ignored: &self.ignored,

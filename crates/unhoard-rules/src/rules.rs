@@ -13,7 +13,7 @@ use crate::types::PlaceKind::{
     self, LocalData, Profile, Programs, RoamingData, SharedData, Temp, Windows,
 };
 use crate::types::{Action, Level, RuleId, Thresholds};
-use crate::{system, user};
+use crate::{projects, system, user};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Entry {
@@ -121,6 +121,16 @@ macro_rules! wer {
             r"Microsoft\Windows\WER\ReportArchive|ReportQueue\AppCrash_*|AppHang_*|Critical_*|Kernel_*|NonCritical_*",
         ]
     };
+}
+
+/// What a package manager downloads again. No process is checked: they are
+/// command-line tools, and one caught running only has to be run again.
+const fn packages(app: &'static str, place: PlaceKind, paths: &'static [&'static str]) -> Entry {
+    Entry::Paths(Row {
+        level: Level::Review,
+        app: Some(app),
+        ..row(RuleId::PackageCache, place, paths)
+    })
 }
 
 pub(crate) const TABLE: &[Entry] = &[
@@ -305,10 +315,28 @@ pub(crate) const TABLE: &[Entry] = &[
         Programs,
         &[r"Steam\steamapps\shadercache"],
     ),
+    packages("npm", LocalData, &[r"npm-cache\_cacache"]),
+    packages("Yarn", LocalData, &[r"Yarn\Cache"]),
+    packages("pip", LocalData, &[r"pip\Cache"]),
+    packages(
+        "Cargo",
+        Profile,
+        &[r".cargo\registry\cache", r".cargo\registry\src"],
+    ),
+    packages("NuGet", Profile, &[r".nuget\packages"]),
+    packages("NuGet", LocalData, &[r"NuGet\v3-cache"]),
+    // Only the downloaded files: the rest of the caches is built here.
+    packages("Gradle", Profile, &[r".gradle\caches\modules-*\files-*"]),
+    packages("Go", Profile, &[r"go\pkg\mod\cache\download"]),
+    packages("Composer", LocalData, &[r"Composer\files|repo"]),
+    // Not Maven's repository: it also holds what was built on this computer.
+    // Nor uv's cache: environments link to its files.
     Entry::Custom(user::installers),
     Entry::Custom(user::old_downloads),
     Entry::Custom(user::phone_backups),
     Entry::Custom(user::recycle_bin),
+    // After the downloads: an old one is better removed whole.
+    Entry::Custom(projects::regenerable),
     // Last: it takes whatever no other rule has a better word for.
     Entry::Custom(user::large_files),
 ];

@@ -29,11 +29,20 @@ pub(crate) const OTHER_ROLE: u16 = 1 << 7;
 pub(crate) const IN_USE: u16 = 1 << 8;
 /// The node is a Profile place.
 const PROFILE: u16 = 1 << 9;
-/// Inherited: the node is or is below something hidden, a program or the
-/// private folders of a profile, where no file is the user's to sort out.
-pub(crate) const NOT_OWN: u16 = 1 << 10;
+/// Inherited: the node is or is below something hidden.
+const HIDDEN: u16 = 1 << 10;
 /// The node is or holds a folder not read completely.
 pub(crate) const UNREAD: u16 = 1 << 11;
+/// Inherited, like the two below: the node is or is below a system entry,
+pub(crate) const SYSTEM: u16 = 1 << 12;
+/// a hidden or application folder of a profile,
+pub(crate) const PRIVATE: u16 = 1 << 13;
+/// or an installed program.
+pub(crate) const PROGRAM: u16 = 1 << 14;
+/// The node is or holds a `.git` entry.
+pub(crate) const GIT: u16 = 1 << 15;
+/// Where no file is the user's to sort out.
+pub(crate) const NOT_OWN: u16 = HIDDEN | SYSTEM | PRIVATE | PROGRAM;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Mark {
@@ -68,17 +77,17 @@ pub(crate) fn is_protected(kind: PlaceKind) -> bool {
 
 /// One mark for each node of the tree.
 pub(crate) fn marks(tree: &Tree, facts: &Facts<'_>) -> Vec<Mark> {
-    let mut marks = vec![Mark::default(); tree.len()];
+    let mut marks = vec![Mark::default(); tree.id_limit()];
     apply_places(tree, facts, &mut marks);
     for &id in facts.ignored {
-        set(&mut marks, id, IGNORED | BARRIER);
+        set(tree, &mut marks, id, IGNORED | BARRIER);
     }
     for &id in facts.unreadable {
-        set(&mut marks, id, UNKNOWN_AGE | UNREAD);
+        set(tree, &mut marks, id, UNKNOWN_AGE | UNREAD);
     }
-    for &Answer::InUse(id, used) in facts.answers {
-        if used {
-            set(&mut marks, id, IN_USE);
+    for &answer in facts.answers {
+        if let Answer::InUse(id, true) = answer {
+            set(tree, &mut marks, id, IN_USE);
         }
     }
     let order = walk_down(tree, &mut marks);
@@ -86,10 +95,10 @@ pub(crate) fn marks(tree: &Tree, facts: &Facts<'_>) -> Vec<Mark> {
     marks
 }
 
-/// The caller's nodes may not belong to this tree.
-fn set(marks: &mut [Mark], id: NodeId, bits: u16) {
-    if let Some(mark) = marks.get_mut(id.0 as usize) {
-        mark.bits |= bits;
+/// The caller's ids may name no node of this tree.
+fn set(tree: &Tree, marks: &mut [Mark], id: NodeId, bits: u16) {
+    if tree.contains(id) {
+        marks[id.0 as usize].bits |= bits;
     }
 }
 
@@ -100,12 +109,10 @@ fn apply_places(tree: &Tree, facts: &Facts<'_>, marks: &mut [Mark]) {
         (other, is_protected(kind), kind != PlaceKind::Temp)
     };
     for place in facts.places {
-        let Some(mark) = marks.get_mut(place.node.0 as usize) else {
-            continue;
-        };
-        if tree.flags(place.node).contains(Flags::LINK) {
+        if !tree.contains(place.node) || tree.flags(place.node).contains(Flags::LINK) {
             continue;
         }
+        let mark = &mut marks[place.node.0 as usize];
         mark.bits |= PLACE;
         // Synced says nothing about what the folder is for.
         if place.kind == PlaceKind::Synced {
@@ -137,9 +144,7 @@ fn walk_down(tree: &Tree, marks: &mut [Mark]) -> Vec<NodeId> {
         if let Some(parent) = tree.parent(id) {
             let above = marks[parent.0 as usize];
             mark.bits |= above.bits & (IGNORED | UNPLACED | SYNCED | NOT_OWN);
-            if is_set_apart(tree, id, mark.bits, above.bits, marks) {
-                mark.bits |= NOT_OWN;
-            }
+            mark.bits |= set_apart(tree, id, mark.bits, above.bits, marks);
             if above.zone == Some(PlaceKind::OtherProfile) || mark.zone.is_none() {
                 mark.zone = above.zone;
             }
@@ -154,18 +159,27 @@ fn walk_down(tree: &Tree, marks: &mut [Mark]) -> Vec<NodeId> {
     order
 }
 
-/// Whether the node, not the root, starts something that is not the user's.
-fn is_set_apart(tree: &Tree, id: NodeId, bits: u16, above: u16, marks: &[Mark]) -> bool {
+/// What the node, not the root, starts that is not the user's.
+fn set_apart(tree: &Tree, id: NodeId, bits: u16, above: u16, marks: &[Mark]) -> u16 {
     let flags = tree.flags(id);
-    if flags.contains(Flags::HIDDEN) || flags.contains(Flags::SYSTEM) {
-        return true;
+    let mut apart = 0;
+    if flags.contains(Flags::HIDDEN) {
+        apart |= HIDDEN;
+    }
+    if flags.contains(Flags::SYSTEM) {
+        apart |= SYSTEM;
     }
     if !flags.contains(Flags::DIRECTORY) {
-        return false;
+        return apart;
     }
-    let private = above & PROFILE != 0 && matches(".*|AppData", tree.name(id));
+    if above & PROFILE != 0 && matches(".*|AppData", tree.name(id)) {
+        apart |= PRIVATE;
+    }
     // A folder with a role, like Downloads, may hold a lone installer.
-    private || (bits & PLACE == 0 && holds_program(tree, id, marks))
+    if bits & PLACE == 0 && holds_program(tree, id, marks) {
+        apart |= PROGRAM;
+    }
+    apart
 }
 
 /// Programs lie in the folder itself, or in a folder for binaries up to two
@@ -196,6 +210,9 @@ fn walk_up(tree: &Tree, order: &[NodeId], marks: &mut [Mark]) {
         let own = tree.own(id);
         let mark = &mut marks[id.0 as usize];
         mark.count = mark.count.saturating_add(1);
+        if tree.name(id).eq_ignore_ascii_case(b".git") {
+            mark.bits |= GIT;
+        }
         if flags.contains(Flags::CLOUD) {
             mark.bits |= CLOUD;
         }
@@ -209,17 +226,23 @@ fn walk_up(tree: &Tree, order: &[NodeId], marks: &mut [Mark]) {
         if let Some(parent) = tree.parent(id) {
             let above = &mut marks[parent.0 as usize];
             above.count = above.count.saturating_add(below.count);
-            let up = SYNCED | BARRIER | CLOUD | UNKNOWN_AGE | OTHER_ROLE | IN_USE | UNREAD;
+            let up = SYNCED | BARRIER | CLOUD | UNKNOWN_AGE | OTHER_ROLE | IN_USE | UNREAD | GIT;
             above.bits |= below.bits & up;
             above.shared = above.shared.saturating_add(below.shared);
         }
     }
 }
 
+/// Every node, in the order of the ids.
+pub(crate) fn nodes(tree: &Tree) -> impl Iterator<Item = NodeId> + '_ {
+    (0..tree.id_limit() as u32)
+        .map(NodeId)
+        .filter(|&id| tree.contains(id))
+}
+
 /// Sorted file ids.
 fn files_with_other_names(tree: &Tree) -> Vec<u64> {
-    let mut ids: Vec<u64> = (0..tree.len() as u32)
-        .map(NodeId)
+    let mut ids: Vec<u64> = nodes(tree)
         .filter(|&id| tree.flags(id).contains(Flags::EXTRA_NAME))
         .map(|id| tree.file_id(id))
         .collect();
