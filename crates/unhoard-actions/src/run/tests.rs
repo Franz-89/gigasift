@@ -11,17 +11,17 @@ use crate::guard::Guard;
 use crate::plan::{Choice, Request};
 use crate::platform::Entry;
 use crate::testing::Dice;
-use crate::testing::sim::{Binned, Disk, Op, Sim};
+use crate::testing::sim::{BinEntry, Disk, Op, Sim};
 
 /// A ledger in memory, writing in the log of the disk too.
 #[derive(Default)]
-struct Memory {
-    intents: Vec<(String, Action, u64)>,
-    endings: Vec<(u64, Ending)>,
+pub(crate) struct Memory {
+    pub(crate) intents: Vec<(String, Action, u64)>,
+    pub(crate) endings: Vec<(u64, Ending)>,
     /// The call, intents and endings counted together, from which it fails.
-    broken_from: Option<usize>,
-    calls: usize,
-    log: Rc<RefCell<Vec<String>>>,
+    pub(crate) broken_from: Option<usize>,
+    pub(crate) calls: usize,
+    pub(crate) log: Rc<RefCell<Vec<String>>>,
 }
 
 impl Memory {
@@ -51,16 +51,16 @@ impl Ledger for Memory {
 }
 
 /// A path as the outcome gives it.
-fn path(path: &str) -> Vec<Vec<u8>> {
+pub(crate) fn path(path: &str) -> Vec<Vec<u8>> {
     let names = std::iter::once("root").chain(path.split('/'));
     names.map(|name| name.as_bytes().to_vec()).collect()
 }
 
-const BIN: Choice = Choice::Recycle;
-const ZIP: Choice = Choice::Zip { archive: 1 };
+pub(crate) const BIN: Choice = Choice::Recycle;
+pub(crate) const ZIP: Choice = Choice::Zip { archive: 1 };
 
 /// The node at a path, the root left out.
-fn node(tree: &Tree, path: &str) -> NodeId {
+pub(crate) fn node(tree: &Tree, path: &str) -> NodeId {
     path.split('/').fold(tree.root(), |at, name| {
         let mut children = tree.children(at);
         let found = children.find(|&child| tree.name(child) == name.as_bytes());
@@ -68,7 +68,7 @@ fn node(tree: &Tree, path: &str) -> NodeId {
     })
 }
 
-fn requests(tree: &Tree, chosen: &[(&str, Choice)]) -> Vec<Request> {
+pub(crate) fn requests(tree: &Tree, chosen: &[(&str, Choice)]) -> Vec<Request> {
     let request = |&(path, choice)| Request {
         node: node(tree, path),
         choice,
@@ -76,7 +76,7 @@ fn requests(tree: &Tree, chosen: &[(&str, Choice)]) -> Vec<Request> {
     chosen.iter().map(request).collect()
 }
 
-fn no_check(_: &Item) -> Result<Prepared, Box<dyn Error + Send + Sync>> {
+pub(crate) fn no_check(_: &Item) -> Result<Prepared, Box<dyn Error + Send + Sync>> {
     Ok(Prepared::default())
 }
 
@@ -114,9 +114,11 @@ fn binned(sim: &Sim<'_>) -> Vec<String> {
 
 /// One letter for each result: in the Bin, set aside, skipped, failed, not
 /// reached.
-fn letters(outcome: &Outcome<u64>) -> String {
-    let letter = |done: &Done<u64>| match done.status {
-        Status::InBin(_) => 'B',
+pub(crate) fn letters(outcome: &Outcome<u64>) -> String {
+    let letter = |done: &Done| match done.status {
+        Status::InBin => 'B',
+        Status::Deleted => 'D',
+        Status::Partial { .. } => 'P',
         Status::SetAside(_) => 'A',
         Status::Skipped(_) => 'S',
         Status::Failed(_) => 'F',
@@ -125,7 +127,7 @@ fn letters(outcome: &Outcome<u64>) -> String {
     outcome.results.iter().map(letter).collect()
 }
 
-fn skip(done: &Done<u64>) -> &Skip {
+fn skip(done: &Done) -> &Skip {
     match &done.status {
         Status::Skipped(skip) => skip,
         other => panic!("not skipped: {other:?}"),
@@ -134,7 +136,7 @@ fn skip(done: &Done<u64>) -> &Skip {
 
 /// Every node with all the tree says of it, by path. Ids the scan made up are
 /// left out.
-fn describe(tree: &Tree) -> Vec<String> {
+pub(crate) fn describe(tree: &Tree) -> Vec<String> {
     let mut lines = Vec::new();
     let mut to_visit = vec![(tree.root(), Vec::new())];
     while let Some((node, path)) = to_visit.pop() {
@@ -161,7 +163,7 @@ fn assert_like_a_new_scan(sim: &Sim<'_>, mut tree: Tree, outcome: &Outcome<u64>)
     assert_eq!(describe(&tree), describe(&sim.scan()));
 }
 
-fn small<'a>() -> Sim<'a> {
+pub(crate) fn small<'a>() -> Sim<'a> {
     Sim::new(|disk| {
         disk.dir("work");
         disk.dir("work/old");
@@ -197,9 +199,7 @@ fn what_is_chosen_goes_to_the_bin_and_the_tree_then_matches_a_new_scan() {
         ledger.endings[..],
         [(0, Ending::InBin), (1, Ending::InBin)]
     ));
-    let Status::InBin(first) = &outcome.results[0].status else {
-        panic!();
-    };
+    let first = &outcome.bin.items()[0];
     assert_eq!(first.path(), [&b"root"[..], b"work", b"old"]);
     assert_eq!(first.receipt(), Some(&0));
     assert_like_a_new_scan(&sim, tree, &outcome);
@@ -213,10 +213,8 @@ fn an_item_without_a_receipt_is_still_in_the_bin() {
 
     let outcome = go(&sim, &tree, &[("keep", BIN)]);
 
-    let Status::InBin(item) = &outcome.results[0].status else {
-        panic!();
-    };
-    assert_eq!(item.receipt(), None);
+    assert_eq!(letters(&outcome), "B");
+    assert_eq!(outcome.bin.items()[0].receipt(), None);
 }
 
 #[test]
@@ -526,9 +524,7 @@ fn what_the_bin_does_not_take_is_set_aside_and_the_others_go() {
 
         let outcome = go(&sim, &tree, &[("work/old", BIN), ("keep", BIN)]);
 
-        let Status::SetAside(aside) = &outcome.results[0].status else {
-            panic!("{why:?}");
-        };
+        let aside = &outcome.set_aside[0];
         assert_eq!(aside.why(), why);
         assert_eq!(aside.path(), [&b"root"[..], b"work", b"old"]);
         assert!(sim.disk.borrow().exists("work/old/deep/b"));
@@ -556,7 +552,7 @@ fn what_was_in_the_bin_before_is_not_touched() {
     let sim = small();
     sim.change(|disk| {
         let inode = disk.inode(Kind::File, 30);
-        disk.bin.push(Binned {
+        disk.bin.push(BinEntry {
             receipt: 77,
             path: "keep".to_owned(),
             inode,
@@ -637,7 +633,7 @@ fn a_check_of_the_caller_that_fails_skips_the_item() {
     let tree = sim.scan();
     let mut before = |item: &Item| match item.action {
         Action::Zip { .. } => Err("not as archived".into()),
-        Action::Recycle => Ok(Prepared::default()),
+        _ => Ok(Prepared::default()),
     };
     let mut ledger = Memory::default();
     let progress = Progress::default();
@@ -885,7 +881,7 @@ fn a_further_name_is_checked_against_the_size_of_the_file() {
 }
 
 /// Path, kind, size, date and inode of all the disk has.
-fn snapshot(disk: &Disk) -> HashMap<String, (Kind, u64, i64, usize)> {
+pub(crate) fn snapshot(disk: &Disk) -> HashMap<String, (Kind, u64, i64, usize)> {
     let mut entries = HashMap::new();
     let mut paths = vec![String::new()];
     disk.below(0, |folder, name, inode| {
@@ -901,11 +897,11 @@ fn snapshot(disk: &Disk) -> HashMap<String, (Kind, u64, i64, usize)> {
     entries
 }
 
-fn pick(dice: &mut Dice, paths: &[String]) -> String {
+pub(crate) fn pick(dice: &mut Dice, paths: &[String]) -> String {
     paths[dice.below(paths.len() as u32) as usize].clone()
 }
 
-fn paths(disk: &Disk) -> Vec<String> {
+pub(crate) fn paths(disk: &Disk) -> Vec<String> {
     let mut paths: Vec<String> = snapshot(disk).into_keys().collect();
     paths.sort();
     paths
@@ -920,7 +916,7 @@ fn folder_paths(disk: &Disk) -> Vec<String> {
     folders
 }
 
-fn random_disk(dice: &mut Dice, disk: &mut Disk) {
+pub(crate) fn random_disk(dice: &mut Dice, disk: &mut Disk) {
     for number in 0..3 + dice.below(30) {
         let path = format!("{}n{number}", pick(dice, &folder_paths(disk)));
         match dice.below(10) {
@@ -942,7 +938,7 @@ fn random_disk(dice: &mut Dice, disk: &mut Disk) {
 }
 
 /// One change someone else could make.
-fn random_change(seed: u64, disk: &mut Disk) {
+pub(crate) fn random_change(seed: u64, disk: &mut Disk) {
     let dice = &mut Dice(seed);
     let all = paths(disk);
     if all.is_empty() {
@@ -994,7 +990,7 @@ fn whatever_happens_only_what_was_planned_and_scanned_goes_to_the_bin() {
             let op = ops[dice.below(5) as usize];
             sim.fail(op, dice.below(5) as usize, Failure::Denied);
         }
-        let old = Binned {
+        let old = BinEntry {
             receipt: 0,
             path: "old".to_owned(),
             inode: sim.disk.borrow_mut().inode(Kind::File, 0),
@@ -1050,7 +1046,7 @@ fn whatever_happens_only_what_was_planned_and_scanned_goes_to_the_bin() {
             .items()
             .iter()
             .zip(&outcome.results)
-            .filter(|(_, done)| matches!(done.status, Status::InBin(_)))
+            .filter(|(_, done)| matches!(done.status, Status::InBin))
             .map(|(item, _)| path_of(item))
             .collect();
         let mut moved: Vec<String> = disk.bin[1..].iter().map(|b| b.path.clone()).collect();
@@ -1106,7 +1102,7 @@ fn an_entry_naming_what_is_not_a_listed_folder_is_not_approved() {
 
 /// Large runs: each must take seconds, so nothing may grow with the square of
 /// the number of entries, nor recurse over their depth.
-fn large(build: impl FnOnce(&mut Disk)) -> Sim<'static> {
+pub(crate) fn large(build: impl FnOnce(&mut Disk)) -> Sim<'static> {
     let mut sim = Sim::new(build);
     sim.quiet = true;
     sim
@@ -1312,9 +1308,7 @@ fn what_came_down_from_the_cloud_is_no_change_and_the_bin_hears_of_what_did_not(
 
     // The simulated Bin takes nothing it would have to download.
     assert_eq!(letters(&outcome), "BA");
-    let Status::SetAside(aside) = &outcome.results[1].status else {
-        panic!();
-    };
+    let aside = &outcome.set_aside[0];
     assert_eq!(aside.why(), NoBin::CloudOnly);
     let asked = sim.asked.borrow();
     assert_eq!((asked[0].cloud, asked[1].cloud), (false, true));

@@ -635,8 +635,8 @@ impl Naive<'_> {
             return Some(None);
         }
         let largest = actions.into_iter().max_by_key(|action| match action {
-            Action::Recycle => 0,
             Action::Zip { archive } => *archive,
+            _ => 0,
         });
         largest.map(Some)
     }
@@ -824,7 +824,7 @@ impl Naive<'_> {
             .iter()
             .map(|item| match item.action {
                 Action::Zip { archive } => archive,
-                Action::Recycle => 0,
+                _ => 0,
             })
             .sum();
         assert_eq!(plan.space(), gross.saturating_sub(archives));

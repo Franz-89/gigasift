@@ -138,6 +138,7 @@ pub fn run<P: Platform>(plan: &Plan<'_>, platform: &P, before: &mut Before<'_>, 
 - Contenuto: ogni voce si riconosce dal percorso relativo, con un'impronta a 64 bit dalla chiave casuale per ogni esecuzione.
 - L'annullamento vale tra un elemento e l'altro e durante il controllo del contenuto, mai durante un'azione.
 - Registro: se l'intenzione non si scrive l'elemento non si tocca e l'operazione si ferma; se non si scrive l'esito l'operazione si ferma dopo quell'elemento e lo dice.
+- Lo stato di un elemento non porta dati: ciò che è nel Cestino è in `Outcome::bin` (`Binned`, che si consegna intero a `free_now` e non prende in prestito l'albero), ciò che è stato messo da parte in `Outcome::set_aside`.
 - L'esito tiene separati spazio nel Cestino e byte scritti negli archivi, e contiene le `Change` per l'albero e i nodi da rileggere, quando non si sa che cosa è rimasto.
 - Chiamate sullo stesso `Held`: `open`, `state`, per le cartelle un `contents` completo, `bin_accepts`, `recycle`; il `Held` può essere lasciato in qualsiasi punto.
 - `open` vuole ogni componente sotto la radice uguale al nome sul disco, maiuscole comprese, e la radice deve essere ancora quella scansionata. `state` legge dall'elemento aperto; `contents` può usare gli elenchi delle cartelle, che per file con più nomi o aperti in scrittura possono essere in ritardo.
@@ -149,11 +150,11 @@ pub fn run<P: Platform>(plan: &Plan<'_>, platform: &P, before: &mut Before<'_>, 
 - Ogni elemento raggiunto va nel registro, anche `NotCleared`.
 - `rescan` contiene percorsi (`Tree::apply` non conserva i nodi): si rilegge ciò che c'è lì, o la cartella più vicina che esiste ancora se non c'è nulla, e la cartella di uno zip con `written` diverso da zero. `in_bin` è una stima dalla scansione.
 
-- [ ] Disco simulato condiviso dai test, con Cestino, elementi scambiati, errori e chiamate annotate
-- [ ] `run`: elemento cambiato, sostituito, sparito, diventato collegamento; contenuto nuovo, cambiato, sparito; identificativi inventati; file in uso; Cestino disattivato, elemento troppo grande, Cestino pieno, percorso troppo lungo; `before` che fallisce; zip con elementi da togliere prima; annullamento ed errore a metà; registro non scrivibile all'inizio e a metà
-- [ ] Modifiche per l'albero: l'albero aggiornato è uguale a una scansione nuova, anche con file a più nomi
-- [ ] Un milione di elementi e una cartella con un milione di voci: tempo lineare
-- [ ] Revisione, CI verde, merge
+- [x] Disco simulato condiviso dai test, con Cestino, elementi scambiati, errori e chiamate annotate
+- [x] `run`: elemento cambiato, sostituito, sparito, diventato collegamento; contenuto nuovo, cambiato, sparito; identificativi inventati; file in uso; Cestino disattivato, elemento troppo grande, Cestino pieno, percorso troppo lungo; `before` che fallisce; zip con elementi da togliere prima; annullamento ed errore a metà; registro non scrivibile all'inizio e a metà
+- [x] Modifiche per l'albero: l'albero aggiornato è uguale a una scansione nuova, anche con file a più nomi
+- [x] Un milione di elementi e una cartella con un milione di voci: tempo lineare
+- [x] Revisione, CI verde, merge
 
 ## Passo C2. Eliminazione definitiva (`actions-final`)
 
@@ -163,15 +164,30 @@ fn open_recycled(&self, receipt: &Self::Receipt) -> Result<Self::Held, Failure>;
 fn delete(&self, held: Self::Held, approve: &mut dyn FnMut(&Entry<'_>) -> bool) -> Result<Deletion, Failure>;
 pub enum Deletion { Whole, Partial { left: u64 } }
 
-pub struct Irrevocable(());   // Irrevocable::confirmed_by_user(), consumed by each use
-pub fn review_set_aside<'t>(guard: &Guard<'t>, items: &[SetAside]) -> FinalPlan<'t>;
-pub fn delete_for_good<P: Platform>(plan: FinalPlan<'_>, consent: Irrevocable, ...) -> Outcome<P::Receipt>;
-pub fn free_now<P: Platform>(bin: InBin<P::Receipt>, consent: Irrevocable, ...) -> Freed<P::Receipt>;
+pub struct Irrevocable { .. }   // Irrevocable::confirmed_by_user(), consumed by each use
+pub fn review_set_aside<'t, P: Platform>(guard: &Guard<'t>, items: &[SetAside], platform: &P) -> FinalPlan<'t>;
+pub fn delete_for_good<P: Platform>(plan: FinalPlan<'_>, consent: Irrevocable, platform, before, ledger, progress) -> Outcome<P::Receipt>;
+pub type Check<'a, R> = dyn FnMut(&InBin<R>) -> Result<(), Box<dyn Error + Send + Sync>> + 'a;
+pub fn free_now<P: Platform>(bin: Binned<P::Receipt>, consent: Irrevocable, platform, check, ledger, progress) -> Freed<P::Receipt>;
 ```
 
 - `review_set_aside` ritrova gli elementi nell'albero aggiornato per percorso e identità, li ricontrolla con le protezioni e dà i numeri di adesso: l'utente conferma quelli.
+- Una cartella deve contenere ciò che conteneva sul disco all'ultimo controllo (percorsi, tipi, dimensione e data dei file, identificativi duraturi); altrimenti è `Loss::Changed` e si seleziona di nuovo. Se l'albero ha ancora ciò che allora era già sparito, va prima aggiornato. Per questo una cartella messa da parte con meno voci di quelle dell'albero è anche in `Outcome::rescan`.
+- Un elemento messo da parte per `NoBin::CloudOnly` ha l'avviso `CloudPlaceholder` sull'elemento che lo copre.
+- Nel registro `free_now` usa `Action::DeleteFromBin` (il percorso è quello di prima del Cestino).
 - Prima il controllo completo, poi `delete`, che chiede l'approvazione di ogni voce appena prima di eliminarla: una cartella prima del suo contenuto. Ciò che non è approvato resta, con le cartelle che lo contengono.
+- `FinalPlan` mostra elementi (azione `DeleteForGood`, che nessuna richiesta può chiedere), rifiutati, inclusi, spazio e, a parte, quelli non più trovati o cambiati.
+- Il file o collegamento scelto non passa da `approve`: da `state` in poi la piattaforma deve impedire che venga scritto, o rifiutare l'eliminazione.
+- La numerazione delle cartelle in `delete` conta le chiamate ad `approve`, anche quelle rifiutate.
+- L'annullamento non interrompe l'eliminazione di un elemento già iniziata.
+- `delete`: la sola lettura non la ferma (si toglie sulla voce aperta, subito prima); un file cambiato dopo `state` dà `Failure::Other`; una voce di stato illeggibile non passa da `approve` e conta in `left`.
+- Nel Cestino la scheda accanto al contenuto (posizione originale) va per ultima, solo se il contenuto è sparito del tutto. Un Cestino o un volume irraggiungibile non è `Missing`.
+- Lo spazio stimato è troppo alto se un altro nome di un file è fuori dalla cartella scansionata o già nel Cestino.
+- `before` di `delete_for_good` ricontrolla la copia da tenere di un duplicato; i nodi degli elementi sono quelli dell'albero del `FinalPlan`.
+- Un'eliminazione a metà (`Partial`) non conta come spazio liberato; dopo, nel Cestino, l'elemento non è più quello spostato e `free_now` non lo tocca.
 - Dell'elemento nel Cestino resta il riassunto del contenuto preso subito prima dello spostamento. `free_now` lo ricalcola nel Cestino e salta l'elemento se è diverso o se il Cestino non lo riconosce con certezza.
+- Il riassunto non guarda dimensioni e date di cartelle e collegamenti, che cambiano da sole (vale anche per l'elemento stesso); si accorge invece di ciò che è diventato solo cloud.
+- Un elemento eliminato a metà resta nel Cestino: si toglie solo svuotandolo.
 - Durante l'eliminazione definitiva lo stato di ogni voce si legge dalla voce aperta, mai dall'elenco della cartella.
 
 - [ ] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; albero aggiornato nel frattempo; contenuto comparso durante l'eliminazione resta

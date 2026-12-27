@@ -146,6 +146,11 @@ impl Expected {
         }
         Some(Self { hasher, entries })
     }
+
+    /// How many entries the tree has below the folder.
+    pub(crate) fn len(&self) -> u64 {
+        self.entries.len() as u64
+    }
 }
 
 /// Why an entry on the disk is not approved.
@@ -160,6 +165,10 @@ pub(crate) enum Mismatch {
 /// Checks the entries of one listing, in its order, and measures them.
 pub(crate) struct Walk<'a> {
     expected: &'a Expected,
+    /// Of the entries approved, as the disk has them.
+    summary: Summary,
+    /// The same with the ids the scan gave, to compare with another tree.
+    as_scanned: Summary,
     /// By the number of the entry: the path hash and length of the folders
     /// approved, `None` for anything else.
     folders: Vec<Option<(u64, u64)>>,
@@ -171,6 +180,8 @@ impl<'a> Walk<'a> {
     pub(crate) fn new(expected: &'a Expected, top: &State) -> Self {
         Self {
             expected,
+            summary: Summary::new(expected.hasher.clone()),
+            as_scanned: Summary::new(expected.hasher.clone()),
             folders: vec![Some((0, 0))],
             size: Size {
                 logical: top.logical,
@@ -195,7 +206,7 @@ impl<'a> Walk<'a> {
         let path = self.expected.hasher.hash_one((above, entry.name));
         let scanned = self.expected.entries.get(&path);
         let scanned = scanned.ok_or(Mismatch::Unexpected)?;
-        if difference(scanned, &entry.state, lasting_id).is_some() {
+        if difference(scanned, &entry.state, &lasting_id).is_some() {
             return Err(Mismatch::Changed);
         }
 
@@ -210,11 +221,201 @@ impl<'a> Walk<'a> {
         self.size.entries += 1;
         self.size.cloud |= entry.state.cloud;
         self.size.longest = self.size.longest.max(length);
+        let found = self.summary.entry(path, &entry.state, &lasting_id);
+        self.summary.add(found, entry.state.cloud);
+        let as_scanned = State {
+            file_id: scanned.file_id,
+            ..entry.state
+        };
+        let as_scanned = self.summary.entry(path, &as_scanned, lasting_id);
+        self.as_scanned.add(as_scanned, false);
         Ok(())
+    }
+
+    pub(crate) fn summary(&self) -> &Summary {
+        &self.summary
+    }
+
+    pub(crate) fn as_scanned(&self) -> &Summary {
+        &self.as_scanned
     }
 
     /// Of the folder and the entries approved.
     pub(crate) fn size(&self) -> Size {
         self.size
+    }
+}
+
+/// All a folder holds, in little room and whatever the order it is listed in: to
+/// tell later whether it is still the same. Of an entry it keeps the path, the
+/// kind, the id where it lasts, and the size and date of a file: those of folders
+/// and links change by themselves or say nothing about the content.
+#[derive(Clone, Debug)]
+pub(crate) struct Summary {
+    /// New every time, so that names cannot be made to collide.
+    key: RandomState,
+    sum: u64,
+    count: u64,
+    /// Entries only in the cloud.
+    cloud: u64,
+}
+
+impl Summary {
+    fn new(key: RandomState) -> Self {
+        Self {
+            key,
+            sum: 0,
+            count: 0,
+            cloud: 0,
+        }
+    }
+
+    /// One number for all that is compared of an entry at a path.
+    fn entry(&self, path: u64, state: &State, lasting_id: impl Fn(u64) -> bool) -> u64 {
+        let id = lasting_id(state.file_id).then_some(state.file_id);
+        let file = (state.kind == Kind::File).then_some((state.logical, state.modified));
+        self.key.hash_one((path, state.kind, id, file))
+    }
+
+    fn add(&mut self, entry: u64, cloud: bool) {
+        self.sum = self.sum.wrapping_add(entry);
+        self.count += 1;
+        self.cloud += u64::from(cloud);
+    }
+
+    /// How many entries it was taken of.
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Whether two listings of the disk gave the same.
+    fn same_listing(&self, other: &Self) -> bool {
+        (self.sum, self.count, self.cloud) == (other.sum, other.count, other.cloud)
+    }
+
+    /// Whether the tree has below this folder what the summary was taken of.
+    /// What is only in the cloud is left out: the flag of a scan means something
+    /// else.
+    pub(crate) fn matches_tree(
+        &self,
+        tree: &Tree,
+        folder: NodeId,
+        lasting_id: impl Fn(u64) -> bool,
+        linked: &mut LinkedSizes,
+    ) -> bool {
+        let mut now = Self::new(self.key.clone());
+        let mut to_visit = vec![(folder, 0)];
+        while let Some((folder, above)) = to_visit.pop() {
+            for child in tree.children(folder) {
+                let path = self.key.hash_one((above, tree.name(child)));
+                let state = scanned(tree, child, linked);
+                now.add(now.entry(path, &state, &lasting_id), false);
+                to_visit.push((child, path));
+            }
+        }
+        (now.sum, now.count) == (self.sum, self.count)
+    }
+}
+
+/// The entries of one listing or deletion of a folder whose summary was taken.
+struct Numbered {
+    /// By the number of the entry: the path hash of the folders accepted, `None`
+    /// for anything else.
+    folders: Vec<Option<u64>>,
+}
+
+impl Numbered {
+    fn new() -> Self {
+        Self {
+            folders: vec![Some(0)],
+        }
+    }
+
+    /// Every entry must be given, as later ones name their folder by its number.
+    fn take(
+        &mut self,
+        summary: &Summary,
+        entry: &Entry<'_>,
+        lasting_id: impl Fn(u64) -> bool,
+        accept: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let folder = usize::try_from(entry.folder).ok();
+        let above = folder.and_then(|at| self.folders.get(at).copied().flatten());
+        let number = self.folders.len();
+        self.folders.push(None);
+        let Some(above) = above else {
+            return false;
+        };
+        let path = summary.key.hash_one((above, entry.name));
+        let accepted = accept(summary.entry(path, &entry.state, lasting_id));
+        if accepted && entry.state.kind == Kind::Directory {
+            self.folders[number] = Some(path);
+        }
+        accepted
+    }
+}
+
+/// Compares a folder with the summary taken of it, and then approves only what
+/// the comparison saw.
+pub(crate) struct Again<'a> {
+    before: &'a Summary,
+    now: Summary,
+    /// Each entry listed, with whether it was only in the cloud.
+    seen: HashSet<(u64, bool)>,
+    listing: Numbered,
+    deletion: Numbered,
+}
+
+impl<'a> Again<'a> {
+    pub(crate) fn new(before: &'a Summary) -> Self {
+        Self {
+            before,
+            now: Summary::new(before.key.clone()),
+            seen: HashSet::new(),
+            listing: Numbered::new(),
+            deletion: Numbered::new(),
+        }
+    }
+
+    /// Takes an entry of the listing. `false` if it names a folder that was not
+    /// listed.
+    pub(crate) fn list(&mut self, entry: &Entry<'_>, lasting_id: impl Fn(u64) -> bool) -> bool {
+        let (now, seen) = (&mut self.now, &mut self.seen);
+        let cloud = entry.state.cloud;
+        self.listing.take(self.before, entry, lasting_id, |found| {
+            seen.insert((found, cloud));
+            now.add(found, cloud);
+            true
+        })
+    }
+
+    /// Whether the listing gave what the summary was taken of, no more and no
+    /// less.
+    pub(crate) fn same(&self) -> bool {
+        self.now.same_listing(self.before)
+    }
+
+    /// Takes an entry about to be deleted: whether the listing saw it.
+    pub(crate) fn approve(&mut self, entry: &Entry<'_>, lasting_id: impl Fn(u64) -> bool) -> bool {
+        let (seen, cloud) = (&self.seen, entry.state.cloud);
+        self.deletion.take(self.before, entry, lasting_id, |found| {
+            seen.contains(&(found, cloud))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_listings_with_one_sum_and_different_counts_are_not_the_same() {
+        let mut one = Summary::new(RandomState::new());
+        let mut two = one.clone();
+        one.add(5, false);
+        two.add(2, false);
+        two.add(3, false);
+
+        assert!(!one.same_listing(&two));
     }
 }
