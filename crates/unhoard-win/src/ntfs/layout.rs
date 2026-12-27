@@ -7,7 +7,7 @@
 //! Nothing here is guessed: runs with holes, clusters used twice or beyond the
 //! volume refuse the whole index with [`ScanError::Unsupported`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Range;
 
@@ -127,8 +127,10 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
 
     let mut data = Chain::new(geometry);
     let mut bitmap = Chain::new(geometry);
-    data.add_all(runs_of(&buf, DATA, 0)?)?;
-    bitmap.add_all(runs_of(&buf, BITMAP, 0)?)?;
+    let base_data = runs_of(&buf, DATA, 0)?;
+    let base_bitmap = runs_of(&buf, BITMAP, 0)?;
+    data.add_all(base_data.clone())?;
+    bitmap.add_all(base_bitmap.clone())?;
     let Some(&first) = data.stream.runs.first() else {
         return Err(refused("record 0 of the file table describes no runs"));
     };
@@ -156,6 +158,14 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
         if number == 0 {
             if !refers_to(listed.sequence, sequence) {
                 return Err(refused("record 0 is listed with another sequence number"));
+            }
+            for (kind, start_vcn) in listed.parts {
+                let held = if kind == DATA {
+                    &base_data
+                } else {
+                    &base_bitmap
+                };
+                listed_part(held, start_vcn, 0)?;
             }
             continue;
         }
@@ -187,24 +197,16 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
             )));
         }
 
-        // Only the parts the list names are taken, and each name must fit one.
+        // Only the parts the list names are taken.
         let data_parts = runs_of(&buf, DATA, number)?;
         let bitmap_parts = runs_of(&buf, BITMAP, number)?;
-        for part in listed.parts {
-            let (held, chain) = if part.kind == DATA {
+        for (kind, start_vcn) in listed.parts {
+            let (held, chain) = if kind == DATA {
                 (&data_parts, &mut data)
             } else {
                 (&bitmap_parts, &mut bitmap)
             };
-            let mut found = held.iter().filter(|extent| {
-                extent.start_vcn == part.start_vcn && extent.instance == part.instance
-            });
-            let (Some(extent), None) = (found.next(), found.next()) else {
-                return Err(refused(format!(
-                    "record {number} does not hold what the attribute list says"
-                )));
-            };
-            chain.add(extent.clone())?;
+            chain.add(listed_part(held, start_vcn, number)?.clone())?;
         }
     }
 
@@ -577,14 +579,23 @@ fn read_attribute_list(
 struct Listed {
     /// 0 stands for any.
     sequence: u64,
-    /// The parts of `$MFT` the record holds.
-    parts: Vec<ListedPart>,
+    /// Attribute type and first cluster of each part of `$MFT` the record holds.
+    parts: Vec<(u32, u64)>,
 }
 
-struct ListedPart {
-    kind: u32,
+/// The one extent in record `number` that a list entry can mean.
+fn listed_part(
+    held: &[AttributeExtent],
     start_vcn: u64,
-    instance: u16,
+    number: u64,
+) -> Result<&AttributeExtent, ScanError> {
+    let mut found = held.iter().filter(|extent| extent.start_vcn == start_vcn);
+    match (found.next(), found.next()) {
+        (Some(extent), None) => Ok(extent),
+        _ => Err(refused(format!(
+            "record {number} does not hold what the attribute list says"
+        ))),
+    }
 }
 
 /// The records of an attribute list by their number, each once however often and
@@ -596,12 +607,12 @@ fn listed_records(list: &[u8]) -> Result<BTreeMap<u64, Listed>, ScanError> {
         ))
     })?;
     let mut records = BTreeMap::new();
+    let mut parts = BTreeSet::new();
     for ListEntry {
         kind,
         name,
         start_vcn,
         reference,
-        instance,
     } in entries
     {
         let number = reference & RECORD_NUMBER_MASK;
@@ -617,11 +628,10 @@ fn listed_records(list: &[u8]) -> Result<BTreeMap<u64, Listed>, ScanError> {
         }
         listed.sequence = listed.sequence.max(sequence);
         if name.is_empty() && (kind == DATA || kind == BITMAP) {
-            listed.parts.push(ListedPart {
-                kind,
-                start_vcn,
-                instance,
-            });
+            if !parts.insert((kind, start_vcn)) {
+                return Err(refused("a part of the file table is listed twice"));
+            }
+            listed.parts.push((kind, start_vcn));
         }
     }
     Ok(records)
@@ -634,7 +644,7 @@ fn refers_to(reference: u64, record: u64) -> bool {
 }
 
 fn runs_of(buf: &[u8], kind: u32, number: u64) -> Result<Vec<AttributeExtent>, ScanError> {
-    attribute_runs(buf, kind, "").map_err(|error| invalid(number, error))
+    attribute_runs(buf, number, kind, "").map_err(|error| invalid(number, error))
 }
 
 fn invalid(number: u64, error: RecordError) -> ScanError {

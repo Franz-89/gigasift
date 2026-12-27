@@ -846,32 +846,63 @@ fn second_half() -> NonResident {
 }
 
 #[test]
-fn the_instance_of_an_attribute_must_match_the_list() {
-    for (listed, held, found) in [(5, 5, true), (7, 0, false), (0, 7, false)] {
-        let mut entry = list_entry(DATA, 4, 3);
-        put16(&mut entry, 0x18, listed);
-        let extension = RecordBuilder::new()
-            .base(reference(0, 1))
-            .instance(held)
-            .non_resident(DATA, "", second_half());
-        let (volume, data) = two_part_volume(RecordBuilder::new(), &[entry], extension);
-        if found {
-            assert_eq!(volume.load().unwrap().runs, data);
-        } else {
-            assert!(refused(&volume).contains("record 3"), "{listed} {held}");
-        }
-    }
+fn the_instance_of_an_attribute_is_ignored() {
+    // Documented as reserved, and zero in the entries for later extents.
+    let extension = RecordBuilder::new()
+        .base(reference(0, 1))
+        .instance(5)
+        .non_resident(DATA, "", second_half());
+    let entries = [list_entry(DATA, 4, 3)];
+    let (volume, data) = two_part_volume(RecordBuilder::new(), &entries, extension);
+    assert_eq!(volume.load().unwrap().runs, data);
 }
 
 #[test]
 fn two_attributes_for_one_list_entry_are_an_error() {
+    // Whatever their instances: the entry's is 0, like the first one's.
     let extension = RecordBuilder::new()
         .base(reference(0, 1))
         .non_resident(DATA, "", extent(4, &[run(80, 4)], 0))
+        .instance(1)
         .non_resident(DATA, "", second_half());
     let entries = [list_entry(DATA, 4, 3)];
     let (volume, _) = two_part_volume(RecordBuilder::new(), &entries, extension);
     assert!(refused(&volume).contains("record 3"));
+}
+
+#[test]
+fn a_part_listed_twice_is_an_error() {
+    // An empty extent adds nothing, so nothing else would notice.
+    let data = [run(4, 4)];
+    let mut volume = Volume::new(4, 16);
+    let entries = [list_entry(BITMAP, 0, 3), list_entry(BITMAP, 0, 3)].concat();
+    volume.record(
+        &data,
+        0,
+        RecordBuilder::new()
+            .resident(ATTRIBUTE_LIST, "", &entries)
+            .non_resident(DATA, "", extent(0, &data, 4 * CLUSTER)),
+    );
+    volume.record(
+        &data,
+        3,
+        RecordBuilder::new()
+            .base(reference(0, 1))
+            .non_resident(BITMAP, "", extent(0, &[], 0)),
+    );
+    assert!(refused(&volume).contains("twice"));
+}
+
+#[test]
+fn a_part_that_record_zero_does_not_hold_is_an_error() {
+    let data = [run(4, 4)];
+    let mut volume = Volume::new(4, 16);
+    volume.record(
+        &data,
+        0,
+        mft_record(&data, 2).resident(ATTRIBUTE_LIST, "", &list_entry(DATA, 4, 0)),
+    );
+    assert!(refused(&volume).contains("record 0"));
 }
 
 #[test]
@@ -1151,25 +1182,25 @@ fn attribute_runs_returns_the_named_non_resident_attribute() {
         .build();
     parse_record(&mut buf, 0).unwrap();
 
-    let data = attribute_runs(&buf, DATA, "").unwrap();
+    let data = attribute_runs(&buf, 0, DATA, "").unwrap();
     assert_eq!(data.len(), 1);
     assert_eq!(data[0].start_vcn, 5);
     assert_eq!(data[0].runs, [run(30, 2), run(3, 1)]);
     // Only the first extent of an attribute has its sizes.
     assert_eq!((data[0].real, data[0].initialized), (0, 0));
     assert_eq!(
-        attribute_runs(&buf, DATA, "Bad").unwrap()[0].runs,
+        attribute_runs(&buf, 0, DATA, "Bad").unwrap()[0].runs,
         [run(7, 1)]
     );
-    let bad = attribute_runs(&buf, DATA, "Bad").unwrap();
+    let bad = attribute_runs(&buf, 0, DATA, "Bad").unwrap();
     assert_eq!((bad[0].real, bad[0].initialized), (10, 10));
     assert!(
-        attribute_runs(&buf, INDEX_ALLOCATION, "")
+        attribute_runs(&buf, 0, INDEX_ALLOCATION, "")
             .unwrap()
             .is_empty()
     );
     // A resident attribute has no runs to give.
-    assert!(attribute_runs(&buf, BITMAP, "").is_err());
+    assert!(attribute_runs(&buf, 0, BITMAP, "").is_err());
 }
 
 #[test]

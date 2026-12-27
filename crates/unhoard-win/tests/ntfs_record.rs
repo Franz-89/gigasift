@@ -349,13 +349,20 @@ fn broken_attribute_list_is_an_error() {
 }
 
 #[test]
-fn attribute_runs_give_the_instance() {
-    let mut buf = file()
-        .instance(9)
-        .non_resident(DATA, "", NonResident::plain(1, 100))
-        .build();
-    parse_record(&mut buf, 40).unwrap();
-    assert_eq!(attribute_runs(&buf, DATA, "").unwrap()[0].instance, 9);
+fn attribute_runs_trusts_the_sizes_of_bad_clusters_as_little_as_the_parser() {
+    // No stated end and nothing allocated, but two clusters of runs.
+    let stream = NonResident {
+        runs: encode_runs(&[(None, 2)]),
+        ..NonResident::default()
+    };
+    let record = file().non_resident(DATA, "$Bad", stream).build();
+    for (number, accepted) in [(8, true), (40, false)] {
+        let mut buf = record.clone();
+        assert_eq!(parse_record(&mut buf, number).is_ok(), accepted, "{number}");
+        // A record that was refused has had its fixup applied all the same.
+        let extents = attribute_runs(&buf, number, DATA, "$Bad");
+        assert_eq!(extents.is_ok(), accepted, "{number}");
+    }
 }
 
 #[test]

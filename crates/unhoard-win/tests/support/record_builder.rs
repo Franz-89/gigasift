@@ -156,6 +156,7 @@ impl RecordBuilder {
 
     /// The number that the attributes added from here on carry, by which an
     /// attribute list tells them apart.
+    #[allow(dead_code)] // Only the layout tests tell attributes apart.
     pub fn instance(mut self, instance: u16) -> Self {
         self.instance = instance;
         self
