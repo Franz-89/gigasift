@@ -1,10 +1,11 @@
 //! The search: which files have the same content.
 
-use std::cmp::Reverse;
-
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 
+use crate::folders::alike_folders;
+use crate::groups::{Alike, arrange, shared_runs};
+use crate::keep::KeepReason;
 use crate::read::{Reader, Stopped};
 use crate::select::Selection;
 use crate::{Fingerprint, Options, Source, Unread};
@@ -19,13 +20,23 @@ pub enum Kind {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Group {
     pub kind: Kind,
+    /// In node order.
     pub members: Vec<NodeId>,
+    /// The member best left alone.
+    pub keep: NodeId,
+    pub reason: KeepReason,
+    /// Bytes on disk of the other members.
+    pub recoverable: u64,
     pub digest: [u8; 32],
 }
 
 #[derive(Debug)]
 pub struct Report {
+    /// Delete in this order: a group may lie inside the kept copy of an earlier
+    /// one, which must be compared while it is still whole.
     pub groups: Vec<Group>,
+    /// Sum over the groups.
+    pub recoverable: u64,
     pub unread: Vec<Unread>,
     /// Replaces the fingerprints given to the search.
     pub fingerprints: Vec<Fingerprint>,
@@ -58,11 +69,14 @@ pub fn find<S: Source>(
         Err(Stopped)
     } else {
         let selection = Selection::new(tree, options);
-        file_groups(&mut reader, selection.same_size())
+        compare(tree, &selection, &mut reader, options)
     };
     let (fingerprints, unread) = reader.finish();
     match groups {
         Ok(groups) if !progress.is_cancelled() => Ok(Report {
+            recoverable: groups
+                .iter()
+                .fold(0, |sum, group| sum.saturating_add(group.recoverable)),
             groups,
             unread,
             fingerprints,
@@ -71,14 +85,25 @@ pub fn find<S: Source>(
     }
 }
 
+fn compare<S: Source>(
+    tree: &Tree,
+    selection: &Selection,
+    reader: &mut Reader<'_, S>,
+    options: &Options<'_>,
+) -> Result<Vec<Group>, Stopped> {
+    let folders = alike_folders(tree, selection, reader, options.min_size)?;
+    let files = alike_files(reader, selection.same_size())?;
+    Ok(arrange(tree, options.transient, folders, files))
+}
+
 /// Nodes with the value they are compared by.
 type Keyed<K> = Vec<(K, NodeId)>;
 
 /// Reads the ends of the candidates, then all of those whose ends match.
-fn file_groups<S: Source>(
+fn alike_files<S: Source>(
     reader: &mut Reader<'_, S>,
     candidates: &[(u64, NodeId)],
-) -> Result<Vec<Group>, Stopped> {
+) -> Result<Vec<Alike>, Stopped> {
     let nodes: Vec<NodeId> = candidates.iter().map(|&(_, node)| node).collect();
     reader.edges(&nodes)?;
     let mut by_edges: Keyed<(u64, [u8; 16])> = candidates
@@ -88,33 +113,20 @@ fn file_groups<S: Source>(
     let alike: Keyed<(u64, [u8; 16])> = shared_runs(&mut by_edges).flatten().copied().collect();
     let nodes: Vec<NodeId> = alike.iter().map(|&(_, node)| node).collect();
     reader.full(&nodes)?;
-    // The largest first.
-    let mut by_content: Keyed<(Reverse<u64>, [u8; 32])> = alike
+    let mut by_content: Keyed<(u64, [u8; 32])> = alike
         .iter()
-        .filter_map(|&((size, _), node)| Some(((Reverse(size), reader.print(node)?.full?), node)))
+        .filter_map(|&((size, _), node)| Some(((size, reader.print(node)?.full?), node)))
         .collect();
-    let mut groups: Vec<(Reverse<u64>, Group)> = shared_runs(&mut by_content)
-        .map(|run| {
-            let ((size, digest), _) = run[0];
-            let group = Group {
-                kind: Kind::Files,
-                members: run.iter().map(|&(_, node)| node).collect(),
-                digest,
-            };
-            (size, group)
+    Ok(shared_runs(&mut by_content)
+        .map(|run| Alike {
+            height: 0,
+            digest: run[0].0.1,
+            members: run.iter().map(|&(_, node)| node).collect(),
         })
-        .collect();
-    groups.sort_unstable_by_key(|(size, group)| (*size, group.members[0].0));
-    Ok(groups.into_iter().map(|(_, group)| group).collect())
+        .collect())
 }
 
-/// Sorts by key and then by node, and returns the runs of two or more.
-fn shared_runs<K: Ord + Copy>(items: &mut [(K, NodeId)]) -> impl Iterator<Item = &[(K, NodeId)]> {
-    items.sort_unstable_by_key(|&(key, node)| (key, node.0));
-    items
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter(|run| run.len() > 1)
-}
-
+#[cfg(test)]
+mod folder_tests;
 #[cfg(test)]
 mod tests;

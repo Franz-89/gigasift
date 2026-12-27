@@ -15,6 +15,8 @@ const LEFT_OUT: u16 =
     Flags::LINK.0 | Flags::SYSTEM.0 | Flags::HIDDEN.0 | Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0;
 
 pub(crate) struct Selection {
+    /// Where the walk began, if anywhere.
+    top: Option<NodeId>,
     eligible: Bits,
     /// Folders with something left out at any depth.
     partial: Bits,
@@ -24,6 +26,7 @@ pub(crate) struct Selection {
 impl Selection {
     pub(crate) fn new(tree: &Tree, options: &Options<'_>) -> Self {
         let mut selection = Self {
+            top: None,
             eligible: Bits::new(tree.len()),
             partial: Bits::new(tree.len()),
             same_size: Vec::new(),
@@ -34,22 +37,39 @@ impl Selection {
         }
         let start = options.within.unwrap_or(tree.root());
         if (start.0 as usize) < tree.len() && is_reachable(tree, &excluded, start) {
+            selection.top = Some(start);
             selection.walk(tree, &excluded, start, options.min_size.max(1));
+            for &folder in options.unreadable {
+                if (folder.0 as usize) < tree.len() {
+                    selection.mark_partial(tree, folder);
+                }
+            }
             selection.same_size = shared_sizes(std::mem::take(&mut selection.same_size));
         }
         selection
     }
 
     /// Whether the node takes part, whatever its size.
-    #[cfg_attr(not(test), expect(dead_code, reason = "folders are not compared yet"))]
     pub(crate) fn is_eligible(&self, id: NodeId) -> bool {
         self.eligible.contains(id)
     }
 
     /// Whether something below an eligible folder does not take part.
-    #[cfg_attr(not(test), expect(dead_code, reason = "folders are not compared yet"))]
     pub(crate) fn holds_ineligible(&self, id: NodeId) -> bool {
         self.partial.contains(id)
+    }
+
+    /// The eligible folders, each before those it holds.
+    pub(crate) fn folders(&self, tree: &Tree) -> Vec<NodeId> {
+        let is_one =
+            |id: &NodeId| self.is_eligible(*id) && tree.flags(*id).contains(Flags::DIRECTORY);
+        let mut folders: Vec<NodeId> = self.top.into_iter().filter(is_one).collect();
+        let mut next = 0;
+        while let Some(&folder) = folders.get(next) {
+            folders.extend(tree.children(folder).filter(is_one));
+            next += 1;
+        }
+        folders
     }
 
     /// Size and node of the files large enough that share their size with

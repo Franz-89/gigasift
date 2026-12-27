@@ -28,19 +28,42 @@ impl Fixture {
     }
 
     pub(crate) fn add(&mut self, parent: NodeId, file_id: u64, size: u64, flags: Flags) -> NodeId {
+        self.entry(parent, file_id, b"n", size, 0, flags)
+    }
+
+    /// An entry that takes as much space on the disk as its size.
+    pub(crate) fn entry(
+        &mut self,
+        parent: NodeId,
+        file_id: u64,
+        name: &[u8],
+        size: u64,
+        modified: i64,
+        flags: Flags,
+    ) -> NodeId {
+        self.sized(parent, file_id, name, (size, size), modified, flags)
+    }
+
+    /// An entry given its logical and allocated bytes.
+    pub(crate) fn sized(
+        &mut self,
+        parent: NodeId,
+        file_id: u64,
+        name: &[u8],
+        (logical, allocated): (u64, u64),
+        modified: i64,
+        flags: Flags,
+    ) -> NodeId {
         let parent_id = match parent.0 {
             0 => ROOT_FILE_ID,
             n => u64::from(n) + 100,
         };
         self.builder.add(&Record {
             file_id,
-            links: &[Link {
-                parent_id,
-                name: b"n",
-            }],
-            logical: size,
-            allocated: size,
-            modified: 0,
+            links: &[Link { parent_id, name }],
+            logical,
+            allocated,
+            modified,
             flags,
         });
         self.added += 1;

@@ -8,8 +8,8 @@ use crate::UnreadCause;
 use crate::testing::{Call, Disk, Faults, Fixture, TOP};
 
 const EDGE: usize = 64 << 10;
-const SMALL: usize = 1000;
-const LARGE: usize = 5 * EDGE;
+pub(super) const SMALL: usize = 1000;
+pub(super) const LARGE: usize = 5 * EDGE;
 
 /// Bytes that depend on the position, with `seed` written at one of them.
 fn content(len: usize, at: usize, seed: u8) -> Vec<u8> {
@@ -18,7 +18,7 @@ fn content(len: usize, at: usize, seed: u8) -> Vec<u8> {
     bytes
 }
 
-fn plain(len: usize) -> Vec<u8> {
+pub(super) fn plain(len: usize) -> Vec<u8> {
     content(len, 0, 0)
 }
 
@@ -37,7 +37,7 @@ fn world(contents: &[Vec<u8>]) -> (Tree, Disk, Vec<NodeId>) {
     (fixture.finish(), disk, nodes)
 }
 
-fn options(readers: usize) -> Options<'static> {
+pub(super) fn options(readers: usize) -> Options<'static> {
     Options {
         min_size: 1,
         readers: NonZeroUsize::new(readers).unwrap(),
@@ -45,11 +45,11 @@ fn options(readers: usize) -> Options<'static> {
     }
 }
 
-fn run(tree: &Tree, disk: &Disk, known: &[Fingerprint]) -> Report {
+pub(super) fn run(tree: &Tree, disk: &Disk, known: &[Fingerprint]) -> Report {
     find(tree, disk, &options(1), known, &Progress::default()).expect("not cancelled")
 }
 
-fn members(report: &Report) -> Vec<Vec<NodeId>> {
+pub(super) fn members(report: &Report) -> Vec<Vec<NodeId>> {
     report.groups.iter().map(|g| g.members.clone()).collect()
 }
 
