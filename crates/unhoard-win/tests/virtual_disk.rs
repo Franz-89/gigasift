@@ -51,9 +51,9 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     CREATE_USN_JOURNAL_DATA, DELETE_USN_JOURNAL_DATA, FILE_ALLOCATED_RANGE_BUFFER,
     FILE_LAYOUT_ENTRY, FSCTL_CREATE_USN_JOURNAL, FSCTL_DELETE_USN_JOURNAL, FSCTL_GET_COMPRESSION,
-    FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES,
-    FSCTL_QUERY_FILE_LAYOUT, FSCTL_QUERY_USN_JOURNAL, NTFS_VOLUME_DATA_BUFFER,
-    QUERY_FILE_LAYOUT_FILTER_TYPE_NONE, QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
+    FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS,
+    FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_QUERY_FILE_LAYOUT, FSCTL_QUERY_USN_JOURNAL,
+    NTFS_VOLUME_DATA_BUFFER, QUERY_FILE_LAYOUT_FILTER_TYPE_NONE, QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
     QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED, QUERY_FILE_LAYOUT_INPUT,
     QUERY_FILE_LAYOUT_OUTPUT, QUERY_FILE_LAYOUT_RESTART, STREAM_LAYOUT_ENTRY,
     STREAM_LAYOUT_ENTRY_NO_CLUSTERS_ALLOCATED, STREAM_LAYOUT_ENTRY_RESIDENT,
@@ -1533,6 +1533,16 @@ struct Files {
 }
 
 impl Files {
+    /// Where a file that kept its name is once the folders have been renamed.
+    fn path_afterwards(&self, number: u64) -> PathBuf {
+        let folder = number / FILES_PER_FOLDER;
+        assert!(folder < FOLDERS - 10, "moved with its folder");
+        match folder {
+            0 => self.base.join("folder zero").join(format!("file {number}")),
+            _ => self.path(number),
+        }
+    }
+
     fn path(&self, number: u64) -> PathBuf {
         let folder = self
             .base
@@ -1559,6 +1569,114 @@ const LINKED_AFTER: u64 = 7;
 const GIVEN_STREAMS: u64 = 8;
 const COMPRESSED: u64 = 9;
 const MADE_SPARSE: u64 = 10;
+
+/// How many further records each of these records has, as the records themselves say.
+fn further_records(root: &Path, of: &[u64]) -> Vec<usize> {
+    let data = ntfs_data(root);
+    let record = u64::from(data.BytesPerFileRecordSegment);
+    let volume = File::open(device(root)).unwrap();
+    // The answer: the number of the record, its length, and the record itself.
+    const RECORD_AT: usize = 12;
+    /// Where a further record names the one it belongs to.
+    const BASE_AT: usize = 0x20;
+    let mut buffer = [0u64; 1024];
+    let mut counts = vec![0; of.len()];
+    let mut number = data.MftValidDataLength / record as i64 - 1;
+    // Asked for a record that is not in use, NTFS hands out the nearest one before it.
+    while number > 0 {
+        control(
+            &volume,
+            FSCTL_GET_NTFS_FILE_RECORD,
+            Some(&number),
+            &mut buffer,
+        )
+        .unwrap();
+        let bytes = as_bytes(&buffer);
+        let found = u64_at(bytes, 0) & RECORD_NUMBER_MASK;
+        assert!(found <= number as u64, "record {found} for {number}");
+        let base = u64_at(bytes, RECORD_AT + BASE_AT) & RECORD_NUMBER_MASK;
+        if let Some(at) = of.iter().position(|&wanted| wanted == base) {
+            counts[at] += 1;
+        }
+        number = found as i64 - 1;
+    }
+    counts
+}
+
+/// The files whose names or pieces come to need further records, or stop needing them.
+const GAINING: [&str; 2] = ["gains names", "gains pieces"];
+const LOSING: [&str; 2] = ["loses names", "loses pieces"];
+
+/// Whether each of those files has a list of further records, and how many it has.
+fn records_of(root: &Path, tree: &Tree, special: &Path, names: &[&str]) -> Vec<(bool, usize)> {
+    let found = entries(tree, |_| false);
+    let ids: Vec<NodeId> = names
+        .iter()
+        .map(|name| found[&Fixture::new(root).key(&special.join(name))])
+        .collect();
+    let numbers: Vec<u64> = ids
+        .iter()
+        .map(|&id| tree.file_id(id) & RECORD_NUMBER_MASK)
+        .collect();
+    let layout = file_layout(root);
+    ids.iter()
+        .map(|&id| has_list(&layout, tree, id))
+        .zip(further_records(root, &numbers))
+        .collect()
+}
+
+/// The files that were given a stream, compressed or made sparse really are so.
+fn check_kinds(root: &Path, tree: &Tree, files: &Files, cluster: u64) {
+    let found = entries(tree, |_| false);
+    let layout = file_layout(root);
+    let streams_of = |path: &Path| {
+        let id = found[&Fixture::new(root).key(path)];
+        &layout[&(tree.file_id(id) & RECORD_NUMBER_MASK)]
+    };
+
+    let mut added = 0;
+    for (number, _) in files.group(GIVEN_STREAMS, 100) {
+        let streams = streams_of(&files.path_afterwards(number));
+        assert!(
+            streams.iter().any(|s| s.name == ":added:$DATA"),
+            "{number}: {streams:?}"
+        );
+        added += 1;
+    }
+
+    let (mut by_ntfs, mut for_programs) = (0, 0);
+    for (at, (number, _)) in files.group(COMPRESSED, 13).enumerate() {
+        let path = files.path_afterwards(number);
+        if at >= 10 {
+            // The file provider, with LZX.
+            assert_eq!(compression(&path), 0, "{number}");
+            assert_eq!(external_compression(&path), Some((2, 1)), "{number}");
+            for_programs += 1;
+        } else if cluster <= 4096 {
+            assert_ne!(compression(&path), 0, "{number}");
+            assert_eq!(external_compression(&path), None, "{number}");
+            by_ntfs += 1;
+        } else {
+            // NTFS cannot compress with clusters this large: these files were only written.
+            assert_eq!(compression(&path), 0, "{number}");
+        }
+    }
+
+    let mut sparse = 0;
+    for (number, _) in files.group(MADE_SPARSE, 20) {
+        let path = files.path_afterwards(number);
+        let attributes =
+            std::os::windows::fs::MetadataExt::file_attributes(&fs::metadata(&path).unwrap());
+        assert_ne!(attributes & FILE_ATTRIBUTE_SPARSE_FILE, 0, "{number}");
+        let ranges = allocated_ranges(&path, 1 << 20);
+        assert!((1..1 << 20).contains(&ranges), "{number}: {ranges}");
+        sparse += 1;
+    }
+    println!(
+        "{added} files with an added stream, {by_ntfs} compressed by NTFS, {for_programs} for \
+         programs, {sparse} sparse"
+    );
+}
 
 /// A sparse file of `pieces` separate runs of clusters; returns its size.
 fn write_pieces(path: &Path, pieces: u64, cluster: u64) -> u64 {
@@ -1784,12 +1902,13 @@ fn refresh_equals_full_scan_after_10000_changes() {
     let first_saved = fs::read(&saved).unwrap();
 
     let special = files.base.join("special");
-    let node = |tree: &Tree, path: &Path| entries(tree, |_| false)[&Fixture::new(&root).key(path)];
-    let layout = file_layout(&root);
-    for name in ["loses names", "loses pieces"] {
-        let id = node(&first.outcome.tree, &special.join(name));
-        assert!(has_list(&layout, &first.outcome.tree, id), "{name}");
-    }
+    let gaining = records_of(&root, &first.outcome.tree, &special, &GAINING);
+    assert_eq!(gaining, [(false, 0); 2], "{GAINING:?}");
+    let losing = records_of(&root, &first.outcome.tree, &special, &LOSING);
+    assert!(
+        losing.iter().all(|&(list, further)| list && further > 0),
+        "{LOSING:?}: {losing:?}"
+    );
 
     model.changes = 0;
     change(&mut model, &files, cluster);
@@ -1830,13 +1949,23 @@ fn refresh_equals_full_scan_after_10000_changes() {
     check_tree(&fixture, tree, "refresh");
 
     // The changes were what they were meant to be.
-    let layout = file_layout(&root);
-    for name in ["gains names", "gains pieces"] {
-        assert!(
-            has_list(&layout, tree, node(tree, &special.join(name))),
-            "{name}"
-        );
-    }
+    let gained = records_of(&root, tree, &special, &GAINING);
+    println!("{GAINING:?}: (list, further records) {gaining:?}, then {gained:?}");
+    assert!(
+        gained.iter().all(|&(list, further)| list && further > 0),
+        "{GAINING:?}: {gained:?}"
+    );
+    // NTFS may keep the list of a file that no longer needs it, so it is the records that
+    // tell.
+    let lost = records_of(&root, tree, &special, &LOSING);
+    println!("{LOSING:?}: (list, further records) {losing:?}, then {lost:?}");
+    assert!(
+        lost.iter()
+            .zip(&losing)
+            .all(|(after, before)| after.1 < before.1),
+        "{LOSING:?}: {losing:?}, then {lost:?}"
+    );
+    check_kinds(&root, tree, &files, cluster);
     let numbers = |tree: &Tree| -> HashMap<u64, u64> {
         entries(tree, |_| false)
             .values()
@@ -1851,14 +1980,24 @@ fn refresh_equals_full_scan_after_10000_changes() {
     println!("{used_again} record numbers used again");
     assert!(used_again > 0);
 
-    // Nothing has happened since the refresh was saved.
-    let (mut again, mut meta) = store.load(volume.volume_id).unwrap();
-    let outcome = NtfsScanner::new(&volume)
-        .refresh(&mut again, &mut meta, &Progress::default())
-        .unwrap();
+    // A second refresh right after one, again only judged if nothing wrote to the disk.
+    let (saved_tree, again, outcome, second) = (0..5)
+        .find_map(|_| {
+            let latest = open_disk(&volume, &store).outcome;
+            store.save(&latest.tree, &latest.meta).unwrap();
+            flush(&root);
+            let before = (ntfs_data(&root).FreeClusters, journal().NextUsn);
+            let (mut again, mut meta) = store.load(volume.volume_id).unwrap();
+            let outcome = NtfsScanner::new(&volume)
+                .refresh(&mut again, &mut meta, &Progress::default())
+                .unwrap();
+            let second = open_disk(&volume, &store);
+            let after = (ntfs_data(&root).FreeClusters, journal().NextUsn);
+            (before == after).then_some((latest.tree, again, outcome, second))
+        })
+        .expect("something keeps writing to the test disk");
     assert_eq!(outcome, Refresh::Updated { changed: 0 });
-    same_trees("a second refresh", &again, tree);
-    let second = open_disk(&volume, &store);
+    same_trees("a second refresh", &again, &saved_tree);
     assert_eq!(second.full_scan_reason, None);
     assert!(!second.save_due);
 
