@@ -553,7 +553,7 @@ fn ntfs_data(root: &Path) -> NTFS_VOLUME_DATA_BUFFER {
 /// One stream of a file, as Windows lays it out.
 #[derive(Debug)]
 struct Stream {
-    /// `::$DATA` for the content, `:name:$DATA` for a named stream, and so on.
+    /// Empty for the content, `:name:$DATA` for a named stream, `::$ATTRIBUTE_LIST` and so on.
     name: String,
     resident: bool,
     /// The clusters it takes, in bytes.
@@ -1003,7 +1003,7 @@ fn index_and_walk_agree_on_ntfs() {
     assert_eq!(added(&index.tree), added(&walk.tree));
 
     // Every special file is what it was meant to be.
-    let content = |key: &Key| streams(key).iter().find(|s| s.name == "::$DATA").unwrap();
+    let content = |key: &Key| streams(key).iter().find(|s| s.name.is_empty()).unwrap();
     assert!(content(&made.in_record).resident);
     let sparse = fixture.path(&made.sparse);
     let attributes =
@@ -1021,7 +1021,7 @@ fn index_and_walk_agree_on_ntfs() {
     assert_eq!(external_compression(&for_programs), Some((2, 1)));
     let named: Vec<_> = streams(&made.streams)
         .iter()
-        .filter(|s| s.name.ends_with(":$DATA") && s.name != "::$DATA")
+        .filter(|s| s.name.ends_with(":$DATA"))
         .collect();
     assert_eq!(named.len(), STREAMS);
     assert!(
