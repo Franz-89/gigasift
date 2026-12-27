@@ -150,7 +150,7 @@ impl Tree { pub fn apply(&mut self, changes: &[Change]); }
 
 `Set` crea, aggiorna, rinomina o sposta: sostituisce tutti i nomi del file. L'ordine dentro `changes` non conta. Rimuovere una cartella i cui figli non sono nell'elenco li porta sotto `orphans`.
 
-- [ ] **Passo 1:** scrivere i test in `tests/change.rs`:
+- [x] **Passo 1:** scrivere i test in `tests/change.rs`:
 
 ```rust
 grow_shrink_and_remove_update_every_ancestor
@@ -161,10 +161,10 @@ moving_a_directory_into_its_own_child_does_not_loop   // both under orphans
 applying_changes_equals_building_from_scratch         // 200 seeded random sequences of 500 changes; compare sorted (path, totals)
 ```
 
-- [ ] **Passo 2:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione su `Change`.
-- [ ] **Passo 3:** implementare `apply`. I nodi rimossi restano come posti riutilizzabili, così gli altri `NodeId` non cambiano.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Apply incremental changes to the file tree`, push, CI verde.
+- [x] **Passo 2:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione su `Change`.
+- [x] **Passo 3:** implementare `apply`. I nodi rimossi restano come posti riutilizzabili, così gli altri `NodeId` non cambiano.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Apply incremental changes to the file tree`, push, CI verde.
 
 ### Task 1.3: scansione salvata
 
