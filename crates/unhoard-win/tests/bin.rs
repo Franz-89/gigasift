@@ -14,11 +14,10 @@ use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::mem::{self, offset_of};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,7 +53,6 @@ const RECYCLE_ON_DELETE: u32 = 0x8_0000;
 const USUAL: u32 = NO_WINDOWS | RECYCLE_ON_DELETE;
 const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
 const E_ABORT: u32 = 0x8000_4004;
-const E_FAIL: u32 = 0x8000_4005;
 
 const BIT_BUCKET: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket";
 const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
@@ -166,6 +164,7 @@ fn access(path: &Path) -> String {
 struct Disk {
     root: PathBuf,
     file_system: String,
+    total: u64,
     made: Cell<u32>,
 }
 
@@ -176,6 +175,7 @@ impl Disk {
         let disk = Self {
             root,
             file_system: volume.file_system,
+            total: volume.total,
             made: Cell::new(0),
         };
         disk.reset();
@@ -288,6 +288,29 @@ struct Fate {
     left: u32,
     bin: u32,
     gone: u32,
+}
+
+impl Fate {
+    fn left(count: u32) -> Self {
+        Self {
+            left: count,
+            ..Self::default()
+        }
+    }
+
+    fn in_bin(count: u32) -> Self {
+        Self {
+            bin: count,
+            ..Self::default()
+        }
+    }
+
+    fn gone(count: u32) -> Self {
+        Self {
+            gone: count,
+            ..Self::default()
+        }
+    }
 }
 
 /// The same path without the limit of 260 characters.
@@ -418,7 +441,7 @@ fn meddle(rule: &str) {
             .and_then(|file| file.set_len(30 * MB))
             .unwrap(),
         "deepen" => drop(deep(Path::new(path), 3)),
-        "" | "refuse" | "never" | "fail" => {}
+        "" | "refuse" | "never" => {}
         _ => panic!("{rule}"),
     }
 }
@@ -427,8 +450,6 @@ fn meddle(rule: &str) {
 struct Sink {
     rules: Vec<String>,
     asked: AtomicBool,
-    quiet: bool,
-    bin: PathBuf,
 }
 
 fn name_of(item: Ref<IShellItem>) -> String {
@@ -449,23 +470,6 @@ fn name_of(item: Ref<IShellItem>) -> String {
 }
 
 impl Sink {
-    fn cards(&self) -> usize {
-        let count = |path: &Path| {
-            fs::read_dir(path).map_or(0, |list| {
-                list.filter(|entry| {
-                    let name = entry.as_ref().unwrap().file_name();
-                    name.to_str().unwrap().starts_with("$I")
-                })
-                .count()
-            })
-        };
-        let users = fs::read_dir(&self.bin).into_iter().flatten();
-        count(&self.bin)
-            + users
-                .map(|user| count(&user.unwrap().path()))
-                .sum::<usize>()
-    }
-
     fn has(&self, rule: &str) -> bool {
         self.rules.iter().any(|have| have == rule)
     }
@@ -526,10 +530,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
     fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> Answer {
         let recycles = flags & TSF_DELETE_RECYCLE_IF_POSSIBLE != 0;
-        if !self.quiet || !recycles {
-            let cards = self.cards();
-            println!("EV\tpre\t{flags:x}\t{cards}\t{}", name_of(item));
-        }
+        println!("EV\tpre\t{flags:x}\t{}", name_of(item));
         if !self.asked.swap(true, Ordering::Relaxed) {
             for rule in &self.rules {
                 meddle(rule);
@@ -538,9 +539,6 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         let refused = self.has("never") || self.has("refuse") && !recycles;
         if refused {
             return Err(HRESULT(E_ABORT as i32).into());
-        }
-        if self.has("fail") && !recycles {
-            return Err(HRESULT(E_FAIL as i32).into());
         }
         Ok(())
     }
@@ -551,15 +549,12 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         result: HRESULT,
         new: Ref<IShellItem>,
     ) -> Answer {
-        if !self.quiet || result.0 < 0 {
-            println!(
-                "EV\tpost\t{flags:x}\t{}\t{}\t{:x}\t{}",
-                self.cards(),
-                name_of(item),
-                result.0,
-                name_of(new)
-            );
-        }
+        println!(
+            "EV\tpost\t{flags:x}\t{}\t{:x}\t{}",
+            name_of(item),
+            result.0,
+            name_of(new)
+        );
         Ok(())
     }
     fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Answer {
@@ -600,13 +595,11 @@ fn on_test_disk(root: &Path, path: &Path) -> bool {
         || folder.starts_with(&format!(r"\\?\UNC\LOCALHOST\{letter}$\"))
 }
 
-fn delete(root: &Path, path: &Path, flags: u32, rules: &[String], quiet: bool) {
+fn delete(root: &Path, path: &Path, flags: u32, rules: &[String]) {
     assert!(on_test_disk(root, path), "{}", path.display());
     let sink: IFileOperationProgressSink = Sink {
         rules: rules.to_vec(),
         asked: AtomicBool::new(false),
-        quiet,
-        bin: root.join("$RECYCLE.BIN"),
     }
     .into();
     // SAFETY: COM is initialised on this thread and every pointer outlives its call.
@@ -628,9 +621,7 @@ fn delete(root: &Path, path: &Path, flags: u32, rules: &[String], quiet: bool) {
         let aborted = operation.GetAnyOperationsAborted().unwrap().as_bool();
         (result.map_or_else(|error| error.code().0, |()| 0), aborted)
     };
-    if !quiet || result != 0 || aborted {
-        println!("EV\tdone\t{result:x}\t{aborted}");
-    }
+    println!("EV\tdone\t{result:x}\t{aborted}");
 }
 
 /// Not a test: what `shell` starts. One command for each line of `UNHOARD_BIN_JOB`.
@@ -643,11 +634,8 @@ fn worker() {
     };
     let mut flags = USUAL;
     let mut rules = Vec::new();
-    let mut quiet = false;
     let mut threads = COINIT_APARTMENTTHREADED;
     let mut started = false;
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut meddlers = Vec::new();
     for line in job.lines() {
         let (command, rest) = line.split_once('\t').unwrap_or((line, ""));
         if command == "threads" {
@@ -662,41 +650,27 @@ fn worker() {
         match command {
             "flags" => flags = u32::from_str_radix(rest, 16).unwrap(),
             "rules" => rules = rest.split(',').map(str::to_owned).collect(),
-            "quiet" => quiet = true,
-            "delete" => delete(&root, Path::new(rest), flags, &rules, quiet),
-            "each" => {
-                for entry in fs::read_dir(rest).unwrap() {
-                    delete(&root, &entry.unwrap().path(), flags, &rules, quiet);
-                }
-            }
+            "delete" => delete(&root, Path::new(rest), flags, &rules),
             "volume" => {
                 let (name, value) = rest.split_once('=').unwrap();
                 set_volume(name, value.parse().unwrap());
-            }
-            "toggle" => {
-                let (name, values) = rest.split_once('=').unwrap();
-                let (one, two) = values.split_once('/').unwrap();
-                let values = [one.parse().unwrap(), two.parse().unwrap()];
-                let (name, stop) = (name.to_owned(), Arc::clone(&stop));
-                meddlers.push(thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        for value in values {
-                            set_volume(&name, value);
-                            thread::sleep(Duration::from_micros(300));
-                        }
-                    }
-                }));
             }
             "query" => {
                 let mut info = SHQUERYRBINFO {
                     cbSize: size_of::<SHQUERYRBINFO>() as u32,
                     ..Default::default()
                 };
-                let name = HSTRING::from(root.as_os_str());
+                let at = if rest.is_empty() {
+                    &root
+                } else {
+                    Path::new(rest)
+                };
+                let name = HSTRING::from(at.as_os_str());
                 // SAFETY: `info` is writable and knows its size.
                 let result = unsafe { SHQueryRecycleBinW(&name, &mut info) };
+                let error = result.map_or_else(|error| error.code().0, |()| 0);
                 let (items, size) = (info.i64NumItems, info.i64Size);
-                println!("EV\tquery\t{items}\t{size}\t{:?}", result.err());
+                println!("EV\tquery\t{items}\t{size}\t{error:x}");
             }
             "wait" => thread::sleep(Duration::from_secs(rest.parse().unwrap())),
             "empty" => {
@@ -708,10 +682,6 @@ fn worker() {
             _ => panic!("{line}"),
         }
     }
-    stop.store(true, Ordering::Relaxed);
-    for meddler in meddlers {
-        meddler.join().unwrap();
-    }
     println!("EV\tend");
 }
 
@@ -719,7 +689,6 @@ fn worker() {
 struct Asked {
     after: bool,
     flags: u32,
-    cards: usize,
     path: String,
     result: u32,
     new: String,
@@ -736,7 +705,8 @@ struct Report {
     asked: Vec<Asked>,
     done: Vec<(u32, String)>,
     other: Vec<String>,
-    query: Vec<(u64, u64)>,
+    /// How many entries, their size and the error.
+    query: Vec<(u64, u64, u32)>,
     /// It had to be ended: most likely a window waits for an answer.
     hung: bool,
 }
@@ -799,15 +769,16 @@ fn shell(commands: &[String]) -> Report {
             "pre" | "post" => report.asked.push(Asked {
                 after: fields[1] == "post",
                 flags: hex(2),
-                cards: fields[3].parse().unwrap(),
-                path: fields[4].to_owned(),
-                result: fields.get(5).map_or(0, |_| hex(5)),
-                new: fields.get(6).unwrap_or(&"-").to_string(),
+                path: fields[3].to_owned(),
+                result: fields.get(4).map_or(0, |_| hex(4)),
+                new: fields.get(5).unwrap_or(&"-").to_string(),
             }),
             "done" => report.done.push((hex(2), fields[3].to_owned())),
-            "query" => report
-                .query
-                .push((fields[2].parse().unwrap(), fields[3].parse().unwrap())),
+            "query" => report.query.push((
+                fields[2].parse().unwrap(),
+                fields[3].parse().unwrap(),
+                hex(4),
+            )),
             "other" => report.other.push(fields[2].to_owned()),
             _ => {}
         }
@@ -828,10 +799,10 @@ fn recycle(path: &Path, flags: u32, rules: &str) -> Report {
 /// Moves what the handle has open, and nothing else, to a name that must be free.
 fn rename(item: &File, target: &Path) -> io::Result<()> {
     // The class every file system takes: exFAT knows no other.
-    rename_as(item, FileRenameInfo, None, &long(target))
+    rename_as(item, FileRenameInfo, &long(target))
 }
 
-fn rename_as(item: &File, class: i32, folder: Option<&File>, target: &Path) -> io::Result<()> {
+fn rename_as(item: &File, class: i32, target: &Path) -> io::Result<()> {
     let name: Vec<u16> = wide(target);
     let length = (name.len() - 1) * 2;
     let size = offset_of!(FILE_RENAME_INFO, FileName) + name.len() * 2;
@@ -839,7 +810,6 @@ fn rename_as(item: &File, class: i32, folder: Option<&File>, target: &Path) -> i
     let info: *mut FILE_RENAME_INFO = buffer.as_mut_ptr().cast();
     // SAFETY: the buffer is aligned and large enough for the header and the name.
     let renamed = unsafe {
-        (*info).RootDirectory = folder.map_or(ptr::null_mut(), |folder| folder.as_raw_handle());
         (*info).FileNameLength = length as u32;
         let to = (&raw mut (*info).FileName).cast::<u16>();
         ptr::copy_nonoverlapping(name.as_ptr(), to, name.len());
@@ -867,20 +837,22 @@ fn card(original: &Path, size: u64) -> Vec<u8> {
     bytes
 }
 
-/// What Explorer shows in the Bin: path of the content, original folder, name, size.
-fn listed() -> Vec<[String; 4]> {
+/// What Explorer shows in the Bin: path of the content, original folder, name, size. `None` if
+/// it asks something first.
+fn listed() -> Option<Vec<[String; 4]>> {
     let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
         foreach ($i in (New-Object -ComObject Shell.Application).NameSpace(10).Items()) { \
         \"$($i.Path)`t$($i.ExtendedProperty('System.Recycle.DeletedFrom'))`t$($i.Name)`t$($i.ExtendedProperty('System.Size'))\" }";
     let root = expected("UNHOARD_TEST_DRIVE");
-    powershell(script, "")
-        .lines()
-        .filter(|line| line.starts_with(&root))
-        .map(|line| {
-            let mut fields = line.split('\t').map(str::to_owned);
-            std::array::from_fn(|_| fields.next().unwrap_or_default())
-        })
-        .collect()
+    let text = answer(script, "", 30)?;
+    let on_disk = text.lines().filter(|line| line.starts_with(&root));
+    let entries = on_disk.map(|line| {
+        let mut fields = line.split('\t').map(str::to_owned);
+        std::array::from_fn(|_| fields.next().unwrap_or_default())
+    });
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort();
+    Some(entries)
 }
 
 /// Restores an entry with the command of Explorer.
@@ -915,10 +887,6 @@ fn small_folder(path: PathBuf) -> (PathBuf, Vec<PathBuf>) {
     (item, files)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// Something to delete, and all the files that must not be lost.
 struct Case {
     item: PathBuf,
@@ -949,115 +917,135 @@ type Prepare = fn(&Disk, &Path) -> Case;
 
 const QUOTA: u32 = 20;
 
-fn cases(disk: &Disk) -> Vec<(&'static str, Prepare)> {
-    let mut cases: Vec<(&'static str, Prepare)> = vec![
-        ("small file", |_, at| Case::one(file(at.join("a.txt"), 10))),
-        ("small folder", |_, at| {
+/// What the Shell does with something it is asked to put in the Bin.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shell {
+    Recycled,
+    /// It says before the item that it would delete it for good.
+    Told,
+    /// It says that the folder goes to the Bin, and only for what is inside that it does not.
+    Late,
+    /// It says that the item goes to the Bin and deletes it for good.
+    Silent,
+    /// It moves nothing and deletes nothing.
+    Fails,
+}
+
+use Shell::{Fails, Late, Recycled, Silent, Told};
+
+fn cases(disk: &Disk) -> Vec<(&'static str, Shell, Prepare)> {
+    let mut cases: Vec<(&'static str, Shell, Prepare)> = vec![
+        ("small file", Recycled, |_, at| {
+            Case::one(file(at.join("a.txt"), 10))
+        }),
+        ("small folder", Recycled, |_, at| {
             let (item, files) = small_folder(at.join("folder"));
             Case::new(item, files)
         }),
-        ("bin off", |_, at| {
+        ("bin off", Told, |_, at| {
             set_volume("NukeOnDelete", 1);
             Case::one(file(at.join("a.txt"), 10))
         }),
-        ("bin off, folder", |_, at| {
+        ("bin off, folder", Told, |_, at| {
             set_volume("NukeOnDelete", 1);
             let (item, files) = small_folder(at.join("folder"));
             Case::new(item, files)
         }),
-        ("policy, user", |_, at| {
+        ("policy, user", Told, |_, at| {
             set(HKEY_CURRENT_USER, POLICIES, "NoRecycleFiles", 1);
             Case::one(file(at.join("a.txt"), 10))
         }),
-        ("policy, machine", |_, at| {
+        ("policy, machine", Told, |_, at| {
             set(HKEY_LOCAL_MACHINE, POLICIES, "NoRecycleFiles", 1);
             Case::one(file(at.join("a.txt"), 10))
         }),
-        ("file over quota", |_, at| {
+        ("file over quota", Silent, |_, at| {
             Case::one(file(at.join("a.txt"), 30 * MB))
         }),
-        ("folder over quota, one file", |_, at| {
+        ("folder over quota, one file", Late, |_, at| {
             let (item, mut files) = small_folder(at.join("folder"));
             files.push(file(item.join("big.bin"), 30 * MB));
             Case::new(item, files)
         }),
-        ("folder over quota, many files", |_, at| {
+        ("folder over quota, many files", Late, |_, at| {
             let (item, mut files) = small_folder(at.join("folder"));
             let inner = directory(item.join("inner"));
             files.extend((0..6).map(|n| file(inner.join(format!("{n}.bin")), 5 * MB)));
             Case::new(item, files)
         }),
-        ("quota 0", |_, at| {
+        ("quota 0", Told, |_, at| {
             set_volume("MaxCapacity", 0);
             Case::one(file(at.join("a.txt"), 10))
         }),
-        ("empty file, quota 0", |_, at| {
+        ("empty file, quota 0", Told, |_, at| {
             set_volume("MaxCapacity", 0);
             Case::one(file(at.join("a.txt"), 0))
         }),
-        ("path inside over 260", |_, at| {
+        ("path inside over 260", Late, |_, at| {
             let (item, mut files) = small_folder(at.join("folder"));
             files.push(deep(&item, 3));
             Case::new(item, files)
         }),
-        ("path inside over 260 only in the bin", |_, at| {
+        ("path inside over 260 only in the bin", Recycled, |_, at| {
             let (item, mut files) = small_folder(at.join("folder"));
             let room = 245 - item.as_os_str().len() - 110;
             let inner = directory(item.join("d".repeat(100)));
             files.push(file(inner.join("e".repeat(room)), 10));
             Case::new(item, files)
         }),
-        ("path of the file over 260", |_, at| Case::one(deep(at, 3))),
-        ("path of the folder over 260", |_, at| {
+        ("path of the file over 260", Told, |_, at| {
+            Case::one(deep(at, 3))
+        }),
+        ("path of the folder over 260", Told, |_, at| {
             let deep = deep(at, 3);
             Case::new(deep.parent().unwrap().to_path_buf(), vec![deep])
         }),
-        ("extension of 250", |_, at| {
+        ("extension of 250", Told, |_, at| {
             Case::one(file(at.join(format!("a.{}", "e".repeat(250))), 10))
         }),
-        ("network share", |_, at| {
+        ("network share", Told, |_, at| {
             let text = at.to_str().unwrap();
             let share = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
             Case::one(file(share.join("a.txt"), 10))
         }),
-        ("file open, no sharing", |_, at| {
+        ("file open, no sharing", Fails, |_, at| {
             let path = file(at.join("a.txt"), 10);
             Case::one(path.clone()).holding(&path, FILE_READ_DATA, FILE_SHARE_READ)
         }),
-        ("open inside, no sharing", |_, at| {
+        ("open inside, no sharing", Fails, |_, at| {
             let (item, files) = small_folder(at.join("folder"));
             let two = files[1].clone();
             Case::new(item, files).holding(&two, FILE_READ_DATA, FILE_SHARE_READ)
         }),
-        ("open inside, all shared", |_, at| {
+        ("open inside, all shared", Fails, |_, at| {
             let (item, files) = small_folder(at.join("folder"));
             let two = files[1].clone();
             Case::new(item, files).holding(&two, FILE_READ_DATA, ALL)
         }),
-        ("open deeper, no sharing", |_, at| {
+        ("open deeper, no sharing", Fails, |_, at| {
             let (item, mut files) = small_folder(at.join("folder"));
             let inner = directory(item.join("inner"));
             files.extend((0..4).map(|n| file(inner.join(format!("{n}.txt")), 10)));
             let held = files[4].clone();
             Case::new(item, files).holding(&held, FILE_READ_DATA, FILE_SHARE_READ)
         }),
-        ("open inside, over quota", |_, at| {
+        ("open inside, over quota", Late, |_, at| {
             let (item, mut files) = small_folder(at.join("folder"));
             files.push(file(item.join("big.bin"), 30 * MB));
             let two = files[1].clone();
             Case::new(item, files).holding(&two, FILE_READ_DATA, FILE_SHARE_READ)
         }),
-        ("read-only file", |_, at| {
+        ("read-only file", Recycled, |_, at| {
             let path = file(at.join("a.txt"), 10);
             attributes(&path, "+r");
             Case::one(path)
         }),
-        ("hidden system read-only file", |_, at| {
+        ("hidden system read-only file", Recycled, |_, at| {
             let path = file(at.join("a.txt"), 10);
             attributes(&path, "+r +h +s");
             Case::one(path)
         }),
-        ("read-only inside", |_, at| {
+        ("read-only inside", Recycled, |_, at| {
             let (item, files) = small_folder(at.join("folder"));
             attributes(&files[1], "+r");
             attributes(&item, "+r +s");
@@ -1067,8 +1055,8 @@ fn cases(disk: &Disk) -> Vec<(&'static str, Prepare)> {
     if disk.file_system == "exFAT" {
         return cases;
     }
-    cases.extend::<Vec<(&'static str, Prepare)>>(vec![
-        ("sparse file over quota", |_, at| {
+    cases.extend::<Vec<(&'static str, Shell, Prepare)>>(vec![
+        ("sparse file over quota", Silent, |_, at| {
             let path = file(at.join("a.txt"), 0);
             let output = Command::new("fsutil")
                 .args(["sparse", "setflag"])
@@ -1083,14 +1071,14 @@ fn cases(disk: &Disk) -> Vec<(&'static str, Prepare)> {
                 .unwrap();
             Case::one(path)
         }),
-        ("junction", |_, at| {
+        ("junction", Recycled, |_, at| {
             let (target, mut files) = small_folder(at.join("target"));
             let link = at.join("link");
             junction(&link, &target);
             files.push(link.clone());
             Case::new(link, files)
         }),
-        ("junction inside", |_, at| {
+        ("junction inside", Recycled, |_, at| {
             let (target, mut files) = small_folder(at.join("target"));
             files.push(file(target.join("big.bin"), 30 * MB));
             let (item, more) = small_folder(at.join("folder"));
@@ -1099,7 +1087,7 @@ fn cases(disk: &Disk) -> Vec<(&'static str, Prepare)> {
             files.push(item.join("link"));
             Case::new(item, files)
         }),
-        ("junction inside, over quota", |_, at| {
+        ("junction inside, over quota", Late, |_, at| {
             let (target, mut files) = small_folder(at.join("target"));
             let (item, more) = small_folder(at.join("folder"));
             junction(&item.join("link"), &target);
@@ -1107,14 +1095,14 @@ fn cases(disk: &Disk) -> Vec<(&'static str, Prepare)> {
             files.push(file(item.join("big.bin"), 30 * MB));
             Case::new(item, files)
         }),
-        ("unreadable folder inside, over quota", |_, at| {
+        ("unreadable folder inside, over quota", Fails, |_, at| {
             let (item, mut files) = small_folder(at.join("folder"));
             let inner = directory(item.join("inner"));
             files.push(file(inner.join("big.bin"), 30 * MB));
             deny(&inner);
             Case::new(item, files)
         }),
-        ("unreadable folder inside, path over 260", |_, at| {
+        ("unreadable folder inside, path over 260", Fails, |_, at| {
             let (item, mut files) = small_folder(at.join("folder"));
             let inner = directory(item.join("inner"));
             files.push(deep(&inner, 3));
@@ -1143,80 +1131,84 @@ fn deny(folder: &Path) {
     assert!(command.output().unwrap().status.success());
 }
 
+/// The Bin settings of a new disk, as Windows works them out: in megabytes, a tenth of the first
+/// 40 GB and a twentieth of the rest.
+fn default_capacity(total: u64) -> u32 {
+    let megabytes = total / MB;
+    let first = megabytes.min(40 * 1024);
+    ((first * 2 + (megabytes - first)) / 20) as u32
+}
+
+fn volume_settings() -> (Option<u32>, Option<u32>) {
+    let key = volume_key();
+    (
+        get(HKEY_CURRENT_USER, &key, "MaxCapacity"),
+        get(HKEY_CURRENT_USER, &key, "NukeOnDelete"),
+    )
+}
+
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn first_use() {
     let disk = Disk::new();
     let version = r#"$v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-        $u = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $e = @(Get-Process explorer -ErrorAction SilentlyContinue).Count
         $s = (Get-Process -Id $PID).SessionId
-        "$($v.ProductName) $($v.CurrentBuild).$($v.UBR) session $s explorer $e user $u""#;
+        "$($v.ProductName) $($v.CurrentBuild).$($v.UBR) session $s explorer $e""#;
     disk.fact(powershell(version, ""));
-    disk.fact(format!("elevated {}", is_elevated()));
-    disk.fact(format!("bin before: {:?}", disk.bin_folders()));
-    let report = shell(&["query".into()]);
-    disk.fact(format!(
-        "query {:?}, folders then {:?}",
-        report.query,
-        disk.bin_folders()
-    ));
+    // Which part of Windows knows the two settings.
+    let readers = r#"foreach ($n in 'NukeOnDelete','NoRecycleFiles','RecycleBinSize','NeedToPurge') {
+        $f = Get-ChildItem C:\Windows\System32\*.dll, C:\Windows\explorer.exe | Where-Object {
+            $_.Length -lt 100MB -and [Text.Encoding]::GetEncoding(28591).GetString(
+            [IO.File]::ReadAllBytes($_.FullName)).Contains(($n.ToCharArray() -join "`0")) }
+        "${n}: $($f.Name)" }"#;
+    if let Some(text) = answer(readers, "", 400) {
+        text.lines().for_each(|line| disk.fact(line));
+    }
+    assert!(is_elevated());
 
-    let settings = || {
-        let key = volume_key();
-        let value = |name| get(HKEY_CURRENT_USER, &key, name);
-        format!(
-            "MaxCapacity {:?} NukeOnDelete {:?}",
-            value("MaxCapacity"),
-            value("NukeOnDelete")
-        )
-    };
-    disk.fact(format!("settings before: {}", settings()));
-    for threads in ["threads\n", ""] {
-        let path = file(disk.folder().join("a.txt"), 10);
-        let report = shell(&[format!("{threads}delete\t{}", path.display())]);
-        disk.fact(format!(
-            "mta {} {report} {:?}",
-            !threads.is_empty(),
-            disk.fate(&[path])
-        ));
+    if disk.bin().exists() {
+        remove(&disk.bin());
     }
-    disk.fact(format!("settings after: {}", settings()));
-    let total = powershell(
-        "(Get-PSDrive $env:UNHOARD_ARGUMENT).Free + (Get-PSDrive $env:UNHOARD_ARGUMENT).Used",
-        &disk.root.to_str().unwrap()[..1],
-    );
-    disk.fact(format!("size of the disk {total}"));
-    let script = format!(
-        r"Get-ChildItem 'HKCU:\{BIT_BUCKET}' -Recurse | ForEach-Object {{ $k = $_; $k.Name.Substring(60) + ' ' + (($k.GetValueNames() | ForEach-Object {{ $_ + '=' + $k.GetValue($_) }}) -join ' ') }}; (Get-Volume C).Size; (Get-Partition -DriveLetter C).Guid"
-    );
-    for line in powershell(&script, "").lines() {
-        disk.fact(format!("registry {line}"));
-    }
-    for folder in disk.bin_folders() {
-        let attributes = fs::metadata(&folder).unwrap().file_attributes();
+    assert_eq!(shell(&["query".into()]).query, [(0, 0, 0)]);
+    // To ask is enough: Windows makes the folder of the user, with the access it wants.
+    let folder = disk.user_folder();
+    if disk.file_system != "exFAT" {
+        let user = folder.file_name().unwrap().to_str().unwrap().to_owned();
+        let script = "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
+        assert_eq!(user, powershell(script, ""));
         disk.fact(format!(
-            "{} attributes {attributes:x} {}",
-            folder.display(),
+            "access {} | {}",
+            access(&disk.bin()),
             access(&folder)
         ));
-        for entry in fs::read_dir(&folder).unwrap() {
-            let entry = entry.unwrap();
-            let attributes = entry.metadata().unwrap().file_attributes();
-            let text = fs::read(entry.path())
-                .map(|bytes| hex(&bytes))
-                .unwrap_or_default();
-            disk.fact(format!("  {:?} {attributes:x} {text}", entry.file_name()));
-        }
     }
-    for entry in disk.entries() {
+    let expected = (Some(default_capacity(disk.total)), Some(0));
+    assert_eq!(volume_settings(), expected);
+
+    for threads in ["threads\n", ""] {
+        let path = file(disk.folder().join("a.txt"), 10);
+        let before = now();
+        let report = shell(&[format!("{threads}delete\t{}", path.display())]);
+        assert!(!report.hung);
+        assert_eq!(report.done, [(0, "false".to_owned())]);
+        assert_eq!(disk.fate(std::slice::from_ref(&path)), Fate::in_bin(1));
+        let entries = disk.entries();
+        let entry = entries
+            .iter()
+            .find(|entry| Path::new(&entry.original) == path);
+        let entry = entry.unwrap();
         assert_eq!((entry.version, entry.size), (2, 10));
         assert_eq!(entry.bytes, 28 + 2 * (entry.original.len() + 1));
-        disk.fact(format!(
-            "{entry:?} now {} access {}",
-            now(),
-            access(&entry.card)
-        ));
+        assert!(before - 10_000_000 < entry.deleted && entry.deleted < now() + 10_000_000);
+        assert_eq!(entry.content.parent().unwrap(), folder);
+        let name = entry.content.file_name().unwrap().to_str().unwrap();
+        let random = name
+            .strip_prefix("$R")
+            .unwrap()
+            .strip_suffix(".txt")
+            .unwrap();
+        assert!(random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric()));
     }
 }
 
@@ -1224,11 +1216,11 @@ fn first_use() {
 #[ignore = "only on the virtual disks of CI"]
 fn what_is_lost() {
     let disk = Disk::new();
-    for (name, prepare) in cases(&disk) {
+    for (name, shell, prepare) in cases(&disk) {
         for (how, flags, rules) in [
-            ("plain", USUAL, ""),
-            ("refuse", USUAL, "refuse"),
-            ("warn+refuse", USUAL | NUKE_WARNING, "refuse"),
+            ("asked", USUAL, ""),
+            ("refused", USUAL, "refuse"),
+            ("warned", USUAL | NUKE_WARNING, "refuse"),
         ] {
             disk.reset();
             set_volume("MaxCapacity", QUOTA);
@@ -1238,17 +1230,33 @@ fn what_is_lost() {
             let report = recycle(&case.item, flags, rules);
             let fate = disk.fate(&case.files);
             drop(case.held);
-            disk.fact(format!("LOST {name} | {how} | {report}| {fate:?}"));
+            let what = format!("{name}, {how}: {report}| {fate:?}");
+            disk.fact(&what);
+
+            let first = report.asked.first().map(Asked::recycles);
+            assert_eq!(first, Some(shell != Told), "{what}");
+            // The window that `NUKE_WARNING` opens in spite of all the other flags.
+            let window = how == "warned" && matches!(shell, Late | Silent);
+            assert_eq!(report.hung, window, "{what}");
+            match shell {
+                Recycled => assert!(fate.gone == 0 && fate.bin > 0, "{what}"),
+                Silent if how != "warned" => assert_eq!(fate, Fate::gone(1), "{what}"),
+                Told | Late if how == "asked" => assert!(fate.gone > 0, "{what}"),
+                _ => assert_eq!((fate.gone, fate.bin), (0, 0), "{what}"),
+            }
+            if shell == Silent && !window {
+                // Nothing but the missing new item tells it, once it is too late.
+                assert_eq!(report.asked.len(), 2, "{what}");
+                assert_eq!(report.done, [(0, "false".to_owned())], "{what}");
+                assert_eq!(report.asked[1].new, "-", "{what}");
+            }
             remove(&at);
         }
     }
     disk.reset();
     let path = file(disk.folder().join("a.txt"), 10);
-    let report = recycle(&path, USUAL, "never");
-    disk.fact(format!(
-        "LOST error for every item | {report}| {:?}",
-        disk.fate(&[path])
-    ));
+    recycle(&path, USUAL, "never");
+    assert_eq!(disk.fate(&[path]), Fate::left(1));
 }
 
 #[test]
@@ -1260,80 +1268,51 @@ fn what_changes_meanwhile() {
         set_volume("MaxCapacity", QUOTA);
         set_volume("NukeOnDelete", 0);
     };
-    for refuse in ["", ",refuse"] {
-        for what in ["off", "shrink", "policy", "grow", "resize", "deepen"] {
-            ready();
-            let (item, mut files) = small_folder(disk.folder().join("folder"));
-            files.push(file(item.join("three.bin"), 2 * MB));
-            let rule = match what {
-                "grow" => {
-                    files.push(item.join("new.bin"));
-                    format!("grow={}", files[3].display())
-                }
-                "resize" => format!("resize={}", files[2].display()),
-                "deepen" => format!("deepen={}", item.display()),
-                _ => what.to_owned(),
-            };
-            let report = recycle(&item, USUAL, &format!("{rule}{refuse}"));
-            disk.fact(format!(
-                "MEANWHILE {what}{refuse} | {report}| {:?}",
-                disk.fate(&files)
-            ));
-        }
-    }
-    // The same process deletes before and after a change of the settings.
-    for refuse in ["", "refuse"] {
-        for (what, change) in [("off", "NukeOnDelete=1"), ("smaller", "MaxCapacity=1")] {
-            ready();
-            let at = disk.folder();
-            let files = ["a.bin", "b.bin"].map(|name| file(at.join(name), 2 * MB));
-            let report = shell(&[
-                format!("rules\t{refuse}"),
-                format!("delete\t{}", files[0].display()),
-                format!("volume\t{change}"),
-                format!("delete\t{}", files[1].display()),
-            ]);
-            disk.fact(format!(
-                "SAME PROCESS {what} {refuse} | {report}| {:?}",
-                disk.fate(&files)
-            ));
-        }
+    // Between the question of the sink and the move nothing is looked at again.
+    for what in ["off", "shrink", "policy", "grow", "resize", "deepen"] {
         ready();
-        set_volume("NukeOnDelete", 1);
+        let (item, mut files) = small_folder(disk.folder().join("folder"));
+        files.push(file(item.join("three.bin"), 2 * MB));
+        let rule = match what {
+            "grow" => {
+                files.push(item.join("new.bin"));
+                format!("grow={}", files[3].display())
+            }
+            "resize" => format!("resize={}", files[2].display()),
+            "deepen" => format!("deepen={}", item.display()),
+            _ => what.to_owned(),
+        };
+        let report = recycle(&item, USUAL, &format!("{rule},refuse"));
+        let count = files.len() as u32;
+        assert_eq!(disk.fate(&files), Fate::in_bin(count), "{what}: {report}");
+    }
+    // A process keeps the settings it found at its first deletion.
+    let twice = |before: [(&str, u32); 2], change: &str| {
+        ready();
+        for (name, value) in before {
+            set_volume(name, value);
+        }
         let at = disk.folder();
-        let files = ["a.bin", "b.bin"].map(|name| file(at.join(name), 2 * MB));
+        let files =
+            [("a.bin", 10), ("b.bin", 2 * MB)].map(|(name, size)| file(at.join(name), size));
         let report = shell(&[
             "rules\trefuse".to_owned(),
             format!("delete\t{}", files[0].display()),
-            "volume\tNukeOnDelete=0".to_owned(),
+            format!("volume\t{change}"),
             format!("delete\t{}", files[1].display()),
         ]);
-        disk.fact(format!(
-            "SAME PROCESS on {refuse} | {report}| {:?}",
-            disk.fate(&files)
-        ));
-    }
-    // The settings never stand still.
-    for (name, values) in [("NukeOnDelete", "0/1"), ("MaxCapacity", "20/1")] {
-        ready();
-        let at = disk.folder();
-        let files: Vec<PathBuf> = (0..200)
-            .map(|n| file(at.join(format!("{n}.bin")), 2 * MB))
-            .collect();
-        set_volume("MaxCapacity", 1000);
-        let values = values.replace("20", "1000");
-        let report = shell(&[
-            "rules\trefuse".to_owned(),
-            "quiet".to_owned(),
-            format!("toggle\t{name}={values}"),
-            format!("each\t{}", at.display()),
-        ]);
-        let refused = report.asked.iter().filter(|asked| !asked.after).count();
-        disk.fact(format!(
-            "RACE {name} | refused {refused} | {report}| {:?}",
-            disk.fate(&files)
-        ));
-    }
+        disk.fact(format!("same process, then {change}: {report}"));
+        files.map(|file| disk.fate(&[file]))
+    };
+    let on = [("NukeOnDelete", 0), ("MaxCapacity", QUOTA)];
+    let off = [("NukeOnDelete", 1), ("MaxCapacity", QUOTA)];
+    let small = [("NukeOnDelete", 0), ("MaxCapacity", 1)];
+    assert_eq!(twice(on, "NukeOnDelete=1"), [Fate::in_bin(1); 2]);
+    assert_eq!(twice(on, "MaxCapacity=1"), [Fate::in_bin(1); 2]);
+    assert_eq!(twice(off, "NukeOnDelete=0"), [Fate::left(1); 2]);
+    // Lost, although the settings anyone else reads have room for it.
+    let lost = [Fate::in_bin(1), Fate::gone(1)];
+    assert_eq!(twice(small, "MaxCapacity=1000"), lost);
 }
 
 #[test]
@@ -1343,33 +1322,32 @@ fn what_arrives() {
     let at = disk.folder();
     let (folder, files) = small_folder(at.join("folder"));
     let single = file(at.join("name.with.dots.txt"), 12_345);
-    for (item, inner) in [(folder, Some(&files[0])), (single, None)] {
+    // exFAT numbers a file by where its folder lists it.
+    let lasting = disk.file_system != "exFAT";
+    for (item, inner, size) in [(folder, Some(&files[0]), 20), (single, None, 12_345)] {
         let before = (id(&item), inner.map(|path| id(path)));
         let rights = access(&item);
         let report = recycle(&item, USUAL, "refuse");
-        let new = report.asked.iter().find(|asked| asked.after).unwrap();
+        let new = PathBuf::from(&report.asked[1].new);
         let entries = disk.entries();
         let entry = entries
             .iter()
-            .find(|entry| Path::new(&entry.original) == item)
-            .unwrap();
-        disk.fact(format!(
-            "ARRIVED {report}| told {} | found {entry:?}",
-            new.new
-        ));
-        let content = entry.content.clone();
+            .find(|entry| Path::new(&entry.original) == item);
+        let entry = entry.unwrap();
+        assert_eq!((&entry.content, entry.size), (&new, size));
         let after = (
-            id(&content),
-            inner.map(|path| id(&content.join(path.file_name().unwrap()))),
+            id(&new),
+            inner.map(|path| id(&new.join(path.file_name().unwrap()))),
         );
+        assert_eq!(before.0 == after.0, lasting);
+        assert_eq!(before.1, after.1);
+        let there_rights = access(&new);
+        assert!(restore(&new) && there(&item));
         disk.fact(format!(
-            "ARRIVED same ids {} {before:x?} {after:x?}",
-            before == after
+            "access {rights} | in the Bin {there_rights} | back {}",
+            access(&item)
         ));
-        disk.fact(format!(
-            "ARRIVED same access {} {rights}",
-            rights == access(&content)
-        ));
+        disk.fact(format!("card after restoring: {}", there(&entry.card)));
     }
     // Twice from the same place.
     let path = at.join("again.txt");
@@ -1377,13 +1355,18 @@ fn what_arrives() {
         file(&path, size);
         let before = id(&path);
         let report = recycle(&path, USUAL, "refuse");
-        let new = PathBuf::from(&report.asked.iter().find(|asked| asked.after).unwrap().new);
-        let arrived = fs::metadata(&new).map(|new| new.len());
-        disk.fact(format!(
-            "ARRIVED again {size}: {arrived:?} same id {}",
-            there(&new) && id(&new) == before
-        ));
+        let new = PathBuf::from(&report.asked[1].new);
+        assert_eq!(fs::metadata(&new).unwrap().len(), size);
+        assert_eq!(id(&new) == before, lasting);
     }
+}
+
+/// The names of what is in the Bin, the oldest first.
+fn names(disk: &Disk) -> String {
+    let mut entries = disk.entries();
+    entries.sort_by_key(|entry| entry.deleted);
+    let name = |entry: &Entry| entry.original.rsplit('\\').next().unwrap().to_owned();
+    entries.iter().map(name).collect::<Vec<_>>().join(" ")
 }
 
 #[test]
@@ -1391,62 +1374,34 @@ fn what_arrives() {
 fn when_the_bin_is_full() {
     let disk = Disk::new();
     set_volume("MaxCapacity", QUOTA);
-    set_volume("NukeOnDelete", 0);
     let at = disk.folder();
-    let names = |disk: &Disk| {
-        let mut entries = disk.entries();
-        entries.sort_by_key(|entry| entry.deleted);
-        let name = |entry: &Entry| entry.original.rsplit('\\').next().unwrap().to_owned();
-        entries.iter().map(name).collect::<Vec<_>>().join(" ")
-    };
-    // Deleted neither in the order of their names nor in that of their dates.
-    let files = ["d", "a", "c", "b", "f", "e"].map(|name| file(at.join(name), 6 * MB));
-    for path in &files {
-        let report = recycle(path, USUAL, "refuse");
-        let cards: Vec<usize> = report.asked.iter().map(|asked| asked.cards).collect();
-        disk.fact(format!(
-            "FULL {:?} cards {cards:?} {report}| holds {}",
-            path.file_name().unwrap(),
-            names(&disk)
-        ));
-        thread::sleep(Duration::from_millis(1100));
-        disk.fact(format!("FULL later holds {}", names(&disk)));
+    let limit = u64::from(QUOTA) * MB;
+    for (name, size, fate) in [
+        ("a", limit - 1, Fate::in_bin(1)),
+        ("b", limit, Fate::in_bin(1)),
+        ("c", limit + 1, Fate::gone(1)),
+    ] {
+        let path = file(at.join(name), size);
+        recycle(&path, USUAL, "refuse");
+        assert_eq!(disk.fate(&[path]), fate, "{size}");
     }
-    for size in [19 * MB, 20 * MB - 1, 20 * MB, 20 * MB + 1, 21 * MB] {
-        let small = file(at.join(format!("small{size}")), 10);
-        recycle(&small, USUAL, "refuse");
-        let path = file(at.join(format!("size{size}")), size);
-        let report = recycle(&path, USUAL, "refuse");
-        disk.fact(format!("FULL {size} {report}| holds {}", names(&disk)));
-    }
-    // Made smaller while it holds things.
-    disk.reset();
-    set_volume("MaxCapacity", QUOTA);
-    for name in ["g", "h", "i"] {
-        recycle(&file(at.join(name), 6 * MB), USUAL, "refuse");
-    }
-    set_volume("MaxCapacity", 7);
-    shell(&["query".into()]);
-    disk.fact(format!("FULL smaller, only asked: {}", names(&disk)));
-    let report = recycle(&file(at.join("j"), 10), USUAL, "refuse");
-    disk.fact(format!("FULL smaller {report}| holds {}", names(&disk)));
+    // Twice what it may hold.
+    assert_eq!(names(&disk), "a b");
+    let purge = get(HKEY_CURRENT_USER, &volume_key(), "NeedToPurge");
+    assert_eq!(purge, Some(1));
+
     set_volume("NukeOnDelete", 1);
-    let report = recycle(&file(at.join("k"), 10), USUAL, "refuse");
-    disk.fact(format!("FULL off {report}| holds {}", names(&disk)));
-    let report = recycle(&file(at.join("l"), 10), USUAL, "");
-    disk.fact(format!(
-        "FULL off, not refused {report}| holds {}",
-        names(&disk)
-    ));
+    recycle(&file(at.join("d"), 10), USUAL, "");
+    assert_eq!(names(&disk), "a b", "turned off");
 }
 
 /// The largest file taken, to the megabyte.
-fn capacity(disk: &Disk, most: u64) -> u64 {
+fn capacity(disk: &Disk, most: u32) -> u32 {
     let (mut takes, mut refuses) = (0, most);
     while refuses - takes > 1 {
         let size = (takes + refuses) / 2;
         let at = disk.folder();
-        let path = file(at.join("a.bin"), size * MB);
+        let path = file(at.join("a.bin"), u64::from(size) * MB);
         recycle(&path, USUAL, "refuse");
         if disk.fate(&[path]).bin == 1 {
             takes = size;
@@ -1463,93 +1418,93 @@ fn capacity(disk: &Disk, most: u64) -> u64 {
 #[ignore = "only on the virtual disks of CI"]
 fn where_the_settings_are() {
     let disk = Disk::new();
-    let most = 1024;
+    let usual = default_capacity(disk.total);
     let user = HKEY_CURRENT_USER;
     let machine = HKEY_LOCAL_MACHINE;
-    let settings: [(&str, &dyn Fn()); 12] = [
-        ("no key", &|| {}),
-        ("empty key", &|| set_volume("Other", 1)),
-        ("only NukeOnDelete=0", &|| set_volume("NukeOnDelete", 0)),
-        ("only MaxCapacity=50", &|| set_volume("MaxCapacity", 50)),
-        ("MaxCapacity=5000", &|| set_volume("MaxCapacity", 5000)),
-        ("policy 10% user", &|| {
-            set(user, POLICIES, "RecycleBinSize", 10)
+    let settings: [(&str, u32, &dyn Fn()); 10] = [
+        ("no key", usual, &|| {}),
+        ("empty key", usual, &|| set_volume("Other", 1)),
+        ("only NukeOnDelete=0", usual, &|| {
+            set_volume("NukeOnDelete", 0)
         }),
-        ("policy 10% machine", &|| {
-            set(machine, POLICIES, "RecycleBinSize", 10)
+        ("only MaxCapacity=50", 50, &|| set_volume("MaxCapacity", 50)),
+        ("more than usual", usual + 100, &|| {
+            set_volume("MaxCapacity", usual + 100)
         }),
-        ("policy 3% user, MaxCapacity=500", &|| {
-            set(user, POLICIES, "RecycleBinSize", 3);
-            set_volume("MaxCapacity", 500);
+        ("policy 3% user", usual, &|| {
+            set(user, POLICIES, "RecycleBinSize", 3)
         }),
-        ("policy 3% user, 30% machine", &|| {
-            set(user, POLICIES, "RecycleBinSize", 3);
-            set(machine, POLICIES, "RecycleBinSize", 30);
+        ("policy 3% machine", usual, &|| {
+            set(machine, POLICIES, "RecycleBinSize", 3)
         }),
-        ("policy 0% user", &|| {
-            set(user, POLICIES, "RecycleBinSize", 0)
-        }),
-        ("policy NoRecycleFiles=0, NukeOnDelete=1", &|| {
+        ("policy allows, off", 0, &|| {
             set(user, POLICIES, "NoRecycleFiles", 0);
             set_volume("NukeOnDelete", 1);
         }),
-        ("machine BitBucket NukeOnDelete=1", &|| {
-            set(machine, BIT_BUCKET, "NukeOnDelete", 1);
-            set(machine, BIT_BUCKET, "UseGlobalSettings", 1);
+        ("machine policy allows, user forbids", 0, &|| {
+            set(user, POLICIES, "NoRecycleFiles", 1);
+            set(machine, POLICIES, "NoRecycleFiles", 0);
+        }),
+        ("machine policy forbids, user allows", 0, &|| {
+            set(user, POLICIES, "NoRecycleFiles", 0);
+            set(machine, POLICIES, "NoRecycleFiles", 1);
         }),
     ];
-    for (name, change) in settings {
+    let mut found = Vec::new();
+    for (name, expected, change) in settings {
         disk.reset();
         change();
-        let takes = capacity(&disk, most);
-        let key = volume_key();
-        let value = |name| get(user, &key, name);
+        let takes = capacity(&disk, 700);
         disk.fact(format!(
-            "SETTING {name}: takes {takes} MB, then MaxCapacity {:?} NukeOnDelete {:?}",
-            value("MaxCapacity"),
-            value("NukeOnDelete")
+            "{name}: takes {takes} MB, then {:?}",
+            volume_settings()
         ));
-        for name in ["NukeOnDelete", "UseGlobalSettings"] {
-            forget(machine, BIT_BUCKET, name);
-        }
+        found.push((name, takes == expected));
     }
+    assert!(found.iter().all(|(_, right)| *right), "{found:?}");
 }
 
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn what_the_size_gives() {
     let disk = Disk::new();
-    let report = recycle(&file(disk.folder().join("a.txt"), 10), USUAL, "refuse");
-    let value = get(HKEY_CURRENT_USER, &volume_key(), "MaxCapacity");
-    disk.fact(format!(
-        "SIZE {report}| MaxCapacity {value:?}, takes {} MB",
-        capacity(&disk, 20_000)
-    ));
+    let usual = default_capacity(disk.total);
+    assert!(usual > 4096, "too small a disk to tell");
+    assert_eq!(capacity(&disk, 20_000), usual);
+    assert_eq!(volume_settings(), (Some(usual), Some(0)));
 }
 
-type Way = (&'static str, u32, u32);
+/// Whether what is held this way can still be moved: by the Shell, and by handle.
+type Way = (&'static str, u32, u32, bool);
 
 const WAYS: [Way; 6] = [
-    ("attributes, all shared", FILE_READ_ATTRIBUTES, ALL),
-    ("attributes, no delete", FILE_READ_ATTRIBUTES, NO_DELETE),
-    ("read, all shared", FILE_READ_DATA, ALL),
-    ("read, no delete", FILE_READ_DATA, NO_DELETE),
-    ("delete, all shared", DELETE, ALL),
-    ("delete, no delete", DELETE, NO_DELETE),
+    ("attributes, all shared", FILE_READ_ATTRIBUTES, ALL, true),
+    (
+        "attributes, no delete",
+        FILE_READ_ATTRIBUTES,
+        NO_DELETE,
+        true,
+    ),
+    ("read, all shared", FILE_READ_DATA, ALL, true),
+    ("read, no delete", FILE_READ_DATA, NO_DELETE, false),
+    ("delete, all shared", DELETE, ALL, true),
+    ("delete, no delete", DELETE, NO_DELETE, false),
 ];
 
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn with_things_held() {
     let disk = Disk::new();
-    recycle(&file(disk.folder().join("first"), 10), USUAL, "refuse");
+    shell(&["query".into()]);
     let user = disk.user_folder();
     let mut count = 0;
-    let mut own = |item: &Path, access: u32, share: u32| {
+    let mut own = |item: &Path, share: u32| {
         count += 1;
-        let held = hold(item, access | DELETE | SYNCHRONIZE, share)?;
-        rename(&held, &user.join(format!("$RUNH{count:03}")))?;
-        Ok::<_, io::Error>(there(&user.join(format!("$RUNH{count:03}"))) && !there(item))
+        let target = user.join(format!("$RUNH{count:03}"));
+        let held = hold(item, DELETE | SYNCHRONIZE, share)?;
+        rename(&held, &target)?;
+        assert!(there(&target) && !there(item));
+        Ok::<_, io::Error>(())
     };
     for folder in [false, true] {
         let make = |at: &Path| {
@@ -1564,66 +1519,135 @@ fn with_things_held() {
         let inner = directory(outer.join("inner"));
         let (first, files) = make(&inner);
         let (second, _) = make(&outer);
-        let (third, _) = make(&directory(outer.join("other")));
-        let mut held = Vec::new();
+        let mut around = Vec::new();
         for path in [&disk.root, &outer, &inner, &disk.bin(), &user] {
-            held.push(hold(path, FILE_LIST_DIRECTORY, NO_DELETE).unwrap());
+            around.push(hold(path, FILE_LIST_DIRECTORY, NO_DELETE).unwrap());
         }
-        let moved = fs::rename(&inner, outer.join("elsewhere"));
-        let report = recycle(&first, USUAL, "refuse");
-        disk.fact(format!(
-            "HELD folder {folder} around: they move {moved:?} | {report}| {:?}",
-            disk.fate(&files)
-        ));
-        disk.fact(format!(
-            "HELD folder {folder} around, own: {:?}",
-            own(&second, 0, NO_DELETE)
-        ));
-        drop(held);
-        // As if the folders were held without a word about reading them.
+        for path in [&inner, &outer] {
+            let moved = fs::rename(path, disk.root.join("elsewhere"));
+            assert!(moved.is_err(), "{}", path.display());
+        }
+        recycle(&first, USUAL, "refuse");
+        assert_eq!(disk.fate(&files), Fate::in_bin(files.len() as u32));
+        own(&second, NO_DELETE).unwrap();
+        drop(around);
+        // Held only to read its attributes, a folder can be moved all the same.
         let light = hold(&outer, FILE_READ_ATTRIBUTES, NO_DELETE).unwrap();
-        let moved = fs::rename(&outer, disk.root.join(format!("moved{folder}")));
-        disk.fact(format!(
-            "HELD folder {folder} by attributes only: they move {:?}",
-            moved.is_ok()
-        ));
+        fs::rename(&outer, disk.root.join(format!("moved {folder}"))).unwrap();
         drop(light);
-        let _ = third;
-        for (name, access, share) in WAYS {
+
+        for (name, access, share, movable) in WAYS {
             let (item, files) = make(&disk.folder());
             let held = hold(&item, access, share).unwrap();
             let report = recycle(&item, USUAL, "refuse");
-            disk.fact(format!(
-                "HELD itself folder {folder} {name}: {report}| {:?}",
-                disk.fate(&files)
-            ));
+            let count = files.len() as u32;
+            let expected = if movable {
+                Fate::in_bin(count)
+            } else {
+                Fate::left(count)
+            };
+            assert_eq!(disk.fate(&files), expected, "{name}: {report}");
             drop(held);
-            let (item, _) = make(&disk.folder());
+            let (item, files) = make(&disk.folder());
             let held = hold(&item, access, share).unwrap();
-            let shared = own(&item, 0, ALL);
-            disk.fact(format!(
-                "HELD itself folder {folder} {name}, own: {shared:?}"
-            ));
+            assert_eq!(own(&item, ALL).is_ok(), movable, "{name}");
+            assert_eq!(files.iter().all(|file| there(file)), !movable, "{name}");
             drop(held);
         }
     }
-    for (name, access, share) in WAYS {
+    // A folder does not move while anything in it is open, in whatever way.
+    for (name, access, share, _) in WAYS {
         let (item, files) = small_folder(disk.folder().join("item"));
         let held = hold(&files[0], access, share).unwrap();
         let report = recycle(&item, USUAL, "refuse");
-        disk.fact(format!(
-            "HELD inside {name}: {report}| {:?}",
-            disk.fate(&files)
-        ));
+        assert_eq!(disk.fate(&files), Fate::left(2), "{name}: {report}");
+        let error = own(&item, ALL).unwrap_err();
+        disk.fact(format!("inside, {name}: {report}| by handle {error}"));
+        assert_eq!(disk.fate(&files), Fate::left(2), "{name}");
         drop(held);
-        let (item, files) = small_folder(disk.folder().join("item"));
-        let held = hold(&files[0], access, share).unwrap();
-        let moved = own(&item, 0, ALL);
-        disk.fact(format!(
-            "HELD inside {name}, own: {moved:?}, left {}",
-            there(&files[0]) && there(&files[1])
-        ));
-        drop(held);
+    }
+}
+
+/// Moves an item to the Bin as Windows does, but by handle: first the card, then the content.
+fn own(folder: &Path, item: &Path, name: &str, size: u64) -> io::Result<(PathBuf, PathBuf)> {
+    let extension = item.extension().map(|text| text.to_str().unwrap());
+    // One that would make the new name too long is left out: Explorer does not need it.
+    let extension = extension.filter(|text| text.len() < 100);
+    let extension = extension.map_or(String::new(), |text| format!(".{text}"));
+    let path = |sign: char| folder.join(format!("${sign}{name}{extension}"));
+    let held = hold(item, DELETE | SYNCHRONIZE, FILE_SHARE_READ)?;
+    fs::write(path('I'), card(item, size))?;
+    if let Err(error) = rename(&held, &path('R')) {
+        fs::remove_file(path('I'))?;
+        return Err(error);
+    }
+    Ok((path('I'), path('R')))
+}
+
+/// Every case that the Shell deletes for good goes to the Bin by handle, whole or not at all, and
+/// Windows brings it back.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn moved_by_handle() {
+    let disk = Disk::new();
+    shell(&["query".into()]);
+    let user = disk.user_folder();
+    let lasting = disk.file_system != "exFAT";
+    for (class, works) in [(FileRenameInfo, true), (FileRenameInfoEx, lasting)] {
+        let make = || {
+            let item = file(disk.folder().join("a.txt"), 10);
+            let held = hold(&item, DELETE | SYNCHRONIZE, FILE_SHARE_READ).unwrap();
+            (item, held)
+        };
+        let (item, held) = make();
+        let target = user.join(format!("$RWAY{class:03}.txt"));
+        let moved = rename_as(&held, class, &long(&target));
+        assert_eq!(moved.is_ok(), works, "{class}: {moved:?}");
+        assert_eq!((there(&target), there(&item)), (works, !works));
+        // A name that is taken stays what it is.
+        file(user.join(format!("$RTAKEN{class}")), 3);
+        let (item, held) = make();
+        let taken = user.join(format!("$RTAKEN{class}"));
+        rename_as(&held, class, &long(&taken)).unwrap_err();
+        assert!(there(&item) && fs::metadata(&taken).unwrap().len() == 3);
+    }
+    let mut count = 0;
+    for (name, _, prepare) in cases(&disk) {
+        if name == "network share" {
+            continue;
+        }
+        disk.reset();
+        let at = disk.folder();
+        let case = prepare(&disk, &at);
+        count += 1;
+        let before = id(&case.item);
+        let outside = case
+            .files
+            .iter()
+            .filter(|file| !file.starts_with(&case.item));
+        let outside = outside.count() as u32;
+        let inside = case.files.len() as u32 - outside;
+        let moved = own(&user, &case.item, &format!("UNH{count:03}"), 10);
+        let fate = disk.fate(&case.files);
+        assert_eq!(moved.is_err(), !case.held.is_empty(), "{name}: {moved:?}");
+        match moved {
+            Ok((_, content)) => {
+                let expected = Fate {
+                    left: outside,
+                    bin: inside,
+                    gone: 0,
+                };
+                assert_eq!(fate, expected, "{name}");
+                assert_eq!(id(&content) == before, lasting, "{name}");
+                assert!(restore(&content), "{name}");
+                assert_eq!(id(&case.item) == before, lasting, "{name}");
+            }
+            Err(error) => disk.fact(format!("{name}: {error}")),
+        }
+        let all = Fate::left(case.files.len() as u32);
+        assert_eq!(disk.fate(&case.files), all, "{name}");
+        drop(case.held);
+        remove(&at);
     }
 }
 
@@ -1632,169 +1656,164 @@ fn with_things_held() {
 fn an_entry_of_our_own() {
     let disk = Disk::new();
     set_volume("MaxCapacity", QUOTA);
-    recycle(&file(disk.folder().join("first"), 10), USUAL, "refuse");
-    let user = disk.user_folder();
-    let own = |item: &Path, name: &str, size: u64| {
-        let extension = item
-            .extension()
-            .map_or(String::new(), |text| format!(".{}", text.to_str().unwrap()));
-        let info = user.join(format!("$I{name}{extension}"));
-        let content = user.join(format!("$R{name}{extension}"));
-        fs::write(&info, card(item, size)).unwrap();
-        let held = hold(item, DELETE | SYNCHRONIZE, ALL).unwrap();
-        rename(&held, &content).unwrap();
-        (info, content)
-    };
-    let shown = |what: &str| {
-        let list: Vec<String> = listed()
-            .iter()
-            .map(|[path, from, name, size]| {
-                format!(
-                    "{} <{from}> {name} {size}",
-                    path.rsplit('\\').next().unwrap()
-                )
-            })
-            .collect();
-        let report = shell(&["query".into()]);
-        disk.fact(format!(
-            "OWN {what}: shown {list:?} query {:?}",
-            report.query
-        ));
-    };
     let at = disk.folder();
-    let single = file(at.join("own.txt"), 1000);
-    let read_only = file(at.join("readonly.txt"), 1000);
-    attributes(&read_only, "+r");
-    let (folder, files) = small_folder(at.join("own folder"));
-    let deep_folder = directory(at.join("deep folder"));
-    let deepest = deep(&deep_folder, 3);
-    let mut contents = Vec::new();
-    for (item, name, size) in [
-        (&single, "UNH001", 1000),
-        (&read_only, "UNH002", 1000),
-        (&folder, "UNH003", 20),
-        (&deep_folder, "UNH004", 10),
-    ] {
-        let before = id(item);
-        let (info, content) = own(item, name, size);
-        disk.fact(format!(
-            "OWN {name} same id {} card access {}",
-            id(&content) == before,
-            access(&info)
-        ));
-        contents.push((item.clone(), info, content, before));
-    }
-    shown("four and one of the Shell");
-    for (item, info, content, before) in &contents {
-        let back = restore(content);
-        disk.fact(format!(
-            "OWN restored {:?}: {back}, at its place {}, same id {}, card left {}",
-            item.file_name().unwrap(),
-            there(item),
-            there(item) && id(item) == *before,
-            there(info)
-        ));
-    }
-    disk.fact(format!(
-        "OWN content back {:?} {}",
-        disk.fate(&files),
-        there(&deepest)
-    ));
+    let by_shell = file(at.join("first.txt"), 10);
+    recycle(&by_shell, USUAL, "refuse");
+    let user = disk.user_folder();
+    let theirs = disk.entries().remove(0);
 
-    // Restoring when the folder is no longer there, and when the name is taken.
+    // Shown as those of Windows, with the original folder and the size of the card.
+    let single = file(at.join("own.txt"), 1000);
+    let (folder, _) = small_folder(at.join("own folder"));
+    let mut rights = vec![access(&single), access(&folder)];
+    let (info, content) = own(&user, &single, "UNH001", 1000).unwrap();
+    let (_, folder_content) = own(&user, &folder, "UNH002", 20).unwrap();
+    assert_eq!(access(&info), access(&theirs.card));
+    assert_eq!([access(&content), access(&folder_content)], rights[..]);
+    let shown = |path: &Path, name: &str, size: u64| {
+        let from = at.to_str().unwrap().to_owned();
+        [
+            path.to_str().unwrap().to_owned(),
+            from,
+            name.to_owned(),
+            size.to_string(),
+        ]
+    };
+    let list = listed().unwrap();
+    disk.fact(format!("listed {list:?}"));
+    for entry in [
+        shown(&theirs.content, "first", 10),
+        shown(&content, "own", 1000),
+        shown(&folder_content, "own folder", 20),
+    ] {
+        assert!(list.contains(&entry), "{entry:?}");
+    }
+    assert_eq!(list.len(), 3);
+    assert_eq!(shell(&["query".into()]).query, [(3, 1030, 0)]);
+    assert!(restore(&content) && restore(&folder_content));
+    rights.extend([access(&single), access(&folder)]);
+    disk.fact(format!("access before and after: {rights:?}"));
+    disk.fact(format!("card after restoring: {}", there(&info)));
+
+    // To a folder that is no longer there.
     let gone = directory(at.join("gone"));
     let item = file(gone.join("lost.txt"), 5);
-    let (_, content) = own(&item, "UNH005", 5);
+    let (_, content) = own(&user, &item, "UNH005", 5).unwrap();
     fs::remove_dir(&gone).unwrap();
-    disk.fact(format!(
-        "OWN restored without its folder: {} {}",
-        restore(&content),
-        there(&item)
-    ));
+    assert!(restore(&content) && there(&item));
 
     // Interrupted at every point.
     disk.wipe();
-    let only_card = file(at.join("only card.txt"), 5);
-    fs::write(user.join("$IUNH010.txt"), card(&only_card, 5)).unwrap();
-    let make = |name: &str, bytes: Option<&[u8]>| {
+    let whole = card(&at.join("cut.txt"), 5);
+    fs::write(user.join("$IUNH010.txt"), &whole).unwrap();
+    let zeros = vec![0; whole.len()];
+    for (name, bytes) in [
+        ("UNH011", None),
+        ("UNH012", Some(&whole[..0])),
+        ("UNH013", Some(&whole[..20])),
+        ("UNH014", Some(&whole[..whole.len() - 6])),
+        ("UNH015", Some(&zeros[..])),
+        ("UNH016", Some(&whole[..])),
+    ] {
         file(user.join(format!("$R{name}.txt")), 5);
         if let Some(bytes) = bytes {
             fs::write(user.join(format!("$I{name}.txt")), bytes).unwrap();
         }
-    };
-    let whole = card(&at.join("cut.txt"), 5);
-    make("UNH011", None);
-    make("UNH012", Some(&[]));
-    make("UNH013", Some(&whole[..20]));
-    make("UNH014", Some(&whole[..whole.len() - 6]));
-    make("UNH015", Some(&vec![0; whole.len()]));
-    make("UNH016", Some(&whole));
-    let names = || {
+    }
+    let files = || {
         let list = fs::read_dir(&user).unwrap();
-        let mut names: Vec<String> = list
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
+        let names = list.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.filter(|name| name.starts_with('$')).collect();
         names.sort();
-        names.join(" ")
+        names
     };
-    shown("interrupted");
-    disk.fact(format!("OWN after showing: {}", names()));
-    let report = recycle(&file(at.join("next.txt"), 10), USUAL, "refuse");
-    disk.fact(format!("OWN after another {report}: {}", names()));
-    let report = shell(&["empty".into()]);
-    disk.fact(format!("OWN after emptying {report}: {}", names()));
+    let before = files();
+    let only = shown(&user.join("$RUNH016.txt"), "cut", 5);
+    assert_eq!(listed().unwrap(), [only]);
+    assert_eq!(shell(&["query".into()]).query, [(1, 5, 0)]);
+    recycle(&file(at.join("next.txt"), 10), USUAL, "refuse");
+    let after = files();
+    assert!(before.iter().all(|name| after.contains(name)), "{after:?}");
+    // Emptying the Bin leaves on the disk what is not shown.
+    shell(&["empty".into()]);
+    let mut stay = before;
+    stay.retain(|name| !name.contains("UNH016"));
+    assert_eq!(files(), stay);
 
-    // Entries of ours when the Shell needs room.
-    disk.wipe();
-    let big = file(at.join("big.bin"), 12 * MB);
-    own(&big, "UNH020", 12 * MB);
-    let report = recycle(&file(at.join("bigger.bin"), 12 * MB), USUAL, "refuse");
-    disk.fact(format!(
-        "OWN counted for room: {report}| ours {:?}",
-        disk.fate(&[big])
-    ));
-    // More than the Bin should hold.
+    // More than the Bin may hold.
     disk.wipe();
     let huge = file(at.join("huge.bin"), 30 * MB);
-    own(&huge, "UNH021", 30 * MB);
-    shown("over the quota");
-    disk.fact(format!(
-        "OWN over the quota: {:?}",
-        disk.fate(std::slice::from_ref(&huge))
-    ));
-    let report = recycle(&file(at.join("tiny.bin"), 10), USUAL, "refuse");
-    disk.fact(format!(
-        "OWN over the quota, then another: {report}| {:?}",
-        disk.fate(&[huge])
-    ));
+    own(&user, &huge, "UNH021", 30 * MB).unwrap();
+    assert_eq!(listed().unwrap().len(), 1);
+    recycle(&file(at.join("tiny.bin"), 10), USUAL, "refuse");
+    assert_eq!(disk.fate(&[huge]), Fate::in_bin(1));
+}
 
-    // A Bin made by us on a disk that has none.
-    disk.wipe();
-    let bins = disk.bin_folders();
-    let rights: Vec<String> = bins.iter().map(|path| access(path)).collect();
-    let ini = fs::read(user.join("desktop.ini"));
-    remove(&disk.bin());
-    fs::create_dir(disk.bin()).unwrap();
-    fs::create_dir(&user).unwrap();
-    if let Ok(ini) = &ini {
-        fs::write(user.join("desktop.ini"), ini).unwrap();
+/// What Windows makes of a Bin whose folders it did not make.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn a_bin_of_our_own() {
+    let disk = Disk::new();
+    shell(&["query".into()]);
+    let user = disk.user_folder();
+    let folders = disk.bin_folders();
+    let at = disk.folder();
+    let rights: Vec<String> = folders.iter().map(|path| access(path)).collect();
+    let ini = fs::read(user.join("desktop.ini")).unwrap();
+    let grant = "$a = Get-Acl -LiteralPath $env:UNHOARD_ARGUMENT.Split('|')[0]; \
+        $a.SetSecurityDescriptorSddlForm($env:UNHOARD_ARGUMENT.Split('|')[1]); \
+        Set-Acl -LiteralPath $env:UNHOARD_ARGUMENT.Split('|')[0] -AclObject $a";
+    for (count, what) in ["inherited access", "access of Windows", "no desktop.ini"]
+        .iter()
+        .enumerate()
+    {
+        remove(&disk.bin());
+        for (folder, rights) in folders.iter().zip(&rights) {
+            fs::create_dir(folder).unwrap();
+            if count > 0 && disk.file_system != "exFAT" {
+                powershell(grant, &format!("{}|{rights}", folder.display()));
+            }
+        }
+        if count < 2 {
+            fs::write(user.join("desktop.ini"), &ini).unwrap();
+        }
+        let item = file(at.join(format!("{count}.txt")), 7);
+        let (_, content) = own(&user, &item, "UNH030", 7).unwrap();
+        let list = listed().map(|list| list.len());
+        let next = file(at.join(format!("next {count}.txt")), 10);
+        let report = recycle(&next, USUAL, "refuse");
+        let fate = disk.fate(&[item.clone(), next]);
+        disk.fact(format!(
+            "bin with {what}: listed {list:?} | {report}| {fate:?} restored {} | access {:?}",
+            there(&content) && restore(&content),
+            folders
+                .iter()
+                .map(|path| there(path).then(|| access(path)))
+                .collect::<Vec<_>>()
+        ));
     }
-    let fresh: Vec<String> = bins.iter().map(|path| access(path)).collect();
-    let item = file(at.join("in new bin.txt"), 7);
-    let (_, content) = own(&item, "UNH030", 7);
-    shown("in a bin made by us with inherited access");
-    let next = file(at.join("next in new bin.txt"), 10);
-    let report = recycle(&next, USUAL, "refuse");
-    disk.fact(format!(
-        "OWN bin {report}| {:?} access was {rights:?} made {fresh:?} now {:?}",
-        disk.fate(&[item.clone(), next]),
-        bins.iter().map(|path| access(path)).collect::<Vec<_>>()
-    ));
-    disk.fact(format!(
-        "OWN bin restored {} {}",
-        restore(&content),
-        there(&item)
-    ));
+    // An entry of before when the access of the folder is no longer that of Windows.
+    if disk.file_system != "exFAT" {
+        let old = file(at.join("old.txt"), 10);
+        own(&user, &old, "UNH031", 10).unwrap();
+        let mut command = Command::new("icacls");
+        command.arg(&user).args(["/grant", "*S-1-1-0:(OI)(CI)F"]);
+        assert!(command.output().unwrap().status.success());
+        let new = file(at.join("new.txt"), 10);
+        let report = recycle(&new, USUAL, "refuse");
+        disk.fact(format!(
+            "bin open to everyone: {report}| {:?}",
+            disk.fate(&[old, new])
+        ));
+    }
+    // Something else in the place of the Bin.
+    remove(&disk.bin());
+    file(disk.bin(), 0);
+    let new = file(at.join("no bin.txt"), 10);
+    let report = recycle(&new, USUAL, "refuse");
+    disk.fact(format!("a file instead of the Bin: {report}"));
+    assert_eq!(disk.fate(&[new]), Fate::left(1));
+    remove(&disk.bin());
 }
 
 #[test]
@@ -1803,6 +1822,8 @@ fn other_ways_to_the_disk() {
     let disk = Disk::new();
     set_volume("MaxCapacity", QUOTA);
     let at = disk.folder();
+    let query = |root: &Path| shell(&[format!("query\t{}", root.display())]).query;
+
     let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
     let mounted = temporary.path().join("mounted");
     fs::create_dir(&mounted).unwrap();
@@ -1815,249 +1836,123 @@ fn other_ways_to_the_disk() {
     };
     mountvol(&expected("UNHOARD_TEST_VOLUME"));
     let inner = mounted.join(at.file_name().unwrap());
-    let own = file(inner.join("through the folder.txt"), 10);
-    let report = recycle(&own, USUAL, "refuse");
-    let seen = at.join("through the folder.txt");
-    disk.fact(format!(
-        "WAYS mounted in a folder: {report}| through letter {} entries {:?}",
-        there(&seen),
-        disk.entries()
-    ));
+    let path = file(inner.join("a.txt"), 10);
+    recycle(&path, USUAL, "refuse");
+    // In the Bin of the disk, with the original place as it was asked for.
+    let originals: Vec<_> = disk
+        .entries()
+        .into_iter()
+        .map(|entry| entry.original)
+        .collect();
+    assert_eq!(originals, [path.to_str().unwrap()]);
     set_volume("NukeOnDelete", 1);
-    let own = file(inner.join("off.txt"), 10);
-    let report = recycle(&own, USUAL, "refuse");
-    disk.fact(format!(
-        "WAYS mounted in a folder, off: {report}| there {}",
-        there(&own)
-    ));
+    let path = file(inner.join("b.txt"), 10);
+    let report = recycle(&path, USUAL, "refuse");
+    assert!(!report.asked[0].recycles() && there(&path));
     set_volume("NukeOnDelete", 0);
+    disk.fact(format!("query of the mounted folder {:?}", query(&mounted)));
     mountvol("/D");
 
-    let letter = "QRPO"
-        .chars()
-        .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
-        .unwrap();
-    let drive = format!("{letter}:");
-    assert!(
-        Command::new("subst")
-            .arg(&drive)
-            .arg(&at)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let own = file(format!(r"{drive}\subst.txt"), 10);
-    let report = recycle(&own, USUAL, "refuse");
+    let mut letters = "QRPO".chars();
+    let letter = letters.find(|letter| !Path::new(&format!(r"{letter}:\")).exists());
+    let drive = format!("{}:", letter.unwrap());
+    let mut command = Command::new("subst");
+    assert!(command.arg(&drive).arg(&at).status().unwrap().success());
+    let path = file(format!(r"{drive}\subst.txt"), 10);
+    let report = recycle(&path, USUAL, "refuse");
+    assert!(!report.asked[0].recycles() && there(&path));
     disk.fact(format!(
-        "WAYS subst: {report}| there {} bin {} entries {:?}",
-        there(&own),
-        Path::new(&format!(r"{drive}\$RECYCLE.BIN")).exists(),
-        disk.entries()
+        "query of a folder as a drive {:?}",
+        query(Path::new(&format!(r"{drive}\")))
     ));
-    assert!(
-        Command::new("subst")
-            .arg(&drive)
-            .arg("/D")
-            .status()
-            .unwrap()
-            .success()
-    );
-
-    // A Bin whose folder has not the access list Windows gives it.
-    if disk.file_system != "exFAT" {
-        disk.wipe();
-        let old = file(at.join("old.txt"), 10);
-        recycle(&old, USUAL, "refuse");
-        let user = disk.user_folder();
-        let output = Command::new("icacls")
-            .arg(&user)
-            .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
-            .output();
-        assert!(output.unwrap().status.success());
-        let new = file(at.join("new.txt"), 10);
-        let report = recycle(&new, USUAL, "refuse");
-        disk.fact(format!(
-            "WAYS odd access: {report}| {:?} {}",
-            disk.fate(&[old, new]),
-            access(&user)
-        ));
-    }
-    // The Bin of the user cannot be used at all.
-    disk.wipe();
-    remove(&disk.bin());
-    file(disk.bin(), 0);
-    let new = file(at.join("no bin.txt"), 10);
-    let report = recycle(&new, USUAL, "refuse");
-    disk.fact(format!(
-        "WAYS a file instead of the Bin: {report}| {:?}",
-        disk.fate(&[new])
-    ));
-    let new = file(at.join("no bin 2.txt"), 10);
-    let report = recycle(&new, USUAL, "");
-    disk.fact(format!(
-        "WAYS a file instead of the Bin, not refused: {report}| {:?}",
-        disk.fate(&[new])
-    ));
-    remove(&disk.bin());
+    let mut command = Command::new("subst");
+    assert!(command.arg(&drive).arg("/D").status().unwrap().success());
+    let share = format!(r"\\localhost\{}$\", &disk.root.to_str().unwrap()[..1]);
+    disk.fact(format!("query of a share {:?}", query(Path::new(&share))));
 }
 
+/// The Bin holds more than it may: what makes Windows drop the oldest entries?
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn who_makes_room() {
     let disk = Disk::new();
-    let names = || {
-        let mut entries = disk.entries();
-        entries.sort_by_key(|entry| entry.deleted);
-        let name = |entry: &Entry| entry.original.rsplit('\\').next().unwrap().to_owned();
-        entries.iter().map(name).collect::<Vec<_>>().join(" ")
-    };
-    let fill = || {
+    let last = |at: &Path| file(at.join("e"), 6 * MB);
+    let by_explorer = "$t = [Type]::GetTypeFromCLSID('9BA05972-F6A8-11CF-A442-00A0C90A8F39'); \
+        $w = [Activator]::CreateInstance($t); \
+        if ($w.Count -eq 0) { Start-Process explorer 'C:\\'; Start-Sleep 8 }; \
+        $p = $env:UNHOARD_ARGUMENT; $a = $w.Item(0).Document.Application; \
+        $a.NameSpace((Split-Path $p)).ParseName((Split-Path $p -Leaf)).InvokeVerb('delete'); \
+        for ($n = 0; $n -lt 50 -and (Test-Path $p); $n++) { Start-Sleep -Milliseconds 100 }; \
+        \"left $(Test-Path $p)\"";
+    let by_old_call = "Add-Type -AssemblyName Microsoft.VisualBasic; \
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:UNHOARD_ARGUMENT, \
+        'OnlyErrorDialogs', 'SendToRecycleBin'); Start-Sleep 3";
+    let restart = "Stop-Process -Name explorer -Force; Start-Sleep 3; \
+        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }";
+    let clean = "Start-ScheduledTask -TaskPath '\\Microsoft\\Windows\\DiskCleanup\\' \
+        -TaskName SilentCleanup -ErrorAction SilentlyContinue";
+    type Act<'a> = &'a dyn Fn(&Path) -> String;
+    let ways: [(&str, u64, Act); 9] = [
+        ("nothing", 10, &|_| String::new()),
+        ("a deletion by a process that goes on", 1, &|at| {
+            let delete = format!("delete\t{}", last(at).display());
+            shell(&[delete, "wait\t10".into()]).to_string()
+        }),
+        ("the Bin is listed", 5, &|_| {
+            format!("{:?}", listed().map(|list| list.len()))
+        }),
+        ("the Bin is opened", 10, &|_| {
+            Command::new("explorer")
+                .arg("shell:RecycleBinFolder")
+                .status()
+                .unwrap();
+            String::new()
+        }),
+        ("a deletion by SHFileOperation", 5, &|at| {
+            format!("{:?}", answer(by_old_call, last(at).to_str().unwrap(), 30))
+        }),
+        ("a deletion by Explorer", 30, &|at| {
+            format!("{:?}", answer(by_explorer, last(at).to_str().unwrap(), 40))
+        }),
+        ("a full disk", 20, &|at| {
+            let free = "(Get-PSDrive $env:UNHOARD_ARGUMENT).Free";
+            let letter = &disk.root.to_str().unwrap()[..1];
+            let free = || powershell(free, letter).parse::<u64>().unwrap();
+            file(at.join("filler"), free() - 9 * MB);
+            let report = recycle(&last(at), USUAL, "refuse").to_string();
+            format!("{report}, {} free", free())
+        }),
+        ("Disk Cleanup", 45, &|_| {
+            format!("{:?}", answer(clean, "", 20))
+        }),
+        ("Explorer starts again", 200, &|_| {
+            format!("{:?}", answer(restart, "", 20))
+        }),
+    ];
+    for (what, seconds, act) in ways {
         disk.reset();
         set_volume("MaxCapacity", QUOTA);
         let at = disk.folder();
+        // Neither in the order of the names nor in that of the dates.
         for name in ["d", "a", "c", "b", "f"] {
             recycle(&file(at.join(name), 6 * MB), USUAL, "refuse");
             thread::sleep(Duration::from_millis(20));
         }
-        at
-    };
-    let show = |what: &str, seconds: u32| {
-        let due = get(HKEY_CURRENT_USER, &volume_key(), "NeedToPurge");
-        let first = names();
+        let before = names(&disk);
+        let told = act(&at);
         let started = Instant::now();
-        while names() == first && started.elapsed() < Duration::from_secs(seconds.into()) {
+        let mut after = names(&disk);
+        while after.contains('d') && started.elapsed() < Duration::from_secs(seconds) {
             thread::sleep(Duration::from_millis(200));
+            after = names(&disk);
         }
         thread::sleep(Duration::from_secs(1));
-        let later = get(HKEY_CURRENT_USER, &volume_key(), "NeedToPurge");
+        let due = get(HKEY_CURRENT_USER, &volume_key(), "NeedToPurge");
+        let time = started.elapsed().as_secs();
         disk.fact(format!(
-            "ROOM {what}: {first} (due {due:?}), after {:?} {} (due {later:?})",
-            started.elapsed(),
-            names()
+            "room, {what} ({told}): {before} | {time} s: {} | due {due:?}",
+            names(&disk)
         ));
-    };
-    fill();
-    show("nothing done", 45);
-    let at = fill();
-    let last = file(at.join("e"), 6 * MB);
-    let report = shell(&[format!("delete\t{}", last.display()), "wait\t15".into()]);
-    disk.fact(format!("ROOM {report}"));
-    show("a process that goes on after a deletion", 1);
-    fill();
-    shell(&["query".into(), "wait\t15".into()]);
-    show("a process that asks and goes on", 1);
-    fill();
-    listed();
-    show("the Bin is listed", 5);
-    let at = fill();
-    let last = file(at.join("e"), 6 * MB);
-    let script = "$w = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('9BA05972-F6A8-11CF-A442-00A0C90A8F39')); \
-        if ($w.Count -eq 0) { Start-Process explorer 'C:\\'; Start-Sleep 5 }; \
-        $p = $env:UNHOARD_ARGUMENT; $a = $w.Item(0).Document.Application; \
-        $a.NameSpace((Split-Path $p)).ParseName((Split-Path $p -Leaf)).InvokeVerb('delete'); \
-        Start-Sleep 5; \"$($w.Count) windows, left $(Test-Path $p)\"";
-    let output = powershell(script, last.to_str().unwrap());
-    show(&format!("deleted by Explorer itself: {output}"), 30);
-
-    let at = fill();
-    let mut fillers = Vec::new();
-    let free = || {
-        let script = "(Get-PSDrive $env:UNHOARD_ARGUMENT).Free";
-        powershell(script, &disk.root.to_str().unwrap()[..1])
-            .parse::<u64>()
-            .unwrap()
-    };
-    fillers.push(file(at.join("filler"), free() - 3 * MB));
-    let report = recycle(&file(at.join("e"), MB), USUAL, "refuse");
-    disk.fact(format!("ROOM on a full disk with {} free {report}", free()));
-    show("the disk is full", 30);
-    remove(&fillers[0]);
-
-    fill();
-    let output = powershell(
-        "$t = Get-ScheduledTask | Where-Object TaskName -in 'SilentCleanup','StorageSense','StartComponentCleanup' | \
-        ForEach-Object { $_.TaskName }; Start-ScheduledTask -TaskPath '\\Microsoft\\Windows\\DiskCleanup\\' -TaskName SilentCleanup -ErrorAction SilentlyContinue; \"$t\"",
-        "",
-    );
-    show(&format!("Disk Cleanup by itself ({output})"), 60);
-
-    fill();
-    powershell(
-        "Stop-Process -Name explorer -Force; Start-Sleep 3; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }",
-        "",
-    );
-    show("Explorer starts again", 240);
-}
-
-/// The Bin takes what is moved there by handle, in every way the system offers.
-#[test]
-#[ignore = "only on the virtual disks of CI"]
-fn moved_by_handle() {
-    let disk = Disk::new();
-    recycle(&file(disk.folder().join("first"), 10), USUAL, "refuse");
-    let user = disk.user_folder();
-    let folder = hold(&user, FILE_LIST_DIRECTORY, NO_DELETE).unwrap();
-    for (class, name) in [
-        (FileRenameInfo, "old class"),
-        (FileRenameInfoEx, "new class"),
-    ] {
-        for relative in [false, true] {
-            let item = file(disk.folder().join("a.txt"), 10);
-            let before = id(&item);
-            let held = hold(
-                &item,
-                DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ,
-            )
-            .unwrap();
-            let new = format!("$RWAY{class}{}.txt", u8::from(relative));
-            let target = user.join(&new);
-            let moved = if relative {
-                rename_as(&held, class, Some(&folder), Path::new(&new))
-            } else {
-                rename_as(&held, class, None, &long(&target))
-            };
-            let taken = file(disk.folder().join("b.txt"), 10);
-            let other = hold(&taken, DELETE | SYNCHRONIZE, FILE_SHARE_READ).unwrap();
-            let replaced = rename(&other, &target);
-            drop((held, other));
-            let same = there(&target) && id(&target) == before;
-            disk.fact(format!("HANDLE {name} relative {relative}: {moved:?} same id {same}, name taken {replaced:?}"));
-        }
-    }
-    let mut count = 0;
-    for (name, prepare) in cases(&disk) {
-        if name == "network share" {
-            continue;
-        }
-        disk.reset();
-        let at = disk.folder();
-        let case = prepare(&disk, &at);
-        count += 1;
-        let extension = case.item.extension().map(|text| text.to_str().unwrap());
-        let extension = extension.filter(|text| text.len() < 100);
-        let extension = extension.map_or(String::new(), |text| format!(".{text}"));
-        let id_of = |sign: char| user.join(format!("${sign}UNH{count:03}{extension}"));
-        let before = id(&case.item);
-        let held = hold(
-            &case.item,
-            DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ,
-        );
-        let moved = held.and_then(|held| {
-            fs::write(id_of('I'), card(&case.item, 10))?;
-            rename(&held, &id_of('R')).inspect_err(|_| fs::remove_file(id_of('I')).unwrap())
-        });
-        let fate = disk.fate(&case.files);
-        let content = id_of('R');
-        let same = there(&content) && id(&content) == before;
-        let back = moved.is_ok() && restore(&content);
-        let home = there(&case.item) && id(&case.item) == before;
-        disk.fact(format!(
-            "HANDLE {name}: {moved:?} {fate:?} same id {same}, restored {back} {home} {:?}",
-            disk.fate(&case.files)
-        ));
-        drop(case.held);
         remove(&at);
     }
 }
