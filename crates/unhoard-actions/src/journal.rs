@@ -41,35 +41,56 @@ const PAUSE: Duration = Duration::from_millis(250);
 const RETRY: u64 = 4096;
 
 /// The log of operations, open for writing: the [`Ledger`] to give to
-/// [`run`](crate::run).
+/// [`run`](crate::run). Open one for each operation and drop it at its end; do
+/// not keep it for the life of the application.
 ///
 /// The intent of an item is in the file before [`intend`](Ledger::intend)
 /// returns. It is also forced to the physical disk before that for a deletion
-/// for good; the other lines at the first one and then at most once every
-/// 250 ms, as what goes to the Bin can be found there. Dropping the journal
-/// forces what is left, but cannot report an error in doing so.
+/// for good, and for a zip, as making the archive can take minutes; the other
+/// lines at the first one and then at most once every 250 ms, as what goes to
+/// the Bin can be found there. Dropping the journal forces what is left, but
+/// cannot report an error in doing so.
+///
+/// The log is the file `path` leads to when it is opened, links followed. If
+/// it is deleted or replaced meanwhile, which shows when it is gone or its
+/// length changed, the next line goes to the file then at that place, created
+/// if there is none.
 ///
 /// When the log would grow past its limit, only the newest entries are kept, up
-/// to half of the limit, besides the one in progress, however big. Only the last
-/// two limits of bytes are looked at, so a much larger log loses what is before
-/// them.
+/// to half of the limit, besides the one in progress, however big. Only the
+/// latest intent counts as in progress: this is enough for
+/// [`run`](crate::run), which deals with one item at a time. Only the last two
+/// limits of bytes are looked at, so a much larger log loses what is before
+/// them. Give a limit of a few hundred kilobytes at least, say 256 KiB: with
+/// much less, one long path or failure text fills it, little or nothing but the
+/// latest entry is kept, and the log is rewritten, and forced to the disk, at
+/// nearly every line.
 ///
 /// Only one journal at a time writes to a log. It holds a lock on a file beside
 /// it, `<name>.lock`, which stays there: removing it would let a second program
 /// lock a new file while the first still holds the old one. The log itself is
-/// not locked, so that [`read`] works meanwhile, on systems where a lock stops
-/// readers too.
+/// not locked, so that [`read_journal`] works meanwhile, on systems where a
+/// lock stops readers too.
+///
+/// A shortened log is a new file, forced to the disk and renamed over the old
+/// one. On Unix the folder is forced too. On Windows it is assumed that forcing
+/// the new file again, with the next lines, makes its rename lasting: this is
+/// still to be checked there.
 #[derive(Debug)]
 pub struct Journal {
+    /// Canonical.
     path: PathBuf,
     limit: u64,
-    /// `None` between the closing for a shortening and the next line.
+    /// `None` if it could not be opened again.
     file: Option<File>,
     _lock: File,
+    /// How long the log was left.
+    end: u64,
     /// The number of the next entry.
     next: u64,
-    /// The entries with no ending yet, and where their intent starts.
-    open: HashMap<u64, u64>,
+    /// The latest entry, if it has no ending yet, and where its intent starts,
+    /// unless the file is no longer that one.
+    open: Option<(u64, Option<u64>)>,
     /// Size past which the log is shortened.
     shorten_at: u64,
     /// The last line may have no end.
@@ -79,20 +100,28 @@ pub struct Journal {
     /// The log was just created or renamed: its folder has to reach the disk
     /// too.
     folder_unsynced: bool,
+    /// What forces the log and its folder to the disk: replaced by tests.
+    force_file: fn(&File) -> io::Result<()>,
+    force_folder: fn(&Path) -> io::Result<()>,
 }
 
 impl Journal {
     /// Opens the log at `path`, creating it if there is none, to keep it around
     /// `limit` bytes.
     ///
-    /// Fails if it cannot be written, and with [`io::ErrorKind::WouldBlock`] if
-    /// another journal has it open.
+    /// Fails if it cannot be written or its entry numbers ran out, and with
+    /// [`io::ErrorKind::WouldBlock`] if another journal has it open.
     pub fn open(path: &Path, limit: u64) -> io::Result<Self> {
+        // It has to exist to have a canonical path, which keeps the lock and
+        // the renaming on the file a link leads to, whatever the current folder
+        // becomes.
+        appending(path)?;
+        let path = fs::canonicalize(path)?;
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(beside(path, ".lock")?)?;
+            .open(beside(&path, ".lock")?)?;
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -100,34 +129,30 @@ impl Journal {
             ),
             TryLockError::Error(error) => error,
         })?;
-        let file = appending(path)?;
-        let mut highest = 0;
-        let mut reader = File::open(path)?;
-        each_line(BufReader::new(&reader), 0, |_, line| {
-            if let Some(line) = line.and_then(parse) {
-                highest = highest.max(line.number);
-            }
-            Ok(())
-        })?;
-        let mut torn = false;
-        if reader.metadata()?.len() > 0 {
-            let mut last = [0];
-            reader.seek(SeekFrom::End(-1))?;
-            reader.read_exact(&mut last)?;
-            torn = last != *b"\n";
+        // Opened again: a journal that just let go may have renamed another
+        // over it.
+        let file = appending(&path)?;
+        let next = highest(&path)? + 1;
+        if next >= MAX_NUMBER {
+            return Err(numbers_ran_out());
         }
+        let torn = unfinished(&path)?;
+        let end = file.metadata()?.len();
         Ok(Self {
-            path: path.to_owned(),
+            path,
             limit,
             file: Some(file),
             _lock: lock,
-            next: highest + 1,
-            open: HashMap::new(),
+            end,
+            next,
+            open: None,
             shorten_at: limit,
             torn,
             synced: None,
             unsynced: false,
             folder_unsynced: true,
+            force_file: File::sync_data,
+            force_folder: sync_folder,
         })
     }
 
@@ -139,13 +164,38 @@ impl Journal {
         Ok(self.file.insert(file))
     }
 
-    /// Writes a line of the entry `number`, and says where it starts.
-    fn write(&mut self, number: u64, line: &[u8], urgent: bool) -> io::Result<u64> {
+    /// Before a line: the file at the path may have been deleted, replaced or
+    /// rewritten. What went to a file no longer there would be found by nobody,
+    /// so the one there is opened and looked at again.
+    fn follow(&mut self) -> io::Result<()> {
+        let same = self.file.as_ref().is_some_and(|file| {
+            // Any doubt is settled by opening again, which reports what fails.
+            let there = fs::metadata(&self.path).and_then(|there| {
+                let open = file.metadata()?;
+                Ok(there.len() == self.end && open.len() == self.end)
+            });
+            there.unwrap_or(false)
+        });
+        if same {
+            return Ok(());
+        }
+        self.file = None;
+        self.end = self.file()?.metadata()?.len();
+        self.next = self.next.max(highest(&self.path)? + 1);
+        self.open = self.open.map(|(number, _)| (number, None));
+        self.torn = true;
+        self.synced = None;
+        self.folder_unsynced = true;
+        Ok(())
+    }
+
+    /// Writes a line, and says where it starts.
+    fn write(&mut self, line: &[u8], urgent: bool) -> io::Result<u64> {
         let mut len = self.file()?.metadata()?.len();
         if len.saturating_add(line.len() as u64) > self.shorten_at {
             // A log that cannot be shortened still takes the line. Trying again
             // only after it has grown keeps each line quick.
-            self.shorten_at = match self.shorten(number) {
+            self.shorten_at = match self.shorten() {
                 Ok(new) => self.limit.max(new.saturating_add(self.limit / 2)),
                 Err(_) => len.saturating_add((self.limit / 2).max(RETRY)),
             };
@@ -156,6 +206,7 @@ impl Journal {
         let written = put(self.file()?, &mut torn, line);
         self.torn = torn;
         written?;
+        self.end = start + line.len() as u64;
         self.unsynced = true;
         if due(self.synced, Instant::now(), urgent) {
             self.sync()?;
@@ -164,9 +215,10 @@ impl Journal {
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        self.file()?.sync_data()?;
+        let force_file = self.force_file;
+        force_file(self.file()?)?;
         if self.folder_unsynced {
-            sync_folder(&self.path)?;
+            (self.force_folder)(&self.path)?;
             self.folder_unsynced = false;
         }
         self.synced = Some(Instant::now());
@@ -175,27 +227,29 @@ impl Journal {
     }
 
     /// Rewrites the log with its newest entries only, and says how long it is.
-    /// Those with no ending yet and `number` stay whatever their size.
-    fn shorten(&mut self, number: u64) -> io::Result<u64> {
+    /// The one in progress stays whatever its size.
+    fn shorten(&mut self) -> io::Result<u64> {
         let len = self.file()?.metadata()?.len();
-        let oldest_open = self.open.values().copied().min().unwrap_or(len);
+        let (in_progress, intent) = self.open.unzip();
+        let intent = intent.flatten();
         let start = len
             .saturating_sub(self.limit.saturating_mul(2))
-            .min(oldest_open);
-        let in_progress: HashSet<u64> = self.open.keys().copied().chain([number]).collect();
-        let kept = newest(&self.path, start, &in_progress, self.limit / 2)?;
+            .min(intent.unwrap_or(len));
+        let kept = newest(&self.path, start, in_progress, self.limit / 2)?;
 
         let new = beside(&self.path, ".new")?;
-        let mut out = BufWriter::new(File::create(&new)?);
-        let mut open = HashMap::new();
+        let file = File::create(&new)?;
+        // Before anything is in it: the log may be private.
+        file.set_permissions(self.file()?.metadata()?.permissions())?;
+        let mut out = BufWriter::new(file);
+        let mut moved = None;
         let mut new_len = 0;
-        let starts: HashMap<u64, u64> = self.open.iter().map(|(&n, &at)| (at, n)).collect();
         each_line(reader_at(&self.path, start)?, start, |at, line| {
             let Some(line) = line.filter(|_| kept.contains(&at)) else {
                 return Ok(());
             };
-            if let Some(&number) = starts.get(&at) {
-                open.insert(number, new_len);
+            if intent == Some(at) {
+                moved = Some(new_len);
             }
             out.write_all(line)?;
             out.write_all(b"\n")?;
@@ -206,8 +260,12 @@ impl Journal {
 
         // Some systems do not rename over a file that is open.
         self.file = None;
-        fs::rename(&new, &self.path)?;
-        self.open = open;
+        if let Err(error) = fs::rename(&new, &self.path) {
+            self.file = Some(appending(&self.path)?);
+            return Err(error);
+        }
+        self.open = self.open.map(|(number, _)| (number, moved));
+        self.end = new_len;
         self.torn = false;
         self.unsynced = false;
         self.folder_unsynced = true;
@@ -217,6 +275,13 @@ impl Journal {
 
 impl Ledger for Journal {
     fn intend(&mut self, intent: &Intent<'_>) -> io::Result<Ticket> {
+        if intent.path.is_empty() {
+            return Err(refused("the log needs a path"));
+        }
+        self.follow()?;
+        if self.next >= MAX_NUMBER {
+            return Err(numbers_ran_out());
+        }
         // Taken even if the line fails: a part of it may be in the file.
         let number = self.next;
         self.next += 1;
@@ -236,14 +301,11 @@ impl Ledger for Journal {
         let size = intent.size.to_string();
         let line = sealed("I", number, &[&action, &size, &path]);
         if line.len() > MAX_LINE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path too long for the log",
-            ));
+            return Err(refused("path too long for the log"));
         }
-        let urgent = matches!(intent.action, Action::DeleteForGood | Action::DeleteFromBin);
-        let start = self.write(number, &line, urgent)?;
-        self.open.insert(number, start);
+        let urgent = !matches!(intent.action, Action::Recycle);
+        let start = self.write(&line, urgent)?;
+        self.open = Some((number, Some(start)));
         Ok(Ticket(number))
     }
 
@@ -256,17 +318,18 @@ impl Ledger for Journal {
         let mut escaped = String::new();
         escape(&mut escaped, &detail.as_bytes()[..cut]);
         let line = sealed("E", ticket.0, &[&outcome, &escaped]);
-        let written = self.write(ticket.0, &line, false);
-        self.open.remove(&ticket.0);
+        self.follow()?;
+        let written = self.write(&line, false);
+        self.open = self.open.filter(|&(number, _)| number != ticket.0);
         written.map(drop)
     }
 }
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        if let Some(file) = self.file.as_ref().filter(|_| self.unsynced) {
+        if self.unsynced || self.folder_unsynced {
             // There is no one left to tell.
-            let _ = file.sync_data();
+            let _ = self.sync();
         }
     }
 }
@@ -300,7 +363,7 @@ pub struct Logged {
 
 /// Reads the log at `path`, which may be open in a [`Journal`]. A log that does
 /// not exist holds nothing.
-pub fn read(path: &Path) -> io::Result<History> {
+pub fn read_journal(path: &Path) -> io::Result<History> {
     match File::open(path) {
         Ok(file) => history(BufReader::new(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(History::default()),
@@ -308,99 +371,146 @@ pub fn read(path: &Path) -> io::Result<History> {
     }
 }
 
-fn history(reader: impl BufRead) -> io::Result<History> {
-    let mut history = History::default();
-    let mut index = HashMap::new();
-    each_line(reader, 0, |_, line| {
-        let line = line.and_then(parse);
-        let used = line.is_some_and(|line| match line.body {
-            Body::Intent { action, size, path } => {
-                let new = !index.contains_key(&line.number);
-                if new {
-                    index.insert(line.number, history.operations.len());
-                    history.operations.push(Logged {
-                        started: line.time,
-                        ended: None,
-                        path,
-                        action,
-                        size,
-                        ending: None,
-                    });
-                }
-                new
-            }
-            Body::Ending(ending) => {
-                let entry = index.get(&line.number);
-                let entry = entry.map(|&at| &mut history.operations[at]);
-                match entry.filter(|entry| entry.ending.is_none()) {
-                    Some(entry) => {
-                        entry.ended = Some(line.time);
-                        entry.ending = Some(ending);
-                        true
-                    }
-                    None => false,
-                }
-            }
-        });
-        history.damaged += u64::from(!used);
-        Ok(())
-    })?;
-    Ok(history)
+/// The entries of a log, oldest first, each ending with its intent.
+struct Paired<I, E> {
+    entries: Vec<(u64, I, Option<E>)>,
+    index: HashMap<u64, usize>,
 }
 
-/// Where the lines to keep start: those of the entries in progress, and of the
+impl<I, E> Paired<I, E> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    /// `false` if the number is already taken.
+    fn intent(&mut self, number: u64, intent: I) -> bool {
+        let new = !self.index.contains_key(&number);
+        if new {
+            self.index.insert(number, self.entries.len());
+            self.entries.push((number, intent, None));
+        }
+        new
+    }
+
+    /// `false` if no entry with this number is waiting for its ending.
+    fn ending(&mut self, number: u64, ending: E) -> bool {
+        let entry = self.index.get(&number).map(|&at| &mut self.entries[at].2);
+        match entry.filter(|entry| entry.is_none()) {
+            Some(entry) => {
+                *entry = Some(ending);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn history(reader: impl BufRead) -> io::Result<History> {
+    let mut paired = Paired::new();
+    let mut damaged = 0;
+    each_line(reader, 0, |_, line| {
+        let used = line.and_then(parse).is_some_and(|line| match line.body {
+            Body::Intent { action, size, path } => {
+                paired.intent(line.number, (line.time, action, size, path))
+            }
+            Body::Ending(ending) => paired.ending(line.number, (line.time, ending)),
+        });
+        damaged += u64::from(!used);
+        Ok(())
+    })?;
+    let logged = |(_, intent, ending): (u64, _, Option<_>)| {
+        let (started, action, size, path) = intent;
+        let (ended, ending) = ending.unzip();
+        Logged {
+            started,
+            ended,
+            path,
+            action,
+            size,
+            ending,
+        }
+    };
+    let operations = paired.entries.into_iter().map(logged).collect();
+    Ok(History {
+        operations,
+        damaged,
+    })
+}
+
+/// Where the lines to keep start: those of the entry in progress, and of the
 /// newest others that fit in `room` bytes. Damaged lines are not among them.
 fn newest(
     path: &Path,
     start: u64,
-    in_progress: &HashSet<u64>,
+    in_progress: Option<u64>,
     room: u64,
 ) -> io::Result<HashSet<u64>> {
-    struct Found {
-        number: u64,
-        intent: u64,
-        ending: Option<u64>,
-        bytes: u64,
-    }
-    let mut found: Vec<Found> = Vec::new();
-    let mut index = HashMap::new();
+    // Where each line starts and how long it is.
+    let mut paired = Paired::new();
     each_line(reader_at(path, start)?, start, |at, line| {
         let Some((line, bytes)) = line.and_then(|l| Some((parse(l)?, l.len() as u64 + 1))) else {
             return Ok(());
         };
-        match (line.body, index.get(&line.number)) {
-            (Body::Intent { .. }, None) => {
-                index.insert(line.number, found.len());
-                found.push(Found {
-                    number: line.number,
-                    intent: at,
-                    ending: None,
-                    bytes,
-                });
-            }
-            (Body::Ending(_), Some(&entry)) if found[entry].ending.is_none() => {
-                found[entry].ending = Some(at);
-                found[entry].bytes += bytes;
-            }
-            _ => {}
-        }
+        match line.body {
+            Body::Intent { .. } => paired.intent(line.number, (at, bytes)),
+            Body::Ending(_) => paired.ending(line.number, (at, bytes)),
+        };
         Ok(())
     })?;
     let mut kept = HashSet::new();
     let mut left = room;
     let mut full = false;
-    for entry in found.iter().rev() {
-        if !in_progress.contains(&entry.number) {
-            full |= entry.bytes > left;
+    for &(number, intent, ending) in paired.entries.iter().rev() {
+        if Some(number) != in_progress {
+            let bytes = intent.1 + ending.map_or(0, |ending| ending.1);
+            full |= bytes > left;
             if full {
                 continue;
             }
-            left -= entry.bytes;
+            left -= bytes;
         }
-        kept.insert(entry.intent);
-        kept.extend(entry.ending);
+        kept.insert(intent.0);
+        kept.extend(ending.map(|ending| ending.0));
     }
     Ok(kept)
+}
+
+/// The highest number of a line, zero if there is none.
+fn highest(path: &Path) -> io::Result<u64> {
+    let mut highest = 0;
+    each_line(reader_at(path, 0)?, 0, |_, line| {
+        if let Some(line) = line.and_then(parse) {
+            highest = highest.max(line.number);
+        }
+        Ok(())
+    })?;
+    Ok(highest)
+}
+
+/// Whether the last line has no end.
+fn unfinished(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
+fn refused(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+fn numbers_ran_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the log has run out of entry numbers",
+    )
 }
 
 fn appending(path: &Path) -> io::Result<File> {
@@ -451,6 +561,8 @@ fn each_line(
             return Ok(());
         }
         let ended = line.pop_if(|&mut last| last == b'\n').is_some();
+        // As an editor that converts line ends leaves it.
+        line.pop_if(|&mut last| last == b'\r');
         if !ended && taken == most {
             taken += reader.skip_until(b'\n')? as u64;
             visit(at, None)?;
@@ -668,7 +780,16 @@ fn escape(out: &mut String, bytes: &[u8]) {
     }
     for chunk in bytes.utf8_chunks() {
         for c in chunk.valid().chars() {
-            if c.is_control() || matches!(c, '%' | '/' | '\u{2028}' | '\u{2029}') {
+            // Also what breaks a line, cannot be seen or changes the direction
+            // of the text, which could pass one name off as another.
+            let hidden = matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            );
+            if hidden || c.is_control() || matches!(c, '%' | '/') {
                 coded(out, c.encode_utf8(&mut [0; 4]).as_bytes());
             } else {
                 out.push(c);

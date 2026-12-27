@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs;
 
 use tempfile::TempDir;
@@ -51,7 +52,7 @@ fn names(history: &History) -> Vec<String> {
 }
 
 fn check(log: &Path, expected: &[&str], damaged: u64) {
-    let history = read(log).unwrap();
+    let history = read_journal(log).unwrap();
     assert_eq!(names(&history), expected);
     assert_eq!(history.damaged, damaged);
 }
@@ -81,7 +82,7 @@ fn entries_come_back_in_order_with_their_times_action_and_size() {
     intend_as(&mut journal, b"b", Action::Zip { archive: 9 }).unwrap();
     drop(journal);
 
-    let history = read(&log).unwrap();
+    let history = read_journal(&log).unwrap();
     assert_eq!(names(&history), ["a", "b?"]);
     let [a, b] = &history.operations[..] else {
         panic!("two entries");
@@ -145,7 +146,7 @@ fn every_action_and_ending_comes_back() {
         journal.settle(ticket, ending).unwrap();
     }
 
-    let history = read(&log).unwrap();
+    let history = read_journal(&log).unwrap();
     assert_eq!(history.damaged, 0);
     assert_eq!(history.operations.len(), endings.len());
     for (index, (logged, ending)) in history.operations.iter().zip(&endings).enumerate() {
@@ -179,7 +180,7 @@ fn any_bytes_in_a_path_come_back_exactly_and_readable_names_stay_readable() {
         })
         .unwrap();
 
-    let history = read(&log).unwrap();
+    let history = read_journal(&log).unwrap();
     assert_eq!(history.operations[0].path, path);
     let text = fs::read_to_string(&log).unwrap();
     assert!(text.contains("/caff\u{e8} \u{1F600}.txt/"), "{text}");
@@ -225,7 +226,10 @@ fn any_one_altered_byte_is_counted_and_hides_no_other_entry() {
         let line = bytes[..at].iter().filter(|&&b| b == b'\n').count();
         // Without its end a line runs into the next.
         let last = line + usize::from(bytes[at] == b'\n');
-        for value in (0..=255).filter(|&value| value != bytes[at]) {
+        // One in place of the last end leaves the line whole.
+        let harmless = |value| value == b'\r' && at == bytes.len() - 1;
+        let others = (0..=255).filter(|&value| value != bytes[at] && !harmless(value));
+        for value in others {
             let mut altered = bytes.clone();
             altered[at] = value;
             let history = from_bytes(&altered);
@@ -257,7 +261,8 @@ fn random_bytes_are_only_damage() {
             .collect();
         let history = from_bytes(&bytes);
         assert!(history.operations.is_empty());
-        let lines = bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty());
+        let lines = bytes.split(|&b| b == b'\n');
+        let lines = lines.filter(|l| !l.is_empty() && *l != b"\r");
         assert_eq!(history.damaged, lines.count() as u64);
     }
 }
@@ -387,7 +392,7 @@ fn a_failed_write_is_returned_and_leaves_the_entry_interrupted() {
 }
 
 #[test]
-fn deletions_reach_the_disk_at_once_and_the_rest_every_250_ms() {
+fn deletions_and_zips_reach_the_disk_at_once_and_the_rest_every_250_ms() {
     let start = Instant::now();
     let soon = start + Duration::from_millis(249);
     assert!(due(None, start, false));
@@ -398,7 +403,8 @@ fn deletions_reach_the_disk_at_once_and_the_rest_every_250_ms() {
     let (_folder, log) = folder();
     let mut journal = open(&log);
     entry(&mut journal, "a");
-    for action in [Action::DeleteForGood, Action::DeleteFromBin] {
+    let zip = Action::Zip { archive: 1 };
+    for action in [Action::DeleteForGood, Action::DeleteFromBin, zip] {
         intend_as(&mut journal, b"b", action).unwrap();
         assert!(!journal.unsynced);
     }
@@ -431,7 +437,7 @@ fn a_log_that_cannot_be_written_does_not_open() {
 
     fs::create_dir(&log).unwrap();
     assert!(Journal::open(&log, 100).is_err());
-    assert!(read(&log).is_err());
+    assert!(read_journal(&log).is_err());
 
     let log = folder.path().join("fixed");
     fs::write(&log, b"").unwrap();
@@ -453,6 +459,11 @@ fn a_log_does_not_open_in_a_folder_that_takes_no_file() {
     let (folder, log) = folder();
     let set = |mode| fs::set_permissions(folder.path(), fs::Permissions::from_mode(mode)).unwrap();
     set(0o500);
+    // As for root: nothing to check then.
+    if File::create(folder.path().join("probe")).is_ok() {
+        set(0o700);
+        return;
+    }
     let opened = Journal::open(&log, 100);
     set(0o700);
     assert!(opened.is_err());
@@ -480,7 +491,7 @@ fn past_the_limit_the_newest_whole_entries_stay_up_to_half_of_it() {
     let mut journal = Journal::open(&log, limit).unwrap();
     // The times and numbers are as long for all of them.
     numbered(&mut journal, 10..18);
-    assert_eq!(read(&log).unwrap().operations.len(), 8);
+    assert_eq!(read_journal(&log).unwrap().operations.len(), 8);
 
     let ticket = intend(&mut journal, "18");
 
@@ -488,7 +499,7 @@ fn past_the_limit_the_newest_whole_entries_stay_up_to_half_of_it() {
     check(&log, &["14", "15", "16", "17", "18?"], 0);
     journal.settle(ticket, &Ending::InBin).unwrap();
     numbered(&mut journal, 19..99);
-    let history = read(&log).unwrap();
+    let history = read_journal(&log).unwrap();
     assert_eq!(history.damaged, 0);
     assert!(history.operations.iter().all(|op| op.ending.is_some()));
     assert_eq!(names(&history).last().unwrap(), "98");
@@ -517,10 +528,10 @@ fn a_shortening_during_an_operation_keeps_the_intent_with_its_ending() {
     numbered(&mut journal, 10..13);
     // The intent fits under the limit, the ending does not.
     let ticket = intend(&mut journal, &"a".repeat(size as usize / 2));
-    assert_eq!(read(&log).unwrap().operations.len(), 4);
+    assert_eq!(read_journal(&log).unwrap().operations.len(), 4);
     let failure = Failure::Other("x".repeat(size as usize));
     journal.settle(ticket, &Ending::Failed(failure)).unwrap();
-    let history = read(&log).unwrap();
+    let history = read_journal(&log).unwrap();
     assert_eq!(history.damaged, 0);
     assert!(history.operations.len() < 4);
     let last = history.operations.last().unwrap();
@@ -533,7 +544,7 @@ fn damaged_lines_go_with_a_shortening() {
     fs::write(&log, b"rubbish\nmore of it\n").unwrap();
     let mut journal = Journal::open(&log, 200).unwrap();
     numbered(&mut journal, 10..20);
-    assert_eq!(read(&log).unwrap().damaged, 0);
+    assert_eq!(read_journal(&log).unwrap().damaged, 0);
 }
 
 #[test]
@@ -553,7 +564,7 @@ fn what_an_interrupted_shortening_left_behind_is_overwritten() {
     let mut journal = Journal::open(&log, size * 4).unwrap();
     fs::write(folder.path().join("log.new"), "leftover".repeat(100)).unwrap();
     numbered(&mut journal, 10..15);
-    let history = read(&log).unwrap();
+    let history = read_journal(&log).unwrap();
     assert_eq!(history.damaged, 0);
     assert_eq!(names(&history).last().unwrap(), "14");
     assert!(!folder.path().join("log.new").exists());
@@ -574,11 +585,11 @@ fn a_log_that_cannot_be_shortened_still_takes_lines_and_is_tried_again_later() {
     check_count(&log, 30);
     numbered(&mut journal, 40..99);
     numbered(&mut journal, 10..50);
-    assert!(read(&log).unwrap().operations.len() < 20);
+    assert!(read_journal(&log).unwrap().operations.len() < 20);
 }
 
 fn check_count(log: &Path, expected: usize) {
-    let history = read(log).unwrap();
+    let history = read_journal(log).unwrap();
     assert_eq!((history.operations.len(), history.damaged), (expected, 0));
 }
 
@@ -674,7 +685,7 @@ fn a_hundred_thousand_entries_are_written_shortened_and_read_in_seconds() {
             entry(&mut journal, "a");
         }
         drop(journal);
-        let history = read(&log).unwrap();
+        let history = read_journal(&log).unwrap();
         assert_eq!(history.damaged, 0);
         if limit == u64::MAX {
             assert_eq!(history.operations.len(), 100_000);
@@ -684,4 +695,248 @@ fn a_hundred_thousand_entries_are_written_shortened_and_read_in_seconds() {
         }
         entry(&mut open(&log), "b");
     }
+}
+
+#[test]
+fn a_log_taken_away_while_open_is_made_again_at_its_path() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    let ticket = intend(&mut journal, "a");
+    fs::remove_file(&log).unwrap();
+
+    journal.settle(ticket, &Ending::InBin).unwrap();
+    check(&log, &[], 1);
+
+    fs::remove_file(&log).unwrap();
+    entry(&mut journal, "b");
+    check(&log, &["b"], 0);
+
+    // Another file of the same content in its place, the length unchanged, is
+    // not noticed: one a little longer is.
+    let mut longer = fs::read(&log).unwrap();
+    longer.extend(b"\n");
+    fs::remove_file(&log).unwrap();
+    fs::write(&log, longer).unwrap();
+    entry(&mut journal, "c");
+    check(&log, &["b", "c"], 0);
+}
+
+#[test]
+fn a_log_replaced_while_open_takes_the_next_entries() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    entry(&mut journal, "a");
+    // Another one, with higher numbers and a cut line.
+    let mut other = seal("1\tI\t50\t0\trecycle\t7\troot/x");
+    other.extend(b"cut");
+    fs::write(&log, other).unwrap();
+
+    entry(&mut journal, "b");
+
+    check(&log, &["x?", "b"], 1);
+}
+
+#[test]
+fn numbers_that_run_out_are_an_error() {
+    let (_folder, log) = folder();
+    let last = MAX_NUMBER - 1;
+    fs::write(&log, seal(&format!("1\tI\t{last}\t0\trecycle\t7\troot/a"))).unwrap();
+    assert!(Journal::open(&log, u64::MAX).is_err());
+
+    fs::remove_file(&log).unwrap();
+    let mut journal = open(&log);
+    journal.next = last;
+    entry(&mut journal, "a");
+    assert!(intend_as(&mut journal, b"b", Action::Recycle).is_err());
+    check(&log, &["a"], 0);
+}
+
+#[test]
+fn line_ends_converted_by_an_editor_ruin_nothing() {
+    let (_folder, log) = folder();
+    entry(&mut open(&log), "a");
+    let text = fs::read_to_string(&log).unwrap().replace('\n', "\r\n\r\n");
+    fs::write(&log, text).unwrap();
+    check(&log, &["a"], 0);
+}
+
+#[test]
+fn invisible_and_direction_changing_characters_are_written_as_codes() {
+    let (_folder, log) = folder();
+    let marks = ('\u{200B}'..='\u{200F}')
+        .chain('\u{202A}'..='\u{202E}')
+        .chain('\u{2060}'..='\u{2069}')
+        .chain(['\u{FEFF}']);
+    let name: String = marks.clone().collect();
+    let mut journal = open(&log);
+    intend(&mut journal, &name);
+    let text = fs::read_to_string(&log).unwrap();
+    for mark in marks {
+        assert!(!text.contains(mark), "{mark:?}");
+    }
+    let history = read_journal(&log).unwrap();
+    assert_eq!(history.operations[0].path[1], name.as_bytes());
+}
+
+#[test]
+fn an_empty_path_is_refused() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    let intent = Intent {
+        path: &[],
+        action: Action::Recycle,
+        size: 0,
+    };
+    let error = journal.intend(&intent).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    check(&log, &[], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_log_reached_through_a_link_is_the_one_it_leads_to() {
+    let (folder, log) = folder();
+    let link = folder.path().join("link");
+    std::os::unix::fs::symlink(&log, &link).unwrap();
+    let size = entry_bytes();
+    let mut journal = Journal::open(&link, size * 4).unwrap();
+    let error = Journal::open(&log, 100).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+    numbered(&mut journal, 10..20);
+
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(names(&read_journal(&log).unwrap()).last().unwrap(), "19");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shortened_log_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_folder, log) = folder();
+    let size = entry_bytes();
+    let mut journal = Journal::open(&log, size * 4).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    numbered(&mut journal, 10..20);
+    let mode = fs::metadata(&log).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+thread_local! {
+    static FOLDER_FORCED: Cell<u32> = const { Cell::new(0) };
+}
+
+fn count_folder(_: &Path) -> io::Result<()> {
+    FOLDER_FORCED.set(FOLDER_FORCED.get() + 1);
+    Ok(())
+}
+
+fn fail_to_force(_: &File) -> io::Result<()> {
+    Err(io::Error::other("not on the disk"))
+}
+
+#[test]
+fn an_intent_that_cannot_be_forced_to_the_disk_fails() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    journal.force_file = fail_to_force;
+    assert!(intend_as(&mut journal, b"a", Action::Recycle).is_err());
+}
+
+#[test]
+fn dropping_the_journal_forces_the_folder_too() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    journal.force_folder = count_folder;
+    drop(journal);
+    assert_eq!(FOLDER_FORCED.get(), 1);
+}
+
+#[test]
+fn after_a_shortening_the_folder_is_forced_again() {
+    let (_folder, log) = folder();
+    let size = entry_bytes();
+    let mut journal = Journal::open(&log, size * 3).unwrap();
+    journal.force_folder = count_folder;
+    numbered(&mut journal, 10..13);
+    assert_eq!(FOLDER_FORCED.get(), 1);
+    // Shortens, and forces at once.
+    intend_as(&mut journal, b"a", Action::DeleteForGood).unwrap();
+    assert_eq!(FOLDER_FORCED.get(), 2);
+}
+
+#[test]
+fn after_a_failed_write_the_journal_takes_the_next_line_as_torn() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    entry(&mut journal, "a");
+    break_writing(&mut journal);
+    assert!(intend_as(&mut journal, b"b", Action::Recycle).is_err());
+    assert!(journal.torn);
+    journal.file = Some(appending(&log).unwrap());
+    entry(&mut journal, "c");
+    check(&log, &["a", "c"], 0);
+}
+
+#[test]
+fn a_long_detail_is_cut_between_characters() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    let ticket = intend(&mut journal, "a");
+    let kept = "x".repeat(MAX_DETAIL - 1);
+    let failure = Failure::Other(format!("{kept}\u{e9} and more"));
+    journal.settle(ticket, &Ending::Failed(failure)).unwrap();
+    let history = read_journal(&log).unwrap();
+    assert_eq!(history.damaged, 0);
+    let Some(Ending::Failed(Failure::Other(text))) = &history.operations[0].ending else {
+        panic!("not a failure");
+    };
+    assert_eq!(*text, kept);
+}
+
+#[test]
+fn a_log_with_a_line_too_long_is_shortened_all_the_same() {
+    let (_folder, log) = folder();
+    let mut bytes = vec![b'a'; MAX_LINE + 100];
+    bytes.push(b'\n');
+    fs::write(&log, bytes).unwrap();
+    let mut journal = Journal::open(&log, MAX_LINE as u64).unwrap();
+    entry(&mut journal, "a");
+    check(&log, &["a"], 0);
+}
+
+#[test]
+fn an_entry_that_does_not_fit_ends_those_kept() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    entry(&mut journal, "old");
+    entry(&mut journal, &"b".repeat(1000));
+    entry(&mut journal, "new");
+    drop(journal);
+
+    let mut journal = Journal::open(&log, 700).unwrap();
+    intend(&mut journal, "last");
+
+    check(&log, &["new", "last?"], 0);
+}
+
+#[test]
+fn a_second_ending_does_not_take_the_place_of_the_first_in_a_shortening() {
+    let (_folder, log) = folder();
+    let mut bytes = seal("1\tI\t1\t0\trecycle\t7\troot/a");
+    bytes.extend(seal("1\tE\t1\t0\tbin\t"));
+    bytes.extend(seal("1\tE\t1\t0\tdeleted\t"));
+    // Long enough for a shortening with room for the entry.
+    bytes.extend(b"rubbish\n".repeat(50));
+    fs::write(&log, &bytes).unwrap();
+    let mut journal = Journal::open(&log, bytes.len() as u64).unwrap();
+
+    intend(&mut journal, "b");
+
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("\tbin\t") && !text.contains("\tdeleted\t"),
+        "{text}"
+    );
 }

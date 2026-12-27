@@ -12,7 +12,7 @@
 //! [`delete_for_good`]; and what an operation has just put in the Bin, with
 //! [`free_now`].
 //!
-//! A [`Journal`] is the ledger to use: a file that [`read`] shows afterwards,
+//! A [`Journal`] is the ledger to use: a file that [`read_journal`] shows afterwards,
 //! with what was in progress if the operation was interrupted.
 //!
 //! # Example
@@ -78,15 +78,16 @@
 //!     }
 //! }
 //! assert_eq!((outcome.bin.items().len(), outcome.set_aside.len()), (1, 1));
-//! assert_eq!(unhoard_actions::read(&log)?.operations.len(), 2);
+//! assert_eq!(unhoard_actions::read_journal(&log)?.operations.len(), 2);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Both of what is left can then be deleted for good, only once the user says so
-//! with an [`Irrevocable`]. `outcome.set_aside` goes through
-//! [`review_set_aside`] for a new list to show, then [`delete_for_good`].
-//! `outcome.bin` goes to [`free_now`], which frees what this operation moved and
-//! nothing else in the Bin. The same journal writes all of it down.
+//! What the Bin did not take, and what is now in it, can then be deleted for
+//! good, only once the user says so with an [`Irrevocable`].
+//! `outcome.set_aside` goes through [`review_set_aside`] for a new list to
+//! show, then [`delete_for_good`]. `outcome.bin` goes to [`free_now`], which
+//! frees what this operation moved and nothing else in the Bin. The same journal
+//! writes all of it down.
 
 mod contents;
 mod forgood;
@@ -103,7 +104,7 @@ pub use forgood::{
     review_set_aside,
 };
 pub use guard::{Guard, Place, PlaceKind, Refusal, UnknownPlace, Verdict, Warning};
-pub use journal::{History, Journal, Logged, read};
+pub use journal::{History, Journal, Logged, read_journal};
 pub use plan::{
     Action, Choice, Included, Item, ItemWarning, NoZip, Plan, Reason, Refused, Request, Shared,
 };
