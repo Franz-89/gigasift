@@ -80,7 +80,7 @@ Nuovo repository `unhoard`, workspace Cargo:
 - `core` definisce le interfacce che ogni sistema implementa: scansione, aggiornamento, Cestino, compressione sul posto, programmi, percorsi noti. Non contiene chiamate a Windows né separatori di percorso fissi.
 - I nomi dei file si conservano senza perdite, anche se non sono testo Unicode valido.
 - Da RustTaskManager si **copiano** le basi grafiche (disegno, vetro, griglia, tema, metriche, tooltip, accessibilità), adattandole. RustTaskManager non viene modificato e non si crea una libreria condivisa: si valuterà quando entrambi i programmi saranno stabili.
-- Repository Git con lavoro sul ramo `initial-development`. **[Utente]** Repository GitHub pubblico, con i test di `core` su macOS a ogni modifica del codice.
+- Repository Git con lavoro sul ramo `initial-development`. **[Utente]** Repository GitHub pubblico, con i test di `core` su macOS solo quando cambia `core`.
 
 ## 7. Scansione
 

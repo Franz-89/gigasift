@@ -35,7 +35,8 @@ Un piano alla volta, scritto quando il precedente è concluso e archiviato in `d
 - Dati letti dal disco, scansione salvata compresa, sono non fidati: un valore errato produce un errore o un record saltato, mai un panic.
 - Codice, commenti, messaggi e commit in inglese. Lavoro sul ramo `initial-development`, senza worktree.
 - I test non toccano mai dischi reali in scrittura. I dischi virtuali si creano solo nella CI.
-- Prima di ogni commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --quiet -- -D warnings`, `cargo nextest run --workspace`. Dopo ogni commit: push e controllo della CI.
+- Prima di ogni commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --quiet -- -D warnings`, `cargo nextest run --workspace`. Dopo ogni commit: push, senza attendere la CI.
+- La CI parte solo quando serve: controlli Windows se cambiano codice o file di build; test di `unhoard-core` su macOS solo se cambiano quel crate o i file di build; build ARM64 e dischi virtuali solo a mano, una volta alla fine di ogni fase. Una fase si chiude solo con tutti i controlli verdi. Dove un passo dice "CI verde", vale questa regola.
 
 ## Punti da sorvegliare
 
@@ -130,7 +131,7 @@ memory_stays_within_budget             // 1_000_000 files, 24-byte names, 50 per
 - [ ] **Passo 3:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione, tipi mancanti.
 - [ ] **Passo 4:** implementare `record.rs` e `tree.rs`. Nodi in un solo vettore con indici a 32 bit (cartella superiore, primo figlio, successivo) e nomi in un unico blocco di byte; la ricerca per `file_id` usa un vettore ordinato, non una mappa.
 - [ ] **Passo 5:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 6:** creare la CI: su `windows-latest` formattazione, clippy, test e build release; build release incrociata ARM64; job `core-macos` su `macos-latest` con `cargo nextest run -p unhoard-core` a ogni push. Modifiche ai soli `.md` non avviano nulla.
+- [ ] **Passo 6:** creare la CI: su `windows-latest` formattazione, clippy, test e build release; build release incrociata ARM64; workflow separato `core-macos.yml` su `macos-latest` con `cargo nextest run -p unhoard-core`, solo se cambiano il crate o i file di build; build ARM64 in `release-check.yml`, avviata a mano. Modifiche ai soli `.md` non avviano nulla.
 - [ ] **Passo 7:** eseguire `cargo check -p unhoard-core --target aarch64-apple-darwin`. Atteso: nessun errore.
 - [ ] **Passo 8:** commit `Add workspace and compact file tree`, push, CI verde su tutti i job.
 
@@ -379,12 +380,12 @@ folder_target_uses_walk; non_elevated_uses_walk
 
 ### Task 3.4: confronto su dischi virtuali nella CI
 
-**File:** crea `crates/unhoard-win/tests/virtual_disk.rs`, `.github/scripts/virtual-disk.ps1`; modifica `ci.yml`.
+**File:** crea `crates/unhoard-win/tests/virtual_disk.rs`, `.github/scripts/virtual-disk.ps1`, `.github/workflows/virtual-disk.yml`.
 
 Lo script crea un disco virtuale da 2 GB con `diskpart`, lo formatta e lo scollega alla fine. Si rifiuta di partire se la variabile `GITHUB_ACTIONS` non è `true`. I test hanno `#[ignore]` e leggono l'unità da `UNHOARD_TEST_DRIVE`.
 
 - [ ] **Passo 1:** scrivere i test: `index_and_walk_agree_on_ntfs` (5.000 file con nomi multipli, sparsi, compressi, flussi alternativi, giunzioni, un file con 300 nomi: stessi percorsi e stesse dimensioni logiche), `exfat_and_refs_use_walk`, `standard_user_falls_back_to_walk`.
-- [ ] **Passo 2:** aggiungere alla CI il job `virtual-disk` su `windows-latest`: NTFS con cluster da 4 KB, NTFS con cluster da 64 KB, exFAT, e ReFS se l'immagine lo consente. Se ReFS non è disponibile, il job lo scrive nel riepilogo.
+- [ ] **Passo 2:** aggiungere il workflow `virtual-disk.yml`, avviato a mano, su `windows-latest`: NTFS con cluster da 4 KB, NTFS con cluster da 64 KB, exFAT, e ReFS se l'immagine lo consente. Se ReFS non è disponibile, il job lo scrive nel riepilogo.
 - [ ] **Passo 3:** push. Atteso: job verde. Correggere le differenze nel codice, non nel test.
 - [ ] **Passo 4:** commit `Compare both scan methods on virtual disks`.
 
