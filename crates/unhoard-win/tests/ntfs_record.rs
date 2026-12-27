@@ -447,6 +447,25 @@ fn bad_clusters_stream_is_not_counted() {
     absurd.real = u64::MAX;
     assert_eq!(parse(bad_clus(absurd), 8).allocated, 8192);
 
+    // Not even when the header states no last cluster.
+    let unstated = |allocated, runs: &[u8]| {
+        bad_clus(NonResident {
+            allocated,
+            runs: runs.to_vec(),
+            ..NonResident::default()
+        })
+    };
+    for allocated in [0, 4096, u64::MAX] {
+        let buf = unstated(allocated, &[0x01, 0x02, 0x00]);
+        assert_eq!(parse(buf, 8).allocated, 8192, "{allocated}");
+    }
+    assert_refused_as(unstated(0, &[0x01, 0x02, 0x00]), 40, "another file");
+    // The runs still have to decode and to match a stated last cluster.
+    assert_refused_as(unstated(0, &[0x01, 0x02].repeat(4)), 8, "no end marker");
+    let mut short = stream(0, &[(None, volume)]);
+    short.last_vcn -= 1;
+    assert_refused_as(bad_clus(short), 8, "stated end");
+
     // Any other file keeps the size the attribute declares.
     assert_eq!(parse(healthy, 40).allocated, volume * 4096 + 8192);
 }
@@ -551,9 +570,13 @@ fn attribute_offset(buf: &[u8], kind: u32) -> usize {
     at
 }
 
-fn assert_refused(mut buf: Vec<u8>, what: &str) {
+fn assert_refused(buf: Vec<u8>, what: &str) {
+    assert_refused_as(buf, 40, what);
+}
+
+fn assert_refused_as(mut buf: Vec<u8>, number: u64, what: &str) {
     assert_eq!(
-        parse_record(&mut buf, 40),
+        parse_record(&mut buf, number),
         Err(RecordError::BadAttribute),
         "{what}"
     );
