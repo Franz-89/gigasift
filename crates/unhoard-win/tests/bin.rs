@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, ptr};
 
-use unhoard_win::volume::is_elevated;
+use unhoard_win::volume::{is_elevated, volume_of};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree,
@@ -40,17 +40,19 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GetFileSecurityW, OWNER_SECURITY_INFORMATION,
+    DACL_SECURITY_INFORMATION, GetFileSecurityW, OWNER_SECURITY_INFORMATION, SetFileSecurityW,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
     FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileRenameInfo, FileRenameInfoEx, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_SHARE_WRITE, FILE_WRITE_DATA, FileRenameInfo, FileRenameInfoEx, GetDriveTypeW,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    GetVolumePathNameW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW,
@@ -495,22 +497,34 @@ fn real_folder(path: &Path) -> Option<File> {
 
 /// Where the opened item is, whatever way led to it: an error if its volume is mounted nowhere.
 fn real_place(item: &File) -> io::Result<PathBuf> {
+    let path = final_path(item, VOLUME_NAME_DOS)?;
+    Ok(PathBuf::from(path.strip_prefix(r"\\?\").unwrap()))
+}
+
+fn final_path(item: &File, form: u32) -> io::Result<String> {
     let mut buffer = [0u16; 2048];
-    // SAFETY: `buffer` is writable for the length passed; 0 asks for a path with a drive letter.
+    // SAFETY: `buffer` is writable for the length passed.
     let length = unsafe {
         GetFinalPathNameByHandleW(
             item.as_raw_handle(),
             buffer.as_mut_ptr(),
             buffer.len() as u32,
-            0,
+            form,
         )
     };
     if length == 0 {
         return Err(io::Error::last_os_error());
     }
     assert!((length as usize) < buffer.len());
-    let path = text(&buffer);
-    Ok(PathBuf::from(path.strip_prefix(r"\\?\").unwrap()))
+    Ok(text(&buffer))
+}
+
+/// The drive letter or folder where the volume of this place is mounted.
+fn root_of(place: &Path) -> PathBuf {
+    let mut root = [0u16; 512];
+    // SAFETY: the path is null-terminated and `root` is writable for the length passed.
+    done(unsafe { GetVolumePathNameW(wide(place).as_ptr(), root.as_mut_ptr(), root.len() as u32) });
+    PathBuf::from(text(&root))
 }
 
 fn code(error: &io::Error) -> u32 {
@@ -1278,10 +1292,14 @@ fn default_capacity(total: u64) -> u32 {
     ((first * 2 + (megabytes - first)) / 20) as u32
 }
 
+fn user_id() -> String {
+    let script = "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
+    powershell(script, "")
+}
+
 /// This user as the text of an access list names it.
 fn this_user() -> String {
-    let script = "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
-    let user = powershell(script, "");
+    let user = user_id();
     // The short name of the built-in administrator.
     if user.ends_with("-500") {
         "LA".to_owned()
@@ -1336,8 +1354,7 @@ fn first_use() {
     let folder = disk.user_folder();
     if disk.file_system != "exFAT" {
         let user = folder.file_name().unwrap().to_str().unwrap().to_owned();
-        let script = "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
-        assert_eq!(user, powershell(script, ""));
+        assert_eq!(user, user_id());
         // Of everybody else, users may only see what is in the outer one.
         let outer = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;NP;0x1201ad;;;BU)";
         assert_eq!(access(&disk.bin()), outer);
@@ -1786,18 +1803,29 @@ fn with_things_held() {
 /// Moves an item to the Bin as Windows does, but by handle: first the card, then the content.
 /// A name that is taken, by a card or by a content, is an error and stays what it is.
 fn own(folder: &Path, item: &Path, name: &str, size: u64) -> io::Result<(PathBuf, PathBuf)> {
-    let extension = item.extension().map(|text| text.to_str().unwrap());
+    let held = hold(item, DELETE | SYNCHRONIZE, FILE_SHARE_READ)?;
+    enter(&held, &real_place(&held)?, folder, name, size)
+}
+
+/// The last two steps: the card, and then the move of what is held.
+fn enter(
+    held: &File,
+    place: &Path,
+    folder: &Path,
+    name: &str,
+    size: u64,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let extension = place.extension().map(|text| text.to_str().unwrap());
     // One that would make the new name too long is left out: Explorer does not need it.
     let extension = extension.filter(|text| text.len() < 100);
     let extension = extension.map_or(String::new(), |text| format!(".{text}"));
     let path = |sign: char| folder.join(format!("${sign}{name}{extension}"));
-    let held = hold(item, DELETE | SYNCHRONIZE, FILE_SHARE_READ)?;
-    let bytes = card(&real_place(&held)?, size);
+    let bytes = card(place, size);
     let mut info = File::create_new(path('I'))?;
     info.write_all(&bytes)?;
     info.sync_all()?;
     drop(info);
-    if let Err(error) = rename(&held, &path('R')) {
+    if let Err(error) = rename(held, &path('R')) {
         fs::remove_file(path('I'))?;
         return Err(error);
     }
@@ -1835,6 +1863,262 @@ fn names_that_are_taken() {
     refused("UNH002");
     assert!(!there(&user.join("$IUNH002.txt")));
     assert_eq!(fs::metadata(&lone).unwrap().len(), 3);
+}
+
+/// Why a move is refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum No {
+    Unknown,
+    Disabled,
+    Full,
+}
+
+/// What is not on this disk: offline, or to be fetched when it is opened or read.
+const IN_THE_CLOUD: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+
+/// The size of all that a folder holds, and whether any of it is only in the cloud. Nothing in it
+/// stays open.
+fn count(folder: &Path) -> (u64, bool) {
+    let (mut size, mut cloud) = (0, false);
+    for entry in fs::read_dir(long(folder)).unwrap() {
+        let entry = entry.unwrap();
+        let found = entry.metadata().unwrap();
+        cloud |= found.file_attributes() & IN_THE_CLOUD != 0;
+        if found.is_dir() {
+            let (more, there) = count(&folder.join(entry.file_name()));
+            size += more;
+            cloud |= there;
+        } else {
+            size += found.len();
+        }
+    }
+    (size, cloud)
+}
+
+/// All that `docs/recycle-bin.md` asks of a move by handle, in its order, but for the owner of the
+/// session. `held` is called once the item is held, `counted` right before the card.
+fn step_by_step(
+    item: &Path,
+    name: &str,
+    held: &dyn Fn(),
+    counted: &dyn Fn(),
+) -> Result<(PathBuf, PathBuf), No> {
+    // As the item was opened when it was chosen: nobody is kept from anything yet.
+    let opened = hold(item, FILE_READ_ATTRIBUTES, ALL).unwrap();
+    let volume = final_path(&opened, VOLUME_NAME_GUID).unwrap();
+    let volume = &volume[..=volume.find('}').unwrap()];
+    let mut system = [0u16; 32];
+    // SAFETY: the name is null-terminated, `system` is writable for the length passed, and what is
+    // null is not asked for. 3 is a fixed disk.
+    unsafe {
+        if GetDriveTypeW(wide(format!("{volume}\\")).as_ptr()) != 3 {
+            return Err(No::Unknown);
+        }
+        done(GetVolumeInformationByHandleW(
+            opened.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            system.as_mut_ptr(),
+            system.len() as u32,
+        ));
+    }
+    let system = text(&system);
+    if !["NTFS", "ReFS", "exFAT"].contains(&system.as_str()) {
+        return Err(No::Unknown);
+    }
+
+    // From here on what is asked of the item is asked of this grip.
+    let grip = DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+    let grip = hold(item, grip, FILE_SHARE_READ).unwrap();
+    let place = real_place(&grip).map_err(|_| No::Unknown)?;
+    let root = root_of(&place);
+    let mut around = Vec::new();
+    for folder in place.ancestors().skip(1) {
+        around.push(real_folder(folder).ok_or(No::Unknown)?);
+        if folder == root || folder == root.join("") {
+            break;
+        }
+    }
+    held();
+
+    let policy = |hive| get(hive, POLICIES, "NoRecycleFiles");
+    let forbidden = policy(HKEY_LOCAL_MACHINE).or_else(|| policy(HKEY_CURRENT_USER));
+    let (most, off) = volume_settings();
+    if forbidden.unwrap_or(0) != 0 || off.unwrap_or(0) != 0 || most == Some(0) {
+        return Err(No::Disabled);
+    }
+
+    let bin = root.join("$RECYCLE.BIN");
+    let folder = if system == "exFAT" {
+        bin.clone()
+    } else {
+        bin.join(user_id())
+    };
+    for path in [&bin, &folder] {
+        if there(path) {
+            around.push(real_folder(path).ok_or(No::Unknown)?);
+        }
+    }
+    if !there(&folder) {
+        // Asked while the item, the folders around it and what there is of the Bin are held.
+        let asked = shell(&[format!("query\t{}", root.display())]);
+        assert_eq!(asked.query, [(0, 0, 0)]);
+        for path in [&bin, &folder] {
+            around.push(real_folder(path).ok_or(No::Unknown)?);
+        }
+    }
+    if system != "exFAT" {
+        let list = access(&folder);
+        assert_eq!(list_of(&list), format!("D:P{}", only_for_the_user("OICI")));
+    }
+
+    let itself = grip.metadata().unwrap();
+    let (size, cloud) = if itself.is_dir() {
+        count(&place)
+    } else {
+        (itself.len(), false)
+    };
+    assert!(!cloud && itself.file_attributes() & IN_THE_CLOUD == 0);
+    let mut taken = 0;
+    for file in fs::read_dir(&folder).unwrap() {
+        let card = file.unwrap().path();
+        let name = card.file_name().unwrap().to_str().unwrap().to_owned();
+        let Some(rest) = name.strip_prefix("$I") else {
+            continue;
+        };
+        let content = card.with_file_name(format!("$R{rest}"));
+        if there(&content) {
+            let entry = Entry::read(card, content).ok_or(No::Unknown)?;
+            taken += entry.size;
+        }
+    }
+    let total = volume_of(&root).unwrap().total;
+    let most = u64::from(most.unwrap_or(default_capacity(total))) * MB;
+    if taken + size + MB > most {
+        return Err(No::Full);
+    }
+    counted();
+    Ok(enter(&grip, &place, &folder, name, size).unwrap())
+}
+
+/// The whole of what is written down for a move by handle, in its order.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn all_the_steps_in_order() {
+    let disk = Disk::new();
+    let at = disk.folder();
+    let nothing: &dyn Fn() = &|| {};
+    let has_users = disk.file_system != "exFAT";
+    let mut number = 0;
+    for start in ["no Bin", "no folder of the user", "a whole Bin"] {
+        for is_folder in [false, true] {
+            disk.reset();
+            remove_if_there(&disk.bin());
+            if start != "no Bin" {
+                shell(&["query".into()]);
+            }
+            if start == "no folder of the user" && has_users {
+                remove(&disk.user_folder());
+            }
+            number += 1;
+            let what = format!("{start}, folder {is_folder}");
+            let (item, files) = if is_folder {
+                let (item, mut files) = small_folder(at.join(format!("item {number}")));
+                let inner = directory(item.join("inner"));
+                files.push(file(inner.join("three.txt"), 30));
+                (item, files)
+            } else {
+                let path = file(at.join(format!("item {number}.txt")), 50);
+                (path.clone(), vec![path])
+            };
+            let before = id(&item);
+            // Nobody writes to the item, renames it or moves a folder around it any more.
+            let held = || {
+                let refused = |result: io::Result<()>| {
+                    let error = result.unwrap_err();
+                    assert_eq!(code(&error), ERROR_SHARING_VIOLATION, "{what}");
+                };
+                refused(hold(&item, FILE_WRITE_DATA, ALL).map(drop));
+                refused(hold(&item, DELETE, ALL).map(drop));
+                refused(fs::rename(&item, at.join("elsewhere")));
+                assert!(fs::rename(&at, disk.root.join("elsewhere")).is_err());
+            };
+            // What is inside a folder is not held: this is why it is counted last.
+            let late = item.join("late.txt");
+            let counted = || {
+                if is_folder {
+                    file(&late, 5);
+                    let path = &files[0];
+                    let one = OpenOptions::new().write(true).open(path).unwrap();
+                    one.set_len(11).unwrap();
+                }
+            };
+            let name = format!("UNH{number:03}");
+            let (info, content) = step_by_step(&item, &name, &held, &counted).unwrap();
+            let entry = Entry::read(info, content.clone()).unwrap();
+            assert_eq!(entry.original, item.to_str().unwrap(), "{what}");
+            // The size that was counted, also when something was added after that.
+            assert_eq!(entry.size, 50, "{what}");
+            let mut all = files.clone();
+            if is_folder {
+                all.push(late.clone());
+            }
+            assert_eq!(disk.fate(&all), Fate::in_bin(all.len() as u32), "{what}");
+            assert_eq!(id(&content) == before, has_users, "{what}");
+            assert_eq!(listed().unwrap().len(), 1, "{what}");
+            assert_eq!(shell(&["query".into()]).query, [(1, 50, 0)], "{what}");
+            assert!(restore(&content), "{what}");
+            assert_eq!(disk.fate(&all), Fate::left(all.len() as u32), "{what}");
+        }
+    }
+
+    // Off: the Bin is not made, and nothing is written about it.
+    let item = file(at.join("off.txt"), 10);
+    let turn_off: [(&str, &dyn Fn()); 3] = [
+        ("policy", &|| {
+            set(HKEY_CURRENT_USER, POLICIES, "NoRecycleFiles", 1)
+        }),
+        ("off", &|| set_volume("NukeOnDelete", 1)),
+        ("capacity 0", &|| set_volume("MaxCapacity", 0)),
+    ];
+    for (what, change) in turn_off {
+        disk.reset();
+        remove_if_there(&disk.bin());
+        change();
+        let settings = volume_settings();
+        let refused = step_by_step(&item, "UNH100", nothing, nothing);
+        assert_eq!(refused, Err(No::Disabled), "{what}");
+        assert!(there(&item) && !there(&disk.bin()), "{what}");
+        assert_eq!(volume_settings(), settings, "{what}");
+        // What asking the Shell first would have done.
+        let asked = shell(&["query".into()]);
+        disk.fact(format!(
+            "asked with the Bin off, {what}: {:x?}, made {}, settings {settings:?} then {:?}",
+            asked.query,
+            there(&disk.bin()),
+            volume_settings()
+        ));
+    }
+
+    // No room: of the size that the grip tells.
+    disk.reset();
+    set_volume("MaxCapacity", QUOTA);
+    let big = file(at.join("big.bin"), 15 * MB);
+    let other = file(at.join("other.bin"), 5 * MB);
+    let (_, content) = step_by_step(&big, "UNH101", nothing, nothing).unwrap();
+    let refused = step_by_step(&other, "UNH102", nothing, nothing);
+    assert_eq!(refused, Err(No::Full));
+    let made = there(&content.with_file_name("$IUNH102.bin"));
+    assert!(there(&other) && there(&content) && !made);
+}
+
+fn remove_if_there(path: &Path) {
+    if there(path) {
+        remove(path);
+    }
 }
 
 /// Cards that are whole but not as this Windows writes them, each with its content.
@@ -1955,10 +2239,10 @@ fn something_in_the_place_of_the_bin() {
             file(&place, 0);
         } else {
             directory(&elsewhere);
-            as_windows(&elsewhere, &rights[usize::from(!outer)]);
+            set_access(&elsewhere, &rights[usize::from(!outer)]);
             if outer {
                 let inner = directory(elsewhere.join(user.file_name().unwrap()));
-                as_windows(&inner, &rights[1]);
+                set_access(&inner, &rights[1]);
             }
             let option = if kind == "link" { "/D" } else { "/J" };
             let mut command = Command::new("cmd");
@@ -2064,14 +2348,18 @@ fn without_rights_inside() {
         total: volume.total,
         made: Cell::new(0),
     };
+    let made = !there(&disk.bin());
     assert_eq!(shell(&["query".into()]).query, [(0, 0, 0)]);
     let user = disk.user_folder();
     let lasting = disk.file_system != "exFAT";
     if lasting {
-        // The same whoever made it: only the owner is another.
+        // The same list whoever made it.
         let rights = access(&user);
         let list = format!("D:P{}", only_for_the_user("OICI"));
-        assert_eq!(rights[rights.find("D:").unwrap()..], list);
+        assert_eq!(list_of(&rights), list);
+        // An administrator leaves the folder to the group.
+        let owner = if made { this_user() } else { "BA".to_owned() };
+        assert!(rights.starts_with(&format!("O:{owner}D:")), "{rights}");
     }
     assert!(real_folder(&disk.bin()).is_some() && real_folder(&user).is_some());
 
@@ -2293,11 +2581,32 @@ fn an_entry_of_our_own() {
     assert_eq!(disk.fate(&[huge]), Fate::in_bin(1));
 }
 
-fn as_windows(folder: &Path, rights: &str) {
-    let script = "$path, $rights = $env:UNHOARD_ARGUMENT.Split('|'); \
-        $list = Get-Acl -LiteralPath $path; $list.SetSecurityDescriptorSddlForm($rights); \
-        Set-Acl -LiteralPath $path -AclObject $list";
-    powershell(script, &format!("{}|{rights}", folder.display()));
+/// Gives a folder this access list as it is: `Set-Acl` would put the entries in an order of its own.
+fn set_access(folder: &Path, rights: &str) {
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: the names are null-terminated; the descriptor that Windows allocates is freed once
+    // used.
+    unsafe {
+        done(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(rights).as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            ptr::null_mut(),
+        ));
+        let set = SetFileSecurityW(
+            wide(long(folder)).as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            descriptor,
+        );
+        done(set);
+        LocalFree(descriptor.cast());
+    }
+    assert_eq!(list_of(&access(folder)), list_of(rights));
+}
+
+/// The access list alone, without the owner.
+fn list_of(rights: &str) -> &str {
+    &rights[rights.find("D:").unwrap()..]
 }
 
 /// What Windows makes of a Bin whose folders are not as it makes them.
@@ -2319,12 +2628,17 @@ fn a_bin_of_our_own() {
         ("no desktop.ini", true),
         ("open to everyone", !has_access),
         ("only the outer folder open to everyone", true),
+        ("order 0 2 1", true),
+        ("order 1 0 2", true),
+        ("order 1 2 0", true),
+        ("order 2 0 1", true),
+        ("order 2 1 0", true),
     ] {
         remove(&disk.bin());
         for (folder, rights) in folders.iter().zip(&rights) {
             fs::create_dir(folder).unwrap();
             if has_access && what != "inherited access" {
-                as_windows(folder, rights);
+                set_access(folder, rights);
             }
         }
         if what != "no desktop.ini" {
@@ -2335,6 +2649,17 @@ fn a_bin_of_our_own() {
         }
         if has_access && what.starts_with("only") {
             everyone(&disk.bin());
+        }
+        if let Some(order) = what.strip_prefix("order ").filter(|_| has_access) {
+            let list = list_of(&rights[1]);
+            let entries: Vec<&str> = list["D:P(".len()..list.len() - 1].split(")(").collect();
+            assert_eq!(entries.len(), 3, "{list}");
+            let order = order
+                .split(' ')
+                .map(|at| entries[at.parse::<usize>().unwrap()]);
+            let other = format!("D:P({})", order.collect::<Vec<_>>().join(")("));
+            assert_ne!(other, list);
+            set_access(&user, &other);
         }
         let item = file(at.join("item.txt"), 7);
         let (_, content) = own(&user, &item, "UNH030", 7).unwrap();
@@ -2416,6 +2741,27 @@ fn other_ways_to_the_disk() {
     let shown = shown.map(|text| text.to_str().unwrap().to_owned());
     assert_eq!(listed_on(mount).unwrap(), [shown]);
     assert!(restore(&content) && there(&path));
+    // The Bin is made for the folder where the volume is mounted, with no letter to ask with.
+    remove(&mounted.join("$RECYCLE.BIN"));
+    let ask = "Add-Type 'using System; using System.Runtime.InteropServices; \
+        public struct Info { public int Size; public long Bytes; public long Items; } \
+        public class Bin { [DllImport(\"shell32.dll\", CharSet = CharSet.Unicode)] \
+        public static extern int SHQueryRecycleBinW(string root, ref Info info); }'; \
+        $i = New-Object Info; $i.Size = 24; \
+        [Bin]::SHQueryRecycleBinW($env:UNHOARD_ARGUMENT, [ref]$i).ToString('x')";
+    let by_name = answer(ask, &volume, 30);
+    let made = there(&mounted.join("$RECYCLE.BIN"));
+    disk.fact(format!(
+        "asked by the name of the volume: {by_name:?}, made {made}"
+    ));
+    remove_if_there(&mounted.join("$RECYCLE.BIN"));
+    let root = root_of(&path);
+    assert_eq!(root, mounted.join(""));
+    assert_eq!(
+        answer(ask, root.to_str().unwrap(), 30).as_deref(),
+        Some("0")
+    );
+    assert!(there(&user));
     drop(mounting);
     let nowhere = Path::new(&volume).join(real.strip_prefix(&disk.root).unwrap());
     let opened = OpenOptions::new()
