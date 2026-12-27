@@ -44,10 +44,12 @@ impl<'t> Guard<'t> {
 }
 pub enum Verdict { Allowed, Warned(Warning), Refused(Refusal) }
 pub enum Warning { InSynced(NodeId), HoldsSynced(NodeId) }
-pub enum Refusal { NotInTree, Root, Unplaced, Protected(Place), Holds(Place) }
+pub enum Refusal { NotInTree, Root, Unplaced, Protected(Place), Holds(Place), ListedTwice }
 ```
 
 - Un luogo che non è nell'albero è un errore: una protezione non si perde in silenzio.
+- Anche un luogo su un nodo senza posizione è un errore, di qualsiasi tipo: non proteggerebbe nulla di ciò che gli sta intorno.
+- Cartella elencata due volte (spostata durante la scansione): tutti i suoi nomi e le cartelle che li contengono sono rifiutati con `ListedTwice`, dopo le protezioni e prima degli avvisi. Una protezione su un nome vale per tutti; un'eccezione resta sul nome scelto.
 - Le eccezioni tolgono solo `Locked` e `Program` che stanno sopra di loro, mai `OtherProfile` e `OwnData`. Un luogo protetto dentro un'eccezione torna protetto. Sullo stesso nodo la protezione vince sull'eccezione.
 - `Holds` vale per ogni antenato di un luogo di qualsiasi tipo, tranne `Synced` e `Free`. `FreeInside` conta, perché la cartella stessa resta protetta.
 - Un luogo sulla radice dell'albero vale per tutto il contenuto: serve quando la scansione parte da dentro un luogo protetto.

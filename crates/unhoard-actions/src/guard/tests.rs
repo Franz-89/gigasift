@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
@@ -35,11 +36,15 @@ impl Disk {
     }
 
     fn add(&mut self, parent_id: u64, flags: Flags) -> NodeId {
+        self.add_as(FIRST_ID + u64::from(self.nodes), parent_id, flags)
+    }
+
+    fn add_as(&mut self, file_id: u64, parent_id: u64, flags: Flags) -> NodeId {
         let node = NodeId(self.nodes);
         self.nodes += 1;
         let name = node.0.to_string();
         self.builder.add(&Record {
-            file_id: FIRST_ID + u64::from(node.0),
+            file_id,
             links: &[Link {
                 parent_id,
                 name: name.as_bytes(),
@@ -54,6 +59,13 @@ impl Disk {
 
     fn dir(&mut self, parent: NodeId) -> NodeId {
         self.add(FIRST_ID + u64::from(parent.0), Flags::DIRECTORY)
+    }
+
+    /// The same folder listed again, as when it moves during the scan.
+    fn twin(&mut self, of: NodeId, parent: NodeId) -> NodeId {
+        let file_id = FIRST_ID + u64::from(of.0);
+        let parent_id = FIRST_ID + u64::from(parent.0);
+        self.add_as(file_id, parent_id, Flags::DIRECTORY)
     }
 
     fn file(&mut self, parent: NodeId) -> NodeId {
@@ -349,10 +361,24 @@ fn what_has_no_position_is_refused() {
     let lost = disk.lost_file();
     let tree = disk.finish();
     let orphans = tree.orphans().expect("the file has no folder");
-    for places in [vec![], vec![place(lost, Free)]] {
-        let guard = guard(&tree, &places);
+    let guard = guard(&tree, &[]);
+    for node in [orphans, lost] {
+        assert_eq!(guard.verdict(node), Verdict::Refused(Refusal::Unplaced));
+    }
+}
+
+#[test]
+fn a_place_with_no_position_is_an_error() {
+    let mut disk = Disk::new();
+    let folder = disk.dir(ROOT);
+    let lost = disk.lost_file();
+    let tree = disk.finish();
+    let orphans = tree.orphans().expect("the file has no folder");
+    for kind in ALL_KINDS {
         for node in [orphans, lost] {
-            assert_eq!(guard.verdict(node), Verdict::Refused(Refusal::Unplaced));
+            let unplaced = place(node, kind);
+            let result = Guard::new(&tree, &[place(folder, Locked), unplaced]);
+            assert_eq!(result.err(), Some(UnknownPlace(unplaced)));
         }
     }
 }
@@ -374,6 +400,7 @@ fn a_place_that_is_not_in_the_tree_is_an_error() {
     let error = result.err().expect("the place is not in the tree");
     assert_eq!(error, UnknownPlace(missing));
     assert!(error.to_string().contains("not in the tree"));
+    assert!(error.to_string().contains("no known position"));
 }
 
 #[test]
@@ -386,69 +413,309 @@ fn a_link_is_judged_where_it_is() {
     assert_eq!(guard.verdict(link), Verdict::Allowed);
 }
 
-/// What [`Guard`] should answer, worked out the slow and plain way.
-fn naive(tree: &Tree, places: &[Place], node: NodeId) -> Verdict {
-    if !tree.contains(node) {
-        return Verdict::Refused(Refusal::NotInTree);
-    }
-    if node == tree.root() {
-        return Verdict::Refused(Refusal::Root);
-    }
-    if tree.is_unplaced(node) {
-        return Verdict::Refused(Refusal::Unplaced);
-    }
-    let on = |node, kind| places.contains(&place(node, kind));
-    let mut down = vec![node];
-    while let Some(parent) = tree.parent(down[down.len() - 1]) {
-        down.push(parent);
-    }
-    let (mut own_data, mut locked, mut profile, mut program, mut synced) =
-        (None, None, None, None, None);
-    for &at in down.iter().rev() {
-        if on(at, Free) || on(at, FreeInside) {
-            locked = None;
-            program = None;
-        }
-        let here = |kind| on(at, kind).then_some(at);
-        own_data = here(OwnData).or(own_data);
-        locked = here(Locked).or(locked);
-        profile = here(OtherProfile).or(profile);
-        program = here(Program).or(program);
-        synced = here(Synced).or(synced);
-    }
-    for (found, kind) in [
-        (own_data, OwnData),
-        (locked, Locked),
-        (profile, OtherProfile),
-        (program, Program),
+#[test]
+fn free_and_free_inside_on_one_folder_leave_the_folder_refused() {
+    let c = chain();
+    for places in [
+        [place(c.middle, Free), place(c.middle, FreeInside)],
+        [place(c.middle, FreeInside), place(c.middle, Free)],
     ] {
-        if let Some(at) = found {
-            return protected(at, kind);
-        }
+        let guard = guard(&c.tree, &places);
+        assert_eq!(guard.verdict(c.middle), protected(c.middle, FreeInside));
+        assert_eq!(guard.verdict(c.top), holds(c.middle, FreeInside));
+        assert_eq!(guard.verdict(c.leaf), Verdict::Allowed);
     }
-    for kind in [RootOnly, FreeInside] {
-        if on(node, kind) {
-            return protected(node, kind);
-        }
+}
+
+const TWICE: Verdict = Verdict::Refused(Refusal::ListedTwice);
+
+/// `before/folder/{inner/leaf}` and `after/twin`, the twin being `folder` again.
+struct Twins {
+    tree: Tree,
+    before: NodeId,
+    folder: NodeId,
+    inner: NodeId,
+    leaf: NodeId,
+    after: NodeId,
+    twin: NodeId,
+}
+
+fn twins() -> Twins {
+    let mut disk = Disk::new();
+    let before = disk.dir(ROOT);
+    let folder = disk.dir(before);
+    let inner = disk.dir(folder);
+    let leaf = disk.file(inner);
+    let after = disk.dir(ROOT);
+    let twin = disk.twin(folder, after);
+    let tree = disk.finish();
+    assert!(
+        tree.flags(twin)
+            .contains(Flags::DIRECTORY | Flags::EXTRA_NAME)
+    );
+    Twins {
+        tree,
+        before,
+        folder,
+        inner,
+        leaf,
+        after,
+        twin,
     }
-    let below = |inner: NodeId| {
-        let mut up = tree.parent(inner);
-        while up.is_some_and(|at| at != node) {
-            up = up.and_then(|at| tree.parent(at));
+}
+
+#[test]
+fn a_folder_listed_twice_keeps_both_names_and_the_folders_around_them() {
+    let t = twins();
+    let guard = guard(&t.tree, &[]);
+    for node in [t.before, t.folder, t.after, t.twin] {
+        assert_eq!(guard.verdict(node), TWICE);
+    }
+    for node in [t.inner, t.leaf] {
+        assert_eq!(guard.verdict(node), Verdict::Allowed);
+    }
+}
+
+#[test]
+fn own_data_inside_a_folder_listed_twice_keeps_both_names() {
+    let t = twins();
+    let guard = guard(&t.tree, &[place(t.inner, OwnData)]);
+    for node in [t.before, t.folder] {
+        assert_eq!(guard.verdict(node), holds(t.inner, OwnData));
+    }
+    for node in [t.after, t.twin] {
+        assert_eq!(guard.verdict(node), TWICE);
+    }
+    assert_eq!(guard.verdict(t.leaf), protected(t.inner, OwnData));
+}
+
+#[test]
+fn a_lock_on_either_name_of_a_folder_locks_its_content() {
+    let t = twins();
+    for on in [t.folder, t.twin] {
+        let guard = guard(&t.tree, &[place(on, Locked)]);
+        assert_eq!(guard.verdict(t.folder), protected(t.folder, Locked));
+        assert_eq!(guard.verdict(t.twin), protected(t.twin, Locked));
+        assert_eq!(guard.verdict(t.leaf), protected(t.folder, Locked));
+        assert_eq!(guard.verdict(t.before), holds(t.folder, Locked));
+        assert_eq!(guard.verdict(t.after), holds(t.twin, Locked));
+    }
+}
+
+#[test]
+fn an_exception_stays_on_the_name_it_was_set_on() {
+    let t = twins();
+    let places = [place(ROOT, Locked), place(t.twin, Free)];
+    let guard = guard(&t.tree, &places);
+    assert_eq!(guard.verdict(t.leaf), protected(ROOT, Locked));
+}
+
+#[test]
+fn listed_twice_comes_before_a_warning() {
+    let t = twins();
+    let guard = guard(&t.tree, &[place(t.twin, Synced)]);
+    for node in [t.before, t.folder, t.after, t.twin] {
+        assert_eq!(guard.verdict(node), TWICE);
+    }
+    assert_eq!(
+        guard.verdict(t.leaf),
+        Verdict::Warned(Warning::InSynced(t.folder))
+    );
+}
+
+#[test]
+fn further_names_of_files_and_links_are_not_folders_listed_twice() {
+    let mut disk = Disk::new();
+    let folder = disk.dir(ROOT);
+    let file = disk.file(folder);
+    let parent_id = FIRST_ID + u64::from(folder.0);
+    let other_file = disk.add_as(FIRST_ID + u64::from(file.0), parent_id, Flags::default());
+    let link = disk.add(parent_id, Flags::DIRECTORY | Flags::LINK);
+    let file_id = FIRST_ID + u64::from(link.0);
+    let other_link = disk.add_as(file_id, parent_id, Flags::DIRECTORY | Flags::LINK);
+    let tree = disk.finish();
+    let guard = guard(&tree, &[place(file, Locked)]);
+    assert_eq!(guard.verdict(other_file), Verdict::Allowed);
+    assert_eq!(guard.verdict(link), Verdict::Allowed);
+    assert_eq!(guard.verdict(other_link), Verdict::Allowed);
+}
+
+fn set(node: u32, parent: NodeId, flags: Flags) -> Change {
+    Change::Set(OwnedRecord {
+        file_id: FIRST_ID + u64::from(node),
+        links: vec![OwnedLink {
+            parent_id: FIRST_ID + u64::from(parent.0),
+            name: format!("changed {node}").into_bytes(),
+        }],
+        logical: 1,
+        allocated: 1,
+        modified: 0,
+        flags,
+    })
+}
+
+fn remove(node: NodeId) -> Change {
+    let file_id = FIRST_ID + u64::from(node.0);
+    Change::Remove { file_id }
+}
+
+#[test]
+fn a_removed_node_is_not_in_the_tree() {
+    let mut c = chain();
+    c.tree.apply(&[remove(c.beside_top)]);
+    let gone = place(c.beside_top, Locked);
+    assert_eq!(Guard::new(&c.tree, &[gone]).err(), Some(UnknownPlace(gone)));
+    let guard = guard(&c.tree, &[]);
+    assert_eq!(
+        guard.verdict(c.beside_top),
+        Verdict::Refused(Refusal::NotInTree)
+    );
+}
+
+#[test]
+fn a_reused_slot_is_judged_as_the_new_node() {
+    let mut c = chain();
+    c.tree.apply(&[remove(c.beside_top)]);
+    c.tree.apply(&[set(50, c.middle, Flags::default())]);
+    let new = c.tree.nodes_of(FIRST_ID + 50);
+    assert_eq!(
+        new,
+        [c.beside_top],
+        "the slot was expected to be used again"
+    );
+    let guard = guard(&c.tree, &[place(c.middle, Locked)]);
+    assert_eq!(guard.verdict(c.beside_top), protected(c.middle, Locked));
+}
+
+/// What [`Guard`] should answer, worked out the slow and plain way.
+struct Naive<'a> {
+    tree: &'a Tree,
+    places: &'a [Place],
+}
+
+impl Naive<'_> {
+    fn all(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let ids = (0..self.tree.id_limit() as u32).map(NodeId);
+        ids.filter(|&node| self.tree.contains(node))
+    }
+
+    fn folder(&self, node: NodeId) -> bool {
+        let flags = self.tree.flags(node);
+        flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::LINK)
+    }
+
+    /// The other names of a folder listed twice; nothing for any other node.
+    fn twins(&self, node: NodeId) -> Vec<NodeId> {
+        if !self.folder(node) {
+            return Vec::new();
+        }
+        let id = self.tree.file_id(node);
+        let names: Vec<NodeId> = self
+            .all()
+            .filter(|&n| self.folder(n) && self.tree.file_id(n) == id)
+            .collect();
+        let twice = names
+            .iter()
+            .any(|&n| self.tree.flags(n).contains(Flags::EXTRA_NAME));
+        if twice { names } else { Vec::new() }
+    }
+
+    /// Where a place takes effect, its own node first.
+    fn spread(&self, set: &Place) -> Vec<NodeId> {
+        let mut nodes = vec![set.node];
+        if !matches!(set.kind, Free | FreeInside) {
+            nodes.extend(self.twins(set.node));
+        }
+        nodes
+    }
+
+    fn below(&self, inner: NodeId, outer: NodeId) -> bool {
+        let mut up = self.tree.parent(inner);
+        while up.is_some_and(|at| at != outer) {
+            up = up.and_then(|at| self.tree.parent(at));
         }
         up.is_some()
-    };
-    for kind in [OwnData, Locked, OtherProfile, Program, RootOnly, FreeInside] {
-        if let Some(found) = places.iter().find(|p| p.kind == kind && below(p.node)) {
-            return Verdict::Refused(Refusal::Holds(*found));
+    }
+
+    fn unknown(&self) -> Option<Place> {
+        let places = self.places.iter();
+        let mut missing = places.clone().filter(|p| !self.tree.contains(p.node));
+        let mut unplaced =
+            places.filter(|p| self.tree.contains(p.node) && self.tree.is_unplaced(p.node));
+        missing.next().or_else(|| unplaced.next()).copied()
+    }
+
+    fn verdict(&self, node: NodeId) -> Verdict {
+        let tree = self.tree;
+        if !tree.contains(node) {
+            return Verdict::Refused(Refusal::NotInTree);
         }
-    }
-    if let Some(at) = synced {
-        return Verdict::Warned(Warning::InSynced(at));
-    }
-    match places.iter().find(|p| p.kind == Synced && below(p.node)) {
-        Some(found) => Verdict::Warned(Warning::HoldsSynced(found.node)),
-        None => Verdict::Allowed,
+        if node == tree.root() {
+            return Verdict::Refused(Refusal::Root);
+        }
+        if tree.is_unplaced(node) {
+            return Verdict::Refused(Refusal::Unplaced);
+        }
+        let on = |node, kind| {
+            let mut set = self.places.iter().filter(|p| p.kind == kind);
+            set.any(|p| self.spread(p).contains(&node))
+        };
+        let mut down = vec![node];
+        while let Some(parent) = tree.parent(down[down.len() - 1]) {
+            down.push(parent);
+        }
+        let (mut own_data, mut locked, mut profile, mut program, mut synced) =
+            (None, None, None, None, None);
+        for &at in down.iter().rev() {
+            if on(at, Free) || on(at, FreeInside) {
+                locked = None;
+                program = None;
+            }
+            let here = |kind| on(at, kind).then_some(at);
+            own_data = here(OwnData).or(own_data);
+            locked = here(Locked).or(locked);
+            profile = here(OtherProfile).or(profile);
+            program = here(Program).or(program);
+            synced = here(Synced).or(synced);
+        }
+        for (found, kind) in [
+            (own_data, OwnData),
+            (locked, Locked),
+            (profile, OtherProfile),
+            (program, Program),
+        ] {
+            if let Some(at) = found {
+                return protected(at, kind);
+            }
+        }
+        for kind in [RootOnly, FreeInside] {
+            if on(node, kind) {
+                return protected(node, kind);
+            }
+        }
+        let inside = |kind| {
+            let mut set = self.places.iter().filter(move |p| p.kind == kind);
+            set.find_map(|p| {
+                let nodes = self.spread(p).into_iter();
+                nodes.into_iter().find(|&n| self.below(n, node))
+            })
+        };
+        for kind in [OwnData, Locked, OtherProfile, Program, RootOnly, FreeInside] {
+            if let Some(at) = inside(kind) {
+                return holds(at, kind);
+            }
+        }
+        let mut twins = self.all().filter(|&n| !self.twins(n).is_empty());
+        if twins.any(|n| n == node || self.below(n, node)) {
+            return TWICE;
+        }
+        if let Some(at) = synced {
+            return Verdict::Warned(Warning::InSynced(at));
+        }
+        match inside(Synced) {
+            Some(at) => Verdict::Warned(Warning::HoldsSynced(at)),
+            None => Verdict::Allowed,
+        }
     }
 }
 
@@ -473,31 +740,78 @@ fn class(verdict: Verdict) -> u8 {
     }
 }
 
+/// Moves, adds, lists twice and removes some entries.
+fn random_changes(dice: &mut Dice, tree: &mut Tree) {
+    let ids = tree.id_limit() as u32 + 4;
+    let changes: Vec<Change> = (0..1 + dice.below(6))
+        .map(|_| {
+            // Never the root, which changes do not move.
+            let file_id = FIRST_ID + u64::from(1 + dice.below(ids));
+            if dice.below(4) == 0 {
+                return Change::Remove { file_id };
+            }
+            let flags = match dice.below(6) {
+                0 => Flags::default(),
+                1 => Flags::DIRECTORY | Flags::LINK,
+                _ => Flags::DIRECTORY,
+            };
+            let links = (0..1 + dice.below(5) / 4)
+                .map(|i| OwnedLink {
+                    parent_id: FIRST_ID + u64::from(dice.below(ids)),
+                    name: format!("{file_id} {i}").into_bytes(),
+                })
+                .collect();
+            Change::Set(OwnedRecord {
+                file_id,
+                links,
+                logical: 1,
+                allocated: 1,
+                modified: 0,
+                flags,
+            })
+        })
+        .collect();
+    tree.apply(&changes);
+}
+
+fn random_tree(dice: &mut Dice) -> Tree {
+    let mut disk = Disk::new();
+    let mut folders = vec![ROOT];
+    for _ in 0..2 + dice.below(20) {
+        // Recent folders are favored, to get some depth.
+        let recent = folders.len().saturating_sub(3);
+        let parent = if dice.below(2) == 0 {
+            folders[recent + dice.below((folders.len() - recent) as u32) as usize]
+        } else {
+            folders[dice.below(folders.len() as u32) as usize]
+        };
+        match dice.below(9) {
+            0 => {
+                disk.lost_file();
+            }
+            1 | 2 => {
+                disk.file(parent);
+            }
+            3 if folders.len() > 1 => {
+                let of = folders[1 + dice.below(folders.len() as u32 - 1) as usize];
+                disk.twin(of, parent);
+            }
+            _ => folders.push(disk.dir(parent)),
+        }
+    }
+    let mut tree = disk.finish();
+    for _ in 0..dice.below(3) {
+        random_changes(dice, &mut tree);
+    }
+    tree
+}
+
 #[test]
 fn random_trees_agree_with_the_plain_reference() {
     let mut dice = Dice(1);
-    for round in 0..3000 {
-        let mut disk = Disk::new();
-        let mut folders = vec![ROOT];
-        for _ in 0..2 + dice.below(20) {
-            // Recent folders are favored, to get some depth.
-            let recent = folders.len().saturating_sub(3);
-            let parent = if dice.below(2) == 0 {
-                folders[recent + dice.below((folders.len() - recent) as u32) as usize]
-            } else {
-                folders[dice.below(folders.len() as u32) as usize]
-            };
-            match dice.below(8) {
-                0 => {
-                    disk.lost_file();
-                }
-                1 | 2 => {
-                    disk.file(parent);
-                }
-                _ => folders.push(disk.dir(parent)),
-            }
-        }
-        let tree = disk.finish();
+    let mut judged = 0;
+    for round in 0..6000 {
+        let tree = random_tree(&mut dice);
         let nodes = tree.id_limit() as u32;
         let mut places: Vec<Place> = (0..dice.below(9))
             .map(|_| {
@@ -505,11 +819,26 @@ fn random_trees_agree_with_the_plain_reference() {
                 place(NodeId(dice.below(nodes)), kind)
             })
             .collect();
+        let naive = Naive {
+            tree: &tree,
+            places: &places,
+        };
+        if let Some(unknown) = naive.unknown() {
+            let result = Guard::new(&tree, &places);
+            assert_eq!(result.err(), Some(UnknownPlace(unknown)), "round {round}");
+            // The rest of the round goes on with the places that have a position.
+            places.retain(|p| tree.contains(p.node) && !tree.is_unplaced(p.node));
+        }
+        judged += 1;
+        let naive = Naive {
+            tree: &tree,
+            places: &places,
+        };
         let forward = guard(&tree, &places);
         for node in (0..=nodes).map(NodeId) {
             assert_eq!(
                 forward.verdict(node),
-                naive(&tree, &places, node),
+                naive.verdict(node),
                 "round {round}, {node:?}, {places:?}"
             );
         }
@@ -524,6 +853,7 @@ fn random_trees_agree_with_the_plain_reference() {
             }
         }
     }
+    assert_eq!(judged, 6000);
 }
 
 const MILLION: u32 = 1_000_000;
@@ -570,5 +900,28 @@ fn a_million_entries_wide_with_many_places_takes_linear_time() {
         std::hint::black_box(guard.verdict(node));
     }
     assert!(class(guard.verdict(folder)) == 2);
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_million_names_of_one_folder_take_linear_time() {
+    let mut disk = Disk::new();
+    let folder = disk.dir(ROOT);
+    let inner = disk.file(folder);
+    let first = disk.nodes;
+    for _ in 0..MILLION {
+        disk.twin(folder, ROOT);
+    }
+    let tree = disk.finish();
+    let places: Vec<Place> = (first..first + MILLION)
+        .step_by(5)
+        .map(|n| place(NodeId(n), ALL_KINDS[n as usize / 5 % 8]))
+        .collect();
+    let start = Instant::now();
+    let guard = guard(&tree, &places);
+    for node in (first..first + MILLION).map(NodeId) {
+        assert!(class(guard.verdict(node)) == 2);
+    }
+    assert!(class(guard.verdict(inner)) == 2);
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }

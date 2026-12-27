@@ -1,10 +1,11 @@
 //! Which items may be taken away, given the places to protect.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
+use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 
 #[cfg(test)]
@@ -24,7 +25,10 @@ pub struct Place {
 /// The two exceptions lift [`Locked`](Self::Locked) and
 /// [`Program`](Self::Program) set above them, never anything else. A protection
 /// set on the same node or below an exception holds.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// A protection set on one name of a folder listed twice applies to all its
+/// names, as either may be the real one. An exception stays where it was set.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PlaceKind {
     /// The folder and everything below it.
     Locked,
@@ -44,15 +48,20 @@ pub enum PlaceKind {
     Free,
 }
 
-/// A place that names no node. It is not ignored, as that would drop a
-/// protection without a word.
+/// A place on a node that is not in the tree, or has no known position on the
+/// disk. It is not ignored, as that would drop a protection without a word:
+/// whatever lies around such a node would stay open.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UnknownPlace(pub Place);
 
 impl fmt::Display for UnknownPlace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let node = self.0.node.0;
-        write!(f, "the protected place at node {node} is not in the tree")
+        write!(
+            f,
+            "the protected place at node {node} is not in the tree, \
+             or has no known position on the disk"
+        )
     }
 }
 
@@ -86,11 +95,16 @@ pub enum Refusal {
     /// It has no position on the disk: see [`Tree::is_unplaced`].
     Unplaced,
     /// It is this place or lies inside it. Of nested places of one kind, the
-    /// innermost is named.
+    /// innermost is named. Here and in [`Holds`](Self::Holds) the node may be
+    /// another name of the folder the caller gave, if that is listed twice.
     Protected(Place),
     /// This place lies inside it. Of several places of one kind, the first in
     /// the list given to [`Guard::new`] is named.
     Holds(Place),
+    /// It is a folder the tree lists twice, having moved during the scan, or
+    /// holds one of its names: which position is real is not known. The content,
+    /// which hangs from one name, is not refused for this.
+    ListedTwice,
 }
 
 /// The kinds that keep the folders around them, the strongest first.
@@ -105,11 +119,11 @@ const HOLDING: [PlaceKind; 6] = [
 
 /// The kinds set on one node, one bit each.
 #[derive(Clone, Copy, Default)]
-struct Kinds(u8);
+struct Kinds(u16);
 
 impl Kinds {
     fn has(self, kind: PlaceKind) -> bool {
-        self.0 & (1 << kind as u8) != 0
+        self.0 & (1 << kind as u16) != 0
     }
 }
 
@@ -160,27 +174,44 @@ pub struct Guard<'t> {
     /// Folders with a protected place inside, and the one to report.
     holds: HashMap<NodeId, Place>,
     holds_synced: HashMap<NodeId, NodeId>,
+    /// The names of folders listed twice, and every folder around them.
+    listed_twice: HashMap<NodeId, ()>,
 }
 
 impl<'t> Guard<'t> {
     /// Takes time linear in the size of the tree and the number of places.
+    ///
+    /// Node ids hold only until the tree changes: after every [`Tree::apply`]
+    /// the nodes of the places must be looked up again. When the path of a
+    /// protected place goes through a junction, the caller must pass its target
+    /// as a place too: links are not followed here.
     pub fn new(tree: &'t Tree, places: &[Place]) -> Result<Self, UnknownPlace> {
+        if let Some(&place) = places.iter().find(|p| !tree.contains(p.node)) {
+            return Err(UnknownPlace(place));
+        }
+        let twice = listed_twice_folders(tree);
+        let spread = spread_over_names(tree, places, &twice);
+
         let mut kinds: HashMap<NodeId, Kinds> = HashMap::new();
-        for &place in places {
-            if !tree.contains(place.node) {
-                return Err(UnknownPlace(place));
-            }
-            kinds.entry(place.node).or_default().0 |= 1 << place.kind as u8;
+        for place in &spread {
+            kinds.entry(place.node).or_default().0 |= 1 << place.kind as u16;
+        }
+
+        let mut listed_twice = HashMap::new();
+        for &name in twice.values().flatten() {
+            // The folders around it first, which `mark_ancestors` relies on.
+            mark_ancestors(tree, name, (), &mut listed_twice);
+            listed_twice.insert(name, ());
         }
 
         let mut holds = HashMap::new();
         for kind in HOLDING {
-            for &place in places.iter().filter(|place| place.kind == kind) {
+            for &place in spread.iter().filter(|place| place.kind == kind) {
                 mark_ancestors(tree, place.node, place, &mut holds);
             }
         }
         let mut holds_synced = HashMap::new();
-        for place in places.iter().filter(|p| p.kind == PlaceKind::Synced) {
+        for place in spread.iter().filter(|p| p.kind == PlaceKind::Synced) {
             mark_ancestors(tree, place.node, place.node, &mut holds_synced);
         }
 
@@ -206,6 +237,15 @@ impl<'t> Guard<'t> {
             to_visit.extend(tree.children(node).map(|child| (child, index)));
         }
 
+        // Only the zones know this without a climb for every place.
+        let unplaced = |place: &&Place| {
+            let zone = zones.get(zone_of[place.node.0 as usize] as usize);
+            zone.is_some_and(|zone| zone.unplaced)
+        };
+        if let Some(&place) = places.iter().find(unplaced) {
+            return Err(UnknownPlace(place));
+        }
+
         Ok(Self {
             tree,
             zones,
@@ -213,6 +253,7 @@ impl<'t> Guard<'t> {
             places: kinds,
             holds,
             holds_synced,
+            listed_twice,
         })
     }
 
@@ -233,6 +274,9 @@ impl<'t> Guard<'t> {
         }
         if let Some(&place) = self.holds.get(&node) {
             return Verdict::Refused(Refusal::Holds(place));
+        }
+        if self.listed_twice.contains_key(&node) {
+            return Verdict::Refused(Refusal::ListedTwice);
         }
         if let Some(synced) = zone.synced {
             return Verdict::Warned(Warning::InSynced(synced));
@@ -262,6 +306,60 @@ impl<'t> Guard<'t> {
                 .map(|kind| Place { node, kind })
         })
     }
+}
+
+/// Whether the node is a folder that can hold entries.
+fn is_folder(tree: &Tree, node: NodeId) -> bool {
+    let flags = tree.flags(node);
+    flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::LINK)
+}
+
+/// Every name of each folder that has more than one, by file id.
+fn listed_twice_folders(tree: &Tree) -> HashMap<u64, Vec<NodeId>> {
+    let mut names = HashMap::new();
+    for node in (0..tree.id_limit() as u32).map(NodeId) {
+        let further = tree.contains(node)
+            && is_folder(tree, node)
+            && tree.flags(node).contains(Flags::EXTRA_NAME);
+        if further {
+            // Once for each folder, however many names it has.
+            names.entry(tree.file_id(node)).or_insert_with_key(|&id| {
+                let mut all = tree.nodes_of(id);
+                all.retain(|&name| is_folder(tree, name));
+                all
+            });
+        }
+    }
+    names
+}
+
+/// The places, with each protection of a folder listed twice repeated on all its
+/// names. The order of the list is kept, the node given before the others.
+fn spread_over_names(
+    tree: &Tree,
+    places: &[Place],
+    twice: &HashMap<u64, Vec<NodeId>>,
+) -> Vec<Place> {
+    let mut spread = Vec::with_capacity(places.len());
+    let mut done = HashSet::new();
+    for &place in places {
+        let exception = matches!(place.kind, PlaceKind::Free | PlaceKind::FreeInside);
+        let id = tree.file_id(place.node);
+        match twice.get(&id) {
+            Some(names) if !exception && is_folder(tree, place.node) => {
+                // A further place of this kind on this folder adds nothing, and
+                // repeating it would not be linear.
+                if done.insert((id, place.kind)) {
+                    spread.push(place);
+                    let others = names.iter().filter(|&&name| name != place.node);
+                    let kind = place.kind;
+                    spread.extend(others.map(|&node| Place { node, kind }));
+                }
+            }
+            _ => spread.push(place),
+        }
+    }
+    spread
 }
 
 /// Puts `value` on every folder around `node` that has none yet. A folder that
