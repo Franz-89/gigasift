@@ -139,6 +139,8 @@ const LARGEST_REREAD: usize = 256;
 /// The most threads that read records, and the records that make one more of them worth it.
 pub(crate) const MOST_READERS: usize = 32;
 const RECORDS_PER_READER: usize = 64;
+/// Records read before what they lead to is looked at.
+const READ_AT_A_TIME: usize = 65_536;
 /// What the answer to `FSCTL_QUERY_USN_JOURNAL` takes at least.
 const JOURNAL_DATA_LEN: usize = 56;
 /// Records below this number belong to the file system.
@@ -152,7 +154,8 @@ pub(crate) struct Retries {
     /// How long to wait before each further round: Windows can take a moment to write down all
     /// the records it has changed.
     pub pauses: [Duration; 2],
-    /// Records read again at most, in all rounds.
+    /// Records read again at most, in all rounds. Those that a file lists without having them
+    /// count from the first round on.
     pub records: usize,
 }
 
@@ -305,13 +308,12 @@ fn read_in_rounds<'a>(
         round: 0,
     };
     let mut strays = HashSet::new();
-    let mut left = usize::MAX;
+    let mut left = retries.records;
     let mut pauses = retries.pauses.into_iter();
     loop {
         readings.read_all(ids, &mut left, cancel_reads)?;
         if readings.round == 0 {
             source.check_readable()?;
-            left = retries.records;
         }
         let doubtful = readings.doubtful(&mut strays)?;
         let pause = pauses.next().filter(|_| !doubtful.is_empty());
@@ -320,6 +322,7 @@ fn read_in_rounds<'a>(
         };
         wait(source, pause)?;
         ids = doubtful.into_iter().flat_map(|group| group.ids).collect();
+        ids.retain(|id| readings.ids.contains(id));
         readings.round += 1;
     }
 }
@@ -339,41 +342,67 @@ impl Readings<'_> {
         read.map(|&(round, _)| round)
     }
 
+    /// Whether `id` can be what `from` has named it as: its file, or an extension of it.
+    fn fits(&self, from: u64, id: u64) -> bool {
+        let base_of = |id| self.piece(id).and_then(|piece| piece.record.base_id);
+        match base_of(from) {
+            Some(_) => base_of(id).is_none(),
+            None => base_of(id) == Some(from),
+        }
+    }
+
     /// Reads these in this round, with the file of each extension and the extensions in the list
-    /// of each file. `left` is how many records may still be read.
+    /// of each file. What turns out not to be that leads nowhere, and only counts towards `left`,
+    /// which is how many records may still be read for nothing or again.
     fn read_all(
         &mut self,
-        mut pending: Vec<u64>,
+        ids: Vec<u64>,
         left: &mut usize,
         cancel_reads: &(dyn Fn() + Sync),
     ) -> Result<(), ScanError> {
+        let mut spend = |records| {
+            *left = left.checked_sub(records).ok_or_else(too_much_to_read)?;
+            Ok::<_, ScanError>(())
+        };
+        // Each with the one that led to it.
+        let mut pending: Vec<(u64, Option<u64>)> = ids.into_iter().map(|id| (id, None)).collect();
         let mut followed = HashSet::new();
         loop {
             self.source.check_cancelled()?;
             let mut unread = Vec::new();
-            while let Some(id) = pending.pop() {
+            while let Some((id, from)) = pending.pop() {
                 if self.round_of(id) != Some(self.round) {
-                    unread.push(id);
-                } else if let Some(piece) = self.piece(id)
+                    unread.push((id, from));
+                    continue;
+                }
+                if from.is_some_and(|from| !self.fits(from, id)) {
+                    spend(1)?;
+                    continue;
+                }
+                self.ids.insert(id);
+                if let Some(piece) = self.piece(id)
                     && followed.insert(id)
                 {
-                    match piece.record.base_id {
-                        Some(base_id) => pending.push(base_id),
-                        None => pending.extend(listed(piece).iter().map(|held| held.reference)),
-                    }
+                    let next = match piece.record.base_id {
+                        Some(base_id) => vec![base_id],
+                        None => listed(piece).iter().map(|held| held.reference).collect(),
+                    };
+                    let next = next.into_iter().filter(|&next| next != id);
+                    pending.extend(next.map(|next| (next, Some(id))));
                 }
             }
             if unread.is_empty() {
                 return Ok(());
             }
-            self.ids.extend(&unread);
             pending.clone_from(&unread);
             // By where the records are: the sequence number is above the record number in an id.
-            unread.sort_unstable_by_key(|&id| (id & RECORD_NUMBER_MASK, id));
-            unread.dedup_by_key(|id| *id & RECORD_NUMBER_MASK);
-            *left = left
-                .checked_sub(unread.len())
-                .ok_or_else(too_much_to_read)?;
+            unread.sort_unstable_by_key(|&(id, _)| (id & RECORD_NUMBER_MASK, id));
+            unread.dedup_by_key(|(id, _)| *id & RECORD_NUMBER_MASK);
+            unread.truncate(READ_AT_A_TIME);
+            if self.round > 0 {
+                spend(unread.len())?;
+            }
+            let unread: Vec<u64> = unread.into_iter().map(|(id, _)| id).collect();
             let records = read_records(self.source, &unread, cancel_reads)?;
             for (id, slot) in unread.into_iter().zip(records) {
                 self.records
