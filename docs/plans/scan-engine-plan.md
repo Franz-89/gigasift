@@ -293,7 +293,7 @@ Regole:
 - `LINK` solo per collegamenti simbolici e punti di giunzione; `CLOUD` per i segnaposto cloud; `COMPRESSED` per la compressione NTFS e per quella dei programmi.
 - I record da 0 a 15, tranne la radice (5), hanno `SYSTEM`.
 
-- [ ] **Passo 1:** scrivere `record_builder.rs`, che compone record validi, e i test:
+- [x] **Passo 1:** scrivere `record_builder.rs`, che compone record validi, e i test:
 
 ```rust
 resident_file; non_resident_file; directory_with_index_allocation
@@ -308,10 +308,10 @@ negative_run_offsets_decode
 random_and_mutated_buffers_never_panic    // 200_000 seeded cases
 ```
 
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `record.rs`, senza `unsafe`: ogni lettura controlla i limiti.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Parse NTFS file records`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `record.rs`, senza `unsafe`: ogni lettura controlla i limiti.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Parse NTFS file records`, push, CI verde.
 
 ### Task 3.2: posizione dell'MFT e piano di lettura
 
