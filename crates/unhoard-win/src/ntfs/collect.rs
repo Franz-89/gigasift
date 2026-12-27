@@ -25,7 +25,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 use super::assembly::{List, Packed, Piece, RECORD_NUMBER_MASK, assemble, names, starts};
-use super::layout::{BlockSource, Geometry, MftLayout, Records, read_attribute_list};
+use super::layout::{BlockSource, Geometry, MftLayout, Records, check, read_attribute_list};
 use super::record::{Held, ParsedRecord, RecordError, Run, listed_records};
 
 /// Records below this number belong to the file system, some of them reserved and empty.
@@ -712,13 +712,6 @@ impl<'a, R: Reread> Again<'a, R> {
             Some(List::Elsewhere { runs, len }) => self.records.list(runs, *len),
         }
     }
-}
-
-pub(super) fn check(progress: &Progress) -> Result<(), ScanError> {
-    if progress.is_cancelled() {
-        return Err(ScanError::Cancelled);
-    }
-    Ok(())
 }
 
 fn pause_for(mut pause: Duration, progress: &Progress) -> Result<(), ScanError> {

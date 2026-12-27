@@ -10,10 +10,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use record_builder::*;
-use unhoard_core::scan::ScanError;
+use unhoard_core::scan::{Progress, ScanError};
 use unhoard_win::ntfs::layout::{
-    BlockSource, Extent, Geometry, MftLayout, ReadChunk, SplitRecord, load_layout, plan_reads,
-    plan_reads_with_gap,
+    BlockSource, Extent, Geometry, MftLayout, ReadChunk, ReadPlan, SplitRecord, load_layout,
+    plan_reads, plan_reads_with_gap,
 };
 use unhoard_win::ntfs::record::{Run, attribute_runs, parse_record};
 
@@ -162,9 +162,13 @@ fn chunk(disk_offset: u64, first_record: u64, records: u32) -> ReadChunk {
 
 /// The plan of a layout that has no record split across runs.
 fn chunks(layout: &MftLayout, geometry: &Geometry) -> Vec<ReadChunk> {
-    let plan = plan_reads(layout, geometry);
+    let plan = plan_reads(layout, geometry).unwrap();
     assert_eq!(plan.split, []);
     plan.chunks
+}
+
+fn plan_with_gap(layout: &MftLayout, geometry: &Geometry, gap: u64) -> ReadPlan {
+    plan_reads_with_gap(layout, geometry, gap, &Progress::default()).unwrap()
 }
 
 fn bitmap(records: u64, used: impl Fn(u64) -> bool) -> Vec<u8> {
@@ -540,12 +544,71 @@ fn the_longest_gap_to_read_through_can_be_chosen() {
         in_use: bitmap(512, |record| [3, 20, 38].contains(&record)),
     };
     assert_eq!(
-        plan_reads_with_gap(&layout, &geometry, 16 * KIB).chunks,
+        plan_with_gap(&layout, &geometry, 16 * KIB).chunks,
         [
             chunk(10 * CLUSTER + 3 * RECORD, 3, 18),
             chunk(10 * CLUSTER + 38 * RECORD, 38, 1),
         ]
     );
+}
+
+/// A table of one record in use after every nine free ones, in one stretch of the disk.
+fn scattered(records: u64) -> (MftLayout, Geometry) {
+    let layout = MftLayout {
+        runs: vec![run(0, records / 4)],
+        in_use: bitmap(records, |record| record % 10 == 0),
+    };
+    let geometry = geometry(CLUSTER, RECORD, 512, records, records / 4);
+    (layout, geometry)
+}
+
+#[test]
+fn a_plan_that_would_get_too_long_reads_through_longer_gaps() {
+    // Every gap is longer than the limit: that would be 1.2 million reads.
+    let records = 12_000_000;
+    let (layout, geometry) = scattered(records);
+    let plan = plan_with_gap(&layout, &geometry, 8 * KIB);
+    assert!(plan.chunks.len() <= 1 << 20, "{} reads", plan.chunks.len());
+
+    let mut next = 0;
+    for chunk in &plan.chunks {
+        assert!(chunk.first_record <= next, "{next} is left out");
+        let end = chunk.first_record + u64::from(chunk.records);
+        next = end.next_multiple_of(10);
+    }
+    assert_eq!(next, records);
+
+    // A healthy table stays as it is.
+    let (layout, geometry) = scattered(1_000_000);
+    let plan = plan_with_gap(&layout, &geometry, 8 * KIB);
+    assert_eq!(plan.chunks.len(), 100_000);
+}
+
+#[test]
+fn planning_can_be_cancelled() {
+    let (layout, geometry) = scattered(1_000);
+    let progress = Progress::default();
+    progress.cancel();
+    let result = plan_reads_with_gap(&layout, &geometry, 8 * KIB, &progress);
+    assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
+}
+
+#[test]
+fn a_table_in_too_many_pieces_is_refused() {
+    // Each record of two clusters is in two places.
+    let table = |records: u64| {
+        let layout = MftLayout {
+            runs: (0..records * 2).map(|i| run(i * 2, 1)).collect(),
+            in_use: vec![0xFF; records.div_ceil(8) as usize],
+        };
+        (layout, geometry(512, RECORD, 512, records, records * 4))
+    };
+    let (layout, geometry) = table(1 << 18);
+    let plan = plan_reads(&layout, &geometry).unwrap();
+    assert_eq!((plan.chunks.len(), plan.split.len()), (0, 1 << 18));
+    let (layout, geometry) = table((1 << 18) + 1);
+    let result = plan_reads(&layout, &geometry);
+    assert!(matches!(result, Err(ScanError::Unsupported(_))));
 }
 
 #[test]
@@ -575,7 +638,7 @@ fn every_gap_is_judged_wherever_it_lies() {
                     _ => expected.push((record, record + 1)),
                 }
             }
-            let plan = plan_reads_with_gap(&layout, &geometry, gap * RECORD);
+            let plan = plan_with_gap(&layout, &geometry, gap * RECORD);
             let found: Vec<_> = plan
                 .chunks
                 .iter()
@@ -623,7 +686,7 @@ fn record_larger_than_cluster_split_across_runs() {
         runs: vec![run(100, 11), run(40, 2), run(20, 19)],
         in_use: vec![0x0F],
     };
-    let plan = plan_reads(&layout, &geometry);
+    let plan = plan_reads(&layout, &geometry).unwrap();
     assert_eq!(plan.chunks, [chunk(23 * 512, 2, 2), chunk(100 * 512, 0, 1)]);
     let part = |disk_offset, len| Extent { disk_offset, len };
     assert_eq!(
@@ -710,7 +773,7 @@ fn planning_time_does_not_depend_on_how_split_the_table_is() {
         in_use: vec![0; records as usize / 8],
     };
     let start = Instant::now();
-    let plan = plan_reads(&layout, &geometry);
+    let plan = plan_reads(&layout, &geometry).unwrap();
     let time = start.elapsed();
     assert!(plan.chunks.is_empty() && plan.split.is_empty());
     assert!(time.as_secs() < 2, "{time:?}");
@@ -1132,7 +1195,7 @@ fn every_in_use_record_is_covered_exactly_once() {
             in_use: bits.clone(),
         };
 
-        let plan = plan_reads(&layout, &geometry);
+        let plan = plan_reads(&layout, &geometry).unwrap();
 
         let mut covered = vec![0u32; records as usize];
         let mut read_up_to = 0;
@@ -1276,7 +1339,7 @@ fn time_to_plan_five_million_records() {
             in_use: vec![pattern; records as usize / 8],
         };
         let start = Instant::now();
-        let plan = plan_reads(&layout, &geometry);
+        let plan = plan_reads(&layout, &geometry).unwrap();
         println!(
             "{name}: {:?}, {} chunks",
             start.elapsed(),

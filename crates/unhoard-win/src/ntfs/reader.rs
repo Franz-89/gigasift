@@ -40,9 +40,11 @@ use windows_sys::Win32::System::Ioctl::{
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 
-use super::collect::{Batch, Collector, Failures, check};
+use super::collect::{Batch, Collector, Failures};
 use super::journal::Cursor;
-use super::layout::{BlockSource, Geometry, MftLayout, ReadPlan, load_layout, plan_reads_with_gap};
+use super::layout::{
+    BlockSource, Geometry, MftLayout, ReadPlan, check, load_layout, plan_reads_with_gap,
+};
 use super::record::parse_record;
 use crate::volume::{QuietErrors, is_substituted, volume_name};
 
@@ -575,16 +577,17 @@ fn planned(
     pace: Pace,
     progress: &Progress,
 ) -> Result<Planned, ScanError> {
-    let (layout, root) = cancellable(source, progress, || {
+    let planned = cancellable(source, progress, || {
         let layout = load_layout(source, geometry)?;
         let root = root_reference(source, geometry, &layout)?;
-        Ok((layout, root))
+        let plan = plan_reads_with_gap(&layout, geometry, pace.max_gap_len, progress)?;
+        Ok(Planned { layout, root, plan })
     })?;
-    let plan = plan_reads_with_gap(&layout, geometry, pace.max_gap_len);
+    let plan = &planned.plan;
     let split_records = plan.split.len() as u64 * u64::from(geometry.bytes_per_record);
     let chunks: u64 = plan.chunks.iter().map(|c| c.byte_len(geometry)).sum();
     progress.set_bytes_total(chunks + split_records);
-    Ok(Planned { layout, root, plan })
+    Ok(planned)
 }
 
 /// Does what reads from `source` on another thread, so that this one can cancel the reads.

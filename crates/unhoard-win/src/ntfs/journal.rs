@@ -24,10 +24,8 @@ use windows_sys::Win32::System::Ioctl::{
 };
 
 use super::assembly::{List, Piece, RECORD_NUMBER_MASK, names};
-use super::collect::{
-    Again, Batch, Failures, Now, Reread, Slot, check, look_closely, read_list, settle,
-};
-use super::layout::Geometry;
+use super::collect::{Again, Batch, Failures, Now, Reread, Slot, look_closely, read_list, settle};
+use super::layout::{Geometry, check};
 use super::reader::{VolumeReader, discard, thread_failed, watch};
 use super::record::{Held, ParsedRecord, Run};
 use crate::volume::{QuietErrors, scan_error};
