@@ -1312,6 +1312,10 @@ fn what_came_down_from_the_cloud_is_no_change_and_the_bin_hears_of_what_did_not(
 
     // The simulated Bin takes nothing it would have to download.
     assert_eq!(letters(&outcome), "BA");
+    let Status::SetAside(aside) = &outcome.results[1].status else {
+        panic!();
+    };
+    assert_eq!(aside.why(), NoBin::CloudOnly);
     let asked = sim.asked.borrow();
     assert_eq!((asked[0].cloud, asked[1].cloud), (false, true));
 }
@@ -1536,4 +1540,134 @@ fn a_file_keeping_names_is_set_with_what_it_had() {
         flags: hidden,
     });
     assert!(outcome.changes.contains(&set), "{:?}", outcome.changes);
+}
+
+#[test]
+fn the_size_keeps_the_longest_path_and_what_folders_weigh_themselves() {
+    let sim = Sim::new(|disk| {
+        disk.dir("top");
+        // Listed before the shorter one.
+        disk.file("top/a long name", 4);
+        disk.dir("top/b");
+        disk.get("top").logical = 100;
+        disk.get("top/b").logical = 10;
+    });
+    let tree = sim.scan();
+
+    go(&sim, &tree, &[("top", BIN)]);
+
+    let size = Size {
+        logical: 114,
+        entries: 3,
+        longest: 11,
+        cloud: false,
+    };
+    assert_eq!(*sim.asked.borrow(), [size]);
+}
+
+#[test]
+fn an_item_itself_in_the_cloud_is_told_to_the_bin() {
+    for path_to in ["keep", "work/old"] {
+        let sim = small();
+        sim.change(|disk| disk.get(path_to).cloud = true);
+        let tree = sim.scan();
+
+        let outcome = go(&sim, &tree, &[(path_to, BIN)]);
+
+        assert_eq!(letters(&outcome), "A", "{path_to}");
+        assert!(sim.asked.borrow()[0].cloud);
+    }
+}
+
+#[test]
+fn a_cancelled_item_whose_ending_is_lost_reports_the_ledger() {
+    let progress = Progress::default();
+    let sim = small();
+    sim.at(Op::Open, 0, |_| progress.cancel());
+    let tree = sim.scan();
+    let mut ledger = Memory {
+        broken_from: Some(1),
+        ..Memory::default()
+    };
+
+    let chosen = [("work/old", BIN)];
+    let outcome = run_all(&sim, &tree, &chosen, &mut no_check, &mut ledger, &progress);
+
+    assert!(matches!(skip(&outcome.results[0]), Skip::Cancelled));
+    assert!(matches!(outcome.stopped, Some(Stop::Ledger { .. })));
+}
+
+#[test]
+fn whichever_of_two_twins_is_chosen_it_is_ambiguous() {
+    for chosen in [0, 1] {
+        let sim = small();
+        let tree = sim.scan_with(|builder| {
+            builder.add(&Record {
+                file_id: 999,
+                links: &[Link {
+                    parent_id: 100,
+                    name: b"keep",
+                }],
+                logical: 7,
+                allocated: 7,
+                modified: 1,
+                flags: Flags::default(),
+            });
+        });
+        let twins = tree.children(tree.root());
+        let twin = twins.filter(|&n| tree.name(n) == b"keep").nth(chosen);
+        let guard = Guard::new(&tree, &[]).unwrap();
+        let request = Request {
+            node: twin.unwrap(),
+            choice: BIN,
+        };
+        let plan = Plan::new(&guard, &[request]);
+        let mut ledger = Memory::default();
+
+        let progress = Progress::default();
+        let outcome = run(&plan, &sim, &mut no_check, &mut ledger, &progress);
+
+        assert!(matches!(skip(&outcome.results[0]), Skip::Ambiguous));
+    }
+}
+
+#[test]
+fn entries_without_a_position_make_nothing_ambiguous() {
+    let sim = Sim::new(|disk| {
+        // A real folder with the name of the node that holds the lost ones.
+        disk.dir("<orphans>");
+        disk.file("<orphans>/real", 1);
+    });
+    let tree = sim.scan_with(|builder| {
+        for file_id in [998, 999] {
+            builder.add(&Record {
+                file_id,
+                links: &[Link {
+                    parent_id: 9,
+                    name: b"lost",
+                }],
+                logical: 1,
+                allocated: 1,
+                modified: 1,
+                flags: Flags::default(),
+            });
+        }
+    });
+    let real = tree.children(tree.root());
+    let real = real
+        .filter(|&n| Some(n) != tree.orphans())
+        .find(|&n| tree.name(n) == b"<orphans>");
+    let file = tree.children(real.unwrap()).next().unwrap();
+    let guard = Guard::new(&tree, &[]).unwrap();
+    let request = Request {
+        node: file,
+        choice: BIN,
+    };
+    let plan = Plan::new(&guard, &[request]);
+    let mut ledger = Memory::default();
+
+    let progress = Progress::default();
+    let outcome = run(&plan, &sim, &mut no_check, &mut ledger, &progress);
+
+    assert_eq!(letters(&outcome), "B");
 }

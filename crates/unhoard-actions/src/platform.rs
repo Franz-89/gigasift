@@ -14,7 +14,9 @@ use std::ops::ControlFlow;
 /// same `Held`. A `Held` may be dropped after any of them.
 pub trait Platform {
     /// An opened item. What is checked through it is what is acted on: until it
-    /// is dropped or acted on, the item cannot be exchanged for something else.
+    /// is dropped or acted on, the folders around it cannot be renamed or
+    /// exchanged. Where the system acts by path, the item itself can still be,
+    /// and [`recycle`](Self::recycle) checks that it moved the item held.
     type Held;
     /// Finds again, with certainty, one item this operation put in the Bin.
     type Receipt;
@@ -38,6 +40,9 @@ pub trait Platform {
     ///
     /// The root must still be the volume or folder that was scanned: where ids
     /// are not lasting, nothing else would notice another disk in its place.
+    ///
+    /// A refused name and a changed root are [`Failure::Other`], not
+    /// [`Failure::Missing`]: something may well be there.
     ///
     /// Opening must not download what is only in the cloud.
     ///
@@ -71,9 +76,9 @@ pub trait Platform {
     /// It must refuse whenever the system would delete for good instead, or
     /// would drop older entries of the Bin to make room. Room is judged with a
     /// margin, as something else may be filling the Bin. What is only in the
-    /// cloud, the item or anything in it, is refused unless it surely ends up in
-    /// the Bin of this disk. If any of this cannot be told, the answer is
-    /// [`NoBin::Unknown`].
+    /// cloud, the item or anything in it, is refused with [`NoBin::CloudOnly`]
+    /// unless it surely ends up in the Bin of this disk. If any of this cannot
+    /// be told, the answer is [`NoBin::Unknown`].
     fn bin_accepts(&self, held: &Self::Held, size: &Size) -> Result<(), NoBin>;
 
     /// Moves the opened item to the Bin: the whole of it or nothing.
@@ -83,10 +88,11 @@ pub trait Platform {
     /// returns [`RecycleError::NoBin`], under the same rules, those for what is
     /// only in the cloud included. It never forces a file in use.
     ///
-    /// Where the system can only act on a path, the item and the folders around
-    /// it must be kept from being renamed meanwhile; then what arrived in the
-    /// Bin is checked to be the item held, and if it is not it is put back and
-    /// an error returned.
+    /// Where the system can only act on a path, the item itself cannot be kept
+    /// from being renamed, as the move is a rename. The folders around it are
+    /// then held, the time between the last check and the move is kept as short
+    /// as possible, and what arrived in the Bin is checked to be the item held:
+    /// if it is not, it is put back and an error returned.
     ///
     /// What is added to a folder after its content was listed goes to the Bin
     /// with it: where the system can hold the content still, it should.
@@ -96,8 +102,8 @@ pub trait Platform {
     fn recycle(&self, held: Self::Held) -> Result<Option<Self::Receipt>, RecycleError>;
 }
 
-/// What an item is on the disk. All values must be those the scanner of the
-/// volume would report, or nothing will match.
+/// What an item is on the disk. The id, kind, size and date must be those the
+/// scanner of the volume would report, or nothing will match.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct State {
     pub file_id: u64,
@@ -106,8 +112,13 @@ pub struct State {
     pub logical: u64,
     /// Unix seconds; `i64::MIN` if unknown.
     pub modified: i64,
-    /// The content is only in the cloud: what the scanner reports with
-    /// [`Flags::CLOUD`](unhoard_core::record::Flags::CLOUD).
+    /// The content, or part of it, is not on this disk now, and reading it
+    /// would download it.
+    ///
+    /// This is not the scan's [`Flags::CLOUD`](unhoard_core::record::Flags),
+    /// which some scanners also set on files already downloaded. So a file that
+    /// was local and no longer is counts as changed only if the scan had not
+    /// flagged it; otherwise [`Platform::bin_accepts`] is what stops it.
     pub cloud: bool,
 }
 
@@ -155,6 +166,9 @@ pub enum NoBin {
     PathTooLong,
     /// The volume has no Bin.
     Unsupported,
+    /// The content is only in the cloud, and deleting the item deletes it there
+    /// too.
+    CloudOnly,
     Unknown,
 }
 

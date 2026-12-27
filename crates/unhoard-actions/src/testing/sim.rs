@@ -187,7 +187,7 @@ impl Disk {
         if self.bin_disabled {
             Err(NoBin::Disabled)
         } else if size.cloud {
-            Err(NoBin::Unsupported)
+            Err(NoBin::CloudOnly)
         } else if size.logical > self.max_item {
             Err(NoBin::TooLarge)
         } else if size.logical > self.quota.saturating_sub(self.used) {

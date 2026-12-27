@@ -117,7 +117,7 @@ pub struct State { pub file_id: u64, pub kind: Kind, pub logical: u64, pub modif
 pub enum Kind { File, Directory, Link }
 pub struct Entry<'a> { pub folder: u64, pub name: &'a [u8], pub state: State }  // folder: 0 is the item, n the n-th entry of this walk
 pub struct Size { pub logical: u64, pub entries: u64, pub longest: u64, pub cloud: bool }       // longest: relative path in bytes, never less than in UTF-16 units
-pub enum NoBin { Disabled, TooLarge, Full, PathTooLong, Unsupported, Unknown }
+pub enum NoBin { Disabled, TooLarge, Full, PathTooLong, Unsupported, CloudOnly, Unknown }
 pub enum Failure { Missing, InUse, Denied, Other(String) }
 pub enum RecycleError { NoBin(NoBin), Failed(Failure) }
 
@@ -141,13 +141,13 @@ pub fn run<P: Platform>(plan: &Plan<'_>, platform: &P, before: &mut Before<'_>, 
 - L'esito tiene separati spazio nel Cestino e byte scritti negli archivi, e contiene le `Change` per l'albero e i nodi da rileggere, quando non si sa che cosa è rimasto.
 - Chiamate sullo stesso `Held`: `open`, `state`, per le cartelle un `contents` completo, `bin_accepts`, `recycle`; il `Held` può essere lasciato in qualsiasi punto.
 - `open` vuole ogni componente sotto la radice uguale al nome sul disco, maiuscole comprese, e la radice deve essere ancora quella scansionata. `state` legge dall'elemento aperto; `contents` può usare gli elenchi delle cartelle, che per file con più nomi o aperti in scrittura possono essere in ritardo.
-- Se il sistema agisce solo per percorso, `recycle` blocca le rinomine, controlla cosa è arrivato nel Cestino e, se non è quello, lo rimette a posto. Un suo errore può lasciare lo stato ignoto. Lo spazio del Cestino si giudica con un margine.
-- Ciò che è solo nel cloud: se era sul disco alla scansione è un cambiamento; per il Cestino serve `NoBin`, a meno che finisca di sicuro nel Cestino locale (`Size::cloud` lo segnala).
+- Se il sistema agisce solo per percorso, `recycle` blocca le cartelle intorno (l'elemento non si può, lo spostamento è una rinomina), riduce al minimo il tempo dall'ultimo controllo, controlla cosa è arrivato nel Cestino e, se non è quello, lo rimette a posto. Un suo errore può lasciare lo stato ignoto. Lo spazio del Cestino si giudica con un margine.
+- `State::cloud` vale per ciò che adesso non è sul disco, e leggerlo lo scaricherebbe: non è il `Flags::CLOUD` della scansione. È un cambiamento solo se la scansione non lo segnava; per il Cestino serve `NoBin::CloudOnly`, a meno che finisca di sicuro nel Cestino locale (`Size::cloud` lo segnala).
 - Un file senza identificativo del disco e senza data nota conta come cambiato.
 - Due voci con lo stesso nome nell'albero, all'elemento o a una cartella che lo contiene: `Ambiguous`, perché un nodo protetto potrebbe avere un doppione.
 - L'annullamento si ricontrolla dopo `before` e subito prima di `recycle`; non sostituisce un arresto per il registro.
 - Ogni elemento raggiunto va nel registro, anche `NotCleared`.
-- `rescan` contiene percorsi (`Tree::apply` non conserva i nodi): si rilegge ciò che c'è lì, o la cartella se non c'è nulla, e la cartella di uno zip con `written` diverso da zero. `in_bin` è una stima dalla scansione.
+- `rescan` contiene percorsi (`Tree::apply` non conserva i nodi): si rilegge ciò che c'è lì, o la cartella più vicina che esiste ancora se non c'è nulla, e la cartella di uno zip con `written` diverso da zero. `in_bin` è una stima dalla scansione.
 
 - [ ] Disco simulato condiviso dai test, con Cestino, elementi scambiati, errori e chiamate annotate
 - [ ] `run`: elemento cambiato, sostituito, sparito, diventato collegamento; contenuto nuovo, cambiato, sparito; identificativi inventati; file in uso; Cestino disattivato, elemento troppo grande, Cestino pieno, percorso troppo lungo; `before` che fallisce; zip con elementi da togliere prima; annullamento ed errore a metà; registro non scrivibile all'inizio e a metà
@@ -172,6 +172,7 @@ pub fn free_now<P: Platform>(bin: InBin<P::Receipt>, consent: Irrevocable, ...) 
 - `review_set_aside` ritrova gli elementi nell'albero aggiornato per percorso e identità, li ricontrolla con le protezioni e dà i numeri di adesso: l'utente conferma quelli.
 - Prima il controllo completo, poi `delete`, che chiede l'approvazione di ogni voce appena prima di eliminarla: una cartella prima del suo contenuto. Ciò che non è approvato resta, con le cartelle che lo contengono.
 - Dell'elemento nel Cestino resta il riassunto del contenuto preso subito prima dello spostamento. `free_now` lo ricalcola nel Cestino e salta l'elemento se è diverso o se il Cestino non lo riconosce con certezza.
+- Durante l'eliminazione definitiva lo stato di ogni voce si legge dalla voce aperta, mai dall'elenco della cartella.
 
 - [ ] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; albero aggiornato nel frattempo; contenuto comparso durante l'eliminazione resta
 - [ ] `free_now`: non tocca ciò che era già nel Cestino, elementi ripristinati, eliminati di nuovo o cambiati

@@ -180,8 +180,8 @@ pub struct Outcome<R> {
     /// What [`Tree::apply`] needs to show what was taken away.
     pub changes: Vec<Change>,
     /// Paths, as of [`Tree::path`], where the disk is not as the tree says or it
-    /// is not known what is left. Read what is at each, or its folder if nothing
-    /// is there. Read the folder of a zip whose [`Done::written`] is not zero
+    /// is not known what is left. Read what is at each, or, if nothing is there,
+    /// the nearest folder that still exists. Read the folder of a zip whose [`Done::written`] is not zero
     /// too: the archive is new.
     pub rescan: Vec<Vec<Vec<u8>>>,
     pub stopped: Option<Stop>,
