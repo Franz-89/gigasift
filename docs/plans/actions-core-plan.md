@@ -49,12 +49,12 @@ pub enum Refusal { NotInTree, Root, Unplaced, Protected(Place), Holds(Place) }
 
 - Un luogo che non è nell'albero è un errore: una protezione non si perde in silenzio.
 - Le eccezioni tolgono solo `Locked` e `Program` che stanno sopra di loro, mai `OtherProfile` e `OwnData`. Un luogo protetto dentro un'eccezione torna protetto. Sullo stesso nodo la protezione vince sull'eccezione.
-- `Holds` vale per ogni antenato di un luogo protetto di qualsiasi tipo, tranne `Synced`, `Free` e `FreeInside`; `FreeInside` protegge la cartella stessa, quindi anche i suoi antenati.
+- `Holds` vale per ogni antenato di un luogo di qualsiasi tipo, tranne `Synced` e `Free`. `FreeInside` conta, perché la cartella stessa resta protetta.
 - Un luogo sulla radice dell'albero vale per tutto il contenuto: serve quando la scansione parte da dentro un luogo protetto.
-- Con più motivi si riporta sempre lo stesso, in quest'ordine: `OwnData`, `Locked`, `OtherProfile`, `Program`, `RootOnly`.
+- Con più motivi si riporta sempre lo stesso, in quest'ordine: `OwnData`, `Locked`, `OtherProfile`, `Program`, `RootOnly`, `FreeInside`. `Holds` a parità di tipo riporta il primo dell'elenco ricevuto.
 - Il verdetto riguarda le azioni che tolgono l'elemento; la compressione sul posto avrà regole sue.
 
-- [ ] Crate nuovo nel workspace e in `parts-macos.yml`
+- [x] Crate nuovo nel workspace e in `parts-macos.yml`
 - [ ] `Guard` con test: ogni tipo sul nodo, sul contenuto e sugli antenati; eccezioni e protezioni annidate; radice, nodo senza posizione, nodo inesistente; un milione di nodi in profondità e in larghezza
 - [ ] Revisione, CI verde, merge
 
