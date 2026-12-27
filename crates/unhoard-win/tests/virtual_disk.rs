@@ -2295,7 +2295,6 @@ fn opened_items_match_the_scans() {
     let (root, volume) = drive();
     let items = root.join("items");
     fs::create_dir(&items).unwrap();
-    probe_names(&root);
     let mut fixture = Fixture::new(&items);
     if volume.file_system != "NTFS" {
         for folder in 0..5 {
@@ -2357,71 +2356,4 @@ fn check_mounted_in_a_folder(volume: &Volume) {
     let opened = platform.open(&path);
     assert!(matches!(opened, Err(Failure::Other(_))), "{opened:?}");
     assert!(new().is_err());
-}
-
-fn probe_names(root: &Path) {
-    use windows_sys::Win32::Storage::FileSystem::*;
-    let ask = |path: &Path| {
-        for access in [
-            FILE_READ_ATTRIBUTES,
-            FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
-        ] {
-            let file = OpenOptions::new()
-                .access_mode(access)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-                .unwrap();
-            for flags in 0..16u32 {
-                if flags & 3 == 3 || (flags & 4 != 0 && flags & 3 != 0) {
-                    continue;
-                }
-                let mut out = [0u16; 600];
-                // SAFETY: the handle is open and the buffer writable.
-                let n = unsafe {
-                    GetFinalPathNameByHandleW(file.as_raw_handle(), out.as_mut_ptr(), 600, flags)
-                };
-                let error = io::Error::last_os_error();
-                if n == 0 {
-                    println!("probe {} {access:x} {flags}: {error}", path.display());
-                } else {
-                    println!(
-                        "probe {} {access:x} {flags}: {}",
-                        path.display(),
-                        text(&out)
-                    );
-                }
-            }
-            for class in [
-                FileNameInfo,
-                FileNormalizedNameInfo,
-                FileIdInfo,
-                FileAttributeTagInfo,
-            ] {
-                let mut out = [0u64; 200];
-                // SAFETY: the handle is open and the buffer writable.
-                let got = unsafe {
-                    GetFileInformationByHandleEx(
-                        file.as_raw_handle(),
-                        class,
-                        out.as_mut_ptr().cast(),
-                        1600,
-                    )
-                };
-                let error = io::Error::last_os_error();
-                println!(
-                    "probe {} class {class}: {got} {error} {:x?}",
-                    path.display(),
-                    &out[..5]
-                );
-            }
-        }
-    };
-    ask(root);
-    fs::create_dir(root.join("A long Folder name")).unwrap();
-    write_data(root.join("A long Folder name").join("The File name"), 5);
-    ask(&root.join("a long folder name"));
-    if root.join("ALONGF~1").exists() {
-        ask(&root.join("ALONGF~1"));
-    }
-    ask(&root.join("a long folder name").join("the file name"));
 }

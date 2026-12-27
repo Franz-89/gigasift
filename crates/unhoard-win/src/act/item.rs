@@ -22,10 +22,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo,
-    GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_STANDARD_INFO,
+    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFinalPathNameByHandleW,
+    VOLUME_NAME_NONE,
 };
 
 use super::WinPlatform;
@@ -144,20 +145,26 @@ struct Told {
 }
 
 fn ask(file: &File) -> io::Result<Told> {
-    // SAFETY (here and below): the information class fills the type asked for, which is made of
-    // integers only.
-    let tag: Option<FILE_ATTRIBUTE_TAG_INFO> = unsafe { query(file, FileAttributeTagInfo) };
-    let tag = tag.ok_or_else(io::Error::last_os_error)?;
+    let basic = basic_info(file)?;
+    let attributes = basic.FileAttributes;
+    // Not asked for otherwise: a file system without links, such as exFAT, refuses the question.
+    let tag = if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        0
+    } else {
+        // SAFETY: the information class fills this type, which is made of integers only.
+        let info: Option<FILE_ATTRIBUTE_TAG_INFO> = unsafe { query(file, FileAttributeTagInfo) };
+        info.ok_or_else(io::Error::last_os_error)?.ReparseTag
+    };
+    // SAFETY: as above.
     let sizes: Option<FILE_STANDARD_INFO> = unsafe { query(file, FileStandardInfo) };
     let sizes = sizes.ok_or_else(io::Error::last_os_error)?;
-    let kind = kind_of(tag.FileAttributes, tag.ReparseTag);
     let size = u64::try_from(sizes.EndOfFile).map_err(|_| io::ErrorKind::InvalidData)?;
     Ok(Told {
         identity: identity_of(file),
-        kind,
-        logical: content(tag.FileAttributes, size),
-        written: basic_info(file)?.LastWriteTime,
-        cloud: is_away(tag.FileAttributes),
+        kind: kind_of(attributes, tag),
+        logical: content(attributes, size),
+        written: basic.LastWriteTime,
+        cloud: is_away(attributes),
     })
 }
 
@@ -572,8 +579,8 @@ mod tests {
     use unhoard_core::scan::{Progress, Scanner};
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-        FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_INFO, FILE_SHARE_WRITE, FileDispositionInfo,
+        SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::SystemServices::{
         IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_MOUNT_POINT,
