@@ -1983,10 +1983,11 @@ fn refresh_equals_full_scan_after_10000_changes() {
     // A second refresh right after one, again only judged if nothing wrote to the disk.
     let (saved_tree, again, outcome, second) = (0..5)
         .find_map(|_| {
-            let latest = open_disk(&volume, &store).outcome;
-            store.save(&latest.tree, &latest.meta).unwrap();
+            // Sampled before anything reads the disk, so that no write is missed.
             flush(&root);
             let before = (ntfs_data(&root).FreeClusters, journal().NextUsn);
+            let latest = open_disk(&volume, &store).outcome;
+            store.save(&latest.tree, &latest.meta).unwrap();
             let (mut again, mut meta) = store.load(volume.volume_id).unwrap();
             let outcome = NtfsScanner::new(&volume)
                 .refresh(&mut again, &mut meta, &Progress::default())

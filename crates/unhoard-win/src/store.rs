@@ -18,7 +18,7 @@ use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::snapshot::{self, SnapshotMeta};
-use unhoard_core::tree::Tree;
+use unhoard_core::tree::{NodeId, Tree};
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -37,6 +37,13 @@ const SIZE_SLACK: u64 = 1 << 20;
 const MEMORY_PER_BYTE: u64 = 3;
 /// A provisional file this old was left by a run that did not end.
 const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// The record of the root folder of an NTFS volume, in the lower bits of its file id.
+const ROOT_RECORD: u64 = 5;
+const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// The longest name NTFS holds, in UTF-16 units.
+const LONGEST_NAME: usize = 255;
+/// The longest path Windows takes, which the folder a volume is mounted on may be.
+const LONGEST_PATH: usize = 32_767;
 /// How long to wait for a file that another program holds for a moment: an instance replacing
 /// it, or a scanner for viruses reading what was just written.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -81,9 +88,13 @@ impl Store {
             return Err(unusable);
         }
         // No further than the length that was checked, even if the file grows meanwhile.
-        let (tree, meta) = snapshot::load(&mut file.take(length)).map_err(|_| unusable)?;
+        let (tree, meta) =
+            snapshot::load_sized(&mut file.take(length), length).map_err(|_| unusable)?;
         if meta.volume_id != volume_id {
             return Err(FullScanReason::VolumeChanged);
+        }
+        if !could_be_of_ntfs(&tree) {
+            return Err(unusable);
         }
         Ok((tree, meta))
     }
@@ -302,6 +313,62 @@ fn check_cancelled(progress: &Progress) -> Result<(), ScanError> {
         Err(ScanError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+/// Only scans of NTFS are saved, while the format takes what any system allows: a tree that
+/// NTFS cannot have given is not one of ours. The root keeps the path of the volume.
+fn could_be_of_ntfs(tree: &Tree) -> bool {
+    tree.file_id(tree.root()) & RECORD_NUMBER_MASK == ROOT_RECORD
+        && is_wtf8_within(tree.name(tree.root()), LONGEST_PATH)
+        && (1..tree.id_limit() as u32)
+            .map(NodeId)
+            .all(|id| is_ntfs_name(tree.name(id)))
+}
+
+fn is_ntfs_name(name: &[u8]) -> bool {
+    !name.contains(&b'\\') && is_wtf8_within(name, LONGEST_NAME)
+}
+
+/// Whether the bytes are WTF-8, as names of Windows are, of at most `most` UTF-16 units.
+fn is_wtf8_within(mut bytes: &[u8], most: usize) -> bool {
+    // A unit takes three bytes at most.
+    if bytes.len() > 3 * most {
+        return false;
+    }
+    // Most names, and much faster to tell than to decode.
+    if bytes.is_ascii() {
+        return bytes.len() <= most;
+    }
+    let mut units = 0;
+    loop {
+        let (text, rest) = match str::from_utf8(bytes) {
+            Ok(text) => (text, &[][..]),
+            Err(error) => {
+                let (valid, rest) = bytes.split_at(error.valid_up_to());
+                let Ok(text) = str::from_utf8(valid) else {
+                    return false;
+                };
+                (text, rest)
+            }
+        };
+        units += text.encode_utf16().count();
+        // What UTF-8 lacks is a surrogate on its own. A pair would be one character.
+        bytes = match rest {
+            [] => return units <= most,
+            [
+                0xED,
+                0xA0..=0xAF,
+                0x80..=0xBF,
+                0xED,
+                0xB0..=0xBF,
+                0x80..=0xBF,
+                ..,
+            ] => return false,
+            [0xED, 0xA0..=0xBF, 0x80..=0xBF, after @ ..] => after,
+            _ => return false,
+        };
+        units += 1;
     }
 }
 
