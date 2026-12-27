@@ -130,7 +130,7 @@ Ogni azione segue lo stesso percorso: selezione → **Rivedi e libera** (elenco 
 - Bloccati: `C:\Windows` (tranne le voci previste dalle regole), file di sistema nella radice, radici di `Program Files`, `ProgramData`, `Users` e dei profili, cartelle interne del file system, dati di Unhoard.
 - Subito prima di agire si ricontrolla sul disco che l'elemento sia lo stesso visto nella scansione. Se è cambiato, viene saltato e segnalato.
 - Di un collegamento si elimina il collegamento, mai la destinazione.
-- Per le cartelle sincronizzate si avvisa che l'eliminazione vale anche nel cloud.
+- Per le cartelle sincronizzate si avvisa che l'eliminazione vale anche nel cloud. Lo stesso vale per le unità cloud che si presentano come dischi normali, per esempio Google Drive: vanno riconosciute e non ricevono suggerimenti.
 - I file in uso vengono saltati e segnalati, mai forzati.
 - Le cartelle dentro `Program Files` di un programma registrato rimandano a `Disinstalla`.
 

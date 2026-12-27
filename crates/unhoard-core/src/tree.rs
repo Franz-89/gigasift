@@ -10,6 +10,8 @@ pub(crate) mod stored;
 
 const NONE: u32 = u32::MAX;
 const ROOT: u32 = 0;
+/// Longest name a node's 32-bit length can describe.
+const NAME_LIMIT: usize = u32::MAX as usize;
 const ORPHANS_FILE_ID: u64 = u64::MAX;
 /// A real entry can have this name too: [`Tree::is_unplaced`] tells them apart.
 const ORPHANS_NAME: &[u8] = b"<orphans>";
@@ -68,19 +70,27 @@ pub struct TreeBuilder {
     names: Vec<u8>,
     /// Parent file id of each node, until `finish` turns it into an index.
     parent_ids: Vec<u64>,
-    /// Lowered only by tests.
+    /// Both limits are lowered only by tests.
     node_limit: usize,
+    name_limit: usize,
     skipped: u64,
 }
 
 impl TreeBuilder {
+    /// The root is the folder the user chose to scan: it always takes children
+    /// and never carries [`Flags::LINK`], even if it is one.
     pub fn new(root_file_id: u64, root_name: &[u8]) -> Self {
+        Self::with_name_limit(root_file_id, root_name, NAME_LIMIT)
+    }
+
+    fn with_name_limit(root_file_id: u64, root_name: &[u8], name_limit: usize) -> Self {
         let mut builder = Self {
             nodes: Vec::new(),
             names: Vec::new(),
             parent_ids: Vec::new(),
             // Indices are 32-bit and `NONE` is reserved.
             node_limit: NONE as usize,
+            name_limit,
             skipped: 0,
         };
         let root = Node {
@@ -97,13 +107,16 @@ impl TreeBuilder {
             name_len: 0,
             flags: Flags::DIRECTORY,
         };
-        builder.push(root, root_name, root_file_id);
+        // The root cannot be left out, so a name too long for it is cut.
+        let kept = &root_name[..root_name.len().min(name_limit)];
+        builder.skipped = u64::from(kept.len() < root_name.len());
+        builder.push(root, kept, root_file_id);
         builder
     }
 
     /// Adds every name of a record. A file id may come more than once.
     ///
-    /// Names over the 32-bit node limit are counted in [`Tree::skipped`].
+    /// What the tree cannot hold is counted in [`Tree::skipped`].
     pub fn add(&mut self, record: &Record<'_>) {
         let flags = Flags(record.flags.0 & !(Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0));
         if record.file_id == self.nodes[ROOT as usize].file_id {
@@ -111,8 +124,11 @@ impl TreeBuilder {
             root.logical = record.logical;
             root.allocated = record.allocated;
             root.newest = record.modified;
-            root.flags = flags | Flags::DIRECTORY;
+            root.flags = Flags(flags.0 & !Flags::LINK.0) | Flags::DIRECTORY;
             return;
+        }
+        if record.links.is_empty() {
+            self.skipped += 1;
         }
         let is_directory = flags.contains(Flags::DIRECTORY);
         for link in record.links {
@@ -131,7 +147,7 @@ impl TreeBuilder {
                 flags,
             };
             // One more slot is kept for the orphans node.
-            if self.nodes.len() + 1 < self.node_limit && u32::try_from(link.name.len()).is_ok() {
+            if self.nodes.len() + 1 < self.node_limit && link.name.len() <= self.name_limit {
                 self.push(node, link.name, link.parent_id);
             } else {
                 self.skipped += 1;
@@ -203,8 +219,7 @@ impl TreeBuilder {
     }
 
     /// Sets the parent of every node and returns those whose parent is not a
-    /// known directory. Links are never followed, so only the root, which the
-    /// scan entered, can be one and still hold entries.
+    /// known directory. Links are never followed, so they hold nothing.
     fn resolve_parents(&mut self, by_file_id: &[u32]) -> Vec<u32> {
         let mut orphaned = Vec::new();
         for (i, &parent_id) in self.parent_ids.iter().enumerate().skip(1) {
@@ -213,7 +228,7 @@ impl TreeBuilder {
                 let node = &self.nodes[n as usize];
                 node.file_id == parent_id
                     && node.flags.contains(Flags::DIRECTORY)
-                    && (n == ROOT || !node.flags.contains(Flags::LINK))
+                    && !node.flags.contains(Flags::LINK)
             });
             match parent {
                 Some(parent) => self.nodes[i].parent = parent,
@@ -360,7 +375,8 @@ impl Tree {
         Some(self.adopted[found].1)
     }
 
-    /// Names that did not fit the tree. The totals miss them.
+    /// Names that did not fit the tree (a root name is kept, cut short) and
+    /// records that came without any. The totals miss what was left out.
     pub fn skipped(&self) -> u64 {
         self.skipped
     }
@@ -494,6 +510,31 @@ mod tests {
         // The limit leaves room for the orphans node.
         assert_eq!((tree.len(), tree.skipped()), (3, 2));
         assert_eq!(tree.totals(tree.root()).files, 1);
+    }
+
+    #[test]
+    fn a_name_too_long_to_store_is_skipped_and_never_wrapped() {
+        let mut builder = TreeBuilder::with_name_limit(5, b"ro", 2);
+        for (file_id, name) in [(10, &b"ab"[..]), (11, b"abc")] {
+            builder.add(&Record {
+                file_id,
+                links: &[Link { parent_id: 5, name }],
+                logical: 1,
+                allocated: 1,
+                modified: 0,
+                flags: Flags::default(),
+            });
+        }
+        let tree = builder.finish();
+        assert_eq!((tree.len(), tree.skipped()), (2, 1));
+        assert_eq!(tree.name(NodeId(1)), b"ab");
+    }
+
+    #[test]
+    fn a_root_name_too_long_to_store_is_truncated_and_counted() {
+        let tree = TreeBuilder::with_name_limit(5, b"root", 2).finish();
+        assert_eq!(tree.name(tree.root()), b"ro");
+        assert_eq!(tree.skipped(), 1);
     }
 
     #[test]

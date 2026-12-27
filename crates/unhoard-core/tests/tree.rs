@@ -287,13 +287,35 @@ fn a_link_is_a_leaf() {
 }
 
 #[test]
-fn the_root_holds_children_even_if_it_is_a_link() {
+fn the_root_never_carries_link() {
+    // The scan root is what the user chose, so it is entered even if it is a link.
     let root = Item {
         flags: Flags::LINK,
         ..dir(ROOT, ROOT, b".")
     };
     let tree = build(&[root, file(10, ROOT, b"f", 1)]);
     assert_eq!(tree.parent(node(&tree, 10)), Some(tree.root()));
+    assert!(!tree.flags(tree.root()).contains(Flags::LINK));
+}
+
+#[test]
+fn a_record_without_names_is_counted_as_skipped() {
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    add(&mut builder, 10, &[], 4096, Flags::default());
+    let tree = builder.finish();
+    assert_eq!((tree.len(), tree.skipped()), (1, 1));
+    assert_eq!(tree.totals(tree.root()).allocated, 0);
+}
+
+#[test]
+fn a_root_record_needs_no_name() {
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    add(&mut builder, ROOT, &[], 4096, Flags::DIRECTORY);
+    let tree = builder.finish();
+    assert_eq!(
+        (tree.skipped(), tree.totals(tree.root()).allocated),
+        (0, 4096)
+    );
 }
 
 #[test]
@@ -399,15 +421,14 @@ fn adopted_entries_keep_their_original_parent_id() {
     assert_eq!(tree.adopted_parent_id(tree.orphans().unwrap()), None);
 }
 
-fn assert_memory_within_budget(name_len: usize) {
+fn assert_memory_within_budget(name_len: usize, per_dir: u64) {
     const FILES: u64 = 1_000_000;
-    const PER_DIR: u64 = 50;
     let mut builder = TreeBuilder::new(ROOT, b"root");
     let mut name_bytes = b"root".len();
     for i in 0..FILES {
-        let parent_id = 2_000_000 + i / PER_DIR;
-        if i % PER_DIR == 0 {
-            let name = format!("{:0name_len$}", i / PER_DIR);
+        let parent_id = 2_000_000 + i / per_dir;
+        if i % per_dir == 0 {
+            let name = format!("{:0name_len$}", i / per_dir);
             let links = [Link {
                 parent_id: ROOT,
                 name: name.as_bytes(),
@@ -425,20 +446,49 @@ fn assert_memory_within_budget(name_len: usize) {
     }
     let tree = builder.finish();
 
-    assert_eq!(tree.len() as u64, FILES + FILES / PER_DIR + 1);
+    assert_eq!(tree.len() as u64, FILES + FILES / per_dir + 1);
     assert_eq!(tree.totals(tree.root()).files, FILES);
     assert_eq!(tree.skipped(), 0);
     let per_entry = (tree.heap_bytes() - name_bytes) as f64 / tree.len() as f64;
-    println!("{name_len}-byte names: {per_entry:.1} bytes per entry, names excluded");
+    println!(
+        "{name_len}-byte names, {per_dir} files per directory: {per_entry:.1} bytes per entry, names excluded"
+    );
     assert!(per_entry <= 96.0, "{per_entry} bytes per entry");
 }
 
 #[test]
 fn memory_stays_within_budget_with_24_byte_names() {
-    assert_memory_within_budget(24);
+    assert_memory_within_budget(24, 50);
 }
 
 #[test]
 fn memory_stays_within_budget_with_64_byte_names() {
-    assert_memory_within_budget(64);
+    assert_memory_within_budget(64, 50);
+}
+
+#[test]
+fn memory_stays_within_budget_with_five_files_per_directory() {
+    assert_memory_within_budget(24, 5);
+}
+
+#[test]
+fn memory_stays_within_budget_with_directories_only() {
+    const DIRS: u64 = 1_000_000;
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    let mut name_bytes = b"root".len();
+    for i in 0..DIRS {
+        let name = format!("{i:024}");
+        let links = [Link {
+            parent_id: ROOT,
+            name: name.as_bytes(),
+        }];
+        add(&mut builder, 100 + i, &links, 1, Flags::DIRECTORY);
+        name_bytes += name.len();
+    }
+    let tree = builder.finish();
+
+    assert_eq!(tree.totals(tree.root()).dirs, DIRS + 1);
+    let per_entry = (tree.heap_bytes() - name_bytes) as f64 / tree.len() as f64;
+    println!("directories only: {per_entry:.1} bytes per entry, names excluded");
+    assert!(per_entry <= 112.0, "{per_entry} bytes per entry");
 }
