@@ -219,7 +219,7 @@ fn an_age_cannot_be_proven_for_what_was_not_read() {
     ];
     assert_eq!(scene.proposed(RuleId::TempFiles), ["Temp/b"]);
     assert_eq!(scene.proposed(RuleId::CrashReports), Vec::<String>::new());
-    assert_eq!(scene.proposed(RuleId::GraphicsCache), ["Local/D3DSCache"]);
+    assert_eq!(scene.proposed(RuleId::GraphicsCache), Vec::<String>::new());
 }
 
 /// Files extracted today keep their old dates; the folder's own date protects them.

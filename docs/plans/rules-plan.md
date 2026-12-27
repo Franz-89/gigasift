@@ -31,11 +31,12 @@ pub enum PlaceKind { Temp, Downloads, Desktop, Personal, Profile, LocalData, Roa
 
 /// What only the disk can tell. The caller answers and calls `suggest` again; without an answer the rule stays silent.
 pub enum Question { InUse(NodeId), Versioned(NodeId), ZipSaving { folder: NodeId, without: Vec<NodeId> } }
-pub enum Answer { InUse(NodeId, bool), Versioned(NodeId, bool), ZipSaving { folder: NodeId, bytes: u64 } }
+pub enum Answer { InUse(NodeId, bool), Versioned(NodeId, bool), ZipSaving { folder: NodeId, archive_bytes: u64 }, ZipRefused(NodeId) }
 
 pub struct Suggestion {
     pub rule: RuleId, pub level: Level /* Safe | Review | Info */, pub action: Action /* Delete | Zip | EmptyRecycleBin | Choose | Explain */,
     pub nodes: Vec<NodeId>, pub bytes: u64, pub evidence: Evidence, pub synced: bool,
+    pub after: Vec<NodeId>,                // folders to delete before zipping
 }
 pub fn project_internals(tree: &Tree) -> Vec<NodeId>   // regenerable folders and `.git`, to exclude them from the duplicate search
 ```
@@ -44,7 +45,7 @@ pub fn project_internals(tree: &Tree) -> Vec<NodeId>   // regenerable folders an
 
 - **Domande:** uso di un file, versionamento in Git e risparmio dello zip richiedono letture. Il crate dice cosa gli serve, chi chiama risponde. Così resta una funzione pura e si legge solo ciò che serve.
 - **Spazio contato una volta:** le regole si valutano in ordine di tabella e ogni nodo proposto è "preso" con tutto ciò che contiene. Lo spazio di un suggerimento esclude ciò che è già preso.
-- **Zip dopo i rigenerabili:** la domanda sul risparmio elenca le cartelle rigenerabili da togliere prima. Una cartella che contiene elementi presi da altre regole non riceve lo zip.
+- **Zip dopo i rigenerabili:** la domanda sul risparmio elenca le cartelle rigenerabili da togliere prima. Una cartella che contiene elementi presi da altre regole non riceve lo zip, e neppure un progetto la cui cartella rigenerabile può contenere dati dell'utente (`bin` di .NET, `target` di Maven).
 - **Zone protette:** profili di altri utenti, `Windows`, programmi e dati delle app ricevono solo le regole che le nominano.
 - **Condizioni sul contenuto:** una cartella che contiene parti non lette dalla scansione non riceve le regole che dipendono dall'età.
 - **Età di una cartella:** conta anche la data della cartella stessa. I file appena estratti da un archivio conservano date vecchie: la data della cartella li protegge.
@@ -83,8 +84,8 @@ pub fn project_internals(tree: &Tree) -> Vec<NodeId>   // regenerable folders an
 
 ### Task 2.2: cartelle ferme e consegna
 
-- [ ] Cartella più alta ferma da 12 mesi, esclusi i rigenerabili, almeno 100 MB, risparmio di almeno il 30%
-- [ ] Mai proposta se l'archivio la rifiuterebbe o se contiene programmi
-- [ ] Prova d'insieme: nessun nodo in due suggerimenti e somma non superiore al totale
+- [x] Cartella più alta ferma da 12 mesi, esclusi i rigenerabili, almeno 100 MB, risparmio di almeno il 30%
+- [x] Mai proposta se l'archivio la rifiuterebbe o se contiene programmi
+- [x] Prova d'insieme: nessun nodo in due suggerimenti e somma non superiore al totale
 - [ ] Test verdi su Windows (CI) e macOS (workflow a mano)
 - [ ] Piano spostato in `docs/plans/archivio/`

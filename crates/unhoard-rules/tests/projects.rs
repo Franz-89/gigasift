@@ -333,9 +333,10 @@ fn large_files_of_project_internals_are_left_alone() {
     // Versioned or not yet answered makes no difference.
     let p = scene.node("p/node_modules");
     scene.answers.push(Answer::Versioned(p, true));
+    // The rest of `q` waits for the estimate of its zip.
     assert_eq!(
         scene.proposed(RuleId::LargeFiles),
-        ["free.bin", "p/package.json", "q/package.json"]
+        ["free.bin", "p/package.json"]
     );
 }
 
