@@ -2,11 +2,29 @@
 //! build a tree from them again. Totals, child links and name positions are
 //! left out, so that a saved scan cannot disagree with itself about them.
 
-use super::{NONE, Node, NodeId, ORPHANS_FILE_ID, Own, ROOT, Tree};
+use super::{NONE, Node, NodeId, ORPHANS_FILE_ID, ORPHANS_NAME, Own, ROOT, Tree};
 use crate::record::Flags;
+use crate::snapshot::SnapshotError;
 
 /// Stands for "no node", as the parent of the root and as a missing orphans node.
 pub(crate) const NO_NODE: u32 = NONE;
+
+/// Whether a name below the root can be saved: one component, on any system.
+/// `\` is left in, being a legal name on macOS.
+pub(crate) fn is_component(name: &[u8]) -> bool {
+    // No early exit: the loop then works on many bytes at a time.
+    let separates = name
+        .iter()
+        .fold(false, |found, &b| found | (b == 0) | (b == b'/'));
+    !matches!(name, b"" | b"." | b"..") && !separates
+}
+
+/// Room for `additional` more entries, or an error where a plain push would
+/// abort the process.
+pub(crate) fn grow<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), SnapshotError> {
+    vec.try_reserve(additional)
+        .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
+}
 
 /// One node with its own values and no totals.
 pub(crate) struct StoredNode {
@@ -76,6 +94,14 @@ impl<'a> Compacted<'a> {
         })
     }
 
+    /// Whether every name below the root can be saved. Goes through the nodes
+    /// as they are stored, which is much faster than in the saved order.
+    pub fn names_are_components(&self) -> bool {
+        (self.renumbered.iter().enumerate().skip(1))
+            .filter(|&(_, &new)| new != NONE)
+            .all(|(old, _)| is_component(self.tree.name(NodeId(old as u32))))
+    }
+
     /// Names in node order.
     pub fn names(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
         let tree = self.tree;
@@ -120,26 +146,42 @@ impl<'a> Compacted<'a> {
     }
 }
 
-/// Builds a tree from stored parts, which are not trusted.
+/// Builds a tree from stored parts, which are not trusted. Each part is checked
+/// as it is taken: the nodes, then the file id order, the adopted nodes and the
+/// names.
 pub(crate) struct Rebuilder {
     nodes: Vec<Node>,
+    names: Vec<u8>,
+    by_file_id: Vec<u32>,
+    adopted: Vec<(u32, u64)>,
     orphans: u32,
+    /// Direct children of the orphans node taken so far.
+    orphaned: u32,
     names_len: u64,
+    /// File id and index of the last entry of `by_file_id`.
+    previous: Option<(u64, u32)>,
+    /// Whether the file whose names end `by_file_id` has its primary one.
+    primary: bool,
 }
 
 impl Rebuilder {
     pub fn new(orphans: u32) -> Self {
         Self {
             nodes: Vec::new(),
+            names: Vec::new(),
+            by_file_id: Vec::new(),
+            adopted: Vec::new(),
             orphans,
+            orphaned: 0,
             names_len: 0,
+            previous: None,
+            primary: false,
         }
     }
 
     /// Takes the next node, or refuses one that cannot be where it says.
     /// A parent must come first, which rules out cycles.
-    #[must_use]
-    pub fn push(&mut self, node: StoredNode) -> bool {
+    pub fn push(&mut self, node: StoredNode) -> Result<(), SnapshotError> {
         let StoredNode {
             file_id,
             own,
@@ -148,7 +190,7 @@ impl Rebuilder {
             flags,
         } = node;
         if self.nodes.len() >= NONE as usize {
-            return false;
+            return Err(SnapshotError::Corrupt);
         }
         let index = self.nodes.len() as u32;
         let is_directory = flags.contains(Flags::DIRECTORY);
@@ -156,12 +198,18 @@ impl Rebuilder {
         let is_synthetic = flags.contains(Flags::SYNTHETIC);
 
         let placed = if index == ROOT {
-            parent == NONE && is_directory && !is_extra && !is_synthetic
+            parent == NONE
+                && is_directory
+                && !is_extra
+                && !is_synthetic
+                && !flags.contains(Flags::LINK)
         } else {
-            // `get` refuses both a later node and `NONE`.
+            // `get` refuses both a later node and `NONE`. A further name of a
+            // directory holds nothing: entries go under the primary one.
             self.nodes.get(parent as usize).is_some_and(|above| {
                 above.flags.contains(Flags::DIRECTORY)
-                    && (parent == ROOT || !above.flags.contains(Flags::LINK))
+                    && !above.flags.contains(Flags::LINK)
+                    && !above.flags.contains(Flags::EXTRA_NAME)
             })
         };
         let synthetic_as_expected = if index == self.orphans {
@@ -175,10 +223,11 @@ impl Rebuilder {
         };
         let weighs_right = !is_extra || (own.logical, own.allocated) == (0, 0);
         if !(placed && synthetic_as_expected && weighs_right) {
-            return false;
+            return Err(SnapshotError::Corrupt);
         }
 
         let counted = !is_extra && !is_synthetic;
+        grow(&mut self.nodes, 1)?;
         self.nodes.push(Node {
             file_id,
             logical: own.logical,
@@ -193,107 +242,164 @@ impl Rebuilder {
             name_len,
             flags,
         });
+        self.orphaned += u32::from(self.orphans != NONE && parent == self.orphans);
         // Under 2^32 lengths under 2^32 each: the sum cannot overflow.
         self.names_len += u64::from(name_len);
-        true
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    /// Name bytes that the nodes taken so far call for.
-    pub fn names_len(&self) -> u64 {
-        self.names_len
+    /// Direct children of the orphans node among the nodes taken.
+    pub fn orphaned(&self) -> u32 {
+        self.orphaned
     }
 
-    pub fn finish(
-        self,
-        names: Vec<u8>,
-        by_file_id: Vec<u32>,
-        adopted: Vec<(u32, u64)>,
-        skipped: u64,
-    ) -> Option<Tree> {
-        let orphans = (self.orphans != NONE).then_some(NodeId(self.orphans));
-        if self.nodes.is_empty()
-            || orphans.is_some_and(|id| id.0 as usize >= self.nodes.len())
-            || names.len() as u64 != self.names_len
-            || !self.is_file_id_order(&by_file_id)
-            || !self.are_adopted(&adopted)
-        {
-            return None;
+    /// Every real node is listed once.
+    pub fn file_ids(&self) -> usize {
+        self.nodes.len() - usize::from(self.orphans != NONE)
+    }
+
+    /// Takes the next node in file id order: strictly increasing by file id and
+    /// index, so that the entries are distinct, and one primary name per file.
+    pub fn push_file_id(&mut self, index: u32) -> Result<(), SnapshotError> {
+        let Some(node) = self.nodes.get(index as usize) else {
+            return Err(SnapshotError::Corrupt);
+        };
+        let key = (node.file_id, index);
+        let previous = self.previous.replace(key);
+        if index == self.orphans || previous.is_some_and(|previous| previous >= key) {
+            return Err(SnapshotError::Corrupt);
         }
+        if previous.is_some_and(|(file_id, _)| file_id != node.file_id) {
+            // The file before this one is complete.
+            if !self.primary {
+                return Err(SnapshotError::Corrupt);
+            }
+            self.primary = false;
+        }
+        if !node.flags.contains(Flags::EXTRA_NAME) {
+            if self.primary {
+                return Err(SnapshotError::Corrupt);
+            }
+            self.primary = true;
+        }
+        grow(&mut self.by_file_id, 1)?;
+        self.by_file_id.push(index);
+        Ok(())
+    }
+
+    /// Checks the last file once every entry is in.
+    pub fn end_file_ids(&self) -> Result<(), SnapshotError> {
+        if self.by_file_id.len() != self.file_ids() || !(self.primary || self.file_ids() == 0) {
+            return Err(SnapshotError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Takes the parent id of the next child of the orphans node.
+    pub fn push_adopted(&mut self, index: u32, parent_id: u64) -> Result<(), SnapshotError> {
+        let after_previous = self.adopted.last().is_none_or(|&(last, _)| last < index);
+        let is_child = self.orphans != NONE
+            && self
+                .nodes
+                .get(index as usize)
+                .is_some_and(|node| node.parent == self.orphans);
+        if !(after_previous && is_child) {
+            return Err(SnapshotError::Corrupt);
+        }
+        grow(&mut self.adopted, 1)?;
+        self.adopted.push((index, parent_id));
+        Ok(())
+    }
+
+    /// Name bytes of one node.
+    pub fn name_len(&self, index: usize) -> u32 {
+        self.nodes[index].name_len
+    }
+
+    /// Takes the name of the next node, whole or in pieces, then checks it.
+    pub fn push_name(&mut self, piece: &[u8]) -> Result<(), SnapshotError> {
+        grow(&mut self.names, piece.len())?;
+        self.names.extend_from_slice(piece);
+        Ok(())
+    }
+
+    /// Checks the name just taken for the node at `index`.
+    pub fn check_name(&self, index: usize) -> Result<(), SnapshotError> {
+        let name = &self.names[self.nodes[index].name_start as usize..];
+        let fits = if index == ROOT as usize {
+            true
+        } else if index == self.orphans as usize {
+            name == ORPHANS_NAME
+        } else {
+            is_component(name)
+        };
+        if fits {
+            Ok(())
+        } else {
+            Err(SnapshotError::Corrupt)
+        }
+    }
+
+    pub fn finish(self, skipped: u64) -> Result<Tree, SnapshotError> {
+        // Each adopted entry is a distinct child, so equal counts mean that
+        // every child has one.
+        if self.nodes.is_empty()
+            || self.names.len() as u64 != self.names_len
+            || self.adopted.len() != self.orphaned as usize
+            || (self.orphans != NONE && self.orphaned == 0)
+        {
+            return Err(SnapshotError::Corrupt);
+        }
+        self.end_file_ids()?;
         let mut tree = Tree {
             nodes: self.nodes,
-            names,
-            by_file_id,
+            names: self.names,
+            by_file_id: self.by_file_id,
             directories: Vec::new(),
-            adopted,
-            orphans,
+            adopted: self.adopted,
+            orphans: (self.orphans != NONE).then_some(NodeId(self.orphans)),
             skipped,
         };
         tree.link_children();
+        let directories = tree
+            .nodes
+            .iter()
+            .filter(|node| node.flags.contains(Flags::DIRECTORY))
+            .count();
+        // Reserved here so that the builder's own reservation cannot abort.
+        grow(&mut tree.directories, directories)?;
         // Before the sums, while every node still holds its own values.
         tree.keep_directory_values();
-        tree.sum_totals();
+        // Parents come first, so backwards every child is complete when added.
+        for i in (1..tree.nodes.len()).rev() {
+            tree.add_to_parent(i);
+        }
         tree.nodes.shrink_to_fit();
         tree.names.shrink_to_fit();
         tree.by_file_id.shrink_to_fit();
         tree.adopted.shrink_to_fit();
-        Some(tree)
-    }
-
-    /// Whether this lists every real node once, sorted by file id and then by
-    /// index, with no file counted under two names.
-    fn is_file_id_order(&self, by_file_id: &[u32]) -> bool {
-        let listed = self.nodes.len() - usize::from(self.orphans != NONE);
-        if by_file_id.len() != listed {
-            return false;
-        }
-        // Strictly increasing keys make the entries distinct, so with the
-        // right count none is missing.
-        let mut previous = None;
-        let mut counted = false;
-        for &index in by_file_id {
-            let Some(node) = self.nodes.get(index as usize) else {
-                return false;
-            };
-            let key = (node.file_id, index);
-            if index == self.orphans || previous.is_some_and(|previous| previous >= key) {
-                return false;
-            }
-            if previous.is_none_or(|(file_id, _)| file_id != node.file_id) {
-                counted = false;
-            }
-            if !node.flags.contains(Flags::EXTRA_NAME) {
-                if counted {
-                    return false;
-                }
-                counted = true;
-            }
-            previous = Some(key);
-        }
-        true
-    }
-
-    /// Whether these are children of the orphans node, sorted and distinct.
-    fn are_adopted(&self, adopted: &[(u32, u64)]) -> bool {
-        adopted.is_sorted_by(|a, b| a.0 < b.0)
-            && adopted.iter().all(|&(index, _)| {
-                self.orphans != NONE
-                    && self
-                        .nodes
-                        .get(index as usize)
-                        .is_some_and(|node| node.parent == self.orphans)
-            })
+        Ok(tree)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::record::{Flags, Link, Record};
-    use crate::snapshot::{SnapshotMeta, load, save};
+    use crate::snapshot::{SnapshotError, SnapshotMeta, load, save};
     use crate::tree::TreeBuilder;
+
+    #[test]
+    fn a_reservation_that_cannot_be_made_is_an_error() {
+        let error = super::grow(&mut Vec::<u64>::new(), usize::MAX).unwrap_err();
+        match error {
+            SnapshotError::Io(error) => assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn unused_slots_and_name_bytes_are_not_saved() {
@@ -316,6 +422,7 @@ mod tests {
             });
         }
         let mut tree = builder.finish();
+        tree.skipped = 7;
         // Unlinks the first child of the root, leaving its slots behind.
         tree.nodes[0].first_child = tree.nodes[1].next_sibling;
 
@@ -328,6 +435,7 @@ mod tests {
         save(&tree, &meta, &mut bytes).unwrap();
         let (loaded, _) = load(&mut &bytes[..]).unwrap();
 
+        assert_eq!(loaded.skipped(), 7);
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded.names, b"rootkept");
         assert_eq!(loaded.totals(loaded.root()).logical, 12);

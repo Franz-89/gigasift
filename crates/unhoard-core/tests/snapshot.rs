@@ -1,5 +1,5 @@
 use unhoard_core::record::{Flags, Link, Record};
-use unhoard_core::snapshot::{SnapshotError, SnapshotMeta, load, save};
+use unhoard_core::snapshot::{MAX_CURSOR_BYTES, SnapshotError, SnapshotMeta, load, save};
 use unhoard_core::tree::{NodeId, Own, Totals, Tree, TreeBuilder};
 
 const ROOT: u64 = 5;
@@ -49,6 +49,8 @@ fn sample() -> Tree {
     add(&mut builder, 15, &[(999, b"lost")], 9, Flags::default());
     add(&mut builder, 16, &[(998, b"lost dir")], 0, Flags::DIRECTORY);
     add(&mut builder, 17, &[(16, b"below lost")], 4, Flags::SYSTEM);
+    // A record without a name is skipped, and counted.
+    add(&mut builder, 18, &[], 1, Flags::default());
     builder.finish()
 }
 
@@ -180,7 +182,7 @@ fn round_trip_keeps_tree_and_meta() {
     assert_eq!(loaded_meta, meta());
     assert_eq!(seen(&loaded), seen(&tree));
     assert_eq!(loaded.len(), tree.len());
-    assert_eq!(loaded.skipped(), tree.skipped());
+    assert_eq!((loaded.skipped(), tree.skipped()), (1, 1));
     let root = loaded.totals(loaded.root());
     // 100 + 7 + 3 + 50 + 9 + 4, the second name weighing nothing.
     assert_eq!((root.logical, root.allocated, root.files), (173, 346, 4));
@@ -328,7 +330,10 @@ fn valid_crc_with_unverified_lengths_is_an_error() {
     assert_corrupt(patched(counts, &huge), "node count");
     assert_corrupt(patched(counts + 8, &huge), "adopted count");
     assert_corrupt(patched(field(&bytes, 1, 36), &huge), "name length");
-    assert_corrupt(patched(CURSOR_LEN, &4097u32.to_le_bytes()), "cursor");
+    assert_corrupt(
+        patched(CURSOR_LEN, &(MAX_CURSOR_BYTES as u32 + 1).to_le_bytes()),
+        "cursor",
+    );
     assert_corrupt(patched(counts, &0u32.to_le_bytes()), "no root");
 }
 
@@ -342,14 +347,15 @@ fn totals_are_recomputed_from_the_nodes() {
 
 #[test]
 fn a_cursor_over_the_limit_is_not_saved() {
+    assert_eq!(MAX_CURSOR_BYTES, 64 * 1024);
     let tree = sample();
     let mut too_long = meta();
-    too_long.cursor = vec![0; 4097];
+    too_long.cursor = vec![7; MAX_CURSOR_BYTES + 1];
     let error = save(&tree, &too_long, &mut Vec::new()).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    too_long.cursor.truncate(4096);
+    too_long.cursor.truncate(MAX_CURSOR_BYTES);
     let (_, loaded) = load_bytes(&bytes_of(&tree, &too_long)).unwrap();
-    assert_eq!(loaded.cursor.len(), 4096);
+    assert_eq!(loaded.cursor, too_long.cursor);
 }
 
 #[test]
@@ -401,4 +407,232 @@ fn a_snapshot_of_many_blocks_survives_short_reads() {
     assert_eq!(loaded.totals(loaded.root()).logical, 30_000);
     let last = loaded.nodes_of(30_099)[0];
     assert_eq!(loaded.name(last), format!("{:0100}", 30_099).as_bytes());
+}
+
+// Offsets from the first of the header counts.
+const NODE_COUNT: usize = 0;
+const ORPHANS: usize = 4;
+const ADOPTED_COUNT: usize = 8;
+
+fn counts(bytes: &[u8]) -> usize {
+    layout(bytes).nodes - 20
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn put(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Offset and length of the name of one node.
+fn name_of(bytes: &[u8], node: usize) -> (usize, usize) {
+    let adopted = word(bytes, counts(bytes) + ADOPTED_COUNT) as usize;
+    let length = |i| word(bytes, field(bytes, i, 36)) as usize;
+    let start = layout(bytes).adopted + adopted * 12;
+    (start + (0..node).map(length).sum::<usize>(), length(node))
+}
+
+/// A sealed copy of the sample in which one node has another name.
+fn renamed(node: usize, name: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes_of(&sample(), &meta());
+    let (at, length) = name_of(&bytes, node);
+    let name_len = field(&bytes, node, 36);
+    put(&mut bytes, name_len, name.len() as u32);
+    bytes.splice(at..at + length, name.iter().copied());
+    seal(&mut bytes);
+    bytes
+}
+
+/// Loads an input that fails once `prefix` is used up: `Corrupt` means that the
+/// loader needed nothing more to refuse it.
+fn assert_refused_within(prefix: &[u8], what: &str) {
+    struct Then<'a>(&'a [u8]);
+    impl std::io::Read for Then<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(std::io::Error::other("read past the bad entry"));
+            }
+            std::io::Read::read(&mut self.0, buffer)
+        }
+    }
+    assert_corrupt(load(&mut Then(prefix)), what);
+}
+
+/// A directory with two names and something in it.
+fn linked_directory() -> Tree {
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    let names: [(u64, &[u8]); 2] = [(ROOT, b"one"), (ROOT, b"two")];
+    add(&mut builder, 20, &names, 5, Flags::DIRECTORY);
+    add(&mut builder, 21, &[(20, b"inside")], 6, Flags::default());
+    builder.finish()
+}
+
+#[test]
+fn a_directory_with_two_names_round_trips() {
+    let tree = linked_directory();
+    let (loaded, _) = load_bytes(&bytes_of(&tree, &meta())).unwrap();
+    assert_eq!(seen(&loaded), seen(&tree));
+}
+
+#[test]
+fn a_tree_scanned_from_a_link_round_trips() {
+    let mut builder = TreeBuilder::new(ROOT, b"C:\\link/");
+    add(&mut builder, ROOT, &[], 0, Flags::DIRECTORY | Flags::LINK);
+    add(&mut builder, 10, &[(ROOT, b"a")], 1, Flags::default());
+    let tree = builder.finish();
+    let (loaded, _) = load_bytes(&bytes_of(&tree, &meta())).unwrap();
+    assert_eq!(seen(&loaded), seen(&tree));
+}
+
+#[test]
+fn valid_crc_with_a_file_without_a_primary_name_is_corrupt() {
+    let mut bytes = bytes_of(&sample(), &meta());
+    let deep = saved_index(b"deep.bin");
+    let sizes = field(&bytes, deep, 8);
+    bytes[sizes..sizes + 16].fill(0);
+    let flags = field(&bytes, deep, 40);
+    bytes[flags..flags + 2].copy_from_slice(&Flags::EXTRA_NAME.0.to_le_bytes());
+    seal(&mut bytes);
+    assert_corrupt(load_bytes(&bytes), "no primary name");
+}
+
+#[test]
+fn valid_crc_with_children_under_a_further_name_is_corrupt() {
+    let tree = linked_directory();
+    let nodes = seen(&tree);
+    let index = |name: &[u8]| {
+        nodes
+            .iter()
+            .position(|node| node.path.last().is_some_and(|last| last == name))
+            .unwrap()
+    };
+    let mut bytes = bytes_of(&tree, &meta());
+    let parent = field(&bytes, index(b"inside"), 32);
+    put(&mut bytes, parent, index(b"two") as u32);
+    seal(&mut bytes);
+    assert_corrupt(load_bytes(&bytes), "child of an extra name");
+}
+
+#[test]
+fn valid_crc_with_an_adopted_node_without_its_parent_id_is_corrupt() {
+    let mut bytes = bytes_of(&sample(), &meta());
+    let at = counts(&bytes) + ADOPTED_COUNT;
+    put(&mut bytes, at, 1);
+    let first = layout(&bytes).adopted;
+    bytes.drain(first..first + 12);
+    seal(&mut bytes);
+    assert_corrupt(load_bytes(&bytes), "one parent id short");
+}
+
+#[test]
+fn valid_crc_with_an_empty_orphans_node_is_corrupt() {
+    let mut bytes = bytes_of(&sample(), &meta());
+    for name in [&b"lost"[..], b"lost dir"] {
+        let parent = field(&bytes, saved_index(name), 32);
+        put(&mut bytes, parent, 0);
+    }
+    let at = counts(&bytes) + ADOPTED_COUNT;
+    put(&mut bytes, at, 0);
+    let first = layout(&bytes).adopted;
+    bytes.drain(first..first + 24);
+    seal(&mut bytes);
+    assert_corrupt(load_bytes(&bytes), "empty orphans node");
+}
+
+#[test]
+fn valid_crc_with_a_renamed_orphans_node_is_corrupt() {
+    let bytes = renamed(saved_index(b"<orphans>"), b"Windows");
+    assert_corrupt(load_bytes(&bytes), "orphans name");
+}
+
+#[test]
+fn a_name_that_is_not_one_component_is_corrupt() {
+    let inner = saved_index(b"inner");
+    for name in [&b""[..], b".", b"..", b"a\0b", b"a/b", b"/"] {
+        assert_corrupt(load_bytes(&renamed(inner, name)), &format!("{name:?}"));
+    }
+    for name in [&b"a\\b"[..], b"...", b"..a", b".a"] {
+        let (tree, _) = load_bytes(&renamed(inner, name)).unwrap();
+        assert!(
+            seen(&tree)
+                .iter()
+                .any(|node| node.path.last().unwrap() == name)
+        );
+    }
+    // The root is named by whoever chose what to scan.
+    for name in [&b""[..], b"/", b".."] {
+        let (tree, _) = load_bytes(&renamed(0, name)).unwrap();
+        assert_eq!(tree.name(tree.root()), name);
+    }
+}
+
+#[test]
+fn a_name_that_is_not_one_component_is_not_saved() {
+    for name in [&b""[..], b".", b"..", b"a\0b", b"a/b"] {
+        let mut builder = TreeBuilder::new(ROOT, b"/");
+        add(&mut builder, 10, &[(ROOT, name)], 1, Flags::default());
+        let mut bytes = Vec::new();
+        let error = save(&builder.finish(), &meta(), &mut bytes).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name:?}");
+        assert!(bytes.is_empty(), "{name:?}");
+    }
+}
+
+#[test]
+fn counts_that_cannot_go_together_are_refused_from_the_header() {
+    let bytes = bytes_of(&sample(), &meta());
+    let at = counts(&bytes);
+    let nodes = word(&bytes, at + NODE_COUNT);
+    let cases: [&[(usize, u32)]; 7] = [
+        &[(NODE_COUNT, 0)],
+        &[(NODE_COUNT, u32::MAX)],
+        &[(ORPHANS, u32::MAX)],
+        &[(ORPHANS, nodes)],
+        &[(ORPHANS, 0)],
+        &[(ADOPTED_COUNT, 0)],
+        &[(ADOPTED_COUNT, nodes - 1)],
+    ];
+    for case in cases {
+        let mut forged = bytes.clone();
+        for &(offset, value) in case {
+            put(&mut forged, at + offset, value);
+        }
+        assert_refused_within(&forged[..layout(&bytes).nodes], &format!("{case:?}"));
+    }
+}
+
+#[test]
+fn each_entry_is_checked_as_it_arrives() {
+    let bytes = bytes_of(&sample(), &meta());
+    let at = layout(&bytes);
+    let names = name_of(&bytes, 0).0;
+
+    let mut forged = bytes.clone();
+    put(&mut forged, at.by_file_id, at.node_count as u32);
+    assert_refused_within(&forged[..at.by_file_id + 4], "file id order");
+
+    let mut forged = bytes.clone();
+    put(&mut forged, at.adopted, 0);
+    assert_refused_within(&forged[..at.adopted + 12], "adopted node");
+
+    // One parent id fewer than the orphans node has children.
+    let mut forged = bytes.clone();
+    put(&mut forged, counts(&bytes) + ADOPTED_COUNT, 1);
+    assert_refused_within(&forged[..at.by_file_id], "adopted count");
+
+    let inner = saved_index(b"inner");
+    let (start, length) = name_of(&bytes, inner);
+    assert!(start > names);
+    let mut forged = bytes.clone();
+    forged[start] = b'/';
+    assert_refused_within(&forged[..start + length], "name");
+}
+
+#[test]
+fn valid_crc_with_a_linked_root_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let flags = (Flags::DIRECTORY | Flags::LINK).0.to_le_bytes();
+    assert_corrupt(patched(field(&bytes, 0, 40), &flags), "linked root");
 }

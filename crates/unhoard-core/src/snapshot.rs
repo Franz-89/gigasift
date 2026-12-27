@@ -24,12 +24,13 @@ use std::io::{self, Read, Write};
 use crc32fast::Hasher;
 
 use crate::record::Flags;
-use crate::tree::stored::{NO_NODE, Rebuilder, StoredNode};
+use crate::tree::stored::{NO_NODE, Rebuilder, StoredNode, grow};
 use crate::tree::{Own, Tree};
 
 const MAGIC: [u8; 4] = *b"UNHD";
 const VERSION: u32 = 1;
-const MAX_CURSOR: usize = 4096;
+/// Longest [`SnapshotMeta::cursor`] that can be saved or loaded.
+pub const MAX_CURSOR_BYTES: usize = 64 * 1024;
 const NODE_SIZE: usize = 42;
 /// Bytes read or written at a time.
 const BLOCK: usize = 1 << 20;
@@ -39,7 +40,8 @@ pub struct SnapshotMeta {
     pub volume_id: u64,
     /// Unix seconds.
     pub taken_at: i64,
-    /// Where a later refresh resumes from. Only the platform that wrote it reads it.
+    /// Where a later refresh resumes from. Only the platform that wrote it reads
+    /// it. At most [`MAX_CURSOR_BYTES`].
     pub cursor: Vec<u8>,
 }
 
@@ -73,14 +75,18 @@ impl Error for SnapshotError {
     }
 }
 
+/// Writes nothing and returns [`io::ErrorKind::InvalidInput`] for what
+/// [`load`] would refuse: a cursor over [`MAX_CURSOR_BYTES`], or a name below
+/// the root that is empty, `.`, `..` or contains NUL or `/`.
 pub fn save(tree: &Tree, meta: &SnapshotMeta, out: &mut impl Write) -> io::Result<()> {
-    if meta.cursor.len() > MAX_CURSOR {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "scan cursor too long to save",
-        ));
+    let refuse = |what| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+    if meta.cursor.len() > MAX_CURSOR_BYTES {
+        return refuse("scan cursor too long to save");
     }
     let compacted = tree.compacted();
+    if !compacted.names_are_components() {
+        return refuse("a name in the scan is not a single path component");
+    }
     let adopted = compacted.adopted();
     let mut out = Output::new(out);
     out.put(&MAGIC)?;
@@ -111,8 +117,10 @@ pub fn save(tree: &Tree, meta: &SnapshotMeta, out: &mut impl Write) -> io::Resul
 
 /// Reads a saved scan to the end of `input`.
 ///
-/// The tree it returns is consistent whatever the input holds. Names are passed
-/// on as they are: check them before building a path to act on.
+/// The tree it returns is consistent whatever the input holds, and no name below
+/// its root is empty, `.`, `..` or contains NUL or `/`. See [`Tree::path`] for
+/// what is left to check before acting on a path. Memory grows with the input
+/// that really arrives; running out of it is an [`SnapshotError::Io`].
 pub fn load(input: &mut impl Read) -> Result<(Tree, SnapshotMeta), SnapshotError> {
     let mut input = Input::new(input);
     match input.array() {
@@ -128,40 +136,61 @@ pub fn load(input: &mut impl Read) -> Result<(Tree, SnapshotMeta), SnapshotError
     let volume_id = input.u64()?;
     let taken_at = i64::from_le_bytes(input.array()?);
     let cursor_len = input.u32()? as usize;
-    if cursor_len > MAX_CURSOR {
+    if cursor_len > MAX_CURSOR_BYTES {
         return Err(SnapshotError::Corrupt);
     }
     let mut cursor = Vec::new();
-    input.append(&mut cursor, cursor_len as u64)?;
+    grow(&mut cursor, cursor_len)?;
+    while cursor.len() < cursor_len {
+        cursor.extend_from_slice(input.some(cursor_len - cursor.len())?);
+    }
 
-    // No count is verified yet, so nothing is reserved for one: the vectors
-    // grow with the bytes that really arrive.
     let node_count = input.u32()?;
     let orphans = input.u32()?;
     let adopted_count = input.u32()?;
     let skipped = input.u64()?;
+    // The orphans node is neither the root nor empty, and only it adopts.
+    let possible = match orphans {
+        NO_NODE => adopted_count == 0,
+        _ => {
+            orphans != 0
+                && orphans < node_count
+                && adopted_count > 0
+                && adopted_count <= node_count - 2
+        }
+    };
+    if node_count == 0 || node_count == NO_NODE || !possible {
+        return Err(SnapshotError::Corrupt);
+    }
 
+    // The length of the input is unknown, so no count is reserved for: the
+    // vectors grow with the entries that really arrive and pass their checks.
     let mut tree = Rebuilder::new(orphans);
     for _ in 0..node_count {
-        if !tree.push(decode(&input.array()?)) {
-            return Err(SnapshotError::Corrupt);
-        }
+        tree.push(decode(&input.array()?))?;
     }
-    let mut by_file_id = Vec::new();
-    for _ in 0..tree.len().saturating_sub(usize::from(orphans != NO_NODE)) {
-        by_file_id.push(input.u32()?);
+    if tree.orphaned() != adopted_count {
+        return Err(SnapshotError::Corrupt);
     }
-    let mut adopted = Vec::new();
+    for _ in 0..tree.file_ids() {
+        tree.push_file_id(input.u32()?)?;
+    }
+    tree.end_file_ids()?;
     for _ in 0..adopted_count {
-        adopted.push((input.u32()?, input.u64()?));
+        tree.push_adopted(input.u32()?, input.u64()?)?;
     }
-    let mut names = Vec::new();
-    input.append(&mut names, tree.names_len())?;
+    for i in 0..tree.len() {
+        let mut left = tree.name_len(i) as usize;
+        while left > 0 {
+            let piece = input.some(left)?;
+            left -= piece.len();
+            tree.push_name(piece)?;
+        }
+        tree.check_name(i)?;
+    }
     input.finish()?;
 
-    let tree = tree
-        .finish(names, by_file_id, adopted, skipped)
-        .ok_or(SnapshotError::Corrupt)?;
+    let tree = tree.finish(skipped)?;
     let meta = SnapshotMeta {
         volume_id,
         taken_at,
@@ -312,15 +341,12 @@ impl<'a, R: Read> Input<'a, R> {
         self.array().map(u64::from_le_bytes)
     }
 
-    fn append(&mut self, to: &mut Vec<u8>, mut count: u64) -> Result<(), SnapshotError> {
-        while count > 0 {
-            self.fill(1)?;
-            let now = count.min((self.filled - self.taken) as u64) as usize;
-            to.extend_from_slice(&self.block[self.taken..self.taken + now]);
-            self.taken += now;
-            count -= now as u64;
-        }
-        Ok(())
+    /// Takes from one to `most` bytes, as many as are at hand.
+    fn some(&mut self, most: usize) -> Result<&[u8], SnapshotError> {
+        self.fill(1)?;
+        let start = self.taken;
+        self.taken += most.min(self.filled - self.taken);
+        Ok(&self.block[start..self.taken])
     }
 
     /// Checks the checksum and that nothing follows it.
