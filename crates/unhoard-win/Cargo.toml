@@ -9,6 +9,8 @@ version.workspace = true
 [target.'cfg(windows)'.dependencies]
 unhoard-core.workspace = true
 windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

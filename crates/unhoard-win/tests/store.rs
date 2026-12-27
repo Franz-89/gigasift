@@ -866,6 +866,32 @@ fn a_saved_file_that_is_a_link_is_refused() {
 }
 
 #[test]
+fn a_folder_at_the_name_of_the_saved_file_is_not_replaced() {
+    let (_folder, store) = temporary();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    fs::remove_file(saved_file(&store)).unwrap();
+    fs::create_dir(saved_file(&store)).unwrap();
+
+    assert_refused(&store, "is not a file of this user");
+
+    assert!(saved_file(&store).is_dir());
+    assert_eq!(files_in(&store.dir).len(), 1);
+}
+
+#[test]
+fn a_file_made_just_now_is_kept_whatever_its_name_says() {
+    let (_folder, store) = temporary();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    // The time in the name is long past.
+    let name = format!("{VOLUME_ID:016x}.unhd.1-0-0.tmp");
+    fs::write(store.dir.join(&name), "new").unwrap();
+
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+
+    assert_eq!(fs::read(store.dir.join(name)).unwrap(), b"new");
+}
+
+#[test]
 fn nothing_is_made_above_the_folder_of_the_program() {
     let folder = tempfile::TempDir::new().unwrap();
     let missing = folder.path().join("missing");

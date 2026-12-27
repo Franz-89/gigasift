@@ -5,10 +5,10 @@
 
 mod private;
 
-use std::fs;
+use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -73,8 +73,9 @@ impl Store {
         };
         let user = private::current_user().map_err(reason)?;
         let folder = private::open_folder(&self.dir, &user, false).map_err(reason)?;
-        let path = folder.path.join(file_name(volume_id));
-        let file = private::open_file(&path, &user).map_err(reason)?;
+        let file = folder
+            .open_file(file_name(volume_id).as_ref(), &user)
+            .map_err(reason)?;
         let length = file.metadata().map_err(|_| unusable)?.len();
         if length > largest.min(available_memory() / MEMORY_PER_BYTE) {
             return Err(unusable);
@@ -91,40 +92,30 @@ impl Store {
     pub fn save(&self, tree: &Tree, meta: &SnapshotMeta) -> io::Result<()> {
         let user = private::current_user()?;
         let folder = private::open_folder(&self.dir, &user, true)?;
-        let dir = &folder.path;
-        remove_leftovers(dir);
+        remove_leftovers(&folder, &user);
 
-        let name = file_name(meta.volume_id);
-        let target = dir.join(&name);
-        // Nothing that is not ours is replaced.
-        match patiently(|| private::open_file(&target, &user)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let name = file_name(meta.volume_id);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("{name}.{}-{nanos}-{count}.tmp", process::id()));
-        let file = private::create_file(&path, &user)?;
-        let provisional = Provisional(path);
-        // Declared after the guard: it must be closed before the file can be removed.
-        let mut file = file;
-        snapshot::save(tree, meta, &mut file)?;
-        file.sync_all()?;
-        drop(file);
-        patiently(|| fs::rename(&provisional.0, &target))
-    }
-}
-
-/// Removes the file unless it has been renamed away.
-struct Provisional(PathBuf);
-
-impl Drop for Provisional {
-    fn drop(&mut self) {
-        // Its name is never used again, so after a rename there is nothing to hit.
-        let _ = fs::remove_file(&self.0);
+        let provisional = format!("{name}.{}-{nanos}-{count}.tmp", process::id());
+        let mut provisional = folder.create_file(provisional.as_ref(), &user)?;
+        snapshot::save(tree, meta, &mut provisional.file)?;
+        provisional.file.sync_all()?;
+        let name = OsStr::new(&name);
+        patiently(|| {
+            // Nothing that is not ours is replaced: no folder, link or file of another user.
+            // Another program of this user may still put a file of its own there before the
+            // rename; replacing that one is accepted, as the name is ours and nothing outside
+            // the folder is touched.
+            match folder.open_file(name, &user) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            provisional.rename(name)
+        })
     }
 }
 
@@ -334,25 +325,20 @@ fn is_provisional(name: &str) -> bool {
 }
 
 /// Best effort: what stays is tried again at the next save.
-fn remove_leftovers(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
+fn remove_leftovers(folder: &private::Folder, user: &str) {
+    let Ok(names) = folder.names() else {
         return;
     };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(is_provisional) {
-            continue;
-        }
-        // Neither call follows a link.
-        let old = entry.metadata().is_ok_and(|metadata| {
-            private::is_plain_file(&metadata)
-                && metadata
+    for name in names {
+        if name.to_str().is_some_and(is_provisional) {
+            // One that is being written cannot be opened.
+            let _ = folder.remove_if(&name, user, |metadata| {
+                metadata
                     .modified()
                     .ok()
                     .and_then(|time| time.elapsed().ok())
                     .is_some_and(|age| age >= LEFTOVER_AGE)
-        });
-        if old {
-            let _ = fs::remove_file(entry.path());
+            });
         }
     }
 }

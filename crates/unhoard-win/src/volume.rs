@@ -607,7 +607,7 @@ pub(crate) fn scan_error(error: io::Error) -> ScanError {
 
 /// An absolute path as Win32 takes it at any length, null-terminated: without the `\\?\` prefix
 /// it stops at 260 characters unless both Windows and the executable opt in.
-pub(crate) fn extended(path: &Path) -> Vec<u16> {
+fn extended(path: &Path) -> Vec<u16> {
     const SEPARATOR: u16 = b'\\' as u16;
     let path: Vec<u16> = path.as_os_str().encode_wide().collect();
     let (prefix, rest) = match path.as_slice() {
