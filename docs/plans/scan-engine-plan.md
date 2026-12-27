@@ -194,7 +194,7 @@ pub trait Scanner {
 
 Formato: firma `UNHD`, versione `1` a 32 bit little-endian, metadati, nodi, nomi, CRC32 finale. Alla lettura si controllano lunghezze, indici e assenza di cicli prima di costruire l'albero; la memoria non si riserva mai in base a una lunghezza non ancora verificata.
 
-- [ ] **Passo 1:** scrivere i test in `tests/snapshot.rs`:
+- [x] **Passo 1:** scrivere i test in `tests/snapshot.rs`:
 
 ```rust
 round_trip_keeps_tree_and_meta             // including removed slots, extra names, orphans
@@ -205,10 +205,10 @@ valid_crc_with_cycle_is_corrupt
 newer_version_is_unsupported               // version 2 -> UnsupportedVersion(2)
 ```
 
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `snapshot.rs` e `scan.rs`.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Save and load scans`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `snapshot.rs` e `scan.rs`.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Save and load scans`, push, CI verde.
 
 ## Fase 2: scansione per cartelle e riga di comando
 
