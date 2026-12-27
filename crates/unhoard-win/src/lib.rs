@@ -1,6 +1,7 @@
 // Empty elsewhere, so that the whole workspace still checks on macOS.
 #![cfg(windows)]
 
+pub mod act;
 pub mod ntfs;
 mod reparse;
 pub mod scanner;

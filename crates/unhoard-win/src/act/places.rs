@@ -1,0 +1,448 @@
+//! The places of this PC that no action may take away, found in a scanned tree.
+//!
+//! Every path comes from Windows and is looked for where it really lies on the
+//! disk, under the names the disk gives it: what the registry spells is only a
+//! way to get there. A link on the way is protected too.
+//!
+//! When Windows names a place but it cannot be told whether it lies in the tree,
+//! the whole answer is an error, unless everything there is refused anyway.
+
+use std::collections::HashSet;
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use unhoard_actions::{Place, PlaceKind};
+use unhoard_core::record::Flags;
+use unhoard_core::tree::{NodeId, Tree};
+
+mod system;
+#[cfg(test)]
+mod tests;
+
+use system::{Looked, is_remote, locate};
+
+use crate::walk::absolute;
+
+pub struct Protected {
+    pub places: Vec<Place>,
+    /// Places Windows names that are not on this PC, or are on a server that was
+    /// not asked because the scan is of a local disk.
+    pub missing: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub enum PlacesError {
+    /// The scanned root cannot be looked at.
+    Root(io::Error),
+    /// Windows did not say which places there are.
+    System(io::Error),
+    /// A place that may lie in the tree, and cannot be looked at.
+    Unreadable(PathBuf),
+    /// A place on the disk that the tree lacks: the scan must be brought up to
+    /// date before anything is done with it.
+    NotInTree(PathBuf),
+}
+
+impl fmt::Display for PlacesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Root(error) => write!(f, "the scanned folder cannot be read: {error}"),
+            Self::System(error) => {
+                write!(f, "Windows does not say what must be protected: {error}")
+            }
+            Self::Unreadable(path) => write!(
+                f,
+                "the protected place {} cannot be looked at",
+                path.display()
+            ),
+            Self::NotInTree(path) => write!(
+                f,
+                "the protected place {} is not in the scan, which must be updated",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl Error for PlacesError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Root(error) | Self::System(error) => Some(error),
+            Self::Unreadable(_) | Self::NotInTree(_) => None,
+        }
+    }
+}
+
+/// The places of this PC that lie in the scanned tree. An error if one that
+/// exists cannot be found in it.
+pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesError> {
+    protect(tree, root, &system::Windows)
+}
+
+/// What Windows says about one PC. The lists from the registry are as written
+/// there.
+#[derive(Default)]
+struct Pc {
+    windows: PathBuf,
+    /// Where the volume of the scanned root is mounted.
+    volume_root: PathBuf,
+    /// The scanned volume is a cloud service shown as a disk.
+    cloud_volume: bool,
+    program_files: Vec<PathBuf>,
+    /// Folders that stay while their content is free.
+    folders: Vec<PathBuf>,
+    /// The profile of the user this process runs as.
+    profile: PathBuf,
+    profiles: Vec<OsString>,
+    installs: Vec<OsString>,
+    synced: Vec<OsString>,
+    data: Vec<PathBuf>,
+    program_folder: Option<PathBuf>,
+}
+
+trait Source {
+    fn pc(&self, root: &Path) -> io::Result<Pc>;
+}
+
+/// Folders of Windows whose content a rule may propose to delete.
+const FREE_IN_WINDOWS: [&str; 3] = ["Temp", "Minidump", "LiveKernelReports"];
+/// Names Windows gives to folders at the root of a volume.
+const AT_VOLUME_ROOT: [&str; 6] = [
+    "$Recycle.Bin",
+    "System Volume Information",
+    "Recovery",
+    "Boot",
+    "EFI",
+    "WindowsApps",
+];
+/// Folders of installed apps inside `Program Files`.
+const IN_PROGRAM_FILES: [&str; 2] = ["WindowsApps", "ModifiableWindowsApps"];
+/// Links followed from one place before giving up.
+const MOST_LINKS: usize = 63;
+
+/// A real position on the disk, to be protected.
+struct Location {
+    path: PathBuf,
+    kind: PlaceKind,
+}
+
+/// A place that exists, as far as can be told, but whose position is not known
+/// beyond one of its folders.
+struct Hidden {
+    spelled: PathBuf,
+    above: PathBuf,
+}
+
+struct Finder {
+    root: PathBuf,
+    found: Vec<Location>,
+    hidden: Vec<Hidden>,
+    missing: Vec<PathBuf>,
+}
+
+impl Finder {
+    /// Whether what lies at, above or below `path` can be in the tree.
+    fn concerns(&self, path: &Path) -> bool {
+        path.starts_with(&self.root) || self.root.starts_with(path)
+    }
+
+    /// Every position that protecting `path` covers: where it leads, and each
+    /// link on the way there. `false` if there is nothing at the path.
+    fn add(&mut self, path: &Path, kind: PlaceKind) -> bool {
+        // Asking a server can take a minute, and hands it the user's
+        // credentials.
+        if is_remote(path) && !is_remote(&self.root) {
+            return false;
+        }
+        let mut exists = self.add_one(path, kind);
+        let mut next = path.to_path_buf();
+        for _ in 0..MOST_LINKS {
+            let Some(link) = system::first_link(&next) else {
+                return exists;
+            };
+            exists |= self.add_one_link(&link.at, kind);
+            next = link.leads_to;
+            if is_remote(&next) && !is_remote(&self.root) {
+                return exists;
+            }
+            exists |= self.add_one(&next, kind);
+        }
+        // Links in a circle: where the place lies is not known.
+        self.hidden.push(Hidden {
+            spelled: path.to_path_buf(),
+            above: self.root.clone(),
+        });
+        true
+    }
+
+    fn add_one(&mut self, path: &Path, kind: PlaceKind) -> bool {
+        match locate(path) {
+            Looked::Found { real, .. } => self.found.push(Location { path: real, kind }),
+            Looked::Blocked { above } => self.hidden.push(Hidden {
+                spelled: path.to_path_buf(),
+                above,
+            }),
+            Looked::Absent => return false,
+        }
+        true
+    }
+
+    /// The link itself, not what it leads to.
+    fn add_one_link(&mut self, at: &Path, kind: PlaceKind) -> bool {
+        match system::locate_entry(at) {
+            Looked::Found { real, .. } => self.found.push(Location { path: real, kind }),
+            Looked::Blocked { above } => self.hidden.push(Hidden {
+                spelled: at.to_path_buf(),
+                above,
+            }),
+            Looked::Absent => return false,
+        }
+        true
+    }
+
+    fn place(&mut self, path: &Path, kind: PlaceKind) {
+        if !self.add(path, kind) {
+            self.missing.push(path.to_path_buf());
+        }
+    }
+
+    /// A place that most PCs do not have.
+    fn optional(&mut self, path: &Path, kind: PlaceKind) {
+        self.add(path, kind);
+    }
+
+    /// Whether everything at `path` is refused whatever else is said of it, by
+    /// a place around it that the tree has.
+    fn covered(&self, tree: &Tree, path: &Path) -> bool {
+        self.found.iter().any(|shield| {
+            let lifted = || {
+                self.found.iter().any(|exception| {
+                    exception.kind == PlaceKind::FreeInside
+                        && exception.path != path
+                        && exception.path.starts_with(&shield.path)
+                        && path.starts_with(&exception.path)
+                })
+            };
+            // One that is itself missing from the tree protects nothing.
+            let there = || match shield.path.strip_prefix(&self.root) {
+                Ok(below) => descend(tree, below).is_ok(),
+                Err(_) => self.root.starts_with(&shield.path),
+            };
+            path.starts_with(&shield.path)
+                && there()
+                && match shield.kind {
+                    PlaceKind::OtherProfile => true,
+                    PlaceKind::Locked => !lifted(),
+                    _ => false,
+                }
+        })
+    }
+}
+
+fn protect(tree: &Tree, root: &Path, source: &dyn Source) -> Result<Protected, PlacesError> {
+    // As the scanner reads it.
+    let root = &absolute(root).map_err(PlacesError::Root)?;
+    let real_root = match locate(root) {
+        Looked::Found { real, .. } => real,
+        Looked::Absent => return Err(PlacesError::Root(io::ErrorKind::NotFound.into())),
+        Looked::Blocked { .. } => {
+            return Err(PlacesError::Root(io::ErrorKind::PermissionDenied.into()));
+        }
+    };
+    let pc = source.pc(root).map_err(PlacesError::System)?;
+    let mut finder = Finder {
+        root: real_root,
+        found: Vec::new(),
+        hidden: Vec::new(),
+        missing: Vec::new(),
+    };
+
+    fixed_places(&mut finder, &pc);
+    user_places(&mut finder, &pc);
+    programs(&mut finder, &pc);
+
+    map(tree, &pc, finder)
+}
+
+/// Windows, the folders of programs and of the user, and the names of volumes.
+fn fixed_places(finder: &mut Finder, pc: &Pc) {
+    finder.place(&pc.windows, PlaceKind::Locked);
+    // An exception must not reach, through a link, outside the folder of Windows.
+    if let Looked::Found { real: windows, .. } = locate(&pc.windows) {
+        for name in FREE_IN_WINDOWS {
+            if let Looked::Found { real, .. } = locate(&pc.windows.join(name))
+                && real != windows
+                && real.starts_with(&windows)
+            {
+                finder.found.push(Location {
+                    path: real,
+                    kind: PlaceKind::FreeInside,
+                });
+            }
+        }
+    }
+    for name in AT_VOLUME_ROOT {
+        finder.optional(&pc.volume_root.join(name), PlaceKind::Locked);
+    }
+    for folder in &pc.program_files {
+        finder.place(folder, PlaceKind::RootOnly);
+        for name in IN_PROGRAM_FILES {
+            finder.optional(&folder.join(name), PlaceKind::Locked);
+        }
+    }
+    for folder in &pc.folders {
+        finder.place(folder, PlaceKind::RootOnly);
+    }
+}
+
+/// Other users, synced folders and Unhoard itself.
+fn user_places(finder: &mut Finder, pc: &Pc) {
+    finder.place(&pc.profile, PlaceKind::RootOnly);
+    let own = match locate(&pc.profile) {
+        Looked::Found { real, .. } => Some(real),
+        _ => None,
+    };
+    for path in pc.profiles.iter().filter_map(|raw| system::cleaned(raw)) {
+        match locate(&path) {
+            Looked::Found { real, .. } if Some(&real) == own.as_ref() => {}
+            _ => finder.place(&path, PlaceKind::OtherProfile),
+        }
+    }
+    for path in pc.synced.iter().filter_map(|raw| system::cleaned(raw)) {
+        finder.place(&path, PlaceKind::Synced);
+    }
+    for folder in &pc.data {
+        finder.place(folder, PlaceKind::OwnData);
+    }
+    if let Some(folder) = &pc.program_folder {
+        finder.place(folder, PlaceKind::OwnData);
+    }
+}
+
+/// The folders of registered programs, only inside `Program Files`: elsewhere,
+/// and on a folder around other places, one generic entry would lock too much.
+fn programs(finder: &mut Finder, pc: &Pc) {
+    let roots: Vec<PathBuf> = pc
+        .program_files
+        .iter()
+        .filter_map(|folder| match locate(folder) {
+            Looked::Found { real, .. } => Some(real),
+            _ => None,
+        })
+        .collect();
+    let inside = |path: &Path| {
+        !roots.iter().any(|root| root == path) && roots.iter().any(|root| path.starts_with(root))
+    };
+
+    let mut own = Finder {
+        root: finder.root.clone(),
+        found: Vec::new(),
+        hidden: Vec::new(),
+        missing: Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    for mut path in pc.installs.iter().filter_map(|raw| system::cleaned(raw)) {
+        // Some entries name the executable.
+        if let Looked::Found { file: true, .. } = locate(&path) {
+            path.pop();
+        }
+        if seen.insert(path.clone()) {
+            own.place(&path, PlaceKind::Program);
+        }
+    }
+
+    let others: Vec<&Path> = finder.found.iter().map(|at| at.path.as_path()).collect();
+    let programs: Vec<Location> = own
+        .found
+        .into_iter()
+        .filter(|program| inside(&program.path))
+        .filter(|program| {
+            !others
+                .iter()
+                .any(|&other| other != program.path && other.starts_with(&program.path))
+        })
+        .collect();
+    finder.found.extend(programs);
+    // One that cannot be seen matters only if it may be a program folder.
+    let hidden = own.hidden.into_iter().filter(|program| {
+        let above = &program.above;
+        roots
+            .iter()
+            .any(|root| above.starts_with(root) || root.starts_with(above))
+    });
+    finder.hidden.extend(hidden);
+    finder.missing.extend(own.missing);
+}
+
+/// The nodes of the positions found.
+fn map(tree: &Tree, pc: &Pc, finder: Finder) -> Result<Protected, PlacesError> {
+    let mut places = Vec::new();
+    let mut done = HashSet::new();
+    let mut add = |node: NodeId, kind: PlaceKind| {
+        if done.insert((node, kind)) {
+            places.push(Place { node, kind });
+        }
+    };
+
+    for location in &finder.found {
+        if let Ok(below) = location.path.strip_prefix(&finder.root) {
+            match descend(tree, below) {
+                Ok(node) => add(node, location.kind),
+                Err(()) if finder.covered(tree, &location.path) => {}
+                Err(()) => return Err(PlacesError::NotInTree(location.path.clone())),
+            }
+        } else if finder.root.starts_with(&location.path) && covers_content(&finder, location) {
+            add(tree.root(), location.kind);
+        }
+    }
+    for hidden in &finder.hidden {
+        if finder.concerns(&hidden.above) && !finder.covered(tree, &hidden.above) {
+            return Err(PlacesError::Unreadable(hidden.spelled.clone()));
+        }
+    }
+
+    if pc.cloud_volume {
+        add(tree.root(), PlaceKind::Synced);
+    }
+    let at_volume_root = matches!(
+        locate(&pc.volume_root),
+        Looked::Found { real, .. } if real == finder.root
+    );
+    if at_volume_root {
+        for node in tree.children(tree.root()) {
+            if tree.flags(node).contains(Flags::SYSTEM) {
+                add(node, PlaceKind::Locked);
+            }
+        }
+    }
+
+    let mut missing = finder.missing;
+    missing.sort_unstable();
+    missing.dedup();
+    Ok(Protected { places, missing })
+}
+
+/// Whether a place around the root of the tree holds for what is in it.
+fn covers_content(finder: &Finder, location: &Location) -> bool {
+    match location.kind {
+        PlaceKind::OtherProfile | PlaceKind::OwnData | PlaceKind::Synced => true,
+        PlaceKind::Locked | PlaceKind::Program => !finder.found.iter().any(|exception| {
+            exception.kind == PlaceKind::FreeInside
+                && exception.path.starts_with(&location.path)
+                && finder.root.starts_with(&exception.path)
+        }),
+        PlaceKind::RootOnly | PlaceKind::FreeInside | PlaceKind::Free => false,
+    }
+}
+
+/// The node at `below`, whose names are those of the disk, byte for byte.
+fn descend(tree: &Tree, below: &Path) -> Result<NodeId, ()> {
+    below.iter().try_fold(tree.root(), |folder, name: &OsStr| {
+        tree.children(folder)
+            .find(|&child| tree.name(child) == name.as_encoded_bytes())
+            .ok_or(())
+    })
+}
