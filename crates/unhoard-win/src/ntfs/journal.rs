@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -24,7 +24,9 @@ use windows_sys::Win32::System::Ioctl::{
 };
 
 use super::assembly::{List, Piece, RECORD_NUMBER_MASK, names};
-use super::collect::{Again, Batch, Failures, Now, Reread, Slot, look_closely, read_list, settle};
+use super::collect::{
+    Again, Batch, Failures, Lists, Now, Reread, Slot, look_closely, read_list, settle,
+};
 use super::layout::{Geometry, MAX_LIST_LEN, Space, check};
 use super::reader::{VolumeReader, discard, thread_failed, watch};
 use super::record::{Held, ParsedRecord, Run};
@@ -525,7 +527,7 @@ impl Reread for &Readings<'_> {
         Ok(read.map_or(Slot::Damaged, |(_, slot)| slot.clone()))
     }
 
-    fn list(&self, _runs: &[Run], _len: u64) -> Result<Option<Vec<Held>>, ScanError> {
+    fn list(&mut self, _runs: &[Run], _len: u64) -> Result<Option<Arc<[Held]>>, ScanError> {
         Ok(None)
     }
 }
@@ -565,6 +567,8 @@ pub(crate) fn most_changed(entries: usize) -> usize {
 /// they belong to, and the largest ones. `None` if a full scan is the quicker way to so many.
 fn unannounced(tree: &Tree) -> Option<Vec<u64>> {
     let mut ids = Vec::new();
+    // On a small volume the files of the file system can be more than its share.
+    let most = most_changed(tree.len()) + LARGEST_REREAD;
     // The smallest of the largest is on top.
     let mut largest = BinaryHeap::with_capacity(LARGEST_REREAD + 1);
     let mut pending = vec![(tree.root(), false)];
@@ -581,6 +585,9 @@ fn unannounced(tree: &Tree) -> Option<Vec<u64>> {
                 ids.push(file_id);
                 // What could not be read then would not have an entry of its own now.
                 ids.extend(tree.adopted_parent_id(id));
+                if ids.len() > most {
+                    return None;
+                }
             }
             if flags.contains(Flags::DIRECTORY) {
                 pending.push((id, special));
@@ -591,10 +598,6 @@ fn unannounced(tree: &Tree) -> Option<Vec<u64>> {
                 }
             }
         }
-    }
-    // On a small volume the files of the file system can be more than its share.
-    if ids.len() > most_changed(tree.len()) + LARGEST_REREAD {
-        return None;
     }
     ids.push(tree.file_id(tree.root()));
     ids.extend(largest.into_iter().map(|Reverse((_, file_id))| file_id));
@@ -812,7 +815,10 @@ impl<'a> VolumeChanges<'a> {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
             .map_err(|_| too_much_to_read())?;
         if let Some(List::Elsewhere { runs, len }) = &piece.list {
-            let list = read_list(self.source, self.geometry, &self.failures, runs, *len)?;
+            let (source, geometry) = (self.source, self.geometry);
+            // Its entries have been counted.
+            let mut lists = Lists::NO_LIMIT;
+            let list = read_list(source, geometry, &self.failures, runs, *len, &mut lists)?;
             // Without it, the file is not consistent.
             piece.list = list.map(List::Here).or(piece.list.take());
         }

@@ -188,6 +188,10 @@ pub struct ReadPlan {
 }
 
 /// Reads record 0 and whatever it points to.
+///
+/// A file made after the bitmap has been read may be missing from the scan, as there is always
+/// such a moment on a disk in use. A refresh brings it in: the position in the change journal is
+/// taken before.
 pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftLayout, ScanError> {
     geometry.check()?;
     let cluster = u64::from(geometry.bytes_per_cluster);
@@ -233,7 +237,7 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
             .unwrap_or_default()
             .to_vec(),
         Some(AttributeList::NonResident { runs, len }) => {
-            read_attribute_list(source, geometry, runs, len)?
+            read_attribute_list(source, geometry, &runs, len)?
         }
     };
     let sequence = base.file_id >> 48;
@@ -463,6 +467,13 @@ fn push<T>(items: &mut Vec<T>, item: T) -> Result<(), ScanError> {
     items.try_reserve(1).map_err(|_| no_memory())?;
     items.push(item);
     Ok(())
+}
+
+/// Whether the bitmap has a record as in use. One beyond it counts as such.
+pub(super) fn is_in_use(bitmap: &[u8], number: u64) -> bool {
+    bitmap
+        .get((number / 8) as usize)
+        .is_none_or(|bits| bits >> (number % 8) & 1 != 0)
 }
 
 /// The bits of the 64 records around `record` that are in `record..limit`. A
@@ -712,25 +723,54 @@ fn check_overlaps<'a>(runs: impl Iterator<Item = &'a Run>) -> Result<(), ScanErr
     Ok(())
 }
 
-pub(super) fn read_attribute_list(
+fn read_attribute_list(
     source: &dyn BlockSource,
     geometry: &Geometry,
-    runs: Vec<Run>,
+    runs: &[Run],
     len: u64,
 ) -> Result<Vec<u8>, ScanError> {
-    if len > MAX_LIST_LEN {
-        return Err(refused("the attribute list of the file table is too long"));
+    OutsideList::new(geometry, runs, len)?.read(source, geometry)
+}
+
+/// An attribute list outside of its record that can be read.
+pub(super) struct OutsideList {
+    stream: Stream,
+    len: u64,
+}
+
+impl OutsideList {
+    /// Of `len` bytes in these clusters.
+    pub fn new(geometry: &Geometry, runs: &[Run], len: u64) -> Result<Self, ScanError> {
+        if len > MAX_LIST_LEN {
+            return Err(refused("the attribute list of the file table is too long"));
+        }
+        let mut list = Chain::new(geometry);
+        runs.iter().try_for_each(|&run| list.push(run))?;
+        if len > list.stream.len() {
+            return Err(refused(
+                "the attribute list of the file table is shorter than it says",
+            ));
+        }
+        let stream = list.stream;
+        Ok(Self { stream, len })
     }
-    let mut list = Chain::new(geometry);
-    runs.into_iter().try_for_each(|run| list.push(run))?;
-    if len > list.stream.len() {
-        return Err(refused(
-            "the attribute list of the file table is shorter than it says",
-        ));
+
+    /// How many bytes reading it takes from the disk, and in how many reads.
+    pub fn cost(&self, geometry: &Geometry) -> (u64, u64) {
+        let sector = u64::from(geometry.bytes_per_sector);
+        let bytes = self.len.next_multiple_of(sector);
+        (bytes, self.stream.extents(0..bytes).count() as u64)
     }
-    let mut bytes = list.stream.read(source, geometry, 0..len)?;
-    bytes.truncate(len as usize);
-    Ok(bytes)
+
+    pub fn read(
+        &self,
+        source: &dyn BlockSource,
+        geometry: &Geometry,
+    ) -> Result<Vec<u8>, ScanError> {
+        let mut bytes = self.stream.read(source, geometry, 0..self.len)?;
+        bytes.truncate(self.len as usize);
+        Ok(bytes)
+    }
 }
 
 /// What the attribute list says about one record.

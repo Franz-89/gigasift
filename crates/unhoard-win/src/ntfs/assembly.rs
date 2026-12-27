@@ -5,7 +5,8 @@
 //! if they are those the attribute list of the file names and agree with each other. Otherwise it
 //! is left to the caller to read them again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use unhoard_core::change::OwnedLink;
 use unhoard_core::record::Flags;
@@ -32,12 +33,10 @@ pub(super) struct Piece {
 /// The attribute list of a file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum List {
-    Here(Vec<Held>),
+    /// Shared, as many records can lead to the same long one.
+    Here(Arc<[Held]>),
     /// Outside of the record: `len` bytes in these clusters.
-    Elsewhere {
-        runs: Vec<Run>,
-        len: u64,
-    },
+    Elsewhere { runs: Vec<Run>, len: u64 },
 }
 
 impl Piece {
@@ -87,7 +86,7 @@ impl Piece {
             None => None,
             Some(AttributeList::Resident(_)) => {
                 let list = resident_attribute_list(buf)?.ok_or(RecordError::BadAttribute)?;
-                Some(List::Here(listed_records(list)?))
+                Some(List::Here(listed_records(list)?.into()))
             }
             Some(AttributeList::NonResident { runs, len }) => Some(List::Elsewhere { runs, len }),
         };
@@ -108,6 +107,37 @@ impl Piece {
             reference: self.record.file_id,
             attributes: self.attributes,
         }
+    }
+
+    /// Whether this is the extension of file `base_id` that `held` in its list stands for.
+    pub fn is_held(&self, held: Held, base_id: u64) -> bool {
+        self.record.base_id == Some(base_id) && self.held() == held
+    }
+
+    /// What the streams that start here take, each with no more than its clusters.
+    pub fn taken(&self, clusters: &StreamClusters, space: Space) -> u64 {
+        let sizes = self.parts.iter().map(|part| {
+            let mapped = clusters.0.get(&part.stream).copied().unwrap_or(0);
+            part.taken.min(space.bytes(mapped))
+        });
+        sizes.fold(0, u64::saturating_add)
+    }
+}
+
+/// How many clusters each stream has in some records of a file.
+#[derive(Default)]
+pub(super) struct StreamClusters(HashMap<u64, u64>);
+
+impl StreamClusters {
+    pub fn of(pieces: impl IntoIterator<Item = Piece>) -> Self {
+        let mut clusters = Self::default();
+        for piece in pieces {
+            for part in piece.parts.iter().filter(|part| part.mapped > 0) {
+                let sum = clusters.0.entry(part.stream).or_default();
+                *sum = sum.saturating_add(part.mapped);
+            }
+        }
+        clusters
     }
 }
 
@@ -239,6 +269,8 @@ impl Packed {
             pack_number(part.end, &mut out);
             // Sizes are signed on the disk, so there is room for one more value.
             pack_number(part.allocated.map_or(0, |size| size + 1), &mut out);
+            pack_number(part.mapped, &mut out);
+            pack_number(part.taken, &mut out);
         }
         out.extend(piece.attributes.to_le_bytes());
         match &piece.list {
@@ -246,7 +278,7 @@ impl Packed {
             Some(List::Here(records)) => {
                 out.push(LIST_HERE);
                 pack_number(records.len() as u64, &mut out);
-                for held in records {
+                for held in records.iter() {
                     out.extend(held.reference.to_le_bytes());
                     out.extend(held.attributes.to_le_bytes());
                 }
@@ -297,17 +329,22 @@ impl Packed {
                 start: rest.number()?,
                 end: rest.number()?,
                 allocated: rest.number()?.checked_sub(1),
+                mapped: rest.number()?,
+                taken: rest.number()?,
             })
         })?;
         let attributes = rest.id()?;
         let list = match rest.bytes()? {
             [LIST_NONE] => None,
-            [LIST_HERE] => Some(List::Here(rest.many(|rest| {
-                Some(Held {
-                    reference: rest.id()?,
-                    attributes: rest.id()?,
-                })
-            })?)),
+            [LIST_HERE] => {
+                let listed = rest.many(|rest| {
+                    Some(Held {
+                        reference: rest.id()?,
+                        attributes: rest.id()?,
+                    })
+                })?;
+                Some(List::Here(listed.into()))
+            }
             _ => Some(List::Elsewhere {
                 len: rest.number()?,
                 runs: rest.many(|rest| {
@@ -405,6 +442,8 @@ mod tests {
                 start: 0,
                 end: 18,
                 allocated: Some(73_728),
+                mapped: 18,
+                taken: 73_728,
             }],
             attributes: !file_id,
             list,
@@ -429,7 +468,7 @@ mod tests {
     }
 
     fn base() -> Piece {
-        piece(BASE, None, Some(List::Here(listed())))
+        piece(BASE, None, Some(List::Here(listed().into())))
     }
 
     fn extension() -> Piece {

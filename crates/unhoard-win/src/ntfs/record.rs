@@ -287,6 +287,11 @@ pub(super) struct StreamPart {
     /// Bytes of the whole attribute with its holes, if this part starts it and
     /// they are worth believing.
     pub allocated: Option<u64>,
+    /// How many of the clusters are on the volume.
+    pub mapped: u64,
+    /// Bytes that the whole attribute says it takes, without its holes, if this
+    /// part starts it.
+    pub taken: u64,
 }
 
 /// Which attributes a record holds: a sum over their types, names and first
@@ -348,23 +353,32 @@ pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<(Vec<StreamPart>, 
             start: 0,
             end: 0,
             allocated: Some(0),
+            mapped: 0,
+            taken: 0,
         };
         if attribute[8] != 0 {
             let mut runs = Runs::new(parts.body);
+            let mut mapped = 0;
             for run in &mut runs {
-                run?;
+                let run = run?;
+                if run.lcn.is_some() {
+                    mapped += run.clusters;
+                }
             }
             part.start = u64_at(attribute, 0x10)?;
             part.end = part
                 .start
                 .checked_add(runs.covered.unsigned_abs())
                 .ok_or(RecordError::BadAttribute)?;
-            let believed = part.start == 0 && !is_bad_clusters(owner, kind, parts.name);
-            part.allocated = if believed {
-                Some(size_at(attribute, 0x28)?)
-            } else {
-                None
-            };
+            let bad_clusters = is_bad_clusters(owner, kind, parts.name);
+            part.allocated = None;
+            if !bad_clusters {
+                part.mapped = mapped;
+                if part.start == 0 {
+                    part.allocated = Some(size_at(attribute, 0x28)?);
+                    part.taken = size_taken(attribute)?;
+                }
+            }
         }
         if kind != ATTRIBUTE_LIST {
             sum = sum.wrapping_add(part_hash(part.stream, part.start));
@@ -374,6 +388,14 @@ pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<(Vec<StreamPart>, 
         }
     }
     Ok((found, sum))
+}
+
+/// What an attribute says it takes, from the record where it starts. Compressed
+/// and sparse ones take less than their allocated size: a further field holds
+/// what they do take.
+fn size_taken(attribute: &[u8]) -> Result<u64, RecordError> {
+    let extended = u16_at(attribute, 0x0C)? & (COMPRESSION_MASK | SPARSE) != 0;
+    size_at(attribute, if extended { 0x40 } else { 0x28 })
 }
 
 /// The number of the file that record `number` describes, itself or through
@@ -651,7 +673,7 @@ impl Parser {
             self.has_attribute_list = true;
         }
         if attribute[8] != 0 {
-            return self.non_resident(kind, flags, attribute, parts);
+            return self.non_resident(kind, attribute, parts);
         }
 
         let value = parts.body;
@@ -677,7 +699,6 @@ impl Parser {
     fn non_resident(
         &mut self,
         kind: u32,
-        flags: u16,
         attribute: &[u8],
         parts: Parts<'_>,
     ) -> Result<(), RecordError> {
@@ -695,10 +716,7 @@ impl Parser {
         if u64_at(attribute, 0x10)? != 0 {
             return Ok(());
         }
-        // Compressed and sparse attributes take less than their allocated size:
-        // a further field holds what they do take.
-        let extended = flags & (COMPRESSION_MASK | SPARSE) != 0;
-        let allocated = size_at(attribute, if extended { 0x40 } else { 0x28 })?;
+        let allocated = size_taken(attribute)?;
         let real = size_at(attribute, 0x30)?;
         match kind {
             DATA if parts.name.is_empty() => self.record.logical = real,

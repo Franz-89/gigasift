@@ -921,9 +921,9 @@ fn lists_outside_the_records_are_not_read_without_end() {
     });
     let outcome = volume.scan();
 
-    // 256 MiB of them.
+    // 64 MiB of them, as the table is small.
     let reads = reads.load(Ordering::Relaxed);
-    assert!(reads <= 1024, "{reads} reads");
+    assert!(reads <= 256, "{reads} reads");
     let files = placed(&outcome.tree);
     assert_eq!(files.len() as u64, FILES + 1);
     assert_eq!(files["healthy"], (5, 0));
@@ -982,10 +982,10 @@ fn a_spread_file_larger_than_its_clusters_is_kept_by_its_base_alone() {
     let [_, inflated] = inflated();
     let healthy = NonResident::with_holes(SPARSE, 32, 2, 100_000);
     let both_large = NonResident::plain(TOTAL_CLUSTERS, 100_000);
-    // Of the two clusters in the base and the ones in the extension.
+    // The base has two clusters of its stream, whatever the extension has of another.
     for (case, data, extra, clusters, unreadable) in [
         ("healthy", healthy.clone(), healthy.clone(), 4, 0),
-        ("the base", inflated.clone(), healthy.clone(), 4, 1),
+        ("the base", inflated.clone(), healthy.clone(), 2, 1),
         ("the extension", healthy, inflated, 2, 1),
         // Each fits the volume, but not with the other.
         ("both", both_large.clone(), both_large, TOTAL_CLUSTERS, 1),
@@ -1005,8 +1005,14 @@ fn a_spread_file_larger_than_its_clusters_is_kept_by_its_base_alone() {
 }
 
 #[test]
-fn a_stray_extension_takes_no_more_than_the_clusters_of_its_file() {
+fn a_stream_of_a_stray_extension_takes_no_more_than_its_clusters() {
     let [_, inflated] = inflated();
+    let more = NonResident {
+        start_vcn: 32,
+        last_vcn: 35,
+        runs: encode_runs(&[(Some(3_000), 4)]),
+        ..NonResident::default()
+    };
     let mut volume = TestVolume::new();
     let part = |name: &str, data| {
         let extension = RecordBuilder::new().base(reference(100, 1));
@@ -1014,9 +1020,17 @@ fn a_stray_extension_takes_no_more_than_the_clusters_of_its_file() {
     };
     volume.put(30, part("a", inflated));
     volume.put(31, part("b", NonResident::plain(3, 10_000)));
+    // Where the first stream goes on.
+    volume.put(32, part("a", more));
     let outcome = volume.scan();
-    assert_eq!(orphaned(&outcome.tree), (5 * CLUSTER, 2));
-    assert_eq!(outcome.unreadable, 2);
+    let tree = &outcome.tree;
+    let taken = [30, 31, 32].map(|number| {
+        let nodes = tree.nodes_of(reference(number, 1));
+        assert_eq!(nodes.len(), 1, "{number}");
+        tree.own(nodes[0]).allocated / CLUSTER
+    });
+    assert_eq!(taken, [2 + 4, 3, 0]);
+    assert_eq!(outcome.unreadable, 3);
 }
 
 #[test]
@@ -1037,6 +1051,35 @@ fn the_bitmap_decides_whether_a_record_counts() {
     assert_eq!(placed(&outcome.tree), BTreeMap::from(files));
     assert_eq!(orphaned(&outcome.tree), (0, 0));
     assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn the_bitmap_decides_about_records_that_are_read_again_too() {
+    let extension = |base: u64| {
+        let data = NonResident::plain(3, 10_000);
+        let extension = RecordBuilder::new().base(reference(base, 1));
+        extension.non_resident(DATA, "", data)
+    };
+    let mut volume = TestVolume::new();
+    // An extension in use whose file is not.
+    volume.write(101, &named(root(), "file 101").build());
+    volume.put(103, extension(101));
+    // A file in use whose list names a record that is not.
+    let own = reference(110, 1);
+    let list = [
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+        list_entry(DATA, 0, reference(111, 1)),
+    ]
+    .concat();
+    let base = named(root(), "file 110").resident(ATTRIBUTE_LIST, "", &list);
+    volume.put(110, base);
+    volume.write(111, &extension(110).build());
+    let outcome = volume.scan();
+    let files = expected([("file 110", (0, 0))]);
+    assert_eq!(placed(&outcome.tree), files);
+    assert_eq!(orphaned(&outcome.tree), (3 * CLUSTER, 1));
+    assert_eq!(outcome.unreadable, 2);
 }
 
 /// Every record from 64 to 127 is a file named after its number, with one byte.

@@ -43,7 +43,8 @@ use windows_sys::Win32::System::Threading::CreateEventW;
 use super::collect::{Batch, Collector, Failures};
 use super::journal::Cursor;
 use super::layout::{
-    BlockSource, Geometry, MftLayout, ReadPlan, Space, check, load_layout, plan_reads_with_gap,
+    BlockSource, Geometry, MftLayout, ReadPlan, Space, check, is_in_use, load_layout,
+    plan_reads_with_gap,
 };
 use super::record::parse_record;
 use crate::volume::{QuietErrors, is_substituted, volume_name};
@@ -907,13 +908,6 @@ impl Stop {
     fn cause(&self) -> MutexGuard<'_, Option<ScanError>> {
         self.cause.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// A record beyond the bitmap counts as in use.
-fn is_in_use(bitmap: &[u8], number: u64) -> bool {
-    bitmap
-        .get((number / 8) as usize)
-        .is_none_or(|bits| bits >> (number % 8) & 1 != 0)
 }
 
 #[cfg(test)]
