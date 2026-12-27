@@ -25,6 +25,7 @@ pub struct Stamp { pub size: u64, pub modified: i64, pub changed: i64 } // syste
 pub struct Options<'a> {
     pub within: Option<NodeId>,       // whole tree if None
     pub excluded: &'a [NodeId],       // with everything below
+    pub unreadable: &'a [NodeId],     // folders the scan could not list completely
     pub transient: &'a [NodeId],      // Download, Desktop, temporary folders: worse place for the copy to keep
     pub min_size: u64,                // 1 MiB by default
     pub readers: NonZeroUsize,        // 1 on hard disks
@@ -57,22 +58,22 @@ pub fn verify(tree, source, group, keep: NodeId, doomed: &[NodeId], progress) ->
 
 ### Task 1.2: lettura e impronte
 
-- [ ] Inizio e fine, poi contenuto completo; file piccoli letti una sola volta
-- [ ] Differenza solo nel mezzo riconosciuta
-- [ ] Letture parallele con `readers`; con un lettore, un file alla volta in ordine di identificativo
-- [ ] File modificato durante la lettura o diverso dalla scansione: scartato e segnalato
-- [ ] Errore di lettura: segnalato, gli altri proseguono
-- [ ] Impronte note riutilizzate senza rileggere il contenuto; ignorate se il file è cambiato
-- [ ] Annullamento rapido, con le impronte già calcolate restituite
+- [x] Inizio e fine, poi contenuto completo; file piccoli letti una sola volta
+- [x] Differenza solo nel mezzo riconosciuta
+- [x] Letture parallele con `readers`; con un lettore, un file alla volta in ordine di identificativo
+- [x] File modificato durante la lettura o diverso dalla scansione: scartato e segnalato
+- [x] Errore di lettura: segnalato, gli altri proseguono
+- [x] Impronte note riutilizzate senza rileggere il contenuto; ignorate se il file è cambiato
+- [x] Annullamento rapido, con le impronte già calcolate restituite
 
 ## Fase 2: gruppi
 
 ### Task 2.1: cartelle identiche e copia da tenere
 
-- [ ] Cartelle con stessa struttura e contenuto in un solo gruppo; una differenza in un file piccolo le separa
-- [ ] Solo il gruppo più esterno, contato una volta, anche con una terza copia della cartella interna altrove
-- [ ] Recuperabile sullo spazio allocato
-- [ ] Copia da tenere e motivo per ogni criterio
+- [x] Cartelle con stessa struttura e contenuto in un solo gruppo; una differenza in un file piccolo le separa
+- [x] Solo il gruppo più esterno, contato una volta, anche con una terza copia della cartella interna altrove
+- [x] Recuperabile sullo spazio allocato
+- [x] Copia da tenere e motivo per ogni criterio
 
 ### Task 2.2: verifica prima di eliminare e consegna
 

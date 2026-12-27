@@ -11,7 +11,13 @@ version = "0.1.0"
 [workspace.dependencies]
 crc32fast = "1"
 unhoard-core = { path = "crates/unhoard-core" }
+# `pure` avoids a C compiler.
+blake3 = { version = "1.8", features = ["pure"] }
+# The backend `zip` uses, to measure what it will write.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+tempfile = "3.27"
 windows-sys = "0.101"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

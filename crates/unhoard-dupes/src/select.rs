@@ -8,15 +8,15 @@ use unhoard_core::tree::{NodeId, Tree};
 use crate::Options;
 use crate::bits::Bits;
 
-/// An entry with any of these is left out, with everything below it.
-const LEFT_OUT: u16 = Flags::LINK.0
-    | Flags::CLOUD.0
-    | Flags::SYSTEM.0
-    | Flags::HIDDEN.0
-    | Flags::EXTRA_NAME.0
-    | Flags::SYNTHETIC.0;
+/// An entry with any of these is left out, with everything below it. A cloud
+/// file is left out too, but not a cloud folder: every folder of a synced drive
+/// can be marked so while its files are on the disk.
+const LEFT_OUT: u16 =
+    Flags::LINK.0 | Flags::SYSTEM.0 | Flags::HIDDEN.0 | Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0;
 
 pub(crate) struct Selection {
+    /// Where the walk began, if anywhere.
+    top: Option<NodeId>,
     eligible: Bits,
     /// Folders with something left out at any depth.
     partial: Bits,
@@ -26,6 +26,7 @@ pub(crate) struct Selection {
 impl Selection {
     pub(crate) fn new(tree: &Tree, options: &Options<'_>) -> Self {
         let mut selection = Self {
+            top: None,
             eligible: Bits::new(tree.len()),
             partial: Bits::new(tree.len()),
             same_size: Vec::new(),
@@ -36,7 +37,13 @@ impl Selection {
         }
         let start = options.within.unwrap_or(tree.root());
         if (start.0 as usize) < tree.len() && is_reachable(tree, &excluded, start) {
+            selection.top = Some(start);
             selection.walk(tree, &excluded, start, options.min_size.max(1));
+            for &folder in options.unreadable {
+                if (folder.0 as usize) < tree.len() {
+                    selection.mark_partial(tree, folder);
+                }
+            }
             selection.same_size = shared_sizes(std::mem::take(&mut selection.same_size));
         }
         selection
@@ -50,6 +57,19 @@ impl Selection {
     /// Whether something below an eligible folder does not take part.
     pub(crate) fn holds_ineligible(&self, id: NodeId) -> bool {
         self.partial.contains(id)
+    }
+
+    /// The eligible folders, each before those it holds.
+    pub(crate) fn folders(&self, tree: &Tree) -> Vec<NodeId> {
+        let is_one =
+            |id: &NodeId| self.is_eligible(*id) && tree.flags(*id).contains(Flags::DIRECTORY);
+        let mut folders: Vec<NodeId> = self.top.into_iter().filter(is_one).collect();
+        let mut next = 0;
+        while let Some(&folder) = folders.get(next) {
+            folders.extend(tree.children(folder).filter(is_one));
+            next += 1;
+        }
+        folders
     }
 
     /// Size and node of the files large enough that share their size with
@@ -68,6 +88,10 @@ impl Selection {
                     self.same_size.push((size, id));
                 }
                 continue;
+            }
+            // Some of its content may be elsewhere.
+            if tree.flags(id).contains(Flags::CLOUD) {
+                self.mark_partial(tree, id);
             }
             for child in tree.children(id) {
                 if admits(tree, excluded, child) {
@@ -91,7 +115,9 @@ impl Selection {
 
 /// The root's flags do not count: a Windows volume root is hidden and system.
 fn admits(tree: &Tree, excluded: &Bits, id: NodeId) -> bool {
-    !excluded.contains(id) && (id == tree.root() || tree.flags(id).0 & LEFT_OUT == 0)
+    let flags = tree.flags(id);
+    let cloud_file = flags.contains(Flags::CLOUD) && !flags.contains(Flags::DIRECTORY);
+    !excluded.contains(id) && (id == tree.root() || (flags.0 & LEFT_OUT == 0 && !cloud_file))
 }
 
 fn is_reachable(tree: &Tree, excluded: &Bits, id: NodeId) -> bool {
@@ -110,66 +136,10 @@ fn shared_sizes(mut files: Vec<(u64, NodeId)>) -> Vec<(u64, NodeId)> {
 
 #[cfg(test)]
 mod tests {
-    use unhoard_core::record::{Link, Record};
-    use unhoard_core::tree::TreeBuilder;
+    use unhoard_core::record::Record;
 
     use super::*;
-
-    const ROOT_FILE_ID: u64 = 1;
-    const BIG: u64 = 2 << 20;
-
-    /// Builds trees whose node ids follow the order of the additions.
-    struct Fixture {
-        builder: TreeBuilder,
-        added: u32,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            Self {
-                builder: TreeBuilder::new(ROOT_FILE_ID, b"root"),
-                added: 0,
-            }
-        }
-
-        fn add(&mut self, parent: NodeId, file_id: u64, size: u64, flags: Flags) -> NodeId {
-            let parent_id = match parent.0 {
-                0 => ROOT_FILE_ID,
-                n => u64::from(n) + 100,
-            };
-            self.builder.add(&Record {
-                file_id,
-                links: &[Link {
-                    parent_id,
-                    name: b"n",
-                }],
-                logical: size,
-                allocated: size,
-                modified: 0,
-                flags,
-            });
-            self.added += 1;
-            NodeId(self.added)
-        }
-
-        fn next_file_id(&self) -> u64 {
-            u64::from(self.added) + 101
-        }
-
-        fn file(&mut self, parent: NodeId, size: u64, flags: Flags) -> NodeId {
-            self.add(parent, self.next_file_id(), size, flags)
-        }
-
-        fn dir(&mut self, parent: NodeId, flags: Flags) -> NodeId {
-            self.add(parent, self.next_file_id(), 0, flags | Flags::DIRECTORY)
-        }
-
-        fn finish(self) -> Tree {
-            self.builder.finish()
-        }
-    }
-
-    const TOP: NodeId = NodeId(0);
+    use crate::testing::{BIG, Fixture, ROOT_FILE_ID, TOP};
 
     fn found(tree: &Tree, options: &Options<'_>) -> Vec<NodeId> {
         let selection = Selection::new(tree, options);
@@ -245,7 +215,7 @@ mod tests {
 
     #[test]
     fn flagged_folders_are_left_out_with_everything_below() {
-        for flags in [Flags::HIDDEN, Flags::SYSTEM, Flags::CLOUD, Flags::LINK] {
+        for flags in [Flags::HIDDEN, Flags::SYSTEM, Flags::LINK] {
             let mut fixture = Fixture::new();
             let dir = fixture.dir(TOP, flags);
             let deeper = fixture.dir(dir, Flags::default());
@@ -254,8 +224,50 @@ mod tests {
             let tree = fixture.finish();
             assert!(all(&tree).is_empty(), "{flags:?}");
             let selection = Selection::new(&tree, &Options::default());
+            // What a link holds is moved away by the tree, so look at the folder too.
+            assert!(!selection.is_eligible(dir), "{flags:?}");
             assert!(!selection.is_eligible(deeper) && !selection.is_eligible(below));
         }
+    }
+
+    #[test]
+    fn a_cloud_folder_is_searched_but_never_counts_as_complete() {
+        let mut fixture = Fixture::new();
+        let outer = fixture.dir(TOP, Flags::default());
+        let synced = fixture.dir(outer, Flags::CLOUD);
+        let deeper = fixture.dir(synced, Flags::default());
+        let local = [(); 2].map(|()| fixture.file(deeper, BIG, Flags::default()));
+        let placeholder = fixture.file(synced, BIG, Flags::CLOUD);
+        let tree = fixture.finish();
+        assert_eq!(all(&tree), local);
+        let selection = Selection::new(&tree, &Options::default());
+        assert!(selection.is_eligible(synced) && !selection.is_eligible(placeholder));
+        for dir in [tree.root(), outer, synced] {
+            assert!(selection.holds_ineligible(dir));
+        }
+        assert!(!selection.holds_ineligible(deeper));
+        let within = Options {
+            within: Some(deeper),
+            ..Options::default()
+        };
+        assert_eq!(found(&tree, &within), local);
+    }
+
+    #[test]
+    fn a_cloud_root_is_searched_but_never_counts_as_complete() {
+        let mut fixture = Fixture::new();
+        fixture.builder.add(&Record {
+            file_id: ROOT_FILE_ID,
+            links: &[],
+            logical: 0,
+            allocated: 0,
+            modified: 0,
+            flags: Flags::DIRECTORY | Flags::CLOUD,
+        });
+        let kept = [(); 2].map(|()| fixture.file(TOP, BIG, Flags::default()));
+        let tree = fixture.finish();
+        assert_eq!(all(&tree), kept);
+        assert!(Selection::new(&tree, &Options::default()).holds_ineligible(tree.root()));
     }
 
     #[test]
@@ -352,7 +364,7 @@ mod tests {
 
     #[test]
     fn within_something_left_out_finds_nothing() {
-        for flags in [Flags::HIDDEN, Flags::SYSTEM, Flags::CLOUD, Flags::default()] {
+        for flags in [Flags::HIDDEN, Flags::SYSTEM, Flags::default()] {
             let mut fixture = Fixture::new();
             let outer = fixture.dir(TOP, flags);
             let inner = fixture.dir(outer, Flags::default());
