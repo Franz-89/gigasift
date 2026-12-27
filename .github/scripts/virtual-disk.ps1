@@ -19,7 +19,7 @@ if (-not $env:RUNNER_TEMP -or -not (Test-Path -LiteralPath $env:RUNNER_TEMP)) {
 cargo test -p unhoard-win --test virtual_disk --no-run
 if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
 
-$image = Join-Path $env:RUNNER_TEMP "unhoard-$([guid]::NewGuid().ToString('N')).vhdx"
+$image = Join-Path $env:RUNNER_TEMP "unhoard-$([guid]::NewGuid().ToString('N')).vhd"
 $letter = 'TUVWXYZ'.ToCharArray() | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
 if (-not $letter) { throw 'no free drive letter' }
 
@@ -53,6 +53,11 @@ try {
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message
         return
     }
+
+    fltmc filters | Out-Host
+    fltmc instances -v "${letter}:" | Out-Host
+    fltmc attach wof "${letter}:" | Out-Host
+    cmd /c "icacls \\.\${letter}:" | Out-Host
 
     $env:UNHOARD_TEST_DRIVE = "${letter}:"
     $names = $Tests -split ','

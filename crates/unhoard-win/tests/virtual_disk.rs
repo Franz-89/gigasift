@@ -273,7 +273,8 @@ fn populate(root: &Path, cluster: u64) -> Made {
 
     let mut deep = base.join("deep");
     for level in 0..8 {
-        deep.push(format!("{level} {}", "long name ".repeat(5)));
+        // Windows drops a space at the end of a name.
+        deep.push(format!("{level}{}", " long name".repeat(5)));
     }
     fs::create_dir_all(&deep).unwrap();
     let deep = deep.join("at the bottom");
@@ -590,7 +591,8 @@ fn exfat_and_refs_use_walk() {
     }
     let mut deep = base.join("deep");
     for level in 0..8 {
-        deep.push(format!("{level} {}", "long name ".repeat(5)));
+        // Windows drops a space at the end of a name.
+        deep.push(format!("{level}{}", " long name".repeat(5)));
     }
     fs::create_dir_all(&deep).unwrap();
     add(deep.join("at the bottom"), 5_000);
@@ -725,6 +727,9 @@ fn standard_user_falls_back_to_walk() {
     );
 
     let restricted = StandardUser::new();
+    for path in [r"\\.\C:", r"\\.\PhysicalDrive0"] {
+        println!("{path}: {:?}", File::open(path).map(drop));
+    }
     let device = format!(r"\\.\{}", &root.to_str().unwrap()[..2]);
     let refused = File::open(device).map(drop).map_err(|error| error.kind());
     let outcome = NtfsScanner::new(&volume).scan(&Progress::default());
