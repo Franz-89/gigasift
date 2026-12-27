@@ -427,6 +427,35 @@ fn cancel_before_the_start_reads_nothing() {
 }
 
 #[test]
+fn reading_alone_asks_the_disk_for_what_a_scan_does() {
+    // What is asked of the disk, and the bytes counted, by a scan and by the reads alone.
+    let asked = |read_only: bool| {
+        let mut volume = populated();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&reads);
+        volume.disk.hook = Box::new(move |offset| {
+            seen.lock().unwrap().push(offset);
+            Ok(())
+        });
+        let (scanner, _) = volume.scanner(None);
+        let progress = Progress::default();
+        if read_only {
+            scanner.read_only(&progress).unwrap();
+            assert_eq!(progress.items(), 0, "nothing is made of what was read");
+        } else {
+            scanner.scan(&progress).unwrap();
+            assert!(progress.items() > 0);
+        }
+        let mut reads = reads.lock().unwrap().clone();
+        reads.sort_unstable();
+        (reads, progress.bytes_done(), progress.bytes_total())
+    };
+    let scan = asked(false);
+    assert!(scan.1 > 0);
+    assert_eq!(asked(true), scan);
+}
+
+#[test]
 fn a_table_that_cannot_be_trusted_falls_back_to_the_folders() {
     let broken: [fn(&mut TestVolume); 3] = [
         // A size no volume has.

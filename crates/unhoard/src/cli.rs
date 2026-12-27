@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{FullScanReason, Method, Progress, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_win::scanner::{Target, method_for};
+use unhoard_win::scanner::{NtfsScanner, Target, method_for};
 use unhoard_win::store::{Opened, Store, open_unsaved};
 use unhoard_win::volume::{
     DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, plain_root, survey_volumes,
@@ -40,8 +40,12 @@ const DEFAULT_TOP: usize = 10;
 enum Command {
     Help,
     Version,
-    Volumes { json: bool },
+    Volumes {
+        json: bool,
+    },
     Scan(ScanArgs),
+    /// Not in the help: part of the benchmarks.
+    BenchRead(PathBuf),
 }
 
 struct ScanArgs {
@@ -50,11 +54,16 @@ struct ScanArgs {
     top: usize,
     full: bool,
     no_save: bool,
+    /// Not in the help. The saved scan goes in this folder instead of the user's, and is
+    /// written before the result so that the result can say how long it took.
+    bench_store: Option<PathBuf>,
 }
 
 enum Failure {
     Output(io::Error),
     Scan(PathBuf, ScanError),
+    /// What the command was asked cannot be done here.
+    Usage(&'static str),
 }
 
 impl From<io::Error> for Failure {
@@ -82,6 +91,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             let _ = writeln!(io::stderr(), "unhoard: cannot write the output: {error}");
             ExitCode::FAILURE
         }
+        Err(Failure::Usage(complaint)) => {
+            let _ = writeln!(io::stderr(), "unhoard: {complaint}");
+            ExitCode::from(2)
+        }
         Err(Failure::Scan(target, error)) => {
             let target = printable(&target.to_string_lossy());
             let _ = writeln!(io::stderr(), "unhoard: cannot scan {target}: {error}");
@@ -97,6 +110,12 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut command = match first.to_str() {
         Some("volumes") => Command::Volumes { json: false },
         Some("scan") => return parse_scan(args),
+        Some("bench-read") => {
+            return match (args.next(), args.next()) {
+                (Some(drive), None) => Ok(Command::BenchRead(drive.into())),
+                _ => Err("bench-read takes one drive".to_string()),
+            };
+        }
         Some("-h" | "--help") => Command::Help,
         Some("-V" | "--version") => Command::Version,
         _ => return Err(format!("unknown command '{}'", first.display())),
@@ -120,6 +139,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
 fn parse_scan(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut target = None;
     let (mut json, mut full, mut no_save, mut top) = (false, false, false, DEFAULT_TOP);
+    let mut bench_store = None;
     let mut first = true;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -133,6 +153,9 @@ fn parse_scan(mut args: impl Iterator<Item = OsString>) -> Result<Command, Strin
             Some("--json") => json = true,
             Some("--full") => full = true,
             Some("--no-save") => no_save = true,
+            Some("--bench-store") => {
+                bench_store = Some(args.next().ok_or("--bench-store needs a folder")?.into());
+            }
             Some("--top") => {
                 top = args
                     .next()
@@ -153,6 +176,7 @@ fn parse_scan(mut args: impl Iterator<Item = OsString>) -> Result<Command, Strin
         top,
         full,
         no_save,
+        bench_store,
     }))
 }
 
@@ -171,7 +195,42 @@ fn execute(command: Command, out: &mut impl Write) -> Result<(), Failure> {
             }
         }
         Command::Scan(args) => scan(&args, out)?,
+        Command::BenchRead(drive) => bench_read(&drive, out)?,
     }
+    Ok(())
+}
+
+/// Times the reads of a full scan of a volume.
+fn bench_read(drive: &Path, out: &mut impl Write) -> Result<(), Failure> {
+    let fail = |error| Failure::Scan(drive.to_path_buf(), error);
+    let volume = volume_of(drive).map_err(fail)?;
+    let root = absolute(drive).map_err(|error| fail(error.into()))?;
+    let indexed = method_for(&Target::Volume(volume.clone()), true) == Method::FileIndex;
+    // `C:` alone is the drive, though as a path it is the current folder on it.
+    let whole = same_folder(&root, &volume.root)
+        || drive
+            .as_os_str()
+            .eq_ignore_ascii_case(volume.root.trim_end_matches('\\'));
+    if !whole || !indexed {
+        return Err(Failure::Usage(
+            "bench-read needs the root of an NTFS volume",
+        ));
+    }
+    if !is_elevated() {
+        return Err(Failure::Usage("bench-read needs administrator rights"));
+    }
+    let progress = Progress::default();
+    let started = Instant::now();
+    NtfsScanner::new(&volume)
+        .read_only(&progress)
+        .map_err(fail)?;
+    let value = json!({
+        "read_seconds": started.elapsed().as_secs_f64(),
+        "bytes": progress.bytes_done(),
+        "peak_memory": peak_memory(),
+    });
+    serde_json::to_writer_pretty(&mut *out, &value).map_err(io::Error::from)?;
+    writeln!(out)?;
     Ok(())
 }
 
@@ -203,7 +262,10 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
         let _ = writeln!(io::stderr(), "Not elevated: using the slower folder scan");
     }
 
-    let store = Store::for_user();
+    let store = match &args.bench_store {
+        Some(dir) => Some(Store { dir: dir.clone() }),
+        None => Store::for_user(),
+    };
     // Told before the long way begins, not after it.
     let on_fallback = |reason: &ScanError| {
         let _ = writeln!(
@@ -239,6 +301,10 @@ fn show_and_save(
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> io::Result<()> {
+    let save_first = report.args.bench_store.is_some();
+    if save_first {
+        save(report, store, warnings);
+    }
     let shown = if report.args.json {
         write_report_json(report, out)
     } else {
@@ -246,27 +312,34 @@ fn show_and_save(
     }
     .and_then(|()| out.flush());
     // Also for a reader that has stopped listening: the next scan gains all the same.
-    if !report.args.no_save {
-        let complaint = match store {
-            Some(store) => {
-                report.opened.save(store);
-                report.opened.save_error.as_ref().map(ToString::to_string)
-            }
-            None => report
-                .opened
-                .save_due
-                .then(|| "LOCALAPPDATA does not name a folder".to_string()),
-        };
-        if let Some(complaint) = complaint {
-            let complaint = printable(&complaint);
-            // The result is out; a warning that cannot be written changes nothing.
-            let _ = writeln!(
-                warnings,
-                "unhoard: warning: the scan was not saved: {complaint}"
-            );
-        }
+    if !save_first {
+        save(report, store, warnings);
     }
     shown
+}
+
+fn save(report: &mut Report<'_>, store: Option<&Store>, warnings: &mut impl Write) {
+    if report.args.no_save {
+        return;
+    }
+    let complaint = match store {
+        Some(store) => {
+            report.opened.save(store);
+            report.opened.save_error.as_ref().map(ToString::to_string)
+        }
+        None => report
+            .opened
+            .save_due
+            .then(|| "LOCALAPPDATA does not name a folder".to_string()),
+    };
+    if let Some(complaint) = complaint {
+        let complaint = printable(&complaint);
+        // A warning that cannot be written changes nothing.
+        let _ = writeln!(
+            warnings,
+            "unhoard: warning: the scan was not saved: {complaint}"
+        );
+    }
 }
 
 /// Whether `path` is the folder `root`, a root as the list of volumes spells it.
@@ -327,7 +400,7 @@ fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         .into_iter()
         .map(|id| json!({ "path": full_path(tree, id), "allocated": tree.totals(id).allocated }))
         .collect();
-    let value = json!({
+    let mut value = json!({
         "method": match report.opened.outcome.method {
             Method::FileIndex => "file_index",
             Method::Walk => "walk",
@@ -342,15 +415,20 @@ fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         "volume_used": report.volume_used,
         "unattributed": report.volume_used.map(|used| used.saturating_sub(totals.allocated)),
         "unreadable": report.opened.outcome.unreadable,
+        "entries": tree.len(),
+        "tree_bytes": tree.heap_bytes(),
         "peak_memory": peak_memory(),
         "top": top,
-        // The save comes after this is written.
+        // The save usually comes after this is written.
         "stage_seconds": {
             "load": report.opened.seconds.load,
             "refresh": report.opened.seconds.refresh,
             "scan": report.opened.seconds.scan,
         },
     });
+    if report.args.bench_store.is_some() {
+        value["stage_seconds"]["save"] = json!(report.opened.seconds.save);
+    }
     serde_json::to_writer_pretty(&mut *out, &value)?;
     writeln!(out)
 }
@@ -580,6 +658,7 @@ mod tests {
             top: 1,
             full: false,
             no_save,
+            bench_store: None,
         };
         let mut report = Report {
             opened: opened(None),
@@ -629,6 +708,41 @@ mod tests {
                 assert!(text.contains("Largest folders") || text.contains("Method"));
             }
         }
+    }
+
+    #[test]
+    fn a_benchmark_saves_first_so_that_the_time_is_in_the_result() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let store = Store {
+            dir: folder.path().join("Unhoard").join("scans"),
+        };
+        let args = ScanArgs {
+            target: PathBuf::from("T:"),
+            json: true,
+            top: 0,
+            full: false,
+            no_save: false,
+            bench_store: Some(store.dir.clone()),
+        };
+        let mut report = Report {
+            opened: opened(None),
+            args: &args,
+            volume_used: None,
+            scan_seconds: 0.75,
+            started: Instant::now(),
+        };
+        let file = store.dir.join("0000000000000001.unhd");
+        let mut out = Watched {
+            text: Vec::new(),
+            file: &file,
+            saved_at_flush: None,
+        };
+
+        show_and_save(&mut report, Some(&store), &mut out, &mut Vec::new()).unwrap();
+
+        assert_eq!(out.saved_at_flush, Some(true));
+        let written: Value = serde_json::from_slice(&out.text).unwrap();
+        assert!(written["stage_seconds"]["save"].as_f64().unwrap() >= 0.0);
     }
 
     #[test]
