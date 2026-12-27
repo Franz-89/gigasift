@@ -1,7 +1,8 @@
 # Archivi zip: piano di implementazione
 
 - **Obiettivo:** stimare quanto si risparmia comprimendo una cartella, creare un `.zip` accanto e verificarlo per intero prima di dargli il nome finale. Gli originali non vengono mai modificati né eliminati.
-- **Autorità:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezione 8 "Zip" e "Protezioni"; [incarico](../handoff/second-agent.md), parte B.
+- **Autorità:** [documento di progetto](../../superpowers/specs/2026-12-27-unhoard-design.md), sezione 8 "Zip" e "Protezioni"; [incarico](../../handoff/second-agent.md), parte B.
+- **Stima parziale:** `estimate_without` stima una cartella senza le sottocartelle da eliminare prima; l'elenco parziale non è raggiungibile, così `create` archivia sempre tutto.
 - **Dipendenze:** `unhoard-core` (per `Progress`), `zip` con il solo deflate in Rust, `crc32fast`; `tempfile` nei test.
 
 ## Regole comuni
@@ -19,6 +20,8 @@ pub trait Platform: Sync {
     fn free_space(&self, folder: &Path) -> io::Result<u64>;
     /// Seconds to add to UTC to get the local time at that moment: zip dates are local.
     fn utc_offset(&self, unix_seconds: i64) -> i32;
+    /// One atomic call that fails if `to` exists.
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()>;
 }
 pub struct Facts { pub names: u64, pub link: bool, pub encrypted: bool, pub cloud: bool, pub extra_streams: bool, pub changed: i64 }
 
@@ -37,7 +40,7 @@ pub fn create(survey: &Survey, estimate: &Estimate, options: &Options, platform,
 - **Contenuto:** la cartella stessa è il primo livello dell'archivio, come fa Windows. Cartelle vuote e date di file e cartelle comprese.
 - **Nome:** `<cartella>.zip`; se esiste già, `Exists`: il nome alternativo lo sceglie chi chiama tramite `Options`.
 - **Nome provvisorio:** accanto alla cartella, creato solo se non esiste, con estensione diversa da `.zip`.
-- **Nome finale:** tramite collegamento fisico, che fallisce se il nome esiste; dove il file system non lo permette, si riserva prima il nome con un file vuoto nuovo.
+- **Nome finale:** con `Platform::rename_new`, un'unica chiamata di sistema che fallisce se il nome esiste. Chi chiama la fornisce, perché `std` non la offre.
 - **Rifiuti in più:** nomi che un altro programma estrarrebbe diversi (`\`, spazio o punto finale, due nomi uguali a meno di maiuscole), elementi che non sono file né cartelle, flussi alternativi segnalati da chi chiama.
 - **Spazio:** servono la dimensione prevista con un margine e una riserva, ricontrollata durante la scrittura, così il disco non si riempie mai del tutto.
 - **Date:** ora locale nel campo standard e UTC nel campo esteso; quelle fuori dal formato vengono portate al limite più vicino.
@@ -62,16 +65,16 @@ pub fn create(survey: &Survey, estimate: &Estimate, options: &Options, platform,
 
 ### Task 2.1: scrittura
 
-- [ ] Zip leggibile da altri programmi, con nomi Unicode, cartelle vuote e date
-- [ ] Controllo dello spazio prima e durante la scrittura
-- [ ] Disco pieno, file in uso, file cambiato, annullamento: provvisorio rimosso, originali intatti
+- [x] Zip leggibile da altri programmi, con nomi Unicode, cartelle vuote e date
+- [x] Controllo dello spazio prima e durante la scrittura
+- [x] Disco pieno, file in uso, file cambiato, annullamento: provvisorio rimosso, originali intatti
 
 ### Task 2.2: verifica, nome finale e consegna
 
-- [ ] Archivio alterato in un byte: rifiutato
-- [ ] File aggiunto, tolto o cambiato durante l'operazione: rifiutato
-- [ ] Nome finale già presente: mai sovrascritto, neppure se compare durante l'operazione
-- [ ] Percorsi oltre 260 caratteri
-- [ ] Singolo file oltre 4 GB e oltre 65.535 elementi, in un test avviato a mano
-- [ ] Test verdi su Windows (CI) e macOS (workflow a mano)
-- [ ] Piano spostato in `docs/plans/archivio/`
+- [x] Archivio alterato in un byte: rifiutato
+- [x] File aggiunto, tolto o cambiato durante l'operazione: rifiutato
+- [x] Nome finale già presente: mai sovrascritto, neppure se compare durante l'operazione
+- [x] Percorsi oltre 260 caratteri
+- [x] Singolo file oltre 4 GB e oltre 65.535 elementi, in un test avviato a mano
+- [x] Test verdi su Windows (CI) e macOS (workflow a mano)
+- [x] Piano spostato in `docs/plans/archivio/`
