@@ -1,6 +1,8 @@
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::{Flags, Link, Record};
-use unhoard_core::snapshot::{MAX_CURSOR_BYTES, SnapshotError, SnapshotMeta, load, save};
+use unhoard_core::snapshot::{
+    MAX_CURSOR_BYTES, SnapshotError, SnapshotMeta, load, load_sized, save,
+};
 use unhoard_core::tree::{NodeId, Own, Totals, Tree, TreeBuilder};
 
 const ROOT: u64 = 5;
@@ -449,16 +451,18 @@ fn renamed(node: usize, name: &[u8]) -> Vec<u8> {
 /// Loads an input that fails once `prefix` is used up: `Corrupt` means that the
 /// loader needed nothing more to refuse it.
 fn assert_refused_within(prefix: &[u8], what: &str) {
-    struct Then<'a>(&'a [u8]);
-    impl std::io::Read for Then<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            if self.0.is_empty() {
-                return Err(std::io::Error::other("read past the bad entry"));
-            }
-            std::io::Read::read(&mut self.0, buffer)
-        }
-    }
     assert_corrupt(load(&mut Then(prefix)), what);
+}
+
+struct Then<'a>(&'a [u8]);
+
+impl std::io::Read for Then<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.is_empty() {
+            return Err(std::io::Error::other("read past the bad entry"));
+        }
+        std::io::Read::read(&mut self.0, buffer)
+    }
 }
 
 /// A directory with two names and something in it.
@@ -833,4 +837,77 @@ fn an_orphans_name_of_the_wrong_length_is_refused_before_it_is_read() {
     let name_len = field(&bytes, saved_index(b"<orphans>"), 36);
     put(&mut forged, name_len, 1_000_000_000);
     assert_refused_within(&forged[..layout(&bytes).by_file_id], "orphans name length");
+}
+
+#[test]
+fn a_saved_scan_loads_with_its_length() {
+    // The second is the smallest there can be: one node without a name.
+    for tree in [sample(), TreeBuilder::new(ROOT, b"").finish()] {
+        let bytes = bytes_of(&tree, &meta());
+        let (loaded, _) = load_sized(&mut &bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(seen(&loaded), seen(&tree));
+    }
+}
+
+#[test]
+fn a_node_count_the_length_cannot_hold_is_refused_at_once() {
+    let mut bytes = bytes_of(&sample(), &meta());
+    let length = bytes.len() as u64;
+    let at = counts(&bytes);
+    // Every node takes its own bytes and four in the order by file id.
+    put(&mut bytes, at, (length / 46 + 1) as u32);
+    let header = &bytes[..layout(&bytes).nodes];
+    assert_corrupt(load_sized(&mut Then(header), length), "node count");
+}
+
+#[test]
+fn names_the_length_cannot_hold_are_refused_before_they_are_read() {
+    let mut bytes = bytes_of(&sample(), &meta());
+    let length = bytes.len() as u64;
+    let (names, _) = name_of(&bytes, 0);
+    let name_len = field(&bytes, 1, 36);
+    put(&mut bytes, name_len, u32::MAX - 1);
+    assert_corrupt(load_sized(&mut Then(&bytes[..names]), length), "names");
+}
+
+#[test]
+fn valid_crc_with_an_undefined_flag_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let at = field(&bytes, saved_index(b"deep.bin"), 40);
+    for bit in 8..16 {
+        assert_corrupt(patched(at, &(1u16 << bit).to_le_bytes()), "flag");
+    }
+}
+
+#[test]
+fn valid_crc_with_a_file_that_is_also_a_directory_is_corrupt() {
+    let bytes = bytes_of(&sample(), &meta());
+    let directory = Flags::HIDDEN | Flags::DIRECTORY;
+    let first = field(&bytes, saved_index(b"first"), 40);
+    assert_corrupt(patched(first, &directory.0.to_le_bytes()), "primary only");
+    let second = field(&bytes, saved_index(b"second\xff"), 40);
+    let extra = directory | Flags::EXTRA_NAME;
+    assert_corrupt(patched(second, &extra.0.to_le_bytes()), "extra only");
+}
+
+#[test]
+fn valid_crc_with_a_further_name_of_the_root_is_corrupt() {
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    let names: [(u64, &[u8]); 2] = [(ROOT, b"a"), (ROOT, b"b")];
+    add(&mut builder, 10, &names, 5, Flags::default());
+    let tree = builder.finish();
+    let extra = seen(&tree)
+        .iter()
+        .position(|node| node.flags.contains(Flags::EXTRA_NAME))
+        .unwrap();
+    let mut bytes = bytes_of(&tree, &meta());
+    let file_id = field(&bytes, extra, 0);
+    bytes[file_id..file_id + 8].copy_from_slice(&ROOT.to_le_bytes());
+    // The order by file id follows the change.
+    let order = layout(&bytes).by_file_id;
+    for (i, node) in [0, extra, 3 - extra].into_iter().enumerate() {
+        put(&mut bytes, order + 4 * i, node as u32);
+    }
+    seal(&mut bytes);
+    assert_corrupt(load_bytes(&bytes), "root id");
 }

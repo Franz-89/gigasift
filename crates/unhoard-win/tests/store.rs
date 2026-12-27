@@ -981,3 +981,153 @@ fn paths_over_260_characters_work() {
     let (tree, saved) = store.load(VOLUME_ID).map_err(|r| format!("{r:?}")).unwrap();
     assert_eq!((tree.len(), saved.volume_id), (2, VOLUME_ID));
 }
+
+/// A tree as a scan of NTFS may give it, with one more file of this name.
+fn tree_naming(root_file_id: u64, name: &str) -> Tree {
+    let mut builder = TreeBuilder::new(root_file_id, b"T:\\");
+    builder.add(&Record {
+        file_id: reference(24, 1),
+        links: &[Link {
+            parent_id: root_file_id,
+            name: name.as_bytes(),
+        }],
+        logical: 10,
+        allocated: 4096,
+        modified: 0,
+        flags: Flags::default(),
+    });
+    builder.finish()
+}
+
+fn reloaded(tree: &Tree) -> Result<usize, FullScanReason> {
+    let (_folder, store) = temporary();
+    store.save(tree, &meta(VOLUME_ID)).unwrap();
+    store.load(VOLUME_ID).map(|(tree, _)| tree.len())
+}
+
+#[test]
+fn a_name_ntfs_does_not_allow_makes_a_saved_scan_unusable() {
+    // The limit is in UTF-16 units, whatever their length in the file.
+    let longest = [
+        "a".repeat(255),
+        "\u{e9}".repeat(255),
+        "\u{4e00}".repeat(255),
+        format!("{}a", "\u{1f600}".repeat(127)),
+    ];
+    for name in &longest {
+        assert_eq!(reloaded(&tree_naming(root(), name)), Ok(2), "{name}");
+    }
+    let too_long = longest.map(|name| name + "a");
+    for name in too_long.iter().map(String::as_str).chain([r"a\b"]) {
+        assert_eq!(
+            reloaded(&tree_naming(root(), name)),
+            Err(FullScanReason::SnapshotUnusable),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_saved_scan_starts_at_the_root_folder_of_ntfs() {
+    assert_eq!(reloaded(&tree_naming(root(), "a")), Ok(2));
+    for record in [0, 6, 1 << 32] {
+        assert_eq!(
+            reloaded(&tree_naming(reference(record, 5), "a")),
+            Err(FullScanReason::SnapshotUnusable),
+            "record {record}"
+        );
+    }
+}
+
+/// The folder a volume is mounted on, of exactly `units` UTF-16 units.
+fn mounted_at(units: usize) -> String {
+    let path = r"C:\mounts\".to_string() + &"folder\\".repeat(units / 7);
+    path[..units].to_string()
+}
+
+fn reloaded_bytes(root_name: &[u8], name: &[u8]) -> Result<usize, FullScanReason> {
+    let mut builder = TreeBuilder::new(root(), root_name);
+    builder.add(&Record {
+        file_id: reference(24, 1),
+        links: &[Link {
+            parent_id: root(),
+            name,
+        }],
+        logical: 10,
+        allocated: 4096,
+        modified: 0,
+        flags: Flags::default(),
+    });
+    reloaded(&builder.finish())
+}
+
+/// Surrogates as WTF-8 has them when they stand alone.
+const HIGH: &[u8] = b"\xed\xa0\x80";
+const LOW: &[u8] = b"\xed\xb0\x80";
+
+#[test]
+fn a_lone_surrogate_is_one_unit_of_a_name() {
+    for name in [
+        HIGH.repeat(255),
+        LOW.repeat(255),
+        [LOW, HIGH].concat(),
+        [HIGH, b"a", LOW].concat(),
+        [&[b'a'; 254][..], HIGH].concat(),
+    ] {
+        assert_eq!(reloaded_bytes(b"T:\\", &name), Ok(2), "{name:x?}");
+    }
+    for name in [HIGH.repeat(256), [&[b'a'; 255][..], LOW].concat()] {
+        assert_eq!(
+            reloaded_bytes(b"T:\\", &name),
+            Err(FullScanReason::SnapshotUnusable),
+            "{name:x?}"
+        );
+    }
+}
+
+/// Bytes no name of NTFS turns into.
+fn not_wtf8() -> [Vec<u8>; 7] {
+    [
+        // Continuation bytes alone would count as no units at all.
+        vec![0x80],
+        vec![0x80; 100_000],
+        vec![0xff],
+        vec![b'a', 0xc3],
+        vec![0xc0, 0xaf],
+        vec![0xf4, 0x90, 0x80, 0x80],
+        // A pair is one character of four bytes.
+        [HIGH, LOW].concat(),
+    ]
+}
+
+#[test]
+fn a_name_that_is_not_wtf8_makes_a_saved_scan_unusable() {
+    for bytes in not_wtf8() {
+        let start = &bytes[..bytes.len().min(8)];
+        assert_eq!(
+            reloaded_bytes(b"T:\\", &bytes),
+            Err(FullScanReason::SnapshotUnusable),
+            "name {start:x?}"
+        );
+        assert_eq!(
+            reloaded_bytes(&bytes, b"a"),
+            Err(FullScanReason::SnapshotUnusable),
+            "root {start:x?}"
+        );
+    }
+}
+
+#[test]
+fn the_root_of_a_saved_scan_may_be_as_long_as_a_path() {
+    for root_name in [mounted_at(300), mounted_at(32_767)] {
+        assert_eq!(reloaded_bytes(root_name.as_bytes(), b"a"), Ok(2));
+    }
+    for root_name in [mounted_at(32_768), mounted_at(200_000)] {
+        assert_eq!(
+            reloaded_bytes(root_name.as_bytes(), b"a"),
+            Err(FullScanReason::SnapshotUnusable),
+            "{}",
+            root_name.len()
+        );
+    }
+}
