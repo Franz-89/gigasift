@@ -1,0 +1,687 @@
+use std::fs;
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::guard::Guard;
+use crate::plan::Plan;
+use crate::run::tests::{BIN, no_check, requests, small};
+use crate::run::{Outcome, Status, Stop, run};
+use crate::testing::Dice;
+use unhoard_core::scan::Progress;
+
+fn folder() -> (TempDir, PathBuf) {
+    let folder = tempfile::tempdir().unwrap();
+    let log = folder.path().join("log");
+    (folder, log)
+}
+
+fn open(log: &Path) -> Journal {
+    Journal::open(log, u64::MAX).unwrap()
+}
+
+fn intend_as(journal: &mut Journal, name: &[u8], action: Action) -> io::Result<Ticket> {
+    journal.intend(&Intent {
+        path: &[b"root", name],
+        action,
+        size: 7,
+    })
+}
+
+fn intend(journal: &mut Journal, name: &str) -> Ticket {
+    intend_as(journal, name.as_bytes(), Action::Recycle).unwrap()
+}
+
+/// A whole entry.
+fn entry(journal: &mut Journal, name: &str) {
+    let ticket = intend(journal, name);
+    journal.settle(ticket, &Ending::InBin).unwrap();
+}
+
+/// The last name of each entry, with `?` where the ending is not known.
+fn names(history: &History) -> Vec<String> {
+    let name = |logged: &Logged| {
+        let name = String::from_utf8_lossy(logged.path.last().unwrap()).into_owned();
+        match logged.ending {
+            Some(_) => name,
+            None => name + "?",
+        }
+    };
+    history.operations.iter().map(name).collect()
+}
+
+fn check(log: &Path, expected: &[&str], damaged: u64) {
+    let history = read(log).unwrap();
+    assert_eq!(names(&history), expected);
+    assert_eq!(history.damaged, damaged);
+}
+
+fn from_bytes(bytes: &[u8]) -> History {
+    history(bytes).unwrap()
+}
+
+/// Makes every further write of the journal fail, as a disk that went away.
+fn break_writing(journal: &mut Journal) {
+    journal.file = Some(File::open(&journal.path).unwrap());
+}
+
+#[test]
+fn a_log_that_does_not_exist_holds_nothing() {
+    let (folder, log) = folder();
+    check(&log, &[], 0);
+    check(&folder.path().join("no/log"), &[], 0);
+}
+
+#[test]
+fn entries_come_back_in_order_with_their_times_action_and_size() {
+    let (_folder, log) = folder();
+    let before = seconds(SystemTime::now());
+    let mut journal = open(&log);
+    entry(&mut journal, "a");
+    intend_as(&mut journal, b"b", Action::Zip { archive: 9 }).unwrap();
+    drop(journal);
+
+    let history = read(&log).unwrap();
+    assert_eq!(names(&history), ["a", "b?"]);
+    let [a, b] = &history.operations[..] else {
+        panic!("two entries");
+    };
+    assert!(a.started >= before && a.ended.unwrap() >= a.started);
+    assert_eq!((a.action, a.size, b.ended), (Action::Recycle, 7, None));
+    assert_eq!(b.action, Action::Zip { archive: 9 });
+    assert_eq!(a.path, [b"root".to_vec(), b"a".to_vec()]);
+}
+
+#[test]
+fn every_action_and_ending_comes_back() {
+    let (_folder, log) = folder();
+    let actions = [
+        Action::Recycle,
+        Action::Zip { archive: u64::MAX },
+        Action::DeleteForGood,
+        Action::DeleteFromBin,
+    ];
+    let text = "tab\there\nand % / :".to_owned();
+    let failures = [
+        Failure::Missing,
+        Failure::InUse,
+        Failure::Denied,
+        Failure::Other(text.clone()),
+    ];
+    let why = [
+        NoBin::Disabled,
+        NoBin::TooLarge,
+        NoBin::Full,
+        NoBin::PathTooLong,
+        NoBin::Unsupported,
+        NoBin::CloudOnly,
+        NoBin::Unknown,
+    ];
+    let mut endings = vec![
+        Ending::InBin,
+        Ending::Deleted,
+        Ending::Partial { left: 3 },
+        Ending::Skipped(Skip::Missing),
+        Ending::Skipped(Skip::Replaced),
+        Ending::Skipped(Skip::Changed),
+        Ending::Skipped(Skip::Unexpected),
+        Ending::Skipped(Skip::ContentChanged),
+        Ending::Skipped(Skip::Ambiguous),
+        Ending::Skipped(Skip::NotCleared),
+        Ending::Skipped(Skip::Refused(Arc::from(
+            Box::<dyn Error + Send + Sync>::from(text),
+        ))),
+        Ending::Skipped(Skip::Cancelled),
+        Ending::Skipped(Skip::NoReceipt),
+    ];
+    endings.extend(why.map(Ending::SetAside));
+    endings.extend(why.map(|why| Ending::Skipped(Skip::NoBin(why))));
+    endings.extend(failures.clone().map(Ending::Failed));
+    endings.extend(failures.map(|why| Ending::Skipped(Skip::Unreadable(why))));
+
+    let mut journal = open(&log);
+    for (index, ending) in endings.iter().enumerate() {
+        let ticket = intend_as(&mut journal, b"a", actions[index % 4]).unwrap();
+        journal.settle(ticket, ending).unwrap();
+    }
+
+    let history = read(&log).unwrap();
+    assert_eq!(history.damaged, 0);
+    assert_eq!(history.operations.len(), endings.len());
+    for (index, (logged, ending)) in history.operations.iter().zip(&endings).enumerate() {
+        assert_eq!(logged.action, actions[index % 4]);
+        let read = logged.ending.as_ref().unwrap();
+        assert_eq!(format!("{read:?}"), format!("{ending:?}"));
+    }
+}
+
+#[test]
+fn any_bytes_in_a_path_come_back_exactly_and_readable_names_stay_readable() {
+    let (_folder, log) = folder();
+    let every: Vec<u8> = (0..=255).collect();
+    let path: &[&[u8]] = &[
+        b"/a/root\\",
+        &every,
+        b"",
+        b"tab\tline\r\nend 100% %41",
+        b"\xed\xa0\x80 half of a pair",
+        "break\u{2028}and\u{2029}next\u{85}".as_bytes(),
+        "caff\u{e8} \u{1F600}.txt".as_bytes(),
+        b"a/b",
+        b"",
+    ];
+    let mut journal = open(&log);
+    journal
+        .intend(&Intent {
+            path,
+            action: Action::Recycle,
+            size: 0,
+        })
+        .unwrap();
+
+    let history = read(&log).unwrap();
+    assert_eq!(history.operations[0].path, path);
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("/caff\u{e8} \u{1F600}.txt/"), "{text}");
+    assert_eq!(text.matches('\n').count(), 1);
+    assert_eq!(text.matches('\t').count(), 7);
+    assert!(!text.contains(['\r', '\u{2028}', '\u{2029}', '\u{85}', '\0']));
+}
+
+/// Three entries, as written.
+fn three() -> Vec<u8> {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    entry(&mut journal, "a");
+    entry(&mut journal, "b");
+    let ticket = intend(&mut journal, "c");
+    let failure = Failure::Other("x".to_owned());
+    journal.settle(ticket, &Ending::Failed(failure)).unwrap();
+    fs::read(&log).unwrap()
+}
+
+#[test]
+fn a_log_cut_at_any_byte_keeps_all_the_whole_lines() {
+    let bytes = three();
+    let ends: Vec<usize> = (0..bytes.len()).filter(|&at| bytes[at] == b'\n').collect();
+    for cut in 0..=bytes.len() {
+        let history = from_bytes(&bytes[..cut]);
+        // A line with all but its end is whole.
+        let whole = ends.iter().filter(|&&end| end <= cut).count();
+        let broken = cut > 0 && !ends.contains(&cut) && !ends.contains(&(cut - 1));
+        assert_eq!(history.operations.len(), whole.div_ceil(2), "cut at {cut}");
+        assert_eq!(history.damaged, u64::from(broken), "cut at {cut}");
+        let ended = history.operations.iter().filter(|op| op.ending.is_some());
+        assert_eq!(ended.count(), whole / 2, "cut at {cut}");
+    }
+}
+
+#[test]
+fn any_one_altered_byte_is_counted_and_hides_no_other_entry() {
+    let bytes = three();
+    let whole = from_bytes(&bytes);
+    assert_eq!((whole.operations.len(), whole.damaged), (3, 0));
+    for at in 0..bytes.len() {
+        let line = bytes[..at].iter().filter(|&&b| b == b'\n').count();
+        // Without its end a line runs into the next.
+        let last = line + usize::from(bytes[at] == b'\n');
+        for value in (0..=255).filter(|&value| value != bytes[at]) {
+            let mut altered = bytes.clone();
+            altered[at] = value;
+            let history = from_bytes(&altered);
+            assert!(history.damaged >= 1, "byte {at} as {value}");
+            for (index, logged) in whole.operations.iter().enumerate() {
+                if (line / 2..=last / 2).contains(&index) {
+                    continue;
+                }
+                let expected = format!("{logged:?}");
+                let found = history.operations.iter();
+                let found = found.filter(|other| format!("{other:?}") == expected);
+                assert_eq!(found.count(), 1, "byte {at} as {value}");
+            }
+        }
+    }
+}
+
+#[test]
+fn random_bytes_are_only_damage() {
+    let mut dice = Dice(11);
+    for _ in 0..2000 {
+        let bytes: Vec<u8> = (0..dice.below(300))
+            .map(|_| match dice.below(8) {
+                0 => b'\n',
+                1 => b'\t',
+                2 => b'1',
+                _ => dice.below(256) as u8,
+            })
+            .collect();
+        let history = from_bytes(&bytes);
+        assert!(history.operations.is_empty());
+        let lines = bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty());
+        assert_eq!(history.damaged, lines.count() as u64);
+    }
+}
+
+#[test]
+fn lines_with_a_good_checksum_that_make_no_sense_are_damaged() {
+    let good = "1\tI\t1\t0\trecycle\t7\troot/a";
+    let bad = [
+        // A later version, an ending with no intent, a number used twice.
+        "2\tI\t2\t0\trecycle\t7\troot/a",
+        "1\tE\t2\t0\tbin\t",
+        "1\tI\t1\t0\tdelete\t7\troot/b",
+        // Missing and extra fields, unknown words, broken escapes and numbers.
+        "1\tI\t3\t0\trecycle\t7",
+        "1\tI\t3\t0\trecycle\t7\troot/a\tmore",
+        "1\tI\t3\t0\tshred\t7\troot/a",
+        "1\tI\t3\t0\trecycle\t-7\troot/a",
+        "1\tI\t3\t0\trecycle\t7\troot/%4",
+        "1\tI\t3\t0\trecycle\t7\troot/%GG",
+        "1\tI\t18446744073709551615\t0\trecycle\t7\troot/a",
+        "1\tE\t1\t0\tvanished\t",
+        "1\tE\t1\t0\tbin:2\t",
+        "1\tE\t1\t0\tskipped:refused\t%FF",
+        "1\tX\t1\t0\tbin\t",
+    ];
+    let mut bytes = seal(good);
+    for body in bad {
+        bytes.extend(seal(body));
+    }
+    bytes.extend(b"\xff\xfe\n");
+    bytes.extend(seal("1\tE\t1\t-5\tbin\t"));
+    bytes.extend(seal("1\tE\t1\t0\tdeleted\t"));
+
+    let history = from_bytes(&bytes);
+    assert_eq!(history.damaged, bad.len() as u64 + 2);
+    assert_eq!(names(&history), ["a"]);
+    assert_eq!(history.operations[0].ended, Some(-5));
+    assert!(matches!(history.operations[0].ending, Some(Ending::InBin)));
+}
+
+#[test]
+fn a_line_too_long_is_damaged_and_the_next_is_read() {
+    let mut bytes = vec![b'a'; MAX_LINE * 2];
+    bytes.push(b'\n');
+    bytes.extend(seal("1\tI\t1\t0\trecycle\t7\troot/a"));
+    let history = from_bytes(&bytes);
+    assert_eq!((history.damaged, names(&history)), (1, vec!["a?".into()]));
+}
+
+#[test]
+fn a_path_too_long_to_be_read_back_is_refused() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    let long = vec![b'a'; MAX_LINE];
+    let error = intend_as(&mut journal, &long, Action::Recycle).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    entry(&mut journal, "b");
+    check(&log, &["b"], 0);
+}
+
+#[test]
+fn an_interrupted_entry_stays_among_the_others_and_numbers_go_on() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    entry(&mut journal, "a");
+    intend(&mut journal, "b");
+    drop(journal);
+    let mut journal = open(&log);
+    let ticket = intend(&mut journal, "c");
+    assert_eq!(ticket, Ticket(3));
+    journal.settle(ticket, &Ending::InBin).unwrap();
+    check(&log, &["a", "b?", "c"], 0);
+}
+
+#[test]
+fn writing_after_a_cut_line_starts_a_new_one() {
+    let (_folder, log) = folder();
+    entry(&mut open(&log), "a");
+    let mut bytes = fs::read(&log).unwrap();
+    bytes.extend(b"1\tI\t2\t0\trecy");
+    fs::write(&log, &bytes).unwrap();
+
+    entry(&mut open(&log), "b");
+
+    check(&log, &["a", "b"], 1);
+}
+
+/// Takes a few bytes and then fails.
+struct Full(Vec<u8>, usize);
+
+impl Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let taken = bytes.len().min(self.1);
+        if taken == 0 {
+            return Err(io::Error::other("full"));
+        }
+        self.0.extend(&bytes[..taken]);
+        self.1 -= taken;
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn after_a_write_that_fails_part_way_the_next_line_starts_anew() {
+    let mut out = Full(Vec::new(), 3);
+    let mut torn = false;
+    assert!(put(&mut out, &mut torn, b"first\n").is_err());
+    out.1 = 100;
+    put(&mut out, &mut torn, b"second\n").unwrap();
+    put(&mut out, &mut torn, b"third\n").unwrap();
+    assert_eq!(out.0, b"fir\nsecond\nthird\n");
+}
+
+#[test]
+fn a_failed_write_is_returned_and_leaves_the_entry_interrupted() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    let ticket = intend(&mut journal, "a");
+    break_writing(&mut journal);
+    assert!(journal.settle(ticket, &Ending::InBin).is_err());
+    assert!(intend_as(&mut journal, b"b", Action::Recycle).is_err());
+    check(&log, &["a?"], 0);
+}
+
+#[test]
+fn deletions_reach_the_disk_at_once_and_the_rest_every_250_ms() {
+    let start = Instant::now();
+    let soon = start + Duration::from_millis(249);
+    assert!(due(None, start, false));
+    assert!(!due(Some(start), soon, false));
+    assert!(due(Some(start), soon, true));
+    assert!(due(Some(start), start + PAUSE, false));
+
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    entry(&mut journal, "a");
+    for action in [Action::DeleteForGood, Action::DeleteFromBin] {
+        intend_as(&mut journal, b"b", action).unwrap();
+        assert!(!journal.unsynced);
+    }
+}
+
+#[test]
+fn a_clock_before_1970_gives_a_negative_time() {
+    let time = UNIX_EPOCH - Duration::from_secs(10);
+    assert_eq!(seconds(time), -10);
+}
+
+#[test]
+fn only_one_journal_at_a_time_writes_to_a_log() {
+    let (_folder, log) = folder();
+    let mut first = open(&log);
+    let error = Journal::open(&log, 100).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    entry(&mut first, "a");
+    check(&log, &["a"], 0);
+    drop(first);
+    entry(&mut open(&log), "b");
+    check(&log, &["a", "b"], 0);
+}
+
+#[test]
+fn a_log_that_cannot_be_written_does_not_open() {
+    let (folder, log) = folder();
+    assert!(Journal::open(&folder.path().join("no/log"), 100).is_err());
+    assert!(Journal::open(Path::new(".."), 100).is_err());
+
+    fs::create_dir(&log).unwrap();
+    assert!(Journal::open(&log, 100).is_err());
+    assert!(read(&log).is_err());
+
+    let log = folder.path().join("fixed");
+    fs::write(&log, b"").unwrap();
+    let mut permissions = fs::metadata(&log).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&log, permissions.clone()).unwrap();
+    assert!(Journal::open(&log, 100).is_err());
+    // Or some systems would not remove the folder.
+    #[expect(clippy::permissions_set_readonly_false, reason = "a file of the test")]
+    permissions.set_readonly(false);
+    fs::set_permissions(&log, permissions).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_log_does_not_open_in_a_folder_that_takes_no_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (folder, log) = folder();
+    let set = |mode| fs::set_permissions(folder.path(), fs::Permissions::from_mode(mode)).unwrap();
+    set(0o500);
+    let opened = Journal::open(&log, 100);
+    set(0o700);
+    assert!(opened.is_err());
+}
+
+/// Entries named with their number, two digits so that all are as long.
+fn numbered(journal: &mut Journal, range: std::ops::Range<u32>) {
+    for number in range {
+        entry(journal, &format!("{number:02}"));
+    }
+}
+
+/// The bytes of one entry of [`numbered`].
+fn entry_bytes() -> u64 {
+    let (_folder, log) = folder();
+    numbered(&mut open(&log), 10..11);
+    fs::metadata(&log).unwrap().len()
+}
+
+#[test]
+fn past_the_limit_the_newest_whole_entries_stay_up_to_half_of_it() {
+    let (_folder, log) = folder();
+    let size = entry_bytes();
+    let limit = size * 8 + 10;
+    let mut journal = Journal::open(&log, limit).unwrap();
+    // The times and numbers are as long for all of them.
+    numbered(&mut journal, 10..18);
+    assert_eq!(read(&log).unwrap().operations.len(), 8);
+
+    let ticket = intend(&mut journal, "18");
+
+    // Half of the limit holds four others.
+    check(&log, &["14", "15", "16", "17", "18?"], 0);
+    journal.settle(ticket, &Ending::InBin).unwrap();
+    numbered(&mut journal, 19..99);
+    let history = read(&log).unwrap();
+    assert_eq!(history.damaged, 0);
+    assert!(history.operations.iter().all(|op| op.ending.is_some()));
+    assert_eq!(names(&history).last().unwrap(), "98");
+    assert!(fs::metadata(&log).unwrap().len() <= limit);
+}
+
+#[test]
+fn the_entry_in_progress_stays_whatever_its_size() {
+    let (_folder, log) = folder();
+    let mut journal = Journal::open(&log, 100).unwrap();
+    entry(&mut journal, "a");
+    let long = "b".repeat(1000);
+    let ticket = intend(&mut journal, &long);
+    check(&log, &[&format!("{long}?")], 0);
+    journal.settle(ticket, &Ending::InBin).unwrap();
+    check(&log, &[&long], 0);
+    entry(&mut journal, "c");
+    check(&log, &["c"], 0);
+}
+
+#[test]
+fn a_shortening_during_an_operation_keeps_the_intent_with_its_ending() {
+    let (_folder, log) = folder();
+    let size = entry_bytes();
+    let mut journal = Journal::open(&log, size * 5).unwrap();
+    numbered(&mut journal, 10..13);
+    // The intent fits under the limit, the ending does not.
+    let ticket = intend(&mut journal, &"a".repeat(size as usize / 2));
+    assert_eq!(read(&log).unwrap().operations.len(), 4);
+    let failure = Failure::Other("x".repeat(size as usize));
+    journal.settle(ticket, &Ending::Failed(failure)).unwrap();
+    let history = read(&log).unwrap();
+    assert_eq!(history.damaged, 0);
+    assert!(history.operations.len() < 4);
+    let last = history.operations.last().unwrap();
+    assert!(matches!(last.ending, Some(Ending::Failed(_))));
+}
+
+#[test]
+fn damaged_lines_go_with_a_shortening() {
+    let (_folder, log) = folder();
+    fs::write(&log, b"rubbish\nmore of it\n").unwrap();
+    let mut journal = Journal::open(&log, 200).unwrap();
+    numbered(&mut journal, 10..20);
+    assert_eq!(read(&log).unwrap().damaged, 0);
+}
+
+#[test]
+fn a_log_far_over_the_limit_is_cut_from_its_end() {
+    let (_folder, log) = folder();
+    numbered(&mut open(&log), 10..90);
+    let size = entry_bytes();
+    let mut journal = Journal::open(&log, size * 4 + 10).unwrap();
+    intend(&mut journal, "90");
+    check(&log, &["88", "89", "90?"], 0);
+}
+
+#[test]
+fn what_an_interrupted_shortening_left_behind_is_overwritten() {
+    let (folder, log) = folder();
+    let size = entry_bytes();
+    let mut journal = Journal::open(&log, size * 4).unwrap();
+    fs::write(folder.path().join("log.new"), "leftover".repeat(100)).unwrap();
+    numbered(&mut journal, 10..15);
+    let history = read(&log).unwrap();
+    assert_eq!(history.damaged, 0);
+    assert_eq!(names(&history).last().unwrap(), "14");
+    assert!(!folder.path().join("log.new").exists());
+}
+
+#[test]
+fn a_log_that_cannot_be_shortened_still_takes_lines_and_is_tried_again_later() {
+    let (folder, log) = folder();
+    let new = folder.path().join("log.new");
+    fs::create_dir(&new).unwrap();
+    let mut journal = Journal::open(&log, 1000).unwrap();
+    numbered(&mut journal, 10..30);
+    check_count(&log, 20);
+    assert!(journal.shorten_at >= RETRY);
+    fs::remove_dir(&new).unwrap();
+    numbered(&mut journal, 30..40);
+    // Not at every line.
+    check_count(&log, 30);
+    numbered(&mut journal, 40..99);
+    numbered(&mut journal, 10..50);
+    assert!(read(&log).unwrap().operations.len() < 20);
+}
+
+fn check_count(log: &Path, expected: usize) {
+    let history = read(log).unwrap();
+    assert_eq!((history.operations.len(), history.damaged), (expected, 0));
+}
+
+fn operate(ledger: &mut dyn Ledger) -> (Outcome<u64>, usize) {
+    let sim = small();
+    let tree = sim.scan();
+    let guard = Guard::new(&tree, &[]).unwrap();
+    let chosen = [("work/old", BIN), ("work/note", BIN), ("keep", BIN)];
+    let plan = Plan::new(&guard, &requests(&tree, &chosen));
+    let outcome = run(&plan, &sim, &mut no_check, ledger, &Progress::default());
+    let moved = sim.disk.borrow().bin.len();
+    (outcome, moved)
+}
+
+#[test]
+fn a_whole_operation_is_written_down() {
+    let (_folder, log) = folder();
+    let (outcome, moved) = operate(&mut open(&log));
+    assert!(outcome.stopped.is_none());
+    assert_eq!(moved, 3);
+    check(&log, &["old", "note", "keep"], 0);
+}
+
+#[test]
+fn a_journal_that_cannot_be_written_lets_nothing_be_touched() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    break_writing(&mut journal);
+    let (outcome, moved) = operate(&mut journal);
+    assert!(matches!(outcome.stopped, Some(Stop::Ledger { .. })));
+    assert_eq!(moved, 0);
+    check(&log, &[], 0);
+}
+
+/// Loses the journal, or its disk, at the ending of the second item.
+struct Stopping {
+    journal: Option<Journal>,
+    drop: bool,
+    endings: u32,
+}
+
+impl Ledger for Stopping {
+    fn intend(&mut self, intent: &Intent<'_>) -> io::Result<Ticket> {
+        self.journal.as_mut().unwrap().intend(intent)
+    }
+
+    fn settle(&mut self, ticket: Ticket, ending: &Ending) -> io::Result<()> {
+        self.endings += 1;
+        if self.endings == 2 {
+            if self.drop {
+                self.journal = None;
+                return Err(io::Error::other("gone"));
+            }
+            break_writing(self.journal.as_mut().unwrap());
+        }
+        self.journal.as_mut().unwrap().settle(ticket, ending)
+    }
+}
+
+#[test]
+fn an_operation_stopped_half_way_shows_what_was_in_progress() {
+    for drop in [false, true] {
+        let (_folder, log) = folder();
+        let mut ledger = Stopping {
+            journal: Some(open(&log)),
+            drop,
+            endings: 0,
+        };
+        let (outcome, moved) = operate(&mut ledger);
+        std::mem::drop(ledger);
+
+        assert!(matches!(
+            outcome.stopped,
+            Some(Stop::Ledger {
+                unrecorded: true,
+                ..
+            })
+        ));
+        assert_eq!(moved, 2);
+        assert!(matches!(outcome.results[2].status, Status::NotReached));
+        check(&log, &["old", "note?"], 0);
+        entry(&mut open(&log), "later");
+        check(&log, &["old", "note?", "later"], 0);
+    }
+}
+
+#[test]
+fn a_hundred_thousand_entries_are_written_shortened_and_read_in_seconds() {
+    for limit in [u64::MAX, 1 << 20] {
+        let (_folder, log) = folder();
+        let mut journal = Journal::open(&log, limit).unwrap();
+        for _ in 0..100_000 {
+            entry(&mut journal, "a");
+        }
+        drop(journal);
+        let history = read(&log).unwrap();
+        assert_eq!(history.damaged, 0);
+        if limit == u64::MAX {
+            assert_eq!(history.operations.len(), 100_000);
+        } else {
+            // Room for a shortening refused and tried again.
+            assert!(fs::metadata(&log).unwrap().len() <= 2 * limit);
+        }
+        entry(&mut open(&log), "b");
+    }
+}

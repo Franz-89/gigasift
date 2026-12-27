@@ -190,10 +190,10 @@ pub fn free_now<P: Platform>(bin: Binned<P::Receipt>, consent: Irrevocable, plat
 - Un elemento eliminato a metà resta nel Cestino: si toglie solo svuotandolo.
 - Durante l'eliminazione definitiva lo stato di ogni voce si legge dalla voce aperta, mai dall'elenco della cartella.
 
-- [ ] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; albero aggiornato nel frattempo; contenuto comparso durante l'eliminazione resta
-- [ ] `free_now`: non tocca ciò che era già nel Cestino, elementi ripristinati, eliminati di nuovo o cambiati
-- [ ] Prove su cartelle temporanee vere, con una `Platform` di prova che ha un Cestino finto
-- [ ] Revisione, CI verde, merge
+- [x] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; albero aggiornato nel frattempo; contenuto comparso durante l'eliminazione resta
+- [x] `free_now`: non tocca ciò che era già nel Cestino, elementi ripristinati, eliminati di nuovo o cambiati
+- [x] Prove su cartelle temporanee vere, con una `Platform` di prova che ha un Cestino finto
+- [x] Revisione, CI verde, merge
 
 ## Passo D. Registro (`actions-journal`)
 
@@ -203,13 +203,14 @@ impl Journal {   // implements Ledger
 }
 pub fn read(path: &Path) -> io::Result<History>;
 pub struct History { pub operations: Vec<Logged>, pub damaged: u64 }
-pub struct Logged { started, path: Vec<Vec<u8>>, action, size, ending: Option<Ending> }  // None: interrupted
+pub struct Logged { started, ended: Option<i64>, path: Vec<Vec<u8>>, action, size, ending: Option<Ending> }  // None: interrupted
 ```
 
 - Una riga di testo per intenzione e una per esito, ciascuna con il proprio CRC32. I byte che non sono testo leggibile sono scritti come `%XX`: il percorso torna identico.
 - L'intenzione arriva al file prima di agire. Su disco fisico (`sync_data`) la si forza sempre per le eliminazioni definitive; per il Cestino alla prima voce e poi al più una volta ogni 250 ms, perché lì l'elemento si può recuperare.
 - Se l'ultima riga è tronca, chi riapre il file va a capo prima di scrivere. Le righe rovinate si contano e si saltano.
-- Oltre il limite restano le voci più nuove, fino a metà del limite, scritte in un file accanto che poi prende il nome del registro. Un'intenzione e il suo esito restano o spariscono insieme.
+- Oltre il limite restano le voci più nuove, fino a metà del limite, più quella in corso, scritte in un file accanto che poi prende il nome del registro. Un'intenzione e il suo esito restano o spariscono insieme. Si guardano solo gli ultimi due limiti di byte. Se l'accorciamento non riesce il registro resta com'è e si riprova più avanti.
+- Gli esiti si rileggono come `Ending`; il testo del sistema o del controllo (al più 4096 byte) è dentro `Failure::Other` e `Skip::Refused`. Righe oltre 4 MiB non si scrivono né si leggono.
 - Un solo programma alla volta scrive nel registro, con un file di blocco accanto: se è occupato, l'operazione non parte.
 
 - [ ] Formato e lettura: percorsi non Unicode, riga tronca, riga rovinata, byte qualsiasi, voce interrotta
