@@ -517,16 +517,7 @@ pub(crate) fn read_index(
     pace: Pace,
     progress: &Progress,
 ) -> Result<(Tree, u64), ScanError> {
-    let (layout, root) = cancellable(source, progress, || {
-        let layout = load_layout(source, geometry)?;
-        let root = root_reference(source, geometry, &layout)?;
-        Ok((layout, root))
-    })?;
-    let plan = plan_reads_with_gap(&layout, geometry, pace.max_gap_len);
-    let split_records = plan.split.len() as u64 * u64::from(geometry.bytes_per_record);
-    let chunks: u64 = plan.chunks.iter().map(|c| c.byte_len(geometry)).sum();
-    progress.set_bytes_total(chunks + split_records);
-
+    let Planned { layout, root, plan } = planned(source, geometry, pace, progress)?;
     let failures = Failures::default();
     let mut collector = Collector::new(TreeBuilder::new(root, root_name));
     Reading {
@@ -538,12 +529,62 @@ pub(crate) fn read_index(
         failures: &failures,
         next: AtomicUsize::new(0),
         stop: Stop::default(),
+        interpret: true,
     }
     .run(pace.reads.max(1), |batch| collector.add(batch))?;
     drop(plan);
     cancellable(source, progress, || {
         collector.finish(source, geometry, &layout, &failures, progress)
     })
+}
+
+/// Makes the reads of [`read_index`] and nothing of what they return: what the disk alone
+/// costs, to measure a scan against.
+pub(crate) fn read_index_only(
+    source: &dyn VolumeReader,
+    geometry: &Geometry,
+    pace: Pace,
+    progress: &Progress,
+) -> Result<(), ScanError> {
+    let Planned { layout, plan, .. } = planned(source, geometry, pace, progress)?;
+    Reading {
+        source,
+        geometry,
+        in_use: &layout.in_use,
+        plan: &plan,
+        progress,
+        failures: &Failures::default(),
+        next: AtomicUsize::new(0),
+        stop: Stop::default(),
+        interpret: false,
+    }
+    .run(pace.reads.max(1), |_| ())
+}
+
+/// What is to be read, found out from the volume.
+struct Planned {
+    layout: MftLayout,
+    /// The reference of the root folder.
+    root: u64,
+    plan: ReadPlan,
+}
+
+fn planned(
+    source: &dyn VolumeReader,
+    geometry: &Geometry,
+    pace: Pace,
+    progress: &Progress,
+) -> Result<Planned, ScanError> {
+    let (layout, root) = cancellable(source, progress, || {
+        let layout = load_layout(source, geometry)?;
+        let root = root_reference(source, geometry, &layout)?;
+        Ok((layout, root))
+    })?;
+    let plan = plan_reads_with_gap(&layout, geometry, pace.max_gap_len);
+    let split_records = plan.split.len() as u64 * u64::from(geometry.bytes_per_record);
+    let chunks: u64 = plan.chunks.iter().map(|c| c.byte_len(geometry)).sum();
+    progress.set_bytes_total(chunks + split_records);
+    Ok(Planned { layout, root, plan })
 }
 
 /// Does what reads from `source` on another thread, so that this one can cancel the reads.
@@ -624,6 +665,8 @@ struct Reading<'a> {
     /// The next part of the plan to read: its chunks, then its split records.
     next: AtomicUsize,
     stop: Stop,
+    /// Off if only the reads are wanted.
+    interpret: bool,
 }
 
 /// Tells all threads that there is no point in going on.
@@ -753,6 +796,9 @@ impl Reading<'_> {
                 self.any_in_use(chunk.first_record, range)
             })?;
             self.progress.add_bytes(bytes.len() as u64);
+            if !self.interpret {
+                return Ok(Some(batch));
+            }
             // What follows the records only fills the sector.
             let records = bytes[..chunk.records as usize * record_len].chunks_exact_mut(record_len);
             let mut left_out = left_out.iter().peekable();
@@ -788,7 +834,9 @@ impl Reading<'_> {
             }
             rest = after;
         }
-        batch.add(bytes, record.record, true);
+        if self.interpret {
+            batch.add(bytes, record.record, true);
+        }
         Ok(Some(batch))
     }
 
@@ -1125,6 +1173,7 @@ mod tests {
                 failures: &Failures::default(),
                 next: AtomicUsize::new(0),
                 stop: Stop::default(),
+                interpret: true,
             };
             // What an earlier read has left behind must not pass for records.
             let mut bytes = vec![9; records * 1024];
@@ -1193,6 +1242,7 @@ mod tests {
             failures: &Failures::default(),
             next: AtomicUsize::new(0),
             stop: Stop::default(),
+            interpret: true,
         }
         .run(2, |_| fail());
         assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
@@ -1277,6 +1327,7 @@ mod tests {
                 failures: &Failures::default(),
                 next: AtomicUsize::new(0),
                 stop: Stop::default(),
+                interpret: true,
             }
             .run(8, |_| spin(Duration::from_micros(100)));
             match result {
@@ -1354,6 +1405,7 @@ mod tests {
                 failures: &Failures::default(),
                 next: AtomicUsize::new(0),
                 stop: Stop::default(),
+                interpret: true,
             }
             .run(2, |_| ());
             assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");

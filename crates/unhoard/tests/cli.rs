@@ -250,3 +250,46 @@ fn scan_wrong_usage_exits_with_2() {
     assert_usage_error(&["scan", "a", "--top", "many"], "--top needs a number");
     assert_usage_error(&["scan", "--jsno"], "unexpected argument '--jsno'");
 }
+
+#[test]
+fn a_scan_states_the_entries_and_the_memory_of_the_tree() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::write(folder.path().join("one"), b"1").unwrap();
+    std::fs::write(folder.path().join("two"), b"22").unwrap();
+
+    let path = folder.path().to_str().unwrap();
+    let output = unhoard(&["scan", path, "--json", "--top", "0"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The folder and its two files.
+    assert_eq!(report["entries"], 3);
+    let tree_bytes = report["tree_bytes"].as_u64().unwrap();
+    assert!((1..1 << 20).contains(&tree_bytes), "{tree_bytes}");
+}
+
+#[test]
+fn a_folder_with_other_things_is_not_taken_for_the_saved_scans() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::write(folder.path().join("letter.txt"), b"mine").unwrap();
+    let path = folder.path().to_str().unwrap();
+
+    let output = unhoard(&["scan", path, "--json", "--bench-store", path]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn reading_the_file_table_is_left_out_of_the_help_and_needs_a_drive() {
+    let help = unhoard(&["--help"]);
+    assert!(!String::from_utf8(help.stdout).unwrap().contains("bench"));
+
+    for args in [&["bench-read"][..], &["bench-read", "C:", "more"]] {
+        assert_eq!(unhoard(args).status.code(), Some(2), "{args:?}");
+    }
+    let folder = tempfile::TempDir::new().unwrap();
+    let output = unhoard(&["bench-read", folder.path().to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}

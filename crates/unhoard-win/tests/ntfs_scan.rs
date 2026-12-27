@@ -455,6 +455,50 @@ fn cancel_before_the_start_reads_nothing() {
     assert!(!disk.asked.lock().unwrap().contains(&"read"));
 }
 
+/// The reads of the disk, sorted, and the bytes counted: of a scan, or of the reads alone.
+fn asked(mut volume: TestVolume, read_only: bool) -> (Vec<u64>, u64, u64) {
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
+    volume.disk.hook = Box::new(move |offset| {
+        seen.lock().unwrap().push(offset);
+        Ok(())
+    });
+    let (scanner, _) = volume.scanner(None);
+    let progress = Progress::default();
+    if read_only {
+        scanner.read_only(&progress).unwrap();
+        assert_eq!(progress.items(), 0, "nothing is made of what was read");
+    } else {
+        scanner.scan(&progress).unwrap();
+        assert!(progress.items() > 0);
+    }
+    let mut reads = reads.lock().unwrap().clone();
+    reads.sort_unstable();
+    (reads, progress.bytes_done(), progress.bytes_total())
+}
+
+/// Only for volumes with no record that a scan reads a second time: the reads alone leave
+/// those out.
+#[test]
+fn reading_alone_reads_the_whole_table_as_a_scan_does() {
+    // Records of four clusters, one of them in two stretches of the table.
+    let split = || {
+        let mut volume = TestVolume::with_layout(4096, 1024, &[(8, 101), (300, 27)], 32);
+        let file = RecordBuilder::with_size(4096)
+            .standard_information(FILETIME, 0)
+            .file_name(root(), "split", WIN32)
+            .resident(DATA, "", &[7; 3_000]);
+        volume.put(25, file);
+        volume
+    };
+    for volume in [&populated as &dyn Fn() -> TestVolume, &split] {
+        let scan = asked(volume(), false);
+
+        assert!(scan.1 > 0);
+        assert_eq!(asked(volume(), true), scan);
+    }
+}
+
 #[test]
 fn a_table_that_cannot_be_trusted_falls_back_to_the_folders() {
     let broken: [fn(&mut TestVolume); 3] = [

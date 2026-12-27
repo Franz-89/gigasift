@@ -14,7 +14,9 @@ use crate::ntfs::journal::{
     Cursor, MOST_READERS, RETRIES, Retries, VolumeChanges, commit, gather, most_changed,
 };
 use crate::ntfs::layout::{Geometry, MAX_GAP_LEN};
-use crate::ntfs::reader::{Pace, VolumeReader, cancellable, open_volume_for, read_index};
+use crate::ntfs::reader::{
+    Pace, VolumeReader, cancellable, open_volume_for, read_index, read_index_only,
+};
 use crate::volume::{DriveKind, QuietErrors, Volume, is_elevated, volume_of};
 use crate::walk::{WalkScanner, default_threads, unix_now};
 
@@ -151,6 +153,26 @@ impl NtfsScanner {
     fn scan_index(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
         let _quiet = QuietErrors::new();
         let taken_at = unix_now();
+        self.with_volume(progress, |source, geometry| {
+            self.scan_volume(source, geometry, taken_at, progress)
+        })
+    }
+
+    /// Reads the index as a scan does and drops it, for measuring what the disk alone costs.
+    #[doc(hidden)]
+    pub fn read_only(&self, progress: &Progress) -> Result<(), ScanError> {
+        let _quiet = QuietErrors::new();
+        self.with_volume(progress, |source, geometry| {
+            read_index_only(source, geometry, self.pace, progress)
+        })
+    }
+
+    /// Does `work` on the volume, opened as a scan needs it.
+    fn with_volume<T>(
+        &self,
+        progress: &Progress,
+        work: impl FnOnce(&dyn VolumeReader, &Geometry) -> Result<T, ScanError>,
+    ) -> Result<T, ScanError> {
         if progress.is_cancelled() {
             return Err(ScanError::Cancelled);
         }
@@ -162,7 +184,16 @@ impl NtfsScanner {
                 (&opened.0 as &dyn VolumeReader, &opened.1)
             }
         };
-        let source = &*source.for_one_scan();
+        work(&*source.for_one_scan(), geometry)
+    }
+
+    fn scan_volume(
+        &self,
+        source: &dyn VolumeReader,
+        geometry: &Geometry,
+        taken_at: i64,
+        progress: &Progress,
+    ) -> Result<ScanOutcome, ScanError> {
         // Before the first read: what changes from here on may or may not be in the tree, and
         // a later refresh looks at it again.
         let cursor = cancellable(source, progress, || Ok(source.journal_position()))?;
