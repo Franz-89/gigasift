@@ -298,10 +298,28 @@ impl Tree {
     }
 
     /// Number of nodes, the root and the synthetic ones included. After
-    /// [`apply`](Self::apply) ids are not necessarily below it.
+    /// [`apply`](Self::apply) ids are not necessarily below it: see
+    /// [`id_limit`](Self::id_limit).
     #[allow(clippy::len_without_is_empty)] // The root is always there.
     pub fn len(&self) -> usize {
         self.nodes.len() - self.free.len()
+    }
+
+    /// Every node id is below this, to size a table indexed by node. After
+    /// [`apply`](Self::apply) some of the ids below it may name no node.
+    pub fn id_limit(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the id names a node. The other methods must not be given one that
+    /// does not.
+    pub fn contains(&self, id: NodeId) -> bool {
+        // What a removed node leaves behind hangs nowhere, like the root.
+        id.0 == ROOT
+            || self
+                .nodes
+                .get(id.0 as usize)
+                .is_some_and(|node| node.parent != NONE)
     }
 
     pub fn name(&self, id: NodeId) -> &[u8] {
