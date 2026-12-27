@@ -46,7 +46,8 @@ pub fn encode_runs(runs: &[(Option<u64>, u64)]) -> Vec<u8> {
     let mut previous = 0i64;
     for &(lcn, clusters) in runs {
         let length = clusters.to_le_bytes();
-        let length_size = 8 - clusters.leading_zeros() as usize / 8;
+        // Lengths are signed on disk: the top bit of the last byte stays clear.
+        let length_size = (72 - clusters.leading_zeros() as usize) / 8;
         let delta = lcn.map(|lcn| {
             let delta = lcn as i64 - previous;
             previous = lcn as i64;
@@ -84,6 +85,22 @@ pub struct NonResident {
 }
 
 impl NonResident {
+    /// A compressed or sparse stream of `clusters` clusters of which only the
+    /// first `mapped` take space on the disk.
+    pub fn with_holes(flags: u16, clusters: u64, mapped: u64, real: u64) -> Self {
+        let mut runs = Vec::new();
+        if mapped > 0 {
+            runs.push((Some(100), mapped));
+        }
+        runs.push((None, clusters - mapped));
+        Self {
+            flags,
+            compressed: mapped * 4096,
+            runs: encode_runs(&runs),
+            ..Self::plain(clusters, real)
+        }
+    }
+
     /// One contiguous extent of `clusters` clusters of 4 KB holding `real` bytes.
     pub fn plain(clusters: u64, real: u64) -> Self {
         Self {
@@ -139,58 +156,61 @@ impl RecordBuilder {
         self
     }
 
-    /// `body` starts at offset 0x10 of the attribute; the name follows it.
+    /// Lays out an attribute as NTFS does: fixed header, name, then the value or
+    /// the run list, each on 8 bytes. `fields` is the header from offset 0x10.
     fn attribute(
         mut self,
         kind: u32,
         name: &str,
         non_resident: bool,
         flags: u16,
-        body: Vec<u8>,
+        fields: &[u8],
+        payload: &[u8],
     ) -> Self {
         let name = utf16(name);
-        let mut header = vec![0; 0x10];
-        put32(&mut header, 0, kind);
-        header[8] = u8::from(non_resident);
-        header[9] = name.len() as u8;
-        put16(&mut header, 0x0C, flags);
-        header.extend(body);
-        let name_offset = header.len();
-        put16(&mut header, 0x0A, name_offset as u16);
-        header.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));
-        header.resize(header.len().next_multiple_of(8), 0);
-        let length = header.len() as u32;
-        put32(&mut header, 4, length);
-        self.attributes.extend(header);
+        let mut attribute = vec![0; 0x10];
+        put32(&mut attribute, 0, kind);
+        attribute[8] = u8::from(non_resident);
+        attribute[9] = name.len() as u8;
+        put16(&mut attribute, 0x0C, flags);
+        attribute.extend_from_slice(fields);
+        let name_offset = attribute.len();
+        put16(&mut attribute, 0x0A, name_offset as u16);
+        attribute.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));
+        attribute.resize(attribute.len().next_multiple_of(8), 0);
+        let payload_offset = attribute.len() as u16;
+        let offset_field = if non_resident { 0x20 } else { 0x14 };
+        put16(&mut attribute, offset_field, payload_offset);
+        attribute.extend_from_slice(payload);
+        attribute.resize(attribute.len().next_multiple_of(8), 0);
+        let length = attribute.len() as u32;
+        put32(&mut attribute, 4, length);
+        self.attributes.extend(attribute);
         self
     }
 
     pub fn resident(self, kind: u32, name: &str, value: &[u8]) -> Self {
-        let mut body = vec![0; 8];
-        put32(&mut body, 0, value.len() as u32);
-        put16(&mut body, 4, 0x18);
-        body.extend_from_slice(value);
-        body.resize(body.len().next_multiple_of(8), 0);
-        self.attribute(kind, name, false, 0, body)
+        let mut fields = [0; 8];
+        put32(&mut fields, 0, value.len() as u32);
+        self.attribute(kind, name, false, 0, &fields, value)
     }
 
     pub fn non_resident(self, kind: u32, name: &str, attribute: NonResident) -> Self {
-        let extended = attribute.flags & (COMPRESSED | SPARSE) != 0;
-        let runs_offset = if extended { 0x48 } else { 0x40 };
-        let mut body = vec![0; runs_offset - 0x10];
-        put64(&mut body, 0, attribute.start_vcn);
-        put64(&mut body, 0x08, attribute.last_vcn);
-        put16(&mut body, 0x10, runs_offset as u16);
-        put16(&mut body, 0x12, if extended { 4 } else { 0 });
-        put64(&mut body, 0x18, attribute.allocated);
-        put64(&mut body, 0x20, attribute.real);
-        put64(&mut body, 0x28, attribute.real);
+        // Only the first part of a compressed or sparse attribute has the field
+        // for the size it takes.
+        let extended = attribute.flags & (COMPRESSED | SPARSE) != 0 && attribute.start_vcn == 0;
+        let header = if extended { 0x48 } else { 0x40 };
+        let mut fields = vec![0; header - 0x10];
+        put64(&mut fields, 0, attribute.start_vcn);
+        put64(&mut fields, 0x08, attribute.last_vcn);
+        put16(&mut fields, 0x12, if extended { 4 } else { 0 });
+        put64(&mut fields, 0x18, attribute.allocated);
+        put64(&mut fields, 0x20, attribute.real);
+        put64(&mut fields, 0x28, attribute.real);
         if extended {
-            put64(&mut body, 0x30, attribute.compressed);
+            put64(&mut fields, 0x30, attribute.compressed);
         }
-        body.extend(&attribute.runs);
-        body.resize(body.len().next_multiple_of(8), 0);
-        self.attribute(kind, name, true, attribute.flags, body)
+        self.attribute(kind, name, true, attribute.flags, &fields, &attribute.runs)
     }
 
     pub fn standard_information(self, modified: u64, file_attributes: u32) -> Self {

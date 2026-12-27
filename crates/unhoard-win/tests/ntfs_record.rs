@@ -70,11 +70,14 @@ fn non_resident_file() {
 
 #[test]
 fn continued_attribute_adds_nothing() {
-    let mut continued = NonResident::plain(3, 10_000);
-    continued.start_vcn = 8;
-    continued.last_vcn = 10;
-    let record = parse(file().non_resident(DATA, "", continued).build(), 40);
-    assert_eq!((record.logical, record.allocated), (0, 0));
+    for flags in [0, SPARSE] {
+        let mut continued = NonResident::plain(3, 10_000);
+        continued.flags = flags;
+        continued.start_vcn = 8;
+        continued.last_vcn = 10;
+        let record = parse(file().non_resident(DATA, "", continued).build(), 40);
+        assert_eq!((record.logical, record.allocated), (0, 0));
+    }
 }
 
 #[test]
@@ -117,13 +120,23 @@ fn two_hard_links_give_two_links() {
 #[test]
 fn sparse_and_compressed_use_compressed_size() {
     for (flags, expected) in [(SPARSE, Flags::default()), (COMPRESSED, Flags::COMPRESSED)] {
-        let mut data = NonResident::plain(256, 1_000_000);
-        data.flags = flags;
-        data.compressed = 65_536;
+        let data = NonResident::with_holes(flags, 256, 16, 1_000_000);
         let record = parse(file().non_resident(DATA, "", data).build(), 40);
         assert_eq!((record.logical, record.allocated), (1_000_000, 65_536));
         assert_eq!(record.flags, expected);
     }
+}
+
+#[test]
+fn compressed_alternate_stream_is_compressed() {
+    let stream = NonResident::with_holes(COMPRESSED, 32, 4, 100_000);
+    let buf = file()
+        .non_resident(DATA, "", NonResident::plain(1, 100))
+        .non_resident(DATA, "extra", stream)
+        .build();
+    let record = parse(buf, 40);
+    assert_eq!((record.logical, record.allocated), (100, 20_480));
+    assert_eq!(record.flags, Flags::COMPRESSED);
 }
 
 #[test]
@@ -139,9 +152,7 @@ fn alternate_stream_adds_allocated_not_logical() {
 
 #[test]
 fn program_compressed_file_is_not_a_link() {
-    let mut data = NonResident::plain(100, 400_000);
-    data.flags = SPARSE;
-    data.compressed = 0;
+    let data = NonResident::with_holes(SPARSE, 98, 0, 400_000);
     let buf = file()
         .non_resident(DATA, "", data)
         .non_resident(DATA, "WofCompressedData", NonResident::plain(20, 80_000))
@@ -154,7 +165,8 @@ fn program_compressed_file_is_not_a_link() {
 
 #[test]
 fn junction_and_symlink_are_links() {
-    for tag in [0xA000_0003, 0xA000_000C] {
+    // Junction, Win32 symbolic link and the symbolic link of the Linux subsystem.
+    for tag in [0xA000_0003, 0xA000_000C, 0xA000_001D] {
         let record = parse(file().reparse_point(tag).build(), 40);
         assert_eq!(record.flags, Flags::LINK, "tag {tag:#x}");
     }
@@ -338,41 +350,57 @@ fn broken_attribute_list_is_an_error() {
 
 #[test]
 fn bad_clusters_stream_is_not_counted() {
-    let volume_clusters = 1 << 20;
-    let stream = |runs: &[(Option<u64>, u64)]| NonResident {
-        last_vcn: volume_clusters - 1,
-        allocated: volume_clusters * 4096,
-        real: volume_clusters * 4096,
-        runs: encode_runs(runs),
-        ..NonResident::default()
+    let volume = 1 << 20;
+    // `$Bad` as large as the volume, or one part of it.
+    let stream = |start_vcn: u64, runs: &[(Option<u64>, u64)]| {
+        let clusters: u64 = runs.iter().map(|run| run.1).sum();
+        NonResident {
+            start_vcn,
+            last_vcn: start_vcn + clusters - 1,
+            allocated: volume * 4096,
+            real: volume * 4096,
+            runs: encode_runs(runs),
+            ..NonResident::default()
+        }
     };
-    let bad_clus = |attribute: NonResident| {
+    let bad_clus = |bad: NonResident| {
         RecordBuilder::new()
             .file_name(root(), "$BadClus", WIN32_AND_DOS)
             .resident(DATA, "", &[])
-            .non_resident(DATA, "$Bad", attribute)
+            .non_resident(DATA, "$Bad", bad)
+            .non_resident(DATA, "other", NonResident::plain(2, 5000))
             .build()
     };
 
-    let healthy = parse(bad_clus(stream(&[(None, volume_clusters)])), 8);
-    assert_eq!((healthy.logical, healthy.allocated), (0, 0));
+    let healthy = bad_clus(stream(0, &[(None, volume)]));
+    let mapped = [(None, 1000), (Some(1000), 3), (None, volume - 1003)];
+    let damaged = bad_clus(stream(0, &mapped));
+    let first_part = bad_clus(stream(0, &[(Some(7), 2), (None, 1022)]));
+    for buf in [healthy.clone(), damaged, first_part] {
+        let record = parse(buf, 8);
+        assert_eq!((record.logical, record.allocated), (0, 8192));
+    }
 
-    let damaged = [
-        (None, 1000),
-        (Some(1000), 3),
-        (None, volume_clusters - 1003),
-    ];
-    assert_eq!(parse(bad_clus(stream(&damaged)), 8).allocated, 3 * 4096);
-
-    let extension = RecordBuilder::new()
+    let later_part = RecordBuilder::new()
         .base(reference(8, 8))
-        .non_resident(DATA, "$Bad", stream(&[(None, volume_clusters)]))
+        .non_resident(DATA, "$Bad", stream(1024, &[(Some(2000), 1), (None, 100)]))
         .build();
-    assert_eq!(parse(extension, 900).allocated, 0);
+    assert_eq!(parse(later_part, 900).allocated, 0);
+    // The first part can be in an extension record too.
+    let moved = RecordBuilder::new()
+        .base(reference(8, 8))
+        .non_resident(DATA, "$Bad", stream(0, &[(None, volume)]))
+        .build();
+    assert_eq!(parse(moved, 900).allocated, 0);
+
+    // The sizes of the stream are never read, so they cannot refuse the record.
+    let mut absurd = stream(0, &[(None, volume)]);
+    absurd.allocated = u64::MAX;
+    absurd.real = u64::MAX;
+    assert_eq!(parse(bad_clus(absurd), 8).allocated, 8192);
 
     // Any other file keeps the size the attribute declares.
-    let other = parse(bad_clus(stream(&[(None, volume_clusters)])), 40);
-    assert_eq!(other.allocated, volume_clusters * 4096);
+    assert_eq!(parse(healthy, 40).allocated, volume * 4096 + 8192);
 }
 
 #[test]
@@ -408,21 +436,26 @@ fn wrong_fixup_is_an_error() {
 
 #[test]
 fn four_kilobyte_record() {
-    // The resident value crosses the first three sector ends.
-    let value: Vec<u8> = (0..2000).map(|i| i as u8).collect();
-    let list: Vec<u8> = (0..40).flat_map(|i| list_entry(DATA, 1000 + i)).collect();
-    let buf = RecordBuilder::with_size(4096)
+    // The attribute list and the resident value cross the first sector ends.
+    let value: Vec<u8> = (0..2800).map(|i| (i % 251) as u8).collect();
+    let list: Vec<u8> = (0..30).flat_map(|i| list_entry(DATA, 1000 + i)).collect();
+    let mut buf = RecordBuilder::with_size(4096)
         .resident(ATTRIBUTE_LIST, "", &list)
         .file_name(root(), "big", WIN32)
         .resident(DATA, "", &value)
         .build();
-    let record = parse(buf, 40);
-    assert_eq!(record.logical, 2000);
+    // The words the update sequence array holds for the end of each block.
+    let saved = buf[0x32..0x42].to_vec();
+    let record = parse_record(&mut buf, 40).unwrap().unwrap();
+    for (block, word) in saved.chunks(2).enumerate() {
+        let tail = (block + 1) * 512 - 2;
+        assert_eq!(&buf[tail..tail + 2], word, "block {block}");
+    }
+    assert_eq!(record.logical, 2800);
     assert_eq!(record.links, [link(root(), "big")]);
-    // These references sit across sector ends, so they prove the bytes were restored.
     assert_eq!(
         record.attribute_list,
-        Some(AttributeList::Resident((1000..1040).collect()))
+        Some(AttributeList::Resident((1000..1030).collect()))
     );
 }
 
@@ -461,15 +494,153 @@ fn impossible_size_is_an_error() {
     assert_eq!(parse_record(&mut buf, 40), Err(RecordError::BadAttribute));
 }
 
+/// Offset of the first attribute of this type in a built record.
+fn attribute_offset(buf: &[u8], kind: u32) -> usize {
+    let mut at = 0x48;
+    while u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) != kind {
+        at += u32::from_le_bytes(buf[at + 4..at + 8].try_into().unwrap()) as usize;
+    }
+    at
+}
+
+fn assert_refused(mut buf: Vec<u8>, what: &str) {
+    assert_eq!(
+        parse_record(&mut buf, 40),
+        Err(RecordError::BadAttribute),
+        "{what}"
+    );
+}
+
 #[test]
-fn compressed_size_overlapping_the_runs_is_an_error() {
+fn compressed_size_overlapping_the_name_or_runs_is_an_error() {
     // Flagged as compressed, but with the short header: no room for the size.
-    let mut buf = file()
-        .non_resident(DATA, "long stream name", NonResident::plain(1, 100))
+    for name in ["", "extra", "long stream name"] {
+        let mut buf = file()
+            .non_resident(DATA, name, NonResident::plain(1, 100))
+            .build();
+        let data = attribute_offset(&buf, DATA);
+        put16(&mut buf, data + 0x0C, COMPRESSED);
+        assert_refused(buf, name);
+    }
+}
+
+#[test]
+fn overlapping_parts_of_an_attribute_are_errors() {
+    let non_resident = || {
+        file()
+            .non_resident(DATA, "extra", NonResident::plain(1, 100))
+            .build()
+    };
+    let resident = || file().resident(DATA, "extra", &[1; 16]).build();
+    // Offset of a field in the attribute and the value that damages it.
+    let cases: [(&str, bool, usize, u16); 10] = [
+        ("runs outside", true, 0x20, 0xFFFF),
+        ("runs in the header", true, 0x20, 0x20),
+        ("runs in the name", true, 0x20, 0x44),
+        ("name in the header", true, 0x0A, 0x20),
+        ("name over the runs", true, 0x0A, 0x48),
+        ("name outside", true, 0x0A, 0xFFF0),
+        ("value outside", false, 0x14, 0xFFFF),
+        ("value in the header", false, 0x14, 0x08),
+        ("value in the name", false, 0x14, 0x18),
+        ("name in the header", false, 0x0A, 0x08),
+    ];
+    for (what, is_non_resident, field, value) in cases {
+        let mut buf = if is_non_resident {
+            non_resident()
+        } else {
+            resident()
+        };
+        let data = attribute_offset(&buf, DATA);
+        put16(&mut buf, data + field, value);
+        assert_refused(buf, what);
+    }
+}
+
+#[test]
+fn malformed_names_are_errors() {
+    for name in ["", "other.txt\0.log", "a/b", "a\\b"] {
+        for namespace in [POSIX, WIN32, DOS] {
+            let buf = RecordBuilder::new()
+                .file_name(root(), name, namespace)
+                .build();
+            assert_refused(buf, name);
+        }
+    }
+    let buf = RecordBuilder::new()
+        .directory()
+        .file_name(root(), ".", WIN32_AND_DOS)
         .build();
-    let data = buf.windows(4).position(|w| w == [0x80, 0, 0, 0]).unwrap();
-    put16(&mut buf, data + 0x0C, COMPRESSED);
-    assert_eq!(parse_record(&mut buf, 40), Err(RecordError::BadAttribute));
+    assert_eq!(parse(buf, 5).links, [link(root(), ".")]);
+}
+
+#[test]
+fn repeated_attribute_is_an_error() {
+    let data = || NonResident::plain(1, 100);
+    let cases = [
+        file()
+            .non_resident(DATA, "", data())
+            .non_resident(DATA, "", data()),
+        file()
+            .resident(DATA, "", b"a")
+            .non_resident(DATA, "", data()),
+        file()
+            .non_resident(DATA, "a", data())
+            .non_resident(DATA, "b", data())
+            .non_resident(DATA, "a", data()),
+        // Out of the order NTFS keeps, so that the two are apart.
+        file()
+            .resident(DATA, "", b"a")
+            .non_resident(BITMAP, "", data())
+            .resident(DATA, "", b"a"),
+        file().standard_information(FILETIME, 0),
+    ];
+    for (case, builder) in cases.into_iter().enumerate() {
+        assert_refused(builder.build(), &format!("case {case}"));
+    }
+}
+
+#[test]
+fn distinct_streams_and_later_parts_are_not_repeats() {
+    let mut later = NonResident::plain(2, 100);
+    later.start_vcn = 1;
+    later.last_vcn = 2;
+    let buf = file()
+        .file_name(root(), "second", WIN32)
+        .non_resident(DATA, "", NonResident::plain(1, 100))
+        .non_resident(DATA, "", later)
+        .non_resident(DATA, "a", NonResident::plain(1, 100))
+        .non_resident(DATA, "A", NonResident::plain(1, 100))
+        .non_resident(INDEX_ALLOCATION, "a", NonResident::plain(1, 100))
+        .build();
+    let record = parse(buf, 40);
+    assert_eq!((record.logical, record.allocated), (100, 16_384));
+    assert_eq!(record.links.len(), 2);
+}
+
+#[test]
+fn runs_must_cover_the_stated_clusters() {
+    let with = |start_vcn, last_vcn, runs: &[u8]| {
+        let mut data = NonResident::plain(4, 100);
+        data.start_vcn = start_vcn;
+        data.last_vcn = last_vcn;
+        data.runs = runs.to_vec();
+        file().non_resident(DATA, "", data).build()
+    };
+    let four = encode_runs(&[(Some(100), 4)]);
+    for (start, last) in [(0, 2), (0, 4), (0, u64::MAX), (2, 3), (9, 0)] {
+        assert_refused(with(start, last, &four), &format!("{start}..={last}"));
+    }
+    // No end marker before the attribute ends.
+    assert_refused(
+        with(0, 3, &[0x11, 0x04, 0x64, 0x11, 0x01, 0x01, 0x11, 0x01]),
+        "end",
+    );
+    // An empty stream states the cluster before the first, or zero.
+    for last in [u64::MAX, 0] {
+        let record = parse(with(0, last, &[0]), 40);
+        assert_eq!(record.logical, 100);
+    }
 }
 
 #[test]
@@ -492,7 +663,7 @@ fn negative_run_offsets_decode() {
 
 #[test]
 fn broken_runs_are_errors() {
-    let cases: [&[u8]; 7] = [
+    let cases: [&[u8]; 10] = [
         // No end marker.
         &[0x11, 0x01, 0x01],
         &[],
@@ -506,6 +677,16 @@ fn broken_runs_are_errors() {
         &[0x11, 0x01, 0xFF, 0x00],
         // Empty run.
         &[0x11, 0x00, 0x01, 0x00],
+        // Negative length.
+        &[0x11, 0x80, 0x01, 0x00],
+        // The run ends past the largest cluster number.
+        &[
+            0x81, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x00,
+        ],
+        // The runs together cover more clusters than a stream can have.
+        &[
+            0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x01, 0x01, 0x00,
+        ],
     ];
     for bytes in cases {
         assert_eq!(

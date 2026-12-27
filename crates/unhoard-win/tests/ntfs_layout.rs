@@ -809,11 +809,14 @@ fn attribute_runs_returns_the_named_non_resident_attribute() {
     assert_eq!(data.len(), 1);
     assert_eq!(data[0].start_vcn, 5);
     assert_eq!(data[0].runs, [run(30, 2), run(3, 1)]);
-    assert_eq!((data[0].real, data[0].initialized), (100, 100));
+    // Only the first extent of an attribute has its sizes.
+    assert_eq!((data[0].real, data[0].initialized), (0, 0));
     assert_eq!(
         attribute_runs(&buf, DATA, "Bad").unwrap()[0].runs,
         [run(7, 1)]
     );
+    let bad = attribute_runs(&buf, DATA, "Bad").unwrap();
+    assert_eq!((bad[0].real, bad[0].initialized), (10, 10));
     assert!(
         attribute_runs(&buf, INDEX_ALLOCATION, "")
             .unwrap()
