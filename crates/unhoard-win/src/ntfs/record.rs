@@ -679,10 +679,7 @@ impl Parser {
         let value = parts.body;
         match kind {
             STANDARD_INFORMATION => {
-                let filetime = u64_at(value, 0x08)?;
-                // At most 1.9e12 seconds, far inside the range of i64.
-                let seconds = (filetime / FILETIME_PER_SECOND) as i64;
-                self.record.modified = Some(seconds - FILETIME_EPOCH_SECONDS);
+                self.record.modified = Some(unix_time(u64_at(value, 0x08)?));
                 self.file_attributes = u32_at(value, 0x20)?;
             }
             ATTRIBUTE_LIST => {
@@ -757,6 +754,13 @@ impl Parser {
         }
         Ok(())
     }
+}
+
+/// From hundreds of nanoseconds since 1601 to Unix seconds. Unlike a listing, the index has no
+/// value that means unknown.
+pub(crate) fn unix_time(filetime: u64) -> i64 {
+    // At most 1.9e12 seconds, far inside the range of i64.
+    (filetime / FILETIME_PER_SECOND) as i64 - FILETIME_EPOCH_SECONDS
 }
 
 fn list_references(mut entries: &[u8]) -> Result<Vec<u64>, RecordError> {

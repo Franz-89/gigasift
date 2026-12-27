@@ -14,8 +14,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::mem::{self, offset_of};
+use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,11 +26,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use unhoard_actions::{Failure, Kind, State};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
+use unhoard_win::act::{Step, WinPlatform, at, forget_ids};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
@@ -45,9 +48,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileStandardInfo,
-    GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW,
-    GetVolumePathNameW, QueryDosDeviceW, SetVolumeMountPointW, WofIsExternalFile,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
+    FileStandardInfo, GetDiskFreeSpaceW, GetFileInformationByHandleEx,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, QueryDosDeviceW, SetVolumeMountPointW,
+    WofIsExternalFile,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -73,6 +77,14 @@ use windows_sys::Win32::System::Threading::{
     OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
     WaitForSingleObject,
 };
+
+#[path = "support/junction.rs"]
+mod junction;
+#[path = "support/scanned.rs"]
+mod scanned;
+
+use junction::turn_into_junction;
+use scanned::scanned_state;
 
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// NTFS keeps its own files in the records below this one.
@@ -2245,4 +2257,360 @@ fn refresh_equals_full_scan_after_10000_changes() {
     let refresh = refresh.unwrap();
     assert!(matches!(refresh, Refresh::Updated { .. }), "{refresh:?}");
     check_tree(&fixture, &tree, "after the volume was dismounted");
+}
+
+/// Opens everything of the fixture, which is in the folder `items` of the scanned root, and holds
+/// it against the scan: listed with its folder, and each entry as an item of its own.
+fn check_opened(fixture: &Fixture, scan: &ScanOutcome, root: &Path, what: &str) {
+    let tree = &scan.tree;
+    let platform = WinPlatform::new(root, tree, scan.meta.volume_id, scan.method).unwrap();
+    let open = |below: &Key| {
+        let mut path = vec![tree.name(tree.root()), &b"items"[..]];
+        path.extend(below.iter().map(Vec::as_slice));
+        platform.open(&path)
+    };
+    let mut expected = entries(tree, |id| {
+        tree.parent(id) == Some(tree.root()) && tree.name(id) != b"items"
+    });
+    let top = expected.remove(&vec![b"items".to_vec()]).unwrap();
+    let expected: BTreeMap<Key, State> = expected
+        .into_iter()
+        .map(|(mut key, id)| {
+            key.remove(0);
+            (key, scanned_state(tree, id))
+        })
+        .collect();
+    assert_eq!(expected.len(), fixture.items.len(), "{what}");
+
+    // The index has the id and date of everything. A folder scan numbers folders itself, and has
+    // the dates of folders and links as their own folders were last told them.
+    let same = |scanned: &State, found: &State| match scan.method {
+        Method::FileIndex => scanned == found && platform.lasting_id(found.file_id),
+        Method::Walk => {
+            let file = scanned.kind == Kind::File;
+            (scanned.kind, scanned.logical, scanned.cloud)
+                == (found.kind, found.logical, found.cloud)
+                && (!file || scanned.modified == found.modified)
+                && (!platform.lasting_id(scanned.file_id) || scanned.file_id == found.file_id)
+        }
+    };
+    let held = open(&Vec::new()).unwrap();
+    let state = platform.state(&held).unwrap();
+    let scanned = scanned_state(tree, top);
+    assert!(same(&scanned, &state), "{what}: {state:?}, {scanned:?}");
+
+    let mut found = BTreeMap::new();
+    let mut folders = vec![Key::new()];
+    let listing = platform.contents(&held, &mut |entry| {
+        let mut key = folders[entry.folder as usize].clone();
+        key.push(entry.name.to_vec());
+        folders.push(key.clone());
+        assert!(found.insert(key, entry.state).is_none(), "listed twice");
+        ControlFlow::Continue(())
+    });
+    assert_eq!(listing, Ok(()), "{what}");
+
+    let mut differences = Vec::new();
+    for (key, scanned) in &expected {
+        match found.get(key) {
+            Some(state) if same(scanned, state) => {}
+            state => differences.push(format!(
+                "{}: listed {state:?}, scanned {scanned:?}",
+                shown(key)
+            )),
+        }
+    }
+    for (key, listed) in &found {
+        if !expected.contains_key(key) {
+            differences.push(format!("{}: not in the scan", shown(key)));
+        }
+        let state = open(key).and_then(|held| platform.state(&held));
+        if state.as_ref() != Ok(listed) {
+            differences.push(format!(
+                "{}: opened {state:?}, listed {listed:?}",
+                shown(key)
+            ));
+        }
+    }
+    println!("{what}: {} entries opened", found.len());
+    report(what, differences);
+}
+
+/// Ids that are said to last stay the same in another folder, as in the Bin.
+fn check_ids_last(root: &Path, scan: &ScanOutcome, last: Option<bool>) {
+    let platform = WinPlatform::new(root, &scan.tree, scan.meta.volume_id, scan.method).unwrap();
+    let state = |names: &[&str]| {
+        let mut path = vec![scan.tree.name(scan.tree.root())];
+        path.extend(names.iter().map(|name| name.as_bytes()));
+        platform.state(&platform.open(&path).unwrap()).unwrap()
+    };
+    let ids = root.join("ids");
+    fs::create_dir_all(ids.join("elsewhere")).unwrap();
+    fs::create_dir(ids.join("folder")).unwrap();
+    write_data(ids.join("file"), 5_000);
+    for name in ["file", "folder"] {
+        let before = state(&["ids", name]);
+        fs::rename(ids.join(name), ids.join("elsewhere").join(name)).unwrap();
+        let after = state(&["ids", "elsewhere", name]);
+        let lasting = platform.lasting_id(before.file_id);
+        println!(
+            "{name}: id {:x}, then {:x}, lasting {lasting}",
+            before.file_id, after.file_id
+        );
+        if lasting {
+            assert_eq!(before.file_id, after.file_id, "{name}");
+        }
+        assert_eq!(platform.lasting_id(after.file_id), lasting);
+        assert!(last.is_none_or(|last| last == lasting), "{name}: {lasting}");
+    }
+}
+
+/// Another folder in the place of a scanned one is told from it on every file system.
+fn check_replaced_root(root: &Path, volume: &Volume) {
+    let folder = root.join("scanned");
+    fs::create_dir(&folder).unwrap();
+    write_data(folder.join("file"), 100);
+    let scan = walk(&folder, volume);
+    let platform = WinPlatform::new(&folder, &scan.tree, scan.meta.volume_id, scan.method).unwrap();
+    let path = [scan.tree.name(scan.tree.root()), b"file"];
+    assert!(platform.open(&path).is_ok());
+
+    let created = fs::metadata(&folder).unwrap().created().unwrap();
+    fs::rename(&folder, root.join("scanned before")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    // The date of the first, as a copy or a backup can have.
+    let replaced = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&folder)
+        .unwrap();
+    let date = fs::FileTimes::new().set_created(created);
+    replaced.set_times(date).unwrap();
+    drop(replaced);
+    assert_eq!(fs::metadata(&folder).unwrap().created().unwrap(), created);
+    write_data(folder.join("file"), 100);
+    let opened = platform.open(&path);
+    assert!(matches!(opened, Err(Failure::Other(_))), "{opened:?}");
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn opened_items_match_the_scans() {
+    let (root, volume) = drive();
+    let items = root.join("items");
+    fs::create_dir(&items).unwrap();
+    let mut fixture = Fixture::new(&items);
+    if volume.file_system != "NTFS" {
+        for folder in 0..5 {
+            let path = fixture.folder(items.join(format!("folder {folder}")));
+            for file in 0..100 {
+                fixture.file(path.join(format!("file {file}")), file * 100);
+            }
+        }
+        fixture.file(
+            items.join(OsString::from_wide(&[0x61, 0xD800, 0x62])),
+            3_000,
+        );
+        if volume.file_system == "ReFS" {
+            let original = fixture.file(items.join("two names"), 100_000);
+            fixture.other_name(&original, items.join("the second name"));
+        }
+        let scan = walk(&root, &volume);
+        check_opened(&fixture, &scan, &root, "folders");
+        // On FAT an id is only the place of an entry; on ReFS most do not fit the tree.
+        let last = (volume.file_system == "exFAT").then_some(false);
+        check_ids_last(&root, &scan, last);
+        check_replaced_root(&root, &volume);
+        return;
+    }
+
+    let made = populate(&mut fixture, u64::from(ntfs_data(&root).BytesPerCluster));
+    flush(&root);
+    let index = index_scan(&volume);
+    assert_eq!(index.method, Method::FileIndex);
+    // A listing alone would have an old size here.
+    assert_eq!(
+        listed_size(&fixture.path(&made.looked_at)),
+        SIZE_WHEN_LINKED
+    );
+    check_opened(&fixture, &index, &root, "index");
+    let scan = walk(&root, &volume);
+    check_opened(&fixture, &scan, &root, "folders");
+    check_ids_last(&root, &index, Some(true));
+    check_replaced_root(&root, &volume);
+    check_mounted_in_a_folder(&volume);
+}
+
+/// A volume mounted in a folder is the root there, and the folder it leaves is not.
+fn check_mounted_in_a_folder(volume: &Volume) {
+    let folder = tempfile::TempDir::new().unwrap();
+    let mounted = Mounted::new(folder.path());
+    let root = PathBuf::from(&mounted.0);
+    let index = index_scan(&Volume {
+        root: mounted.0.clone(),
+        ..volume.clone()
+    });
+    let new = || WinPlatform::new(&root, &index.tree, index.meta.volume_id, index.method);
+    let platform = new().unwrap();
+    let path = [index.tree.name(index.tree.root()), b"items"];
+    assert!(platform.open(&path).is_ok());
+
+    drop(mounted);
+    fs::create_dir(folder.path().join("items")).unwrap();
+    let opened = platform.open(&path);
+    assert!(matches!(opened, Err(Failure::Other(_))), "{opened:?}");
+    assert!(new().is_err());
+}
+
+/// The volume of the temporary folders and the test disk with the same paths: these do not tell
+/// what is on one from what is on the other.
+struct TwoVolumes {
+    _folder: tempfile::TempDir,
+    here: PathBuf,
+    there: PathBuf,
+    scan: ScanOutcome,
+    platform: WinPlatform,
+}
+
+impl TwoVolumes {
+    /// `top\sub` with `file` and the folder `inner` on both, and `inner\foreign` on the test disk.
+    fn new(root: &Path, volume: &Volume) -> Self {
+        let folder = tempfile::TempDir::new().unwrap();
+        // Without short names, and as people write it.
+        let real = fs::canonicalize(folder.path()).unwrap();
+        let here = PathBuf::from(real.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let there = root.join(here.to_str().unwrap().get(3..).unwrap());
+        for place in [&here, &there] {
+            fs::create_dir_all(place.join(r"top\sub\inner")).unwrap();
+            write_data(place.join(r"top\sub\file"), 100);
+        }
+        write_data(there.join(r"top\sub\inner\foreign"), 100);
+        let scan = walk(&here, volume);
+        let platform = WinPlatform::new(&here, &scan.tree, scan.meta.volume_id, scan.method);
+        Self {
+            _folder: folder,
+            here,
+            there,
+            scan,
+            platform: platform.unwrap(),
+        }
+    }
+
+    fn open(&self, below: &[&str]) -> Result<unhoard_win::act::Held, Failure> {
+        let mut path = vec![self.scan.tree.name(self.scan.tree.root())];
+        path.extend(below.iter().map(|name| name.as_bytes()));
+        self.platform.open(&path)
+    }
+
+    /// Empties `top\sub` and makes it lead to the folder of the same path on the test disk.
+    fn swap(&self) -> impl Fn() + use<> {
+        let away = self.here.join("away");
+        let (here, there) = (self.here.join(r"top\sub"), self.there.join(r"top\sub"));
+        move || {
+            fs::create_dir(&away).unwrap();
+            for name in ["file", "inner"] {
+                fs::rename(here.join(name), away.join(name)).unwrap();
+            }
+            turn_into_junction(&here, &there);
+            assert!(here.join(r"inner\foreign").exists());
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn the_same_path_on_another_volume_is_not_the_item() {
+    let (root, volume) = drive();
+
+    // An item is opened below a folder that is already held.
+    let volumes = TwoVolumes::new(&root, &volume);
+    assert!(volumes.open(&["top", "sub", "file"]).is_ok());
+    at(Step::FolderHeld, || {});
+    at(Step::FolderHeld, volumes.swap());
+    let opened = volumes.open(&["top", "sub", "file"]);
+    let state = opened.map(|held| volumes.platform.state(&held));
+    println!("opened: {state:?}");
+    let on_another = matches!(&state, Err(Failure::Other(_) | Failure::Missing));
+
+    // A folder is entered that was listed before.
+    let volumes = TwoVolumes::new(&root, &volume);
+    let held = volumes.open(&["top"]).unwrap();
+    let swap = volumes.swap();
+    let mut seen = Vec::new();
+    let listing = volumes.platform.contents(&held, &mut |entry| {
+        seen.push(String::from_utf8_lossy(entry.name).into_owned());
+        // The last of the two in `sub`, in the order of their names.
+        if entry.name == b"inner" {
+            swap();
+        }
+        ControlFlow::Continue(())
+    });
+    println!("listed: {listing:?}, {seen:?}");
+
+    assert!(on_another, "{state:?}");
+    assert!(matches!(listing, Err(Failure::Other(_))), "{listing:?}");
+    assert!(!seen.contains(&"foreign".to_string()), "{seen:?}");
+}
+
+/// A share is what the user chose to scan, unlike a link to one. It is acted on if it gives ids.
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn a_chosen_share_is_opened_like_a_folder() {
+    let (root, volume) = drive();
+    let folder = root.join("shared items");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    write_data(folder.join(r"sub\file"), 5_000);
+    let name = "unhoard-items";
+    let _share = Alias::new(
+        "net",
+        &["share", &format!("{name}={}", folder.display())],
+        ["share", name, "/delete"],
+    );
+    let root = PathBuf::from(format!(r"\\localhost\{name}"));
+    let scan = walk(&root, &volume);
+    let new = || WinPlatform::new(&root, &scan.tree, scan.meta.volume_id, scan.method);
+    if volume.file_system == "exFAT" {
+        // It has no ids to give, and nothing tells what is opened again from another.
+        let why = new().map(|_| ()).unwrap_err().to_string();
+        assert!(why.contains("does not tell"), "{why}");
+        return;
+    }
+    let platform = new().unwrap();
+    let tree = &scan.tree;
+    let root_name = tree.name(tree.root());
+    let sub = tree.children(tree.root()).next().unwrap();
+    let file = tree.children(sub).next().unwrap();
+    // A folder scan makes up some ids.
+    let expected = |node| State {
+        file_id: 0,
+        ..scanned_state(tree, node)
+    };
+    let without_id = |state| State {
+        file_id: 0,
+        ..state
+    };
+
+    let held = platform.open(&[root_name, b"sub", b"file"]).unwrap();
+    let state = platform.state(&held).unwrap();
+    assert_eq!(without_id(state), expected(file));
+    assert!(!platform.lasting_id(state.file_id));
+    let held = platform.open(&[root_name, b"sub"]).unwrap();
+    assert_eq!(without_id(platform.state(&held).unwrap()), expected(sub));
+    let contents = || {
+        let mut seen = Vec::new();
+        let listing = platform.contents(&held, &mut |entry| {
+            seen.push((entry.name.to_vec(), without_id(entry.state)));
+            ControlFlow::Continue(())
+        });
+        listing.map(|()| seen)
+    };
+    assert_eq!(contents(), Ok(vec![(b"file".to_vec(), expected(file))]));
+
+    // As from a server that stops giving ids.
+    forget_ids(u32::MAX);
+    let (again, listing) = (new().map(|_| ()), contents());
+    forget_ids(0);
+    let why = again.unwrap_err().to_string();
+    assert!(why.contains("does not tell"), "{why}");
+    assert!(matches!(listing, Err(Failure::Other(_))), "{listing:?}");
 }

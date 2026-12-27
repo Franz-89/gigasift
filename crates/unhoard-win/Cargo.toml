@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+# Lets tests act between two steps of the code. Only the tests of this crate turn it on.
+test-hooks = []
+
 [target.'cfg(windows)'.dependencies]
 unhoard-actions.workspace = true
 unhoard-core.workspace = true
@@ -32,6 +36,7 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "3"
+unhoard-win = { path = ".", features = ["test-hooks"] }
 windows-sys = { workspace = true, features = [
     "Win32_Security_Authorization",
     "Win32_System_JobObjects",
