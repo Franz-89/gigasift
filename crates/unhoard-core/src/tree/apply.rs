@@ -248,11 +248,19 @@ impl Tree {
         let key = |&n: &u32| (nodes[n as usize].file_id, n);
         let mut fresh = update.allocated.clone();
         fresh.sort_unstable_by_key(key);
-        self.by_file_id.retain(|&n| !stale[n as usize]);
-        grow(&mut self.by_file_id, fresh.len());
-        self.by_file_id.extend(fresh);
-        // The stable sort merges the two sorted runs in one pass.
-        self.by_file_id.sort_by_key(key);
+        let list = &mut self.by_file_id;
+        list.retain(|&n| !stale[n as usize]);
+        grow(list, fresh.len());
+        // The places are searched for, as a merge would look at the id of every node, all over
+        // the memory. From the end, so that every entry moves once.
+        let mut end = list.len();
+        list.resize(end + fresh.len(), NONE);
+        for (before, new) in fresh.iter().enumerate().rev() {
+            let at = list[..end].partition_point(|n| key(n) < key(new));
+            list.copy_within(at..end, at + before + 1);
+            list[at + before] = *new;
+            end = at;
+        }
     }
 
     /// Hangs every pending node from the parent it names, or from the orphans.
@@ -562,10 +570,15 @@ fn holds_entries(flags: Flags) -> bool {
     flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::LINK)
 }
 
+/// Room for later entries in a list of this length.
+pub(super) fn spare(length: usize) -> usize {
+    length / 64
+}
+
 /// Makes room without the doubling of `Vec`, which the memory budget cannot take.
 fn grow<T>(list: &mut Vec<T>, extra: usize) {
     if list.capacity() - list.len() < extra {
-        list.reserve_exact(extra + list.len() / 64);
+        list.reserve_exact(extra + spare(list.len()));
     }
 }
 
@@ -584,6 +597,7 @@ fn replace<T>(list: &mut Vec<T>, updates: BTreeMap<u32, Option<T>>, node: impl F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot::{SnapshotMeta, load_sized, save};
     use crate::tree::TreeBuilder;
 
     fn lost_file(file_id: u64) -> Change {
@@ -636,6 +650,93 @@ mod tests {
             tree.apply_within(&[change], node_limit, name_limit);
             assert_eq!(tree.skipped(), u64::MAX);
         }
+    }
+
+    fn named(file_id: u64, name: String) -> OwnedRecord {
+        OwnedRecord {
+            file_id,
+            links: vec![OwnedLink {
+                parent_id: 5,
+                name: name.into_bytes(),
+            }],
+            logical: 1,
+            allocated: 1,
+            modified: 0,
+            flags: Flags::default(),
+        }
+    }
+
+    #[test]
+    fn a_few_changes_do_not_move_a_loaded_tree_in_memory() {
+        let mut builder = TreeBuilder::new(5, b"root");
+        for file_id in 10..6_410 {
+            named(file_id, format!("{file_id}")).with_record(|record| builder.add(record));
+        }
+        let meta = SnapshotMeta {
+            volume_id: 1,
+            taken_at: 2,
+            cursor: Vec::new(),
+        };
+        let mut bytes = Vec::new();
+        save(&builder.finish(), &meta, &mut bytes).unwrap();
+        let (mut tree, _) = load_sized(&mut &bytes[..], bytes.len() as u64).unwrap();
+        let places = |tree: &Tree| {
+            let (nodes, names) = (tree.nodes.as_ptr().addr(), tree.names.as_ptr().addr());
+            (nodes, names, tree.by_file_id.as_ptr().addr())
+        };
+        let (before, reserved) = (places(&tree), tree.heap_bytes());
+
+        // One in 64 of the entries.
+        let changes: Vec<Change> = (0..100)
+            .map(|n| Change::Set(named(10_000 + n, format!("{n}"))))
+            .collect();
+        tree.apply(&changes);
+        assert_eq!(tree.len(), 6_501);
+        assert_eq!((places(&tree), tree.heap_bytes()), (before, reserved));
+    }
+
+    #[test]
+    fn the_order_by_file_id_holds_wherever_files_come_and_go() {
+        let ids = |of: &[u64]| -> Vec<Change> {
+            let records = of.iter().map(|&id| named(id, format!("{id}")));
+            records.map(Change::Set).collect()
+        };
+        let gone = |file_id| Change::Remove { file_id };
+        let mut tree = TreeBuilder::new(5, b"root").finish();
+        for (mut changes, removed, expected) in [
+            (ids(&[30, 10, 20]), &[][..], &[5, 10, 20, 30][..]),
+            // At both ends, next to each other and in between.
+            (
+                ids(&[1, 40, 41, 15, 25, 16]),
+                &[],
+                &[1, 5, 10, 15, 16, 20, 25, 30, 40, 41],
+            ),
+            // Into the places of those that go.
+            (
+                ids(&[2, 17, 50]),
+                &[1, 16, 41],
+                &[2, 5, 10, 15, 17, 20, 25, 30, 40, 50],
+            ),
+            (ids(&[]), &[2, 50, 20], &[5, 10, 15, 17, 25, 30, 40]),
+        ] {
+            changes.extend(removed.iter().copied().map(gone));
+            tree.apply(&changes);
+            let order: Vec<u64> = (tree.by_file_id.iter())
+                .map(|&n| tree.nodes[n as usize].file_id)
+                .collect();
+            assert_eq!(order, expected);
+        }
+
+        // Names of one file go by the place of their nodes.
+        let mut twice = named(17, "a".to_string());
+        twice.links.push(OwnedLink {
+            parent_id: 5,
+            name: b"b".to_vec(),
+        });
+        tree.apply(&[Change::Set(twice)]);
+        let sorted = |list: &[u32]| list.is_sorted_by_key(|&n| (tree.nodes[n as usize].file_id, n));
+        assert!(sorted(&tree.by_file_id));
+        assert_eq!(tree.nodes_of(17).len(), 2);
     }
 
     #[test]

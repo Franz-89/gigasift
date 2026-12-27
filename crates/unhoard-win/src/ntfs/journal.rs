@@ -12,7 +12,7 @@ use unhoard_core::change::{Change, OwnedRecord};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{FullScanReason, Progress, Refresh, ScanError};
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::Tree;
+use unhoard_core::tree::{NodeId, Tree};
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_JOURNAL_DELETE_IN_PROGRESS,
     ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
@@ -161,6 +161,8 @@ pub(crate) struct Retries {
     /// How long to wait before each further round: Windows can take a moment to write down all
     /// the records it has changed.
     pub pauses: [Duration; 2],
+    /// How many of these rounds there can be.
+    pub rounds: usize,
     /// Records read again at most, in all rounds. Those that a file lists without having them
     /// count from the first round on.
     pub records: usize,
@@ -170,6 +172,7 @@ pub(crate) struct Retries {
 
 pub(crate) const RETRIES: Retries = Retries {
     pauses: [Duration::from_millis(100), Duration::from_millis(400)],
+    rounds: 2,
     records: 20_000,
     // Some 350 MB with what is made of them. The largest files alone, which are always read, can
     // have lists of eight thousand each.
@@ -208,6 +211,8 @@ pub(crate) enum Gathered {
         changed: u64,
         /// Files and records that could not be made sense of.
         unreadable: u64,
+        /// Whether a file was not consistent, or not readable, to the end.
+        in_doubt: bool,
     },
 }
 
@@ -272,6 +277,7 @@ pub(crate) fn gather(
         taken_at,
         changed: changed.len() as u64,
         unreadable,
+        in_doubt: !doubtful.is_empty(),
     })
 }
 
@@ -285,6 +291,7 @@ pub(crate) fn commit(gathered: Gathered, tree: &mut Tree, meta: &mut SnapshotMet
             taken_at,
             changed,
             unreadable,
+            in_doubt: _,
         } => {
             // What stays damaged is found by each refresh and may have been counted by the scan
             // too, so it only counts as far as it is more than what is known.
@@ -331,7 +338,7 @@ fn read_in_rounds<'a>(
     };
     let mut strays = HashSet::new();
     let mut left = retries.records;
-    let mut pauses = retries.pauses.into_iter();
+    let mut pauses = retries.pauses.into_iter().take(retries.rounds);
     loop {
         readings.read_all(ids, &mut left, cancel_reads)?;
         if readings.round == 0 {
@@ -566,36 +573,63 @@ pub(crate) fn most_changed(entries: usize) -> usize {
 /// a scan could not place, as it may have caught them half made, with the folders or files
 /// they belong to, and the largest ones. `None` if a full scan is the quicker way to so many.
 fn unannounced(tree: &Tree) -> Option<Vec<u64>> {
+    let number = |id| tree.file_id(id) & RECORD_NUMBER_MASK;
+    let is_extend = |id| number(id) == EXTEND_RECORD && tree.flags(id).contains(Flags::DIRECTORY);
     let mut ids = Vec::new();
     // On a small volume the files of the file system can be more than its share.
     let most = most_changed(tree.len()) + LARGEST_REREAD;
+    let mut add = |id: NodeId| {
+        ids.push(tree.file_id(id));
+        // What could not be read then would not have an entry of its own now.
+        ids.extend(tree.adopted_parent_id(id));
+        (ids.len() <= most).then_some(())
+    };
+    // What is in a folder that has no place itself is where it belongs.
+    for id in tree
+        .orphans()
+        .iter()
+        .flat_map(|&orphans| tree.children(orphans))
+    {
+        if number(id) >= FIRST_USER_RECORD {
+            add(id)?;
+        }
+    }
+
     // The smallest of the largest is on top.
     let mut largest = BinaryHeap::with_capacity(LARGEST_REREAD + 1);
-    let mut pending = vec![(tree.root(), false)];
-    while let Some((folder, within)) = pending.pop() {
-        // What is in a folder that has no place itself is where it belongs.
-        let unplaced = tree.flags(folder).contains(Flags::SYNTHETIC);
-        for id in tree.children(folder) {
-            let file_id = tree.file_id(id);
-            let number = file_id & RECORD_NUMBER_MASK;
-            let flags = tree.flags(id);
-            let synthetic = flags.contains(Flags::SYNTHETIC);
-            let special = within || number == EXTEND_RECORD;
-            if !synthetic && (special || unplaced || number < FIRST_USER_RECORD) {
-                ids.push(file_id);
-                // What could not be read then would not have an entry of its own now.
-                ids.extend(tree.adopted_parent_id(id));
-                if ids.len() > most {
-                    return None;
+    // In the order of the memory: from folder to folder takes several times as long.
+    for id in (1..tree.id_limit() as u32).map(NodeId) {
+        if !tree.contains(id) {
+            continue;
+        }
+        let flags = tree.flags(id);
+        if flags.contains(Flags::SYNTHETIC) {
+            continue;
+        }
+        if number(id) < FIRST_USER_RECORD {
+            add(id)?;
+        }
+        if is_extend(id) {
+            let mut pending = vec![id];
+            while let Some(folder) = pending.pop() {
+                for id in tree.children(folder) {
+                    if number(id) >= FIRST_USER_RECORD {
+                        add(id)?;
+                    }
+                    // A saved scan can have such folders inside each other. Each of them has a
+                    // turn of its own.
+                    if !is_extend(id) {
+                        pending.push(id);
+                    }
                 }
             }
-            if flags.contains(Flags::DIRECTORY) {
-                pending.push((id, special));
-            } else if !flags.contains(Flags::EXTRA_NAME) {
-                largest.push(Reverse((tree.totals(id).allocated, file_id)));
-                if largest.len() > LARGEST_REREAD {
-                    largest.pop();
-                }
+        } else if !flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::EXTRA_NAME) {
+            let file = Reverse((tree.totals(id).allocated, tree.file_id(id)));
+            if largest.len() < LARGEST_REREAD {
+                largest.push(file);
+            } else if largest.peek().is_some_and(|smallest| file < *smallest) {
+                largest.pop();
+                largest.push(file);
             }
         }
     }
@@ -724,6 +758,8 @@ pub(crate) struct VolumeChanges<'a> {
     readers: usize,
     /// How many entries of attribute lists may still be kept.
     listed_left: AtomicUsize,
+    /// The numbers of the records whose attribute list was read from the volume.
+    lists_read: Mutex<HashSet<u64>>,
     failures: Failures,
     records_read: AtomicUsize,
     /// The code of the last record read that failed.
@@ -746,10 +782,24 @@ impl<'a> VolumeChanges<'a> {
             limit,
             readers,
             listed_left: AtomicUsize::new(listed),
+            lists_read: Mutex::default(),
             failures: Failures::default(),
             records_read: AtomicUsize::new(0),
             last_failure: Mutex::default(),
         }
+    }
+
+    /// Whether no attribute list that was read from the volume belongs to a file that has
+    /// changed since `position`.
+    pub fn lists_unchanged_since(&self, position: &Cursor) -> Result<bool, ScanError> {
+        let lists_read = lock(&self.lists_read);
+        if lists_read.is_empty() {
+            return Ok(true);
+        }
+        let changed = self.changed_since(position)?;
+        // Beyond the limit there can be more than these.
+        let named = |id: &u64| lists_read.contains(&(id & RECORD_NUMBER_MASK));
+        Ok(changed.len() <= self.limit && !changed.iter().any(named))
     }
 
     /// Record `number` as the file system has it.
@@ -815,6 +865,7 @@ impl<'a> VolumeChanges<'a> {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
             .map_err(|_| too_much_to_read())?;
         if let Some(List::Elsewhere { runs, len }) = &piece.list {
+            lock(&self.lists_read).insert(number);
             let (source, geometry) = (self.source, self.geometry);
             // Its entries have been counted.
             let mut lists = Lists::NO_LIMIT;
@@ -1047,6 +1098,9 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use unhoard_core::record::{Link, Record};
+    use unhoard_core::tree::TreeBuilder;
+
     use super::*;
 
     fn entry(file: u64, parent: u64, reason: u32) -> Vec<u8> {
@@ -1088,6 +1142,106 @@ mod tests {
         let mut changed = HashSet::new();
         assert_eq!(collect(&entries, 100, &mut changed), Some(()));
         assert_eq!(changed, HashSet::from([1, 2, 10, 30]));
+    }
+
+    #[test]
+    fn what_the_journal_can_be_silent_about_is_found_wherever_it_is() {
+        const FOLDER: Flags = Flags::DIRECTORY;
+        const FILE: Flags = Flags(0);
+        let mut builder = TreeBuilder::new(5, b"T:\\");
+        let mut add = |file_id, parents: &[u64], allocated, flags| {
+            let name = format!("{file_id}");
+            let link = |&parent_id| Link {
+                parent_id,
+                name: name.as_bytes(),
+            };
+            builder.add(&Record {
+                file_id,
+                links: &parents.iter().map(link).collect::<Vec<_>>(),
+                logical: allocated,
+                allocated,
+                modified: 0,
+                flags,
+            });
+        };
+        // The sequence number is above the number of the record.
+        let sequence = 3 << 48;
+        add(sequence | 8, &[5], 0, FILE);
+        add(EXTEND_RECORD, &[5], 0, FOLDER);
+        add(24, &[EXTEND_RECORD], 0, FOLDER);
+        add(25, &[24], 0, FILE);
+        add(26, &[24, EXTEND_RECORD], 0, FILE);
+        // Without a place: a file, and a folder with a file of its own.
+        add(30, &[999], 0, FILE);
+        add(31, &[998], 0, FOLDER);
+        add(32, &[31], 0, FILE);
+        // Folders are not among the largest files, however large.
+        add(40, &[5], 1 << 40, FOLDER);
+        // Of two as large as each other the one with the higher id is taken, and a file with two
+        // names once.
+        add(1_000, &[40], 100, FILE);
+        add(1_001, &[40, 5], 100, FILE);
+        for n in 0..255 {
+            add(2_000 + n, &[40], 1_000 + n, FILE);
+        }
+        add(9, &[5], 0, FILE);
+        add(27, &[24], 0, FILE);
+        add(3_000, &[40], 1 << 30, FILE);
+        let mut tree = builder.finish();
+        // The places of removed files stay in between.
+        tree.apply(&[9, 27, 3_000].map(|file_id| Change::Remove { file_id }));
+
+        let mut found = unannounced(&tree).unwrap();
+        found.sort_unstable();
+        let special = [5, EXTEND_RECORD, 24, 25, 26, 26, 30, 31, 998, 999];
+        let mut expected = special.to_vec();
+        expected.extend([1_001, sequence | 8]);
+        expected.extend(2_000..2_255);
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn folders_of_the_file_system_inside_each_other_are_walked_once() {
+        // What a saved scan can say, as nothing in it is taken on trust: the same record number
+        // again and again, each time with another sequence number.
+        const DEPTH: u64 = 2_000;
+        let extend = |n: u64| n << 48 | EXTEND_RECORD;
+        let mut builder = TreeBuilder::new(5, b"T:\\");
+        let mut add = |file_id, parent_id, flags| {
+            builder.add(&Record {
+                file_id,
+                links: &[Link {
+                    parent_id,
+                    name: b"name",
+                }],
+                logical: 0,
+                allocated: 0,
+                modified: 0,
+                flags,
+            });
+        };
+        for n in 0..DEPTH {
+            let parent = if n == 0 { 5 } else { 1_000 + n - 1 };
+            add(extend(n), parent, Flags::DIRECTORY);
+            add(1_000 + n, extend(n), Flags::DIRECTORY);
+        }
+        // So many that a share of them is more than the folders above.
+        for n in 0..20 * DEPTH {
+            add(100_000 + n, 5, Flags(0));
+        }
+        let tree = builder.finish();
+
+        let found = unannounced(&tree).unwrap();
+
+        let mut times = HashMap::new();
+        for id in found {
+            *times.entry(id).or_insert(0) += 1;
+        }
+        for n in 0..DEPTH {
+            assert_eq!(times.get(&extend(n)), Some(&1), "{n}");
+            assert_eq!(times.get(&(1_000 + n)), Some(&1), "{n}");
+        }
     }
 
     fn wide_entry(file: u64, parent: u64, reason: u32) -> Vec<u8> {

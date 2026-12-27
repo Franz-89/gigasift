@@ -2,6 +2,7 @@
 //! build a tree from them again. Totals, child links and name positions are
 //! left out, so that a saved scan cannot disagree with itself about them.
 
+use super::apply::spare;
 use super::{NONE, Node, NodeId, ORPHANS_FILE_ID, ORPHANS_NAME, Own, ROOT, Tree};
 use crate::record::Flags;
 use crate::snapshot::SnapshotError;
@@ -51,6 +52,10 @@ fn grow_towards<T>(vec: &mut Vec<T>, additional: usize, total: u64) -> Result<()
         .max(needed);
     vec.try_reserve_exact(room - vec.len())
         .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
+}
+
+fn with_spare(length: usize) -> usize {
+    length.saturating_add(spare(length))
 }
 
 /// One node with its own values and no totals.
@@ -210,12 +215,15 @@ impl Rebuilder {
     }
 
     /// Takes at once the room for every node claimed and its entry by file id,
-    /// for a claim already known to be in proportion to the input.
+    /// for a claim already known to be in proportion to the input. A little
+    /// more is left for the changes to come: making room for them later would
+    /// copy the whole tree.
     pub fn reserve_nodes(&mut self) -> Result<(), SnapshotError> {
         let count = self.node_count as usize;
+        let ids = count.saturating_sub(usize::from(self.orphans != NONE));
         self.nodes
-            .try_reserve_exact(count)
-            .and_then(|()| self.by_file_id.try_reserve_exact(count))
+            .try_reserve_exact(with_spare(count))
+            .and_then(|()| self.by_file_id.try_reserve_exact(with_spare(ids)))
             .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
     }
 
@@ -228,7 +236,7 @@ impl Rebuilder {
     pub fn reserve_names(&mut self) -> Result<(), SnapshotError> {
         let length = usize::try_from(self.names_len).unwrap_or(usize::MAX);
         self.names
-            .try_reserve_exact(length)
+            .try_reserve_exact(with_spare(length))
             .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
     }
 
@@ -452,9 +460,9 @@ impl Rebuilder {
         for i in (1..tree.nodes.len()).rev() {
             tree.add_to_parent(i);
         }
-        tree.nodes.shrink_to_fit();
-        tree.names.shrink_to_fit();
-        tree.by_file_id.shrink_to_fit();
+        tree.nodes.shrink_to(with_spare(tree.nodes.len()));
+        tree.names.shrink_to(with_spare(tree.names.len()));
+        tree.by_file_id.shrink_to(with_spare(tree.by_file_id.len()));
         tree.adopted.shrink_to_fit();
         Ok(tree)
     }
@@ -499,14 +507,20 @@ mod tests {
     }
 
     #[test]
-    fn room_reserved_for_a_claim_is_just_that() {
+    fn room_reserved_for_a_claim_leaves_a_little_for_changes() {
         let mut tree = Rebuilder::new(NONE, 100_000);
         tree.reserve_nodes().unwrap();
-        assert_eq!(tree.nodes.capacity(), 100_000);
-        assert_eq!(tree.by_file_id.capacity(), 100_000);
+        assert_eq!(tree.nodes.capacity(), 101_562);
+        assert_eq!(tree.by_file_id.capacity(), 101_562);
         tree.names_len = 300_000;
         tree.reserve_names().unwrap();
-        assert_eq!(tree.names.capacity(), 300_000);
+        assert_eq!(tree.names.capacity(), 304_687);
+
+        // The folder without an id of its own takes no room among the ids.
+        let mut tree = Rebuilder::new(1, 100_033);
+        tree.reserve_nodes().unwrap();
+        assert_eq!(tree.nodes.capacity(), 101_596);
+        assert_eq!(tree.by_file_id.capacity(), 101_595);
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct Disk {
     pub hook: Hook,
     /// Told when the journal and the id of the volume are asked for.
     pub query_hook: Box<dyn Fn(&'static str) + Send + Sync>,
+    /// Told every control code before it is answered.
+    pub control_hook: Box<dyn Fn(u32) -> io::Result<()> + Send + Sync>,
     /// Bytes that cannot be read, and the error they give.
     pub bad: Vec<(Range<u64>, i32)>,
     pub bad_at_first: Mutex<Vec<BadAtFirst>>,
@@ -188,6 +190,7 @@ impl VolumeReader for Disk {
     fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
         let number = |at: usize| u64::from_le_bytes(input[at..at + 8].try_into().unwrap());
         let windows = |code: u32| io::Error::from_raw_os_error(code as i32);
+        (self.control_hook)(code)?;
         if code == FSCTL_GET_NTFS_FILE_RECORD {
             let asked = number(0);
             self.record_reads.lock().unwrap().push(asked);
@@ -374,6 +377,7 @@ impl TestVolume {
                 all_records_fail: None,
                 early_records: Mutex::default(),
                 query_hook: Box::new(|_| ()),
+                control_hook: Box::new(|_| Ok(())),
                 bad: Vec::new(),
                 bad_at_first: Mutex::default(),
                 before: Mutex::default(),

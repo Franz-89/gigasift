@@ -12,6 +12,7 @@ mod test_volume;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,8 +28,13 @@ use unhoard_win::ntfs::journal::{ChangeSource, Cursor, Found, JournalInfo, refre
 use unhoard_win::ntfs::layout::BlockSource;
 use unhoard_win::ntfs::reader::VolumeReader;
 use unhoard_win::scanner::NtfsScanner;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DEV_NOT_EXIST, ERROR_FILE_INVALID, ERROR_INVALID_FUNCTION,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_READY,
+};
 use windows_sys::Win32::System::Ioctl::{
-    USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+    FSCTL_GET_NTFS_FILE_RECORD, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, USN_REASON_CLOSE,
+    USN_REASON_DATA_EXTEND, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
     USN_REASON_HARD_LINK_CHANGE, USN_REASON_NAMED_DATA_EXTEND, USN_REASON_RENAME_NEW_NAME,
     USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE,
 };
@@ -308,6 +314,237 @@ fn a_file_that_gained_an_attribute_list_outside_its_record_is_put_together() {
     let all = everything(&old.tree);
     assert_eq!(all, everything(&expected.tree));
     assert_eq!(all["file"].1.logical, 25_000);
+}
+
+/// File 24 with its attribute list in cluster 3,000, which names `named` as the record with its
+/// data. Records 170 and 171 both say they are that, with sizes of their own.
+fn listed_outside(listed: u64) -> TestVolume {
+    let mut v = volume();
+    let list = list_naming(listed);
+    let at = 3_000 * CLUSTER as usize;
+    v.disk.bytes[at..at + list.len()].copy_from_slice(&list);
+    let attribute = NonResident {
+        last_vcn: 0,
+        allocated: CLUSTER,
+        real: list.len() as u64,
+        runs: encode_runs(&[(Some(3_000), 1)]),
+        ..NonResident::default()
+    };
+    v.put(
+        24,
+        named(root(), "file").non_resident(ATTRIBUTE_LIST, "", attribute),
+    );
+    for (number, size) in [(170, 25_000), (171, 90_000)] {
+        let data = NonResident::plain(size / CLUSTER + 1, size);
+        let extension = RecordBuilder::new().base(reference(24, 1));
+        v.put(number, extension.non_resident(DATA, "", data));
+    }
+    v
+}
+
+fn list_naming(extension: u64) -> Vec<u8> {
+    let own = reference(24, 1);
+    [
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+        list_entry(DATA, 0, reference(extension, 1)),
+    ]
+    .concat()
+}
+
+/// A scan of file 24 before it grew, prepared and refreshed against `now`, whose journal ends
+/// at 10,000 when the refresh is prepared. Returns the size the file has then.
+fn prepared_refresh(mut now: TestVolume, entry_at: i64) -> (u64, (u64, i64), Arc<Disk>) {
+    let mut before = volume();
+    before.put(24, named(root(), "file").resident(DATA, "", &[1; 10]));
+    let mut old = before.scan();
+    now.disk.entries = vec![entry(2, entry_at, reference(24, 1), root(), GREW, "file")];
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    // The boot sector is handed out at once, and the next read is the one that waits.
+    now.disk.hook = Box::new(|offset| {
+        assert_ne!(offset, 0);
+        Ok(())
+    });
+    // Long enough to notice that one was made.
+    let pauses = [Duration::from_secs(20); 2];
+    let (scanner, disk) = now.scanner(None);
+    let scanner = scanner.with_refresh_limits(pauses, MANY);
+    let progress = Progress::default();
+    let started = Instant::now();
+    let prepared = scanner.prepare(&progress).unwrap();
+    assert_eq!(*disk.asked.lock().unwrap(), ["journal", "read"]);
+    let result = prepared.refresh(&mut old.tree, &mut old.meta, &progress);
+    assert_eq!(result.unwrap(), Refresh::Updated { changed: 1 });
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let file = old.tree.own(node(&old.tree, reference(24, 1)));
+    (file.logical, cursor(&old.meta), disk)
+}
+
+fn times_read(disk: &Disk, record: u64) -> usize {
+    let read = disk.record_reads.lock().unwrap();
+    read.iter().filter(|&&number| number == record).count()
+}
+
+#[test]
+fn a_prepared_refresh_reads_each_file_once() {
+    let (size, cursor, disk) = prepared_refresh(listed_outside(171), 5_000);
+    assert_eq!((size, cursor), (90_000, (77, 10_000)));
+    assert_eq!((times_read(&disk, 24), times_read(&disk, 171)), (1, 1));
+}
+
+#[test]
+fn a_list_that_changed_since_the_preparation_is_read_again() {
+    let now = listed_outside(171);
+    // Not written to the disk yet, although the journal tells of it. What the old list says is
+    // still true of the records.
+    let stale = (3_000 * CLUSTER, list_naming(170), 1);
+    *now.disk.before.lock().unwrap() = vec![stale];
+    let (size, cursor, _) = prepared_refresh(now, 10_500);
+    assert_eq!((size, cursor), (90_000, (77, 10_501)));
+}
+
+#[test]
+fn what_does_not_fit_after_a_preparation_is_read_again_without_a_pause() {
+    let mut now = listed_outside(171);
+    free(&mut now, 170);
+    let stale = (3_000 * CLUSTER, list_naming(170), 1);
+    *now.disk.before.lock().unwrap() = vec![stale];
+    let (size, cursor, _) = prepared_refresh(now, 5_000);
+    assert_eq!((size, cursor), (90_000, (77, 10_000)));
+}
+
+/// Refreshes a scan as a saved one is, and says whether that could be prepared.
+fn refresh_preparing(
+    scanner: &NtfsScanner,
+    old: &mut ScanOutcome,
+    progress: &Progress,
+) -> (bool, Result<Refresh, ScanError>) {
+    match scanner.prepare(progress) {
+        Some(prepared) => {
+            let result = prepared.refresh(&mut old.tree, &mut old.meta, progress);
+            (true, result)
+        }
+        None => {
+            let result = scanner.refresh(&mut old.tree, &mut old.meta, progress);
+            (false, result)
+        }
+    }
+}
+
+#[test]
+fn a_preparation_that_fails_or_is_cancelled_changes_nothing() {
+    let refreshed = |change: fn(&mut TestVolume), cancel: bool| {
+        let mut old = listed_outside(170).scan();
+        let mut now = listed_outside(170);
+        change(&mut now);
+        let (scanner, _) = now.scanner(None);
+        let progress = Progress::default();
+        if cancel {
+            progress.cancel();
+        }
+        let (prepared, result) = refresh_preparing(&scanner, &mut old, &progress);
+        assert!(!prepared);
+        result
+    };
+    let no_journal = refreshed(|v| v.disk.journal = None, false);
+    let needed = Refresh::FullScanNeeded(FullScanReason::NotSupported);
+    assert_eq!(no_journal.unwrap(), needed);
+
+    let damaged = refreshed(|v| v.disk.bad = vec![(0..5 * CLUSTER, CRC)], false);
+    assert_eq!(damaged.unwrap(), Refresh::Updated { changed: 0 });
+
+    let cancelled = refreshed(|_| (), true);
+    assert!(matches!(cancelled, Err(ScanError::Cancelled)));
+}
+
+type ControlHook = Box<dyn Fn(u32) -> io::Result<()> + Send + Sync>;
+
+/// A volume with a new file, whose `broken` control codes fail with `error`, or panic without
+/// one: always, or only until the volume is asked for its id a second time, as it is when it is
+/// opened anew.
+fn failing(broken: &'static [u32], error: Option<u32>, always: bool) -> TestVolume {
+    let mut now = volume();
+    now.put(24, named(root(), "new").resident(DATA, "", &[1; 5]));
+    now.disk.entries = vec![entry(2, 5_000, reference(24, 1), root(), CREATED, "new")];
+    let times_opened = Arc::new(AtomicUsize::new(0));
+    let opened = Arc::clone(&times_opened);
+    now.disk.query_hook = Box::new(move |what| {
+        if what == "volume id" {
+            opened.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let hook: ControlHook = Box::new(move |code| {
+        if broken.contains(&code) && (always || times_opened.load(Ordering::Relaxed) < 2) {
+            let error = error.expect("a panic that was asked for");
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        Ok(())
+    });
+    now.disk.control_hook = hook;
+    now
+}
+
+/// What a handle that is of no use any more can answer, or a bug.
+const FAILURES: [Option<u32>; 7] = [
+    Some(ERROR_NOT_READY),
+    Some(ERROR_FILE_INVALID),
+    Some(ERROR_DEV_NOT_EXIST),
+    Some(ERROR_INVALID_FUNCTION),
+    Some(ERROR_INVALID_PARAMETER),
+    Some(ERROR_ACCESS_DENIED),
+    None,
+];
+const CONTROLS: [&[u32]; 4] = [
+    &[FSCTL_QUERY_USN_JOURNAL],
+    &[FSCTL_READ_USN_JOURNAL],
+    &[FSCTL_GET_NTFS_FILE_RECORD],
+    &[
+        FSCTL_QUERY_USN_JOURNAL,
+        FSCTL_READ_USN_JOURNAL,
+        FSCTL_GET_NTFS_FILE_RECORD,
+    ],
+];
+
+#[test]
+fn a_prepared_volume_that_stops_answering_is_opened_anew() {
+    let expected = failing(&[], None, false).scan();
+    for broken in CONTROLS {
+        for error in FAILURES {
+            let scanner = failing(broken, error, false).scanner(None).0;
+            let mut old = volume().scan();
+            let (prepared, result) = refresh_preparing(&scanner, &mut old, &Progress::default());
+            assert!(prepared);
+            // The file and its folder.
+            assert_eq!(result.unwrap(), Refresh::Updated { changed: 2 });
+            assert_eq!(everything(&old.tree), everything(&expected.tree));
+            assert_eq!(old.tree.nodes_of(reference(24, 1)).len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_volume_that_is_gone_after_the_preparation_fails_as_without_one() {
+    for broken in CONTROLS {
+        for error in FAILURES {
+            let scanner = failing(broken, error, true).scanner(None).0;
+            let mut old = volume().scan();
+            let before = (everything(&old.tree), old.meta.clone());
+            let (prepared, result) = refresh_preparing(&scanner, &mut old, &Progress::default());
+            assert!(prepared);
+            assert_eq!((everything(&old.tree), old.meta.clone()), before);
+
+            let scanner = failing(broken, error, true).scanner(None).0;
+            let plain = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+            assert!(!matches!(plain, Ok(Refresh::Updated { .. })), "{plain:?}");
+            assert_eq!(format!("{result:?}"), format!("{plain:?}"));
+            if error == Some(ERROR_NOT_READY) && broken != CONTROLS[2] {
+                assert!(matches!(result, Err(ScanError::NotFound)), "{result:?}");
+            }
+        }
+    }
 }
 
 #[test]

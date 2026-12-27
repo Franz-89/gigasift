@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 use unhoard_core::scan::ScanError;
 use windows_sys::Win32::Foundation::{
-    ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME,
-    ERROR_MORE_DATA, ERROR_NETNAME_DELETED, ERROR_NETWORK_UNREACHABLE, ERROR_NO_MEDIA_IN_DRIVE,
-    ERROR_NO_NETWORK, ERROR_NOT_CONNECTED, ERROR_NOT_READY, ERROR_SEM_TIMEOUT, ERROR_UNEXP_NET_ERR,
-    FVE_E_LOCKED_VOLUME, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_DIR_NOT_ROOT, ERROR_INVALID_DRIVE,
+    ERROR_INVALID_NAME, ERROR_MORE_DATA, ERROR_NETNAME_DELETED, ERROR_NETWORK_UNREACHABLE,
+    ERROR_NO_MEDIA_IN_DRIVE, ERROR_NO_NETWORK, ERROR_NOT_CONNECTED, ERROR_NOT_READY,
+    ERROR_SEM_TIMEOUT, ERROR_UNEXP_NET_ERR, FVE_E_LOCKED_VOLUME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -300,6 +300,34 @@ fn query(root: String) -> io::Result<Volume> {
         },
         root,
     })
+}
+
+/// [`ScanError::NotFound`] if nothing is mounted at the root any more: a folder that a volume was
+/// mounted in is still there then, and is empty.
+pub(crate) fn check_mounted(root: &str) -> Result<(), ScanError> {
+    let _quiet = QuietErrors::new();
+    let root = extended(Path::new(root));
+    // SAFETY: `root` is null-terminated, and every output may be null if it is not wanted.
+    let read = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code as u32 == ERROR_DIR_NOT_ROOT => Err(ScanError::NotFound),
+        _ => Err(scan_error(error)),
+    }
 }
 
 fn drive_type(root: &str) -> u32 {

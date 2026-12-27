@@ -6,8 +6,10 @@
 mod private;
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
+use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unhoard_core::scan::{
-    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+    FullScanReason, Method, PreparedRefresh, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::snapshot::{self, SnapshotMeta};
 use unhoard_core::tree::{NodeId, Tree};
@@ -63,16 +65,12 @@ impl Store {
         })
     }
 
-    pub fn load(&self, volume_id: u64) -> Result<(Tree, SnapshotMeta), FullScanReason> {
-        self.load_within(volume_id, u64::MAX)
+    pub fn load(&self, volume_id: u64) -> Loaded {
+        self.find(volume_id, u64::MAX)?.read()
     }
 
-    /// [`load`](Self::load), reading nothing from a file of more than `largest` bytes.
-    fn load_within(
-        &self,
-        volume_id: u64,
-        largest: u64,
-    ) -> Result<(Tree, SnapshotMeta), FullScanReason> {
+    /// The saved scan of a volume, if it takes `largest` bytes at most.
+    fn find(&self, volume_id: u64, largest: u64) -> Result<Saved, FullScanReason> {
         let unusable = FullScanReason::SnapshotUnusable;
         let reason = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound => FullScanReason::NoSnapshot,
@@ -87,16 +85,11 @@ impl Store {
         if length > largest.min(available_memory() / MEMORY_PER_BYTE) {
             return Err(unusable);
         }
-        // No further than the length that was checked, even if the file grows meanwhile.
-        let (tree, meta) =
-            snapshot::load_sized(&mut file.take(length), length).map_err(|_| unusable)?;
-        if meta.volume_id != volume_id {
-            return Err(FullScanReason::VolumeChanged);
-        }
-        if !could_be_of_ntfs(&tree) {
-            return Err(unusable);
-        }
-        Ok((tree, meta))
+        Ok(Saved {
+            volume_id,
+            file,
+            length,
+        })
     }
 
     /// Replaces the saved scan of a volume in one step: if this fails the old one is intact.
@@ -130,9 +123,54 @@ impl Store {
     }
 }
 
+type Loaded = Result<(Tree, SnapshotMeta), FullScanReason>;
+
+/// The file of a saved scan, not read yet.
+struct Saved {
+    volume_id: u64,
+    file: File,
+    length: u64,
+}
+
+impl Saved {
+    fn read(&self) -> Loaded {
+        let unusable = FullScanReason::SnapshotUnusable;
+        // No further than the length that was checked, even if the file grows meanwhile.
+        let (tree, meta) = snapshot::load_sized(&mut (&self.file).take(self.length), self.length)
+            .map_err(|_| unusable)?;
+        if meta.volume_id != self.volume_id {
+            return Err(FullScanReason::VolumeChanged);
+        }
+        if !could_be_of_ntfs(&tree) {
+            return Err(unusable);
+        }
+        Ok((tree, meta))
+    }
+
+    /// [`read`](Self::read), while the scanner prepares the refresh that follows.
+    fn read_preparing<'a>(
+        &self,
+        scanner: &'a dyn Scanner,
+        progress: &Progress,
+    ) -> (Loaded, Option<Box<dyn PreparedRefresh + 'a>>) {
+        thread::scope(|scope| {
+            match thread::Builder::new().spawn_scoped(scope, || self.read()) {
+                Ok(reader) => {
+                    let prepared = scanner.prepare(progress);
+                    let loaded = reader.join().unwrap_or_else(|cause| resume_unwind(cause));
+                    (loaded, prepared)
+                }
+                // Without a thread to spare, one after the other as the refresh does it.
+                Err(_) => (self.read(), None),
+            }
+        })
+    }
+}
+
 /// Seconds spent in each stage; `None` for those that did not take place.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stages {
+    /// Until the refresh can begin.
     pub load: Option<f64>,
     pub refresh: Option<f64>,
     pub scan: Option<f64>,
@@ -238,7 +276,12 @@ fn refreshed(
         return Ok(Err(FullScanReason::NoSnapshot));
     }
     let started = Instant::now();
-    let loaded = store.load_within(volume.volume_id, volume.total.saturating_add(SIZE_SLACK));
+    let largest = volume.total.saturating_add(SIZE_SLACK);
+    // Every way out of here but the refresh drops what was prepared, before any full scan.
+    let (loaded, prepared) = match store.find(volume.volume_id, largest) {
+        Ok(saved) => saved.read_preparing(scanner, progress),
+        Err(reason) => (Err(reason), None),
+    };
     seconds.load = Some(started.elapsed().as_secs_f64());
     let (mut tree, mut meta) = match loaded {
         Ok(loaded) => loaded,
@@ -252,7 +295,10 @@ fn refreshed(
 
     let saved_at = meta.taken_at;
     let started = Instant::now();
-    let refresh = scanner.refresh(&mut tree, &mut meta, progress);
+    let refresh = match prepared {
+        Some(prepared) => prepared.refresh(&mut tree, &mut meta, progress),
+        None => scanner.refresh(&mut tree, &mut meta, progress),
+    };
     seconds.refresh = Some(started.elapsed().as_secs_f64());
     let changed = match refresh {
         Ok(Refresh::Updated { changed }) => changed,

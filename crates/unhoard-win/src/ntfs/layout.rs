@@ -856,7 +856,7 @@ fn no_memory() -> ScanError {
 }
 
 /// Fails once the scan is cancelled.
-pub(super) fn check(progress: &Progress) -> Result<(), ScanError> {
+pub(crate) fn check(progress: &Progress) -> Result<(), ScanError> {
     if progress.is_cancelled() {
         return Err(ScanError::Cancelled);
     }

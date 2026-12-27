@@ -5,19 +5,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use unhoard_core::scan::{
-    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+    FullScanReason, Method, PreparedRefresh, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::Tree;
 
 use crate::ntfs::journal::{
-    Cursor, MOST_READERS, RETRIES, Retries, VolumeChanges, commit, gather, most_changed,
+    Cursor, Gathered, MOST_READERS, RETRIES, Retries, VolumeChanges, commit, gather, most_changed,
 };
-use crate::ntfs::layout::{Geometry, MAX_GAP_LEN};
+use crate::ntfs::layout::{Geometry, MAX_GAP_LEN, check};
 use crate::ntfs::reader::{
-    Pace, VolumeReader, cancellable, open_volume_for, read_index, read_index_only,
+    Pace, VolumeReader, VolumeSource, cancellable, open_volume_for, read_index, read_index_only,
 };
-use crate::volume::{DriveKind, QuietErrors, Volume, is_elevated, volume_of};
+use crate::volume::{DriveKind, QuietErrors, Volume, check_mounted, is_elevated, volume_of};
 use crate::walk::{WalkScanner, default_threads, unix_now};
 
 /// For disks without moving parts. Measured on one of them, on SATA: with 8 reads at a time,
@@ -102,6 +102,15 @@ pub struct NtfsScanner {
     fallback: Option<WalkScanner>,
     on_fallback: Option<FallbackNotice>,
     retries: Retries,
+}
+
+/// A volume that has been read from once, before a refresh.
+struct Prepared<'a> {
+    scanner: &'a NtfsScanner,
+    /// `None` for the volume the scanner was given.
+    opened: Option<(VolumeSource, Geometry)>,
+    /// Where the journal was before that read.
+    journal: Cursor,
 }
 
 /// Told why the index cannot be used.
@@ -205,6 +214,49 @@ impl NtfsScanner {
         work(&*source.for_one_scan(), geometry)
     }
 
+    fn read_ahead(&self, progress: &Progress) -> Result<Prepared<'_>, ScanError> {
+        let opened = match &self.source {
+            Some(_) => None,
+            None => Some(open_volume_for(&self.root, progress)?),
+        };
+        let (source, geometry) = self.volume_of(&opened)?;
+        let journal = read_a_sector(&*source.for_one_scan(), geometry, progress)?;
+        Ok(Prepared {
+            scanner: self,
+            opened,
+            journal,
+        })
+    }
+
+    /// The volume that was given, or else the one that was opened.
+    fn volume_of<'a>(
+        &'a self,
+        opened: &'a Option<(VolumeSource, Geometry)>,
+    ) -> Result<(&'a dyn VolumeReader, &'a Geometry), ScanError> {
+        match (&self.source, opened) {
+            (Some((source, geometry)), _) => Ok((&**source, geometry)),
+            (None, Some((source, geometry))) => Ok((source, geometry)),
+            (None, None) => Err(ScanError::NotFound),
+        }
+    }
+
+    fn changes<'a>(
+        &self,
+        source: &'a dyn VolumeReader,
+        geometry: &'a Geometry,
+        tree: &Tree,
+        progress: &'a Progress,
+    ) -> VolumeChanges<'a> {
+        // On a disk that seeks, more reads at a time only make it go back and forth.
+        let readers = match self.pace == PACE_ROTATIONAL {
+            true => self.pace.reads,
+            false => MOST_READERS,
+        };
+        let limit = most_changed(tree.len());
+        let listed = self.retries.listed;
+        VolumeChanges::new(source, geometry, progress, limit, readers, listed)
+    }
+
     fn scan_volume(
         &self,
         source: &dyn VolumeReader,
@@ -230,6 +282,87 @@ impl NtfsScanner {
     }
 }
 
+/// Gets the first read on a volume over with: NTFS seems to write out its pending changes then,
+/// which takes some tenths of a second even if there are none. Returns where the journal was
+/// before: what changes from there on may not have been written out.
+fn read_a_sector(
+    source: &dyn VolumeReader,
+    geometry: &Geometry,
+    progress: &Progress,
+) -> Result<Cursor, ScanError> {
+    geometry.check()?;
+    cancellable(source, progress, || {
+        let journal = source.journal_position();
+        let journal = journal.ok_or(ScanError::Unsupported("no journal".to_string()))?;
+        let mut sector = vec![0; geometry.bytes_per_sector as usize];
+        // Of the file table: NTFS hands out the boot sector without that.
+        let table = geometry.mft_start_lcn * u64::from(geometry.bytes_per_cluster);
+        source.read_at(table, &mut sector).map_err(ScanError::Io)?;
+        Ok(journal)
+    })
+}
+
+impl Prepared<'_> {
+    /// What the refresh finds on the prepared volume, if that is beyond doubt. Records come as the
+    /// file system has them, but attribute lists outside of them as they are on the disk, which
+    /// can be older by now. So nothing may have changed in the files whose list was read, and
+    /// all must fit together.
+    fn gather(
+        &self,
+        tree: &Tree,
+        meta: &SnapshotMeta,
+        progress: &Progress,
+    ) -> Result<Option<Gathered>, ScanError> {
+        let (source, geometry) = self.scanner.volume_of(&self.opened)?;
+        if meta.volume_id != source.volume_id() {
+            return Ok(None);
+        }
+        let source = &*source.for_one_scan();
+        let changes = self.scanner.changes(source, geometry, tree, progress);
+        // Another look has to be on a volume opened anew.
+        let retries = Retries {
+            rounds: 0,
+            ..self.scanner.retries
+        };
+        cancellable(source, progress, || {
+            let gathered = gather(&changes, tree, meta, retries, &|| source.cancel_reads())?;
+            let certain = matches!(
+                gathered,
+                Gathered::Changes {
+                    in_doubt: false,
+                    ..
+                }
+            );
+            let certain = certain && changes.lists_unchanged_since(&self.journal)?;
+            Ok(certain.then_some(gathered))
+        })
+    }
+}
+
+impl PreparedRefresh for Prepared<'_> {
+    fn refresh(
+        self: Box<Self>,
+        tree: &mut Tree,
+        meta: &mut SnapshotMeta,
+        progress: &Progress,
+    ) -> Result<Refresh, ScanError> {
+        let _quiet = QuietErrors::new();
+        check(progress)?;
+        let gathered = self.gather(tree, meta, progress);
+        check(progress)?;
+        // Any failure can be that of a handle from before the volume was dismounted, or its
+        // device plugged in again. What the volume says when it is opened anew is what counts,
+        // and it is an error if there is none any more.
+        if let Ok(Some(gathered)) = gathered {
+            return Ok(commit(gathered, tree, meta));
+        }
+        let scanner = self.scanner;
+        // Closed before the volume is opened anew.
+        drop(self);
+        scanner.refresh(tree, meta, progress)
+    }
+}
+
 impl Scanner for NtfsScanner {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
         let result = self.scan_index(progress);
@@ -242,6 +375,10 @@ impl Scanner for NtfsScanner {
                 Err(reason @ (ScanError::Unsupported(_) | ScanError::AccessDenied)),
                 Some(folders),
             ) => {
+                // Also what a volume leaves that was mounted in a folder and is gone.
+                if self.source.is_none() {
+                    check_mounted(&self.root)?;
+                }
                 if let Some(tell) = &self.on_fallback {
                     tell(&reason);
                 }
@@ -249,6 +386,16 @@ impl Scanner for NtfsScanner {
             }
             (result, _) => result,
         }
+    }
+
+    fn prepare(&self, progress: &Progress) -> Option<Box<dyn PreparedRefresh + '_>> {
+        // On a disk that seeks, this and the loading would only get in each other's way.
+        if self.pace == PACE_ROTATIONAL {
+            return None;
+        }
+        let _quiet = QuietErrors::new();
+        let prepared = self.read_ahead(progress).ok()?;
+        Some(Box::new(prepared))
     }
 
     /// Brings the tree of an earlier index scan up to date from the change journal, much
@@ -263,11 +410,7 @@ impl Scanner for NtfsScanner {
         progress: &Progress,
     ) -> Result<Refresh, ScanError> {
         let _quiet = QuietErrors::new();
-        let cancelled = || match progress.is_cancelled() {
-            true => Err(ScanError::Cancelled),
-            false => Ok(()),
-        };
-        cancelled()?;
+        check(progress)?;
         let opened;
         let (source, geometry) = match &self.source {
             Some((source, geometry)) => (&**source, geometry),
@@ -290,26 +433,69 @@ impl Scanner for NtfsScanner {
             return Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported));
         }
         let source = &*source.for_one_scan();
-        // On a disk that seeks, more reads at a time only make it go back and forth.
-        let readers = match self.pace == PACE_ROTATIONAL {
-            true => self.pace.reads,
-            false => MOST_READERS,
-        };
-        let limit = most_changed(tree.len());
-        let listed = self.retries.listed;
-        let changes = VolumeChanges::new(source, geometry, progress, limit, readers, listed);
+        let changes = self.changes(source, geometry, tree, progress);
         let cancel_reads = || source.cancel_reads();
         let gathered = cancellable(source, progress, || {
             gather(&changes, tree, meta, self.retries, &cancel_reads)
         })?;
-        cancelled()?;
+        check(progress)?;
         Ok(commit(gathered, tree, meta))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::ntfs::layout::BlockSource;
+
+    /// Counts whatever is asked of it.
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+
+    impl BlockSource for Counting {
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    impl VolumeReader for Counting {
+        fn volume_id(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+
+        fn journal_position(&self) -> Option<Cursor> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(Cursor {
+                journal_id: 1,
+                next_usn: 1,
+            })
+        }
+
+        fn cancel_reads(&self) {}
+
+        fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::new(Self::default())
+        }
+    }
+
+    fn volume(rotational: Option<bool>) -> Volume {
+        Volume {
+            root: "T:\\".to_string(),
+            label: String::new(),
+            file_system: "NTFS".to_string(),
+            volume_id: 1,
+            total: 0,
+            free: 0,
+            kind: DriveKind::Fixed,
+            rotational,
+        }
+    }
 
     #[test]
     fn only_disks_known_not_to_seek_get_many_small_reads() {
@@ -318,17 +504,31 @@ mod tests {
             (Some(true), PACE_ROTATIONAL),
             (None, PACE_ROTATIONAL),
         ] {
-            let volume = Volume {
-                root: "T:\\".to_string(),
-                label: String::new(),
-                file_system: "NTFS".to_string(),
-                volume_id: 1,
-                total: 0,
-                free: 0,
-                kind: DriveKind::Fixed,
-                rotational,
+            let pace = NtfsScanner::new(&volume(rotational)).pace;
+            assert_eq!(pace, expected, "{rotational:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_read_ahead_on_a_disk_that_may_seek() {
+        for (rotational, expected) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let disk = Arc::new(Counting::default());
+            let geometry = Geometry {
+                bytes_per_cluster: 4096,
+                bytes_per_record: 1024,
+                bytes_per_sector: 512,
+                mft_start_lcn: 4,
+                mft_valid_len: 16 * 1024,
+                total_clusters: 1000,
             };
-            assert_eq!(NtfsScanner::new(&volume).pace, expected, "{rotational:?}");
+            let mut scanner = NtfsScanner::new(&volume(rotational));
+            scanner.source = Some((Arc::clone(&disk) as Arc<dyn VolumeReader>, geometry));
+
+            let prepared = scanner.prepare(&Progress::default()).is_some();
+
+            assert_eq!(prepared, expected, "{rotational:?}");
+            let asked = disk.0.load(Ordering::Relaxed) > 0;
+            assert_eq!(asked, expected, "{rotational:?}");
         }
     }
 }

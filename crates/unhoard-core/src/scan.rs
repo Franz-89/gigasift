@@ -173,9 +173,28 @@ fn add(counter: &AtomicU64, count: u64) {
 pub trait Scanner {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError>;
 
+    /// Does ahead what a [`refresh`](Self::refresh) would have to wait for, while the earlier
+    /// scan is still being loaded. `None` if there is nothing to gain, or if it fails: why is
+    /// for the refresh to find out.
+    fn prepare(&self, _progress: &Progress) -> Option<Box<dyn PreparedRefresh + '_>> {
+        None
+    }
+
     /// Brings an earlier scan up to date, or says why only a full scan can.
     fn refresh(
         &self,
+        tree: &mut Tree,
+        meta: &mut SnapshotMeta,
+        progress: &Progress,
+    ) -> Result<Refresh, ScanError>;
+}
+
+/// What [`Scanner::prepare`] has made ready for one refresh. If there is none after all, dropping
+/// it lets go of the volume.
+pub trait PreparedRefresh {
+    /// [`Scanner::refresh`], in less time and with the same result.
+    fn refresh(
+        self: Box<Self>,
         tree: &mut Tree,
         meta: &mut SnapshotMeta,
         progress: &Progress,
