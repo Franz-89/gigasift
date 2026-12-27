@@ -2101,17 +2101,109 @@ fn refresh_equals_full_scan_after_10000_changes() {
     check_tree(&fixture, &anew.outcome.tree, "after another journal");
     assert_eq!(open_disk(&volume, &store).full_scan_reason, None);
 
-    // What was prepared is of no use once the volume was dismounted, but the volume is there.
-    let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
+    explore_dismount(&root, &volume, &store);
+    panic!("diagnostics only");
+}
+
+/// Temporary: what answers what after a dismount.
+fn explore_dismount(root: &Path, volume: &Volume, store: &Store) {
+    use std::time::Instant;
+    let name = expected("UNHOARD_TEST_VOLUME");
+    let name = name.trim_end_matches('\\').to_string();
     let progress = Progress::default();
-    let scanner = NtfsScanner::new(&volume);
-    let prepared = scanner.prepare(&progress).expect("nothing was prepared");
-    let handle = made_volume();
-    control::<()>(&handle, FSCTL_DISMOUNT_VOLUME, None, &mut [0u64; 1]).unwrap();
-    let mut answer = [0u64; 16];
-    let stale = control::<()>(&handle, FSCTL_QUERY_USN_JOURNAL, None, &mut answer);
-    assert!(stale.is_err(), "the handle still works");
-    let refresh = prepared.refresh(&mut tree, &mut meta, &progress).unwrap();
-    assert!(matches!(refresh, Refresh::Updated { .. }), "{refresh:?}");
-    check_tree(&fixture, &tree, "after the volume was dismounted");
+    let plain = || {
+        let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
+        NtfsScanner::new(volume).refresh(&mut tree, &mut meta, &progress)
+    };
+    // Each layer on its own, on a handle of its own.
+    let layers = |what: &str| {
+        let started = Instant::now();
+        let mounted = volume_name(root.to_str().unwrap()).map(drop);
+        println!("  {what}: name {mounted:?}");
+        match File::open(&name) {
+            Err(error) => println!("  {what}: open {error:?}"),
+            Ok(file) => {
+                let mut data = [0u64; 16];
+                let ntfs = control::<()>(&file, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut data);
+                let ntfs_again = control::<()>(&file, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut data);
+                let usn = control::<()>(&file, FSCTL_QUERY_USN_JOURNAL, None, &mut data);
+                let mut record = [0u64; 600];
+                let record = control(&file, FSCTL_GET_NTFS_FILE_RECORD, Some(&5u64), &mut record);
+                let mut sector = [0u8; 4096];
+                let read = io::Read::read(&mut &file, &mut sector);
+                println!(
+                    "  {what}: opened; data {ntfs:?}, again {ntfs_again:?}, journal {usn:?}, \
+                     record {record:?}, read {read:?}"
+                );
+            }
+        }
+        println!("  {what}: took {:?}", started.elapsed());
+    };
+    for keep in [true, false] {
+        for prepare in [false, true] {
+            for first in ["refresh", "layers", "folder", "pause", "scan"] {
+                println!("== test handle kept {keep}, prepared {prepare}, first {first}");
+                let scanner = NtfsScanner::new(volume);
+                let prepared = prepare.then(|| scanner.prepare(&progress).expect("prepared"));
+                let handle = made_volume();
+                let mut out = [0u64; 16];
+                let dismount = control::<()>(&handle, FSCTL_DISMOUNT_VOLUME, None, &mut out[..1]);
+                let stale = control::<()>(&handle, FSCTL_QUERY_USN_JOURNAL, None, &mut out);
+                println!("  dismount {dismount:?}, old handle then {stale:?}");
+                let handle = keep.then_some(handle);
+                let started = Instant::now();
+                match first {
+                    "layers" => layers("layers"),
+                    "folder" => {
+                        let listed = fs::read_dir(root).map(Iterator::count);
+                        println!("  folder {listed:?} after {:?}", started.elapsed());
+                    }
+                    "pause" => thread::sleep(Duration::from_secs(2)),
+                    "scan" => {
+                        let scan = scanner.scan(&progress).map(|outcome| outcome.method);
+                        println!("  scan {scan:?} after {:?}", started.elapsed());
+                    }
+                    _ => {}
+                }
+                if let Some(prepared) = prepared {
+                    let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
+                    let result = prepared.refresh(&mut tree, &mut meta, &progress);
+                    println!(
+                        "  prepared refresh {result:?} after {:?}",
+                        started.elapsed()
+                    );
+                }
+                let mut last = String::new();
+                for attempt in 0..40 {
+                    let result = plain();
+                    let now = format!("{result:?}");
+                    if now != last {
+                        println!(
+                            "  plain refresh {attempt}: {now} after {:?}",
+                            started.elapsed()
+                        );
+                    }
+                    last = now;
+                    if result.is_ok() {
+                        break;
+                    }
+                    if attempt == 0 {
+                        layers("after the failure");
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                let mut out = [0u64; 16];
+                let old = handle
+                    .as_ref()
+                    .map(|handle| control::<()>(handle, FSCTL_QUERY_USN_JOURNAL, None, &mut out));
+                println!("  old handle at the end {old:?}");
+                drop(handle);
+                let closed = Instant::now();
+                let after = plain();
+                println!("  all closed: plain {after:?} after {:?}", closed.elapsed());
+                let listed = fs::read_dir(root).map(Iterator::count);
+                println!("  folder at the end {listed:?}, then plain {:?}", plain());
+            }
+        }
+    }
 }
