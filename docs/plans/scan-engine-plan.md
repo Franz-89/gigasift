@@ -229,11 +229,11 @@ pub fn volume_of(path: &Path) -> Result<Volume, ScanError>;
 pub fn is_elevated() -> bool;
 ```
 
-- [ ] **Passo 1:** scrivere i test: `volume_of_temp_dir_matches_list_volumes`, `missing_drive_is_not_found`, e in `cli.rs` `volumes_json_lists_the_system_drive` (campi `root`, `file_system`, `total`, `free`, `kind`, `rotational`) e `unknown_command_exits_with_2`.
-- [ ] **Passo 2:** eseguire `cargo nextest run --workspace`. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `volume.rs` e il comando `unhoard volumes [--json]`. Manifesto dell'eseguibile: `asInvoker`, percorsi lunghi abilitati, UTF-8.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `List volumes from the command line`, push, CI verde.
+- [x] **Passo 1:** scrivere i test: `volume_of_temp_dir_matches_list_volumes`, `missing_drive_is_not_found`, e in `cli.rs` `volumes_json_lists_the_system_drive` (campi `root`, `file_system`, `total`, `free`, `kind`, `rotational`) e `unknown_command_exits_with_2`.
+- [x] **Passo 2:** eseguire `cargo nextest run --workspace`. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `volume.rs` e il comando `unhoard volumes [--json]`. Manifesto dell'eseguibile: `asInvoker`, percorsi lunghi abilitati, UTF-8.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `List volumes from the command line`, push, CI verde.
 
 ### Task 2.2: scansione per cartelle
 
