@@ -120,6 +120,7 @@ pub struct RecordBuilder {
     flags: u16,
     base: u64,
     attributes: Vec<u8>,
+    instance: u16,
 }
 
 impl RecordBuilder {
@@ -134,6 +135,7 @@ impl RecordBuilder {
             flags: 1,
             base: 0,
             attributes: Vec::new(),
+            instance: 0,
         }
     }
 
@@ -149,6 +151,14 @@ impl RecordBuilder {
 
     pub fn unused(mut self) -> Self {
         self.flags &= !1;
+        self
+    }
+
+    /// The number that the attributes added from here on carry, by which an
+    /// attribute list tells them apart.
+    #[allow(dead_code)] // Only the layout tests tell attributes apart.
+    pub fn instance(mut self, instance: u16) -> Self {
+        self.instance = instance;
         self
     }
 
@@ -174,6 +184,7 @@ impl RecordBuilder {
         attribute[8] = u8::from(non_resident);
         attribute[9] = name.len() as u8;
         put16(&mut attribute, 0x0C, flags);
+        put16(&mut attribute, 0x0E, self.instance);
         attribute.extend_from_slice(fields);
         let name_offset = attribute.len();
         put16(&mut attribute, 0x0A, name_offset as u16);

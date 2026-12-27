@@ -120,8 +120,7 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
 
     let base = u64_at(buf, 0x20)?;
     let base_id = (base != 0).then_some(base);
-    // The number of the file this record describes, itself or through its base.
-    let owner = base_id.map_or(number, |base| base & RECORD_NUMBER_MASK);
+    let owner = owner(number, base);
 
     let mut parser = Parser {
         record: ParsedRecord {
@@ -134,8 +133,9 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
             flags: Flags::default(),
             attribute_list: None,
         },
-        bad_clusters: owner == BAD_CLUSTERS_RECORD,
+        owner,
         file_attributes: 0,
+        has_attribute_list: false,
         resident_tag: None,
         name_tag: None,
     };
@@ -195,6 +195,81 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
         }
     }
     Ok(Some(record))
+}
+
+/// The part of a non-resident attribute that one record holds.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AttributeExtent {
+    /// First cluster of the attribute that `runs` describes.
+    pub start_vcn: u64,
+    pub runs: Vec<Run>,
+    /// Bytes of the whole attribute, and how many of them have been written.
+    /// Only the extent that starts at cluster 0 has them.
+    pub real: u64,
+    pub initialized: u64,
+}
+
+/// The extents of the non-resident attribute with this type and name in record
+/// `number`, which [`parse_record`] has accepted. A resident one is an error.
+pub fn attribute_runs(
+    buf: &[u8],
+    number: u64,
+    type_code: u32,
+    name: &str,
+) -> Result<Vec<AttributeExtent>, RecordError> {
+    let used = u32_at(buf, 0x18)? as usize;
+    let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
+    let mut at = usize::from(u16_at(used, 0x14)?);
+    let owner = owner(number, u64_at(buf, 0x20)?);
+    let mut extents = Vec::new();
+    while let Some((kind, attribute)) = attribute_at(used, at)? {
+        at += attribute.len();
+        if kind != type_code {
+            continue;
+        }
+        let parts = parts(attribute)?;
+        let units = parts.name.as_chunks::<2>().0.iter();
+        if !units
+            .map(|&unit| u16::from_le_bytes(unit))
+            .eq(name.encode_utf16())
+        {
+            continue;
+        }
+        if attribute[8] == 0 {
+            return Err(RecordError::BadAttribute);
+        }
+        let start_vcn = u64_at(attribute, 0x10)?;
+        let trusted = !is_bad_clusters(owner, kind, parts.name);
+        check_runs(parts.body, attribute, trusted)?;
+        let (real, initialized) = if start_vcn == 0 && trusted {
+            (size_at(attribute, 0x30)?, size_at(attribute, 0x38)?)
+        } else {
+            (0, 0)
+        };
+        extents.push(AttributeExtent {
+            start_vcn,
+            runs: decode_runs(parts.body)?,
+            real,
+            initialized,
+        });
+    }
+    Ok(extents)
+}
+
+/// The number of the file that record `number` describes, itself or through
+/// `base`, its base reference.
+fn owner(number: u64, base: u64) -> u64 {
+    if base == 0 {
+        number
+    } else {
+        base & RECORD_NUMBER_MASK
+    }
+}
+
+/// `$BadClus:$Bad`, which states the size of the volume and takes none of it
+/// that any file could free: its sizes are never read.
+fn is_bad_clusters(owner: u64, kind: u32, name: &[u8]) -> bool {
+    owner == BAD_CLUSTERS_RECORD && kind == DATA && name == BAD_CLUSTERS_STREAM
 }
 
 /// Decodes the run list of a non-resident attribute, up to its end marker.
@@ -418,9 +493,11 @@ fn apply_fixup(buf: &mut [u8]) -> Result<(), RecordError> {
 
 struct Parser {
     record: ParsedRecord,
-    bad_clusters: bool,
+    /// The number of the file the record describes.
+    owner: u64,
     /// From `$STANDARD_INFORMATION`.
     file_attributes: u32,
+    has_attribute_list: bool,
     resident_tag: Option<u32>,
     /// The copy of the reparse tag in `$FILE_NAME`.
     name_tag: Option<u32>,
@@ -437,6 +514,15 @@ impl Parser {
         let flags = u16_at(attribute, 0x0C)?;
         if kind == DATA && flags & COMPRESSION_MASK != 0 {
             self.record.flags = self.record.flags | Flags::COMPRESSED;
+        }
+        if kind == ATTRIBUTE_LIST {
+            // One, unnamed and whole: anything else would leave open which list
+            // to follow.
+            let later_part = attribute[8] != 0 && u64_at(attribute, 0x10)? != 0;
+            if !unnamed || later_part || self.has_attribute_list {
+                return Err(RecordError::BadAttribute);
+            }
+            self.has_attribute_list = true;
         }
         if attribute[8] != 0 {
             return self.non_resident(kind, flags, attribute, parts);
@@ -473,9 +559,7 @@ impl Parser {
         if kind == STANDARD_INFORMATION || kind == FILE_NAME {
             return Err(RecordError::BadAttribute);
         }
-        // `$BadClus:$Bad` states the size of the volume and takes none of it
-        // that any file could free.
-        let bad_clusters = self.bad_clusters && kind == DATA && parts.name == BAD_CLUSTERS_STREAM;
+        let bad_clusters = is_bad_clusters(self.owner, kind, parts.name);
         check_runs(parts.body, attribute, !bad_clusters)?;
         // A later part of an attribute: the sizes are in the first one.
         if bad_clusters || u64_at(attribute, 0x10)? != 0 {
@@ -531,19 +615,69 @@ fn list_references(mut entries: &[u8]) -> Result<Vec<u64>, RecordError> {
     // Entries are 0x20 bytes unless the attribute they point to has a name.
     let mut references = Vec::with_capacity(entries.len() / 0x20);
     while !entries.is_empty() {
-        let length = usize::from(u16_at(entries, 0x04)?);
-        if length < 0x1A {
-            return Err(RecordError::BadAttribute);
-        }
-        let (entry, rest) = entries
-            .split_at_checked(length)
-            .ok_or(RecordError::BadAttribute)?;
-        references.push(u64_at(entry, 0x10)?);
-        entries = rest;
+        references.push(u64_at(next_entry(&mut entries)?, 0x10)?);
     }
     references.sort_unstable();
     references.dedup();
     Ok(references)
+}
+
+/// Takes one entry off an attribute list.
+fn next_entry<'a>(entries: &mut &'a [u8]) -> Result<&'a [u8], RecordError> {
+    let length = usize::from(u16_at(entries, 0x04)?);
+    if length < 0x1A {
+        return Err(RecordError::BadAttribute);
+    }
+    let (entry, rest) = entries
+        .split_at_checked(length)
+        .ok_or(RecordError::BadAttribute)?;
+    *entries = rest;
+    Ok(entry)
+}
+
+/// One entry of an attribute list: where a part of an attribute is described.
+pub(super) struct ListEntry<'a> {
+    pub kind: u32,
+    /// UTF-16; empty for an unnamed attribute.
+    pub name: &'a [u8],
+    pub start_vcn: u64,
+    /// The record that holds the part.
+    pub reference: u64,
+}
+
+pub(super) fn list_entries(mut bytes: &[u8]) -> Result<Vec<ListEntry<'_>>, RecordError> {
+    let mut entries = Vec::new();
+    while !bytes.is_empty() {
+        let entry = next_entry(&mut bytes)?;
+        let [units, name_at] = chunk_at(entry, 0x06)?;
+        let name = if units == 0 {
+            &[]
+        } else {
+            bytes_at(entry, usize::from(name_at), 2 * usize::from(units))?
+        };
+        entries.push(ListEntry {
+            kind: u32_at(entry, 0)?,
+            name,
+            start_vcn: u64_at(entry, 0x08)?,
+            reference: u64_at(entry, 0x10)?,
+        });
+    }
+    Ok(entries)
+}
+
+/// The bytes of the attribute list held in a record that [`parse_record`] has
+/// accepted; `None` if the record has none, or holds it elsewhere.
+pub(super) fn resident_attribute_list(buf: &[u8]) -> Result<Option<&[u8]>, RecordError> {
+    let used = u32_at(buf, 0x18)? as usize;
+    let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
+    let mut at = usize::from(u16_at(used, 0x14)?);
+    while let Some((kind, attribute)) = attribute_at(used, at)? {
+        if kind == ATTRIBUTE_LIST && attribute[8] == 0 {
+            return Ok(Some(parts(attribute)?.body));
+        }
+        at += attribute.len();
+    }
+    Ok(None)
 }
 
 /// NTFS names are any 16-bit units: an unpaired surrogate is kept, encoded as if
