@@ -30,7 +30,7 @@ Un piano alla volta, scritto quando il precedente è concluso e archiviato in `d
 - `unhoard-core` non contiene `cfg(windows)`, chiamate di sistema o separatori di percorso fissi. I nomi sono byte: WTF-8 su Windows, UTF-8 su Mac.
 - La scansione è in sola lettura: il volume si apre senza diritti di scrittura. L'unico file scritto è la scansione salvata, in `%LOCALAPPDATA%\Unhoard`.
 - Nessuna rete. Nessuna modifica alle impostazioni di Windows.
-- Memoria: 120 byte o meno per elemento, nomi inclusi.
+- Memoria: 96 byte o meno per elemento, esclusi i byte del nome (120 con nomi di 24 byte in media). I nomi si conservano sempre per intero.
 - Un file con più nomi conta una volta sola. Collegamenti e punti di giunzione non si seguono mai.
 - Dati letti dal disco, scansione salvata compresa, sono non fidati: un valore errato produce un errore o un record saltato, mai un panic.
 - Codice, commenti, messaggi e commit in inglese. Lavoro sul ramo `initial-development`, senza worktree.
@@ -130,7 +130,7 @@ memory_stays_within_budget             // 1_000_000 files, 24-byte names, 50 per
 - [ ] **Passo 3:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione, tipi mancanti.
 - [ ] **Passo 4:** implementare `record.rs` e `tree.rs`. Nodi in un solo vettore con indici a 32 bit (cartella superiore, primo figlio, successivo) e nomi in un unico blocco di byte; la ricerca per `file_id` usa un vettore ordinato, non una mappa.
 - [ ] **Passo 5:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 6:** creare la CI: su `windows-latest` formattazione, clippy, test e build release; build release incrociata ARM64; job `core-macos` su `macos-latest` con `cargo nextest run -p unhoard-core`, solo se cambiano `crates/unhoard-core/**`, `Cargo.lock` o `ci.yml`. Modifiche ai soli `.md` non avviano nulla.
+- [ ] **Passo 6:** creare la CI: su `windows-latest` formattazione, clippy, test e build release; build release incrociata ARM64; job `core-macos` su `macos-latest` con `cargo nextest run -p unhoard-core` a ogni push. Modifiche ai soli `.md` non avviano nulla.
 - [ ] **Passo 7:** eseguire `cargo check -p unhoard-core --target aarch64-apple-darwin`. Atteso: nessun errore.
 - [ ] **Passo 8:** commit `Add workspace and compact file tree`, push, CI verde su tutti i job.
 

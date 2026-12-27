@@ -80,14 +80,14 @@ Nuovo repository `unhoard`, workspace Cargo:
 - `core` definisce le interfacce che ogni sistema implementa: scansione, aggiornamento, Cestino, compressione sul posto, programmi, percorsi noti. Non contiene chiamate a Windows né separatori di percorso fissi.
 - I nomi dei file si conservano senza perdite, anche se non sono testo Unicode valido.
 - Da RustTaskManager si **copiano** le basi grafiche (disegno, vetro, griglia, tema, metriche, tooltip, accessibilità), adattandole. RustTaskManager non viene modificato e non si crea una libreria condivisa: si valuterà quando entrambi i programmi saranno stabili.
-- Repository Git con lavoro sul ramo `initial-development`. **[Utente]** Repository GitHub privato, con i test di `core` su macOS avviati solo quando `core` cambia.
+- Repository Git con lavoro sul ramo `initial-development`. **[Utente]** Repository GitHub pubblico, con i test di `core` su macOS a ogni modifica del codice.
 
 ## 7. Scansione
 
 **Con privilegi di amministratore, su NTFS**
 1. Si annota la posizione del registro modifiche *prima* di iniziare, così le modifiche fatte durante la scansione vengono recuperate dopo.
 2. Si legge l'MFT in blocchi grandi direttamente dal volume, in sola lettura, saltando i blocchi senza record in uso. Un thread legge, gli altri interpretano.
-3. Si costruisce l'albero in memoria, compatto. Obiettivo: 120 byte o meno per elemento, nomi inclusi.
+3. Si costruisce l'albero in memoria, compatto. Obiettivo: 96 byte o meno per elemento, più i byte del nome.
 4. Si salva la scansione in `%LOCALAPPDATA%\Unhoard`, leggibile solo dall'utente.
 
 Casi da gestire: record estesi su più voci, file con più nomi (contati una volta), file sparsi e compressi, flussi alternativi, file piccoli contenuti nell'MFT, collegamenti e punti di giunzione (mai seguiti), segnaposto di OneDrive (spazio locale, non quello nel cloud).
