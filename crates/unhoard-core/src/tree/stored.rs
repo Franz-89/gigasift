@@ -363,6 +363,9 @@ impl Rebuilder {
             adopted: self.adopted,
             orphans: (self.orphans != NONE).then_some(NodeId(self.orphans)),
             skipped,
+            // Only live nodes and names are saved.
+            free: Vec::new(),
+            dead_name_bytes: 0,
         };
         tree.link_children();
         let directories = tree
