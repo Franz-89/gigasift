@@ -2,14 +2,15 @@
 
 Found out by experiment, because the code that moves files rests on it and Microsoft documents
 little of it. Every answer names the test in `crates/unhoard-win/tests/bin.rs` that proves it: the
-tests hold Windows to these answers, so a change in Windows makes them fail. They run only on
-virtual disks of GitHub's machines, never on anyone's PC:
-`gh workflow run virtual-disk.yml --ref <branch> -f only=bin`.
+tests hold Windows to these answers, so a change in Windows makes them fail. What was only seen,
+with no test that holds it, says so. The tests run only on virtual disks of GitHub's machines, never
+on anyone's PC: `gh workflow run virtual-disk.yml --ref <branch> -f only=bin`.
 
 **Where it was tried.** Windows Server 2022 (20348.6019), Windows Server 2025 (26100.34034) and
 Windows 11 on ARM (26200.10251), each with NTFS, ReFS and exFAT on a fixed disk of 4 GB, and once
-NTFS on 100 GB. Always the built-in administrator, elevated, with Explorer running. The answers
-were the same on the three systems unless it is said otherwise.
+NTFS on 100 GB. The built-in administrator, elevated, with Explorer running, and one test without
+those rights (`without_rights`). The answers were the same on the three systems unless it is said
+otherwise.
 
 **What was not tried** is listed at the end. Windows 10 is the most important: for it all this is an
 assumption.
@@ -29,16 +30,16 @@ assumption.
 **Yes**, from a single-threaded and from a multithreaded COM apartment, with `FOFX_RECYCLEONDELETE`,
 `FOF_SILENT`, `FOF_NOCONFIRMATION`, `FOF_NOCONFIRMMKDIR` and `FOF_NOERRORUI` (`first_use`).
 
-"Without windows" holds only while the Bin is sound. With a file in the place of `$RECYCLE.BIN`, NTFS
-and ReFS say in advance that they would delete for good (`a_bin_of_our_own`). On exFAT the deletion
-did not end in four of the earlier runs, most likely because a window waited for an answer in spite of
-all those flags; when it does not wait, it is told in advance too. The test holds only that the file
-stays when the sink refuses.
+"Without windows" holds only while the Bin is sound. With a file in the place of `$RECYCLE.BIN`, on
+NTFS and ReFS the sink is told that the item would be deleted for good
+(`something_in_the_place_of_the_bin`). On exFAT the deletion did not end in four earlier runs, most
+likely because a window waited for an answer in spite of all those flags, and was told in advance in
+others: seen, with no test that holds it. The test holds that the file stays when the sink refuses.
 
 ## 2. Does the sink know before something is deleted for good?
 
-**Not always, so it guarantees nothing** (`what_is_lost`). "Told" means that
-`TSF_DELETE_RECYCLE_IF_POSSIBLE` is missing in `PreDeleteItem`.
+**Not always, so it guarantees nothing** (`what_is_lost`, and `other_ways_to_the_disk` for `subst`).
+"Told" means that `TSF_DELETE_RECYCLE_IF_POSSIBLE` is missing in `PreDeleteItem`.
 
 | Case | What the sink sees | If it refuses whatever is not recycled |
 |---|---|---|
@@ -49,7 +50,7 @@ stays when the sink refuses.
 | Folder larger than the capacity | the folder is announced as recycled, then told for each thing in it | nothing is lost |
 | Folder with a path over 260 characters inside | the same | nothing is lost |
 | **File larger than the capacity**, also if sparse | **announced as recycled, never told** | **the file is gone**, result `S_OK` |
-| Something open inside a folder | announced as recycled, then an error | nothing moves |
+| The file open without sharing deletion, or anything open inside a folder | announced as recycled, then an error in `PostDeleteItem`; the operation says `S_OK`, and only `GetAnyOperationsAborted` tells | nothing moves |
 | Folder inside that cannot be read | the same | nothing moves |
 | Read-only, hidden and system files; junctions, themselves or inside | recycled | recycled; the target of a junction is not touched |
 | Path over 260 characters only once in the Bin | recycled | recycled |
@@ -72,9 +73,9 @@ stays when the sink refuses.
 **Yes**: the new item is the path of the content in the Bin, right also when two items come from the
 same place (`what_arrives`).
 
-The id of the file stays the same on NTFS and ReFS, for a folder and for what it holds. **On exFAT it
-changes**, for files and folders alike, with the Shell and by handle: it depends on where the folder
-lists the entry. What is inside a moved folder keeps its number there.
+The id of the file stays the same on NTFS and ReFS, for a folder and for what it holds. **On exFAT
+it changes**, for files and folders alike, with the Shell and by handle: it depends on where the
+folder lists the entry. What is inside a moved folder keeps its number there.
 
 ## 4. When the Bin is full, do the old entries go?
 
@@ -82,10 +83,10 @@ lists the entry. What is inside a moved folder keeps its number there.
 
 A Bin of 20 MB held 36 MB, and one took two files of 20 MB each, without losing anything. After each
 deletion the Shell sets `NeedToPurge` to 1 beside the settings of the volume, also when there is
-room: it leaves the clearing to somebody else, later. None of these did it: 10 seconds of waiting, a
-process that lives on after its deletion, a deletion with
-`SHFileOperation`, one asked of Explorer itself, listing or opening the Bin, a disk with 3 MB left,
-and Explorer started again, with 200 seconds to act.
+room (`first_use`): it leaves the clearing to somebody else, later. None of these did it: 10 seconds
+of waiting, a process that lives on after its deletion, a deletion with `SHFileOperation`, one asked
+of Explorer itself, listing or opening the Bin, an almost full disk (3 MB left on NTFS and exFAT, up
+to 41 MB on ReFS), and Explorer started again, with 200 seconds to act.
 
 The name of the value says that the clearing exists. So an entry beyond the capacity must be thought
 of as one that Windows may drop at any time, together with older ones.
@@ -103,14 +104,14 @@ of the volume name `\\?\Volume{guid}\` (`where_the_settings_are`):
 | `NukeOnDelete` | 1: the Bin is off | 0 |
 | `MaxCapacity` | capacity in megabytes of 2^20 bytes; 0 is as good as off | a tenth of the first 40 GB of the volume and a twentieth of the rest, rounded down |
 
-- The same holds if the whole key is missing. The Shell writes both values the first time it looks at
-  the Bin of the volume, which may be just a question (`SHQueryRecycleBinW`).
+- The same holds if the whole key is missing. The Shell writes both values the first time it looks
+  at the Bin of the volume, which may be just a question (`SHQueryRecycleBinW`).
 - The formula gave the right number for volumes of 4 GB, 100 GB (`what_the_size_gives`) and, read
   from the registry of the machines in earlier runs, 150 GB and 256 GB.
 - A capacity above that of the formula is accepted.
-- `NoRecycleFiles` = 1 in `Software\Microsoft\Windows\CurrentVersion\Policies\Explorer` turns the Bin
-  off, in `HKCU` or in `HKLM`. If both have the value, the one of `HKLM` wins, also when it is 0. A
-  policy of 0 does not turn on a Bin that is off for the volume.
+- `NoRecycleFiles` = 1 in `Software\Microsoft\Windows\CurrentVersion\Policies\Explorer` turns the
+  Bin off, in `HKCU` or in `HKLM`. If both have the value, the one of `HKLM` wins, also when it is
+  0. A policy of 0, in either place, does not turn on a Bin that is off for the volume.
 - `RecycleBinSize`, the policy for the capacity, **changes nothing**, in either place, and its name
   appears in no library of `System32` nor in Explorer on the three systems (`first_use`).
 
@@ -126,8 +127,8 @@ With the Shell and by handle alike (`with_things_held`):
 | The item, for reading or deleting, not sharing deletion | sharing violation, nothing moves |
 | Anything inside a folder, in any way, even only for its attributes | error (access denied by handle), nothing moves |
 
-The last row holds for our own handles too: what was opened inside a folder must be closed before the
-folder is moved.
+The last row holds for our own handles too: what was opened inside a folder must be closed before
+the folder is moved.
 
 ## 7. What does Windows write, and does it accept an entry of ours?
 
@@ -145,18 +146,19 @@ same for all users. `desktop.ini` is beside the entries; without it everything s
 | 24 | 4 | length of the path in UTF-16 units, the final zero included |
 | 28 | | original path in UTF-16, with a final zero |
 
-The path is the one that was asked for: through a folder where the volume is mounted, it is that one
-(`other_ways_to_the_disk`).
+The path in the cards of Windows is the one that was asked for: through a folder where the volume is
+mounted, it is that one (`other_ways_to_the_disk`).
 
 **An entry of ours is recognised** (`an_entry_of_our_own`, `moved_by_handle`). Moved by handle, with
 our card, it is listed by Explorer with its name, original folder and size, counted by
-`SHQueryRecycleBinW`, removed by emptying the Bin, and restored by the command of Explorer, also when
-the original folder is no longer there. This held for every case of question 2 but the share, which
-was not tried: files over the capacity, long paths, long extension (left out of the new name),
+`SHQueryRecycleBinW`, removed by emptying the Bin, and restored by the command of Explorer, also
+when the original folder is no longer there. This held for every case of question 2 but the share,
+which was not tried: files over the capacity, long paths, long extension (left out of the new name),
 read-only, junctions, unreadable folders, Bin turned off. Either the whole item moved or, with
 something open, nothing.
 
-- `FileRenameInfo` works everywhere. `FileRenameInfoEx` is refused by exFAT with "invalid parameter".
+- `FileRenameInfo` works everywhere. `FileRenameInfoEx` is refused by exFAT with "invalid
+  parameter".
 - Without the flag to replace, a name that is taken is an error and stays what it is.
 - `SetFileInformationByHandle` did not take a name relative to an opened folder: seen in an earlier
   run, with no test that holds it.
@@ -173,44 +175,117 @@ So the card goes first and the content after it: an interruption then leaves a u
 content that nobody can see. Restoring leaves the card behind also for entries of the Shell: a card
 without content is normal and does not count as room taken.
 
+**Cards of other versions**, each with its content (`cards_of_other_kinds`):
+
+| Card | Listed | Restored | Emptying the Bin removes it |
+|---|---|---|---|
+| version 1, as before Windows 10: no length, always 260 characters of path | yes | yes | yes |
+| version 2 with something after the path | yes | yes | yes |
+| version 3 | with its size, without name and place | **no: the process that asks crashes** | yes |
+| version 0 | no | no | no |
+
+All of them stay when something else is deleted, and Windows goes on using the Bin. A card of
+version 1 is therefore nothing strange, but one that a Bin in use since Windows 8.1 or earlier may
+still hold.
+
 **The folder must be as Windows makes it** (`a_bin_of_our_own`). On NTFS and ReFS the folder of the
 user is protected from inheritance and gives full access to Administrators, SYSTEM and the user, and
-to nobody else. With inherited access, or with one entry more, Windows takes the Bin for damaged:
-entries in it are neither listed nor restored, further deletions are for good, and
-`SHQueryRecycleBinW` fails or does not return. The access of the outer folder does not matter so much:
-with an entry more everything worked. On exFAT there is no access to compare.
+to nobody else; the order of the three does not matter. With inherited access, or with one entry
+more, Windows takes the Bin for damaged: entries in it are neither listed nor restored, further
+deletions are for good, and `SHQueryRecycleBinW` fails or does not return. The access of the outer
+folder does not matter so much: with an entry more everything worked. On exFAT there is no access to
+compare.
 
-If the folder is missing, `SHQueryRecycleBinW` for the root makes it, the right way (`first_use`). It
-answers `0x80070003` for a share and for a `subst` drive, which have no Bin
-(`other_ways_to_the_disk`), and on NTFS and ReFS also when a file is in the place of the Bin. In that
-last case on exFAT it does not return.
+If the folder is missing, `SHQueryRecycleBinW` for the root makes it, the right way (`first_use`).
+It answers `0x80070003` for a share and for a `subst` drive, which have no Bin
+(`other_ways_to_the_disk`).
 
-**Access of the items.** The Shell works out again what the item inherits, so that in the Bin only
-Administrators, SYSTEM and the user can open it, and does the same on restoring (`what_arrives`). A
-move by handle leaves the access as it was, and after Explorer restores the item it is again the
-same (`an_entry_of_our_own`). So whoever could read a file before still has the right to while it is
-in the Bin, although the folder around it cannot be listed. Where the disk does not mark access as
-inherited, as at the root of a new volume, Explorer gives back the same access, cut off from the
-folder around it: seen in an earlier run, with no test that holds it.
+**Something else in the place of a folder of the Bin** (`something_in_the_place_of_the_bin`). Links
+and junctions, on NTFS and ReFS, led to a folder with the same access as the real one:
+
+| In the place of | is | `SHQueryRecycleBinW` | A move by handle that does not look |
+|---|---|---|---|
+| `$RECYCLE.BIN` | a file | `0x80070003`; on exFAT it does not return | fails |
+| `$RECYCLE.BIN` | a junction or a link | works: Windows follows it, recycles and restores through it | ends in the other folder, listed and restored |
+| the folder of the user | a file | `0x80004005` | fails |
+| the folder of the user | a junction or a link | `0x80004005`; further deletions are for good | **ends in the other folder, neither listed nor restored** |
+
+Opened itself, with `FILE_FLAG_OPEN_REPARSE_POINT`, each of them tells that it is no real folder.
+
+**Access of the items.** The Shell works out again what the item inherits, so that in the Bin this
+is only the access of Administrators, SYSTEM and the user. What was given to the item itself stays.
+On restoring, the item has again the access it had (`what_arrives`). A move by handle leaves the
+access as it was, and after Explorer restores the item it is again the same (`an_entry_of_our_own`).
+So whoever could read a file before still has the right to while it is in the Bin, although the
+folder around it cannot be listed. Where the disk does not mark access as inherited, as at the root
+of a new volume, Explorer gives back the same access, cut off from the folder around it: seen in an
+earlier run, with no test that holds it.
+
+**Without administrator rights** (`without_rights`) the move by handle works the same. It was tried
+with the same user and a token without the rights of the administrators, as a program has that was
+not started as administrator. The entries are listed, counted and restored, both in a Bin that the
+elevated process had made and in one made without rights. The user then owns the card, as with an
+entry of the Shell, and also the folder if it was made without rights; the access list is the same.
+So the owner of the folder says nothing about whether it is sound. An item that the user may not
+delete cannot be opened for the move, and stays.
 
 ## What a move by handle must do
 
-1. Refuse any volume that is not a local fixed disk with NTFS, ReFS or exFAT.
-2. If the folder of the user is missing, let `SHQueryRecycleBinW` make it. **If it is there, check it
-   before any call to the Shell**, which may wait for an answer on a damaged Bin. If its access is not
-   exactly the one above, `NoBin::Unknown`.
-3. Read the policies and the two values at each move, never from memory.
-4. Count as room taken the sizes in the cards whose content is there, and refuse with
-   `NoBin::Full` if the item does not fit, with a margin.
-5. Hold the folders around and that of the Bin for listing, without `FILE_SHARE_DELETE`; hold the item
-   with `DELETE`, sharing neither writing nor deletion; close everything inside it.
-6. Write a new card, flush it, rename without replacing. If the rename fails, remove the card.
+In this order, and all of it again at each move, as nothing found earlier is still true. Whatever is
+refused stays where it is.
+
+1. **The item is on a local fixed disk with NTFS, ReFS or exFAT**, asked of the volume of the opened
+   item and not of the letter in its path: a `subst` letter hides which disk it is, and Windows has
+   no Bin for such a letter or for a share (`other_ways_to_the_disk`). Otherwise `NoBin::Unknown`.
+2. **The user of the process is the owner of the session.** Elevated with the account of somebody
+   else, the item would go to the Bin of that account, where the person at the PC neither sees nor
+   restores it. Otherwise `NoBin::Unknown`. Not tried: it follows from the folder being that of the
+   user of the process.
+3. **Nothing of the item is only in the cloud**, the item itself or anything inside a folder, looked
+   at again right before the move. Taken out of its folder, such a file may be deleted from the
+   cloud as well, while the Bin holds a name without content. Otherwise `NoBin::CloudOnly`. Not
+   tried: the machines have no cloud folder.
+4. **Both folders of the Bin are real folders**: `$RECYCLE.BIN` and, but for exFAT, the one of the
+   user in it. Open each itself (`FILE_FLAG_OPEN_REPARSE_POINT`), for listing and without
+   `FILE_SHARE_DELETE`, see that it is a folder and no reparse point, and keep it open until the
+   end. Through a junction the item would end in another folder, where nobody finds it. This comes
+   **before any call to the Shell**, which on exFAT does not return when a file is there
+   (`something_in_the_place_of_the_bin`). Only if one is missing, let `SHQueryRecycleBinW` make it,
+   then open and check both. Otherwise `NoBin::Unknown`.
+5. **The access list of the folder of the user is exactly the one above**, on NTFS and ReFS, in any
+   order and whoever owns the folder: with another, Windows neither shows nor restores what is in it
+   (`a_bin_of_our_own`). Otherwise `NoBin::Unknown`.
+6. **The Bin is on**, by the policies and the two values, read now. `MaxCapacity` 0 is off, also for
+   an empty file, which would otherwise fit (`what_is_lost`). Otherwise `NoBin::Disabled`.
+7. **There is room**, with a margin. Room taken is the sum of the sizes in the cards whose content
+   is there. A card without content counts nothing: restoring leaves it. A card with its content
+   that cannot be read, or is not exactly of version 2 with the length it says, makes the sum
+   unknown: `NoBin::Unknown`, never skipped (`cards_of_other_kinds`). If the item does not fit,
+   `NoBin::Full`.
+8. **The item and the folders around it are held**: the folders for listing, without
+   `FILE_SHARE_DELETE`; the item with `DELETE`, sharing neither writing nor deletion. Close
+   everything inside it, or a folder does not move (`with_things_held`).
+9. **The card names the real place**, asked of the opened item (`GetFinalPathNameByHandleW`),
+   without `\\?\` in front. The path that led to it may stop working: reached through a `subst`
+   letter, the item comes back to where it was also when the letter is gone
+   (`other_ways_to_the_disk`). On a volume mounted nowhere there is no such path: `NoBin::Unknown`.
+10. **The card is a new file** (`CREATE_NEW`), under six random letters or digits and the extension
+    of the item, flushed before the move. An extension longer than 100 characters is left out, or
+    the name in the Bin would be too long; Windows restores the item with its whole name all the
+    same (`moved_by_handle`). If the name is taken, take another one. Overwriting would leave the
+    older entry without its card: its content would be neither shown, nor restored, nor removed by
+    emptying the Bin (`names_that_are_taken`, `an_entry_of_our_own`).
+11. **The move is `SetFileInformationByHandle` with `FileRenameInfo`**, the full path of the new
+    name and `ReplaceIfExists` false. Not `FileRenameInfoEx`, which exFAT refuses
+    (`moved_by_handle`). If it fails, remove the card, which is ours as the call before made it. If
+    it fails because the name of the content is taken, start again from 10 with another name.
 
 ## Not tried
 
 - **Windows 10**, and Windows 11 on x64.
-- A process without administrator rights, an administrator other than the owner of the session, and a
-  user whose session is not the one Explorer runs in.
+- A user who is no administrator at all: only the administrator without the rights was. An
+  administrator other than the owner of the session, and a user whose session is not the one
+  Explorer runs in.
 - Removable and network drives (only a share of the same machine), encrypted volumes, FAT32.
 - Files that are only in the cloud, or in a folder that a cloud program looks after.
 - Known folders, such as Documents, moved to another disk: Windows may keep other settings for them.
@@ -221,12 +296,12 @@ folder around it: seen in an earlier run, with no test that holds it.
 
 ## Decision
 
-**Items go to the Bin by a move of the opened handle, with a card of ours, under the six conditions
+**Items go to the Bin by a move of the opened handle, with a card of ours, under the conditions
 above.** `IFileOperation` is not used, not even as a fallback.
 
 - `IFileOperation` answers questions 1, 3 and 6 as we need and keeps to the format of Windows by
-  itself. It fails question 2: one case, but a loss for good that nothing announces, and our own check
-  of the size cannot close it, because the process may use a capacity it read earlier.
+  itself. It fails question 2: one case, but a loss for good that nothing announces, and our own
+  check of the size cannot close it, because the process may use a capacity it read earlier.
 - With the move by handle no way was found to lose anything, and the item moved is the one that was
   opened and checked.
 - An item that does not fit is refused, never moved beyond the capacity: Windows may drop such an

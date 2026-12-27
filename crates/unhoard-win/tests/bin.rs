@@ -1278,13 +1278,21 @@ fn default_capacity(total: u64) -> u32 {
     ((first * 2 + (megabytes - first)) / 20) as u32
 }
 
-/// The list that lets in Administrators, SYSTEM and this user, with these flags.
-fn only_for_the_user(flags: &str) -> String {
+/// This user as the text of an access list names it.
+fn this_user() -> String {
     let script = "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
     let user = powershell(script, "");
     // The short name of the built-in administrator.
-    let user = if user.ends_with("-500") { "LA" } else { &user };
-    ["BA", "SY", user]
+    if user.ends_with("-500") {
+        "LA".to_owned()
+    } else {
+        user
+    }
+}
+
+/// The list that lets in Administrators, SYSTEM and this user, with these flags.
+fn only_for_the_user(flags: &str) -> String {
+    ["BA", "SY", &this_user()]
         .map(|who| format!("(A;{flags};FA;;;{who})"))
         .concat()
 }
@@ -2004,6 +2012,8 @@ fn something_in_the_place_of_the_bin() {
 
 /// Marks the run of this program that has the restricted token.
 const AS_STANDARD_USER: &str = "as-standard-user";
+/// What that run exits with once all it checks holds.
+const PASSED: i32 = 42;
 
 /// The same user, without the rights of the administrators.
 #[test]
@@ -2011,14 +2021,18 @@ const AS_STANDARD_USER: &str = "as-standard-user";
 fn without_rights() {
     // `--skip` with a name no test has only carries the mark.
     if env::args().any(|argument| argument == AS_STANDARD_USER) {
-        return without_rights_inside();
+        without_rights_inside();
+        std::process::exit(PASSED);
     }
     let disk = Disk::new();
     let run = || {
         let arguments =
             format!("--exact without_rights --ignored --nocapture --skip {AS_STANDARD_USER}");
         let code = run_with_token(&restricted_token(), &arguments, Duration::from_secs(300));
-        assert_eq!(code, 0, "the run without administrator rights failed");
+        assert_eq!(
+            code, PASSED as u32,
+            "the run without administrator rights failed"
+        );
     };
     if disk.file_system != "exFAT" {
         // One that its folder lets others only read.
@@ -2033,11 +2047,9 @@ fn without_rights() {
     }
     // In the Bin that the administrator made, and in one made without rights.
     shell(&["query".into()]);
-    disk.fact("the Bin is there");
     run();
     disk.reset();
     remove(&disk.bin());
-    disk.fact("the Bin is missing");
     run();
     disk.reset();
     remove(&disk.bin());
@@ -2054,25 +2066,23 @@ fn without_rights_inside() {
     };
     assert_eq!(shell(&["query".into()]).query, [(0, 0, 0)]);
     let user = disk.user_folder();
-    disk.fact(format!(
-        "no rights, folders {} | {}",
-        access(&disk.bin()),
-        access(&user)
-    ));
+    let lasting = disk.file_system != "exFAT";
+    if lasting {
+        // The same whoever made it: only the owner is another.
+        let rights = access(&user);
+        let list = format!("D:P{}", only_for_the_user("OICI"));
+        assert_eq!(rights[rights.find("D:").unwrap()..], list);
+    }
     assert!(real_folder(&disk.bin()).is_some() && real_folder(&user).is_some());
 
     let at = disk.folder();
     let single = file(at.join("own.txt"), 1000);
     let (folder, files) = small_folder(at.join("own folder"));
     let ids = [id(&single), id(&folder)];
+    let rights = access(&single);
     let (info, content) = own(&user, &single, "UNH001", 1000).unwrap();
     let (_, folder_content) = own(&user, &folder, "UNH002", 20).unwrap();
-    disk.fact(format!(
-        "no rights, card {} | content {}",
-        access(&info),
-        access(&content)
-    ));
-    let lasting = disk.file_system != "exFAT";
+    assert_eq!(access(&content), rights);
     assert_eq!([id(&content), id(&folder_content)] == ids, lasting);
     assert_eq!(listed().unwrap().len(), 2);
     assert_eq!(shell(&["query".into()]).query, [(2, 1020, 0)]);
@@ -2083,12 +2093,11 @@ fn without_rights_inside() {
     recycle(&by_shell, USUAL, "refuse");
     let entry = disk.entries();
     let entry = entry.iter().find(|entry| there(&entry.content)).unwrap();
-    disk.fact(format!(
-        "no rights, card of the Shell {}",
-        access(&entry.card)
-    ));
+    assert_eq!(access(&info), access(&entry.card));
 
     if lasting {
+        let card = format!("O:{}D:{}", this_user(), only_for_the_user(""));
+        assert_eq!(access(&info), card);
         // What the user may not delete is not even opened for it.
         let theirs = disk.root.join("theirs").join("theirs.txt");
         let error = own(&user, &theirs, "UNH003", 10).unwrap_err();
