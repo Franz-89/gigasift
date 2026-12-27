@@ -115,8 +115,8 @@ impl Tree {
 
 Regole: i record arrivano in qualsiasi ordine. Il primo nome di un file porta le dimensioni; gli altri hanno `EXTRA_NAME` e dimensione zero. Un record con cartella superiore mancante, o parte di un ciclo, finisce sotto il nodo `orphans`. Il conteggio `files` esclude cartelle e nomi aggiuntivi.
 
-- [ ] **Passo 1:** creare il workspace copiando le convenzioni di `RustTaskManager` (toolchain, CRT statico, hook di formattazione, profilo `ci` di nextest, profilo release). `README.md` in inglese: scopo, stato "in development", comandi di build e test.
-- [ ] **Passo 2:** scrivere i test in `tests/tree.rs`:
+- [x] **Passo 1:** creare il workspace copiando le convenzioni di `RustTaskManager` (toolchain, CRT statico, hook di formattazione, profilo `ci` di nextest, profilo release). `README.md` in inglese: scopo, stato "in development", comandi di build e test.
+- [x] **Passo 2:** scrivere i test in `tests/tree.rs`:
 
 ```rust
 totals_are_summed_up_to_the_root_in_any_insertion_order // root/a/b.txt allocated 4096 + root/c.txt 8192, all 6 orders: root 12288, files 2, dirs 2
@@ -128,12 +128,12 @@ path_lists_components_from_root
 memory_stays_within_budget             // 1_000_000 files, 24-byte names, 50 per directory: heap_bytes() / len() <= 120
 ```
 
-- [ ] **Passo 3:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione, tipi mancanti.
-- [ ] **Passo 4:** implementare `record.rs` e `tree.rs`. Nodi in un solo vettore con indici a 32 bit (cartella superiore, primo figlio, successivo) e nomi in un unico blocco di byte; la ricerca per `file_id` usa un vettore ordinato, non una mappa.
-- [ ] **Passo 5:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 6:** creare la CI: su `windows-latest` formattazione, clippy, test e build release; build release incrociata ARM64; workflow separato `core-macos.yml` su `macos-latest` con `cargo nextest run -p unhoard-core`, solo se cambiano il crate o i file di build; build ARM64 in `release-check.yml`, avviata a mano. Modifiche ai soli `.md` non avviano nulla.
-- [ ] **Passo 7:** eseguire `cargo check -p unhoard-core --target aarch64-apple-darwin`. Atteso: nessun errore.
-- [ ] **Passo 8:** commit `Add workspace and compact file tree`, push, CI verde su tutti i job.
+- [x] **Passo 3:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione, tipi mancanti.
+- [x] **Passo 4:** implementare `record.rs` e `tree.rs`. Nodi in un solo vettore con indici a 32 bit (cartella superiore, primo figlio, successivo) e nomi in un unico blocco di byte; la ricerca per `file_id` usa un vettore ordinato, non una mappa.
+- [x] **Passo 5:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 6:** creare la CI: su `windows-latest` formattazione, clippy, test e build release; build release incrociata ARM64; workflow separato `core-macos.yml` su `macos-latest` con `cargo nextest run -p unhoard-core`, solo se cambiano il crate o i file di build; build ARM64 in `release-check.yml`, avviata a mano. Modifiche ai soli `.md` non avviano nulla.
+- [x] **Passo 7:** eseguire `cargo check -p unhoard-core --target aarch64-apple-darwin`. Atteso: nessun errore.
+- [x] **Passo 8:** commit `Add workspace and compact file tree`, push, CI verde su tutti i job.
 
 ### Task 1.2: modifiche all'albero
 
