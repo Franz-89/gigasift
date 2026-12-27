@@ -1,6 +1,7 @@
 //! Volumes: which drives exist and what they are.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -10,7 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,8 +45,8 @@ use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOTE, 
 /// How long a listing waits for network drives: a server that is gone can take a minute to fail.
 const NETWORK_PATIENCE: Duration = Duration::from_secs(5);
 
-/// Network roots with a probe that has not come back, in the whole process.
-static NETWORK_PROBES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Probes of network roots that have not come back, in the whole process.
+static NETWORK_PROBES: Pending<Result<Volume, Option<SkipReason>>> = Mutex::new(BTreeMap::new());
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DriveKind {
@@ -113,7 +114,7 @@ pub fn survey_volumes() -> VolumeSurvey {
         &NETWORK_PROBES,
         network.clone(),
         NETWORK_PATIENCE,
-        Arc::new(|root: &str| query(root.to_string())),
+        Arc::new(|root: &str| query(root.to_string()).map_err(|error| skip_reason(&error))),
     );
 
     let mut survey = VolumeSurvey {
@@ -122,7 +123,10 @@ pub fn survey_volumes() -> VolumeSurvey {
     };
     let local: Vec<_> = local
         .into_iter()
-        .map(|root| (root.clone(), Some(query(root))))
+        .map(|root| {
+            let answer = query(root.clone()).map_err(|error| skip_reason(&error));
+            (root, Some(answer))
+        })
         .collect();
     for (root, answer) in local
         .into_iter()
@@ -133,7 +137,7 @@ pub fn survey_volumes() -> VolumeSurvey {
                 survey.volumes.push(volume);
                 continue;
             }
-            Some(Err(error)) => skip_reason(&error),
+            Some(Err(reason)) => reason,
             None => Some(SkipReason::NotResponding),
         };
         if let Some(reason) = reason {
@@ -474,74 +478,98 @@ fn plain_root(root: &str) -> String {
     root
 }
 
-/// Questions to drives that may never answer, each on its own thread. A thread that is stuck
-/// stays in `pending` until the system lets it go, and its root is not asked again before then.
+/// The probes running now, by root.
+type Pending<R> = Mutex<BTreeMap<String, Arc<Slot<R>>>>;
+
+/// Where one probe leaves its answer for everyone waiting on it.
+struct Slot<R> {
+    /// `None` while running; `Some(None)` if the probe ended without an answer.
+    answer: Mutex<Option<Option<R>>>,
+    ended: Condvar,
+}
+
+/// Questions to drives that may never answer, each on its own thread. A root has one probe at a
+/// time: callers that come while it runs wait for its answer, each only as long as it likes.
 struct Probes<R> {
-    receiver: mpsc::Receiver<(usize, R)>,
-    answers: Vec<Option<R>>,
+    slots: Vec<Arc<Slot<R>>>,
     deadline: Instant,
 }
 
-impl<R: Send + 'static> Probes<R> {
+impl<R: Clone + Send + 'static> Probes<R> {
     fn start(
-        pending: &'static Mutex<BTreeSet<String>>,
+        pending: &'static Pending<R>,
         roots: Vec<String>,
         patience: Duration,
         ask: Arc<dyn Fn(&str) -> R + Send + Sync>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        let answers = roots.iter().map(|_| None).collect();
-        for (index, root) in roots.into_iter().enumerate() {
-            if !lock(pending).insert(root.clone()) {
-                continue;
-            }
-            let probe = Probe { pending, root };
-            let sender = sender.clone();
-            let ask = Arc::clone(&ask);
-            // A thread that cannot start costs only its own answer; dropping the closure
-            // takes its root out of `pending`.
-            let _ = thread::Builder::new().spawn(move || {
-                let answer = ask(&probe.root);
-                // Before the answer: whoever receives it may ask again at once.
-                drop(probe);
-                // Nobody is listening if the answer is late.
-                let _ = sender.send((index, answer));
-            });
-        }
-        Self {
-            receiver,
-            answers,
-            deadline: Instant::now() + patience,
-        }
+        let deadline = Instant::now() + patience;
+        let slots = roots
+            .into_iter()
+            .map(|root| {
+                let slot = match lock(pending).entry(root.clone()) {
+                    Entry::Occupied(running) => return Arc::clone(running.get()),
+                    Entry::Vacant(free) => Arc::clone(free.insert(Arc::new(Slot {
+                        answer: Mutex::new(None),
+                        ended: Condvar::new(),
+                    }))),
+                };
+                let probe = Probe {
+                    pending,
+                    root,
+                    slot: Arc::clone(&slot),
+                    answer: None,
+                };
+                let ask = Arc::clone(&ask);
+                // If the thread cannot start, dropping the closure ends the probe.
+                let _ = thread::Builder::new().spawn(move || probe.run(&*ask));
+                slot
+            })
+            .collect();
+        Self { slots, deadline }
     }
 
     /// The answers in the order of the roots, `None` for those that did not come in time.
-    fn answers(mut self) -> Vec<Option<R>> {
-        while let Ok((index, answer)) = self
-            .receiver
-            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
-        {
-            self.answers[index] = Some(answer);
-        }
-        self.answers
+    fn answers(self) -> Vec<Option<R>> {
+        self.slots
+            .iter()
+            .map(|slot| {
+                let left = self.deadline.saturating_duration_since(Instant::now());
+                let (answer, _) = slot
+                    .ended
+                    .wait_timeout_while(lock(&slot.answer), left, |answer| answer.is_none())
+                    .unwrap_or_else(PoisonError::into_inner);
+                answer.clone().flatten()
+            })
+            .collect()
     }
 }
 
-/// Takes its root out of the pending ones when dropped, even by a panic.
-struct Probe {
-    pending: &'static Mutex<BTreeSet<String>>,
+/// The running end of a slot. Dropping it, even in a panic, frees the root and wakes the callers.
+struct Probe<R: 'static> {
+    pending: &'static Pending<R>,
     root: String,
+    slot: Arc<Slot<R>>,
+    answer: Option<R>,
 }
 
-impl Drop for Probe {
-    fn drop(&mut self) {
-        lock(self.pending).remove(&self.root);
+impl<R> Probe<R> {
+    fn run(mut self, ask: &(dyn Fn(&str) -> R + Send + Sync)) {
+        self.answer = Some(ask(&self.root));
     }
 }
 
-fn lock(pending: &Mutex<BTreeSet<String>>) -> MutexGuard<'_, BTreeSet<String>> {
-    // Every change to the set is a single call, so a panic cannot leave it half done.
-    pending.lock().unwrap_or_else(PoisonError::into_inner)
+impl<R> Drop for Probe<R> {
+    fn drop(&mut self) {
+        // Before the answer: whoever receives it may ask again at once.
+        lock(self.pending).remove(&self.root);
+        *lock(&self.slot.answer) = Some(self.answer.take());
+        self.slot.ended.notify_all();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every change made under these locks is a single step, so a panic leaves nothing half done.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn scan_error(error: io::Error) -> ScanError {
@@ -604,8 +632,8 @@ fn texts(buffer: &[u16]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_NO_MEDIA_IN_DRIVE, ERROR_SEM_TIMEOUT, ERROR_UNRECOGNIZED_VOLUME,
@@ -640,17 +668,29 @@ mod tests {
         unsafe { SetThreadErrorMode(original, ptr::null_mut()) };
     }
 
-    #[test]
-    fn a_stuck_drive_is_probed_once_and_does_not_hold_up_the_others() {
-        static PENDING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    type Ask = Arc<dyn Fn(&str) -> usize + Send + Sync>;
+
+    /// A probe that waits until the sender is dropped or used, then tells which run it was.
+    fn gated_probe() -> (mpsc::Sender<()>, Arc<AtomicUsize>, Ask) {
         let (release, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
-        let probes_of_stuck = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&probes_of_stuck);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&runs);
+        let ask = Arc::new(move |_: &str| {
+            let run = count.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = gate.lock().unwrap().recv();
+            run
+        });
+        (release, runs, ask)
+    }
+
+    #[test]
+    fn a_stuck_drive_does_not_hold_up_the_others() {
+        static PENDING: Pending<usize> = Mutex::new(BTreeMap::new());
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
         let ask = Arc::new(move |root: &str| {
             if root == "stuck" {
-                count.fetch_add(1, Ordering::SeqCst);
-                // Blocks until the test lets go of the sender.
                 let _ = gate.lock().unwrap().recv();
             }
             root.len()
@@ -658,23 +698,52 @@ mod tests {
 
         let patience = Duration::from_millis(500);
         let roots = strings(&["a", "stuck", "bbb"]);
-        let answers = Probes::start(&PENDING, roots.clone(), patience, ask.clone()).answers();
-        assert_eq!(answers, [Some(1), None, Some(3)]);
+        let answers = Probes::start(&PENDING, roots, patience, ask).answers();
 
-        let started = Instant::now();
-        let long = Duration::from_secs(30);
-        let answers = Probes::start(&PENDING, roots, long, ask.clone()).answers();
         assert_eq!(answers, [Some(1), None, Some(3)]);
-        assert!(started.elapsed() < long);
-        assert_eq!(probes_of_stuck.load(Ordering::SeqCst), 1);
+        drop(release);
+    }
+
+    #[test]
+    fn callers_at_the_same_time_share_one_probe() {
+        static PENDING: Pending<usize> = Mutex::new(BTreeMap::new());
+        let (release, runs, ask) = gated_probe();
+        let patience = Duration::from_secs(30);
+
+        let first = Probes::start(&PENDING, strings(&["share"]), patience, ask.clone());
+        let second = Probes::start(&PENDING, strings(&["share"]), patience, ask);
+        let second = thread::spawn(move || second.answers());
+        drop(release);
+
+        assert_eq!(first.answers(), [Some(1)]);
+        assert_eq!(second.join().unwrap(), [Some(1)]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_stuck_probe_is_not_repeated_until_it_ends() {
+        static PENDING: Pending<usize> = Mutex::new(BTreeMap::new());
+        let (release, runs, ask) = gated_probe();
+        let short = Duration::from_millis(200);
+
+        let first = Probes::start(&PENDING, strings(&["share"]), short, ask.clone());
+        let second = Probes::start(&PENDING, strings(&["share"]), short, ask.clone());
+        assert_eq!(first.answers(), [None]);
+        assert_eq!(second.answers(), [None]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
 
         drop(release);
-        while !PENDING.lock().unwrap().is_empty() {
-            assert!(started.elapsed() < long, "the released probe did not end");
+        let started = Instant::now();
+        while !lock(&PENDING).is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the probe did not end"
+            );
             thread::yield_now();
         }
-        let answers = Probes::start(&PENDING, strings(&["stuck"]), long, ask).answers();
-        assert_eq!(answers, [Some(5)]);
+        let long = Duration::from_secs(30);
+        let answers = Probes::start(&PENDING, strings(&["share"]), long, ask).answers();
+        assert_eq!(answers, [Some(2)]);
     }
 
     #[test]
