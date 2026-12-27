@@ -413,7 +413,7 @@ Regole:
 - A ogni aggiornamento si rileggono anche i 256 file con più spazio allocato, perché un file tenuto aperto può non comparire nel registro.
 - Il nuovo `cursor` è la posizione letta prima di rileggere i file.
 
-- [ ] **Passo 1:** scrivere i test con un `ChangeSource` finto:
+- [x] **Passo 1:** scrivere i test con un `ChangeSource` finto:
 
 ```rust
 create_grow_rename_move_delete_match_a_full_scan
@@ -426,10 +426,10 @@ failed_refresh_leaves_cursor_unchanged
 directory_moved_during_scan_has_no_cycle
 ```
 
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `journal.rs` e `NtfsScanner::refresh`.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Refresh a scan from the change journal`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `journal.rs` e `NtfsScanner::refresh`.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Refresh a scan from the change journal`, push, CI verde.
 
 ### Task 4.2: salvataggio e ripresa
 

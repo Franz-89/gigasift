@@ -24,6 +24,14 @@ pub(crate) struct Run<'a> {
     closed: HashSet<NodeId>,
     /// What answers say of Git; a yes holds over a no.
     versioned: HashMap<NodeId, bool>,
+    /// Archive sizes answered; the largest holds.
+    archives: HashMap<NodeId, u64>,
+    refused: HashSet<NodeId>,
+    /// Every regenerable folder recognised, proposed or not, and whether it may
+    /// hold the user's data.
+    pub(crate) regenerable: Vec<(NodeId, bool)>,
+    /// Folders zipped or asked about: nothing inside is proposed on its own.
+    pub(crate) held: Vec<Range<u32>>,
     outcome: Outcome,
 }
 
@@ -32,6 +40,14 @@ pub(crate) struct Run<'a> {
 pub(crate) struct Candidate {
     node: NodeId,
     pub(crate) bytes: u64,
+}
+
+/// What is known of zipping a folder.
+pub(crate) enum Zip {
+    Unknown,
+    /// Refused, or not saving enough: the folders inside may still be worth it.
+    Rejected,
+    Saves(u64),
 }
 
 /// What tells one suggestion from another.
@@ -61,6 +77,8 @@ impl<'a> Run<'a> {
     pub(crate) fn new(tree: &'a Tree, facts: &'a Facts<'a>) -> Self {
         let mut closed = HashSet::new();
         let mut versioned = HashMap::new();
+        let mut archives = HashMap::new();
+        let mut refused = HashSet::new();
         for &answer in facts.answers {
             match answer {
                 Answer::InUse(node, false) => {
@@ -68,7 +86,17 @@ impl<'a> Run<'a> {
                 }
                 // Marked in the index: it vetoes the folders above too.
                 Answer::InUse(_, true) => {}
+                Answer::ZipRefused(folder) => {
+                    refused.insert(folder);
+                }
                 Answer::Versioned(node, yes) => *versioned.entry(node).or_insert(false) |= yes,
+                Answer::ZipSaving {
+                    folder,
+                    archive_bytes,
+                } => {
+                    let largest = archives.entry(folder).or_insert(0);
+                    *largest = archive_bytes.max(*largest);
+                }
             }
         }
         Self {
@@ -78,6 +106,10 @@ impl<'a> Run<'a> {
             claims: Claims::default(),
             closed,
             versioned,
+            archives,
+            refused,
+            regenerable: Vec::new(),
+            held: Vec::new(),
             outcome: Outcome::default(),
         }
     }
@@ -121,11 +153,9 @@ impl<'a> Run<'a> {
     /// Whether a developer's folder there is the user's. `shipped` says that
     /// installed programs come with folders like it.
     pub(crate) fn may_be_a_project(&self, node: NodeId, shipped: bool) -> bool {
-        use PlaceKind::{Desktop, Downloads, Personal, Profile};
-        let zone = self.zone(node);
         let above = self.tree.parent(node).map(|p| &self.marks[p.0 as usize]);
         let apart = index::PRIVATE | if shipped { index::PROGRAM } else { 0 };
-        matches!(zone, None | Some(Desktop | Downloads | Personal | Profile))
+        self.is_users_zone(node)
             && !self.marks[node.0 as usize].has(index::SYSTEM)
             && !above.is_some_and(|mark| mark.has(apart))
     }
@@ -150,12 +180,102 @@ impl<'a> Run<'a> {
         self.marks[node.0 as usize].has(index::UNREAD)
     }
 
+    /// The nodes a rule has proposed so far.
+    pub(crate) fn proposed_by(&self, rule: RuleId) -> impl Iterator<Item = NodeId> + '_ {
+        let of_rule = self
+            .outcome
+            .suggestions
+            .iter()
+            .filter(move |s| s.rule == rule);
+        of_rule.flat_map(|s| s.nodes.iter().copied())
+    }
+
+    /// Whether the node itself may go into an archive. Whatever another rule
+    /// has taken stays out of it.
+    /// `system_allowed` is for a file whose system flag means nothing; the
+    /// folders above are asked on their own.
+    pub(crate) fn is_archivable(&self, node: NodeId, system_allowed: bool) -> bool {
+        const REFUSED: Flags =
+            Flags(Flags::LINK.0 | Flags::CLOUD.0 | Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0);
+        let mark = &self.marks[node.0 as usize];
+        let system = if system_allowed { 0 } else { index::SYSTEM };
+        let refused = system
+            | index::IGNORED
+            | index::UNPLACED
+            | index::PROGRAM
+            | index::LINKED
+            | index::CLOSED;
+        // Being open is told to every folder above, so only a file is asked.
+        let open = !self.tree.flags(node).contains(Flags::DIRECTORY) && mark.has(index::IN_USE);
+        self.tree.flags(node).0 & REFUSED.0 == 0
+            && !mark.has(refused)
+            && !open
+            && !self.claims.starts_at(mark.span().start)
+    }
+
+    /// Whether the folder, sound inside, may be the one to zip.
+    pub(crate) fn may_be_zipped(&self, node: NodeId) -> bool {
+        let mark = &self.marks[node.0 as usize];
+        self.is_users_zone(node)
+            && !mark.has(index::PRIVATE | index::HOLDS_PLACE | index::IN_USE)
+            && !self.claims.covers(&mark.span())
+    }
+
+    /// What the answers say of zipping a folder of so many bytes.
+    pub(crate) fn zip_answer(&self, folder: NodeId, bytes: u64) -> Zip {
+        if self.refused.contains(&folder) {
+            return Zip::Rejected;
+        }
+        let Some(&archive) = self.archives.get(&folder) else {
+            return Zip::Unknown;
+        };
+        let saving = bytes.saturating_sub(archive);
+        let percent = u128::from(self.facts.thresholds.zip_saving_percent);
+        if saving == 0 || u128::from(saving) * 100 < u128::from(bytes) * percent {
+            Zip::Rejected
+        } else {
+            Zip::Saves(saving)
+        }
+    }
+
+    /// Asks how large the archive of the folder would be.
+    pub(crate) fn ask_zip(&mut self, folder: NodeId, without: Vec<NodeId>) {
+        self.held.push(self.span(folder));
+        self.outcome
+            .questions
+            .push(Question::ZipSaving { folder, without });
+    }
+
+    pub(crate) fn zip(&mut self, folder: NodeId, saving: u64, newest: i64, after: Vec<NodeId>) {
+        self.held.push(self.span(folder));
+        let still = self.still_since(newest);
+        let synced = self.marks[folder.0 as usize].has(index::SYNCED);
+        self.outcome.suggestions.push(Suggestion {
+            rule: RuleId::StillFolders,
+            level: Level::Review,
+            action: Action::Zip,
+            nodes: vec![folder],
+            bytes: saving,
+            after,
+            evidence: Evidence {
+                app: None,
+                days_still: still.map(|age| (age / DAY).unsigned_abs()),
+            },
+            synced,
+        });
+    }
+
+    fn is_users_zone(&self, node: NodeId) -> bool {
+        use PlaceKind::{Desktop, Downloads, Personal, Profile};
+        matches!(
+            self.zone(node),
+            None | Some(Desktop | Downloads | Personal | Profile)
+        )
+    }
+
     /// Whether a file there is for the user to keep or not.
     pub(crate) fn is_users_own(&self, node: NodeId) -> bool {
-        use PlaceKind::{Desktop, Downloads, Personal, Profile};
-        let zone = self.zone(node);
-        matches!(zone, None | Some(Desktop | Downloads | Personal | Profile))
-            && !self.marks[node.0 as usize].has(index::NOT_OWN)
+        self.is_users_zone(node) && !self.marks[node.0 as usize].has(index::NOT_OWN)
     }
 
     /// `None` if a rule for `place` must not propose the node, or it frees nothing.
@@ -176,7 +296,7 @@ impl<'a> Run<'a> {
         self.outside_other_profiles(node, index::PLACE)
     }
 
-    fn outside_other_profiles(&self, node: NodeId, veto: u16) -> Option<Candidate> {
+    fn outside_other_profiles(&self, node: NodeId, veto: u32) -> Option<Candidate> {
         if self.zone(node) == Some(PlaceKind::OtherProfile) {
             return None;
         }
@@ -202,7 +322,7 @@ impl<'a> Run<'a> {
         (bytes > 0).then_some(Candidate { node, bytes })
     }
 
-    fn unvetoed(&self, node: NodeId, veto: u16) -> Option<Candidate> {
+    fn unvetoed(&self, node: NodeId, veto: u32) -> Option<Candidate> {
         const NEVER: Flags =
             Flags(Flags::LINK.0 | Flags::CLOUD.0 | Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0);
         let veto = veto | index::IGNORED | index::UNPLACED | index::BARRIER | index::CLOUD;
@@ -294,6 +414,7 @@ impl<'a> Run<'a> {
                 action: group.action,
                 nodes: Vec::new(),
                 bytes: 0,
+                after: Vec::new(),
                 evidence: Evidence {
                     app: group.app,
                     days_still: days,

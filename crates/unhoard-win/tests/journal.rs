@@ -10,6 +10,7 @@ mod record_builder;
 #[path = "support/test_volume.rs"]
 mod test_volume;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -710,15 +711,15 @@ fn a_reader_that_panics_stops_the_others() {
     let (mut tree, mut meta, mut source) = told(20_000);
     source.changed = (1_000..3_000).collect();
     source.panics_on = Some(1_000);
-    // Slow enough that the others could not get far before they are told to stop.
-    source.delay = Some(Duration::from_millis(2));
     let before = meta.clone();
     let result = refresh_tree(&source, &mut tree, &mut meta);
 
     assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
     assert_eq!(meta, before);
+    // None of the others gets past its first record before the panic has ended its thread.
     let read = source.order.lock().unwrap().len();
-    assert!(read < 200, "{read} records read after the panic");
+    let readers = source.most_readers();
+    assert!(read <= readers, "{read} records read by {readers} readers");
 }
 
 #[test]
@@ -945,8 +946,22 @@ struct Told {
     records: BTreeMap<u64, Option<OwnedRecord>>,
     read: Mutex<BTreeSet<u64>>,
     order: Mutex<Vec<u64>>,
+    /// The reader of this record panics, and all others wait until its thread has ended.
     panics_on: Option<u64>,
-    delay: Option<Duration>,
+    panicked: Arc<AtomicBool>,
+}
+
+/// Set when the thread that holds it ends, which is after everything in it has unwound.
+struct SetAtTheEnd(Arc<AtomicBool>);
+
+impl Drop for SetAtTheEnd {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+thread_local! {
+    static AT_THE_END: RefCell<Option<SetAtTheEnd>> = const { RefCell::new(None) };
 }
 
 impl ChangeSource for Told {
@@ -961,9 +976,12 @@ impl ChangeSource for Told {
     fn read_record(&self, file_id: u64) -> Result<Found, ScanError> {
         self.read.lock().unwrap().insert(file_id);
         self.order.lock().unwrap().push(file_id);
-        assert!(self.panics_on != Some(file_id), "as asked");
-        if let Some(delay) = self.delay {
-            std::thread::sleep(delay);
+        if self.panics_on == Some(file_id) {
+            AT_THE_END.set(Some(SetAtTheEnd(self.panicked.clone())));
+            panic!("as asked");
+        }
+        while self.panics_on.is_some() && !self.panicked.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
         }
         let record = self.records.get(&file_id).cloned();
         let record = record.map(Found::from);
@@ -1026,7 +1044,7 @@ fn told(files: u64) -> (Tree, SnapshotMeta, Told) {
         read: Mutex::new(BTreeSet::new()),
         order: Mutex::new(Vec::new()),
         panics_on: None,
-        delay: None,
+        panicked: Arc::default(),
     };
     (builder.finish(), meta, source)
 }

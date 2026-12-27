@@ -1,48 +1,57 @@
 //! What every node inherits from its ancestors and holds below itself, found in
 //! one walk down and one up, so that no rule has to climb or search the tree.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 
 use crate::pattern::matches;
+use crate::projects::project_internals;
 use crate::types::{Answer, Facts, PlaceKind};
 
 /// Inherited from the ancestors.
-pub(crate) const IGNORED: u16 = 1 << 0;
-pub(crate) const UNPLACED: u16 = 1 << 1;
+pub(crate) const IGNORED: u32 = 1 << 0;
+pub(crate) const UNPLACED: u32 = 1 << 1;
 /// The node is, is below or holds a synced folder.
-pub(crate) const SYNCED: u16 = 1 << 2;
+pub(crate) const SYNCED: u32 = 1 << 2;
 /// The node is or holds something ignored or a protected place.
-pub(crate) const BARRIER: u16 = 1 << 3;
+pub(crate) const BARRIER: u32 = 1 << 3;
 /// The node is or holds a cloud placeholder.
-pub(crate) const CLOUD: u16 = 1 << 4;
+pub(crate) const CLOUD: u32 = 1 << 4;
 /// The node is or holds something whose age cannot be proven: an unknown date
 /// or a folder not read completely.
-pub(crate) const UNKNOWN_AGE: u16 = 1 << 5;
+pub(crate) const UNKNOWN_AGE: u32 = 1 << 5;
 /// The node is a place of any kind.
-pub(crate) const PLACE: u16 = 1 << 6;
+pub(crate) const PLACE: u32 = 1 << 6;
 /// The node is or holds a place with a role other than temporary files.
-pub(crate) const OTHER_ROLE: u16 = 1 << 7;
+pub(crate) const OTHER_ROLE: u32 = 1 << 7;
 /// The node is or holds something known to be open.
-pub(crate) const IN_USE: u16 = 1 << 8;
+pub(crate) const IN_USE: u32 = 1 << 8;
 /// The node is a Profile place.
-const PROFILE: u16 = 1 << 9;
+const PROFILE: u32 = 1 << 9;
 /// Inherited: the node is or is below something hidden.
-const HIDDEN: u16 = 1 << 10;
+const HIDDEN: u32 = 1 << 10;
 /// The node is or holds a folder not read completely.
-pub(crate) const UNREAD: u16 = 1 << 11;
+pub(crate) const UNREAD: u32 = 1 << 11;
 /// Inherited, like the two below: the node is or is below a system entry,
-pub(crate) const SYSTEM: u16 = 1 << 12;
+pub(crate) const SYSTEM: u32 = 1 << 12;
 /// a hidden or application folder of a profile,
-pub(crate) const PRIVATE: u16 = 1 << 13;
+pub(crate) const PRIVATE: u32 = 1 << 13;
 /// or an installed program.
-pub(crate) const PROGRAM: u16 = 1 << 14;
+pub(crate) const PROGRAM: u32 = 1 << 14;
 /// The node is or holds a `.git` entry.
-pub(crate) const GIT: u16 = 1 << 15;
+pub(crate) const GIT: u32 = 1 << 15;
+/// The node is a file with other names.
+pub(crate) const LINKED: u32 = 1 << 16;
+/// The node is or holds a place of any kind.
+pub(crate) const HOLDS_PLACE: u32 = 1 << 17;
+/// Inherited: the node is or is below a system, program, application data,
+/// temporary, recycle bin or other profile place. No place inside opens it.
+pub(crate) const CLOSED: u32 = 1 << 18;
 /// Where no file is the user's to sort out.
-pub(crate) const NOT_OWN: u16 = HIDDEN | SYSTEM | PRIVATE | PROGRAM;
+pub(crate) const NOT_OWN: u32 = HIDDEN | SYSTEM | PRIVATE | PROGRAM | CLOSED;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Mark {
@@ -52,7 +61,7 @@ pub(crate) struct Mark {
     count: u32,
     /// The closest place, except that another profile wins over all.
     pub(crate) zone: Option<PlaceKind>,
-    pub(crate) bits: u16,
+    pub(crate) bits: u32,
     /// Bytes below that deleting would not free: files with other names.
     pub(crate) shared: u64,
 }
@@ -62,7 +71,7 @@ impl Mark {
         self.start..self.start.saturating_add(self.count)
     }
 
-    pub(crate) fn has(&self, bit: u16) -> bool {
+    pub(crate) fn has(&self, bit: u32) -> bool {
         self.bits & bit != 0
     }
 }
@@ -90,13 +99,14 @@ pub(crate) fn marks(tree: &Tree, facts: &Facts<'_>) -> Vec<Mark> {
             set(tree, &mut marks, id, IN_USE);
         }
     }
-    let order = walk_down(tree, &mut marks);
+    let built: HashSet<NodeId> = project_internals(tree).into_iter().collect();
+    let order = walk_down(tree, &built, &mut marks);
     walk_up(tree, &order, &mut marks);
     marks
 }
 
 /// The caller's ids may name no node of this tree.
-fn set(tree: &Tree, marks: &mut [Mark], id: NodeId, bits: u16) {
+fn set(tree: &Tree, marks: &mut [Mark], id: NodeId, bits: u32) {
     if tree.contains(id) {
         marks[id.0 as usize].bits |= bits;
     }
@@ -113,7 +123,7 @@ fn apply_places(tree: &Tree, facts: &Facts<'_>, marks: &mut [Mark]) {
             continue;
         }
         let mark = &mut marks[place.node.0 as usize];
-        mark.bits |= PLACE;
+        mark.bits |= PLACE | HOLDS_PLACE;
         // Synced says nothing about what the folder is for.
         if place.kind == PlaceKind::Synced {
             mark.bits |= SYNCED;
@@ -135,7 +145,7 @@ fn apply_places(tree: &Tree, facts: &Facts<'_>, marks: &mut [Mark]) {
 }
 
 /// Passes on what is inherited and returns the nodes, parents first.
-fn walk_down(tree: &Tree, marks: &mut [Mark]) -> Vec<NodeId> {
+fn walk_down(tree: &Tree, built: &HashSet<NodeId>, marks: &mut [Mark]) -> Vec<NodeId> {
     let mut order = Vec::with_capacity(tree.len());
     let mut stack = vec![tree.root()];
     while let Some(id) = stack.pop() {
@@ -144,10 +154,15 @@ fn walk_down(tree: &Tree, marks: &mut [Mark]) -> Vec<NodeId> {
         if let Some(parent) = tree.parent(id) {
             let above = marks[parent.0 as usize];
             mark.bits |= above.bits & (IGNORED | UNPLACED | SYNCED | NOT_OWN);
-            mark.bits |= set_apart(tree, id, mark.bits, above.bits, marks);
+            mark.bits |= set_apart(tree, id, mark.bits, above.bits, built, marks);
             if above.zone == Some(PlaceKind::OtherProfile) || mark.zone.is_none() {
                 mark.zone = above.zone;
             }
+        }
+        let closes =
+            |kind| is_protected(kind) || matches!(kind, PlaceKind::Temp | PlaceKind::RecycleBin);
+        if mark.has(PLACE) && mark.zone.is_some_and(closes) {
+            mark.bits |= CLOSED;
         }
         if Some(id) == tree.orphans() {
             mark.bits |= UNPLACED;
@@ -160,7 +175,14 @@ fn walk_down(tree: &Tree, marks: &mut [Mark]) -> Vec<NodeId> {
 }
 
 /// What the node, not the root, starts that is not the user's.
-fn set_apart(tree: &Tree, id: NodeId, bits: u16, above: u16, marks: &[Mark]) -> u16 {
+fn set_apart(
+    tree: &Tree,
+    id: NodeId,
+    bits: u32,
+    above: u32,
+    built: &HashSet<NodeId>,
+    marks: &[Mark],
+) -> u32 {
     let flags = tree.flags(id);
     let mut apart = 0;
     if flags.contains(Flags::HIDDEN) {
@@ -176,18 +198,19 @@ fn set_apart(tree: &Tree, id: NodeId, bits: u16, above: u16, marks: &[Mark]) -> 
         apart |= PRIVATE;
     }
     // A folder with a role, like Downloads, may hold a lone installer.
-    if bits & PLACE == 0 && holds_program(tree, id, marks) {
+    if bits & PLACE == 0 && holds_program(tree, id, built, marks) {
         apart |= PROGRAM;
     }
     apart
 }
 
 /// Programs lie in the folder itself, or in a folder for binaries up to two
-/// levels below it. Nothing is looked for beyond a place.
-fn holds_program(tree: &Tree, folder: NodeId, marks: &[Mark]) -> bool {
+/// levels below it. Nothing is looked for beyond a place, nor in what a
+/// developer's tool built.
+fn holds_program(tree: &Tree, folder: NodeId, built: &HashSet<NodeId>, marks: &[Mark]) -> bool {
     let inside = |folder| {
         tree.children(folder)
-            .filter(|c| !marks[c.0 as usize].has(PLACE))
+            .filter(|c| !marks[c.0 as usize].has(PLACE) && !built.contains(c))
     };
     let binaries = |folder| {
         matches("bin|binaries|x64|x86|win64|win32", tree.name(folder))
@@ -221,12 +244,21 @@ fn walk_up(tree: &Tree, order: &[NodeId], marks: &mut [Mark]) {
         }
         if !flags.contains(Flags::DIRECTORY) && linked.binary_search(&tree.file_id(id)).is_ok() {
             mark.shared = mark.shared.saturating_add(own.allocated);
+            mark.bits |= LINKED;
         }
         let below = *mark;
         if let Some(parent) = tree.parent(id) {
             let above = &mut marks[parent.0 as usize];
             above.count = above.count.saturating_add(below.count);
-            let up = SYNCED | BARRIER | CLOUD | UNKNOWN_AGE | OTHER_ROLE | IN_USE | UNREAD | GIT;
+            let up = SYNCED
+                | BARRIER
+                | CLOUD
+                | UNKNOWN_AGE
+                | OTHER_ROLE
+                | IN_USE
+                | UNREAD
+                | GIT
+                | HOLDS_PLACE;
             above.bits |= below.bits & up;
             above.shared = above.shared.saturating_add(below.shared);
         }
