@@ -144,6 +144,13 @@ impl NtfsScanner {
         self
     }
 
+    /// Sets the longest free stretch of the table to read through, in bytes.
+    #[doc(hidden)]
+    pub fn with_gap_limit(mut self, max_gap_len: u64) -> Self {
+        self.pace.max_gap_len = max_gap_len;
+        self
+    }
+
     /// Scans a volume that is already open, or is not on a disk at all.
     pub fn with_source(
         root: &str,

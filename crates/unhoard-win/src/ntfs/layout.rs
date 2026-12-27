@@ -191,7 +191,7 @@ pub struct ReadPlan {
 ///
 /// A file made after the bitmap has been read may be missing from the scan, as there is always
 /// such a moment on a disk in use. A refresh brings it in: the position in the change journal is
-/// taken before.
+/// taken before. A file that only grows meanwhile is whole, as its list leads to what is new.
 pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftLayout, ScanError> {
     geometry.check()?;
     let cluster = u64::from(geometry.bytes_per_cluster);

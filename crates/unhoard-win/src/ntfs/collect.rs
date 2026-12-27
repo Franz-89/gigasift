@@ -43,9 +43,10 @@ const MAX_FAILED_READS: usize = 512;
 /// Records read again at most. In use, a volume has a few that need it. With so many it is
 /// damaged, and reading one by one would take a disk that seeks more than minutes.
 const MAX_RECORDS_READ_AGAIN: u32 = 20_000;
-/// What a scan may read of attribute lists outside of their records in any case.
+/// What a scan may read of attribute lists outside of their records in any case. Small tables
+/// need more than their lists take, as those of files that change are read at each attempt.
 const SOME_LISTS: Lists = Lists {
-    bytes: 64 * 1024 * 1024,
+    bytes: 256 * 1024 * 1024,
     reads: 10_000,
 };
 /// How long to wait before each attempt to read a file again: Windows can take a moment to write
@@ -647,6 +648,11 @@ pub(super) struct Whole {
 pub(super) trait Reread {
     fn record(&mut self, number: u64) -> Result<Slot, ScanError>;
 
+    /// Whether the base record of a file can be there at all.
+    fn may_be_base(&self, _number: u64) -> bool {
+        true
+    }
+
     /// What an attribute list says that is `len` bytes in these clusters. `None` if that cannot
     /// be told.
     fn list(&mut self, runs: &[Run], len: u64) -> Result<Option<Arc<[Held]>>, ScanError>;
@@ -666,10 +672,6 @@ struct OnDisk<'a> {
 
 impl Reread for OnDisk<'_> {
     fn record(&mut self, number: u64) -> Result<Slot, ScanError> {
-        // As when it was read first: whether it counts must not depend on what leads to it.
-        if !is_in_use(self.in_use, number) {
-            return Ok(Slot::Free);
-        }
         match self.records.read(self.source, number) {
             Ok(Some(mut bytes)) => Ok(look_closely(
                 &mut bytes,
@@ -684,6 +686,12 @@ impl Reread for OnDisk<'_> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Which files there are must not depend on what leads to them. The extensions of a file can
+    /// be newer than the bitmap: one that grows gets more.
+    fn may_be_base(&self, number: u64) -> bool {
+        is_in_use(self.in_use, number)
     }
 
     fn list(&mut self, runs: &[Run], len: u64) -> Result<Option<Arc<[Held]>>, ScanError> {
@@ -795,7 +803,11 @@ impl<'a, R: Reread> Again<'a, R> {
 
     /// Reads a file with all the records its attribute list names.
     pub fn file(&mut self, base_id: u64) -> Result<Now, ScanError> {
-        let base = match self.look(base_id & RECORD_NUMBER_MASK)? {
+        let number = base_id & RECORD_NUMBER_MASK;
+        if !self.records.may_be_base(number) {
+            return Ok(Now::Gone);
+        }
+        let base = match self.look(number)? {
             Slot::Free => return Ok(Now::Gone),
             Slot::Damaged => return Ok(Now::Broken),
             // The place now belongs to another file, made after this scan has begun.
@@ -1280,10 +1292,12 @@ mod tests {
 
     #[test]
     fn records_that_share_a_long_list_do_not_all_read_it() {
-        let mut lists = Lists::for_table(&table(100_000, 1024, 512, 4096));
-        let read = (0..100_000).filter(|_| lists.take(256 * 1024, 1)).count();
-        // 2.5 times the table.
-        assert_eq!(read, 976);
+        // 256 MiB, or 2.5 times the table.
+        for (records, expected) in [(1_000, 1024), (100_000, 1024), (1_000_000, 9765)] {
+            let mut lists = Lists::for_table(&table(records, 1024, 512, 4096));
+            let read = (0..records * 2).filter(|_| lists.take(256 * 1024, 1));
+            assert_eq!(read.count(), expected, "{records}");
+        }
     }
 
     #[test]
