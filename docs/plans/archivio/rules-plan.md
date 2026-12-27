@@ -1,7 +1,7 @@
 # Suggerimenti: piano di implementazione
 
 - **Obiettivo:** dato un `Tree` e i fatti sul sistema, dire cosa conviene eliminare o comprimere, con quale sicurezza e quanto si recupera. Funzione pura: non legge il disco e non elimina nulla.
-- **Autorità:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezione 9; [incarico](../handoff/second-agent.md), parte C.
+- **Autorità:** [documento di progetto](../../superpowers/specs/2026-12-27-unhoard-design.md), sezione 9; [incarico](../../handoff/second-agent.md), parte C.
 - **Dipendenze:** solo `unhoard-core`.
 
 ## Regole comuni
@@ -87,5 +87,5 @@ pub fn project_internals(tree: &Tree) -> Vec<NodeId>   // regenerable folders an
 - [x] Cartella più alta ferma da 12 mesi, esclusi i rigenerabili, almeno 100 MB, risparmio di almeno il 30%
 - [x] Mai proposta se l'archivio la rifiuterebbe o se contiene programmi
 - [x] Prova d'insieme: nessun nodo in due suggerimenti e somma non superiore al totale
-- [ ] Test verdi su Windows (CI) e macOS (workflow a mano)
-- [ ] Piano spostato in `docs/plans/archivio/`
+- [x] Test verdi su Windows (CI) e macOS (workflow a mano)
+- [x] Piano spostato in `docs/plans/archivio/`
