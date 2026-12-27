@@ -11,6 +11,7 @@ on:
       - '.cargo/**'
       - '.config/**'
       - '.github/workflows/ci.yml'
+      - '!**/*.md'
   workflow_dispatch:
 
 concurrency:
