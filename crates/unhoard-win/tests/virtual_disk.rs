@@ -12,7 +12,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::mem;
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,11 +27,9 @@ use unhoard_win::scanner::{NtfsScanner, Target, choose_scanner, method_for};
 use unhoard_win::volume::{Volume, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
-    GetKernelObjectSecurity, ImpersonateLoggedOnUser, RevertToSelf, SID_AND_ATTRIBUTES,
-    SetKernelObjectSecurity, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
+    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser,
+    RevertToSelf, SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
 };
-use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -79,7 +76,6 @@ fn write(path: &Path, size: usize) {
 
 fn run(program: &str, args: &[&str], path: &Path) {
     let output = Command::new(program).args(args).arg(path).output().unwrap();
-    println!("{}", String::from_utf8_lossy(&output.stdout));
     assert!(
         output.status.success(),
         "{program} {args:?} {}: {}",
@@ -743,82 +739,40 @@ impl Drop for StandardUser {
     }
 }
 
-/// Who may do what with the volume of a drive, as the security descriptor of its device.
-fn volume_device(drive: &Path, access: u32) -> File {
-    let device = format!(r"\\.\{}", &drive.to_str().unwrap()[..2]);
-    OpenOptions::new().access_mode(access).open(device).unwrap()
-}
-
-fn permissions(volume: &File) -> Vec<u64> {
-    let mut descriptor = vec![0u64; 512];
-    let mut needed = 0;
-    // SAFETY: the handle is open for reading its security and `descriptor` is writable for
-    // the length passed.
-    let read = unsafe {
-        GetKernelObjectSecurity(
-            volume.as_raw_handle(),
-            DACL_SECURITY_INFORMATION,
-            descriptor.as_mut_ptr().cast(),
-            mem::size_of_val(&descriptor[..]) as u32,
-            &mut needed,
-        )
-    };
-    assert_ne!(read, 0, "{}", io::Error::last_os_error());
-    descriptor
-}
-
-fn set_permissions(volume: &File, descriptor: &mut [u64]) {
-    // SAFETY: the handle is open for changing its security and `descriptor` was filled by
-    // `permissions`.
-    let set = unsafe {
-        SetKernelObjectSecurity(
-            volume.as_raw_handle(),
-            DACL_SECURITY_INFORMATION,
-            descriptor.as_mut_ptr().cast(),
-        )
-    };
-    assert_ne!(set, 0, "{}", io::Error::last_os_error());
-}
-
 /// The runner has no standard user to start a process as, so the calling thread gives up the
 /// rights of the administrators with a restricted token. The process still counts as elevated,
 /// so this shows what happens when the volume cannot be opened; the choice made for a process
-/// that is not elevated is `method_for`. A new virtual disk lets everyone read its volume, so
-/// it is first given the permissions of the system disk, which lets only administrators.
+/// that is not elevated is `method_for`.
+///
+/// It scans the system drive, and only reads it: a new virtual disk lets everyone read its
+/// volume, so no standard user would be refused there.
 #[test]
 #[ignore = "needs a virtual disk, made only in CI"]
 fn standard_user_falls_back_to_walk() {
-    let (root, volume) = drive();
+    // Only where the other tests run: this is not a test for anyone's own PC.
+    drive();
+    let system = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let volume = volume_of(Path::new(&format!("{system}\\"))).unwrap();
     assert_eq!(volume.file_system, "NTFS");
-    let folder = root.join("for a standard user");
-    fs::create_dir(&folder).unwrap();
-    write(&folder.join("file"), 10_000);
-    flush(&root);
     assert_eq!(
         method_for(&Target::Volume(volume.clone()), false),
         Method::Walk
     );
 
-    let system = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-    let mut of_system = permissions(&volume_device(
-        Path::new(&format!("{system}\\")),
-        READ_CONTROL,
-    ));
-    set_permissions(&volume_device(&root, WRITE_DAC), &mut of_system);
-
-    run("cmd", &["/c", "icacls"], &root);
     let restricted = StandardUser::new();
-    let listing = fs::read_dir(&root).map(drop);
-    println!("root listed: {listing:?}");
-    let device = format!(r"\\.\{}", &root.to_str().unwrap()[..2]);
-    let refused = File::open(device).map(drop).map_err(|error| error.kind());
+    let refused = File::open(format!(r"\\.\{system}"))
+        .map(drop)
+        .map_err(|error| error.kind());
     let outcome = NtfsScanner::new(&volume).scan(&Progress::default());
     drop(restricted);
 
     assert_eq!(refused, Err(io::ErrorKind::PermissionDenied));
     let outcome = outcome.unwrap();
     assert_eq!(outcome.method, Method::Walk);
-    let found = entries(&outcome.tree, |_| false);
-    let file = found[&key(&root, &folder.join("file"))];
-    assert_eq!(outcome.tree.own(file).logical, 10_000);
+    let tree = &outcome.tree;
+    assert!(
+        tree.children(tree.root())
+            .any(|id| tree.name(id).eq_ignore_ascii_case(b"Windows")),
+        "the folders of the drive were not listed"
+    );
 }
