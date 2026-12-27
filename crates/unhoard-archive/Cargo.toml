@@ -7,10 +7,12 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+flate2.workspace = true
 unhoard-core.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

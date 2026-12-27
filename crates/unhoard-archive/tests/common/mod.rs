@@ -1,5 +1,7 @@
 //! A platform whose answers the tests choose by file name.
 
+#![allow(dead_code, reason = "each test binary uses its own part")]
+
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::io;

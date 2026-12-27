@@ -54,9 +54,9 @@ pub fn create(survey: &Survey, estimate: &Estimate, options: &Options, platform,
 
 ### Task 1.2: stima del risparmio
 
-- [ ] Campioni limitati, presi dall'inizio, dal mezzo e dalla fine di file scelti in proporzione alla dimensione
-- [ ] Testo: risparmio alto; dati casuali: risparmio nullo, mai negativo
-- [ ] Risultato ripetibile e quantità letta limitata
+- [x] Campioni limitati, in posizioni ripetibili sparse su tutti i byte, quindi in proporzione alla dimensione dei file
+- [x] Testo: risparmio alto; dati casuali: risparmio nullo, mai negativo
+- [x] Risultato ripetibile e quantità letta limitata
 
 ## Fase 2: archivio
 
