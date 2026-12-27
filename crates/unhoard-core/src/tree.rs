@@ -2,6 +2,8 @@
 //!
 //! Depth comes from the disk and is unbounded, so nothing here recurses over it.
 
+mod apply;
+
 use std::iter;
 
 use crate::record::{Flags, Record};
@@ -151,6 +153,8 @@ impl TreeBuilder {
             adopted: Vec::new(),
             orphans: None,
             skipped: self.skipped,
+            free: Vec::new(),
+            dead_name_bytes: 0,
         };
         if !orphaned.is_empty() || !orphaned_cycles.is_empty() {
             let mut adopted: Vec<(u32, u64)> = orphaned
@@ -264,6 +268,9 @@ pub struct Tree {
     adopted: Vec<(u32, u64)>,
     orphans: Option<NodeId>,
     skipped: u64,
+    /// Slots left by removed nodes, waiting to be used again.
+    free: Vec<u32>,
+    dead_name_bytes: u64,
 }
 
 impl Tree {
@@ -271,10 +278,11 @@ impl Tree {
         NodeId(ROOT)
     }
 
-    /// Number of nodes, the root and the synthetic ones included.
+    /// Number of nodes, the root and the synthetic ones included. After
+    /// [`apply`](Self::apply) ids are not necessarily below it.
     #[allow(clippy::len_without_is_empty)] // The root is always there.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.nodes.len() - self.free.len()
     }
 
     pub fn name(&self, id: NodeId) -> &[u8] {
@@ -370,6 +378,7 @@ impl Tree {
             + self.by_file_id.capacity() * size_of::<u32>()
             + self.directories.capacity() * size_of::<Directory>()
             + self.adopted.capacity() * size_of::<(u32, u64)>()
+            + self.free.capacity() * size_of::<u32>()
     }
 
     fn node(&self, id: NodeId) -> &Node {
