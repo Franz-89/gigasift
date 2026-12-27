@@ -25,9 +25,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo,
+    FileStandardInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
 };
 
 use super::WinPlatform;
@@ -67,6 +67,13 @@ pub struct Held {
     _around: Vec<File>,
 }
 
+impl Held {
+    /// The handle of the item, which only asks.
+    pub(super) fn item(&self) -> &File {
+        &self.item
+    }
+}
+
 /// How the handle of an item itself is opened, which decides what it can do and what others can
 /// do meanwhile. [`regrip`] changes it on the very same item, whatever its path is by then.
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +98,12 @@ impl Grip {
     #[cfg_attr(not(test), expect(dead_code, reason = "for whoever acts on the item"))]
     const ACTING: Self = Self {
         access: DELETE | FILE_READ_ATTRIBUTES,
+        share: SHARE_ALL,
+    };
+
+    /// Reads the content, and hinders nobody: others can write to it, rename and delete it.
+    const READING: Self = Self {
+        access: FILE_GENERIC_READ,
         share: SHARE_ALL,
     };
 
@@ -284,7 +297,7 @@ fn content(attributes: u32, size: u64) -> u64 {
 
 /// Whether some of the content would have to be fetched from elsewhere. The tag of a file kept in
 /// the cloud does not say: it stays once the file has been downloaded.
-fn is_away(attributes: u32) -> bool {
+pub(super) fn is_away(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
 }
 
@@ -568,6 +581,41 @@ impl WinPlatform {
         Ok(self.state_of(&told))
     }
 
+    /// A handle that reads the content of a held file and holds nothing else.
+    pub(super) fn reading(held: &Held) -> Result<File, Failure> {
+        let _quiet = QuietErrors::new();
+        regrip(&held.item, Grip::READING)
+    }
+
+    /// The names in a held folder, without opening anything in it.
+    pub(super) fn names(&self, held: &Held) -> Result<Vec<Vec<u8>>, Failure> {
+        let _quiet = QuietErrors::new();
+        let folder = self.listable(held)?;
+        let mut names = Vec::new();
+        let mut buffer = vec![0u64; BUFFER_WORDS];
+        _ = list(&folder, &mut buffer, &mut |entry| {
+            names.push(entry.name.as_encoded_bytes().to_vec());
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(names)
+    }
+
+    /// A handle of its own on a held folder, to start a listing at the beginning.
+    fn listable(&self, held: &Held) -> Result<File, Failure> {
+        let state = self.state(held)?;
+        if state.kind != Kind::Directory {
+            return Err(refused("only a folder can be listed"));
+        }
+        if state.cloud {
+            return Err(refused(CLOUD_ONLY));
+        }
+        let listing = Grip {
+            access: FOLDER_ACCESS,
+            share: SHARE_ALL,
+        };
+        regrip(&held.item, listing)
+    }
+
     /// Each entry is opened and asked, so that its state is the same that [`state`](Self::state)
     /// would give, and not what its folder was last told. A listing is out of date for a file
     /// that is open for writing, or was written to by another name, for as long as nobody opens
@@ -585,19 +633,7 @@ impl WinPlatform {
         visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
         let _quiet = QuietErrors::new();
-        let state = self.state(held)?;
-        if state.kind != Kind::Directory {
-            return Err(refused("only a folder can be listed"));
-        }
-        if state.cloud {
-            return Err(refused(CLOUD_ONLY));
-        }
-        // Each listing needs a handle of its own, to start at the beginning.
-        let listing = Grip {
-            access: FOLDER_ACCESS,
-            share: SHARE_ALL,
-        };
-        let mut folder = regrip(&held.item, listing)?;
+        let mut folder = self.listable(held)?;
         let mut place = place_of(&folder).map_err(failure)?;
         let mut number = 0;
         let mut count = 0;

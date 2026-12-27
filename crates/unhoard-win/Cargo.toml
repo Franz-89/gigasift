@@ -12,7 +12,9 @@ test-hooks = []
 
 [target.'cfg(windows)'.dependencies]
 unhoard-actions.workspace = true
+unhoard-archive.workspace = true
 unhoard-core.workspace = true
+unhoard-dupes.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -30,6 +32,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
 ] }
