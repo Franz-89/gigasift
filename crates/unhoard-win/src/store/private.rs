@@ -13,21 +13,19 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::mem::{self, offset_of};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 
-use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation,
-    FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
+    FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
-    HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    HANDLE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -38,13 +36,12 @@ use windows_sys::Win32::Security::{
     SetKernelObjectSecurity, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FileDispositionInfo,
     FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetDriveTypeW,
     GetFileInformationByHandleEx, GetFinalPathNameByHandleW, QueryDosDeviceW, READ_CONTROL,
-    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_GUID, WRITE_DAC,
+    SetFileInformationByHandle, VOLUME_NAME_GUID, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -54,6 +51,7 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_NO_ROOT_DIR, DRIVE_REMOTE};
 
+use crate::relative::{SHARE_ALL, SHARE_FOLDER, child_name, nt_result, open_or_make};
 use crate::reparse::is_link;
 
 const SYSTEM: &str = "S-1-5-18";
@@ -62,11 +60,6 @@ const ADMINISTRATORS: &str = "S-1-5-32-544";
 const MOST_LINKS: u32 = 32;
 /// The most a reparse point can hold.
 const REPARSE_BYTES: usize = 16 * 1024;
-
-/// Every other program may keep using what is opened with this.
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-/// Without sharing deletion a folder cannot be renamed or removed while it is open.
-const SHARE_FOLDER: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
 /// The folder of the saved scans, open and checked.
 pub(super) struct Folder {
@@ -326,21 +319,6 @@ fn wants_plain_rename(error: &io::Error) -> bool {
         .is_some_and(|code| unknown.contains(&(code as u32)))
 }
 
-/// The UTF-16 of the name of an entry in a folder: nothing that would lead elsewhere, to the
-/// folder itself or to a stream of a file.
-fn child_name(name: &OsStr) -> io::Result<Vec<u16>> {
-    let units: Vec<u16> = name.encode_wide().collect();
-    let forbidden = ['\\', '/', ':', '\0'].map(|c| c as u16);
-    if units.is_empty()
-        || name == "."
-        || name == ".."
-        || units.iter().any(|unit| forbidden.contains(unit))
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(units)
-}
-
 impl Drop for Provisional {
     fn drop(&mut self) {
         if !self.renamed {
@@ -361,53 +339,19 @@ fn open_at(
     options: u32,
     descriptor: Option<&Descriptor>,
 ) -> io::Result<File> {
-    let mut name = child_name(name)?;
-    let length =
-        u16::try_from(2 * name.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
-        Buffer: name.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: descriptor.map_or(ptr::null(), |d| d.0.cast_const().cast()),
-        SecurityQualityOfService: ptr::null(),
-    };
-    let mut handle: HANDLE = ptr::null_mut();
-    let mut status = IO_STATUS_BLOCK::default();
-    // SAFETY: the outputs are writable, `attributes` with the name, folder and descriptor it
-    // points to outlives the call, and there are no extended attributes.
-    let result = unsafe {
-        NtCreateFile(
-            &mut handle,
-            access | SYNCHRONIZE,
-            &attributes,
-            &mut status,
-            ptr::null(),
-            FILE_ATTRIBUTE_NORMAL,
+    let descriptor = descriptor.map_or(ptr::null(), |d| d.0.cast_const());
+    // SAFETY: null, or a valid descriptor borrowed for longer than the call.
+    unsafe {
+        open_or_make(
+            parent,
+            name,
+            access,
             share,
             disposition,
-            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            ptr::null(),
-            0,
+            options,
+            descriptor,
         )
-    };
-    nt_result(result)?;
-    // SAFETY: the call succeeded, so this is a handle that nothing else owns.
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) }.into())
-}
-
-fn nt_result(status: NTSTATUS) -> io::Result<()> {
-    if status >= 0 {
-        return Ok(());
     }
-    // SAFETY: takes any status.
-    let error = unsafe { RtlNtStatusToDosError(status) };
-    Err(io::Error::from_raw_os_error(error as i32))
 }
 
 /// What Windows takes to rename a file within its folder.
@@ -837,6 +781,7 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
@@ -1031,19 +976,6 @@ mod tests {
 
         assert!(result.is_err_and(|error| error.to_string() == "no GUID"));
         assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn only_a_plain_name_of_an_entry_is_taken() {
-        for name in ["scans", "0123.unhd", "...", ".a", "a b"] {
-            assert_eq!(child_name(OsStr::new(name)).unwrap(), wide(name), "{name}");
-        }
-        for name in [
-            "", ".", "..", r"a\b", r"\a", "a/b", "/", ":stream", "a::$DATA", "a\0b", "\0",
-        ] {
-            let error = child_name(OsStr::new(name)).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
-        }
     }
 
     #[test]

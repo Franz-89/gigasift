@@ -7,6 +7,7 @@ license.workspace = true
 version.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+unhoard-actions.workspace = true
 unhoard-core.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",

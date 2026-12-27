@@ -52,12 +52,12 @@ use crate::volume::{DriveKind, QuietErrors, Volume};
 
 /// Ids from here up are the scanner's to give. NTFS does not reach them, and a system that does
 /// has its id replaced like one that does not fit 64 bits.
-const INVENTED_MIN: u64 = 0xFFFF_FFFF_0000_0000;
+pub(crate) const INVENTED_MIN: u64 = 0xFFFF_FFFF_0000_0000;
 /// The tree's id of the scanned folder; entries without one are numbered downwards from here.
 /// The tree keeps the value above it for itself.
 const ROOT_ID: u64 = u64::MAX - 1;
 /// One read of a directory, in 8-byte units so that entries are aligned.
-const BUFFER_WORDS: usize = 8 * 1024;
+pub(crate) const BUFFER_WORDS: usize = 8 * 1024;
 const MAX_THREADS: usize = 256;
 
 /// Scans a folder, or a volume, by listing its directories.
@@ -374,34 +374,15 @@ impl Walk<'_> {
         id: u64,
         buffer: &mut [u64],
     ) -> io::Result<()> {
-        let mut class = if self.without_ids.load(Ordering::Relaxed) {
-            Class::Full
-        } else {
-            Class::Extended
-        };
-        let mut first = true;
+        let mut listing = Listing::new(!self.without_ids.load(Ordering::Relaxed));
         while !self.progress.is_cancelled() {
-            if let Err(error) = read_entries(directory, class.of(first), buffer) {
-                let code = error.raw_os_error().map(|code| code as u32);
-                match code {
-                    Some(ERROR_NO_MORE_FILES) => break,
-                    // What an empty directory without `.` and `..` may answer.
-                    Some(ERROR_FILE_NOT_FOUND) if first => break,
-                    Some(
-                        ERROR_INVALID_PARAMETER
-                        | ERROR_NOT_SUPPORTED
-                        | ERROR_INVALID_LEVEL
-                        | ERROR_INVALID_FUNCTION,
-                    ) if first && class == Class::Extended => {
-                        class = Class::Full;
-                        self.without_ids.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    _ => return Err(error),
-                }
+            let more = listing.read(directory, buffer);
+            if listing.class == Class::Full {
+                self.without_ids.store(true, Ordering::Relaxed);
             }
-            first = false;
-            let (mut entries, damaged) = parse(bytes(buffer), class);
+            let Some((mut entries, damaged)) = more? else {
+                break;
+            };
             let unmeasured = measure(&mut entries, |entry| {
                 real_size(&join(path, &entry.name), |file| {
                     self.as_listed(file, entry.file_id)
@@ -501,10 +482,14 @@ impl State {
 /// The tree's id for an id of the file system, if it has one already: the same number where
 /// that fits.
 fn known_id(ids: &HashMap<[u8; 16], u64>, wide: [u8; 16]) -> Option<u64> {
-    match u64::try_from(u128::from_le_bytes(wide)) {
-        Ok(narrow) if narrow < INVENTED_MIN => Some(narrow),
-        _ => ids.get(&wide).copied(),
-    }
+    narrow_id(wide).or_else(|| ids.get(&wide).copied())
+}
+
+/// An id of the file system as the tree has it, if it fits and is not one the scanner gives.
+pub(crate) fn narrow_id(wide: [u8; 16]) -> Option<u64> {
+    u64::try_from(u128::from_le_bytes(wide))
+        .ok()
+        .filter(|&narrow| narrow < INVENTED_MIN)
 }
 
 /// How directories are listed: with file ids, or without where the file system has none.
@@ -525,18 +510,58 @@ impl Class {
     }
 }
 
+/// The listing of one directory through one handle, a buffer at a time.
+pub(crate) struct Listing {
+    class: Class,
+    first: bool,
+}
+
+impl Listing {
+    /// Without `ids`, they are not even asked for.
+    pub(crate) fn new(ids: bool) -> Self {
+        Self {
+            class: if ids { Class::Extended } else { Class::Full },
+            first: true,
+        }
+    }
+
+    /// The next entries and how many were damaged; `None` at the end.
+    pub(crate) fn read(
+        &mut self,
+        directory: &File,
+        buffer: &mut [u64],
+    ) -> io::Result<Option<(Vec<Entry>, u64)>> {
+        while let Err(error) = read_entries(directory, self.class.of(self.first), buffer) {
+            match error.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_NO_MORE_FILES) => return Ok(None),
+                // What an empty directory without `.` and `..` may answer.
+                Some(ERROR_FILE_NOT_FOUND) if self.first => return Ok(None),
+                Some(
+                    ERROR_INVALID_PARAMETER
+                    | ERROR_NOT_SUPPORTED
+                    | ERROR_INVALID_LEVEL
+                    | ERROR_INVALID_FUNCTION,
+                ) if self.first && self.class == Class::Extended => self.class = Class::Full,
+                _ => return Err(error),
+            }
+        }
+        self.first = false;
+        Ok(Some(parse(bytes(buffer), self.class)))
+    }
+}
+
 /// What a listing says about one name.
 #[derive(Debug)]
-struct Entry {
-    name: OsString,
+pub(crate) struct Entry {
+    pub(crate) name: OsString,
     /// `None` where the file system gives no stable id.
-    file_id: Option<[u8; 16]>,
-    attributes: u32,
+    pub(crate) file_id: Option<[u8; 16]>,
+    pub(crate) attributes: u32,
     /// The reparse tag, zero if the entry is not a reparse point.
-    tag: u32,
-    logical: u64,
-    allocated: u64,
-    modified: i64,
+    pub(crate) tag: u32,
+    pub(crate) logical: u64,
+    pub(crate) allocated: u64,
+    pub(crate) modified: i64,
 }
 
 impl Entry {
@@ -569,7 +594,7 @@ fn measure(entries: &mut [Entry], ask: impl Fn(&Entry) -> Option<u64>) -> u64 {
     failed
 }
 
-fn flags(attributes: u32, tag: u32) -> Flags {
+pub(crate) fn flags(attributes: u32, tag: u32) -> Flags {
     let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     let recall = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     [
@@ -766,7 +791,7 @@ fn settle(
 }
 
 /// The reverse of `OsStr::as_encoded_bytes`, which is UTF-8 that also takes lone surrogates.
-fn os_name(bytes: &[u8]) -> OsString {
+pub(crate) fn os_name(bytes: &[u8]) -> OsString {
     let mut units = Vec::with_capacity(bytes.len());
     let mut rest = bytes.iter();
     while let Some(&lead) = rest.next() {
@@ -835,7 +860,7 @@ fn open_attributes(path: &OsStr) -> Option<File> {
 /// # Safety
 ///
 /// `T` must be what Windows returns for `class`, and valid for any bytes.
-unsafe fn query<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
+pub(crate) unsafe fn query<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
     let mut info = MaybeUninit::<T>::zeroed();
     // SAFETY: the handle is open and `info` is writable for the size passed.
     let read = unsafe {
@@ -852,9 +877,9 @@ unsafe fn query<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
 
 /// Who a file is, as far as it tells.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Identity {
+pub(crate) struct Identity {
     serial: u64,
-    id: [u8; 16],
+    pub(crate) id: [u8; 16],
 }
 
 /// All zeros or all ones stand for "no id".
@@ -868,7 +893,7 @@ fn identity(answer: Option<(u64, [u8; 16])>) -> Option<Identity> {
     is_id(&id).then_some(Identity { serial, id })
 }
 
-fn identity_of(file: &File) -> Option<Identity> {
+pub(crate) fn identity_of(file: &File) -> Option<Identity> {
     // SAFETY: the information class fills this type, which is made of integers only.
     let info: Option<FILE_ID_INFO> = unsafe { query(file, FileIdInfo) };
     identity(info.map(|info| (info.VolumeSerialNumber, info.FileId.Identifier)))
@@ -883,20 +908,24 @@ fn trusted_serial(remote: bool, features: u32, root: Option<Identity>) -> Option
 }
 
 /// Whether what was found can be what was listed: only two ids that differ say otherwise.
-fn matches_listing(serial: Option<u64>, listed: Option<[u8; 16]>, found: Option<Identity>) -> bool {
+pub(crate) fn matches_listing(
+    serial: Option<u64>,
+    listed: Option<[u8; 16]>,
+    found: Option<Identity>,
+) -> bool {
     let (Some(serial), Some(found)) = (serial, found) else {
         return true;
     };
     found.serial == serial && listed.is_none_or(|id| id == found.id)
 }
 
-struct VolumeFacts {
-    id: u64,
+pub(crate) struct VolumeFacts {
+    pub(crate) id: u64,
     /// The 64-bit number as the files of the volume tell it, if the root told one.
     serial: Option<u64>,
     /// See [`trusted_serial`].
-    checked: Option<u64>,
-    hard_links: bool,
+    pub(crate) checked: Option<u64>,
+    pub(crate) hard_links: bool,
 }
 
 /// Whether the open directory is on another computer, however its path is spelled.
@@ -922,7 +951,7 @@ fn is_remote(directory: &File) -> bool {
 }
 
 /// About the volume that holds an open directory.
-fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
+pub(crate) fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
     let mut serial = 0;
     let mut features = 0;
     // SAFETY: the handle is open, the two outputs are writable and the others may be null.
@@ -981,7 +1010,7 @@ pub fn absolute(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// The `\\?\` spelling, which has no length limit and takes names as they are.
-fn verbatim(absolute: &Path) -> OsString {
+pub(crate) fn verbatim(absolute: &Path) -> OsString {
     let units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
     let separator = u16::from(b'\\');
     let (prefix, rest) = match units[..] {
@@ -1027,7 +1056,7 @@ fn open_error(error: io::Error) -> ScanError {
 }
 
 /// From hundreds of nanoseconds since 1601; zero means unknown.
-fn unix_time(file_time: i64) -> i64 {
+pub(crate) fn unix_time(file_time: i64) -> i64 {
     const TO_1970: i64 = 116_444_736_000_000_000;
     if file_time <= 0 {
         return i64::MIN;
