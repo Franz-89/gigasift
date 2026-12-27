@@ -57,15 +57,15 @@ pub enum Refusal { NotInTree, Root, Unplaced, Protected(Place), Holds(Place), Li
 - Il verdetto riguarda le azioni che tolgono l'elemento; la compressione sul posto avrà regole sue.
 
 - [x] Crate nuovo nel workspace e in `parts-macos.yml`
-- [ ] `Guard` con test: ogni tipo sul nodo, sul contenuto e sugli antenati; eccezioni e protezioni annidate; radice, nodo senza posizione, nodo inesistente; un milione di nodi in profondità e in larghezza
-- [ ] Revisione, CI verde, merge
+- [x] `Guard` con test: ogni tipo sul nodo, sul contenuto e sugli antenati; eccezioni e protezioni annidate; radice, nodo senza posizione, nodo inesistente; un milione di nodi in profondità e in larghezza
+- [x] Revisione, CI verde, merge
 
 ## Passo B. Piano delle operazioni (`actions-plan`)
 
 ```rust
 pub struct Request { pub node: NodeId, pub choice: Choice }
 pub enum Choice { Recycle, Zip { archive: u64 } }        // expected size of the archive
-pub enum Action { Recycle, Zip { archive: u64 }, DeleteForGood }
+pub enum Action { Recycle, Zip { archive: u64 } }
 impl<'t> Plan<'t> {
     pub fn new(guard: &Guard<'t>, requests: &[Request]) -> Self;
     pub fn items(&self) -> &[Item];
@@ -75,12 +75,18 @@ impl<'t> Plan<'t> {
     pub fn space(&self) -> u64;
 }
 pub struct Item { node, action, space, logical, entries, warnings }
+pub enum ItemWarning { Guard(Warning), CloudPlaceholder }
+pub struct Refused { pub node: NodeId, pub reason: Reason }
+pub struct Included { pub node: NodeId, pub item: usize }   // index in items()
 pub enum Reason { Guard(Refusal), Conflict }             // Conflict: both actions asked for one node
 pub struct Shared { pub allocated: u64, pub items: Vec<usize> }
 ```
 
 - `space` è lo spazio allocato che l'elemento libera da solo quando sparisce davvero. Un file con più nomi conta solo se tutti i nomi sono nella selezione; se sono divisi tra più elementi sta in `Shared`, e conta quando sono spariti tutti.
-- Il totale toglie la dimensione prevista degli archivi. Le somme si fermano a `u64::MAX`.
+- `logical` è quanto va nel Cestino: la dimensione logica di ogni nodo dell'elemento, un file una sola volta, anche se altri suoi nomi restano fuori.
+- Il totale toglie la dimensione prevista degli archivi; un archivio più grande di ciò che l'elemento libera non toglie nulla agli altri. Le somme si fermano a `u64::MAX`.
+- Un file con un nome fuori dalla cartella scansionata sembra avere un nome in meno: la stima può risultare troppo alta.
+- Non esiste `Action::DeleteForGood`: nessuna richiesta lo crea.
 - Avvisi: quelli delle protezioni e `CloudPlaceholder`, se dentro ci sono file che stanno solo nel cloud.
 - Ordine: prima il Cestino, poi gli zip, ciascuno nell'ordine della richiesta.
 - La compressione sul posto si aggancerà con una nuova voce di `Choice` e `Action`.
