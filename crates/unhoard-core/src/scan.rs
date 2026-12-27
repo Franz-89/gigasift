@@ -16,6 +16,14 @@ pub enum Method {
     Walk,
 }
 
+/// What a scan found.
+///
+/// How it was made matters to whoever uses the tree further:
+/// - The ids of folders are those of the file system only with [`Method::FileIndex`]. A walk
+///   makes them up, so they mean nothing outside of that one tree.
+/// - Both methods count a file with several names once, but not always under the same one. The
+///   whole adds up to the same, while the sizes of single folders can differ between methods
+///   without anything having changed.
 pub struct ScanOutcome {
     pub tree: Tree,
     pub meta: SnapshotMeta,

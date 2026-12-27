@@ -24,7 +24,7 @@ use unhoard_core::scan::{FullScanReason, Method, Progress, Refresh, ScanError, S
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::ntfs::journal::Cursor;
 use unhoard_win::ntfs::layout::BlockSource;
-use unhoard_win::ntfs::reader::VolumeReader;
+use unhoard_win::ntfs::reader::{VolumeReader, open_volume};
 use unhoard_win::scanner::{NtfsScanner, Target, method_for};
 use unhoard_win::volume::{DriveKind, Volume};
 use unhoard_win::walk::WalkScanner;
@@ -144,6 +144,7 @@ fn a_volume_without_a_journal_has_no_cursor() {
     );
 }
 
+/// A file whose base is record `base` and whose names and size are in two others.
 #[test]
 fn extension_records_are_merged() {
     // Before the base and after it, and each in a read of its own.
@@ -515,4 +516,525 @@ fn cursors_survive_being_saved() {
         ..cursor
     };
     assert_eq!(Cursor::from_bytes(&negative.to_bytes()), None);
+}
+
+/// The entries below the root, without the table and what has no place.
+fn placed(tree: &Tree) -> BTreeMap<String, (u64, u64)> {
+    let mut entries = entries(tree);
+    entries.retain(|path, _| path != "$MFT" && !path.starts_with("<orphans>"));
+    entries
+        .into_iter()
+        .map(|(path, entry)| (path, (entry.0, entry.1)))
+        .collect()
+}
+
+fn expected<const N: usize>(entries: [(&str, (u64, u64)); N]) -> BTreeMap<String, (u64, u64)> {
+    entries
+        .into_iter()
+        .map(|(path, entry)| (path.to_string(), entry))
+        .collect()
+}
+
+/// (allocated, entries) of what has no place in the tree.
+fn orphaned(tree: &Tree) -> (u64, usize) {
+    tree.orphans().map_or((0, 0), |id| {
+        (tree.totals(id).allocated, tree.children(id).count())
+    })
+}
+
+const WHOLE: [(&str, (u64, u64)); 3] = [
+    ("one", (70_000, 5 * CLUSTER)),
+    ("two", (0, 0)),
+    ("three", (0, 0)),
+];
+
+#[test]
+fn a_panic_ends_the_reads_that_are_stuck() {
+    let mut volume = populated();
+    let [panics, stuck] = [volume.offset(64 * 1024), volume.offset(128 * 1024)];
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    let is_stuck = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate = Arc::clone(&released);
+    let wait = |pair: &(Mutex<bool>, Condvar)| {
+        let guard = pair.0.lock().unwrap();
+        let patience = Duration::from_secs(5);
+        let (guard, _) = pair
+            .1
+            .wait_timeout_while(guard, patience, |set| !*set)
+            .unwrap();
+        *guard
+    };
+    volume.disk.hook = Box::new(move |offset| {
+        if (stuck..stuck + 16 * CLUSTER).contains(&offset) {
+            *is_stuck.0.lock().unwrap() = true;
+            is_stuck.1.notify_all();
+            wait(&gate);
+            return Err(io::Error::from_raw_os_error(995));
+        }
+        if (panics..panics + 16 * CLUSTER).contains(&offset) {
+            wait(&is_stuck);
+            panic!("on purpose");
+        }
+        Ok(())
+    });
+    let geometry = volume.geometry;
+    let source = Arc::new(Cancellable {
+        disk: volume.disk,
+        released,
+    });
+    let scanner = NtfsScanner::with_source("T:\\", source.clone(), geometry, None);
+
+    let started = Instant::now();
+    let result = scanner.scan(&Progress::default());
+    assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "never cancelled"
+    );
+    drop(scanner);
+    assert_eq!(Arc::strong_count(&source), 1);
+}
+
+#[test]
+fn an_extension_with_another_sequence_is_not_merged() {
+    let mut volume = TestVolume::new();
+    put_spread_file(&mut volume, 100, [30, 160]);
+    // Record 160 was freed and used again for the same file: the list means the old one.
+    let reused = RecordBuilder::new()
+        .sequence(5)
+        .base(reference(100, 7))
+        .non_resident(DATA, "", NonResident::plain(3, 9_000));
+    volume.put(160, reused);
+    let outcome = volume.scan();
+
+    // What the base holds itself is all that is certain.
+    assert_eq!(placed(&outcome.tree), expected([("one", (0, 0))]));
+    assert_eq!(outcome.unreadable, 1);
+    assert_eq!(orphaned(&outcome.tree), (0, 0));
+}
+
+#[test]
+fn a_file_that_changes_during_the_scan_is_read_again() {
+    // The extension and the base were each read before the last change.
+    for (number, old) in [
+        (
+            160,
+            RecordBuilder::new()
+                .sequence(3)
+                .base(reference(100, 7))
+                .non_resident(DATA, "", NonResident::plain(3, 9_000)),
+        ),
+        (160, RecordBuilder::new().sequence(4).unused()),
+        (
+            100,
+            RecordBuilder::new()
+                .sequence(7)
+                .standard_information(FILETIME, 0)
+                .resident(
+                    ATTRIBUTE_LIST,
+                    "",
+                    &list_entry(FILE_NAME, 0, reference(30, 1)),
+                )
+                .file_name(root(), "old name", WIN32),
+        ),
+    ] {
+        let old = old.build();
+        for times in [1, 2] {
+            let mut volume = TestVolume::new();
+            put_spread_file(&mut volume, 100, [30, 160]);
+            volume.put_before(number, old.clone(), times);
+            let outcome = volume.scan();
+            assert_eq!(placed(&outcome.tree), expected(WHOLE), "{number}, {times}");
+            assert_eq!(outcome.unreadable, 0, "{number}, {times}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_grew_after_it_was_read_is_counted_once() {
+    let mut volume = TestVolume::new();
+    put_spread_file(&mut volume, 100, [30, 160]);
+    let before =
+        named(root(), "one")
+            .sequence(7)
+            .non_resident(DATA, "", NonResident::plain(2, 5_000));
+    volume.put_before(100, before.build(), 1);
+    let outcome = volume.scan();
+
+    // As it was when it was read. The parts that came later are not strays.
+    let one = expected([("one", (5_000, 2 * CLUSTER))]);
+    assert_eq!(placed(&outcome.tree), one);
+    assert_eq!(outcome.unreadable, 0);
+    assert_eq!(orphaned(&outcome.tree), (0, 0));
+}
+
+#[test]
+fn a_file_deleted_during_the_scan_is_gone() {
+    let mut volume = populated();
+    put_spread_file(&mut volume, 120, [32, 170]);
+    // Its parts were read before, one part and the base after.
+    for (number, sequence) in [(120, 8), (32, 3), (170, 5)] {
+        let bytes = RecordBuilder::new().sequence(sequence).unused().build();
+        let old = {
+            let at = volume.offset(number * 1024) as usize;
+            volume.disk.bytes[at..at + 1024].to_vec()
+        };
+        volume.write(number, &bytes);
+        if number != 32 {
+            volume.put_before(number, old, 1);
+        }
+    }
+    let outcome = volume.scan();
+    assert_eq!(entries(&outcome.tree), populated_entries());
+    assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn an_extension_its_file_does_not_name_is_kept_apart() {
+    for number in [40, 170] {
+        let mut volume = TestVolume::new();
+        put_spread_file(&mut volume, 100, [30, 160]);
+        // One stream the file has already, one it does not have.
+        let stray = RecordBuilder::new()
+            .base(reference(100, 7))
+            .file_name(root(), "stale", WIN32)
+            .non_resident(DATA, "", NonResident::plain(3, 9_000));
+        volume.put(number, stray);
+        let outcome = volume.scan();
+        assert_eq!(placed(&outcome.tree), expected(WHOLE), "{number}");
+        assert_eq!(outcome.unreadable, 1, "{number}");
+        // Its space may be that of the stream of the file: it is not counted again.
+        assert_eq!(orphaned(&outcome.tree), (0, 1), "{number}");
+    }
+}
+
+#[test]
+fn a_stray_extension_never_shows_up_in_a_folder() {
+    let mut volume = populated();
+    // `folder` is there, and says nothing of further records.
+    let stray = RecordBuilder::new().base(reference(150, 3)).non_resident(
+        BITMAP,
+        "$I30",
+        NonResident::plain(5, 20_000),
+    );
+    volume.put(40, stray);
+    let outcome = volume.scan();
+    let tree = &outcome.tree;
+
+    let folder = tree.nodes_of(reference(150, 3))[0];
+    let mut names: Vec<_> = tree.children(folder).map(|id| tree.name(id)).collect();
+    names.sort_unstable();
+    assert_eq!(names, [&b"first"[..], b"small"]);
+    assert_eq!(orphaned(tree), (5 * CLUSTER, 1));
+    assert_eq!(outcome.unreadable, 1);
+}
+
+/// A file whose attribute list is stored outside of its record, in cluster 2100.
+fn put_file_with_outside_list(volume: &mut TestVolume, parts: [(u64, NonResident); 2]) {
+    let own = reference(100, 7);
+    let mut list = [
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+    ]
+    .concat();
+    for (number, part) in parts {
+        list.extend(list_entry(DATA, part.start_vcn, reference(number, 1)));
+        let record = RecordBuilder::new().base(own).non_resident(DATA, "", part);
+        volume.put(number, record);
+    }
+    let at = (2100 * CLUSTER) as usize;
+    volume.disk.bytes[at..at + list.len()].copy_from_slice(&list);
+    let extent = NonResident {
+        allocated: CLUSTER,
+        real: list.len() as u64,
+        runs: encode_runs(&[(Some(2100), 1)]),
+        ..NonResident::default()
+    };
+    volume.put(
+        100,
+        RecordBuilder::new()
+            .sequence(7)
+            .standard_information(FILETIME, 0)
+            .non_resident(ATTRIBUTE_LIST, "", extent)
+            .file_name(root(), "large", WIN32),
+    );
+}
+
+/// Clusters `from..to` of a stream of ten.
+fn part(from: u64, to: u64) -> NonResident {
+    NonResident {
+        start_vcn: from,
+        last_vcn: to - 1,
+        allocated: 10 * CLUSTER,
+        real: 40_000,
+        runs: encode_runs(&[(Some(1000 + from), to - from)]),
+        ..NonResident::default()
+    }
+}
+
+#[test]
+fn a_stream_spread_over_records_must_join_up() {
+    let mut volume = TestVolume::new();
+    put_file_with_outside_list(&mut volume, [(30, part(0, 6)), (160, part(6, 10))]);
+    let outcome = volume.scan();
+    // The clusters of the stream and the one of the list.
+    let whole = expected([("large", (40_000, 11 * CLUSTER))]);
+    assert_eq!(placed(&outcome.tree), whole);
+    assert_eq!(outcome.unreadable, 0);
+
+    for (case, parts) in [
+        ("starts twice", [(30, part(0, 6)), (160, part(0, 10))]),
+        ("a hole", [(30, part(0, 6)), (160, part(7, 10))]),
+        ("an overlap", [(30, part(0, 6)), (160, part(5, 10))]),
+        ("no start", [(30, part(1, 6)), (160, part(6, 10))]),
+        ("no end", [(30, part(0, 6)), (160, part(6, 9))]),
+    ] {
+        let mut volume = TestVolume::new();
+        put_file_with_outside_list(&mut volume, parts);
+        let outcome = volume.scan();
+        let alone = expected([("large", (0, CLUSTER))]);
+        assert_eq!(placed(&outcome.tree), alone, "{case}");
+        assert_eq!(outcome.unreadable, 1, "{case}");
+        assert_eq!(orphaned(&outcome.tree), (0, 0), "{case}");
+    }
+}
+
+#[test]
+fn a_list_outside_the_record_is_read_when_in_doubt() {
+    let mut volume = TestVolume::new();
+    put_file_with_outside_list(&mut volume, [(30, part(0, 6)), (160, part(6, 10))]);
+    let old = RecordBuilder::new()
+        .base(reference(100, 7))
+        .non_resident(DATA, "", part(6, 8));
+    volume.put_before(160, old.build(), 1);
+    let outcome = volume.scan();
+    let whole = expected([("large", (40_000, 11 * CLUSTER))]);
+    assert_eq!(placed(&outcome.tree), whole);
+    assert_eq!(outcome.unreadable, 0);
+}
+
+/// Every record from 64 to 127 is a file named after its number, with one byte.
+fn dense() -> (TestVolume, BTreeMap<String, (u64, u64)>) {
+    let mut volume = TestVolume::new();
+    let mut files = BTreeMap::new();
+    for number in 64..128 {
+        let name = number.to_string();
+        volume.put(number, named(root(), &name).resident(DATA, "", &[1]));
+        files.insert(name, (1, 0));
+    }
+    (volume, files)
+}
+
+#[test]
+fn a_damaged_sector_costs_only_its_record() {
+    for sector in [0, 1] {
+        let (mut volume, mut files) = dense();
+        volume.damage(77, sector);
+        files.remove("77");
+        let (scanner, disk) = volume.scanner(None);
+        let outcome = scanner.scan(&Progress::default()).unwrap();
+        assert_eq!(placed(&outcome.tree), files);
+        assert_eq!(outcome.unreadable, 1);
+        // Each can take a disk many seconds.
+        let failed = disk.failed_reads.load(Ordering::Relaxed);
+        assert!(failed <= 3, "{failed} failed reads");
+    }
+}
+
+#[test]
+fn damage_where_no_record_is_in_use_costs_nothing() {
+    let mut volume = populated();
+    // Between two records in use, near enough to be read with them.
+    volume.put(28, named(root(), "near"));
+    volume.damage(26, 0);
+    let mut files = populated_entries();
+    files.insert("near".to_string(), (0, 0, Flags::default()));
+    let outcome = volume.scan();
+    assert_eq!(entries(&outcome.tree), files);
+    assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn a_damaged_sector_with_several_records_costs_them_all() {
+    let (mut volume, mut files) = dense();
+    volume.geometry.bytes_per_sector = 4096;
+    let at = volume.offset(76 * 1024);
+    volume.disk.bad.push((at..at + 4096, CRC));
+    for number in 76..80 {
+        files.remove(&number.to_string());
+    }
+    let outcome = volume.scan();
+    assert_eq!(placed(&outcome.tree), files);
+    assert_eq!(outcome.unreadable, 4);
+}
+
+#[test]
+fn a_damaged_split_record_costs_only_itself() {
+    let mut volume = TestVolume::with_layout(4096, 1024, &[(8, 101), (300, 27)], 32);
+    for (number, name) in [(24, "before"), (25, "split"), (26, "after")] {
+        let record = RecordBuilder::with_size(4096)
+            .standard_information(FILETIME, 0)
+            .file_name(root(), name, WIN32);
+        volume.put(number, record);
+    }
+    // In its second part.
+    volume.damage(25, 5);
+    let outcome = volume.scan();
+    let others = expected([("before", (0, 0)), ("after", (0, 0))]);
+    assert_eq!(placed(&outcome.tree), others);
+    assert_eq!(outcome.unreadable, 1);
+}
+
+#[test]
+fn a_disk_with_too_much_damage_ends_the_scan() {
+    let mut volume = TestVolume::with_layout(1024, CLUSTER, &[(4, 256)], 1024);
+    for number in 16..1024 {
+        volume.put(number, named(root(), &number.to_string()));
+    }
+    let at = volume.offset(16 * 1024);
+    // ERROR_IO_DEVICE, as from a drive that no longer works.
+    volume.disk.bad.push((at..at + 1008 * 1024, 1117));
+    let (_folder, fallback) = fallback_folder();
+    match volume.scanner(Some(fallback)).0.scan(&Progress::default()) {
+        Err(ScanError::Io(error)) => assert_eq!(error.raw_os_error(), Some(1117)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn errors_keep_their_code_wherever_they_happen() {
+    let table = populated().offset(64 * 1024);
+    // Record 0, the bitmap, and the table. Among the codes, "access denied" and "not ready".
+    for at in [4 * CLUSTER, 2000 * CLUSTER, table] {
+        for code in [5, 21, 1167] {
+            let mut volume = populated();
+            volume.disk.bad.push((at..at + 16 * CLUSTER, code));
+            let (_folder, fallback) = fallback_folder();
+            let scanner = volume.scanner(Some(fallback)).0;
+            match scanner.scan(&Progress::default()) {
+                Err(ScanError::Io(error)) => assert_eq!(error.raw_os_error(), Some(code)),
+                other => panic!("{at} {code}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drive_that_is_not_there_is_an_error() {
+    let missing = ('A'..='Z')
+        .rev()
+        .map(|letter| format!("{letter}:\\"))
+        .find(|root| std::fs::metadata(root).is_err())
+        .expect("a letter that is not in use");
+    match open_volume(&missing).map(|_| ()) {
+        Err(ScanError::Io(error)) => assert!(error.raw_os_error().is_some()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_question_at_the_start_can_be_cancelled() {
+    let mut volume = populated();
+    let progress = Arc::new(Progress::default());
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    let (watched, gate) = (Arc::clone(&progress), Arc::clone(&released));
+    volume.disk.query_hook = Box::new(move |question| {
+        if question == "journal" {
+            watched.cancel();
+            let open = gate.0.lock().unwrap();
+            let patience = Duration::from_secs(5);
+            drop(gate.1.wait_timeout_while(open, patience, |open| !*open));
+        }
+    });
+    let geometry = volume.geometry;
+    let source = Arc::new(Cancellable {
+        disk: volume.disk,
+        released,
+    });
+    let scanner = NtfsScanner::with_source("T:\\", source.clone(), geometry, None);
+    let started = Instant::now();
+    let result = scanner.scan(&progress);
+    assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "never cancelled"
+    );
+    assert!(!source.disk.asked.lock().unwrap().contains(&"read"));
+}
+
+#[test]
+fn a_scan_cancelled_at_the_very_end_is_cancelled() {
+    let mut volume = populated();
+    let progress = Arc::new(Progress::default());
+    let watched = Arc::clone(&progress);
+    // Asked for once the tree is there.
+    volume.disk.query_hook = Box::new(move |question| {
+        if question == "volume id" {
+            watched.cancel();
+        }
+    });
+    let result = volume.scanner(None).0.scan(&progress);
+    assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
+}
+
+#[test]
+fn an_empty_slot_that_should_hold_a_record_is_unreadable() {
+    let mut volume = populated();
+    volume.set_in_use(33);
+    // Deleted since the bitmap was read, which is how things go.
+    volume.put(34, named(root(), "deleted").unused());
+    let outcome = volume.scan();
+    assert_eq!(entries(&outcome.tree), populated_entries());
+    assert_eq!(outcome.unreadable, 1);
+}
+
+#[test]
+fn a_record_that_was_just_being_written_is_read_again() {
+    let mut torn = named(root(), "new").build();
+    torn[510] ^= 1;
+    for before in [vec![0; 1024], torn] {
+        let mut volume = populated();
+        volume.put(33, named(root(), "new"));
+        volume.put_before(33, before, 1);
+        let mut files = populated_entries();
+        files.insert("new".to_string(), (0, 0, Flags::default()));
+        let outcome = volume.scan();
+        assert_eq!(entries(&outcome.tree), files);
+        assert_eq!(outcome.unreadable, 0);
+    }
+}
+
+#[test]
+fn a_stray_extension_cannot_count_the_data_of_a_file_again() {
+    let mut volume = populated();
+    // `large` has its data in its own record.
+    let stray = RecordBuilder::new().base(reference(100, 1)).non_resident(
+        DATA,
+        "",
+        NonResident::plain(3, 10_000),
+    );
+    volume.put(40, stray);
+    let outcome = volume.scan();
+    assert_eq!(orphaned(&outcome.tree), (0, 1));
+    assert_eq!(outcome.unreadable, 1);
+}
+
+#[test]
+fn a_fallback_is_told_before_it_begins() {
+    let mut volume = populated();
+    volume.geometry.bytes_per_cluster = 3000;
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let list = Arc::clone(&told);
+    // Even if the folders cannot be scanned either.
+    let folders = WalkScanner {
+        root: fallback_folder().0.path().join("gone"),
+        threads: 1,
+    };
+    let scanner = volume.scanner(Some(folders)).0.on_fallback(move |reason| {
+        list.lock().unwrap().push(reason.to_string());
+    });
+    assert!(scanner.scan(&Progress::default()).is_err());
+    let told = told.lock().unwrap();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].starts_with("not supported"), "{told:?}");
 }

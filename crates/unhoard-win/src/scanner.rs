@@ -9,9 +9,9 @@ use unhoard_core::scan::{
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::Tree;
 
-use crate::ntfs::journal::{Cursor, VolumeChanges, most_changed, refresh_tree};
+use crate::ntfs::journal::{Cursor, MOST_READERS, VolumeChanges, commit, gather, most_changed};
 use crate::ntfs::layout::{Geometry, MAX_GAP_LEN};
-use crate::ntfs::reader::{Pace, VolumeReader, open_volume, read_index};
+use crate::ntfs::reader::{Pace, VolumeReader, cancellable, open_volume_for, read_index};
 use crate::volume::{DriveKind, QuietErrors, Volume, is_elevated, volume_of};
 use crate::walk::{WalkScanner, default_threads, unix_now};
 
@@ -45,8 +45,18 @@ pub fn method_for(target: &Target, elevated: bool) -> Method {
 }
 
 pub fn choose_scanner(target: &Target) -> Box<dyn Scanner> {
+    choose_scanner_telling(target, |_| ())
+}
+
+/// [`choose_scanner`], with [`NtfsScanner::on_fallback`].
+pub fn choose_scanner_telling(
+    target: &Target,
+    on_fallback: impl Fn(&ScanError) + Send + Sync + 'static,
+) -> Box<dyn Scanner> {
     match (method_for(target, is_elevated()), target) {
-        (Method::FileIndex, Target::Volume(volume)) => Box::new(NtfsScanner::new(volume)),
+        (Method::FileIndex, Target::Volume(volume)) => {
+            Box::new(NtfsScanner::new(volume).on_fallback(on_fallback))
+        }
         (_, Target::Volume(volume)) => Box::new(folder_scanner(volume)),
         (_, Target::Folder(folder)) => Box::new(WalkScanner {
             root: folder.clone(),
@@ -85,15 +95,26 @@ pub struct NtfsScanner {
     /// Opened by each scan if not given.
     source: Option<(Arc<dyn VolumeReader>, Geometry)>,
     fallback: Option<WalkScanner>,
+    on_fallback: Option<FallbackNotice>,
 }
 
+/// Told why the index cannot be used.
+type FallbackNotice = Box<dyn Fn(&ScanError) + Send + Sync>;
+
 impl NtfsScanner {
+    /// Has `tell` called when the scan turns to the folders, before that long way begins.
+    pub fn on_fallback(mut self, tell: impl Fn(&ScanError) + Send + Sync + 'static) -> Self {
+        self.on_fallback = Some(Box::new(tell));
+        self
+    }
+
     pub fn new(volume: &Volume) -> Self {
         Self {
             root: volume.root.clone(),
             pace: pace(volume),
             source: None,
             fallback: Some(folder_scanner(volume)),
+            on_fallback: None,
         }
     }
 
@@ -109,6 +130,7 @@ impl NtfsScanner {
             pace: PACE,
             source: Some((source, geometry)),
             fallback,
+            on_fallback: None,
         }
     }
 
@@ -122,16 +144,18 @@ impl NtfsScanner {
         let (source, geometry) = match &self.source {
             Some((source, geometry)) => (&**source, geometry),
             None => {
-                opened = open_volume(&self.root)?;
+                opened = open_volume_for(&self.root, progress)?;
                 (&opened.0 as &dyn VolumeReader, &opened.1)
             }
         };
+        let own = source.for_one_scan();
+        let source = own.as_deref().unwrap_or(source);
         // Before the first read: what changes from here on may or may not be in the tree, and
         // a later refresh looks at it again.
-        let cursor = source.journal_position();
+        let cursor = cancellable(source, progress, || Ok(source.journal_position()))?;
         let (tree, unreadable) =
             read_index(source, geometry, self.root.as_bytes(), self.pace, progress)?;
-        Ok(ScanOutcome {
+        let outcome = ScanOutcome {
             tree,
             meta: SnapshotMeta {
                 volume_id: source.volume_id(),
@@ -140,20 +164,36 @@ impl NtfsScanner {
             },
             method: Method::FileIndex,
             unreadable,
-        })
+        };
+        // The last moment: whoever has cancelled does not expect a result.
+        if progress.is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
+        Ok(outcome)
     }
 }
 
 impl Scanner for NtfsScanner {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
         match (self.scan_index(progress), &self.fallback) {
-            (Err(ScanError::Unsupported(_) | ScanError::AccessDenied), Some(folders)) => {
+            (
+                Err(reason @ (ScanError::Unsupported(_) | ScanError::AccessDenied)),
+                Some(folders),
+            ) => {
+                if let Some(tell) = &self.on_fallback {
+                    tell(&reason);
+                }
                 folders.scan(progress)
             }
             (result, _) => result,
         }
     }
 
+    /// Brings the tree of an earlier index scan up to date from the change journal, much
+    /// faster than a new scan.
+    ///
+    /// A file held open for writing can keep an old size and time until it is closed, as the
+    /// journal does not mention it again while it grows.
     fn refresh(
         &self,
         tree: &mut Tree,
@@ -161,10 +201,15 @@ impl Scanner for NtfsScanner {
         progress: &Progress,
     ) -> Result<Refresh, ScanError> {
         let _quiet = QuietErrors::new();
+        let cancelled = || match progress.is_cancelled() {
+            true => Err(ScanError::Cancelled),
+            false => Ok(()),
+        };
+        cancelled()?;
         let opened;
         let (source, geometry) = match &self.source {
             Some((source, geometry)) => (&**source, geometry),
-            None => match open_volume(&self.root) {
+            None => match open_volume_for(&self.root, progress) {
                 Ok(volume) => {
                     opened = volume;
                     (&opened.0 as &dyn VolumeReader, &opened.1)
@@ -178,13 +223,22 @@ impl Scanner for NtfsScanner {
         if meta.volume_id != source.volume_id() {
             return Ok(Refresh::FullScanNeeded(FullScanReason::VolumeChanged));
         }
-        let changes = VolumeChanges {
-            source,
-            geometry,
-            progress,
-            limit: most_changed(tree.len()),
+        // The check the layout of a full scan makes before anything is sized after these.
+        if geometry.check().is_err() {
+            return Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported));
+        }
+        let own = source.for_one_scan();
+        let source = own.as_deref().unwrap_or(source);
+        // On a disk that seeks, more reads at a time only make it go back and forth.
+        let readers = match self.pace == PACE_ROTATIONAL {
+            true => self.pace.reads,
+            false => MOST_READERS,
         };
-        refresh_tree(&changes, tree, meta)
+        let limit = most_changed(tree.len());
+        let changes = VolumeChanges::new(source, geometry, progress, limit, readers);
+        let gathered = cancellable(source, progress, || gather(&changes, tree, meta))?;
+        cancelled()?;
+        Ok(commit(gathered, tree, meta))
     }
 }
 

@@ -199,21 +199,27 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
         None => Target::Folder(root),
     };
     let has_index = method_for(&target, true) == Method::FileIndex;
-    let elevated = is_elevated();
-    if has_index && !elevated {
+    if has_index && !is_elevated() {
         let _ = writeln!(io::stderr(), "Not elevated: using the slower folder scan");
     }
 
     let store = Store::for_user();
-    let scanning = Instant::now();
-    let opened =
-        open_unsaved(&target, store.as_ref(), args.full, &Progress::default()).map_err(fail)?;
-    if has_index && elevated && opened.outcome.method == Method::Walk {
+    // Told before the long way begins, not after it.
+    let on_fallback = |reason: &ScanError| {
         let _ = writeln!(
             io::stderr(),
-            "The file index of the volume cannot be used: this is the slower folder scan"
+            "The file index of the volume cannot be used ({reason}): using the slower folder scan"
         );
-    }
+    };
+    let scanning = Instant::now();
+    let opened = open_unsaved(
+        &target,
+        store.as_ref(),
+        args.full,
+        &Progress::default(),
+        on_fallback,
+    )
+    .map_err(fail)?;
     let mut report = Report {
         opened,
         args,

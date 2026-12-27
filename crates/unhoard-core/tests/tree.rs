@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
@@ -126,6 +128,40 @@ fn extra_names_count_once() {
     let a = tree.totals(node(&tree, 10)).allocated;
     let b = tree.totals(node(&tree, 11)).allocated;
     assert_eq!(a + b, 4096);
+}
+
+#[test]
+fn building_can_be_stopped_between_any_two_steps() {
+    let builder = || {
+        let mut builder = TreeBuilder::new(ROOT, b"root");
+        let link = Link {
+            parent_id: ROOT,
+            name: b"a.txt",
+        };
+        add(&mut builder, 20, &[link], 10, Flags::default());
+        builder
+    };
+    let steps = Cell::new(0);
+    let tree = builder().try_finish(|| {
+        steps.set(steps.get() + 1);
+        Ok::<_, ()>(())
+    });
+    assert_eq!(tree.unwrap().len(), 2);
+    assert!(steps.get() >= 4);
+
+    for last in 1..=steps.get() {
+        let asked = Cell::new(0);
+        let result = builder().try_finish(|| {
+            asked.set(asked.get() + 1);
+            if asked.get() == last {
+                Err(last)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.err(), Some(last));
+        assert_eq!(asked.get(), last);
+    }
 }
 
 #[test]

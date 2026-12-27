@@ -22,7 +22,7 @@ use unhoard_core::tree::Tree;
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-use crate::scanner::{NtfsScanner, Target, choose_scanner, method_for};
+use crate::scanner::{NtfsScanner, Target, choose_scanner_telling, method_for};
 use crate::volume::{Volume, is_elevated};
 use crate::walk::unix_now;
 
@@ -167,23 +167,25 @@ pub fn open(
     force_full: bool,
     progress: &Progress,
 ) -> Result<Opened, ScanError> {
-    let mut opened = open_unsaved(target, store, force_full, progress)?;
+    let mut opened = open_unsaved(target, store, force_full, progress, |_| ())?;
     if let Some(store) = store {
         opened.save(store);
     }
     Ok(opened)
 }
 
-/// [`open`] up to the save, for a caller that shows the result first.
+/// [`open`] up to the save, for a caller that shows the result first. `on_fallback` is told
+/// why an index cannot be used before the folders are scanned instead.
 pub fn open_unsaved(
     target: &Target,
     store: Option<&Store>,
     force_full: bool,
     progress: &Progress,
+    on_fallback: impl Fn(&ScanError) + Send + Sync + 'static,
 ) -> Result<Opened, ScanError> {
     match target {
         Target::Volume(volume) if method_for(target, is_elevated()) == Method::FileIndex => {
-            let scanner = NtfsScanner::new(volume);
+            let scanner = NtfsScanner::new(volume).on_fallback(on_fallback);
             reopen(volume, &scanner, store, force_full, progress)
         }
         // Nothing else can be refreshed, so there is nothing to look for.
@@ -193,7 +195,7 @@ pub fn open_unsaved(
             } else {
                 FullScanReason::NotSupported
             };
-            let scanner = choose_scanner(target);
+            let scanner = choose_scanner_telling(target, on_fallback);
             scan_anew(&*scanner, reason, Stages::default(), progress)
         }
     }
