@@ -130,3 +130,5 @@ fn alike_files<S: Source>(
 mod folder_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod updated_tests;

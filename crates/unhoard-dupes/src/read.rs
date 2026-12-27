@@ -12,12 +12,12 @@ use crate::{Fingerprint, Source, Unread, UnreadCause, parallel};
 
 /// Bytes read at each end of a file to tell most different files apart.
 const EDGE: u64 = 64 << 10;
-const BUFFER: usize = 1 << 20;
+pub(crate) const BUFFER: usize = 1 << 20;
 
 /// The search was cancelled.
 pub(crate) struct Stopped;
 
-enum Failure {
+pub(crate) enum Failure {
     Stopped,
     Changed,
     Io(io::Error),
@@ -252,10 +252,10 @@ impl<S: Source> Disk<'_, S> {
 }
 
 /// An open file being digested.
-struct Content<'a, F> {
-    file: F,
-    buffer: &'a mut [u8],
-    progress: &'a Progress,
+pub(crate) struct Content<'a, F> {
+    pub(crate) file: F,
+    pub(crate) buffer: &'a mut [u8],
+    pub(crate) progress: &'a Progress,
 }
 
 impl<F: Read + Seek> Content<'_, F> {
@@ -284,7 +284,7 @@ impl<F: Read + Seek> Content<'_, F> {
         Ok((short, full))
     }
 
-    fn whole(&mut self, size: u64) -> Result<[u8; 32], Failure> {
+    pub(crate) fn whole(&mut self, size: u64) -> Result<[u8; 32], Failure> {
         let mut full = blake3::Hasher::new();
         self.span(0, size, |bytes| {
             full.update(bytes);
@@ -327,7 +327,10 @@ impl<F: Read + Seek> Content<'_, F> {
 }
 
 /// Repeats an interrupted call, unless the search is cancelled meanwhile.
-fn retry<T>(progress: &Progress, mut call: impl FnMut() -> io::Result<T>) -> Result<T, Failure> {
+pub(crate) fn retry<T>(
+    progress: &Progress,
+    mut call: impl FnMut() -> io::Result<T>,
+) -> Result<T, Failure> {
     loop {
         match call() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {

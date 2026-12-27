@@ -27,22 +27,20 @@ impl Selection {
     pub(crate) fn new(tree: &Tree, options: &Options<'_>) -> Self {
         let mut selection = Self {
             top: None,
-            eligible: Bits::new(tree.len()),
-            partial: Bits::new(tree.len()),
+            eligible: Bits::new(tree.id_limit()),
+            partial: Bits::new(tree.id_limit()),
             same_size: Vec::new(),
         };
-        let mut excluded = Bits::new(tree.len());
-        for &id in options.excluded {
+        let mut excluded = Bits::new(tree.id_limit());
+        for &id in options.excluded.iter().filter(|&&id| tree.contains(id)) {
             excluded.insert(id);
         }
         let start = options.within.unwrap_or(tree.root());
-        if (start.0 as usize) < tree.len() && is_reachable(tree, &excluded, start) {
+        if tree.contains(start) && is_reachable(tree, &excluded, start) {
             selection.top = Some(start);
             selection.walk(tree, &excluded, start, options.min_size.max(1));
-            for &folder in options.unreadable {
-                if (folder.0 as usize) < tree.len() {
-                    selection.mark_partial(tree, folder);
-                }
+            for &folder in options.unreadable.iter().filter(|&&id| tree.contains(id)) {
+                selection.mark_partial(tree, folder);
             }
             selection.same_size = shared_sizes(std::mem::take(&mut selection.same_size));
         }
@@ -395,7 +393,7 @@ mod tests {
         }
         let tree = fixture.finish();
         let options = Options {
-            within: Some(NodeId(tree.len() as u32)),
+            within: Some(NodeId(tree.id_limit() as u32)),
             ..Options::default()
         };
         assert!(found(&tree, &options).is_empty());

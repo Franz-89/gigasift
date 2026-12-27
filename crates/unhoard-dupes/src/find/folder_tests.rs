@@ -100,7 +100,7 @@ fn kept(report: &Report) -> Vec<(NodeId, KeepReason)> {
 
 /// Nothing promised may exceed what deleting every other copy frees.
 fn check_recoverable(tree: &Tree, report: &Report) {
-    let mut doomed = vec![false; tree.len()];
+    let mut doomed = vec![false; tree.id_limit()];
     let mut stack: Vec<NodeId> = report
         .groups
         .iter()
