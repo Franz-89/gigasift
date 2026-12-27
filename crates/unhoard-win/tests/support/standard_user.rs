@@ -5,10 +5,12 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
 use std::{env, io, mem, ptr};
 
-use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::{GENERIC_ALL, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, LUA_TOKEN,
-    SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
+    ACL_REVISION, AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid,
+    DISABLE_MAX_PRIVILEGE, GetTokenInformation, InitializeAcl, LUA_TOKEN, SID_AND_ATTRIBUTES,
+    SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_USER, TokenDefaultDacl,
+    TokenUser, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -63,7 +65,45 @@ pub fn restricted_token() -> OwnedHandle {
         )
     });
     // SAFETY: the call succeeded, so the handle is owned by nothing else.
-    unsafe { OwnedHandle::from_raw_handle(restricted) }
+    let restricted = unsafe { OwnedHandle::from_raw_handle(restricted) };
+    let_in_the_user(&restricted);
+    restricted
+}
+
+/// Gives the user what a process with this token creates. The token was made for administrators
+/// alone, so without this the process could not open its own children.
+fn let_in_the_user(token: &OwnedHandle) {
+    let mut user = [0u64; 16];
+    let mut list = [0u64; 32];
+    let mut length = 0;
+    // SAFETY: the buffers are aligned and writable for the sizes passed, and outlive the calls;
+    // `user` starts with a `TOKEN_USER` once the first one has succeeded.
+    unsafe {
+        done(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut length,
+        ));
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let access = list.as_mut_ptr().cast();
+        done(InitializeAcl(
+            access,
+            size_of_val(&list) as u32,
+            ACL_REVISION,
+        ));
+        done(AddAccessAllowedAce(access, ACL_REVISION, GENERIC_ALL, sid));
+        let default = TOKEN_DEFAULT_DACL {
+            DefaultDacl: access,
+        };
+        done(SetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            (&raw const default).cast(),
+            size_of_val(&default) as u32,
+        ));
+    }
 }
 
 /// Runs this test program once more with `token` and returns its exit code. The process is
