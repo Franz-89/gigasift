@@ -77,4 +77,4 @@ pub use estimate::{Estimate, estimate};
 pub use platform::{Facts, Platform};
 pub use recheck::check_unchanged;
 pub use refusal::{Reason, Refusal, Refusals};
-pub use survey::{Entry, Survey, survey};
+pub use survey::{Entry, Survey, estimate_without, survey};
