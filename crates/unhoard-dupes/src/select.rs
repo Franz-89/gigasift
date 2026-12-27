@@ -8,13 +8,11 @@ use unhoard_core::tree::{NodeId, Tree};
 use crate::Options;
 use crate::bits::Bits;
 
-/// An entry with any of these is left out, with everything below it.
-const LEFT_OUT: u16 = Flags::LINK.0
-    | Flags::CLOUD.0
-    | Flags::SYSTEM.0
-    | Flags::HIDDEN.0
-    | Flags::EXTRA_NAME.0
-    | Flags::SYNTHETIC.0;
+/// An entry with any of these is left out, with everything below it. A cloud
+/// file is left out too, but not a cloud folder: every folder of a synced drive
+/// can be marked so while its files are on the disk.
+const LEFT_OUT: u16 =
+    Flags::LINK.0 | Flags::SYSTEM.0 | Flags::HIDDEN.0 | Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0;
 
 pub(crate) struct Selection {
     eligible: Bits,
@@ -71,6 +69,10 @@ impl Selection {
                 }
                 continue;
             }
+            // Some of its content may be elsewhere.
+            if tree.flags(id).contains(Flags::CLOUD) {
+                self.mark_partial(tree, id);
+            }
             for child in tree.children(id) {
                 if admits(tree, excluded, child) {
                     stack.push(child);
@@ -93,7 +95,9 @@ impl Selection {
 
 /// The root's flags do not count: a Windows volume root is hidden and system.
 fn admits(tree: &Tree, excluded: &Bits, id: NodeId) -> bool {
-    !excluded.contains(id) && (id == tree.root() || tree.flags(id).0 & LEFT_OUT == 0)
+    let flags = tree.flags(id);
+    let cloud_file = flags.contains(Flags::CLOUD) && !flags.contains(Flags::DIRECTORY);
+    !excluded.contains(id) && (id == tree.root() || (flags.0 & LEFT_OUT == 0 && !cloud_file))
 }
 
 fn is_reachable(tree: &Tree, excluded: &Bits, id: NodeId) -> bool {
@@ -191,7 +195,7 @@ mod tests {
 
     #[test]
     fn flagged_folders_are_left_out_with_everything_below() {
-        for flags in [Flags::HIDDEN, Flags::SYSTEM, Flags::CLOUD, Flags::LINK] {
+        for flags in [Flags::HIDDEN, Flags::SYSTEM, Flags::LINK] {
             let mut fixture = Fixture::new();
             let dir = fixture.dir(TOP, flags);
             let deeper = fixture.dir(dir, Flags::default());
@@ -200,8 +204,50 @@ mod tests {
             let tree = fixture.finish();
             assert!(all(&tree).is_empty(), "{flags:?}");
             let selection = Selection::new(&tree, &Options::default());
+            // What a link holds is moved away by the tree, so look at the folder too.
+            assert!(!selection.is_eligible(dir), "{flags:?}");
             assert!(!selection.is_eligible(deeper) && !selection.is_eligible(below));
         }
+    }
+
+    #[test]
+    fn a_cloud_folder_is_searched_but_never_counts_as_complete() {
+        let mut fixture = Fixture::new();
+        let outer = fixture.dir(TOP, Flags::default());
+        let synced = fixture.dir(outer, Flags::CLOUD);
+        let deeper = fixture.dir(synced, Flags::default());
+        let local = [(); 2].map(|()| fixture.file(deeper, BIG, Flags::default()));
+        let placeholder = fixture.file(synced, BIG, Flags::CLOUD);
+        let tree = fixture.finish();
+        assert_eq!(all(&tree), local);
+        let selection = Selection::new(&tree, &Options::default());
+        assert!(selection.is_eligible(synced) && !selection.is_eligible(placeholder));
+        for dir in [tree.root(), outer, synced] {
+            assert!(selection.holds_ineligible(dir));
+        }
+        assert!(!selection.holds_ineligible(deeper));
+        let within = Options {
+            within: Some(deeper),
+            ..Options::default()
+        };
+        assert_eq!(found(&tree, &within), local);
+    }
+
+    #[test]
+    fn a_cloud_root_is_searched_but_never_counts_as_complete() {
+        let mut fixture = Fixture::new();
+        fixture.builder.add(&Record {
+            file_id: ROOT_FILE_ID,
+            links: &[],
+            logical: 0,
+            allocated: 0,
+            modified: 0,
+            flags: Flags::DIRECTORY | Flags::CLOUD,
+        });
+        let kept = [(); 2].map(|()| fixture.file(TOP, BIG, Flags::default()));
+        let tree = fixture.finish();
+        assert_eq!(all(&tree), kept);
+        assert!(Selection::new(&tree, &Options::default()).holds_ineligible(tree.root()));
     }
 
     #[test]
@@ -298,7 +344,7 @@ mod tests {
 
     #[test]
     fn within_something_left_out_finds_nothing() {
-        for flags in [Flags::HIDDEN, Flags::SYSTEM, Flags::CLOUD, Flags::default()] {
+        for flags in [Flags::HIDDEN, Flags::SYSTEM, Flags::default()] {
             let mut fixture = Fixture::new();
             let outer = fixture.dir(TOP, flags);
             let inner = fixture.dir(outer, Flags::default());

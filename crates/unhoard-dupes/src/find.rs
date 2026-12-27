@@ -39,7 +39,9 @@ pub struct Cancelled {
 }
 
 /// Searches the tree for files with the same content, reading them through
-/// `source`. `known` spares reading the files that did not change.
+/// `source`. `known` spares reading the files that did not change: its entries
+/// are matched by file id, which is unique only within a volume, so the caller
+/// keeps one list per volume.
 ///
 /// `progress` must be new. Its total bytes are an upper bound of what will be
 /// read, and grow when a further pass over some files turns out to be needed.
@@ -51,17 +53,21 @@ pub fn find<S: Source>(
     known: &[Fingerprint],
     progress: &Progress,
 ) -> Result<Report, Cancelled> {
-    let selection = Selection::new(tree, options);
     let mut reader = Reader::new(tree, source, options.readers, known, progress);
-    let groups = file_groups(&mut reader, selection.same_size());
+    let groups = if progress.is_cancelled() {
+        Err(Stopped)
+    } else {
+        let selection = Selection::new(tree, options);
+        file_groups(&mut reader, selection.same_size())
+    };
     let (fingerprints, unread) = reader.finish();
     match groups {
-        Ok(groups) => Ok(Report {
+        Ok(groups) if !progress.is_cancelled() => Ok(Report {
             groups,
             unread,
             fingerprints,
         }),
-        Err(Stopped) => Err(Cancelled { fingerprints }),
+        _ => Err(Cancelled { fingerprints }),
     }
 }
 

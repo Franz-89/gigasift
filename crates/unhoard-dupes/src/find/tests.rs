@@ -5,7 +5,7 @@ use unhoard_core::record::Flags;
 
 use super::*;
 use crate::UnreadCause;
-use crate::testing::{Disk, Faults, Fixture, TOP};
+use crate::testing::{Call, Disk, Faults, Fixture, TOP};
 
 const EDGE: usize = 64 << 10;
 const SMALL: usize = 1000;
@@ -295,28 +295,69 @@ fn a_cancelled_search_resumes_without_reading_finished_files_again() {
     let (tree, disk, _) = world(&contents);
     let uninterrupted = run(&tree, &disk, &[]);
     let total = disk.served_in_all();
-    for stop_after in [1, 3 * EDGE as u64, total - 1] {
+
+    let (large, small, ends) = (LARGE as u64, SMALL as u64, 2 * EDGE as u64);
+    let all_edges = 3 * ends + 2 * small;
+    // For each file: the saved fingerprint, if any, and whether it has the
+    // full digest; then the bytes left to read.
+    let (edges, done) = (Some(false), Some(true));
+    let cases = [
+        // In the middle of the edges of the second file.
+        (
+            ends + 1,
+            [edges, None, None, None, None],
+            [large, ends + large, ends + large, small, small],
+        ),
+        // While the first file is read whole.
+        (
+            all_edges + 1,
+            [done, edges, edges, done, done],
+            [0, large, large, 0, 0],
+        ),
+        // At the last read.
+        (total - 1, [done; 5], [0; 5]),
+    ];
+    for (stop_after, saved, left) in cases {
         let (tree, disk, n) = world(&contents);
         let progress = Arc::new(Progress::default());
         disk.cancel_after(stop_after, &progress);
         let cancelled = find(&tree, &disk, &options(1), &[], &progress).expect_err("cancelled");
-        let finished: Vec<NodeId> = n
+        let found: Vec<Option<bool>> = n
             .iter()
-            .copied()
-            .filter(|&node| {
+            .map(|&node| {
                 let id = tree.file_id(node);
-                cancelled
-                    .fingerprints
-                    .iter()
-                    .any(|p| p.file_id == id && p.full.is_some())
+                let print = cancelled.fingerprints.iter().find(|p| p.file_id == id);
+                print.map(|p| p.full.is_some())
             })
             .collect();
-        let before: Vec<u64> = finished.iter().map(|&node| disk.served(node)).collect();
+        assert_eq!(found, saved, "stopped after {stop_after}");
+        let before: Vec<u64> = n.iter().map(|&node| disk.served(node)).collect();
         let resumed = run(&tree, &disk, &cancelled.fingerprints);
-        let after: Vec<u64> = finished.iter().map(|&node| disk.served(node)).collect();
-        assert_eq!(after, before, "stopped after {stop_after}");
+        let read: Vec<u64> = n
+            .iter()
+            .zip(before)
+            .map(|(&node, before)| disk.served(node) - before)
+            .collect();
+        assert_eq!(read, left, "stopped after {stop_after}");
         assert_eq!(resumed.groups, uninterrupted.groups);
         assert_eq!(resumed.fingerprints, uninterrupted.fingerprints);
+    }
+}
+
+#[test]
+fn a_call_that_is_always_interrupted_stops_on_cancellation() {
+    for call in [Call::Open, Call::Stamp, Call::Seek, Call::Read] {
+        let (tree, disk, n) = world(&[plain(SMALL), plain(SMALL)]);
+        let progress = Arc::new(Progress::default());
+        disk.cancel_after(u64::MAX / 2, &progress);
+        let faults = Faults {
+            stuck: Some(call),
+            ..Faults::default()
+        };
+        disk.set_faults(n[0], faults);
+        let cancelled = find(&tree, &disk, &options(1), &[], &progress);
+        assert!(cancelled.is_err(), "{call:?}");
+        assert_eq!(disk.interrupts(), 3, "{call:?}");
     }
 }
 

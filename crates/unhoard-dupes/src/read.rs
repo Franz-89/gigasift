@@ -211,8 +211,8 @@ impl<S: Source> Disk<'_, S> {
         buffer: &mut [u8],
         examined: &mut bool,
     ) -> Result<Fingerprint, Failure> {
-        let file = retry(|| self.source.open(job.node))?;
-        let stamp = retry(|| self.source.stamp(&file))?;
+        let file = retry(self.progress, || self.source.open(job.node))?;
+        let stamp = retry(self.progress, || self.source.stamp(&file))?;
         *examined = true;
         let size = self.tree.totals(job.node).logical;
         if stamp.size != size || job.prior.is_some_and(|prior| prior.stamp != stamp) {
@@ -244,7 +244,7 @@ impl<S: Source> Disk<'_, S> {
                 }
             }
         };
-        if retry(|| self.source.stamp(&content.file))? != stamp {
+        if retry(self.progress, || self.source.stamp(&content.file))? != stamp {
             return Err(Failure::Changed);
         }
         Ok(print)
@@ -295,7 +295,7 @@ impl<F: Read + Seek> Content<'_, F> {
 
     /// Hands `len` bytes from `start` to `sink`, a buffer at a time.
     fn span(&mut self, start: u64, len: u64, mut sink: impl FnMut(&[u8])) -> Result<(), Failure> {
-        retry(|| self.file.seek(SeekFrom::Start(start)))?;
+        retry(self.progress, || self.file.seek(SeekFrom::Start(start)))?;
         let mut left = len;
         while left > 0 {
             if self.progress.is_cancelled() {
@@ -319,18 +319,23 @@ impl<F: Read + Seek> Content<'_, F> {
 
     /// The file must not go on after what its size promised.
     fn expect_end(&mut self) -> Result<(), Failure> {
-        match retry(|| self.file.read(&mut [0]))? {
+        match retry(self.progress, || self.file.read(&mut [0]))? {
             0 => Ok(()),
             _ => Err(Failure::Changed),
         }
     }
 }
 
-fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+/// Repeats an interrupted call, unless the search is cancelled meanwhile.
+fn retry<T>(progress: &Progress, mut call: impl FnMut() -> io::Result<T>) -> Result<T, Failure> {
     loop {
         match call() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return result,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if progress.is_cancelled() {
+                    return Err(Failure::Stopped);
+                }
+            }
+            result => return Ok(result?),
         }
     }
 }

@@ -79,6 +79,16 @@ pub(crate) struct Faults {
     /// The first read is interrupted.
     pub(crate) interrupted: bool,
     pub(crate) panics: bool,
+    /// This call is interrupted every time, and the search gets cancelled.
+    pub(crate) stuck: Option<Call>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Call {
+    Open,
+    Stamp,
+    Seek,
+    Read,
 }
 
 #[derive(Default)]
@@ -100,6 +110,27 @@ struct State {
     /// Cancels the progress once this many bytes were served in all.
     cancel: Option<(u64, Arc<Progress>)>,
     served: u64,
+    interrupts: u32,
+}
+
+impl State {
+    /// Cancels on the third interruption and gives up long after, so that a
+    /// search that goes on retrying fails instead of hanging.
+    fn check_stuck(&mut self, node: NodeId, call: Call) -> io::Result<()> {
+        if self.files.get(&node).and_then(|e| e.faults.stuck) != Some(call) {
+            return Ok(());
+        }
+        self.interrupts += 1;
+        if self.interrupts == 3
+            && let Some((_, progress)) = &self.cancel
+        {
+            progress.cancel();
+        }
+        if self.interrupts > 1000 {
+            return Err(io::Error::other("retried for too long"));
+        }
+        Err(io::ErrorKind::Interrupted.into())
+    }
 }
 
 /// An in-memory [`Source`] that counts what is asked of it.
@@ -144,6 +175,10 @@ impl Disk {
         self.0.lock().unwrap().served
     }
 
+    pub(crate) fn interrupts(&self) -> u32 {
+        self.0.lock().unwrap().interrupts
+    }
+
     pub(crate) fn most_open(&self) -> usize {
         self.0.lock().unwrap().most_open
     }
@@ -162,6 +197,7 @@ impl Source for Disk {
 
     fn open(&self, node: NodeId) -> io::Result<Handle> {
         let mut state = self.0.lock().unwrap();
+        state.check_stuck(node, Call::Open)?;
         let entry = state.files.get_mut(&node).ok_or(io::ErrorKind::NotFound)?;
         if entry.faults.no_open {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -180,7 +216,8 @@ impl Source for Disk {
     }
 
     fn stamp(&self, file: &Handle) -> io::Result<Stamp> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        state.check_stuck(file.node, Call::Stamp)?;
         let entry = &state.files[&file.node];
         Ok(Stamp {
             size: entry
@@ -200,6 +237,7 @@ impl Source for Disk {
 impl Read for Handle {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let mut state = self.state.lock().unwrap();
+        state.check_stuck(self.node, Call::Read)?;
         let entry = state.files.get_mut(&self.node).unwrap();
         if entry.faults.panics {
             drop(state);
@@ -234,6 +272,10 @@ impl Seek for Handle {
         let SeekFrom::Start(at) = to else {
             return Err(io::ErrorKind::Unsupported.into());
         };
+        self.state
+            .lock()
+            .unwrap()
+            .check_stuck(self.node, Call::Seek)?;
         self.at = at;
         Ok(at)
     }

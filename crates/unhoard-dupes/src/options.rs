@@ -15,7 +15,7 @@ pub struct Options<'a> {
     pub transient: &'a [NodeId],
     /// Smallest logical size of a duplicate file. Empty files never count.
     pub min_size: u64,
-    /// Files read at the same time: one suits a hard disk.
+    /// Files read at the same time, 64 at most: one suits a hard disk.
     pub readers: NonZeroUsize,
 }
 
