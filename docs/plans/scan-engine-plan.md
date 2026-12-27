@@ -449,12 +449,12 @@ pub fn open(target: &Target, store: Option<&Store>, force_full: bool, progress: 
 
 Un file per volume, `<volume_id in esadecimale>.unhd`, leggibile solo dall'utente, scritto con nome provvisorio e poi rinominato. Le scansioni di singole cartelle non si salvano. Un salvataggio fallito è un avviso, non un errore.
 
-- [ ] **Passo 1:** scrivere i test: `second_open_refreshes_instead_of_scanning`, `corrupt_file_leads_to_full_scan`, `snapshot_of_another_volume_is_ignored`, `failed_scan_keeps_the_previous_file`, `failed_save_still_returns_the_scan`, `file_is_private_to_the_user`.
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `Store` e `open`; collegare `--full` e `--no-save`.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** aggiungere a `virtual_disk.rs` il test `refresh_equals_full_scan_after_10000_changes` e verificarlo nella CI.
-- [ ] **Passo 6:** commit `Reopen scans from disk`, push, CI verde.
+- [x] **Passo 1:** scrivere i test: `second_open_refreshes_instead_of_scanning`, `corrupt_file_leads_to_full_scan`, `snapshot_of_another_volume_is_ignored`, `failed_scan_keeps_the_previous_file`, `failed_save_still_returns_the_scan`, `file_is_private_to_the_user`.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `Store` e `open`; collegare `--full` e `--no-save`.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** aggiungere a `virtual_disk.rs` il test `refresh_equals_full_scan_after_10000_changes` e verificarlo nella CI.
+- [x] **Passo 6:** commit `Reopen scans from disk`, push, CI verde.
 
 ## Fase 5: misura e decisione
 
