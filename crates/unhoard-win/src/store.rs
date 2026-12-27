@@ -42,6 +42,8 @@ const ROOT_RECORD: u64 = 5;
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// The longest name NTFS holds, in UTF-16 units.
 const LONGEST_NAME: usize = 255;
+/// The longest path Windows takes, which the folder a volume is mounted on may be.
+const LONGEST_PATH: usize = 32_767;
 /// How long to wait for a file that another program holds for a moment: an instance replacing
 /// it, or a scanner for viruses reading what was just written.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -315,23 +317,59 @@ fn check_cancelled(progress: &Progress) -> Result<(), ScanError> {
 }
 
 /// Only scans of NTFS are saved, while the format takes what any system allows: a tree that
-/// NTFS cannot have given is not one of ours. The root keeps the name of the volume.
+/// NTFS cannot have given is not one of ours. The root keeps the path of the volume.
 fn could_be_of_ntfs(tree: &Tree) -> bool {
     tree.file_id(tree.root()) & RECORD_NUMBER_MASK == ROOT_RECORD
+        && is_wtf8_within(tree.name(tree.root()), LONGEST_PATH)
         && (1..tree.id_limit() as u32)
             .map(NodeId)
             .all(|id| is_ntfs_name(tree.name(id)))
 }
 
 fn is_ntfs_name(name: &[u8]) -> bool {
-    // A unit takes a byte at least, so only a long name needs counting. In WTF-8 each
-    // character has one byte that is not a continuation, and two units from four bytes on.
-    let units = || {
-        name.iter()
-            .map(|&b| usize::from(b & 0xC0 != 0x80) + usize::from(b >= 0xF0))
-            .sum::<usize>()
-    };
-    !name.contains(&b'\\') && (name.len() <= LONGEST_NAME || units() <= LONGEST_NAME)
+    !name.contains(&b'\\') && is_wtf8_within(name, LONGEST_NAME)
+}
+
+/// Whether the bytes are WTF-8, as names of Windows are, of at most `most` UTF-16 units.
+fn is_wtf8_within(mut bytes: &[u8], most: usize) -> bool {
+    // A unit takes three bytes at most.
+    if bytes.len() > 3 * most {
+        return false;
+    }
+    // Most names, and much faster to tell than to decode.
+    if bytes.is_ascii() {
+        return bytes.len() <= most;
+    }
+    let mut units = 0;
+    loop {
+        let (text, rest) = match str::from_utf8(bytes) {
+            Ok(text) => (text, &[][..]),
+            Err(error) => {
+                let (valid, rest) = bytes.split_at(error.valid_up_to());
+                let Ok(text) = str::from_utf8(valid) else {
+                    return false;
+                };
+                (text, rest)
+            }
+        };
+        units += text.encode_utf16().count();
+        // What UTF-8 lacks is a surrogate on its own. A pair would be one character.
+        bytes = match rest {
+            [] => return units <= most,
+            [
+                0xED,
+                0xA0..=0xAF,
+                0x80..=0xBF,
+                0xED,
+                0xB0..=0xBF,
+                0x80..=0xBF,
+                ..,
+            ] => return false,
+            [0xED, 0xA0..=0xBF, 0x80..=0xBF, after @ ..] => after,
+            _ => return false,
+        };
+        units += 1;
+    }
 }
 
 fn file_name(volume_id: u64) -> String {
