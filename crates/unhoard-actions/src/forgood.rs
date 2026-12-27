@@ -95,7 +95,10 @@ pub enum Loss {
 /// Finds the set aside items in the tree of the guard, which may have been
 /// updated or scanned again since, and judges them as it is now. A folder must
 /// hold what it held on the disk when it was set aside: a tree that still has
-/// what had vanished by then is to be refreshed first.
+/// what had vanished by then is to be refreshed first. A tree whose ids are of
+/// another kind than those of the first scan, the disk's own against numbered by
+/// the scan, makes a folder with folders inside [`Loss::Changed`], to be
+/// selected again.
 ///
 /// Takes time linear in the items with their paths, the folders around them,
 /// what they hold and the size of the tree.

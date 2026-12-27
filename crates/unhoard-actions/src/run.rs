@@ -250,7 +250,8 @@ pub struct Outcome<R> {
     /// What [`Tree::apply`] needs to show what was taken away.
     pub changes: Vec<Change>,
     /// Paths, as of [`Tree::path`], where the disk is not as the tree says or it
-    /// is not known what is left. Read what is at each, or, if nothing is there,
+    /// is not known what is left, a set aside folder that had lost something
+    /// included. Read what is at each, or, if nothing is there,
     /// the nearest folder that still exists. Read the folder of a zip whose [`Done::written`] is not zero
     /// too: the archive is new.
     pub rescan: Vec<Vec<Vec<u8>>>,
@@ -370,6 +371,12 @@ pub(crate) fn carry_out<P: Platform>(
                 bin.push(moved);
             }
             if let Status::SetAside(why) = done.status {
+                // Something had vanished from it: without a fresh tree the
+                // second review would not find it as it was.
+                let seen = content.as_ref().map(Summary::count);
+                if seen < target.content.as_ref().map(Expected::len) {
+                    rescan.push(owned(&path));
+                }
                 set_aside.push(SetAside {
                     identity: target.identity(content),
                     why,

@@ -172,7 +172,7 @@ pub fn free_now<P: Platform>(bin: Binned<P::Receipt>, consent: Irrevocable, plat
 ```
 
 - `review_set_aside` ritrova gli elementi nell'albero aggiornato per percorso e identità, li ricontrolla con le protezioni e dà i numeri di adesso: l'utente conferma quelli.
-- Una cartella deve contenere ciò che conteneva sul disco all'ultimo controllo (percorsi, tipi, dimensione e data dei file, identificativi duraturi); altrimenti è `Loss::Changed` e si seleziona di nuovo. Se l'albero ha ancora ciò che allora era già sparito, va prima aggiornato.
+- Una cartella deve contenere ciò che conteneva sul disco all'ultimo controllo (percorsi, tipi, dimensione e data dei file, identificativi duraturi); altrimenti è `Loss::Changed` e si seleziona di nuovo. Se l'albero ha ancora ciò che allora era già sparito, va prima aggiornato. Per questo una cartella messa da parte con meno voci di quelle dell'albero è anche in `Outcome::rescan`.
 - Un elemento messo da parte per `NoBin::CloudOnly` ha l'avviso `CloudPlaceholder` sull'elemento che lo copre.
 - Nel registro `free_now` usa `Action::DeleteFromBin` (il percorso è quello di prima del Cestino).
 - Prima il controllo completo, poi `delete`, che chiede l'approvazione di ogni voce appena prima di eliminarla: una cartella prima del suo contenuto. Ciò che non è approvato resta, con le cartelle che lo contengono.

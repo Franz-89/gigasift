@@ -148,8 +148,11 @@ pub trait Platform {
     /// number; it stays, and counts in `left` with all it holds.
     ///
     /// The read-only attribute does not stop it, as the user confirmed the
-    /// deletion: it is lifted on the opened entry only, right before that entry
-    /// is deleted, so that what stays keeps it.
+    /// deletion. The attribute belongs to the file, not to one of its names:
+    /// where the system can delete while ignoring it, as recent Windows can with
+    /// a flag of the deletion by handle, it must not be changed. Otherwise it is
+    /// lifted on the opened entry right before, and put back if the deletion
+    /// fails or the file keeps other names.
     /// Where the system can keep the content of an entry from being written to
     /// between the reading of its state and its deletion, it should. What is
     /// only in the cloud is not downloaded.

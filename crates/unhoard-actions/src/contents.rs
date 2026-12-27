@@ -146,6 +146,11 @@ impl Expected {
         }
         Some(Self { hasher, entries })
     }
+
+    /// How many entries the tree has below the folder.
+    pub(crate) fn len(&self) -> u64 {
+        self.entries.len() as u64
+    }
 }
 
 /// Why an entry on the disk is not approved.
@@ -276,6 +281,11 @@ impl Summary {
         self.sum = self.sum.wrapping_add(entry);
         self.count += 1;
         self.cloud += u64::from(cloud);
+    }
+
+    /// How many entries it was taken of.
+    pub(crate) fn count(&self) -> u64 {
+        self.count
     }
 
     /// Whether two listings of the disk gave the same.

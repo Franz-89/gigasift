@@ -403,16 +403,51 @@ fn a_file_with_no_date_and_no_lasting_id_cannot_be_told_from_another() {
 fn an_id_is_compared_only_when_both_are_the_disks() {
     for invented_first in [true, false] {
         let mut sim = small();
-        sim.change(|disk| disk.dir("empty"));
+        sim.change(|disk| {
+            disk.dir("empty");
+            disk.dir("full");
+            disk.dir("full/inner");
+        });
         sim.invented = invented_first;
         let tree = sim.scan();
-        let aside = set_aside(&sim, &tree, &["empty"]);
+        let aside = set_aside(&sim, &tree, &["empty", "full"]);
         sim.invented = !invented_first;
         let again = sim.scan();
 
         let plan = review(&sim, &again, &aside);
 
         assert_eq!(plan.items().len(), 1, "{invented_first}");
+        // The folders inside are numbered in another way: it cannot be told
+        // that they are the same, so it is to be selected again.
+        let lost = Lost {
+            path: path("full"),
+            why: Loss::Changed,
+        };
+        assert_eq!(plan.lost(), [lost], "{invented_first}");
+    }
+}
+
+#[test]
+fn a_set_aside_folder_that_had_lost_something_is_to_be_read_again() {
+    // Refused when asked, and only by the move itself.
+    for late in [false, true] {
+        let sim = small();
+        let tree = sim.scan();
+        sim.change(|disk| {
+            disk.remove("work/old/deep/b");
+            disk.bin_disabled = !late;
+        });
+        if late {
+            sim.at(Op::Recycle, 0, |disk| disk.bin_disabled = true);
+        }
+
+        let outcome = run_on(&sim, &tree, &owned(&tree, &["work/old", "keep"]));
+
+        assert_eq!(outcome.set_aside.len(), 2);
+        assert_eq!(outcome.rescan, [path("work/old")], "{late}");
+        let again = sim.scan();
+        let plan = review(&sim, &again, &outcome.set_aside);
+        assert!(plan.lost().is_empty());
     }
 }
 
