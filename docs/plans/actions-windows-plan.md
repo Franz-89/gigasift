@@ -90,10 +90,10 @@ pub struct Held { .. }   // the item and every folder around it, opened relative
 - `state` e `contents` danno gli stessi valori della scansione che ha prodotto l'albero: identificativo, tipo, dimensione, secondi. `State::cloud` viene dagli attributi `RECALL`.
 - `lasting_id` è falso per gli identificativi inventati dalla scansione per cartelle.
 
-- [ ] **Passo 1:** test su cartelle temporanee: nomi con maiuscole diverse, `..`, `\`, nome breve, punto o spazio finale, flusso; collegamento a metà percorso e come ultimo componente; file al posto di una cartella; radice sostituita; percorso oltre 260 caratteri; nome non valido in Unicode; cartella intorno non rinominabile finché `Held` esiste.
-- [ ] **Passo 2:** test: `state` e `contents` uguali all'albero di `WalkScanner`; su disco virtuale, uguali anche a quello di `NtfsScanner`. Contenuto non elencabile: errore, mai un elenco parziale. Profondità di 1.000 cartelle senza ricorsione.
-- [ ] **Passo 3:** implementazione.
-- [ ] **Passo 4:** revisione, CI e dischi virtuali verdi, merge.
+- [x] **Passo 1:** test su cartelle temporanee: nomi con maiuscole diverse, `..`, `\`, nome breve, punto o spazio finale, flusso; collegamento a metà percorso e come ultimo componente; file al posto di una cartella; radice sostituita; percorso oltre 260 caratteri; nome non valido in Unicode; cartella intorno non rinominabile finché `Held` esiste.
+- [x] **Passo 2:** test: `state` e `contents` uguali all'albero di `WalkScanner`; su disco virtuale, uguali anche a quello di `NtfsScanner`. Contenuto non elencabile: errore, mai un elenco parziale. Profondità di 1.000 cartelle senza ricorsione.
+- [x] **Passo 3:** implementazione.
+- [x] **Passo 4:** revisione, CI e dischi virtuali verdi, merge.
 
 ### Task 1.3: luoghi protetti
 
