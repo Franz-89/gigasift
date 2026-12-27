@@ -15,8 +15,8 @@
 Un piano alla volta, scritto quando il precedente è concluso e archiviato in `docs/plans/archivio/`:
 
 1. **Motore di scansione** (questo).
-2. **Suggerimenti e azioni:** regole, protezioni, Cestino, zip, registro delle operazioni.
-3. **Duplicati:** ricerca nei file personali, scelta della copia da tenere.
+2. **Azioni:** protezioni, Cestino, registro delle operazioni. Regole dei suggerimenti e zip sono affidati al [secondo agente](../handoff/second-agent.md).
+3. **Duplicati:** ricerca affidata al [secondo agente](../handoff/second-agent.md); qui restano le cartelle di Windows da escludere.
 4. **Interfaccia Windows:** finestra, Cartelle, Mappa, Suggerimenti, Duplicati, revisione.
 5. **Programmi e compressione sul posto:** elenco, ultimo uso, disinstallazione, residui.
 6. **Pubblicazione:** installer, aggiornamenti, firma, pagina del progetto.
@@ -115,8 +115,8 @@ impl Tree {
 
 Regole: i record arrivano in qualsiasi ordine. Il primo nome di un file porta le dimensioni; gli altri hanno `EXTRA_NAME` e dimensione zero. Un record con cartella superiore mancante, o parte di un ciclo, finisce sotto il nodo `orphans`. Il conteggio `files` esclude cartelle e nomi aggiuntivi.
 
-- [ ] **Passo 1:** creare il workspace copiando le convenzioni di `RustTaskManager` (toolchain, CRT statico, hook di formattazione, profilo `ci` di nextest, profilo release). `README.md` in inglese: scopo, stato "in development", comandi di build e test.
-- [ ] **Passo 2:** scrivere i test in `tests/tree.rs`:
+- [x] **Passo 1:** creare il workspace copiando le convenzioni di `RustTaskManager` (toolchain, CRT statico, hook di formattazione, profilo `ci` di nextest, profilo release). `README.md` in inglese: scopo, stato "in development", comandi di build e test.
+- [x] **Passo 2:** scrivere i test in `tests/tree.rs`:
 
 ```rust
 totals_are_summed_up_to_the_root_in_any_insertion_order // root/a/b.txt allocated 4096 + root/c.txt 8192, all 6 orders: root 12288, files 2, dirs 2
@@ -128,12 +128,12 @@ path_lists_components_from_root
 memory_stays_within_budget             // 1_000_000 files, 24-byte names, 50 per directory: heap_bytes() / len() <= 120
 ```
 
-- [ ] **Passo 3:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione, tipi mancanti.
-- [ ] **Passo 4:** implementare `record.rs` e `tree.rs`. Nodi in un solo vettore con indici a 32 bit (cartella superiore, primo figlio, successivo) e nomi in un unico blocco di byte; la ricerca per `file_id` usa un vettore ordinato, non una mappa.
-- [ ] **Passo 5:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 6:** creare la CI: su `windows-latest` formattazione, clippy, test e build release; build release incrociata ARM64; workflow separato `core-macos.yml` su `macos-latest` con `cargo nextest run -p unhoard-core`, solo se cambiano il crate o i file di build; build ARM64 in `release-check.yml`, avviata a mano. Modifiche ai soli `.md` non avviano nulla.
-- [ ] **Passo 7:** eseguire `cargo check -p unhoard-core --target aarch64-apple-darwin`. Atteso: nessun errore.
-- [ ] **Passo 8:** commit `Add workspace and compact file tree`, push, CI verde su tutti i job.
+- [x] **Passo 3:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione, tipi mancanti.
+- [x] **Passo 4:** implementare `record.rs` e `tree.rs`. Nodi in un solo vettore con indici a 32 bit (cartella superiore, primo figlio, successivo) e nomi in un unico blocco di byte; la ricerca per `file_id` usa un vettore ordinato, non una mappa.
+- [x] **Passo 5:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 6:** creare la CI: su `windows-latest` formattazione, clippy, test e build release; build release incrociata ARM64; workflow separato `core-macos.yml` su `macos-latest` con `cargo nextest run -p unhoard-core`, solo se cambiano il crate o i file di build; build ARM64 in `release-check.yml`, avviata a mano. Modifiche ai soli `.md` non avviano nulla.
+- [x] **Passo 7:** eseguire `cargo check -p unhoard-core --target aarch64-apple-darwin`. Atteso: nessun errore.
+- [x] **Passo 8:** commit `Add workspace and compact file tree`, push, CI verde su tutti i job.
 
 ### Task 1.2: modifiche all'albero
 
@@ -150,7 +150,7 @@ impl Tree { pub fn apply(&mut self, changes: &[Change]); }
 
 `Set` crea, aggiorna, rinomina o sposta: sostituisce tutti i nomi del file. L'ordine dentro `changes` non conta. Rimuovere una cartella i cui figli non sono nell'elenco li porta sotto `orphans`.
 
-- [ ] **Passo 1:** scrivere i test in `tests/change.rs`:
+- [x] **Passo 1:** scrivere i test in `tests/change.rs`:
 
 ```rust
 grow_shrink_and_remove_update_every_ancestor
@@ -161,10 +161,10 @@ moving_a_directory_into_its_own_child_does_not_loop   // both under orphans
 applying_changes_equals_building_from_scratch         // 200 seeded random sequences of 500 changes; compare sorted (path, totals)
 ```
 
-- [ ] **Passo 2:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione su `Change`.
-- [ ] **Passo 3:** implementare `apply`. I nodi rimossi restano come posti riutilizzabili, così gli altri `NodeId` non cambiano.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Apply incremental changes to the file tree`, push, CI verde.
+- [x] **Passo 2:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione su `Change`.
+- [x] **Passo 3:** implementare `apply`. I nodi rimossi restano come posti riutilizzabili, così gli altri `NodeId` non cambiano.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Apply incremental changes to the file tree`, push, CI verde.
 
 ### Task 1.3: scansione salvata
 
@@ -229,11 +229,11 @@ pub fn volume_of(path: &Path) -> Result<Volume, ScanError>;
 pub fn is_elevated() -> bool;
 ```
 
-- [ ] **Passo 1:** scrivere i test: `volume_of_temp_dir_matches_list_volumes`, `missing_drive_is_not_found`, e in `cli.rs` `volumes_json_lists_the_system_drive` (campi `root`, `file_system`, `total`, `free`, `kind`, `rotational`) e `unknown_command_exits_with_2`.
-- [ ] **Passo 2:** eseguire `cargo nextest run --workspace`. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `volume.rs` e il comando `unhoard volumes [--json]`. Manifesto dell'eseguibile: `asInvoker`, percorsi lunghi abilitati, UTF-8.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `List volumes from the command line`, push, CI verde.
+- [x] **Passo 1:** scrivere i test: `volume_of_temp_dir_matches_list_volumes`, `missing_drive_is_not_found`, e in `cli.rs` `volumes_json_lists_the_system_drive` (campi `root`, `file_system`, `total`, `free`, `kind`, `rotational`) e `unknown_command_exits_with_2`.
+- [x] **Passo 2:** eseguire `cargo nextest run --workspace`. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `volume.rs` e il comando `unhoard volumes [--json]`. Manifesto dell'eseguibile: `asInvoker`, percorsi lunghi abilitati, UTF-8.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `List volumes from the command line`, push, CI verde.
 
 ### Task 2.2: scansione per cartelle
 
@@ -293,7 +293,7 @@ Regole:
 - `LINK` solo per collegamenti simbolici e punti di giunzione; `CLOUD` per i segnaposto cloud; `COMPRESSED` per la compressione NTFS e per quella dei programmi.
 - I record da 0 a 15, tranne la radice (5), hanno `SYSTEM`.
 
-- [ ] **Passo 1:** scrivere `record_builder.rs`, che compone record validi, e i test:
+- [x] **Passo 1:** scrivere `record_builder.rs`, che compone record validi, e i test:
 
 ```rust
 resident_file; non_resident_file; directory_with_index_allocation
@@ -308,10 +308,10 @@ negative_run_offsets_decode
 random_and_mutated_buffers_never_panic    // 200_000 seeded cases
 ```
 
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `record.rs`, senza `unsafe`: ogni lettura controlla i limiti.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Parse NTFS file records`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `record.rs`, senza `unsafe`: ogni lettura controlla i limiti.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Parse NTFS file records`, push, CI verde.
 
 ### Task 3.2: posizione dell'MFT e piano di lettura
 
