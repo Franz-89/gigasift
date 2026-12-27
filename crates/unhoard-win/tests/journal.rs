@@ -938,6 +938,29 @@ fn what_a_scan_could_not_place_is_looked_at_again() {
     assert_eq!(everything(&old.tree), everything(&after().scan().tree));
 }
 
+#[test]
+fn a_file_made_while_the_volume_is_scanned_comes_with_the_next_refresh() {
+    let before = || {
+        let mut v = volume();
+        v.put(168, named(root(), "neighbour"));
+        v.put(172, named(root(), "other neighbour"));
+        v
+    };
+    let after = || {
+        let mut v = before();
+        v.put(170, named(root(), "made").resident(DATA, "", &[1; 5]));
+        v
+    };
+    // The bitmap was read before the file was there, its record after that.
+    let mut during = before();
+    during.write(170, &named(root(), "made").build());
+    let mut old = during.scan();
+    assert!(!everything(&old.tree).contains_key("made"));
+    let entries = vec![entry(2, 5_000, reference(170, 1), root(), CREATED, "made")];
+    refresh(&mut old, after(), entries).unwrap();
+    assert_eq!(everything(&old.tree), everything(&after().scan().tree));
+}
+
 /// Changes told by hand.
 struct Told {
     journal: Option<JournalInfo>,

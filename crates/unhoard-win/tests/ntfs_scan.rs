@@ -931,6 +931,26 @@ fn lists_outside_the_records_are_not_read_without_end() {
     assert_eq!(outcome.unreadable, FILES);
 }
 
+#[test]
+fn the_bitmap_decides_whether_a_record_counts() {
+    // Records 101 and 103 are read with the ones between them, and look like those of files.
+    let mut volume = TestVolume::new();
+    for number in [100, 102, 104] {
+        volume.put(number, named(root(), &format!("file {number}")));
+    }
+    volume.write(101, &named(root(), "file 101").build());
+    let stray = NonResident::plain(3, 10_000);
+    let stray = RecordBuilder::new()
+        .base(reference(100, 1))
+        .non_resident(DATA, "", stray);
+    volume.write(103, &stray.build());
+    let outcome = volume.scan();
+    let files = [100, 102, 104].map(|number| (format!("file {number}"), (0, 0)));
+    assert_eq!(placed(&outcome.tree), BTreeMap::from(files));
+    assert_eq!(orphaned(&outcome.tree), (0, 0));
+    assert_eq!(outcome.unreadable, 0);
+}
+
 /// Every record from 64 to 127 is a file named after its number, with one byte.
 fn dense() -> (TestVolume, BTreeMap<String, (u64, u64)>) {
     let mut volume = TestVolume::new();

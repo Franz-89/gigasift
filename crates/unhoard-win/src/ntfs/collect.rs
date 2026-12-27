@@ -111,12 +111,16 @@ pub(super) struct Batch {
 impl Batch {
     /// Interprets record `number`, which `in_use` says the bitmap has as such.
     pub fn add(&mut self, bytes: &mut [u8], number: u64, in_use: bool) {
+        // Which of the others are read depends on the disk, so none of them counts. A file made
+        // since the bitmap was read is in the change journal.
+        if !in_use {
+            return;
+        }
         match look_at(bytes, number) {
             Slot::Record(piece) if piece.is_whole() => self.whole.push(piece.record),
             Slot::Record(piece) => self.pieces.push(piece),
-            // Reads go through records that are not in use, which may hold anything.
-            Slot::Damaged if in_use => self.suspicious.push(number),
-            Slot::Damaged | Slot::Free => {}
+            Slot::Damaged => self.suspicious.push(number),
+            Slot::Free => {}
         }
     }
 
