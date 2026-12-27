@@ -47,16 +47,16 @@ pub fn create(survey: &Survey, estimate: &Estimate, options: &Options, platform,
 
 ### Task 1.1: esame della cartella
 
-- [ ] Elenco con dimensioni e date, cartelle vuote comprese, senza ricorsione
-- [ ] Rifiuti motivati: collegamenti, più nomi, cifrati, cloud, flussi alternativi, nomi non Unicode, nomi ambigui, elementi speciali
-- [ ] Il collegamento non viene seguito e il segnaposto cloud non viene aperto
-- [ ] Annullamento
+- [x] Elenco con dimensioni e date, cartelle vuote comprese, senza ricorsione
+- [x] Rifiuti motivati: collegamenti, più nomi, cifrati, cloud, flussi alternativi, nomi non Unicode, nomi ambigui, elementi speciali
+- [x] Il collegamento non viene seguito e il segnaposto cloud non viene aperto
+- [x] Annullamento
 
 ### Task 1.2: stima del risparmio
 
-- [ ] Campioni limitati, presi dall'inizio, dal mezzo e dalla fine di file scelti in proporzione alla dimensione
-- [ ] Testo: risparmio alto; dati casuali: risparmio nullo, mai negativo
-- [ ] Risultato ripetibile e quantità letta limitata
+- [x] Campioni limitati, in posizioni ripetibili sparse su tutti i byte, quindi in proporzione alla dimensione dei file
+- [x] Testo: risparmio alto; dati casuali: risparmio nullo, mai negativo
+- [x] Risultato ripetibile e quantità letta limitata
 
 ## Fase 2: archivio
 
