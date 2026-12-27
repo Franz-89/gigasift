@@ -35,6 +35,9 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0800;
+/// Opening the file, or reading it, brings its content back from elsewhere.
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
 /// Program compression (CompactOS and `compact /exe`).
 const TAG_WOF: u32 = 0x8000_0017;
@@ -189,6 +192,10 @@ fn parse(buf: &mut [u8], number: u64, on_disk: bool) -> Result<Option<ParsedReco
         Some(TAG_WOF) => record.flags = record.flags | Flags::COMPRESSED,
         Some(tag) if is_cloud(tag) => record.flags = record.flags | Flags::CLOUD,
         _ => {}
+    }
+    let recall = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    if parser.file_attributes & recall != 0 {
+        record.flags = record.flags | Flags::CLOUD;
     }
     if parser.file_attributes & FILE_ATTRIBUTE_COMPRESSED != 0 {
         record.flags = record.flags | Flags::COMPRESSED;
