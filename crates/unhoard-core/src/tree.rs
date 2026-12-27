@@ -400,6 +400,12 @@ impl Tree {
         self.skipped
     }
 
+    /// Counts in [`skipped`](Self::skipped) what a scanner could not give the tree, so that
+    /// a saved scan still tells of it.
+    pub fn add_skipped(&mut self, count: u64) {
+        self.skipped = self.skipped.saturating_add(count);
+    }
+
     /// Memory reserved by the tree on the heap.
     pub fn heap_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Node>()

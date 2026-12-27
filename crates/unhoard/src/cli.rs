@@ -10,9 +10,10 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use unhoard_core::record::Flags;
-use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
+use unhoard_core::scan::{FullScanReason, Method, Progress, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_win::scanner::{Target, choose_scanner, method_for};
+use unhoard_win::scanner::{Target, method_for};
+use unhoard_win::store::{Opened, Stages, Store, open_unsaved};
 use unhoard_win::volume::{
     DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, plain_root, survey_volumes,
     volume_of,
@@ -48,6 +49,7 @@ struct ScanArgs {
     json: bool,
     top: usize,
     full: bool,
+    no_save: bool,
 }
 
 enum Failure {
@@ -117,7 +119,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
 
 fn parse_scan(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut target = None;
-    let (mut json, mut full, mut top) = (false, false, DEFAULT_TOP);
+    let (mut json, mut full, mut no_save, mut top) = (false, false, false, DEFAULT_TOP);
     let mut first = true;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -130,8 +132,7 @@ fn parse_scan(mut args: impl Iterator<Item = OsString>) -> Result<Command, Strin
             }
             Some("--json") => json = true,
             Some("--full") => full = true,
-            // Nothing is saved yet.
-            Some("--no-save") => {}
+            Some("--no-save") => no_save = true,
             Some("--top") => {
                 top = args
                     .next()
@@ -151,6 +152,7 @@ fn parse_scan(mut args: impl Iterator<Item = OsString>) -> Result<Command, Strin
         json,
         top,
         full,
+        no_save,
     }))
 }
 
@@ -174,7 +176,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<(), Failure> {
 }
 
 struct Report<'a> {
-    outcome: ScanOutcome,
+    opened: Opened,
     args: &'a ScanArgs,
     /// Set when a whole volume was scanned.
     volume_used: Option<u64>,
@@ -202,28 +204,59 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
         let _ = writeln!(io::stderr(), "Not elevated: using the slower folder scan");
     }
 
-    let scanner = choose_scanner(&target);
+    let store = Store::for_user();
     let scanning = Instant::now();
-    let outcome = scanner.scan(&Progress::default()).map_err(fail)?;
-    if has_index && elevated && outcome.method == Method::Walk {
+    let opened =
+        open_unsaved(&target, store.as_ref(), args.full, &Progress::default()).map_err(fail)?;
+    if has_index && elevated && opened.outcome.method == Method::Walk {
         let _ = writeln!(
             io::stderr(),
             "The file index of the volume cannot be used: this is the slower folder scan"
         );
     }
-    let report = Report {
-        outcome,
+    let mut report = Report {
+        opened,
         args,
         volume_used: whole.map(|volume| volume.total.saturating_sub(volume.free)),
         scan_seconds: scanning.elapsed().as_secs_f64(),
         started,
     };
-    if args.json {
-        write_report_json(&report, out)?;
+    // The result first: nobody should wait for the save to see it.
+    let shown = if args.json {
+        write_report_json(&report, out)
     } else {
-        write_report_text(&report, out)?;
+        write_report_text(&report, out)
+    }
+    .and_then(|()| out.flush());
+    // Also for a reader that has stopped listening: the next scan gains all the same.
+    if !args.no_save {
+        save(&mut report.opened, store.as_ref());
+    }
+    shown?;
+    if args.json {
+        write_stages_json(&report.opened.seconds, out)?;
     }
     Ok(())
+}
+
+/// Saves the scan if that is due; a failure is only worth a warning.
+fn save(opened: &mut Opened, store: Option<&Store>) {
+    let complaint = match store {
+        Some(store) => {
+            opened.save(store);
+            opened.save_error.as_ref().map(ToString::to_string)
+        }
+        None => opened
+            .save_due
+            .then(|| "LOCALAPPDATA does not name a folder".to_string()),
+    };
+    if let Some(complaint) = complaint {
+        let complaint = printable(&complaint);
+        let _ = writeln!(
+            io::stderr(),
+            "unhoard: warning: the scan was not saved: {complaint}"
+        );
+    }
 }
 
 /// Whether `path` is the folder `root`, a root as the list of volumes spells it.
@@ -265,19 +298,32 @@ fn full_path(tree: &Tree, id: NodeId) -> String {
     String::from_utf8_lossy(&path).into_owned()
 }
 
+fn reason_name(reason: FullScanReason) -> &'static str {
+    match reason {
+        FullScanReason::NoSnapshot => "no_snapshot",
+        FullScanReason::SnapshotUnusable => "snapshot_unusable",
+        FullScanReason::VolumeChanged => "volume_changed",
+        FullScanReason::HistoryLost => "history_lost",
+        FullScanReason::TooManyChanges => "too_many_changes",
+        FullScanReason::Requested => "requested",
+        FullScanReason::NotSupported => "not_supported",
+    }
+}
+
+/// The report without its end: [`write_stages_json`] closes it, once the save is timed.
 fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
-    let tree = &report.outcome.tree;
+    let tree = &report.opened.outcome.tree;
     let totals = tree.totals(tree.root());
     let top: Vec<Value> = largest(tree, report.args.top, |_| true)
         .into_iter()
         .map(|id| json!({ "path": full_path(tree, id), "allocated": tree.totals(id).allocated }))
         .collect();
     let value = json!({
-        "method": match report.outcome.method {
+        "method": match report.opened.outcome.method {
             Method::FileIndex => "file_index",
             Method::Walk => "walk",
         },
-        "full_scan_reason": if report.args.full { "requested" } else { "not_supported" },
+        "full_scan_reason": report.opened.full_scan_reason.map(reason_name),
         "scan_seconds": report.scan_seconds,
         "total_seconds": report.started.elapsed().as_secs_f64(),
         "files": totals.files,
@@ -286,16 +332,27 @@ fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         "allocated": totals.allocated,
         "volume_used": report.volume_used,
         "unattributed": report.volume_used.map(|used| used.saturating_sub(totals.allocated)),
-        "unreadable": report.outcome.unreadable,
+        "unreadable": report.opened.outcome.unreadable,
         "peak_memory": peak_memory(),
         "top": top,
     });
-    serde_json::to_writer_pretty(&mut *out, &value)?;
-    writeln!(out)
+    let text = serde_json::to_string_pretty(&value)?;
+    let open = text.strip_suffix("\n}").unwrap_or(&text);
+    out.write_all(open.as_bytes())
+}
+
+fn write_stages_json(seconds: &Stages, out: &mut impl Write) -> io::Result<()> {
+    let stages = json!({
+        "load": seconds.load,
+        "refresh": seconds.refresh,
+        "scan": seconds.scan,
+        "save": seconds.save,
+    });
+    writeln!(out, ",\n  \"stage_seconds\": {stages}\n}}")
 }
 
 fn write_report_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
-    let tree = &report.outcome.tree;
+    let tree = &report.opened.outcome.tree;
     let totals = tree.totals(tree.root());
     writeln!(
         out,
@@ -304,7 +361,7 @@ fn write_report_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         report.scan_seconds
     )?;
     let mut line = |label: &str, value: String| writeln!(out, "{label:<14}{value}");
-    let method = match report.outcome.method {
+    let method = match report.opened.outcome.method {
         Method::FileIndex => "file index",
         Method::Walk => "folder by folder",
     };
@@ -313,8 +370,8 @@ fn write_report_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
     line("File sizes", size(totals.logical))?;
     line("Files", totals.files.to_string())?;
     line("Folders", totals.dirs.to_string())?;
-    if report.outcome.unreadable > 0 {
-        line("Unreadable", report.outcome.unreadable.to_string())?;
+    if report.opened.outcome.unreadable > 0 {
+        line("Unreadable", report.opened.outcome.unreadable.to_string())?;
     }
     if let Some(used) = report.volume_used {
         line("Volume used", size(used))?;
@@ -477,6 +534,22 @@ mod tests {
             assert!(same_folder(Path::new(path), root), "{path}");
         }
         assert!(!same_folder(Path::new(r"C:\Windows"), r"C:\"));
+    }
+
+    #[test]
+    fn every_reason_for_a_full_scan_has_its_name() {
+        use FullScanReason::*;
+        for (reason, name) in [
+            (NoSnapshot, "no_snapshot"),
+            (SnapshotUnusable, "snapshot_unusable"),
+            (VolumeChanged, "volume_changed"),
+            (HistoryLost, "history_lost"),
+            (TooManyChanges, "too_many_changes"),
+            (Requested, "requested"),
+            (NotSupported, "not_supported"),
+        ] {
+            assert_eq!(reason_name(reason), name);
+        }
     }
 
     #[test]

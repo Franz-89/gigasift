@@ -1,0 +1,744 @@
+//! Saving a scan and reopening it, on volumes that exist only in memory and in temporary
+//! folders.
+
+#![cfg(windows)]
+
+#[allow(dead_code)]
+#[path = "support/record_builder.rs"]
+mod record_builder;
+#[allow(dead_code)]
+#[path = "support/test_volume.rs"]
+mod test_volume;
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use record_builder::*;
+use test_volume::*;
+use unhoard_core::record::{Flags, Link, Record};
+use unhoard_core::scan::{
+    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+};
+use unhoard_core::snapshot::{self, SnapshotMeta};
+use unhoard_core::tree::{Tree, TreeBuilder};
+use unhoard_win::ntfs::journal::Cursor;
+use unhoard_win::scanner::Target;
+use unhoard_win::store::{Opened, Store, open, reopen};
+use unhoard_win::volume::{DriveKind, Volume};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::System::Ioctl::{USN_REASON_CLOSE, USN_REASON_FILE_CREATE};
+
+/// Records of files that are only there to make a volume large.
+const BALLAST: std::ops::Range<u64> = 200..460;
+const HOUR: i64 = 3600;
+
+fn a_volume() -> Volume {
+    Volume {
+        root: "T:\\".to_string(),
+        label: String::new(),
+        file_system: "NTFS".to_string(),
+        volume_id: VOLUME_ID,
+        total: 1 << 30,
+        free: 1 << 29,
+        kind: DriveKind::Fixed,
+        rotational: Some(false),
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A volume with `files` named `file N`, from record 24 up.
+fn disk(files: u64) -> TestVolume {
+    let mut volume = TestVolume::new();
+    for number in 24..24 + files {
+        let record = named(root(), &format!("file {number}")).resident(DATA, "", &[1; 10]);
+        volume.put(number, record);
+    }
+    volume
+}
+
+fn large_disk() -> TestVolume {
+    let runs = [(4, 48), (900, 48), (300, 32)];
+    let mut volume = TestVolume::with_layout(1024, CLUSTER, &runs, 512);
+    for number in BALLAST {
+        let record = named(root(), &format!("file {number}")).resident(DATA, "", &[1; 10]);
+        volume.put(number, record);
+    }
+    volume
+}
+
+/// One entry of the journal, version 2.
+fn created(usn: i64, number: u64) -> (i64, Vec<u8>) {
+    let mut bytes = vec![0; 64];
+    put32(&mut bytes, 0, 64);
+    put16(&mut bytes, 4, 2);
+    put64(&mut bytes, 8, reference(number, 1));
+    put64(&mut bytes, 16, root());
+    put64(&mut bytes, 24, usn as u64);
+    put32(&mut bytes, 40, USN_REASON_FILE_CREATE | USN_REASON_CLOSE);
+    put16(&mut bytes, 56, 2);
+    put16(&mut bytes, 58, 60);
+    put16(&mut bytes, 60, u16::from(b'x'));
+    (usn, bytes)
+}
+
+/// The volume after these records were created.
+fn after(mut volume: TestVolume, numbers: &[u64]) -> TestVolume {
+    for (i, &number) in numbers.iter().enumerate() {
+        let record = named(root(), &format!("new {number}")).resident(DATA, "", &[1; 10]);
+        volume.put(number, record);
+        volume.disk.entries.push(created(5_000 + i as i64, number));
+    }
+    volume.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    volume
+}
+
+fn open_disk(
+    disk: TestVolume,
+    store: Option<&Store>,
+    force_full: bool,
+) -> Result<Opened, ScanError> {
+    let scanner = disk.scanner(None).0;
+    reopen(
+        &a_volume(),
+        &scanner,
+        store,
+        force_full,
+        &Progress::default(),
+    )
+}
+
+/// Opens and saves, as `open` does.
+fn open_and_save(disk: TestVolume, store: &Store) -> Opened {
+    let mut opened = open_disk(disk, Some(store), false).unwrap();
+    opened.save(store);
+    assert!(opened.save_error.is_none(), "{:?}", opened.save_error);
+    opened
+}
+
+fn names(tree: &Tree) -> Vec<String> {
+    let mut names: Vec<_> = tree
+        .children(tree.root())
+        .map(|id| String::from_utf8_lossy(tree.name(id)).into_owned())
+        .filter(|name| !name.starts_with('$'))
+        .collect();
+    names.sort();
+    names
+}
+
+fn temporary() -> (tempfile::TempDir, Store) {
+    let folder = tempfile::TempDir::new().unwrap();
+    let store = Store {
+        dir: folder.path().join("Unhoard").join("scans"),
+    };
+    (folder, store)
+}
+
+fn saved_file(store: &Store) -> PathBuf {
+    store.dir.join(format!("{VOLUME_ID:016x}.unhd"))
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A tree of the root and one file, with a chosen root and file id.
+fn small_tree(root_name: &str) -> Tree {
+    let mut builder = TreeBuilder::new(5, root_name.as_bytes());
+    builder.add(&Record {
+        file_id: 24,
+        links: &[Link {
+            parent_id: 5,
+            name: b"one",
+        }],
+        logical: 10,
+        allocated: 4096,
+        modified: 0,
+        flags: Flags::default(),
+    });
+    builder.finish()
+}
+
+fn meta(volume_id: u64) -> SnapshotMeta {
+    SnapshotMeta {
+        volume_id,
+        taken_at: now(),
+        cursor: Cursor {
+            journal_id: 77,
+            next_usn: 4_096,
+        }
+        .to_bytes(),
+    }
+}
+
+/// Answers as told, for what a volume in memory cannot show.
+struct Fake {
+    method: Method,
+    volume_id: u64,
+    unreadable: u64,
+    scanned: fn(&Progress),
+}
+
+impl Fake {
+    fn new() -> Self {
+        Self {
+            method: Method::FileIndex,
+            volume_id: VOLUME_ID,
+            unreadable: 0,
+            scanned: |_| {},
+        }
+    }
+}
+
+impl Scanner for Fake {
+    fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
+        (self.scanned)(progress);
+        Ok(ScanOutcome {
+            tree: small_tree("T:\\"),
+            meta: meta(self.volume_id),
+            method: self.method,
+            unreadable: self.unreadable,
+        })
+    }
+
+    fn refresh(
+        &self,
+        _tree: &mut Tree,
+        _meta: &mut SnapshotMeta,
+        progress: &Progress,
+    ) -> Result<Refresh, ScanError> {
+        (self.scanned)(progress);
+        Ok(Refresh::Updated { changed: 0 })
+    }
+}
+
+fn open_fake(fake: &Fake, store: &Store) -> Result<Opened, ScanError> {
+    reopen(&a_volume(), fake, Some(store), false, &Progress::default())
+}
+
+#[test]
+fn second_open_refreshes_instead_of_scanning() {
+    let (_folder, store) = temporary();
+
+    let first = open_and_save(disk(30), &store);
+    assert_eq!(first.full_scan_reason, Some(FullScanReason::NoSnapshot));
+    assert!(first.save_due);
+    assert!(first.seconds.scan.is_some() && first.seconds.save.is_some());
+    assert!(first.seconds.refresh.is_none());
+
+    let second = open_disk(after(disk(30), &[60]), Some(&store), false).unwrap();
+    assert_eq!(second.full_scan_reason, None);
+    assert_eq!(second.outcome.method, Method::FileIndex);
+    let found = names(&second.outcome.tree);
+    assert_eq!(found.len(), 31);
+    assert!(found.contains(&"new 60".to_string()), "{found:?}");
+    assert!(second.seconds.load.is_some() && second.seconds.refresh.is_some());
+    assert!(second.seconds.scan.is_none());
+    // One entry in a handful is more than 1%.
+    assert!(second.save_due);
+}
+
+#[test]
+fn a_small_change_is_not_saved_again() {
+    let (_folder, store) = temporary();
+    open_and_save(large_disk(), &store);
+    let before = fs::read(saved_file(&store)).unwrap();
+
+    let mut unchanged = open_disk(after(large_disk(), &[40]), Some(&store), false).unwrap();
+    assert_eq!(unchanged.full_scan_reason, None);
+    assert!(!unchanged.save_due);
+    unchanged.save(&store);
+    assert_eq!(fs::read(saved_file(&store)).unwrap(), before);
+    assert!(unchanged.seconds.save.is_none());
+
+    let numbers = [40, 41, 42];
+    let many = open_disk(after(large_disk(), &numbers), Some(&store), false).unwrap();
+    assert_eq!(many.full_scan_reason, None);
+    assert!(many.save_due);
+}
+
+#[test]
+fn an_old_saved_scan_is_saved_again() {
+    let (_folder, store) = temporary();
+    let first = open_and_save(large_disk(), &store);
+    for (age, due) in [(5 * HOUR, false), (7 * HOUR, true), (-HOUR, true)] {
+        let mut meta = first.outcome.meta.clone();
+        meta.taken_at = now() - age;
+        store.save(&first.outcome.tree, &meta).unwrap();
+
+        let second = open_disk(large_disk(), Some(&store), false).unwrap();
+
+        assert_eq!(second.full_scan_reason, None);
+        assert_eq!(second.save_due, due, "{age}");
+    }
+}
+
+#[test]
+fn corrupt_file_leads_to_full_scan() {
+    let (_folder, store) = temporary();
+    open_and_save(disk(3), &store);
+    let good = fs::read(saved_file(&store)).unwrap();
+    let mut flipped = good.clone();
+    flipped[good.len() / 2] ^= 1;
+    let mut version = good.clone();
+    version[4] = 9;
+    let longer = [&good[..], &[0]].concat();
+
+    for bad in [
+        &b""[..],
+        b"not a saved scan",
+        &good[..good.len() - 1],
+        &flipped,
+        &version,
+        &longer,
+    ] {
+        fs::write(saved_file(&store), bad).unwrap();
+
+        let opened = open_disk(disk(3), Some(&store), false).unwrap();
+
+        assert_eq!(
+            opened.full_scan_reason,
+            Some(FullScanReason::SnapshotUnusable),
+            "{} bytes",
+            bad.len()
+        );
+        assert_eq!(
+            names(&opened.outcome.tree),
+            ["file 24", "file 25", "file 26"]
+        );
+        assert!(opened.save_due);
+    }
+
+    fs::remove_file(saved_file(&store)).unwrap();
+    fs::create_dir(saved_file(&store)).unwrap();
+    let opened = open_disk(disk(3), Some(&store), false).unwrap();
+    assert_eq!(
+        opened.full_scan_reason,
+        Some(FullScanReason::SnapshotUnusable)
+    );
+}
+
+#[test]
+fn a_file_too_large_for_its_volume_is_not_read() {
+    let (_folder, store) = temporary();
+    open_and_save(disk(3), &store);
+    let file = OpenOptions::new()
+        .write(true)
+        .open(saved_file(&store))
+        .unwrap();
+    // More than the volume of 1 GiB could hold; a sparse length costs no space to set.
+    file.set_len(2 << 30).unwrap();
+    drop(file);
+
+    let opened = open_disk(disk(3), Some(&store), false).unwrap();
+
+    assert_eq!(
+        opened.full_scan_reason,
+        Some(FullScanReason::SnapshotUnusable)
+    );
+}
+
+#[test]
+fn snapshot_of_another_volume_is_ignored() {
+    let (_folder, store) = temporary();
+    open_and_save(disk(3), &store);
+
+    for (root_name, volume_id) in [("T:\\", VOLUME_ID + 1), ("U:\\", VOLUME_ID)] {
+        let mut bytes = Vec::new();
+        snapshot::save(&small_tree(root_name), &meta(volume_id), &mut bytes).unwrap();
+        fs::write(saved_file(&store), bytes).unwrap();
+
+        let opened = open_disk(disk(3), Some(&store), false).unwrap();
+
+        assert_eq!(
+            opened.full_scan_reason,
+            Some(FullScanReason::VolumeChanged),
+            "{root_name} {volume_id:x}"
+        );
+        assert_eq!(
+            names(&opened.outcome.tree),
+            ["file 24", "file 25", "file 26"]
+        );
+    }
+}
+
+#[test]
+fn the_case_of_a_drive_letter_does_not_matter() {
+    let (_folder, store) = temporary();
+    store.save(&small_tree("t:\\"), &meta(VOLUME_ID)).unwrap();
+
+    let opened = open_fake(&Fake::new(), &store).unwrap();
+
+    assert_eq!(opened.full_scan_reason, None);
+}
+
+#[test]
+fn a_failed_refresh_leads_to_a_full_scan() {
+    let (_folder, store) = temporary();
+    open_and_save(disk(3), &store);
+    let mut broken = after(disk(3), &[40]);
+    broken.disk.journal_error = Some(ERROR_ACCESS_DENIED);
+
+    let opened = open_disk(broken, Some(&store), false).unwrap();
+
+    assert_eq!(opened.full_scan_reason, Some(FullScanReason::HistoryLost));
+    assert_eq!(names(&opened.outcome.tree).len(), 4);
+    assert!(opened.save_due);
+}
+
+#[test]
+fn failed_scan_keeps_the_previous_file() {
+    let (_folder, store) = temporary();
+    open_and_save(disk(3), &store);
+    let before = fs::read(saved_file(&store)).unwrap();
+
+    let mut broken = after(disk(3), &[40]);
+    broken.disk.journal_error = Some(ERROR_ACCESS_DENIED);
+    broken.disk.hook = Box::new(|_| Err(io::Error::other("unplugged")));
+    let error = open_disk(broken, Some(&store), false).err().unwrap();
+
+    assert!(matches!(error, ScanError::Io(_)), "{error:?}");
+    assert_eq!(fs::read(saved_file(&store)).unwrap(), before);
+    assert_eq!(files_in(&store.dir).len(), 1);
+}
+
+#[test]
+fn cancelling_stops_between_the_stages() {
+    let (_folder, store) = temporary();
+    let scanner = disk(3).scanner(None).0;
+    let progress = Progress::default();
+    progress.cancel();
+    let result = reopen(&a_volume(), &scanner, Some(&store), false, &progress);
+    assert!(matches!(result, Err(ScanError::Cancelled)));
+
+    // A stage that ends without noticing is not followed by the next.
+    let fake = Fake {
+        scanned: |progress| progress.cancel(),
+        ..Fake::new()
+    };
+    for saved in [false, true] {
+        if saved {
+            store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+        }
+        let result = open_fake(&fake, &store);
+        assert!(matches!(result, Err(ScanError::Cancelled)), "{saved}");
+    }
+}
+
+#[test]
+fn a_forced_full_scan_ignores_the_saved_one_and_replaces_it() {
+    let (_folder, store) = temporary();
+    open_and_save(disk(3), &store);
+
+    let opened = open_disk(disk(4), Some(&store), true).unwrap();
+
+    assert_eq!(opened.full_scan_reason, Some(FullScanReason::Requested));
+    assert!(opened.seconds.load.is_none());
+    assert!(opened.save_due);
+    assert_eq!(names(&opened.outcome.tree).len(), 4);
+}
+
+#[test]
+fn only_refreshable_scans_are_saved() {
+    let (_folder, store) = temporary();
+
+    for fake in [
+        Fake {
+            method: Method::Walk,
+            ..Fake::new()
+        },
+        Fake {
+            volume_id: 0,
+            ..Fake::new()
+        },
+    ] {
+        let opened = open_fake(&fake, &store).unwrap();
+        assert!(!opened.save_due);
+    }
+}
+
+#[test]
+fn a_folder_is_neither_loaded_nor_saved() {
+    let (folder, store) = temporary();
+    let scanned = folder.path().join("scanned");
+    fs::create_dir(&scanned).unwrap();
+    fs::write(scanned.join("data"), [1; 10]).unwrap();
+
+    for (force_full, reason) in [
+        (false, FullScanReason::NotSupported),
+        (true, FullScanReason::Requested),
+    ] {
+        let target = Target::Folder(scanned.clone());
+        let opened = open(&target, Some(&store), force_full, &Progress::default()).unwrap();
+        assert_eq!(opened.full_scan_reason, Some(reason));
+        assert_eq!(
+            opened.outcome.tree.totals(opened.outcome.tree.root()).files,
+            1
+        );
+        assert!(!opened.save_due);
+    }
+    assert!(!store.dir.exists());
+}
+
+#[test]
+fn what_could_not_be_read_is_still_counted_after_reopening() {
+    let (_folder, store) = temporary();
+    let fake = Fake {
+        unreadable: 3,
+        ..Fake::new()
+    };
+
+    let mut first = open_fake(&fake, &store).unwrap();
+    assert_eq!(first.outcome.unreadable, 3);
+    first.save(&store);
+    let second = open_fake(&fake, &store).unwrap();
+
+    assert_eq!(second.full_scan_reason, None);
+    assert_eq!(second.outcome.unreadable, 3);
+}
+
+#[test]
+fn failed_save_still_returns_the_scan() {
+    let (folder, _) = temporary();
+    let file = folder.path().join("a file");
+    fs::write(&file, "kept").unwrap();
+    let store = Store {
+        dir: file.join("scans"),
+    };
+
+    let mut opened = open_disk(disk(3), Some(&store), false).unwrap();
+    opened.save(&store);
+
+    assert!(opened.save_error.is_some());
+    assert_eq!(names(&opened.outcome.tree).len(), 3);
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+}
+
+#[test]
+fn a_save_that_fails_keeps_the_old_file_and_leaves_nothing_behind() {
+    let (_folder, store) = temporary();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    let before = fs::read(saved_file(&store)).unwrap();
+    // Held without sharing deletion, so it cannot be replaced.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(saved_file(&store))
+        .unwrap();
+
+    let result = store.save(&small_tree("U:\\"), &meta(VOLUME_ID));
+
+    drop(held);
+    assert!(result.is_err());
+    assert_eq!(fs::read(saved_file(&store)).unwrap(), before);
+    assert_eq!(files_in(&store.dir).len(), 1);
+
+    // A name the format refuses fails while writing.
+    let odd = TreeBuilder::new(5, b"T:\\").finish();
+    let mut meta = meta(VOLUME_ID);
+    meta.cursor = vec![0; snapshot::MAX_CURSOR_BYTES + 1];
+    assert!(store.save(&odd, &meta).is_err());
+    assert_eq!(files_in(&store.dir).len(), 1);
+}
+
+#[test]
+fn saves_at_the_same_time_do_not_harm_each_other() {
+    let (_folder, store) = temporary();
+    let dir = store.dir.clone();
+
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let store = Store { dir: dir.clone() };
+                for _ in 0..25 {
+                    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+                    // Readers meet the writers too.
+                    store.load(VOLUME_ID).map(|_| ()).unwrap();
+                }
+            });
+        }
+    });
+
+    assert_eq!(files_in(&store.dir), [format!("{VOLUME_ID:016x}.unhd")]);
+}
+
+#[test]
+fn only_old_provisional_files_of_our_own_are_removed() {
+    let (_folder, store) = temporary();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    let name = format!("{VOLUME_ID:016x}.unhd");
+    let old = format!("{name}.12-34-0.tmp");
+    let fresh = format!("{name}.12-35-0.tmp");
+    let others = [
+        "notes.tmp".to_string(),
+        format!("{name}.tmp"),
+        format!("{name}.12-x-0.tmp"),
+        format!("{name}.12-34-0.tmp.bak"),
+        "0123.unhd.12-34-0.tmp".to_string(),
+    ];
+    let age = |name: &str, days: u64| {
+        let file = File::create(store.dir.join(name)).unwrap();
+        let then = SystemTime::now() - Duration::from_secs(days * 24 * 3600 + 60);
+        file.set_modified(then).unwrap();
+    };
+    age(&old, 1);
+    age(&fresh, 0);
+    for other in &others {
+        age(other, 3);
+    }
+
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+
+    let mut kept = others.to_vec();
+    kept.extend([fresh, name]);
+    kept.sort();
+    assert_eq!(files_in(&store.dir), kept);
+}
+
+/// The access list of a file or folder, as text.
+fn access_list(path: &Path) -> String {
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: `path` is null-terminated, `descriptor` is writable and the rest is not wanted.
+    let error = unsafe {
+        GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(error, 0);
+    let mut text = ptr::null_mut();
+    let mut len = 0;
+    // SAFETY: `descriptor` was just returned and the outputs are writable.
+    let converted = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            &mut len,
+        )
+    };
+    assert_ne!(converted, 0);
+    // SAFETY: the call above returned `len` units at `text`.
+    let units = unsafe { std::slice::from_raw_parts(text, len as usize) };
+    let result = String::from_utf16_lossy(units)
+        .trim_end_matches('\0')
+        .to_string();
+    // SAFETY: both were allocated by the calls above.
+    unsafe {
+        LocalFree(text.cast());
+        LocalFree(descriptor);
+    }
+    result
+}
+
+fn assert_private(path: &Path) {
+    let list = access_list(path);
+    let (flags, entries) = list.split_once('(').unwrap();
+    // Protected: nothing is inherited from above.
+    assert!(flags.starts_with("D:P"), "{list}");
+    let trustees: Vec<&str> = entries
+        .trim_end_matches(')')
+        .split(")(")
+        .map(|entry| {
+            assert!(entry.starts_with("A;"), "{list}");
+            assert!(!entry.contains(";ID;"), "{list}");
+            assert!(entry.contains(";FA;"), "{list}");
+            entry.rsplit(';').next().unwrap()
+        })
+        .collect();
+    assert_eq!(trustees.len(), 3, "{list}");
+    assert!(trustees.contains(&"SY"), "{list}");
+    assert!(trustees.contains(&"BA"), "{list}");
+    // The user, by id or, for the built-in accounts, by abbreviation.
+    let user = trustees.iter().find(|&&t| t != "SY" && t != "BA").unwrap();
+    assert!(user.starts_with("S-1-") || *user == "LA", "{list}");
+}
+
+#[test]
+fn file_is_private_to_the_user() {
+    let (_folder, store) = temporary();
+    // A folder that was already there, open to whoever its parent lets in.
+    fs::create_dir_all(&store.dir).unwrap();
+
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+
+    assert_private(&store.dir);
+    assert_private(&saved_file(&store));
+}
+
+#[test]
+fn a_folder_that_is_a_link_is_not_written_to() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let elsewhere = folder.path().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("scans")).unwrap();
+    let junction = |at: &Path, to: &Path| {
+        let mut command = Command::new("cmd");
+        command.args([OsString::from("/c"), "mklink".into(), "/J".into()]);
+        let status = command.arg(at).arg(to).output().unwrap().status;
+        assert!(status.success());
+    };
+    // The folder itself, and the one above it.
+    let linked = folder.path().join("linked");
+    junction(&linked, &elsewhere.join("scans"));
+    let above = folder.path().join("above");
+    junction(&above, &elsewhere);
+
+    for dir in [linked.clone(), above.join("scans")] {
+        let store = Store { dir };
+        assert!(store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).is_err());
+    }
+    assert!(files_in(&elsewhere.join("scans")).is_empty());
+    fs::remove_dir(linked).unwrap();
+    fs::remove_dir(above).unwrap();
+}
+
+#[test]
+fn paths_over_260_characters_work() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let mut dir = folder.path().to_path_buf();
+    for _ in 0..6 {
+        dir.push("n".repeat(60));
+    }
+    assert!(dir.as_os_str().len() > 260);
+    let store = Store { dir };
+
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+
+    let (tree, saved) = store.load(VOLUME_ID).map_err(|r| format!("{r:?}")).unwrap();
+    assert_eq!((tree.len(), saved.volume_id), (2, VOLUME_ID));
+}
