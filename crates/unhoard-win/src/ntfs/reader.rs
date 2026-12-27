@@ -40,9 +40,12 @@ use windows_sys::Win32::System::Ioctl::{
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 
-use super::collect::{Batch, Collector, Failures, check};
+use super::collect::{Batch, Collector, Failures};
 use super::journal::Cursor;
-use super::layout::{BlockSource, Geometry, MftLayout, ReadPlan, load_layout, plan_reads_with_gap};
+use super::layout::{
+    BlockSource, Geometry, MftLayout, ReadPlan, Space, check, is_in_use, load_layout,
+    plan_reads_with_gap,
+};
 use super::record::parse_record;
 use crate::volume::{QuietErrors, is_substituted, volume_name};
 
@@ -195,20 +198,7 @@ impl VolumeSource {
                     ScanError::Io(error)
                 }
             })?;
-        let positive = |value: i64| {
-            u64::try_from(value).map_err(|_| {
-                ScanError::Unsupported("the volume states a negative size".to_string())
-            })
-        };
-        let geometry = Geometry {
-            bytes_per_cluster: data.BytesPerCluster,
-            bytes_per_record: data.BytesPerFileRecordSegment,
-            bytes_per_sector: data.BytesPerSector,
-            mft_start_lcn: positive(data.MftStartLcn)?,
-            mft_valid_len: positive(data.MftValidDataLength)?,
-            total_clusters: positive(data.TotalClusters)?,
-        };
-        Ok((data.VolumeSerialNumber as u64, geometry))
+        Ok((data.VolumeSerialNumber as u64, geometry_of(&data)?))
     }
 
     fn described(mut self, volume_id: u64, geometry: &Geometry) -> Self {
@@ -349,6 +339,24 @@ impl VolumeSource {
         }
         Ok(())
     }
+}
+
+/// What a driver says about its volume, if it can be: memory is sized after it.
+fn geometry_of(data: &NTFS_VOLUME_DATA_BUFFER) -> Result<Geometry, ScanError> {
+    let positive = |value: i64| {
+        u64::try_from(value)
+            .map_err(|_| ScanError::Unsupported("the volume states a negative size".to_string()))
+    };
+    let geometry = Geometry {
+        bytes_per_cluster: data.BytesPerCluster,
+        bytes_per_record: data.BytesPerFileRecordSegment,
+        bytes_per_sector: data.BytesPerSector,
+        mft_start_lcn: positive(data.MftStartLcn)?,
+        mft_valid_len: positive(data.MftValidDataLength)?,
+        total_clusters: positive(data.TotalClusters)?,
+    };
+    geometry.check()?;
+    Ok(geometry)
 }
 
 /// The answers to [`VolumeSource::query`]: structures of integers, valid whatever their bytes.
@@ -575,16 +583,17 @@ fn planned(
     pace: Pace,
     progress: &Progress,
 ) -> Result<Planned, ScanError> {
-    let (layout, root) = cancellable(source, progress, || {
+    let planned = cancellable(source, progress, || {
         let layout = load_layout(source, geometry)?;
         let root = root_reference(source, geometry, &layout)?;
-        Ok((layout, root))
+        let plan = plan_reads_with_gap(&layout, geometry, pace.max_gap_len, progress)?;
+        Ok(Planned { layout, root, plan })
     })?;
-    let plan = plan_reads_with_gap(&layout, geometry, pace.max_gap_len);
+    let plan = &planned.plan;
     let split_records = plan.split.len() as u64 * u64::from(geometry.bytes_per_record);
     let chunks: u64 = plan.chunks.iter().map(|c| c.byte_len(geometry)).sum();
     progress.set_bytes_total(chunks + split_records);
-    Ok(Planned { layout, root, plan })
+    Ok(planned)
 }
 
 /// Does what reads from `source` on another thread, so that this one can cancel the reads.
@@ -788,6 +797,7 @@ impl Reading<'_> {
     /// Reads one part of the plan and interprets its records; `None` past the last part.
     fn read_part(&self, part: usize, buffer: &mut AlignedBuffer) -> Result<Option<Batch>, End> {
         let record_len = self.geometry.bytes_per_record as usize;
+        let space = Space::of(self.geometry);
         let mut batch = Batch::default();
         if let Some(chunk) = self.plan.chunks.get(part) {
             let bytes = buffer.get(chunk.byte_len(self.geometry) as usize);
@@ -812,7 +822,7 @@ impl Reading<'_> {
                         batch.lost.push(number);
                     }
                 } else {
-                    batch.add(record, number, in_use);
+                    batch.add(record, number, in_use, space);
                 }
             }
             return Ok(Some(batch));
@@ -835,7 +845,7 @@ impl Reading<'_> {
             rest = after;
         }
         if self.interpret {
-            batch.add(bytes, record.record, true);
+            batch.add(bytes, record.record, true, space);
         }
         Ok(Some(batch))
     }
@@ -900,13 +910,6 @@ impl Stop {
     }
 }
 
-/// A record beyond the bitmap counts as in use.
-fn is_in_use(bitmap: &[u8], number: u64) -> bool {
-    bitmap
-        .get((number / 8) as usize)
-        .is_none_or(|bits| bits >> (number % 8) & 1 != 0)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -942,6 +945,33 @@ mod tests {
         let mut bytes = [0; 4];
         assert_eq!(out_buffer(&mut bytes), bytes.as_mut_ptr().cast());
         assert_eq!(in_buffer(&bytes), bytes.as_ptr().cast());
+    }
+
+    #[test]
+    fn a_volume_that_states_senseless_sizes_is_refused() {
+        let good = NTFS_VOLUME_DATA_BUFFER {
+            TotalClusters: 1 << 20,
+            BytesPerSector: 512,
+            BytesPerCluster: 4096,
+            BytesPerFileRecordSegment: 1024,
+            MftValidDataLength: 1 << 20,
+            MftStartLcn: 786_432,
+            ..Default::default()
+        };
+        let geometry = geometry_of(&good).unwrap();
+        assert_eq!(memory_alignment(&geometry), 4096);
+        let edits: [fn(&mut NTFS_VOLUME_DATA_BUFFER); 4] = [
+            |data| data.BytesPerSector = u32::MAX,
+            |data| data.BytesPerCluster = 0,
+            |data| data.MftStartLcn = data.TotalClusters,
+            |data| data.TotalClusters = -1,
+        ];
+        for (case, edit) in edits.into_iter().enumerate() {
+            let mut data = good;
+            edit(&mut data);
+            let result = geometry_of(&data);
+            assert!(matches!(result, Err(ScanError::Unsupported(_))), "{case}");
+        }
     }
 
     #[test]

@@ -35,6 +35,9 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0800;
+/// Opening the file, or reading it, brings its content back from elsewhere.
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
 /// Program compression (CompactOS and `compact /exe`).
 const TAG_WOF: u32 = 0x8000_0017;
@@ -81,6 +84,9 @@ pub struct ParsedRecord {
     pub links: Vec<OwnedLink>,
     pub logical: u64,
     pub allocated: u64,
+    /// Clusters that the runs in this record have on the volume. The attributes say themselves
+    /// how much is allocated, which can be no more than this in all records of the file.
+    pub mapped: u64,
     /// Unix seconds.
     pub modified: Option<i64>,
     pub flags: Flags,
@@ -141,6 +147,7 @@ fn parse(buf: &mut [u8], number: u64, on_disk: bool) -> Result<Option<ParsedReco
             links: Vec::new(),
             logical: 0,
             allocated: 0,
+            mapped: 0,
             modified: None,
             flags: Flags::default(),
             attribute_list: None,
@@ -189,6 +196,10 @@ fn parse(buf: &mut [u8], number: u64, on_disk: bool) -> Result<Option<ParsedReco
         Some(TAG_WOF) => record.flags = record.flags | Flags::COMPRESSED,
         Some(tag) if is_cloud(tag) => record.flags = record.flags | Flags::CLOUD,
         _ => {}
+    }
+    let recall = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    if parser.file_attributes & recall != 0 {
+        record.flags = record.flags | Flags::CLOUD;
     }
     if parser.file_attributes & FILE_ATTRIBUTE_COMPRESSED != 0 {
         record.flags = record.flags | Flags::COMPRESSED;
@@ -276,6 +287,11 @@ pub(super) struct StreamPart {
     /// Bytes of the whole attribute with its holes, if this part starts it and
     /// they are worth believing.
     pub allocated: Option<u64>,
+    /// How many of the clusters are on the volume.
+    pub mapped: u64,
+    /// Bytes that the whole attribute says it takes, without its holes, if this
+    /// part starts it.
+    pub taken: u64,
 }
 
 /// Which attributes a record holds: a sum over their types, names and first
@@ -337,23 +353,32 @@ pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<(Vec<StreamPart>, 
             start: 0,
             end: 0,
             allocated: Some(0),
+            mapped: 0,
+            taken: 0,
         };
         if attribute[8] != 0 {
             let mut runs = Runs::new(parts.body);
+            let mut mapped = 0;
             for run in &mut runs {
-                run?;
+                let run = run?;
+                if run.lcn.is_some() {
+                    mapped += run.clusters;
+                }
             }
             part.start = u64_at(attribute, 0x10)?;
             part.end = part
                 .start
                 .checked_add(runs.covered.unsigned_abs())
                 .ok_or(RecordError::BadAttribute)?;
-            let believed = part.start == 0 && !is_bad_clusters(owner, kind, parts.name);
-            part.allocated = if believed {
-                Some(size_at(attribute, 0x28)?)
-            } else {
-                None
-            };
+            let bad_clusters = is_bad_clusters(owner, kind, parts.name);
+            part.allocated = None;
+            if !bad_clusters {
+                part.mapped = mapped;
+                if part.start == 0 {
+                    part.allocated = Some(size_at(attribute, 0x28)?);
+                    part.taken = size_taken(attribute)?;
+                }
+            }
         }
         if kind != ATTRIBUTE_LIST {
             sum = sum.wrapping_add(part_hash(part.stream, part.start));
@@ -363,6 +388,14 @@ pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<(Vec<StreamPart>, 
         }
     }
     Ok((found, sum))
+}
+
+/// What an attribute says it takes, from the record where it starts. Compressed
+/// and sparse ones take less than their allocated size: a further field holds
+/// what they do take.
+fn size_taken(attribute: &[u8]) -> Result<u64, RecordError> {
+    let extended = u16_at(attribute, 0x0C)? & (COMPRESSION_MASK | SPARSE) != 0;
+    size_at(attribute, if extended { 0x40 } else { 0x28 })
 }
 
 /// The number of the file that record `number` describes, itself or through
@@ -554,13 +587,19 @@ fn repeats(
 
 /// Walks the run list of a non-resident attribute: it must end inside the
 /// attribute and cover exactly the clusters that its header states. If the sizes
-/// of the attribute are not `trusted`, they are not read.
-fn check_runs(bytes: &[u8], attribute: &[u8], trusted: bool) -> Result<(), RecordError> {
+/// of the attribute are not `trusted`, they are not read. Returns how many of the clusters are on
+/// the volume.
+fn check_runs(bytes: &[u8], attribute: &[u8], trusted: bool) -> Result<u64, RecordError> {
     let first = u64_at(attribute, 0x10)?;
     let last = u64_at(attribute, 0x18)?;
     let mut runs = Runs::new(bytes);
+    let mut mapped = 0;
     for run in &mut runs {
-        run?;
+        let run = run?;
+        if run.lcn.is_some() {
+            // No more than all that is covered, which has been summed up.
+            mapped += run.clusters;
+        }
     }
     let covered = runs.covered.unsigned_abs();
     // In the first part, a last cluster of zero can mean that none is stated.
@@ -574,7 +613,7 @@ fn check_runs(bytes: &[u8], attribute: &[u8], trusted: bool) -> Result<(), Recor
     };
     // The virtual cluster numbers are signed too.
     match first.checked_add(covered) {
-        Some(end) if fits && i64::try_from(end).is_ok() => Ok(()),
+        Some(end) if fits && i64::try_from(end).is_ok() => Ok(mapped),
         _ => Err(RecordError::BadAttribute),
     }
 }
@@ -634,7 +673,7 @@ impl Parser {
             self.has_attribute_list = true;
         }
         if attribute[8] != 0 {
-            return self.non_resident(kind, flags, attribute, parts);
+            return self.non_resident(kind, attribute, parts);
         }
 
         let value = parts.body;
@@ -660,7 +699,6 @@ impl Parser {
     fn non_resident(
         &mut self,
         kind: u32,
-        flags: u16,
         attribute: &[u8],
         parts: Parts<'_>,
     ) -> Result<(), RecordError> {
@@ -669,15 +707,16 @@ impl Parser {
             return Err(RecordError::BadAttribute);
         }
         let bad_clusters = is_bad_clusters(self.owner, kind, parts.name);
-        check_runs(parts.body, attribute, !bad_clusters)?;
-        // A later part of an attribute: the sizes are in the first one.
-        if bad_clusters || u64_at(attribute, 0x10)? != 0 {
+        let mapped = check_runs(parts.body, attribute, !bad_clusters)?;
+        if bad_clusters {
             return Ok(());
         }
-        // Compressed and sparse attributes take less than their allocated size:
-        // a further field holds what they do take.
-        let extended = flags & (COMPRESSION_MASK | SPARSE) != 0;
-        let allocated = size_at(attribute, if extended { 0x40 } else { 0x28 })?;
+        self.record.mapped = self.record.mapped.saturating_add(mapped);
+        // A later part of an attribute: the sizes are in the first one.
+        if u64_at(attribute, 0x10)? != 0 {
+            return Ok(());
+        }
+        let allocated = size_taken(attribute)?;
         let real = size_at(attribute, 0x30)?;
         match kind {
             DATA if parts.name.is_empty() => self.record.logical = real,

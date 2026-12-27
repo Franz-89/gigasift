@@ -868,17 +868,47 @@ fn a_damaged_record_keeps_its_entry_and_is_read_again_next_time() {
         v.put(24, named(root(), "file").resident(DATA, "", &[1; 5]));
         v
     };
-    let mut damaged = with_file();
-    let at = damaged.offset(24 * 1024) as usize;
-    damaged.disk.bytes[at + 0x14] = 0xFF;
+    let damaged = || {
+        let mut v = with_file();
+        let at = v.offset(24 * 1024) as usize;
+        v.disk.bytes[at + 0x14] = 0xFF;
+        v
+    };
     let mut old = with_file().scan();
     let before = everything(&old.tree);
-    let entries = vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
-    refresh(&mut old, damaged, entries).unwrap();
+    let entries = || vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
+    refresh(&mut old, damaged(), entries()).unwrap();
 
     assert_eq!(everything(&old.tree), before);
-    assert_eq!(old.tree.skipped(), 0);
+    assert_eq!(old.tree.skipped(), 1);
     assert_eq!(cursor(&old.meta), (77, 4_096));
+
+    // The same record, not one more.
+    refresh(&mut old, damaged(), entries()).unwrap();
+    assert_eq!(old.tree.skipped(), 1);
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+}
+
+#[test]
+fn a_size_that_cannot_be_true_keeps_the_entry() {
+    let with = |data: NonResident| {
+        let mut v = volume();
+        v.put(24, named(root(), "file").non_resident(DATA, "", data));
+        v
+    };
+    let mut old = with(NonResident::plain(2, 5_000)).scan();
+    let before = everything(&old.tree);
+    let inflated = NonResident {
+        allocated: 1 << 40,
+        ..NonResident::plain(2, 5_000)
+    };
+    let too_large = NonResident::plain(TOTAL_CLUSTERS + 1, 5_000);
+    for data in [inflated, too_large] {
+        refresh(&mut old, with(data), grew(24)).unwrap();
+        assert_eq!(everything(&old.tree), before);
+        assert_eq!(old.tree.skipped(), 1);
+        assert_eq!(cursor(&old.meta), (77, 4_096));
+    }
 }
 
 #[test]
@@ -935,6 +965,29 @@ fn what_a_scan_could_not_place_is_looked_at_again() {
     refresh(&mut old, after(), entries).unwrap();
 
     assert!(old.tree.orphans().is_none());
+    assert_eq!(everything(&old.tree), everything(&after().scan().tree));
+}
+
+#[test]
+fn a_file_made_while_the_volume_is_scanned_comes_with_the_next_refresh() {
+    let before = || {
+        let mut v = volume();
+        v.put(168, named(root(), "neighbour"));
+        v.put(172, named(root(), "other neighbour"));
+        v
+    };
+    let after = || {
+        let mut v = before();
+        v.put(170, named(root(), "made").resident(DATA, "", &[1; 5]));
+        v
+    };
+    // The bitmap was read before the file was there, its record after that.
+    let mut during = before();
+    during.write(170, &named(root(), "made").build());
+    let mut old = during.scan();
+    assert!(!everything(&old.tree).contains_key("made"));
+    let entries = vec![entry(2, 5_000, reference(170, 1), root(), CREATED, "made")];
+    refresh(&mut old, after(), entries).unwrap();
     assert_eq!(everything(&old.tree), everything(&after().scan().tree));
 }
 
@@ -1092,6 +1145,68 @@ fn large_open_file_is_updated_without_a_journal_entry() {
     assert_eq!(*read, largest);
 }
 
+/// [`told`] with 400 files and these further ones, of no size, each with the id of its parent.
+fn told_with(entries: impl Iterator<Item = (u64, u64, Flags)>) -> (Tree, SnapshotMeta, Told) {
+    let (_, meta, mut source) = told(400);
+    let mut builder = TreeBuilder::new(TOLD_ROOT, b"T:\\");
+    for (file_id, parent_id, flags) in entries {
+        let mut record = told_record(file_id, 0);
+        record.links[0].parent_id = parent_id;
+        record.flags = flags;
+        source.records.insert(file_id, Some(record));
+    }
+    for record in source.records.values().flatten() {
+        if record.file_id != TOLD_ROOT {
+            record.with_record(|record: &Record<'_>| builder.add(record));
+        }
+    }
+    (builder.finish(), meta, source)
+}
+
+#[test]
+fn what_is_in_a_folder_without_a_place_is_not_read_every_time() {
+    const EXTEND: u64 = 11;
+    const LOST: u64 = 9_999;
+    let folder = [
+        (EXTEND, TOLD_ROOT, Flags::DIRECTORY),
+        (3_000, EXTEND, Flags::DIRECTORY),
+        (3_001, 3_000, Flags::default()),
+        (2_000, LOST, Flags::DIRECTORY),
+        (2_001, 2_000, Flags::DIRECTORY),
+    ];
+    let files = (2_002..2_050).map(|id| (id, 2_000 + id % 2, Flags::default()));
+    let (mut tree, mut meta, mut source) = told_with(folder.into_iter().chain(files));
+    source.records.insert(LOST, None);
+    assert_eq!(tree.children(tree.orphans().unwrap()).count(), 1);
+    let result = refresh_tree(&source, &mut tree, &mut meta).unwrap();
+
+    assert_eq!(result, Refresh::Updated { changed: 0 });
+    let lost = tree.orphans().unwrap();
+    assert_eq!((tree.len(), tree.totals(lost).files), (455, 48));
+    let read = source.read.lock().unwrap();
+    let largest = 1_144..1_400;
+    let others = [TOLD_ROOT, EXTEND, 3_000, 3_001, 2_000, LOST];
+    let expected: BTreeSet<u64> = largest.chain(others).collect();
+    assert_eq!(*read, expected);
+}
+
+#[test]
+fn too_many_files_without_a_place_need_a_full_scan() {
+    // The largest files and a tenth of all are read in any case.
+    for (lost, enough) in [(150, true), (400, false)] {
+        let files = (0..lost).map(|n| (2_000 + n, 9_999, Flags::default()));
+        let (mut tree, mut meta, mut source) = told_with(files);
+        source.records.insert(9_999, None);
+        let result = refresh_tree(&source, &mut tree, &mut meta).unwrap();
+        let expected = match enough {
+            true => Refresh::Updated { changed: 0 },
+            false => Refresh::FullScanNeeded(FullScanReason::TooManyChanges),
+        };
+        assert_eq!(result, expected, "{lost}");
+        assert_eq!(source.read.lock().unwrap().is_empty(), !enough, "{lost}");
+    }
+}
+
 #[test]
 fn failed_refresh_leaves_cursor_unchanged() {
     let (mut tree, mut meta, mut source) = told(50);
@@ -1162,7 +1277,7 @@ fn a_file_whose_parts_do_not_fit_keeps_its_entry_and_is_read_again_next_time() {
 
         assert_eq!(result, Refresh::Updated { changed: 1 }, "{case}");
         assert_eq!(everything(&old.tree), before, "{case}");
-        assert_eq!(old.tree.skipped(), 0, "{case}");
+        assert_eq!(old.tree.skipped(), 1, "{case}");
         // The journal is read from the same place again.
         assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
 
@@ -1206,6 +1321,7 @@ fn a_new_file_whose_parts_do_not_fit_is_added_by_its_base_alone() {
         refresh(&mut old, now(), named_entry()).unwrap();
 
         assert_eq!(everything(&old.tree), everything(&expected.tree), "{case}");
+        assert_eq!(old.tree.skipped(), 1, "{case}");
         assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
     }
 }
@@ -1320,8 +1436,10 @@ fn a_stray_extension_stays_apart() {
     };
     let mut old = now().scan();
     assert!(old.tree.orphans().is_some());
+    assert_eq!(old.unreadable, 1);
     refresh(&mut old, now(), Vec::new()).unwrap();
     assert_eq!(everything(&old.tree), everything(&now().scan().tree));
+    assert_eq!(old.tree.skipped(), 1);
 }
 
 #[test]
@@ -1340,7 +1458,7 @@ fn a_record_on_a_damaged_place_keeps_its_entry_and_a_new_one_is_not_added() {
         refresh(&mut old, now, entries()).unwrap();
 
         assert_eq!(everything(&old.tree), before, "{case}");
-        assert_eq!(old.tree.skipped(), 0, "{case}");
+        assert_eq!(old.tree.skipped(), 1, "{case}");
         assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
     }
 }
@@ -2190,6 +2308,68 @@ fn lists_full_of_senseless_numbers_need_a_full_scan() {
     let reason = FullScanReason::TooManyChanges;
     assert_eq!(result, Refresh::FullScanNeeded(reason));
     assert!(reads.len() < 90_000, "{} of 120,000 read", reads.len());
+}
+
+#[test]
+fn a_reference_that_does_not_belong_is_charged_once_for_each_look() {
+    // Record 170 is another file. In the first round it is one record read for nothing. In each
+    // of the other two it is read again, and so is record 24.
+    for (enough, again) in [(true, 5), (false, 4)] {
+        let mut now = volume();
+        now.put(24, in_parts(24, "file", &[("a", 170)]));
+        now.put(170, named(root(), "other"));
+        now.disk.entries = grew(24);
+        let (result, ..) = refresh_counting_reads(now, again);
+        let expected = match enough {
+            true => Refresh::Updated { changed: 1 },
+            false => Refresh::FullScanNeeded(FullScanReason::TooManyChanges),
+        };
+        assert_eq!(result, expected, "{again}");
+    }
+}
+
+#[test]
+fn attribute_lists_with_too_many_entries_need_a_full_scan() {
+    // One file has its list in its record, with three entries for itself and one for each of two
+    // extensions. The other has a list elsewhere, which counts by its length.
+    let len = 3_200;
+    let needed = 3 + 1 + len / 0x1A;
+    for (limit, enough) in [(needed, true), (needed - 1, false)] {
+        let mut now = volume();
+        now.put(24, in_parts(24, "file", &[("a", 100), ("b", 101)]));
+        now.put(100, part(reference(24, 1), "a", 2));
+        now.put(101, part(reference(24, 1), "b", 3));
+        let own = reference(25, 1);
+        let mut last = list_entry(FILE_NAME, 0, own);
+        last.resize(len - 0x20, 0);
+        put16(&mut last, 4, len as u16 - 0x20);
+        let list = [list_entry(STANDARD_INFORMATION, 0, own), last].concat();
+        let at = (3_000 * CLUSTER) as usize;
+        now.disk.bytes[at..at + list.len()].copy_from_slice(&list);
+        let attribute = NonResident {
+            allocated: CLUSTER,
+            real: len as u64,
+            runs: encode_runs(&[(Some(3_000), 1)]),
+            ..NonResident::default()
+        };
+        let other = named(root(), "other").non_resident(ATTRIBUTE_LIST, "", attribute);
+        now.put(25, other);
+        now.disk.entries = [24, 25].into_iter().flat_map(grew).collect();
+        now.disk.journal = Some(Cursor {
+            journal_id: 77,
+            next_usn: 10_000,
+        });
+        let mut old = volume().scan();
+        let scanner = now.scanner(None).0.with_list_limit(limit);
+        // Without a second look, which would count again.
+        let scanner = scanner.with_refresh_limits(NO_PAUSES, 0);
+        let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+        let expected = match enough {
+            true => Refresh::Updated { changed: 2 },
+            false => Refresh::FullScanNeeded(FullScanReason::TooManyChanges),
+        };
+        assert_eq!(result.unwrap(), expected, "{limit}");
+    }
 }
 
 #[test]

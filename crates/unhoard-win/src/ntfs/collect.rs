@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -24,8 +25,12 @@ use windows_sys::Win32::Foundation::{
     ERROR_WRONG_DISK,
 };
 
-use super::assembly::{List, Packed, Piece, RECORD_NUMBER_MASK, assemble, names, starts};
-use super::layout::{BlockSource, Geometry, MftLayout, Records, read_attribute_list};
+use super::assembly::{
+    List, Packed, Piece, RECORD_NUMBER_MASK, StreamClusters, assemble, names, starts,
+};
+use super::layout::{
+    BlockSource, Geometry, MftLayout, OutsideList, Records, Space, check, is_in_use,
+};
 use super::record::{Held, ParsedRecord, RecordError, Run, listed_records};
 
 /// Records below this number belong to the file system, some of them reserved and empty.
@@ -38,6 +43,12 @@ const MAX_FAILED_READS: usize = 512;
 /// Records read again at most. In use, a volume has a few that need it. With so many it is
 /// damaged, and reading one by one would take a disk that seeks more than minutes.
 const MAX_RECORDS_READ_AGAIN: u32 = 20_000;
+/// What a scan may read of attribute lists outside of their records in any case. Small tables
+/// need more than their lists take, as those of files that change are read at each attempt.
+const SOME_LISTS: Lists = Lists {
+    bytes: 256 * 1024 * 1024,
+    reads: 10_000,
+};
 /// How long to wait before each attempt to read a file again: Windows can take a moment to write
 /// down all the records it has changed.
 const ATTEMPTS: [Duration; 3] = [
@@ -103,13 +114,17 @@ pub(super) struct Batch {
 
 impl Batch {
     /// Interprets record `number`, which `in_use` says the bitmap has as such.
-    pub fn add(&mut self, bytes: &mut [u8], number: u64, in_use: bool) {
-        match look_at(bytes, number) {
+    pub fn add(&mut self, bytes: &mut [u8], number: u64, in_use: bool, space: Space) {
+        // Which of the others are read depends on the disk, so none of them counts. A file made
+        // since the bitmap was read is in the change journal.
+        if !in_use {
+            return;
+        }
+        match slot(Piece::parse(bytes, number), bytes, space) {
             Slot::Record(piece) if piece.is_whole() => self.whole.push(piece.record),
             Slot::Record(piece) => self.pieces.push(piece),
-            // Reads go through records that are not in use, which may hold anything.
-            Slot::Damaged if in_use => self.suspicious.push(number),
-            Slot::Damaged | Slot::Free => {}
+            Slot::Damaged => self.suspicious.push(number),
+            Slot::Free => {}
         }
     }
 
@@ -130,19 +145,15 @@ pub(super) enum Slot {
     Record(Piece),
 }
 
-fn look_at(bytes: &mut [u8], number: u64) -> Slot {
-    let parsed = Piece::parse(bytes, number);
-    slot(parsed, bytes)
-}
-
 /// Looks at a record again. `parse` is [`Piece::parse`] or [`Piece::parse_restored`].
 pub(super) fn look_closely(
     bytes: &mut [u8],
     number: u64,
+    space: Space,
     parse: impl FnOnce(&mut [u8], u64) -> Result<Option<Piece>, RecordError>,
 ) -> Slot {
     let parsed = parse(bytes, number);
-    match slot(parsed, bytes) {
+    match slot(parsed, bytes, space) {
         // Of a whole file too: a stray record may claim one of its streams.
         Slot::Record(piece) if piece.is_whole() => {
             Piece::with_parts(piece.record, bytes, number).map_or(Slot::Damaged, Slot::Record)
@@ -151,8 +162,14 @@ pub(super) fn look_closely(
     }
 }
 
-fn slot(parsed: Result<Option<Piece>, RecordError>, bytes: &[u8]) -> Slot {
+fn slot(parsed: Result<Option<Piece>, RecordError>, bytes: &[u8], space: Space) -> Slot {
     match parsed {
+        // The clusters of a file in several records are only known with all of them.
+        Ok(Some(piece))
+            if piece.is_whole() && !space.fits(piece.record.mapped, piece.record.allocated) =>
+        {
+            Slot::Damaged
+        }
         Ok(Some(piece)) => Slot::Record(piece),
         // All zeros: nothing was ever written here.
         Ok(None) if !bytes.starts_with(b"FILE") => Slot::Damaged,
@@ -195,26 +212,57 @@ impl Settled for Vec<OwnedRecord> {
 }
 
 /// Settles records with the rules of a full scan. What would be read again there is looked up
-/// in `records`.
+/// in `records`. Returns with the files the number of those that could not be made sense of.
 pub(super) fn settle(
     batch: Batch,
     records: impl Reread,
-    bytes_per_cluster: u64,
-) -> Result<Vec<OwnedRecord>, ScanError> {
+    space: Space,
+) -> Result<(Vec<OwnedRecord>, u64), ScanError> {
     let mut collector = Collector::new(Vec::new());
     collector.add(batch);
     let progress = Progress::default();
-    collector.settle(&mut Again::known(records, bytes_per_cluster, &progress))?;
-    Ok(collector.files)
+    collector.settle(&mut Again::known(records, space, &progress))?;
+    Ok((collector.files, collector.unreadable))
+}
+
+/// The lowest of the numbers added, as many as are read again at most. The others are only
+/// counted. Which ones they are does not depend on the order in which they come.
+#[derive(Default)]
+struct Lowest {
+    /// Up to twice as many until they are trimmed.
+    numbers: Vec<u64>,
+    left_out: u64,
+}
+
+impl Lowest {
+    const MOST: usize = MAX_RECORDS_READ_AGAIN as usize;
+
+    fn add(&mut self, number: u64) {
+        self.numbers.push(number);
+        if self.numbers.len() == 2 * Self::MOST {
+            self.trim();
+        }
+    }
+
+    /// Leaves the numbers in order.
+    fn trim(&mut self) {
+        self.numbers.sort_unstable();
+        self.left_out += self.numbers.len().saturating_sub(Self::MOST) as u64;
+        self.numbers.truncate(Self::MOST);
+    }
+
+    fn count(&self) -> u64 {
+        self.numbers.len() as u64 + self.left_out
+    }
 }
 
 pub(super) struct Collector<T = TreeBuilder> {
     files: T,
     /// What belongs to files of several records.
     pieces: Vec<Packed>,
-    suspicious: Vec<u64>,
+    suspicious: Lowest,
     /// Records that could not be read or made sense of. Those found again later stay in it.
-    lost: Vec<u64>,
+    lost: Lowest,
     found_again: HashSet<u64>,
     /// What else could not be made sense of.
     unreadable: u64,
@@ -236,9 +284,11 @@ impl Collector {
                 source,
                 geometry,
                 records: layout.records(geometry)?,
+                in_use: &layout.in_use,
                 failures,
+                lists: Lists::for_table(geometry),
             },
-            bytes_per_cluster: u64::from(geometry.bytes_per_cluster),
+            space: Space::of(geometry),
             progress,
             left: MAX_RECORDS_READ_AGAIN,
             attempts: ATTEMPTS,
@@ -249,7 +299,7 @@ impl Collector {
         self.settle(&mut again)?;
         let progress = again.progress;
         let tree = self.files.try_finish(|| check(progress))?;
-        let lost = (self.lost.len() - self.found_again.len()) as u64;
+        let lost = self.lost.count() - self.found_again.len() as u64;
         let unreadable = self.unreadable + lost;
         let unreadable = unreadable.saturating_add(tree.skipped());
         Ok((tree, unreadable))
@@ -261,16 +311,19 @@ impl<T: Settled> Collector<T> {
         Self {
             files,
             pieces: Vec::new(),
-            suspicious: Vec::new(),
-            lost: Vec::new(),
+            suspicious: Lowest::default(),
+            lost: Lowest::default(),
             found_again: HashSet::new(),
             unreadable: 0,
         }
     }
 
     pub fn add(&mut self, batch: Batch) {
-        self.lost.extend(batch.lost);
-        self.suspicious.extend(batch.suspicious);
+        batch.lost.iter().for_each(|&n| self.lost.add(n));
+        batch
+            .suspicious
+            .iter()
+            .for_each(|&n| self.suspicious.add(n));
         for record in &batch.whole {
             self.place(record);
         }
@@ -282,16 +335,17 @@ impl<T: Settled> Collector<T> {
     /// order in which they have come.
     fn settle<R: Reread>(&mut self, again: &mut Again<'_, R>) -> Result<(), ScanError> {
         let mut suspicious = mem::take(&mut self.suspicious);
-        suspicious.sort_unstable();
-        for number in suspicious {
+        suspicious.trim();
+        self.unreadable += suspicious.left_out;
+        for number in suspicious.numbers {
             match again.look(number)? {
                 Slot::Free => {}
-                Slot::Damaged => self.lost.push(number),
+                Slot::Damaged => self.lost.add(number),
                 Slot::Record(piece) if piece.is_whole() => self.place(&piece.record),
                 Slot::Record(piece) => self.pieces.push(Packed::new(&piece)),
             }
         }
-        self.lost.sort_unstable();
+        self.lost.trim();
 
         let mut pieces = mem::take(&mut self.pieces);
         let number = |id: u64| id & RECORD_NUMBER_MASK;
@@ -306,7 +360,7 @@ impl<T: Settled> Collector<T> {
     /// others are.
     fn put_together<R: Reread>(
         &mut self,
-        again: &Again<'_, R>,
+        again: &mut Again<'_, R>,
         pieces: &[Packed],
         strays: &mut Strays,
     ) -> Result<Vec<Range<usize>>, ScanError> {
@@ -374,7 +428,7 @@ impl<T: Settled> Collector<T> {
             }
         }
         let streams = (!others.is_empty()).then(|| starts(extensions.iter().chain([&base])));
-        let Some(file) = assemble(base, extensions, listed, again.bytes_per_cluster) else {
+        let Some(file) = assemble(base, extensions, listed, again.space) else {
             return false;
         };
         self.place(&file);
@@ -421,7 +475,11 @@ impl<T: Settled> Collector<T> {
         }
         for group in doubtful {
             check(again.progress)?;
-            if let Some(base) = base_of(&pieces[group]) {
+            let group = &pieces[group];
+            if let Some(mut base) = base_of(group) {
+                let clusters = StreamClusters::of(group.iter().filter_map(Packed::unpack));
+                let taken = base.taken(&clusters, again.space);
+                base.record.allocated = taken.min(again.space.bytes(u64::MAX));
                 if base.record.links.is_empty() {
                     self.place_apart(base.record);
                 } else {
@@ -454,7 +512,7 @@ impl<T: Settled> Collector<T> {
             let mut is_in_tree = in_tree.contains(&base_id);
             // The streams that the file is known to have.
             let mut streams = strays.streams.remove(&base_id);
-            let mut listed = Vec::new();
+            let mut listed = Arc::default();
             if let Now::Whole(now) = again.file(base_id)? {
                 if !is_in_tree {
                     self.place_again(&now);
@@ -466,6 +524,10 @@ impl<T: Settled> Collector<T> {
             // Of a file in the tree nothing may be counted twice, so in doubt it is left out.
             let unknown = is_in_tree && streams.is_none();
             let mut taken = streams.unwrap_or_default();
+            // One can say the size of a stream that goes on in the others.
+            let all = group.iter().filter_map(|&at| pieces[at].unpack());
+            let clusters = StreamClusters::of(all);
+            let mut most = again.space.bytes(u64::MAX);
             for &index in group {
                 // The file has grown since it was read, or has only now been read.
                 if names(&listed, pieces[index].file_id) {
@@ -473,10 +535,12 @@ impl<T: Settled> Collector<T> {
                 }
                 if let Some(mut stray) = self.still_there(again, &pieces[index])? {
                     let own = starts([&stray]);
+                    stray.record.allocated = stray.taken(&clusters, again.space).min(most);
                     if unknown || !taken.is_disjoint(&own) {
                         stray.record.allocated = 0;
                         stray.record.logical = 0;
                     }
+                    most -= stray.record.allocated;
                     taken.extend(own);
                     stray.record.flags = Flags(stray.record.flags.0 & !Flags::DIRECTORY.0);
                     self.place_apart(stray.record);
@@ -510,7 +574,7 @@ impl<T: Settled> Collector<T> {
         let listed = now.listed.iter().map(|held| held.reference);
         for id in listed.chain([now.file.file_id]) {
             let number = id & RECORD_NUMBER_MASK;
-            if self.lost.binary_search(&number).is_ok() {
+            if self.lost.numbers.binary_search(&number).is_ok() {
                 self.found_again.insert(number);
             }
         }
@@ -575,7 +639,7 @@ pub(super) enum Now {
 pub(super) struct Whole {
     file: ParsedRecord,
     /// What its attribute list says, if it has one.
-    listed: Vec<Held>,
+    listed: Arc<[Held]>,
     /// The streams that start in its records.
     streams: HashSet<u64>,
 }
@@ -584,9 +648,14 @@ pub(super) struct Whole {
 pub(super) trait Reread {
     fn record(&mut self, number: u64) -> Result<Slot, ScanError>;
 
+    /// Whether the base record of a file can be there at all.
+    fn may_be_base(&self, _number: u64) -> bool {
+        true
+    }
+
     /// What an attribute list says that is `len` bytes in these clusters. `None` if that cannot
     /// be told.
-    fn list(&self, runs: &[Run], len: u64) -> Result<Option<Vec<Held>>, ScanError>;
+    fn list(&mut self, runs: &[Run], len: u64) -> Result<Option<Arc<[Held]>>, ScanError>;
 }
 
 /// The table of files as it is on the disk now.
@@ -594,13 +663,22 @@ struct OnDisk<'a> {
     source: &'a dyn BlockSource,
     geometry: &'a Geometry,
     records: Records<'a>,
+    /// The bitmap of the table, as it was when the scan began.
+    in_use: &'a [u8],
     failures: &'a Failures,
+    /// Files whose list is too much for what is left of these count as damaged.
+    lists: Lists,
 }
 
 impl Reread for OnDisk<'_> {
     fn record(&mut self, number: u64) -> Result<Slot, ScanError> {
         match self.records.read(self.source, number) {
-            Ok(Some(mut bytes)) => Ok(look_closely(&mut bytes, number, Piece::parse)),
+            Ok(Some(mut bytes)) => Ok(look_closely(
+                &mut bytes,
+                number,
+                Space::of(self.geometry),
+                Piece::parse,
+            )),
             Ok(None) => Ok(Slot::Damaged),
             Err(ScanError::Io(error)) => {
                 self.failures.note(error).map_err(ScanError::Io)?;
@@ -610,21 +688,34 @@ impl Reread for OnDisk<'_> {
         }
     }
 
-    fn list(&self, runs: &[Run], len: u64) -> Result<Option<Vec<Held>>, ScanError> {
-        read_list(self.source, self.geometry, self.failures, runs, len)
+    /// Which files there are must not depend on what leads to them. The extensions of a file can
+    /// be newer than the bitmap: one that grows gets more.
+    fn may_be_base(&self, number: u64) -> bool {
+        is_in_use(self.in_use, number)
+    }
+
+    fn list(&mut self, runs: &[Run], len: u64) -> Result<Option<Arc<[Held]>>, ScanError> {
+        let (source, geometry) = (self.source, self.geometry);
+        read_list(source, geometry, self.failures, runs, len, &mut self.lists)
     }
 }
 
-/// [`Reread::list`] from the disk.
+/// [`Reread::list`] from the disk, if `lists` has enough left for it.
 pub(super) fn read_list(
     source: &dyn BlockSource,
     geometry: &Geometry,
     failures: &Failures,
     runs: &[Run],
     len: u64,
-) -> Result<Option<Vec<Held>>, ScanError> {
-    match read_attribute_list(source, geometry, runs.to_vec(), len) {
-        Ok(list) => Ok(listed_records(&list).ok()),
+    lists: &mut Lists,
+) -> Result<Option<Arc<[Held]>>, ScanError> {
+    let read = OutsideList::new(geometry, runs, len).and_then(|list| {
+        let (bytes, reads) = list.cost(geometry);
+        let enough = lists.take(bytes, reads);
+        enough.then(|| list.read(source, geometry)).transpose()
+    });
+    match read {
+        Ok(list) => Ok(list.and_then(|list| Some(listed_records(&list).ok()?.into()))),
         Err(ScanError::Io(error)) => {
             failures.note(error).map_err(ScanError::Io)?;
             Ok(None)
@@ -634,10 +725,54 @@ pub(super) fn read_list(
     }
 }
 
+/// What may still be read of attribute lists outside of their records.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Lists {
+    bytes: u64,
+    reads: u64,
+}
+
+impl Lists {
+    pub const NO_LIMIT: Self = Self {
+        bytes: u64::MAX,
+        reads: u64::MAX,
+    };
+
+    /// More than the lists of a healthy table can take, however its files are spread. But many
+    /// records can point to the same clusters, and each claim the longest list there can be.
+    ///
+    /// An entry is at most a third larger than the attribute that it stands for, so all lists
+    /// together are shorter than twice the table. Each file can have one, which is read up to
+    /// the end of a sector, and at worst every cluster of it is in another place.
+    fn for_table(geometry: &Geometry) -> Self {
+        let record_len = u64::from(geometry.bytes_per_record);
+        let records = geometry.mft_valid_len / record_len;
+        let sector = u64::from(geometry.bytes_per_sector);
+        let clusters = record_len.div_ceil(u64::from(geometry.bytes_per_cluster));
+        let bytes = records.saturating_mul(2 * record_len + sector);
+        let reads = records.saturating_mul(2 * clusters);
+        Self {
+            bytes: bytes.max(SOME_LISTS.bytes),
+            reads: reads.max(SOME_LISTS.reads),
+        }
+    }
+
+    /// Whether there is enough left for a list, which is then taken off.
+    fn take(&mut self, bytes: u64, reads: u64) -> bool {
+        let bytes = self.bytes.checked_sub(bytes);
+        let reads = self.reads.checked_sub(reads);
+        let (Some(bytes), Some(reads)) = (bytes, reads) else {
+            return false;
+        };
+        *self = Self { bytes, reads };
+        true
+    }
+}
+
 /// Looks at single records again, after everything has been read.
 pub(super) struct Again<'a, R> {
     records: R,
-    bytes_per_cluster: u64,
+    space: Space,
     progress: &'a Progress,
     /// How many more records may be read.
     left: u32,
@@ -646,10 +781,10 @@ pub(super) struct Again<'a, R> {
 
 impl<'a, R: Reread> Again<'a, R> {
     /// For records that are at hand, and will not change by waiting.
-    pub fn known(records: R, bytes_per_cluster: u64, progress: &'a Progress) -> Self {
+    pub fn known(records: R, space: Space, progress: &'a Progress) -> Self {
         Self {
             records,
-            bytes_per_cluster,
+            space,
             progress,
             left: u32::MAX,
             attempts: [Duration::ZERO; 3],
@@ -668,7 +803,11 @@ impl<'a, R: Reread> Again<'a, R> {
 
     /// Reads a file with all the records its attribute list names.
     pub fn file(&mut self, base_id: u64) -> Result<Now, ScanError> {
-        let base = match self.look(base_id & RECORD_NUMBER_MASK)? {
+        let number = base_id & RECORD_NUMBER_MASK;
+        if !self.records.may_be_base(number) {
+            return Ok(Now::Gone);
+        }
+        let base = match self.look(number)? {
             Slot::Free => return Ok(Now::Gone),
             Slot::Damaged => return Ok(Now::Broken),
             // The place now belongs to another file, made after this scan has begun.
@@ -679,46 +818,34 @@ impl<'a, R: Reread> Again<'a, R> {
         let Some(listed) = self.listed(&base)? else {
             return Ok(Now::Broken);
         };
-        let mut extensions = Vec::with_capacity(listed.len());
-        for held in &listed {
-            let number = held.reference & RECORD_NUMBER_MASK;
-            if number == base_id & RECORD_NUMBER_MASK {
-                continue;
-            }
-            match self.look(number)? {
-                Slot::Record(piece) => extensions.push(piece),
-                Slot::Free | Slot::Damaged => return Ok(Now::Broken),
+        let mut extensions = Vec::new();
+        for &held in listed.iter().filter(|held| held.reference != base_id) {
+            match self.look(held.reference & RECORD_NUMBER_MASK)? {
+                // Before it is kept: a list can name one record under any number of ids.
+                Slot::Record(piece) if piece.is_held(held, base_id) => extensions.push(piece),
+                _ => return Ok(Now::Broken),
             }
         }
         let streams = starts(extensions.iter().chain([&base]));
-        Ok(
-            match assemble(base, extensions, &listed, self.bytes_per_cluster) {
-                Some(file) => Now::Whole(Whole {
-                    file,
-                    listed,
-                    streams,
-                }),
-                None => Now::Broken,
-            },
-        )
+        Ok(match assemble(base, extensions, &listed, self.space) {
+            Some(file) => Now::Whole(Whole {
+                file,
+                listed,
+                streams,
+            }),
+            None => Now::Broken,
+        })
     }
 
     /// What the attribute list of a base record says, wherever it is stored. `None` if that
     /// cannot be told.
-    fn listed(&self, base: &Piece) -> Result<Option<Vec<Held>>, ScanError> {
+    fn listed(&mut self, base: &Piece) -> Result<Option<Arc<[Held]>>, ScanError> {
         match &base.list {
-            None => Ok(Some(Vec::new())),
-            Some(List::Here(listed)) => Ok(Some(listed.clone())),
+            None => Ok(Some(Arc::default())),
+            Some(List::Here(listed)) => Ok(Some(Arc::clone(listed))),
             Some(List::Elsewhere { runs, len }) => self.records.list(runs, *len),
         }
     }
-}
-
-pub(super) fn check(progress: &Progress) -> Result<(), ScanError> {
-    if progress.is_cancelled() {
-        return Err(ScanError::Cancelled);
-    }
-    Ok(())
 }
 
 fn pause_for(mut pause: Duration, progress: &Progress) -> Result<(), ScanError> {
@@ -924,6 +1051,16 @@ mod tests {
 
     /// Hands over one record at a time in the order of `numbers`.
     fn collect(disk: &Disk, lost: &[u64], numbers: &[u64], left: u32) -> (Entries, u64) {
+        collect_within(disk, lost, numbers, left, SOME_LISTS)
+    }
+
+    fn collect_within(
+        disk: &Disk,
+        lost: &[u64],
+        numbers: &[u64],
+        left: u32,
+        lists: Lists,
+    ) -> (Entries, u64) {
         let geometry = Geometry {
             bytes_per_cluster: CLUSTER as u32,
             bytes_per_record: 1024,
@@ -950,7 +1087,7 @@ mod tests {
                 if number != NEW {
                     disk.read_at(at, &mut bytes).unwrap();
                 }
-                batch.add(&mut bytes, number, true);
+                batch.add(&mut bytes, number, true, Space::of(&geometry));
             }
             collector.add(batch);
         }
@@ -959,9 +1096,11 @@ mod tests {
                 source: disk,
                 geometry: &geometry,
                 records: layout.records(&geometry).unwrap(),
+                in_use: &layout.in_use,
                 failures: &Failures::default(),
+                lists,
             },
-            bytes_per_cluster: CLUSTER,
+            space: Space::of(&geometry),
             progress: &Progress::default(),
             left,
             attempts: [Duration::ZERO; 3],
@@ -1046,6 +1185,202 @@ mod tests {
         assert_eq!(clusters, BTreeMap::from(expected));
         // The seven strays and the broken file. What was read in the end is not among them.
         assert_eq!(unreadable, 8);
+    }
+
+    #[test]
+    fn a_list_that_may_not_be_read_costs_only_its_file() {
+        let (disk, lost) = troubled();
+        let numbers: Vec<u64> = (24..200)
+            .filter(|&n| disk.0[(TABLE * CLUSTER + n * 1024) as usize] != 0)
+            .collect();
+        let whole = collect(&disk, &lost, &numbers, 1000);
+        // Four entries, and the rest of their sector.
+        let len = 512;
+        let enough = Lists {
+            bytes: len,
+            reads: 1,
+        };
+        let found = collect_within(&disk, &lost, &numbers, 1000, enough);
+        assert_eq!(found, whole);
+
+        for lists in [
+            Lists { reads: 0, ..enough },
+            Lists {
+                bytes: len - 1,
+                ..enough
+            },
+        ] {
+            let (mut entries, unreadable) = collect_within(&disk, &lost, &numbers, 1000, lists);
+            // Only the cluster of the list itself is in the record of the file. Nothing says now
+            // that record 83 is a stray.
+            assert_eq!(entries["T:/outside"].2, CLUSTER);
+            assert_eq!(unreadable, whole.1);
+            let mut others = whole.0.clone();
+            for entries in [&mut entries, &mut others] {
+                for path in [
+                    "T:",
+                    "T:/<orphans>",
+                    "T:/outside",
+                    "T:/<orphans>/<record 83>",
+                ] {
+                    entries.remove(path);
+                }
+            }
+            assert_eq!(entries, others);
+        }
+    }
+
+    /// Records at hand, and how often one has been asked for.
+    struct Known {
+        slots: HashMap<u64, Slot>,
+        asked: usize,
+    }
+
+    impl Reread for &mut Known {
+        fn record(&mut self, number: u64) -> Result<Slot, ScanError> {
+            self.asked += 1;
+            Ok(self.slots.get(&number).cloned().unwrap_or(Slot::Damaged))
+        }
+
+        fn list(&mut self, _runs: &[Run], _len: u64) -> Result<Option<Arc<[Held]>>, ScanError> {
+            Ok(None)
+        }
+    }
+
+    fn table(records: u64, record_len: u32, sector: u32, cluster: u32) -> Geometry {
+        Geometry {
+            bytes_per_cluster: cluster,
+            bytes_per_record: record_len,
+            bytes_per_sector: sector,
+            mft_start_lcn: TABLE,
+            mft_valid_len: records * u64::from(record_len),
+            total_clusters: 1 << 32,
+        }
+    }
+
+    #[test]
+    fn the_lists_of_a_healthy_table_are_all_read() {
+        // Forty thousand lists of 8 KiB, whose 256 entries stand for 24 bytes each at least, and
+        // lists in two pieces.
+        for (files, bytes, reads, records) in [(40_000, 8192, 1, 7), (50_001, 8192, 2, 7)] {
+            let mut lists = Lists::for_table(&table(files * records, 1024, 512, 4096));
+            assert!((0..files).all(|_| lists.take(bytes, reads)), "{files}");
+        }
+
+        // Tables full of the smallest attributes there are, in files of few records and of many,
+        // with every cluster of a list in another place.
+        for (record_len, sector, cluster) in [
+            (1024, 512, 512),
+            (1024, 512, 4096),
+            (1024, 4096, 4096),
+            (4096, 512, 512),
+            (4096, 4096, 4096),
+            (4096, 4096, 65_536),
+        ] {
+            for records in [2, 3, 7, 100] {
+                let files = 1_000_000 / records;
+                let geometry = table(files * records, record_len, sector, cluster);
+                let mut lists = Lists::for_table(&geometry);
+                let len = records * u64::from(record_len) / 24 * 32;
+                let bytes = len.next_multiple_of(u64::from(sector));
+                let reads = len.div_ceil(u64::from(cluster));
+                let enough = (0..files).all(|_| lists.take(bytes, reads));
+                assert!(enough, "{records} of {geometry:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn records_that_share_a_long_list_do_not_all_read_it() {
+        // 256 MiB, or 2.5 times the table.
+        for (records, expected) in [(1_000, 1024), (100_000, 1024), (1_000_000, 9765)] {
+            let mut lists = Lists::for_table(&table(records, 1024, 512, 4096));
+            let read = (0..records * 2).filter(|_| lists.take(256 * 1024, 1));
+            assert_eq!(read.count(), expected, "{records}");
+        }
+    }
+
+    #[test]
+    fn a_list_costs_what_is_read_of_it() {
+        let run = |lcn, clusters| Run {
+            lcn: Some(lcn),
+            clusters,
+        };
+        let geometry = table(1000, 1024, 4096, 4096);
+        for (runs, len, cost) in [
+            (vec![run(100, 1)], 1024, (4096, 1)),
+            (vec![run(100, 1), run(200, 1)], 4097, (8192, 2)),
+            // Next to each other, and one that is not needed.
+            (vec![run(100, 1), run(101, 1)], 8192, (8192, 1)),
+            (vec![run(100, 1), run(200, 1)], 4096, (4096, 1)),
+        ] {
+            let list = OutsideList::new(&geometry, &runs, len).unwrap();
+            assert_eq!(list.cost(&geometry), cost, "{runs:?}");
+        }
+    }
+
+    #[test]
+    fn a_reference_that_does_not_belong_ends_the_look_at_a_file() {
+        let space = Space {
+            bytes_per_cluster: CLUSTER,
+            clusters: 128,
+        };
+        let slot = |number: u64, record: RecordBuilder| {
+            let slot = look_closely(&mut record.build(), number, space, Piece::parse);
+            assert!(matches!(slot, Slot::Record(_)));
+            (number, slot)
+        };
+        // Record 30 under twenty sequence numbers, and records that belong to another file.
+        let one = (2..22).map(|sequence| (DATA, reference(30, sequence)));
+        let others = (31..51).map(|number| (DATA, reference(number, 1)));
+        for entries in [one.collect::<Vec<_>>(), others.collect()] {
+            let own = reference(24, 1);
+            let own = [(STANDARD_INFORMATION, own), (FILE_NAME, own)];
+            let base = with_list("file", &[&own[..], &entries].concat());
+            let mut known = Known {
+                slots: HashMap::from([slot(24, base)]),
+                asked: 0,
+            };
+            let foreign = (30..51).map(|number| slot(number, extension(99, DATA, 1)));
+            known.slots.extend(foreign);
+            let progress = Progress::default();
+            let now = Again::known(&mut known, space, &progress).file(reference(24, 1));
+            assert!(matches!(now, Ok(Now::Broken)));
+            // The file and the first of them.
+            assert_eq!(known.asked, 2);
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_read_has_a_limit_and_is_counted_all_the_same() {
+        let most = u64::from(MAX_RECORDS_READ_AGAIN);
+        let records = 5 * most;
+        let mut kept = Vec::new();
+        for backwards in [false, true] {
+            let mut collector = Collector::new(TreeBuilder::new(root(), b"T:"));
+            let mut starts: Vec<u64> = (0..records).step_by(1000).collect();
+            if backwards {
+                starts.reverse();
+            }
+            for start in starts {
+                let numbers: Vec<u64> = (start..start + 1000).collect();
+                collector.add(Batch {
+                    suspicious: numbers.clone(),
+                    lost: numbers,
+                    ..Batch::default()
+                });
+                assert!(collector.suspicious.numbers.len() <= 2 * most as usize);
+                assert!(collector.lost.numbers.len() <= 2 * most as usize);
+            }
+            collector.suspicious.trim();
+            collector.lost.trim();
+            for lowest in [&collector.suspicious, &collector.lost] {
+                assert_eq!(lowest.count(), records);
+                kept.push(lowest.numbers.clone());
+            }
+        }
+        let lowest: Vec<u64> = (0..most).collect();
+        assert!(kept.iter().all(|numbers| *numbers == lowest));
     }
 
     #[test]

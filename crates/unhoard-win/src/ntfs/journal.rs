@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -25,9 +25,9 @@ use windows_sys::Win32::System::Ioctl::{
 
 use super::assembly::{List, Piece, RECORD_NUMBER_MASK, names};
 use super::collect::{
-    Again, Batch, Failures, Now, Reread, Slot, check, look_closely, read_list, settle,
+    Again, Batch, Failures, Lists, Now, Reread, Slot, look_closely, read_list, settle,
 };
-use super::layout::Geometry;
+use super::layout::{Geometry, MAX_LIST_LEN, Space, check};
 use super::reader::{VolumeReader, discard, thread_failed, watch};
 use super::record::{Held, ParsedRecord, Run};
 use crate::volume::{QuietErrors, scan_error};
@@ -99,6 +99,11 @@ pub trait ChangeSource: Sync {
         4096
     }
 
+    /// Clusters of the volume, which no file can have more of.
+    fn total_clusters(&self) -> u64 {
+        u64::MAX
+    }
+
     /// [`ScanError::Cancelled`] if the result is no longer wanted.
     fn check_cancelled(&self) -> Result<(), ScanError> {
         Ok(())
@@ -123,6 +128,8 @@ impl From<Option<OwnedRecord>> for Found {
                 links: file.links,
                 logical: file.logical,
                 allocated: file.allocated,
+                // Enough for any size, as the clusters are not known.
+                mapped: file.allocated,
                 modified: Some(file.modified),
                 flags: file.flags,
                 attribute_list: None,
@@ -157,11 +164,16 @@ pub(crate) struct Retries {
     /// Records read again at most, in all rounds. Those that a file lists without having them
     /// count from the first round on.
     pub records: usize,
+    /// Entries of attribute lists that are kept at most.
+    pub listed: usize,
 }
 
 pub(crate) const RETRIES: Retries = Retries {
     pauses: [Duration::from_millis(100), Duration::from_millis(400)],
     records: 20_000,
+    // Some 350 MB with what is made of them. The largest files alone, which are always read, can
+    // have lists of eight thousand each.
+    listed: 4_000_000,
 };
 
 /// Brings `tree` up to date with what the journal says has changed since `meta` was made. If it
@@ -194,6 +206,8 @@ pub(crate) enum Gathered {
         cursor: Option<Cursor>,
         taken_at: i64,
         changed: u64,
+        /// Files and records that could not be made sense of.
+        unreadable: u64,
     },
 }
 
@@ -238,7 +252,9 @@ pub(crate) fn gather(
         return full(FullScanReason::TooManyChanges);
     }
 
-    let mut ids = unannounced(tree);
+    let Some(mut ids) = unannounced(tree) else {
+        return full(FullScanReason::TooManyChanges);
+    };
     ids.extend_from_slice(&changed);
     let (readings, doubtful) = match read_in_rounds(source, ids, retries, cancel_reads) {
         Ok(read) => read,
@@ -249,11 +265,13 @@ pub(crate) fn gather(
     let held = doubtful
         .iter()
         .any(|group| group.ids.iter().any(|id| named.contains(id)));
+    let (changes, unreadable) = readings.changes(tree, &doubtful)?;
     Ok(Gathered::Changes {
-        changes: readings.changes(tree, &doubtful)?,
+        changes,
         cursor: (!held).then_some(next),
         taken_at,
         changed: changed.len() as u64,
+        unreadable,
     })
 }
 
@@ -266,7 +284,11 @@ pub(crate) fn commit(gathered: Gathered, tree: &mut Tree, meta: &mut SnapshotMet
             cursor,
             taken_at,
             changed,
+            unreadable,
         } => {
+            // What stays damaged is found by each refresh and may have been counted by the scan
+            // too, so it only counts as far as it is more than what is known.
+            tree.add_skipped(unreadable.saturating_sub(tree.skipped()));
             tree.apply(&changes);
             if let Some(cursor) = cursor {
                 meta.cursor = cursor.to_bytes();
@@ -376,7 +398,10 @@ impl Readings<'_> {
                     continue;
                 }
                 if from.is_some_and(|from| !self.fits(from, id)) {
-                    spend(1)?;
+                    // Later rounds have paid for reading it.
+                    if self.round == 0 {
+                        spend(1)?;
+                    }
                     continue;
                 }
                 self.ids.insert(id);
@@ -433,7 +458,7 @@ impl Readings<'_> {
             }
         }
         let progress = Progress::default();
-        let mut again = Again::known(self, self.source.bytes_per_cluster(), &progress);
+        let mut again = Again::known(self, space(self.source), &progress);
         for (base_id, mut ids) in spread {
             let base = self.piece(base_id);
             let list = base.map_or(&[][..], listed);
@@ -455,16 +480,20 @@ impl Readings<'_> {
     }
 
     /// Settles everything that was read, but leaves the files in `doubtful` as they are in
-    /// `tree`. Those that are new come in by what is readable of them.
-    fn changes(&self, tree: &Tree, doubtful: &[Group]) -> Result<Vec<Change>, ScanError> {
+    /// `tree`. Those that are new come in by what is readable of them. Returns with the changes
+    /// how many files and records could not be made sense of.
+    fn changes(&self, tree: &Tree, doubtful: &[Group]) -> Result<(Vec<Change>, u64), ScanError> {
         let known = |id: u64| !tree.nodes_of(id).is_empty();
         let mut kept = HashSet::new();
+        // A file whose base record is damaged can be in doubt because of its extensions too.
+        let mut damaged = HashSet::new();
         for group in doubtful {
             let base = self.piece(group.base_id);
             let readable = base.is_some_and(|base| base.record.base_id.is_none());
             if readable && !group.ids.iter().any(|&id| known(id)) {
                 continue;
             }
+            damaged.insert(group.base_id);
             // A list may name what has become a part of another file.
             kept.extend(group.ids.iter().filter(|&&id| {
                 let now = self.piece(id);
@@ -482,11 +511,12 @@ impl Readings<'_> {
                 batch.pieces.push(piece.clone());
             }
         }
-        let settled = settle(batch, self, self.source.bytes_per_cluster())?;
+        let (settled, unreadable) = settle(batch, self, space(self.source))?;
         let present: HashSet<u64> = settled.iter().map(|file| file.file_id).collect();
         ids.retain(|&id| !present.contains(&id) && known(id));
         let gone = ids.into_iter().map(|file_id| Change::Remove { file_id });
-        Ok(gone.chain(settled.into_iter().map(Change::Set)).collect())
+        let changes = gone.chain(settled.into_iter().map(Change::Set)).collect();
+        Ok((changes, damaged.len() as u64 + unreadable))
     }
 }
 
@@ -497,7 +527,7 @@ impl Reread for &Readings<'_> {
         Ok(read.map_or(Slot::Damaged, |(_, slot)| slot.clone()))
     }
 
-    fn list(&self, _runs: &[Run], _len: u64) -> Result<Option<Vec<Held>>, ScanError> {
+    fn list(&mut self, _runs: &[Run], _len: u64) -> Result<Option<Arc<[Held]>>, ScanError> {
         Ok(None)
     }
 }
@@ -507,6 +537,13 @@ fn listed(base: &Piece) -> &[Held] {
     match &base.list {
         Some(List::Here(listed)) => listed,
         _ => &[],
+    }
+}
+
+fn space(source: &dyn ChangeSource) -> Space {
+    Space {
+        bytes_per_cluster: source.bytes_per_cluster(),
+        clusters: source.total_clusters(),
     }
 }
 
@@ -527,23 +564,30 @@ pub(crate) fn most_changed(entries: usize) -> usize {
 
 /// The files that can change without an entry in the journal: those of the file system, those
 /// a scan could not place, as it may have caught them half made, with the folders or files
-/// they belong to, and the largest ones.
-fn unannounced(tree: &Tree) -> Vec<u64> {
+/// they belong to, and the largest ones. `None` if a full scan is the quicker way to so many.
+fn unannounced(tree: &Tree) -> Option<Vec<u64>> {
     let mut ids = Vec::new();
+    // On a small volume the files of the file system can be more than its share.
+    let most = most_changed(tree.len()) + LARGEST_REREAD;
     // The smallest of the largest is on top.
     let mut largest = BinaryHeap::with_capacity(LARGEST_REREAD + 1);
     let mut pending = vec![(tree.root(), false)];
     while let Some((folder, within)) = pending.pop() {
+        // What is in a folder that has no place itself is where it belongs.
+        let unplaced = tree.flags(folder).contains(Flags::SYNTHETIC);
         for id in tree.children(folder) {
             let file_id = tree.file_id(id);
             let number = file_id & RECORD_NUMBER_MASK;
             let flags = tree.flags(id);
             let synthetic = flags.contains(Flags::SYNTHETIC);
-            let special = within || synthetic || number == EXTEND_RECORD;
-            if !synthetic && (special || number < FIRST_USER_RECORD) {
+            let special = within || number == EXTEND_RECORD;
+            if !synthetic && (special || unplaced || number < FIRST_USER_RECORD) {
                 ids.push(file_id);
                 // What could not be read then would not have an entry of its own now.
                 ids.extend(tree.adopted_parent_id(id));
+                if ids.len() > most {
+                    return None;
+                }
             }
             if flags.contains(Flags::DIRECTORY) {
                 pending.push((id, special));
@@ -557,7 +601,7 @@ fn unannounced(tree: &Tree) -> Vec<u64> {
     }
     ids.push(tree.file_id(tree.root()));
     ids.extend(largest.into_iter().map(|Reverse((_, file_id))| file_id));
-    ids
+    Some(ids)
 }
 
 fn reader_threads(records: usize, processors: usize, readers: usize) -> usize {
@@ -664,6 +708,8 @@ const CHANGES_THE_FOLDER: u32 = USN_REASON_FILE_CREATE
     | USN_REASON_HARD_LINK_CHANGE;
 /// Journal entries asked for at a time.
 const JOURNAL_BUFFER: usize = 64 * 1024;
+/// Of an attribute list, for an attribute without a name.
+const SMALLEST_LIST_ENTRY: usize = 0x1A;
 /// What precedes the record in the answer to `FSCTL_GET_NTFS_FILE_RECORD`.
 const RECORD_HEADER: usize = 12;
 
@@ -676,6 +722,8 @@ pub(crate) struct VolumeChanges<'a> {
     /// Collecting stops once more files than this have changed.
     limit: usize,
     readers: usize,
+    /// How many entries of attribute lists may still be kept.
+    listed_left: AtomicUsize,
     failures: Failures,
     records_read: AtomicUsize,
     /// The code of the last record read that failed.
@@ -689,6 +737,7 @@ impl<'a> VolumeChanges<'a> {
         progress: &'a Progress,
         limit: usize,
         readers: usize,
+        listed: usize,
     ) -> Self {
         Self {
             source,
@@ -696,6 +745,7 @@ impl<'a> VolumeChanges<'a> {
             progress,
             limit,
             readers,
+            listed_left: AtomicUsize::new(listed),
             failures: Failures::default(),
             records_read: AtomicUsize::new(0),
             last_failure: Mutex::default(),
@@ -735,6 +785,7 @@ impl<'a> VolumeChanges<'a> {
         Ok(look_closely(
             &mut bytes[..record_len],
             number,
+            Space::of(self.geometry),
             Piece::parse_restored,
         ))
     }
@@ -748,10 +799,26 @@ impl<'a> VolumeChanges<'a> {
             }
             fetched => fetched?,
         };
-        if let Slot::Record(piece) = &mut slot
-            && let Some(List::Elsewhere { runs, len }) = &piece.list
-        {
-            let list = read_list(self.source, self.geometry, &self.failures, runs, *len)?;
+        let Slot::Record(piece) = &mut slot else {
+            return Ok(slot);
+        };
+        let entries = match &piece.list {
+            None => 0,
+            Some(List::Here(listed)) => listed.len(),
+            // Before it is read, and not less than the read is worth.
+            Some(List::Elsewhere { len, .. }) => {
+                1 + (*len).min(MAX_LIST_LEN) as usize / SMALLEST_LIST_ENTRY
+            }
+        };
+        let take = |left: usize| left.checked_sub(entries);
+        self.listed_left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
+            .map_err(|_| too_much_to_read())?;
+        if let Some(List::Elsewhere { runs, len }) = &piece.list {
+            let (source, geometry) = (self.source, self.geometry);
+            // Its entries have been counted.
+            let mut lists = Lists::NO_LIMIT;
+            let list = read_list(source, geometry, &self.failures, runs, *len, &mut lists)?;
             // Without it, the file is not consistent.
             piece.list = list.map(List::Here).or(piece.list.take());
         }
@@ -759,9 +826,10 @@ impl<'a> VolumeChanges<'a> {
     }
 }
 
-/// A full scan is the quicker way through a volume with so much that will not read.
+/// A full scan is the quicker way through a volume with so much that will not read, or files in
+/// so many pieces.
 fn too_much_to_read() -> ScanError {
-    ScanError::Unsupported("too much of the volume does not read".to_string())
+    ScanError::Unsupported("too much of the volume to read one by one".to_string())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -779,6 +847,10 @@ impl ChangeSource for VolumeChanges<'_> {
 
     fn bytes_per_cluster(&self) -> u64 {
         u64::from(self.geometry.bytes_per_cluster)
+    }
+
+    fn total_clusters(&self) -> u64 {
+        self.geometry.total_clusters
     }
 
     fn check_readable(&self) -> Result<(), ScanError> {

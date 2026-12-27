@@ -23,7 +23,7 @@ use unhoard_core::record::Flags;
 use unhoard_core::scan::{FullScanReason, Method, Progress, Refresh, ScanError, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::ntfs::journal::Cursor;
-use unhoard_win::ntfs::layout::BlockSource;
+use unhoard_win::ntfs::layout::{BlockSource, MAX_GAP_LEN};
 use unhoard_win::ntfs::reader::{VolumeReader, open_volume};
 use unhoard_win::scanner::{NtfsScanner, Target, method_for};
 use unhoard_win::volume::{DriveKind, Volume};
@@ -889,6 +889,281 @@ fn a_list_outside_the_record_is_read_when_in_doubt() {
     let outcome = volume.scan();
     let whole = expected([("large", (40_000, 11 * CLUSTER))]);
     assert_eq!(placed(&outcome.tree), whole);
+    assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn lists_outside_the_records_are_not_read_without_end() {
+    // A thousand files share a list of the greatest length, which holds nonsense.
+    const FILES: u64 = 1_100;
+    let mut volume = TestVolume::with_layout(1024, CLUSTER, &[(4, 300)], 1_200);
+    volume.put(24, named(root(), "healthy").resident(DATA, "", &[1; 5]));
+    let clusters = 256 * 1024 / CLUSTER;
+    let list = NonResident {
+        last_vcn: clusters - 1,
+        allocated: clusters * CLUSTER,
+        real: clusters * CLUSTER,
+        runs: encode_runs(&[(Some(2100), clusters)]),
+        ..NonResident::default()
+    };
+    for number in 0..FILES {
+        let file = named(root(), &format!("file {number}"));
+        let file = file.non_resident(ATTRIBUTE_LIST, "", list.clone());
+        volume.put(64 + number, file);
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    volume.disk.hook = Box::new(move |offset| {
+        if offset == 2100 * CLUSTER {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let outcome = volume.scan();
+
+    // 256 MiB of them.
+    let reads = reads.load(Ordering::Relaxed);
+    assert!(reads <= 1024, "{reads} reads");
+    let files = placed(&outcome.tree);
+    assert_eq!(files.len() as u64, FILES + 1);
+    assert_eq!(files["healthy"], (5, 0));
+    assert_eq!(files["file 0"], (0, clusters * CLUSTER));
+    assert_eq!(outcome.unreadable, FILES);
+}
+
+const TERABYTE: u64 = 1 << 40;
+
+/// Two clusters on the disk that say they are a terabyte.
+fn inflated() -> [NonResident; 2] {
+    [
+        NonResident {
+            allocated: TERABYTE,
+            ..NonResident::plain(2, 5_000)
+        },
+        NonResident {
+            compressed: TERABYTE,
+            ..NonResident::with_holes(SPARSE, 32, 2, 100_000)
+        },
+    ]
+}
+
+#[test]
+fn a_file_larger_than_its_clusters_is_damaged() {
+    let beyond = NonResident::plain(TOTAL_CLUSTERS + 1, 5_000);
+    let [plain, sparse] = inflated();
+    for (case, data) in [plain, sparse, beyond].into_iter().enumerate() {
+        let mut volume = populated();
+        volume.put(33, named(root(), "inflated").non_resident(DATA, "", data));
+        let outcome = volume.scan();
+        assert_eq!(entries(&outcome.tree), populated_entries(), "{case}");
+        assert_eq!(outcome.unreadable, 1, "{case}");
+    }
+
+    // As large as the volume and as its clusters is fine.
+    let mut volume = TestVolume::new();
+    let data = NonResident::plain(TOTAL_CLUSTERS, 5_000);
+    volume.put(33, named(root(), "large").non_resident(DATA, "", data));
+    let outcome = volume.scan();
+    let large = expected([("large", (5_000, TOTAL_CLUSTERS * CLUSTER))]);
+    assert_eq!(placed(&outcome.tree), large);
+    assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn a_spread_file_larger_than_its_clusters_is_kept_by_its_base_alone() {
+    let own = reference(100, 1);
+    let list = [
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+        list_entry(DATA, 0, own),
+        named_list_entry(DATA, "extra", reference(30, 1)),
+    ]
+    .concat();
+    let [_, inflated] = inflated();
+    let healthy = NonResident::with_holes(SPARSE, 32, 2, 100_000);
+    let both_large = NonResident::plain(TOTAL_CLUSTERS, 100_000);
+    // The base has two clusters of its stream, whatever the extension has of another.
+    for (case, data, extra, clusters, unreadable) in [
+        ("healthy", healthy.clone(), healthy.clone(), 4, 0),
+        ("the base", inflated.clone(), healthy.clone(), 2, 1),
+        ("the extension", healthy, inflated, 2, 1),
+        // Each fits the volume, but not with the other.
+        ("both", both_large.clone(), both_large, TOTAL_CLUSTERS, 1),
+    ] {
+        let mut volume = TestVolume::new();
+        let base = named(root(), "spread")
+            .resident(ATTRIBUTE_LIST, "", &list)
+            .non_resident(DATA, "", data);
+        volume.put(100, base);
+        let extension = RecordBuilder::new().base(own);
+        volume.put(30, extension.non_resident(DATA, "extra", extra));
+        let outcome = volume.scan();
+        let spread = expected([("spread", (100_000, clusters * CLUSTER))]);
+        assert_eq!(placed(&outcome.tree), spread, "{case}");
+        assert_eq!(outcome.unreadable, unreadable, "{case}");
+    }
+}
+
+#[test]
+fn a_stream_of_a_stray_extension_takes_no_more_than_its_clusters() {
+    let [_, inflated] = inflated();
+    let more = NonResident {
+        start_vcn: 32,
+        last_vcn: 35,
+        runs: encode_runs(&[(Some(3_000), 4)]),
+        ..NonResident::default()
+    };
+    let mut volume = TestVolume::new();
+    let part = |name: &str, data| {
+        let extension = RecordBuilder::new().base(reference(100, 1));
+        extension.non_resident(DATA, name, data)
+    };
+    volume.put(30, part("a", inflated));
+    volume.put(31, part("b", NonResident::plain(3, 10_000)));
+    // Where the first stream goes on.
+    volume.put(32, part("a", more));
+    let outcome = volume.scan();
+    let tree = &outcome.tree;
+    let taken = [30, 31, 32].map(|number| {
+        let nodes = tree.nodes_of(reference(number, 1));
+        assert_eq!(nodes.len(), 1, "{number}");
+        tree.own(nodes[0]).allocated / CLUSTER
+    });
+    assert_eq!(taken, [2 + 4, 3, 0]);
+    assert_eq!(outcome.unreadable, 3);
+}
+
+#[test]
+fn the_bitmap_decides_whether_a_record_counts() {
+    // Records 101 and 103 are read with the ones between them, and look like those of files.
+    let mut volume = TestVolume::new();
+    for number in [100, 102, 104] {
+        volume.put(number, named(root(), &format!("file {number}")));
+    }
+    volume.write(101, &named(root(), "file 101").build());
+    let stray = NonResident::plain(3, 10_000);
+    let stray = RecordBuilder::new()
+        .base(reference(100, 1))
+        .non_resident(DATA, "", stray);
+    volume.write(103, &stray.build());
+    let outcome = volume.scan();
+    let files = [100, 102, 104].map(|number| (format!("file {number}"), (0, 0)));
+    assert_eq!(placed(&outcome.tree), BTreeMap::from(files));
+    assert_eq!(orphaned(&outcome.tree), (0, 0));
+    assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn a_stray_extension_does_not_bring_back_a_file_the_bitmap_does_not_have() {
+    let mut volume = TestVolume::new();
+    volume.write(101, &named(root(), "file 101").build());
+    let data = NonResident::plain(3, 10_000);
+    let stray = RecordBuilder::new().base(reference(101, 1));
+    volume.put(103, stray.non_resident(DATA, "", data));
+    let outcome = volume.scan();
+    assert_eq!(placed(&outcome.tree), BTreeMap::new());
+    assert_eq!(orphaned(&outcome.tree), (3 * CLUSTER, 1));
+    assert_eq!(outcome.unreadable, 1);
+}
+
+#[test]
+fn a_file_that_grows_after_the_bitmap_was_read_is_whole() {
+    let mut read = Vec::new();
+    for max_gap_len in [8 * 1024, MAX_GAP_LEN] {
+        let mut volume = TestVolume::new();
+        let own = reference(70, 1);
+        // Record 90 is too far from the ones in use around it to be read with them by a disk
+        // that does not seek. A disk that seeks reads it.
+        let list = [
+            list_entry(STANDARD_INFORMATION, 0, own),
+            list_entry(FILE_NAME, 0, own),
+            list_entry(DATA, 0, reference(72, 1)),
+            list_entry(DATA, 6, reference(90, 1)),
+        ]
+        .concat();
+        let base = named(root(), "growing").resident(ATTRIBUTE_LIST, "", &list);
+        volume.put(70, base);
+        let extension = |part| {
+            let extension = RecordBuilder::new().base(own);
+            extension.non_resident(DATA, "", part)
+        };
+        volume.put(72, extension(part(0, 6)));
+        volume.write(90, &extension(part(6, 10)).build());
+        volume.put(110, named(root(), "another"));
+
+        let progress = Progress::default();
+        let scanner = volume.scanner(None).0.with_gap_limit(max_gap_len);
+        let outcome = scanner.scan(&progress).unwrap();
+        let files = expected([("growing", (40_000, 10 * CLUSTER)), ("another", (0, 0))]);
+        assert_eq!(placed(&outcome.tree), files, "{max_gap_len}");
+        assert_eq!(orphaned(&outcome.tree), (0, 0), "{max_gap_len}");
+        assert_eq!(outcome.unreadable, 0, "{max_gap_len}");
+        read.push(progress.bytes_total());
+    }
+    assert!(read[0] + 30 * 1024 < read[1], "{read:?}");
+}
+
+#[test]
+fn long_lists_can_be_read_at_every_attempt() {
+    // Each file has a list of 240 KiB, for empty streams with long names.
+    const FILES: u64 = 70;
+    const STREAMS: usize = 1_058;
+    const IN_A_RECORD: usize = 4;
+    const LIST: u64 = 60;
+    const LISTS: u64 = 10_000;
+    const TOTAL: u64 = LISTS + FILES * LIST;
+    const RECORDS: u64 = 24_000;
+    let runs = [(4, 1_900), (LISTS - 4_100, 4_100)];
+    let mut volume = TestVolume::with_layout(1024, CLUSTER, &runs, RECORDS);
+    volume.disk.bytes.resize((TOTAL * CLUSTER) as usize, 0);
+    volume.geometry.total_clusters = TOTAL;
+    let names: Vec<String> = (0..STREAMS).map(|n| format!("{n:0103}")).collect();
+    let mut number = 100;
+    for file in 0..FILES {
+        let own = reference(24 + file, 1);
+        let first = number;
+        let mut list = [
+            list_entry(STANDARD_INFORMATION, 0, own),
+            list_entry(FILE_NAME, 0, own),
+            list_entry(DATA, 0, own),
+        ]
+        .concat();
+        for names in names.chunks(IN_A_RECORD) {
+            let mut extension = RecordBuilder::new().base(own);
+            for name in names {
+                extension = extension.resident(DATA, name, &[]);
+                list.extend(named_list_entry(DATA, name, reference(number, 1)));
+            }
+            volume.put(number, extension);
+            number += 1;
+        }
+        // Empty when it is read first, when it is looked at once more and at two attempts of three.
+        volume.put_before(first, vec![0; 1024], 4);
+
+        let lcn = LISTS + file * LIST;
+        let at = (lcn * CLUSTER) as usize;
+        volume.disk.bytes[at..at + list.len()].copy_from_slice(&list);
+        let attribute = NonResident {
+            last_vcn: LIST - 1,
+            allocated: LIST * CLUSTER,
+            real: list.len() as u64,
+            runs: encode_runs(&[(Some(lcn), LIST)]),
+            ..NonResident::default()
+        };
+        assert!(attribute.real > (LIST - 1) * CLUSTER);
+        let base = named(root(), &format!("file {file}"));
+        let base = base.non_resident(ATTRIBUTE_LIST, "", attribute);
+        let data = NonResident::plain(3, 10_000);
+        volume.put(24 + file, base.non_resident(DATA, "", data));
+    }
+    assert!(number <= RECORDS);
+
+    let (scanner, disk) = volume.scanner(None);
+    let outcome = scanner.scan(&Progress::default()).unwrap();
+    let before = disk.before.lock().unwrap();
+    assert!(before.iter().all(|(_, _, times)| *times == 0));
+    let whole = (0..FILES).map(|n| (format!("file {n}"), (10_000, (LIST + 3) * CLUSTER)));
+    assert_eq!(placed(&outcome.tree), whole.collect());
     assert_eq!(outcome.unreadable, 0);
 }
 

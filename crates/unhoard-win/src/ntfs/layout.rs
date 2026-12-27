@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Range;
 
-use unhoard_core::scan::ScanError;
+use unhoard_core::scan::{Progress, ScanError};
 
 use super::record::{
     AttributeExtent, AttributeList, ListEntry, RecordError, Run, attribute_runs, list_entries,
@@ -22,10 +22,17 @@ const DATA: u32 = 0x80;
 const BITMAP: u32 = 0xB0;
 
 /// NTFS does not let an attribute list grow beyond this.
-const MAX_LIST_LEN: u64 = 256 * 1024;
+pub(super) const MAX_LIST_LEN: u64 = 256 * 1024;
 const MAX_CHUNK_LEN: u64 = 4 * 1024 * 1024;
 /// Reading through a free stretch up to this long is quicker than seeking over it.
 pub const MAX_GAP_LEN: u64 = 256 * 1024;
+
+/// A plan with more chunks than this, 24 MiB of them, is made again with fewer. A disk with ten
+/// million files needs some hundred thousand.
+const MANY_CHUNKS: usize = 1 << 20;
+/// Records in several pieces have to be read one by one. Only a table in this many fragments has
+/// so many, and reading the folders is quicker then.
+const MAX_SPLIT_RECORDS: usize = 1 << 18;
 
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -50,6 +57,32 @@ pub struct Geometry {
     pub mft_valid_len: u64,
     /// Clusters of the volume; no run may reach beyond them.
     pub total_clusters: u64,
+}
+
+/// The clusters of a volume, to tell whether the sizes of files can be true.
+#[derive(Clone, Copy)]
+pub(super) struct Space {
+    pub bytes_per_cluster: u64,
+    pub clusters: u64,
+}
+
+impl Space {
+    pub fn of(geometry: &Geometry) -> Self {
+        Self {
+            bytes_per_cluster: u64::from(geometry.bytes_per_cluster),
+            clusters: geometry.total_clusters,
+        }
+    }
+
+    /// The most that files with so many clusters can take.
+    pub fn bytes(&self, mapped: u64) -> u64 {
+        let clusters = mapped.min(self.clusters);
+        clusters.saturating_mul(self.bytes_per_cluster)
+    }
+
+    pub fn fits(&self, mapped: u64, allocated: u64) -> bool {
+        mapped <= self.clusters && allocated <= self.bytes(mapped)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -155,6 +188,10 @@ pub struct ReadPlan {
 }
 
 /// Reads record 0 and whatever it points to.
+///
+/// A file made after the bitmap has been read may be missing from the scan, as there is always
+/// such a moment on a disk in use. A refresh brings it in: the position in the change journal is
+/// taken before. A file that only grows meanwhile is whole, as its list leads to what is new.
 pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftLayout, ScanError> {
     geometry.check()?;
     let cluster = u64::from(geometry.bytes_per_cluster);
@@ -200,7 +237,7 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
             .unwrap_or_default()
             .to_vec(),
         Some(AttributeList::NonResident { runs, len }) => {
-            read_attribute_list(source, geometry, runs, len)?
+            read_attribute_list(source, geometry, &runs, len)?
         }
     };
     let sequence = base.file_id >> 48;
@@ -292,16 +329,58 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
 /// Plans the reads of every record in use. Expects a layout and a geometry that
 /// [`load_layout`] accepts. The work grows with the size of the bitmap and the
 /// number of runs, not with their product.
-pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> ReadPlan {
-    plan_reads_with_gap(layout, geometry, MAX_GAP_LEN)
+pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> Result<ReadPlan, ScanError> {
+    plan_reads_with_gap(layout, geometry, MAX_GAP_LEN, &Progress::default())
 }
 
 /// [`plan_reads`] for a disk that does better with another limit: free stretches of up to
-/// `max_gap_len` bytes are read through.
-pub fn plan_reads_with_gap(layout: &MftLayout, geometry: &Geometry, max_gap_len: u64) -> ReadPlan {
-    if geometry.check_sizes().is_err() {
-        return ReadPlan::default();
+/// `max_gap_len` bytes are read through. Longer ones are too where the plan would take too much
+/// memory otherwise.
+pub fn plan_reads_with_gap(
+    layout: &MftLayout,
+    geometry: &Geometry,
+    max_gap_len: u64,
+    progress: &Progress,
+) -> Result<ReadPlan, ScanError> {
+    geometry.check_sizes()?;
+    let cluster = u64::from(geometry.bytes_per_cluster);
+    // Runs that touch on the disk too are read as one.
+    let mut stream = Stream::new(cluster);
+    stream.reserve(layout.runs.len())?;
+    for &run in &layout.runs {
+        stream
+            .push(run)
+            .ok_or_else(|| refused("the file table has an invalid run"))?;
     }
+    let mut max_gap_len = max_gap_len;
+    // With no gap left to skip there is one chunk for each run and each 4 MiB at most.
+    while max_gap_len < geometry.mft_valid_len {
+        let plan = plan_within(
+            layout,
+            geometry,
+            &stream,
+            max_gap_len,
+            MANY_CHUNKS,
+            progress,
+        )?;
+        if let Some(plan) = plan {
+            return Ok(plan);
+        }
+        max_gap_len = max_gap_len.max(1024).saturating_mul(4);
+    }
+    let plan = plan_within(layout, geometry, &stream, max_gap_len, usize::MAX, progress)?;
+    plan.ok_or_else(|| refused("the file table needs too many reads"))
+}
+
+/// `None` if it takes more than `max_chunks`.
+fn plan_within(
+    layout: &MftLayout,
+    geometry: &Geometry,
+    stream: &Stream,
+    max_gap_len: u64,
+    max_chunks: usize,
+    progress: &Progress,
+) -> Result<Option<ReadPlan>, ScanError> {
     let cluster = u64::from(geometry.bytes_per_cluster);
     let record_len = u64::from(geometry.bytes_per_record);
     // The smallest piece that can be read: a record, or the sector around it.
@@ -312,19 +391,12 @@ pub fn plan_reads_with_gap(layout: &MftLayout, geometry: &Geometry, max_gap_len:
     let max_units = MAX_CHUNK_LEN / unit;
     let max_gap = max_gap_len / unit;
 
-    // Runs that touch on the disk too are read as one.
-    let mut stream = Stream::new(cluster);
-    for &run in &layout.runs {
-        if stream.push(run).is_none() {
-            break;
-        }
-    }
-
     let mut chunks = Vec::new();
     let mut split_records = Vec::new();
     let mut last_split = None;
     let mut start = 0;
     for (run, &end) in stream.runs.iter().zip(&stream.ends) {
+        check(progress)?;
         let Some(lcn) = run.lcn else { break };
         let chunk = |(from, to): (u64, u64)| ReadChunk {
             disk_offset: lcn * cluster + (from * unit - start),
@@ -343,10 +415,19 @@ pub fn plan_reads_with_gap(layout: &MftLayout, geometry: &Geometry, max_gap_len:
             }
             // Which gaps to read through is settled first, and only then the
             // stretch is cut to size.
-            let to = stretch_end(&layout.in_use, used, limit, per_unit, max_gap);
+            let to = stretch_end(&layout.in_use, used, limit, per_unit, max_gap, progress)?;
             let to = to.div_ceil(per_unit);
             for from in (used / per_unit..to).step_by(max_units as usize) {
-                chunks.push(chunk((from, to.min(from + max_units))));
+                let chunk = chunk((from, to.min(from + max_units)));
+                let end = chunk.first_record + u64::from(chunk.records);
+                // A gap can be longer than a chunk.
+                if next_in_use(&layout.in_use, chunk.first_record, end) == end {
+                    continue;
+                }
+                if chunks.len() == max_chunks {
+                    return Ok(None);
+                }
+                push(&mut chunks, chunk)?;
             }
             position = to;
         }
@@ -363,19 +444,36 @@ pub fn plan_reads_with_gap(layout: &MftLayout, geometry: &Geometry, max_gap_len:
             let first = split * per_unit;
             let limit = records.min(first + per_unit);
             if next_in_use(&layout.in_use, first, limit) < limit {
-                split_records.push(SplitRecord {
+                if split_records.len() == MAX_SPLIT_RECORDS {
+                    return Err(refused("the file table is in too many pieces"));
+                }
+                let split = SplitRecord {
                     record: first,
                     parts: stream.extents(split * unit..(split + 1) * unit).collect(),
-                });
+                };
+                push(&mut split_records, split)?;
             }
         }
         start = end;
     }
     chunks.sort_unstable_by_key(|chunk| chunk.disk_offset);
-    ReadPlan {
+    Ok(Some(ReadPlan {
         chunks,
         split: split_records,
-    }
+    }))
+}
+
+fn push<T>(items: &mut Vec<T>, item: T) -> Result<(), ScanError> {
+    items.try_reserve(1).map_err(|_| no_memory())?;
+    items.push(item);
+    Ok(())
+}
+
+/// Whether the bitmap has a record as in use. One beyond it counts as such.
+pub(super) fn is_in_use(bitmap: &[u8], number: u64) -> bool {
+    bitmap
+        .get((number / 8) as usize)
+        .is_none_or(|bits| bits >> (number % 8) & 1 != 0)
 }
 
 /// The bits of the 64 records around `record` that are in `record..limit`. A
@@ -406,17 +504,25 @@ fn next_in_use(bitmap: &[u8], from: u64, limit: u64) -> u64 {
 /// Where the stretch worth reading in one go from the record in use `start` ends:
 /// after the last record in use, before `limit`, that no run of more than
 /// `max_gap` free units separates from `start`.
-fn stretch_end(bitmap: &[u8], start: u64, limit: u64, per_unit: u64, max_gap: u64) -> u64 {
+fn stretch_end(
+    bitmap: &[u8],
+    start: u64,
+    limit: u64,
+    per_unit: u64,
+    max_gap: u64,
+    progress: &Progress,
+) -> Result<u64, ScanError> {
     let mut end = start + 1;
     let mut at = start;
     while at < limit {
+        check(progress)?;
         let mut word = in_use_word(bitmap, at, limit);
         let base = at / 64 * 64;
         // One turn for each group of neighbours in use.
         while word != 0 {
             let first = word.trailing_zeros();
             if (base + u64::from(first)) / per_unit > end.div_ceil(per_unit) + max_gap {
-                return end;
+                return Ok(end);
             }
             let past = first + (word >> first).trailing_ones();
             end = base + u64::from(past);
@@ -424,7 +530,7 @@ fn stretch_end(bitmap: &[u8], start: u64, limit: u64, per_unit: u64, max_gap: u6
         }
         at = base + 64;
     }
-    end
+    Ok(end)
 }
 
 /// The bytes that a list of runs holds, one run after the other.
@@ -443,6 +549,12 @@ impl Stream {
             runs: Vec::new(),
             ends: Vec::new(),
         }
+    }
+
+    fn reserve(&mut self, runs: usize) -> Result<(), ScanError> {
+        let reserved = self.runs.try_reserve_exact(runs);
+        let reserved = reserved.and_then(|()| self.ends.try_reserve_exact(runs));
+        reserved.map_err(|_| no_memory())
     }
 
     fn len(&self) -> u64 {
@@ -506,8 +618,7 @@ impl Stream {
         let to = range.end.next_multiple_of(sector);
         let size = (to - from) as usize;
         let mut buf = Vec::new();
-        buf.try_reserve_exact(size)
-            .map_err(|_| refused("not enough memory to read the file table"))?;
+        buf.try_reserve_exact(size).map_err(|_| no_memory())?;
         buf.resize(size, 0);
         let mut filled = 0;
         for extent in self.extents(from..to) {
@@ -612,25 +723,54 @@ fn check_overlaps<'a>(runs: impl Iterator<Item = &'a Run>) -> Result<(), ScanErr
     Ok(())
 }
 
-pub(super) fn read_attribute_list(
+fn read_attribute_list(
     source: &dyn BlockSource,
     geometry: &Geometry,
-    runs: Vec<Run>,
+    runs: &[Run],
     len: u64,
 ) -> Result<Vec<u8>, ScanError> {
-    if len > MAX_LIST_LEN {
-        return Err(refused("the attribute list of the file table is too long"));
+    OutsideList::new(geometry, runs, len)?.read(source, geometry)
+}
+
+/// An attribute list outside of its record that can be read.
+pub(super) struct OutsideList {
+    stream: Stream,
+    len: u64,
+}
+
+impl OutsideList {
+    /// Of `len` bytes in these clusters.
+    pub fn new(geometry: &Geometry, runs: &[Run], len: u64) -> Result<Self, ScanError> {
+        if len > MAX_LIST_LEN {
+            return Err(refused("the attribute list of the file table is too long"));
+        }
+        let mut list = Chain::new(geometry);
+        runs.iter().try_for_each(|&run| list.push(run))?;
+        if len > list.stream.len() {
+            return Err(refused(
+                "the attribute list of the file table is shorter than it says",
+            ));
+        }
+        let stream = list.stream;
+        Ok(Self { stream, len })
     }
-    let mut list = Chain::new(geometry);
-    runs.into_iter().try_for_each(|run| list.push(run))?;
-    if len > list.stream.len() {
-        return Err(refused(
-            "the attribute list of the file table is shorter than it says",
-        ));
+
+    /// How many bytes reading it takes from the disk, and in how many reads.
+    pub fn cost(&self, geometry: &Geometry) -> (u64, u64) {
+        let sector = u64::from(geometry.bytes_per_sector);
+        let bytes = self.len.next_multiple_of(sector);
+        (bytes, self.stream.extents(0..bytes).count() as u64)
     }
-    let mut bytes = list.stream.read(source, geometry, 0..len)?;
-    bytes.truncate(len as usize);
-    Ok(bytes)
+
+    pub fn read(
+        &self,
+        source: &dyn BlockSource,
+        geometry: &Geometry,
+    ) -> Result<Vec<u8>, ScanError> {
+        let mut bytes = self.stream.read(source, geometry, 0..self.len)?;
+        bytes.truncate(self.len as usize);
+        Ok(bytes)
+    }
 }
 
 /// What the attribute list says about one record.
@@ -709,6 +849,18 @@ fn invalid(number: u64, error: RecordError) -> ScanError {
     refused(format!(
         "record {number} of the file table is invalid: {error:?}"
     ))
+}
+
+fn no_memory() -> ScanError {
+    refused("not enough memory to read the file table")
+}
+
+/// Fails once the scan is cancelled.
+pub(super) fn check(progress: &Progress) -> Result<(), ScanError> {
+    if progress.is_cancelled() {
+        return Err(ScanError::Cancelled);
+    }
+    Ok(())
 }
 
 fn refused(what: impl Into<String>) -> ScanError {

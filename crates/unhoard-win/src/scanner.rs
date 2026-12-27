@@ -20,8 +20,8 @@ use crate::ntfs::reader::{
 use crate::volume::{DriveKind, QuietErrors, Volume, is_elevated, volume_of};
 use crate::walk::{WalkScanner, default_threads, unix_now};
 
-/// For disks without moving parts. Measured on a SATA one: gaps of 16 KiB are quicker skipped
-/// than read. Shorter ones gain only with more reads at a time, each of which needs memory.
+/// For disks without moving parts. Measured on one of them, on SATA: with 8 reads at a time,
+/// reading through gaps of up to 8 KiB is quicker than through those of up to 16 KiB.
 const PACE: Pace = Pace {
     reads: 8,
     max_gap_len: 8 * 1024,
@@ -129,7 +129,25 @@ impl NtfsScanner {
     /// together, and how many records it reads again at most.
     #[doc(hidden)]
     pub fn with_refresh_limits(mut self, pauses: [Duration; 2], records: usize) -> Self {
-        self.retries = Retries { pauses, records };
+        self.retries = Retries {
+            pauses,
+            records,
+            ..self.retries
+        };
+        self
+    }
+
+    /// Sets how many entries of attribute lists a refresh keeps at most.
+    #[doc(hidden)]
+    pub fn with_list_limit(mut self, listed: usize) -> Self {
+        self.retries.listed = listed;
+        self
+    }
+
+    /// Sets the longest free stretch of the table to read through, in bytes.
+    #[doc(hidden)]
+    pub fn with_gap_limit(mut self, max_gap_len: u64) -> Self {
+        self.pace.max_gap_len = max_gap_len;
         self
     }
 
@@ -278,7 +296,8 @@ impl Scanner for NtfsScanner {
             false => MOST_READERS,
         };
         let limit = most_changed(tree.len());
-        let changes = VolumeChanges::new(source, geometry, progress, limit, readers);
+        let listed = self.retries.listed;
+        let changes = VolumeChanges::new(source, geometry, progress, limit, readers, listed);
         let cancel_reads = || source.cancel_reads();
         let gathered = cancellable(source, progress, || {
             gather(&changes, tree, meta, self.retries, &cancel_reads)

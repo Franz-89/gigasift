@@ -50,6 +50,7 @@ fn resident_file() {
             links: vec![link(root(), "a.bin")],
             logical: 100,
             allocated: 0,
+            mapped: 0,
             modified: Some(1_000_000_000),
             flags: Flags::default(),
             attribute_list: None,
@@ -189,6 +190,20 @@ fn cloud_placeholder_is_cloud() {
     }
     let record = parse(file().reparse_point(0x9001_001A).build(), 40);
     assert_eq!(record.flags, Flags::default());
+
+    // Others only say that reading the file, or opening it, brings it back.
+    for recall in [0x0004_0000, 0x0040_0000] {
+        for (attributes, flags) in [
+            (recall, Flags::CLOUD),
+            (recall | 0x2, Flags::CLOUD | Flags::HIDDEN),
+        ] {
+            let record = RecordBuilder::new()
+                .standard_information(FILETIME, attributes)
+                .file_name(root(), "file", WIN32)
+                .reparse_point(0x9000_001C);
+            assert_eq!(parse(record.build(), 40).flags, flags, "{attributes:#x}");
+        }
+    }
 }
 
 #[test]

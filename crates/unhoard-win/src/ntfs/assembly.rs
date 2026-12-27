@@ -5,11 +5,13 @@
 //! if they are those the attribute list of the file names and agree with each other. Otherwise it
 //! is left to the caller to read them again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use unhoard_core::change::OwnedLink;
 use unhoard_core::record::Flags;
 
+use super::layout::Space;
 use super::record::{
     AttributeList, Held, ParsedRecord, RecordError, Run, StreamPart, listed_records, parse_record,
     parse_restored_record, resident_attribute_list, stream_parts,
@@ -31,12 +33,10 @@ pub(super) struct Piece {
 /// The attribute list of a file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum List {
-    Here(Vec<Held>),
+    /// Shared, as many records can lead to the same long one.
+    Here(Arc<[Held]>),
     /// Outside of the record: `len` bytes in these clusters.
-    Elsewhere {
-        runs: Vec<Run>,
-        len: u64,
-    },
+    Elsewhere { runs: Vec<Run>, len: u64 },
 }
 
 impl Piece {
@@ -86,7 +86,7 @@ impl Piece {
             None => None,
             Some(AttributeList::Resident(_)) => {
                 let list = resident_attribute_list(buf)?.ok_or(RecordError::BadAttribute)?;
-                Some(List::Here(listed_records(list)?))
+                Some(List::Here(listed_records(list)?.into()))
             }
             Some(AttributeList::NonResident { runs, len }) => Some(List::Elsewhere { runs, len }),
         };
@@ -108,6 +108,37 @@ impl Piece {
             attributes: self.attributes,
         }
     }
+
+    /// Whether this is the extension of file `base_id` that `held` in its list stands for.
+    pub fn is_held(&self, held: Held, base_id: u64) -> bool {
+        self.record.base_id == Some(base_id) && self.held() == held
+    }
+
+    /// What the streams that start here take, each with no more than its clusters.
+    pub fn taken(&self, clusters: &StreamClusters, space: Space) -> u64 {
+        let sizes = self.parts.iter().map(|part| {
+            let mapped = clusters.0.get(&part.stream).copied().unwrap_or(0);
+            part.taken.min(space.bytes(mapped))
+        });
+        sizes.fold(0, u64::saturating_add)
+    }
+}
+
+/// How many clusters each stream has in some records of a file.
+#[derive(Default)]
+pub(super) struct StreamClusters(HashMap<u64, u64>);
+
+impl StreamClusters {
+    pub fn of(pieces: impl IntoIterator<Item = Piece>) -> Self {
+        let mut clusters = Self::default();
+        for piece in pieces {
+            for part in piece.parts.iter().filter(|part| part.mapped > 0) {
+                let sum = clusters.0.entry(part.stream).or_default();
+                *sum = sum.saturating_add(part.mapped);
+            }
+        }
+        clusters
+    }
 }
 
 /// The streams that start in some records.
@@ -123,13 +154,14 @@ pub(super) fn names(listed: &[Held], reference: u64) -> bool {
     found.is_ok()
 }
 
-/// Puts a file together, or returns `None` if its records do not belong together or are not
-/// exactly those of its attribute list. `listed` is empty for a file that has no list.
+/// Puts a file together, or returns `None` if its records do not belong together, are not
+/// exactly those of its attribute list, or say that it takes more than its clusters. `listed` is
+/// empty for a file that has no list.
 pub(super) fn assemble(
     base: Piece,
     mut extensions: Vec<Piece>,
     listed: &[Held],
-    bytes_per_cluster: u64,
+    space: Space,
 ) -> Option<ParsedRecord> {
     let base_id = base.record.file_id;
     if extensions.iter().any(|e| e.record.base_id != Some(base_id)) {
@@ -150,7 +182,9 @@ pub(super) fn assemble(
         parts.extend(extension.parts);
         merge(&mut file, extension.record);
     }
-    let whole = streams_join_up(&mut parts, bytes_per_cluster) && names_differ(&file.links);
+    let whole = streams_join_up(&mut parts, space.bytes_per_cluster)
+        && names_differ(&file.links)
+        && space.fits(file.mapped, file.allocated);
     whole.then_some(file)
 }
 
@@ -160,6 +194,7 @@ fn merge(file: &mut ParsedRecord, extension: ParsedRecord) {
     // Each stream states its size once, in the record where it starts.
     file.logical = file.logical.saturating_add(extension.logical);
     file.allocated = file.allocated.saturating_add(extension.allocated);
+    file.mapped = file.mapped.saturating_add(extension.mapped);
     file.modified = file.modified.or(extension.modified);
     let flags = extension.flags.0 & !Flags::DIRECTORY.0;
     file.flags = file.flags | Flags(flags);
@@ -220,6 +255,7 @@ impl Packed {
         out.extend(record.flags.0.to_le_bytes());
         pack_number(record.logical, &mut out);
         pack_number(record.allocated, &mut out);
+        pack_number(record.mapped, &mut out);
         pack_number(record.links.len() as u64, &mut out);
         for link in &record.links {
             out.extend(link.parent_id.to_le_bytes());
@@ -233,6 +269,8 @@ impl Packed {
             pack_number(part.end, &mut out);
             // Sizes are signed on the disk, so there is room for one more value.
             pack_number(part.allocated.map_or(0, |size| size + 1), &mut out);
+            pack_number(part.mapped, &mut out);
+            pack_number(part.taken, &mut out);
         }
         out.extend(piece.attributes.to_le_bytes());
         match &piece.list {
@@ -240,7 +278,7 @@ impl Packed {
             Some(List::Here(records)) => {
                 out.push(LIST_HERE);
                 pack_number(records.len() as u64, &mut out);
-                for held in records {
+                for held in records.iter() {
                     out.extend(held.reference.to_le_bytes());
                     out.extend(held.attributes.to_le_bytes());
                 }
@@ -274,6 +312,7 @@ impl Packed {
         let flags = Flags(u16::from_le_bytes(rest.bytes()?));
         let logical = rest.number()?;
         let allocated = rest.number()?;
+        let mapped = rest.number()?;
         let links = rest.many(|rest| {
             let parent_id = rest.id()?;
             let length = rest.number()? as usize;
@@ -290,17 +329,22 @@ impl Packed {
                 start: rest.number()?,
                 end: rest.number()?,
                 allocated: rest.number()?.checked_sub(1),
+                mapped: rest.number()?,
+                taken: rest.number()?,
             })
         })?;
         let attributes = rest.id()?;
         let list = match rest.bytes()? {
             [LIST_NONE] => None,
-            [LIST_HERE] => Some(List::Here(rest.many(|rest| {
-                Some(Held {
-                    reference: rest.id()?,
-                    attributes: rest.id()?,
-                })
-            })?)),
+            [LIST_HERE] => {
+                let listed = rest.many(|rest| {
+                    Some(Held {
+                        reference: rest.id()?,
+                        attributes: rest.id()?,
+                    })
+                })?;
+                Some(List::Here(listed.into()))
+            }
             _ => Some(List::Elsewhere {
                 len: rest.number()?,
                 runs: rest.many(|rest| {
@@ -318,6 +362,7 @@ impl Packed {
                 links,
                 logical,
                 allocated,
+                mapped,
                 modified,
                 flags,
                 attribute_list: None,
@@ -387,6 +432,7 @@ mod tests {
                 }],
                 logical: 70_000,
                 allocated: 73_728,
+                mapped: 18,
                 modified: Some(1_000_000_000),
                 flags: Flags::HIDDEN | Flags::COMPRESSED,
                 attribute_list: None,
@@ -396,9 +442,19 @@ mod tests {
                 start: 0,
                 end: 18,
                 allocated: Some(73_728),
+                mapped: 18,
+                taken: 73_728,
             }],
             attributes: !file_id,
             list,
+        }
+    }
+
+    /// A volume of so many clusters.
+    fn space(clusters: u64) -> Space {
+        Space {
+            bytes_per_cluster: 4096,
+            clusters,
         }
     }
 
@@ -412,7 +468,7 @@ mod tests {
     }
 
     fn base() -> Piece {
-        piece(BASE, None, Some(List::Here(listed())))
+        piece(BASE, None, Some(List::Here(listed().into())))
     }
 
     fn extension() -> Piece {
@@ -451,7 +507,7 @@ mod tests {
 
     #[test]
     fn only_the_records_of_the_list_make_a_file() {
-        let file = assemble(base(), vec![extension()], &listed(), 4096).unwrap();
+        let file = assemble(base(), vec![extension()], &listed(), space(36)).unwrap();
         assert_eq!((file.file_id, file.links.len()), (BASE, 2));
         assert_eq!(file.allocated, 2 * 73_728);
 
@@ -460,24 +516,48 @@ mod tests {
         let mut changed = extension();
         changed.attributes += 1;
         for extensions in [vec![], vec![reused], vec![changed]] {
-            assert_eq!(assemble(base(), extensions, &listed(), 4096), None);
+            assert_eq!(assemble(base(), extensions, &listed(), space(36)), None);
         }
         let mut changed = base();
         changed.attributes += 1;
-        assert_eq!(assemble(changed, vec![extension()], &listed(), 4096), None);
+        assert_eq!(
+            assemble(changed, vec![extension()], &listed(), space(36)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_file_takes_no_more_than_its_clusters() {
+        let assembled = |extension: Piece, clusters| {
+            let file = assemble(base(), vec![extension], &listed(), space(clusters));
+            file.map(|file| (file.allocated, file.mapped))
+        };
+        assert_eq!(assembled(extension(), 36), Some((2 * 73_728, 36)));
+        assert_eq!(assembled(extension(), 35), None);
+        let mut inflated = extension();
+        inflated.record.mapped -= 1;
+        assert_eq!(assembled(inflated, 36), None);
+        // Holes take nothing.
+        let mut sparse = extension();
+        sparse.record.allocated = 4096;
+        sparse.record.mapped = 1;
+        assert_eq!(assembled(sparse, 36), Some((73_728 + 4096, 19)));
     }
 
     #[test]
     fn a_list_that_names_the_base_with_another_sequence_is_not_its_own() {
         let mut listed = listed();
         listed[1].reference += 1 << 48;
-        assert_eq!(assemble(base(), vec![extension()], &listed, 4096), None);
+        assert_eq!(
+            assemble(base(), vec![extension()], &listed, space(36)),
+            None
+        );
     }
 
     #[test]
     fn a_name_that_comes_twice_is_not_two_names() {
         let mut twin = extension();
         twin.record.links = base().record.links;
-        assert_eq!(assemble(base(), vec![twin], &listed(), 4096), None);
+        assert_eq!(assemble(base(), vec![twin], &listed(), space(36)), None);
     }
 }
