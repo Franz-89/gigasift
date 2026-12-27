@@ -33,6 +33,8 @@ const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0800;
 
 const TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const TAG_SYMLINK: u32 = 0xA000_000C;
+/// A symbolic link made by the Linux subsystem.
+const TAG_LINUX_SYMLINK: u32 = 0xA000_001D;
 /// Program compression (CompactOS and `compact /exe`).
 const TAG_WOF: u32 = 0x8000_0017;
 /// Cloud placeholders: one tag per provider variant, which differ only in bits 12 to 15.
@@ -46,6 +48,9 @@ const ROOT_RECORD: u64 = 5;
 const BAD_CLUSTERS_RECORD: u64 = 8;
 /// Records below this number hold the metadata of the file system.
 const FIRST_USER_RECORD: u64 = 16;
+
+/// `$Bad` in UTF-16.
+const BAD_CLUSTERS_STREAM: &[u8] = b"$\0B\0a\0d\0";
 
 const FILETIME_PER_SECOND: u64 = 10_000_000;
 /// From 1601-01-01 to 1970-01-01.
@@ -136,19 +141,30 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
 
     let used = u32_at(buf, 0x18)? as usize;
     let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
-    let mut at = usize::from(u16_at(used, 0x14)?);
-    loop {
-        let kind = u32_at(used, at)?;
-        if kind == END_OF_ATTRIBUTES {
-            break;
+    let first = usize::from(u16_at(used, 0x14)?);
+    let mut at = first;
+    // NTFS orders attributes by type, so a repeat is normally next to the
+    // original: `group` is where the attributes of the highest type begin.
+    let (mut highest, mut group) = (0, first);
+    while let Some((kind, attribute)) = attribute_at(used, at)? {
+        let parts = parts(attribute)?;
+        // A file has one `$FILE_NAME` for each of its names.
+        if kind != FILE_NAME && starts_the_stream(attribute)? {
+            // Out of order, the original can be anywhere before.
+            let from = match kind {
+                _ if kind > highest => at,
+                _ if kind == highest => group,
+                _ => first,
+            };
+            if repeats(used, from, at, kind, parts.name)? {
+                return Err(RecordError::BadAttribute);
+            }
         }
-        let length = u32_at(used, at + 4)? as usize;
-        // The shortest header; it also makes every turn of the loop advance.
-        if length < 0x18 {
-            return Err(RecordError::BadAttribute);
+        if kind > highest {
+            (highest, group) = (kind, at);
         }
-        parser.attribute(kind, bytes_at(used, at, length)?)?;
-        at += length;
+        parser.attribute(kind, attribute, parts)?;
+        at += attribute.len();
     }
 
     let mut record = parser.record;
@@ -156,7 +172,9 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
         record.flags = record.flags | Flags::DIRECTORY;
     }
     match parser.resident_tag.or(parser.name_tag) {
-        Some(TAG_MOUNT_POINT | TAG_SYMLINK) => record.flags = record.flags | Flags::LINK,
+        Some(TAG_MOUNT_POINT | TAG_SYMLINK | TAG_LINUX_SYMLINK) => {
+            record.flags = record.flags | Flags::LINK
+        }
         Some(TAG_WOF) => record.flags = record.flags | Flags::COMPRESSED,
         Some(tag) if tag & TAG_CLOUD_MASK == TAG_CLOUD => {
             record.flags = record.flags | Flags::CLOUD;
@@ -180,14 +198,32 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
 
 /// Decodes the run list of a non-resident attribute, up to its end marker.
 pub fn decode_runs(bytes: &[u8]) -> Result<Vec<Run>, RecordError> {
-    let mut runs = Vec::new();
-    let mut rest = bytes;
-    // Each offset is relative to the cluster of the previous run that has one.
-    let mut previous = 0i64;
-    loop {
-        let (&header, tail) = rest.split_first().ok_or(RecordError::BadAttribute)?;
+    Runs::new(bytes).collect()
+}
+
+/// The runs of a run list, decoded one at a time and without allocating. The
+/// first error is the last item worth reading.
+struct Runs<'a> {
+    rest: &'a [u8],
+    /// Each offset is relative to the cluster of the previous run that has one.
+    previous: i64,
+    /// Clusters of the attribute covered so far.
+    covered: i64,
+}
+
+impl<'a> Runs<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            rest: bytes,
+            previous: 0,
+            covered: 0,
+        }
+    }
+
+    fn decode(&mut self) -> Result<Option<Run>, RecordError> {
+        let (&header, tail) = self.rest.split_first().ok_or(RecordError::BadAttribute)?;
         if header == 0 {
-            return Ok(runs);
+            return Ok(None);
         }
         let length_size = usize::from(header & 0x0F);
         let offset_size = usize::from(header >> 4);
@@ -200,27 +236,150 @@ pub fn decode_runs(bytes: &[u8]) -> Result<Vec<Run>, RecordError> {
         let (offset, tail) = tail
             .split_at_checked(offset_size)
             .ok_or(RecordError::BadAttribute)?;
-        rest = tail;
+        self.rest = tail;
 
-        let mut wide = [0; 8];
-        wide[..length_size].copy_from_slice(length);
-        let clusters = u64::from_le_bytes(wide);
-        if clusters == 0 {
+        // Lengths and cluster numbers are signed on disk, so none passes i64.
+        let length = signed(length);
+        if length <= 0 {
             return Err(RecordError::BadAttribute);
         }
+        self.covered = self
+            .covered
+            .checked_add(length)
+            .ok_or(RecordError::BadAttribute)?;
         let lcn = if offset_size == 0 {
             None
         } else {
-            let mut wide = [0; 8];
-            wide[8 - offset_size..].copy_from_slice(offset);
-            // The arithmetic shift extends the sign.
-            let delta = i64::from_le_bytes(wide) >> (64 - 8 * offset_size);
-            previous = previous
-                .checked_add(delta)
+            self.previous = self
+                .previous
+                .checked_add(signed(offset))
+                .filter(|&lcn| lcn >= 0 && lcn.checked_add(length).is_some())
                 .ok_or(RecordError::BadAttribute)?;
-            Some(u64::try_from(previous).map_err(|_| RecordError::BadAttribute)?)
+            Some(self.previous.unsigned_abs())
         };
-        runs.push(Run { lcn, clusters });
+        Ok(Some(Run {
+            lcn,
+            clusters: length.unsigned_abs(),
+        }))
+    }
+}
+
+impl Iterator for Runs<'_> {
+    type Item = Result<Run, RecordError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.decode().transpose()
+    }
+}
+
+/// A signed number of one to eight bytes.
+fn signed(bytes: &[u8]) -> i64 {
+    let mut wide = [0; 8];
+    wide[8 - bytes.len()..].copy_from_slice(bytes);
+    // The arithmetic shift extends the sign.
+    i64::from_le_bytes(wide) >> (64 - 8 * bytes.len())
+}
+
+/// The attribute at `at`, header included and at least 0x18 bytes long; `None`
+/// at the end marker.
+fn attribute_at(used: &[u8], at: usize) -> Result<Option<(u32, &[u8])>, RecordError> {
+    let kind = u32_at(used, at)?;
+    if kind == END_OF_ATTRIBUTES {
+        return Ok(None);
+    }
+    let length = u32_at(used, at + 4)? as usize;
+    // The shortest header; it also makes a walk over the attributes advance.
+    if length < 0x18 {
+        return Err(RecordError::BadAttribute);
+    }
+    Ok(Some((kind, bytes_at(used, at, length)?)))
+}
+
+/// The variable parts of an attribute.
+struct Parts<'a> {
+    /// UTF-16; empty for an unnamed attribute.
+    name: &'a [u8],
+    /// The value of a resident attribute, else the run list and its padding.
+    body: &'a [u8],
+}
+
+/// Finds the parts of an attribute. NTFS lays out the fixed header, the name and
+/// the body in this order; anything else would have one read as another.
+fn parts(attribute: &[u8]) -> Result<Parts<'_>, RecordError> {
+    let (header, offset, body) = if attribute[8] == 0 {
+        let length = u32_at(attribute, 0x10)? as usize;
+        let offset = usize::from(u16_at(attribute, 0x14)?);
+        (0x18, offset, bytes_at(attribute, offset, length)?)
+    } else {
+        // The first part of a compressed or sparse attribute has one more
+        // field, for the size it takes.
+        let extended = u16_at(attribute, 0x0C)? & (COMPRESSION_MASK | SPARSE) != 0
+            && u64_at(attribute, 0x10)? == 0;
+        let header = if extended { 0x48 } else { 0x40 };
+        let offset = usize::from(u16_at(attribute, 0x20)?);
+        let body = attribute.get(offset..).ok_or(RecordError::BadAttribute)?;
+        (header, offset, body)
+    };
+    if offset < header {
+        return Err(RecordError::BadAttribute);
+    }
+    let length = 2 * usize::from(attribute[9]);
+    let name = if length == 0 {
+        &[]
+    } else {
+        let start = usize::from(u16_at(attribute, 0x0A)?);
+        if start < header || start + length > offset {
+            return Err(RecordError::BadAttribute);
+        }
+        bytes_at(attribute, start, length)?
+    };
+    Ok(Parts { name, body })
+}
+
+/// Whether this is the whole attribute or its first part.
+fn starts_the_stream(attribute: &[u8]) -> Result<bool, RecordError> {
+    Ok(attribute[8] == 0 || u64_at(attribute, 0x10)? == 0)
+}
+
+/// Whether an attribute of this type and name starts between `from` and `until`.
+fn repeats(
+    used: &[u8],
+    mut from: usize,
+    until: usize,
+    kind: u32,
+    name: &[u8],
+) -> Result<bool, RecordError> {
+    while from < until {
+        let Some((other_kind, other)) = attribute_at(used, from)? else {
+            break;
+        };
+        if other_kind == kind && starts_the_stream(other)? && parts(other)?.name == name {
+            return Ok(true);
+        }
+        from += other.len();
+    }
+    Ok(false)
+}
+
+/// Walks a run list: it must end inside the attribute and cover exactly the
+/// clusters from `first` to `last`.
+fn check_runs(bytes: &[u8], first: u64, last: u64) -> Result<(), RecordError> {
+    let mut runs = Runs::new(bytes);
+    for run in &mut runs {
+        run?;
+    }
+    let covered = runs.covered.unsigned_abs();
+    // An empty attribute has the cluster before the first as its last one; a
+    // last cluster of zero can also mean that none is stated.
+    let stated = last.wrapping_add(1).wrapping_sub(first);
+    let unstated = first == 0 && last == 0 && covered == 0;
+    if covered != stated && !unstated {
+        return Err(RecordError::BadAttribute);
+    }
+    // The virtual cluster numbers are signed too.
+    match first.checked_add(covered) {
+        Some(end) if i64::try_from(end).is_ok() => Ok(()),
+        _ => Err(RecordError::BadAttribute),
     }
 }
 
@@ -256,21 +415,22 @@ struct Parser {
 }
 
 impl Parser {
-    /// `attribute` is the whole attribute, header included, at least 0x18 bytes.
-    fn attribute(&mut self, kind: u32, attribute: &[u8]) -> Result<(), RecordError> {
-        let non_resident = attribute[8] != 0;
-        let unnamed = attribute[9] == 0;
+    fn attribute(
+        &mut self,
+        kind: u32,
+        attribute: &[u8],
+        parts: Parts<'_>,
+    ) -> Result<(), RecordError> {
+        let unnamed = parts.name.is_empty();
         let flags = u16_at(attribute, 0x0C)?;
-        if kind == DATA && unnamed && flags & COMPRESSION_MASK != 0 {
+        if kind == DATA && flags & COMPRESSION_MASK != 0 {
             self.record.flags = self.record.flags | Flags::COMPRESSED;
         }
-        if non_resident {
-            return self.non_resident(kind, unnamed, flags, attribute);
+        if attribute[8] != 0 {
+            return self.non_resident(kind, flags, attribute, parts);
         }
 
-        let length = u32_at(attribute, 0x10)? as usize;
-        let offset = usize::from(u16_at(attribute, 0x14)?);
-        let value = bytes_at(attribute, offset, length)?;
+        let value = parts.body;
         match kind {
             STANDARD_INFORMATION => {
                 let filetime = u64_at(value, 0x08)?;
@@ -283,7 +443,7 @@ impl Parser {
                 self.record.attribute_list = Some(AttributeList::Resident(list_references(value)?));
             }
             FILE_NAME => self.file_name(value)?,
-            DATA if unnamed => self.record.logical = length as u64,
+            DATA if unnamed => self.record.logical = value.len() as u64,
             REPARSE_POINT => self.resident_tag = Some(u32_at(value, 0)?),
             _ => {}
         }
@@ -293,33 +453,35 @@ impl Parser {
     fn non_resident(
         &mut self,
         kind: u32,
-        unnamed: bool,
         flags: u16,
         attribute: &[u8],
+        parts: Parts<'_>,
     ) -> Result<(), RecordError> {
         // These two are never resident.
-        if kind == STANDARD_INFORMATION || kind == FILE_NAME || attribute.len() < 0x40 {
+        if kind == STANDARD_INFORMATION || kind == FILE_NAME {
             return Err(RecordError::BadAttribute);
         }
+        let first = u64_at(attribute, 0x10)?;
+        check_runs(parts.body, first, u64_at(attribute, 0x18)?)?;
         // A later part of an attribute: the sizes are in the first one.
-        if u64_at(attribute, 0x10)? != 0 {
+        if first != 0 {
+            return Ok(());
+        }
+        // `$BadClus:$Bad` states the size of the volume and takes none of it
+        // that any file could free.
+        if self.bad_clusters && kind == DATA && parts.name == BAD_CLUSTERS_STREAM {
             return Ok(());
         }
         // Compressed and sparse attributes take less than their allocated size:
         // a further field holds what they do take.
         let extended = flags & (COMPRESSION_MASK | SPARSE) != 0;
-        // The run list cannot start where that field would be.
-        if extended && u16_at(attribute, 0x20)? < 0x48 {
-            return Err(RecordError::BadAttribute);
-        }
-        let mut allocated = size_at(attribute, if extended { 0x40 } else { 0x28 })?;
+        let allocated = size_at(attribute, if extended { 0x40 } else { 0x28 })?;
         let real = size_at(attribute, 0x30)?;
         match kind {
-            DATA if unnamed => self.record.logical = real,
-            DATA if self.bad_clusters => allocated = bad_clusters_size(attribute, allocated)?,
+            DATA if parts.name.is_empty() => self.record.logical = real,
             ATTRIBUTE_LIST => {
                 self.record.attribute_list = Some(AttributeList::NonResident {
-                    runs: decode_runs(run_bytes(attribute)?)?,
+                    runs: decode_runs(parts.body)?,
                     len: real,
                 });
             }
@@ -338,7 +500,10 @@ impl Parser {
         }
         let [units, namespace] = chunk_at(value, 0x40)?;
         let name = bytes_at(value, 0x42, 2 * usize::from(units))?;
-        if name.is_empty() {
+        // No file can have these as a name, and a path made with one would lead
+        // somewhere else.
+        let forbidden = |&unit: &[u8; 2]| matches!(u16::from_le_bytes(unit), 0 | 0x2F | 0x5C);
+        if name.is_empty() || name.as_chunks::<2>().0.iter().any(forbidden) {
             return Err(RecordError::BadAttribute);
         }
         if namespace != NAMESPACE_DOS {
@@ -351,28 +516,6 @@ impl Parser {
         }
         Ok(())
     }
-}
-
-/// What `$BadClus:$Bad` really takes. The stream is as large as the volume and
-/// sparse except for the bad clusters, and it is not flagged as sparse.
-fn bad_clusters_size(attribute: &[u8], allocated: u64) -> Result<u64, RecordError> {
-    let bad = decode_runs(run_bytes(attribute)?)?
-        .iter()
-        .filter(|run| run.lcn.is_some())
-        .fold(0u64, |sum, run| sum.saturating_add(run.clusters));
-    // The record does not say how large a cluster is; the sizes of the stream do.
-    let clusters = u64_at(attribute, 0x18)?.wrapping_add(1);
-    let cluster_size = allocated.checked_div(clusters).unwrap_or(0);
-    if !cluster_size.is_power_of_two() {
-        // Unknown: better to leave a few bad clusters out than to count the volume.
-        return Ok(0);
-    }
-    Ok(bad.saturating_mul(cluster_size).min(allocated))
-}
-
-fn run_bytes(attribute: &[u8]) -> Result<&[u8], RecordError> {
-    let offset = usize::from(u16_at(attribute, 0x20)?);
-    attribute.get(offset..).ok_or(RecordError::BadAttribute)
 }
 
 fn list_references(mut entries: &[u8]) -> Result<Vec<u64>, RecordError> {
