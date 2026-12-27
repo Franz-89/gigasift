@@ -150,7 +150,7 @@ impl Tree { pub fn apply(&mut self, changes: &[Change]); }
 
 `Set` crea, aggiorna, rinomina o sposta: sostituisce tutti i nomi del file. L'ordine dentro `changes` non conta. Rimuovere una cartella i cui figli non sono nell'elenco li porta sotto `orphans`.
 
-- [ ] **Passo 1:** scrivere i test in `tests/change.rs`:
+- [x] **Passo 1:** scrivere i test in `tests/change.rs`:
 
 ```rust
 grow_shrink_and_remove_update_every_ancestor
@@ -161,10 +161,10 @@ moving_a_directory_into_its_own_child_does_not_loop   // both under orphans
 applying_changes_equals_building_from_scratch         // 200 seeded random sequences of 500 changes; compare sorted (path, totals)
 ```
 
-- [ ] **Passo 2:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione su `Change`.
-- [ ] **Passo 3:** implementare `apply`. I nodi rimossi restano come posti riutilizzabili, così gli altri `NodeId` non cambiano.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Apply incremental changes to the file tree`, push, CI verde.
+- [x] **Passo 2:** eseguire `cargo nextest run -p unhoard-core`. Atteso: errore di compilazione su `Change`.
+- [x] **Passo 3:** implementare `apply`. I nodi rimossi restano come posti riutilizzabili, così gli altri `NodeId` non cambiano.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Apply incremental changes to the file tree`, push, CI verde.
 
 ### Task 1.3: scansione salvata
 
@@ -229,11 +229,11 @@ pub fn volume_of(path: &Path) -> Result<Volume, ScanError>;
 pub fn is_elevated() -> bool;
 ```
 
-- [ ] **Passo 1:** scrivere i test: `volume_of_temp_dir_matches_list_volumes`, `missing_drive_is_not_found`, e in `cli.rs` `volumes_json_lists_the_system_drive` (campi `root`, `file_system`, `total`, `free`, `kind`, `rotational`) e `unknown_command_exits_with_2`.
-- [ ] **Passo 2:** eseguire `cargo nextest run --workspace`. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `volume.rs` e il comando `unhoard volumes [--json]`. Manifesto dell'eseguibile: `asInvoker`, percorsi lunghi abilitati, UTF-8.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `List volumes from the command line`, push, CI verde.
+- [x] **Passo 1:** scrivere i test: `volume_of_temp_dir_matches_list_volumes`, `missing_drive_is_not_found`, e in `cli.rs` `volumes_json_lists_the_system_drive` (campi `root`, `file_system`, `total`, `free`, `kind`, `rotational`) e `unknown_command_exits_with_2`.
+- [x] **Passo 2:** eseguire `cargo nextest run --workspace`. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `volume.rs` e il comando `unhoard volumes [--json]`. Manifesto dell'eseguibile: `asInvoker`, percorsi lunghi abilitati, UTF-8.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `List volumes from the command line`, push, CI verde.
 
 ### Task 2.2: scansione per cartelle
 
