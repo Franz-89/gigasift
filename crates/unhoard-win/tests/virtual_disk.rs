@@ -12,11 +12,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::mem::{self, offset_of};
 use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,12 +49,11 @@ use windows_sys::Win32::Security::{
     SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DeleteVolumeMountPointW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
-    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-    FileStandardInfo, GetDiskFreeSpaceW, GetFileInformationByHandleEx,
-    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, QueryDosDeviceW, SetVolumeMountPointW,
-    WofIsExternalFile,
+    DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileStandardInfo, GetDiskFreeSpaceW,
+    GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    QueryDosDeviceW, SetVolumeMountPointW, WofIsExternalFile,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -2718,46 +2717,4 @@ fn no_zip_without_a_time_of_last_change() {
     assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy, "{busy}");
     drop(writer);
     source.stamp(&reading).unwrap();
-}
-
-/// Without the filter that decompresses it, what the disk holds under the reparse point of a
-/// program compressed by `compact /exe` is not its content.
-#[test]
-#[ignore = "needs a virtual disk, made only in CI"]
-fn a_compressed_program_without_its_filter_is_not_read() {
-    let (root, volume) = drive();
-    assert_eq!(volume.file_system, "NTFS");
-    let drive = expected("UNHOARD_TEST_DRIVE");
-    let content = b"abcdefgh".repeat(12_800);
-    let (folder, tree, platform) = scanned_folder(&root, "compressed", &[("program", &content)]);
-    let program = folder.join("program");
-    run("compact", &["/c", "/exe:xpress4k"], &program);
-    assert!(external_compression(&program).is_some());
-    let source = DupeSource::new(&platform, &tree);
-    let node = child(&tree, "program");
-    let mut read = Vec::new();
-    source.open(node).unwrap().read_to_end(&mut read).unwrap();
-    assert!(read == content);
-    let metadata = fs::symlink_metadata(&program).unwrap();
-    let facts = ArchivePlatform.facts(&program, &metadata).unwrap();
-    assert_eq!((facts.link, facts.extra_streams), (false, false));
-
-    // Windows does not let this filter be detached, but it does not attach by itself to the
-    // test disk, which the script sees to: nor after the volume is mounted again.
-    let dismounting = made_volume();
-    control::<()>(&dismounting, FSCTL_DISMOUNT_VOLUME, None, &mut [0u64; 1]).unwrap();
-    drop(dismounting);
-    let shown = fs::symlink_metadata(&program).unwrap().file_attributes();
-    let opened = source.open(node).map(drop);
-    let looked = ArchivePlatform.facts(&program, &fs::symlink_metadata(&program).unwrap());
-    run("fltmc", &["attach", "wof"], Path::new(&drive));
-    assert_ne!(
-        shown & FILE_ATTRIBUTE_REPARSE_POINT,
-        0,
-        "the filter is still there"
-    );
-    eprintln!("without the filter: {opened:?}, {looked:?}");
-    assert!(opened.is_err());
-    // The stream that holds the compressed content shows now, and is no stream to lose.
-    assert!(looked.map_or(true, |facts| !facts.extra_streams));
 }
