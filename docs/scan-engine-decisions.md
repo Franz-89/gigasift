@@ -100,7 +100,7 @@ Small, no wrong result known:
   memory; the reparse tag of a file whose records disagree; a compressed file with an old link tag;
   `with_gap_limit` is where the search starts, not a maximum, which its comment should say.
 - Reopening: a certain need for a full scan opens the volume a second time first; the preparation is
-  not stopped when the load fails quickly; `NtfsScanner::new` wants the root with its last "\\".
+  not stopped when the load fails quickly; `NtfsScanner::new` wants the root with its last "\".
 - Saved scans: cleaning up lists the whole folder; names that differ in other flags or times within
   one file are not refused.
 - Command line and texts: `ScanError::Io` always says "read error"; long or misleading names (writing
