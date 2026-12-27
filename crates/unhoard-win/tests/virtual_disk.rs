@@ -34,7 +34,7 @@ use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
 use unhoard_win::store::{Opened, Store, open};
-use unhoard_win::volume::{Volume, is_elevated, volume_of};
+use unhoard_win::volume::{Volume, is_elevated, list_volumes, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY, WAIT_OBJECT_0,
@@ -1182,7 +1182,14 @@ fn free_drive() -> String {
 /// The volume at `root` scanned folder by folder, as on any file system but NTFS and by
 /// anyone who is not an administrator. Fails unless the file made for the test is found.
 fn walk_volume_at(root: &str, path: &[&str]) -> Result<(), ScanError> {
-    let mut volume = volume_of(Path::new(root))?;
+    // Listed for a drive, as the program has it; asked for a folder or a share, which are not.
+    let listed = list_volumes()
+        .into_iter()
+        .find(|volume| volume.root.eq_ignore_ascii_case(root));
+    let mut volume = match listed {
+        Some(volume) => volume,
+        None => volume_of(Path::new(root))?,
+    };
     assert!(volume.root.eq_ignore_ascii_case(root), "{}", volume.root);
     volume.file_system = "walked".to_string();
     let outcome = choose_scanner(&Target::Volume(volume)).scan(&Progress::default())?;
