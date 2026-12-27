@@ -1,3 +1,13 @@
-fn main() {
-    println!("unhoard {}", env!("CARGO_PKG_VERSION"));
+#[cfg(windows)]
+mod cli;
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    cli::run(std::env::args_os().skip(1))
+}
+
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    eprintln!("unhoard runs only on Windows for now");
+    std::process::ExitCode::FAILURE
 }
