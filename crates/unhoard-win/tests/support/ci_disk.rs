@@ -21,6 +21,7 @@ pub fn text(units: &[u16]) -> String {
     String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
 }
 
+#[track_caller]
 pub fn done(success: i32) {
     assert_ne!(success, 0, "{}", io::Error::last_os_error());
 }

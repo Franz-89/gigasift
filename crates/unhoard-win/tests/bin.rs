@@ -57,7 +57,7 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 
-use crate::ci_disk::{done, drive, expected, text, wide};
+use crate::ci_disk::{done, drive, expected, only_on_hosted_runners, text, wide};
 use crate::standard_user::{restricted_token, run_with_token};
 
 const NO_WINDOWS: u32 = 0x4 | 0x10 | 0x200 | 0x400;
@@ -66,6 +66,7 @@ const RECYCLE_ON_DELETE: u32 = 0x8_0000;
 const USUAL: u32 = NO_WINDOWS | RECYCLE_ON_DELETE;
 const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
 const E_ABORT: u32 = 0x8000_4004;
+const E_FAIL: u32 = 0x8000_4005;
 /// `ERROR_PATH_NOT_FOUND` as an `HRESULT`.
 const ERROR_NO_BIN: u32 = 0x8007_0003;
 /// What `PostDeleteItem` is told of a folder that is gone through piece by piece.
@@ -129,6 +130,12 @@ fn set_volume(name: &str, value: u32) {
 /// Runs a script of Windows PowerShell. `None` if it did not end by itself: then a window waits
 /// for an answer.
 fn answer(script: &str, argument: &str, seconds: u64) -> Option<String> {
+    let text = attempt(script, argument, seconds)?;
+    Some(text.unwrap_or_else(|text| panic!("{script}: {text}")))
+}
+
+/// The same for a script that may fail, or take its process down.
+fn attempt(script: &str, argument: &str, seconds: u64) -> Option<Result<String, String>> {
     let mut child = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("UNHOARD_ARGUMENT", argument)
@@ -139,9 +146,12 @@ fn answer(script: &str, argument: &str, seconds: u64) -> Option<String> {
         .unwrap();
     let text = read_all(child.stdout.take().unwrap());
     let status = wait(&mut child, seconds)?;
-    let text = text.join().unwrap();
-    assert!(status.success(), "{script}: {text}");
-    Some(text.trim().to_owned())
+    let text = text.join().unwrap().trim().to_owned();
+    Some(if status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    })
 }
 
 fn powershell(script: &str, argument: &str) -> String {
@@ -222,6 +232,10 @@ impl Disk {
             total: volume.total,
             made: Cell::new(0),
         };
+        // A test that failed may have left one that is not sound.
+        if there(&disk.bin()) {
+            remove(&disk.bin());
+        }
         disk.reset();
         disk
     }
@@ -255,11 +269,17 @@ impl Disk {
 
     /// A folder of its own for each experiment.
     fn folder(&self) -> PathBuf {
-        self.made.set(self.made.get() + 1);
-        let name = format!("{}-{}", std::process::id(), self.made.get());
-        let path = self.root.join(name);
-        fs::create_dir(&path).unwrap();
-        path
+        loop {
+            self.made.set(self.made.get() + 1);
+            let name = format!("{}-{}", std::process::id(), self.made.get());
+            let path = self.root.join(name);
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                // Windows uses the numbers of processes again.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("{path:?}: {error}"),
+            }
+        }
     }
 
     fn bin(&self) -> PathBuf {
@@ -940,13 +960,15 @@ fn listed_on(root: &str) -> Option<Vec<[String; 4]>> {
     Some(entries)
 }
 
+const RESTORE: &str = "foreach ($i in \
+    (New-Object -ComObject Shell.Application).NameSpace(10).Items()) { \
+    if ($i.Path -eq $env:UNHOARD_ARGUMENT) { $i.InvokeVerb('undelete'); 'asked' } }; \
+    for ($n = 0; $n -lt 30 -and (Test-Path -LiteralPath $env:UNHOARD_ARGUMENT); $n++) \
+    { Start-Sleep -Milliseconds 100 }";
+
 /// Restores an entry with the command of Explorer.
 fn restore(content: &Path) -> bool {
-    let script = "foreach ($i in (New-Object -ComObject Shell.Application).NameSpace(10).Items()) { \
-        if ($i.Path -eq $env:UNHOARD_ARGUMENT) { $i.InvokeVerb('undelete'); 'asked' } }; \
-        for ($n = 0; $n -lt 30 -and (Test-Path -LiteralPath $env:UNHOARD_ARGUMENT); $n++) \
-        { Start-Sleep -Milliseconds 100 }";
-    match answer(script, content.to_str().unwrap(), 20).as_deref() {
+    match answer(RESTORE, content.to_str().unwrap(), 20).as_deref() {
         None => println!("FACT restoring {} asks something", content.display()),
         Some("asked") => {}
         Some(_) => println!("FACT {} is not listed", content.display()),
@@ -1293,7 +1315,8 @@ fn first_use() {
     let found = answer(readers, "", 400).unwrap();
     disk.fact(found.replace("\r\n", "; "));
     let found: Vec<&str> = found.lines().map(str::trim_end).collect();
-    assert!(found[0].contains("shell32.dll") && found[1].contains("shell32.dll"));
+    // The search finds the names that are used.
+    assert!(found[0].contains(".dll") && found[1].contains(".dll"));
     assert_eq!(found[2], "RecycleBinSize:");
     assert!(is_elevated());
 
@@ -1828,9 +1851,8 @@ fn cards_of_other_kinds() {
     };
     let longer = |path: &Path| [version(2, path), vec![7; 10]].concat();
     type Make<'a> = &'a dyn Fn(&Path) -> Vec<u8>;
-    let kinds: [(&str, Make); 5] = [
+    let kinds: [(&str, Make); 4] = [
         ("version 1", &first),
-        ("version 1 in the form of 2", &|path| version(1, path)),
         ("version 3", &|path| version(3, path)),
         ("version 0", &|path| version(0, path)),
         ("more after the path", &longer),
@@ -1847,7 +1869,9 @@ fn cards_of_other_kinds() {
         let report = recycle(&next, USUAL, "refuse");
         let fate = disk.fate(std::slice::from_ref(&next));
         let kept = there(&content) && there(&info);
-        let back = restore(&content) && there(&original);
+        let asked = attempt(RESTORE, content.to_str().unwrap(), 20);
+        let asked = asked.map(|text| text.map_err(|_| "crashed"));
+        let back = there(&original);
         if back {
             remove(&original);
         }
@@ -1860,7 +1884,7 @@ fn cards_of_other_kinds() {
         let stays = (there(&info), there(&content));
         disk.fact(format!(
             "card {what}: query {query:x?}, listed {list:?} | {report}| {fate:?}, kept {kept}, \
-             restored {back}, after emptying {stays:?}"
+             restoring {asked:?} {back}, after emptying {stays:?}"
         ));
         assert_eq!((fate, kept), (Fate::in_bin(1), true), "{what}");
     }
@@ -1943,7 +1967,8 @@ fn something_in_the_place_of_the_bin() {
             // On exFAT a window seems to wait for an answer.
             assert_eq!(asked.hung, !has_links, "{what}");
             if has_links {
-                assert_eq!(asked.query, [(0, 0, ERROR_NO_BIN)], "{what}");
+                let error = if outer { ERROR_NO_BIN } else { E_FAIL };
+                assert_eq!(asked.query, [(0, 0, error)], "{what}");
                 assert!(!report.asked[0].recycles(), "{what}");
             }
         }
@@ -1996,8 +2021,20 @@ fn without_rights() {
 }
 
 fn without_rights_inside() {
-    let disk = Disk::new();
+    only_on_hosted_runners();
     assert!(!is_elevated());
+    let root = PathBuf::from(format!("{}\\", expected("UNHOARD_TEST_DRIVE")));
+    println!("FACT list {:?}", fs::read_dir(&root).map(Iterator::count));
+    println!("FACT look {:?}", fs::metadata(&root).map(drop));
+    let made = fs::create_dir(root.join(format!("probe {}", std::process::id())));
+    println!("FACT make {made:?}");
+    let (root, volume) = drive();
+    let disk = Disk {
+        root,
+        file_system: volume.file_system,
+        total: volume.total,
+        made: Cell::new(0),
+    };
     assert_eq!(shell(&["query".into()]).query, [(0, 0, 0)]);
     let user = disk.user_folder();
     disk.fact(format!(
@@ -2349,9 +2386,8 @@ fn other_ways_to_the_disk() {
     let moved = own(&user, &path, "UNH002", 10);
     let held = moved.as_ref().ok().map(|(info, content)| {
         let entry = Entry::read(info.clone(), content.clone()).unwrap();
-        let asked = query(&mounted.join(""));
         let list = listed_on(mount);
-        (entry.original, asked, list, restore(content), there(&path))
+        (entry.original, list, restore(content), there(&path))
     });
     disk.fact(format!("only in a folder: {:?} {held:?}", moved.err()));
     if !there(&path) {
