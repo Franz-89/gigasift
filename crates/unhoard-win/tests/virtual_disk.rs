@@ -2571,6 +2571,10 @@ fn a_chosen_share_is_opened_like_a_folder() {
     let root = PathBuf::from(format!(r"\\localhost\{name}"));
     let scan = walk(&root, &volume);
     let new = || WinPlatform::new(&root, &scan.tree, scan.meta.volume_id, scan.method);
+    // Nothing there is zipped: a server may answer the time of the last change with another.
+    let shared = root.join(r"sub\file");
+    let told = ArchivePlatform.facts(&shared, &fs::symlink_metadata(&shared).unwrap());
+    assert_eq!(told.unwrap_err().kind(), io::ErrorKind::Unsupported);
     if volume.file_system == "exFAT" {
         // It has no ids to give, and nothing tells what is opened again from another.
         let why = new().map(|_| ()).unwrap_err().to_string();
@@ -2578,10 +2582,6 @@ fn a_chosen_share_is_opened_like_a_folder() {
         return;
     }
     let platform = new().unwrap();
-    // Nothing there is zipped: a server may answer the time of the last change with another.
-    let shared = root.join(r"sub\file");
-    let told = ArchivePlatform.facts(&shared, &fs::symlink_metadata(&shared).unwrap());
-    assert_eq!(told.unwrap_err().kind(), io::ErrorKind::Unsupported);
     let tree = &scan.tree;
     let root_name = tree.name(tree.root());
     let sub = tree.children(tree.root()).next().unwrap();

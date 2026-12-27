@@ -1,7 +1,7 @@
 //! The files of a scanned tree, as the search for duplicates reads them.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 
 use unhoard_actions::{Kind, PlaceKind};
 use unhoard_core::record::Flags;
@@ -10,18 +10,73 @@ use unhoard_dupes::{Source, Stamp};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF};
 
-use super::archive::{check_no_writer, named_streams, reparse_tag, standard_info};
+use super::archive::{
+    check_no_writer, compressed_in_place, named_streams, reparse_tag, standard_info,
+};
 use super::hooks::{self, Step};
 use super::item::{basic_info, io_error};
 use super::places::Protected;
 use super::{Held, WinPlatform};
 
-/// An item and what its reparse point, if it has one, asks of whoever reads it.
+/// What says how the content of a file is to be got from what the disk holds.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+struct Form {
+    /// The tag of its reparse point, if it has one.
+    point: Option<u32>,
+    /// Compressed into a stream of its own, which need not show as a reparse point.
+    in_place: bool,
+}
+
+impl Form {
+    fn of(file: &File) -> io::Result<Self> {
+        let attributes = basic_info(file)?.FileAttributes;
+        let point = if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            None
+        } else {
+            Some(reparse_tag(file, attributes)?)
+        };
+        Ok(Self {
+            point,
+            in_place: compressed_in_place(file),
+        })
+    }
+}
+
+/// An item and what its form asks of whoever reads it.
 struct Found {
     held: Held,
-    point: Option<u32>,
+    form: Form,
     /// Its content is what a filter of Windows makes of what the disk holds.
     filtered: bool,
+}
+
+/// A file open to be read. How it is read was chosen on the form it had, so [`Source::stamp`]
+/// fails once it has another: what has been read through it may not be its content.
+#[derive(Debug)]
+pub struct DupeFile {
+    file: File,
+    form: Form,
+}
+
+impl DupeFile {
+    fn check_form(&self) -> io::Result<()> {
+        if Form::of(&self.file)? != self.form {
+            return Err(refused("its reparse point or compression has changed"));
+        }
+        Ok(())
+    }
+}
+
+impl Read for DupeFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buffer)
+    }
+}
+
+impl Seek for DupeFile {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
+    }
 }
 
 /// The files of `tree` on the disk that `platform` was made for. Each is opened as the actions
@@ -66,34 +121,26 @@ impl<'t> DupeSource<'t> {
         if state.kind != kind || self.tree.flags(node).contains(Flags::LINK) || !same {
             return Err(refused("it is not what was scanned"));
         }
-        let point = reparse_point(held.item())?;
+        let form = Form::of(held.item())?;
+        let point = form.point;
         let filtered = matches!(point, Some(IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP));
         if point.is_some() && !filtered {
             return Err(refused("what it holds is not read as a file is"));
         }
         Ok(Found {
             held,
-            point,
+            form,
             filtered,
         })
     }
 }
 
-/// The tag of the reparse point of an open item, if it has one.
-fn reparse_point(file: &File) -> io::Result<Option<u32>> {
-    let attributes = basic_info(file)?.FileAttributes;
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return Ok(None);
-    }
-    reparse_tag(file, attributes).map(Some)
-}
-
 impl Source for DupeSource<'_> {
-    type File = File;
+    type File = DupeFile;
 
     /// Fails while another program has the file open for writing. Once it is open, others can go
     /// on reading, writing, renaming and deleting it.
-    fn open(&self, node: NodeId) -> io::Result<File> {
+    fn open(&self, node: NodeId) -> io::Result<DupeFile> {
         if self.tree.contains(node) && self.tree.flags(node).contains(Flags::DIRECTORY) {
             return Err(refused("a folder has no content to read"));
         }
@@ -101,16 +148,20 @@ impl Source for DupeSource<'_> {
         check_no_writer(found.held.item())?;
         hooks::reached(Step::ReadingChosen);
         let file = WinPlatform::reading(&found.held, found.filtered).map_err(io_error)?;
-        // It can have got a tag since the way to read it was chosen.
-        if reparse_point(&file)? != found.point {
-            return Err(refused("its reparse point has changed"));
-        }
+        let file = DupeFile {
+            file,
+            form: found.form,
+        };
+        // It can have changed since the way to read it was chosen.
+        file.check_form()?;
         Ok(file)
     }
 
     /// Fails while another program has the file open for writing. Where the disk keeps no time
     /// of the last change, `changed` is zero and the size and date are all there is.
-    fn stamp(&self, file: &File) -> io::Result<Stamp> {
+    fn stamp(&self, file: &DupeFile) -> io::Result<Stamp> {
+        file.check_form()?;
+        let file = &file.file;
         check_no_writer(file)?;
         let basic = basic_info(file)?;
         let size = standard_info(file)?.EndOfFile;
@@ -131,7 +182,7 @@ impl Source for DupeSource<'_> {
 
     fn has_extra_data(&self, node: NodeId) -> io::Result<bool> {
         let found = self.held(node)?;
-        named_streams(found.held.item(), found.point.unwrap_or(0))
+        named_streams(found.held.item(), found.form.point.unwrap_or(0))
     }
 }
 
@@ -155,4 +206,31 @@ pub fn excluded_from_duplicates(tree: &Tree, protected: &Protected) -> Vec<NodeI
     excluded.sort_unstable_by_key(|node| node.0);
     excluded.dedup();
     excluded
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Write;
+
+    use unhoard_core::scan::{Progress, Scanner};
+
+    use super::*;
+    use crate::walk::WalkScanner;
+
+    #[test]
+    fn nothing_can_be_written_through_a_file_opened_to_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("file"), "text").unwrap();
+        let scanner = WalkScanner {
+            root: temp.path().to_path_buf(),
+            threads: 1,
+        };
+        let scan = scanner.scan(&Progress::default()).unwrap();
+        let platform =
+            WinPlatform::new(temp.path(), &scan.tree, scan.meta.volume_id, scan.method).unwrap();
+        let node = scan.tree.children(scan.tree.root()).next().unwrap();
+        let mut reading = DupeSource::new(&platform, &scan.tree).open(node).unwrap();
+        assert!(reading.file.write_all(b"no").is_err());
+    }
 }

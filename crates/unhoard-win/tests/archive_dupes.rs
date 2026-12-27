@@ -4,7 +4,7 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
-use std::fs::{self, File, FileTimes, OpenOptions};
+use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -13,6 +13,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
@@ -22,7 +23,7 @@ use unhoard_archive::{
 };
 use unhoard_core::scan::{Progress, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::{Kind, Mismatch, Options, Report, Source, find, verify};
+use unhoard_dupes::{Kind, Mismatch, Options, Report, Source, Stamp, VerifyError, find, verify};
 use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, list_as};
 use unhoard_win::volume::volume_of;
 use unhoard_win::walk::WalkScanner;
@@ -383,7 +384,7 @@ fn a_file_being_read_can_still_be_used_and_the_stamp_tells() {
     let scanned = Scanned::new(temp.path());
     let source = scanned.source();
     let path = temp.path().join(&first);
-    let mut file: File = source.open(scanned.node(&first)).unwrap();
+    let mut file = source.open(scanned.node(&first)).unwrap();
     let before = source.stamp(&file).unwrap();
     assert_eq!(before.size, TEXT.len() as u64);
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
@@ -394,7 +395,6 @@ fn a_file_being_read_can_still_be_used_and_the_stamp_tells() {
     let mut content = Vec::new();
     file.read_to_end(&mut content).unwrap();
     assert_eq!(content, TEXT);
-    assert!(file.write_all(b"no").is_err());
 
     std::thread::sleep(Duration::from_millis(50));
     rewrite_keeping_date(&path, &TEXT.to_ascii_uppercase());
@@ -575,6 +575,98 @@ fn a_reparse_point_that_is_no_link_is_never_read() {
     assert_eq!(report.unread.len(), tags.len(), "{:?}", report.unread);
 }
 
+/// The source of the duplicate search, with a file that gets a reparse tag right after it has
+/// been opened for the first time.
+struct TaggedOnceOpen<'a> {
+    inner: DupeSource<'a>,
+    node: NodeId,
+    path: Mutex<Option<PathBuf>>,
+}
+
+impl<'a> Source for TaggedOnceOpen<'a> {
+    type File = <DupeSource<'a> as Source>::File;
+
+    fn open(&self, node: NodeId) -> io::Result<Self::File> {
+        let file = self.inner.open(node)?;
+        if node == self.node
+            && let Some(path) = self.path.lock().unwrap().take()
+        {
+            set_reparse(&path, 0x42);
+        }
+        Ok(file)
+    }
+
+    fn stamp(&self, file: &Self::File) -> io::Result<Stamp> {
+        self.inner.stamp(file)
+    }
+
+    fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
+        self.inner.list(node)
+    }
+
+    fn has_extra_data(&self, node: NodeId) -> io::Result<bool> {
+        self.inner.has_extra_data(node)
+    }
+}
+
+#[test]
+fn a_tag_that_comes_once_a_copy_is_open_keeps_it_from_being_removed() {
+    for tagged_is_kept in [false, true] {
+        let (temp, first, second) = two_copies();
+        let scanned = Scanned::new(temp.path());
+        let report = scanned.find();
+        let [group] = &report.groups[..] else {
+            panic!("{:?}", report.groups);
+        };
+        let (keep, doomed) = (scanned.node(&first), scanned.node(&second));
+        let (node, path) = if tagged_is_kept {
+            (keep, &first)
+        } else {
+            (doomed, &second)
+        };
+        let source = TaggedOnceOpen {
+            inner: scanned.source(),
+            node,
+            path: Mutex::new(Some(temp.path().join(path))),
+        };
+        let progress = Progress::default();
+        let checked = verify(&scanned.tree, &source, group, keep, &[doomed], &progress);
+        let mismatch = if tagged_is_kept {
+            match checked {
+                Err(VerifyError::Keep(mismatch)) => mismatch,
+                other => panic!("{other:?}"),
+            }
+        } else {
+            checked.unwrap().pop().unwrap().outcome.unwrap_err()
+        };
+        // Told by the handle that was open, before anything more was read through it.
+        assert!(
+            matches!(&mismatch, Mismatch::Io(error) if error.to_string().contains("changed")),
+            "{mismatch:?}"
+        );
+    }
+}
+
+#[test]
+fn a_file_compressed_once_it_is_open_is_no_longer_read_through_that_handle() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("program");
+    fs::write(&path, b"abcdefgh".repeat(12_800)).unwrap();
+    let scanned = Scanned::new(temp.path());
+    let source = scanned.source();
+    let reading = source.open(scanned.node("program")).unwrap();
+    source.stamp(&reading).unwrap();
+    let made = Command::new("compact")
+        .args(["/c", "/exe:xpress4k"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    assert!(on_disk(&path) < 102_400, "not compressed");
+    let refused = source.stamp(&reading).unwrap_err();
+    assert!(refused.to_string().contains("changed"), "{refused}");
+}
+
 #[test]
 fn a_tag_that_comes_before_the_file_is_opened_to_be_read_is_seen() {
     let (temp, first, _) = two_copies();
@@ -589,6 +681,10 @@ fn a_tag_that_comes_before_the_file_is_opened_to_be_read_is_seen() {
 /// Through the share that Windows makes of a drive for its administrators.
 #[test]
 fn nothing_on_a_network_volume_is_to_be_zipped() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        eprintln!("skipped: asks a share of this PC, only on GitHub's machines");
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("file");
     fs::write(&file, TEXT).unwrap();
@@ -596,10 +692,7 @@ fn nothing_on_a_network_volume_is_to_be_zipped() {
     let spelled = file.to_str().unwrap();
     let (drive, rest) = spelled.split_once(r":\").unwrap();
     let shared = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
-    let Ok(metadata) = fs::symlink_metadata(&shared) else {
-        eprintln!("skipped: {} cannot be reached", shared.display());
-        return;
-    };
+    let metadata = fs::symlink_metadata(&shared).unwrap();
     let told = ArchivePlatform.facts(&shared, &metadata);
     assert_eq!(told.unwrap_err().kind(), io::ErrorKind::Unsupported);
 }

@@ -274,7 +274,7 @@ pub(super) fn named_streams(file: &File, tag: u32) -> io::Result<bool> {
 
 /// Whether Windows holds the content of the file compressed in a stream of the file itself. With
 /// an image of Windows behind it, or with no filter to say, a stream of that name is other data.
-fn compressed_in_place(file: &File) -> bool {
+pub(super) fn compressed_in_place(file: &File) -> bool {
     // The version and the provider, then what the provider adds.
     let mut backing = [0u32; 32];
     let mut length = 0;

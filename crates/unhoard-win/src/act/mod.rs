@@ -17,7 +17,7 @@ mod item;
 pub mod places;
 
 pub use archive::ArchivePlatform;
-pub use dupes::{DupeSource, excluded_from_duplicates};
+pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
