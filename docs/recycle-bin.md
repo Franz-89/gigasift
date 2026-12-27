@@ -190,11 +190,11 @@ still hold.
 
 **The folder must be as Windows makes it** (`a_bin_of_our_own`). On NTFS and ReFS the folder of the
 user is protected from inheritance and gives full access to Administrators, SYSTEM and the user, and
-to nobody else; the order of the three does not matter. With inherited access, or with one entry
-more, Windows takes the Bin for damaged: entries in it are neither listed nor restored, further
-deletions are for good, and `SHQueryRecycleBinW` fails or does not return. The access of the outer
-folder does not matter so much: with an entry more everything worked. On exFAT there is no access to
-compare.
+to nobody else; the order of the three does not matter: Windows took each of the six as its own.
+With inherited access, or with one entry more, Windows takes the Bin for damaged: entries in it are
+neither listed nor restored, further deletions are for good, and `SHQueryRecycleBinW` fails or does
+not return. The access of the outer folder does not matter so much: with an entry more everything
+worked. On exFAT there is no access to compare.
 
 If the folder is missing, `SHQueryRecycleBinW` for the root makes it, the right way (`first_use`).
 It answers `0x80070003` for a share and for a `subst` drive, which have no Bin
@@ -225,14 +225,18 @@ earlier run, with no test that holds it.
 with the same user and a token without the rights of the administrators, as a program has that was
 not started as administrator. The entries are listed, counted and restored, both in a Bin that the
 elevated process had made and in one made without rights. The user then owns the card, as with an
-entry of the Shell, and also the folder if it was made without rights; the access list is the same.
-So the owner of the folder says nothing about whether it is sound. An item that the user may not
-delete cannot be opened for the move, and stays.
+entry of the Shell, and also the folder if it was made without rights, while one that the elevated
+process made belongs to Administrators; the access list is the same. So the owner of the folder says
+nothing about whether it is sound. An item that the user may not delete cannot be opened for the
+move, and stays.
 
 ## What a move by handle must do
 
 In this order, and all of it again at each move, as nothing found earlier is still true. Whatever is
-refused stays where it is.
+refused stays where it is, and nothing is written before step 10, but for the folders of the Bin
+that Windows makes in step 6. The test `all_the_steps_in_order` goes through it, for a file and for
+a folder with something inside, with the Bin missing, half there and whole. It leaves out step 2,
+and in step 8 no file was in the cloud.
 
 1. **The item is on a local fixed disk with NTFS, ReFS or exFAT**, asked of the volume of the opened
    item and not of the letter in its path: a `subst` letter hides which disk it is, and Windows has
@@ -241,46 +245,69 @@ refused stays where it is.
    else, the item would go to the Bin of that account, where the person at the PC neither sees nor
    restores it. Otherwise `NoBin::Unknown`. Not tried: it follows from the folder being that of the
    user of the process.
-3. **Nothing of the item is only in the cloud**, the item itself or anything inside a folder, looked
-   at again right before the move. Taken out of its folder, such a file may be deleted from the
-   cloud as well, while the Bin holds a name without content. Otherwise `NoBin::CloudOnly`. Not
-   tried: the machines have no cloud folder.
-4. **Both folders of the Bin are real folders**: `$RECYCLE.BIN` and, but for exFAT, the one of the
-   user in it. Open each itself (`FILE_FLAG_OPEN_REPARSE_POINT`), for listing and without
-   `FILE_SHARE_DELETE`, see that it is a folder and no reparse point, and keep it open until the
-   end. Through a junction the item would end in another folder, where nobody finds it. This comes
-   **before any call to the Shell**, which on exFAT does not return when a file is there
-   (`something_in_the_place_of_the_bin`). Only if one is missing, let `SHQueryRecycleBinW` make it,
-   then open and check both. Otherwise `NoBin::Unknown`.
-5. **The access list of the folder of the user is exactly the one above**, on NTFS and ReFS, in any
-   order and whoever owns the folder: with another, Windows neither shows nor restores what is in it
-   (`a_bin_of_our_own`). Otherwise `NoBin::Unknown`.
-6. **The Bin is on**, by the policies and the two values, read now. `MaxCapacity` 0 is off, also for
-   an empty file, which would otherwise fit (`what_is_lost`). Otherwise `NoBin::Disabled`.
-7. **There is room**, with a margin. Room taken is the sum of the sizes in the cards whose content
-   is there. A card without content counts nothing: restoring leaves it. A card of
-   version 1 counts like one of version 2: Windows itself lists and restores it, and a Bin in use
-   since before Windows 10 may hold some. A card with its content that cannot be read, is of
-   another version, or has not exactly the length of its version, makes the sum unknown:
-   `NoBin::Unknown`, never skipped (`cards_of_other_kinds`). We write only version 2. If the item does not fit,
-   `NoBin::Full`.
-8. **The item and the folders around it are held**: the folders for listing, without
-   `FILE_SHARE_DELETE`; the item with `DELETE`, sharing neither writing nor deletion. Close
-   everything inside it, or a folder does not move (`with_things_held`).
-9. **The card names the real place**, asked of the opened item (`GetFinalPathNameByHandleW`),
-   without `\\?\` in front. The path that led to it may stop working: reached through a `subst`
-   letter, the item comes back to where it was also when the letter is gone
+3. **The item is held**, itself and not what a link points to: with `DELETE` and
+   `FILE_READ_ATTRIBUTES`, sharing neither writing nor deletion, until the end. See that it is the
+   item of step 1, by volume and file number, or something else came in its place meanwhile. From
+   here on nobody writes to it, renames it or replaces it. **Whatever the later steps ask about the
+   item, its place, size and cloud state, they ask through this grip**: what was read before it may
+   have changed since. If somebody has it open for writing, it cannot be held, and stays. A folder
+   is held only itself: files in it can still be added, written to and removed.
+4. **The real place is known**, from the grip (`GetFinalPathNameByHandleW`), without `\\?\` in
+   front. This is what the card will say. The path that led to the item may stop working: reached
+   through a `subst` letter, the item comes back to where it was also when the letter is gone
    (`other_ways_to_the_disk`). On a volume mounted nowhere there is no such path: `NoBin::Unknown`.
-10. **The card is a new file** (`CREATE_NEW`), under six random letters or digits and the extension
-    of the item, flushed before the move. An extension longer than 100 characters is left out, or
-    the name in the Bin would be too long; Windows restores the item with its whole name all the
-    same (`moved_by_handle`). If the name is taken, take another one. Overwriting would leave the
-    older entry without its card: its content would be neither shown, nor restored, nor removed by
+   Hold the folders around it too, up to the root of the volume, for listing and without
+   `FILE_SHARE_DELETE`, or the place could be renamed (`with_things_held`).
+5. **The Bin is on**, by the policies and the two values, read now. `MaxCapacity` 0 is off, also for
+   an empty file, which would otherwise fit (`what_is_lost`). Otherwise `NoBin::Disabled`. This
+   comes before the next step, as `SHQueryRecycleBinW` makes the Bin also on a disk where it is off,
+   and writes the values of the volume that are missing (`all_the_steps_in_order`).
+6. **Both folders of the Bin are real folders**: `$RECYCLE.BIN` in the root of the real place and,
+   but for exFAT, the one of the user in it. Open each itself (`FILE_FLAG_OPEN_REPARSE_POINT`), for
+   listing and without `FILE_SHARE_DELETE`, see that it is a folder and no reparse point, and keep
+   it open until the end. Through a junction the item would end in another folder, where nobody
+   finds it. This comes **before any call to the Shell**, which on exFAT does not return when a file
+   is there (`something_in_the_place_of_the_bin`). Only if one is missing, let `SHQueryRecycleBinW`
+   make it, with the root of the real place (`GetVolumePathNameW`), be it a letter or a folder where
+   the volume is mounted (`other_ways_to_the_disk`), then open and check what was missing. The grip
+   of the item and of the folders does not stop Windows from making it. Otherwise `NoBin::Unknown`.
+7. **The access list of the folder of the user is exactly the one above**, on NTFS and ReFS: the
+   same three entries, in any order, whoever owns the folder. With another list, Windows neither
+   shows nor restores what is in it (`a_bin_of_our_own`). Otherwise `NoBin::Unknown`.
+8. **Nothing of the item is only in the cloud**: the item itself, asked through the grip, and
+   everything inside a folder. Taken out of its folder, such a file may be deleted from the cloud as
+   well, while the Bin holds a name without content. Otherwise `NoBin::CloudOnly`. Not tried: the
+   machines have no cloud folder.
+9. **There is room**, with a margin. The size of a file is asked through the grip. **What is inside
+   a folder cannot be held, so it is counted last**, in the same pass that looks for files in the
+   cloud and right before the card. Room taken is the sum of the sizes in the cards whose content is
+   there. A card without content counts nothing: restoring leaves it. A card of version 1 counts
+   like one of version 2: Windows itself lists and restores it, and a Bin in use since before
+   Windows 10 may hold some. A card with its content that cannot be read, is of another version, or
+   has not exactly the length of its version, makes the sum unknown: `NoBin::Unknown`, never skipped
+   (`cards_of_other_kinds`). If the item does not fit, `NoBin::Full`.
+10. **The card is a new file** (`CREATE_NEW`), of version 2, with the real place of step 4 and the
+    size of step 9. Its name is six random letters or digits and the extension of the item, and it
+    is flushed before the move. An extension longer than 100 characters is left out, or the name in
+    the Bin would be too long; Windows restores the item with its whole name all the same
+    (`moved_by_handle`). If the name is taken, take another one. Overwriting would leave the older
+    entry without its card: its content would be neither shown, nor restored, nor removed by
     emptying the Bin (`names_that_are_taken`, `an_entry_of_our_own`).
-11. **The move is `SetFileInformationByHandle` with `FileRenameInfo`**, the full path of the new
-    name and `ReplaceIfExists` false. Not `FileRenameInfoEx`, which exFAT refuses
-    (`moved_by_handle`). If it fails, remove the card, which is ours as the call before made it. If
-    it fails because the name of the content is taken, start again from 10 with another name.
+11. **The move is `SetFileInformationByHandle` with `FileRenameInfo`** on the grip of step 3, the
+    full path of the new name and `ReplaceIfExists` false. Not `FileRenameInfoEx`, which exFAT
+    refuses (`moved_by_handle`). Nothing inside a folder may be open, not even by us, or it does not
+    move (`with_things_held`). If the move fails, remove the card, which is ours as the step before
+    made it. If it fails because the name of the content is taken, start again from 10 with another
+    name.
+
+**What can still happen**, only to a folder, between the count of step 9 and the move:
+
+- Something is added to it or grows. It goes to the Bin with the rest and comes back with it, but
+  the card says the size that was counted. If it is more than the margin, the Bin holds more than
+  its capacity, and Windows may drop this entry or older ones whenever it likes.
+- A file in it becomes one that is only in the cloud, or such a file is added. It goes to the Bin
+  too, as step 8 no longer sees it.
+- A file in it is opened by somebody. Then the move fails and nothing moves.
 
 ## Not tried
 

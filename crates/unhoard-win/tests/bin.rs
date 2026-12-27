@@ -532,13 +532,18 @@ fn code(error: &io::Error) -> u32 {
 }
 
 fn id(path: &Path) -> u64 {
-    let file = hold(path, FILE_READ_ATTRIBUTES, ALL).unwrap();
+    identity(&hold(path, FILE_READ_ATTRIBUTES, ALL).unwrap()).1
+}
+
+/// The volume of the opened item and its number there.
+fn identity(file: &File) -> (u32, u64) {
     // SAFETY: every bit pattern is valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { mem::zeroed() };
     // SAFETY: `info` is writable for its size.
     let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     assert_ne!(read, 0, "{}", io::Error::last_os_error());
-    u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)
+    let number = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    (info.dwVolumeSerialNumber, number)
 }
 
 // The process that deletes.
@@ -1933,6 +1938,7 @@ fn step_by_step(
     // From here on what is asked of the item is asked of this grip.
     let grip = DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
     let grip = hold(item, grip, FILE_SHARE_READ).unwrap();
+    assert_eq!(identity(&grip), identity(&opened));
     let place = real_place(&grip).map_err(|_| No::Unknown)?;
     let root = root_of(&place);
     let mut around = Vec::new();
@@ -1975,13 +1981,6 @@ fn step_by_step(
         assert_eq!(list_of(&list), format!("D:P{}", only_for_the_user("OICI")));
     }
 
-    let itself = grip.metadata().unwrap();
-    let (size, cloud) = if itself.is_dir() {
-        count(&place)
-    } else {
-        (itself.len(), false)
-    };
-    assert!(!cloud && itself.file_attributes() & IN_THE_CLOUD == 0);
     let mut taken = 0;
     for file in fs::read_dir(&folder).unwrap() {
         let card = file.unwrap().path();
@@ -1995,6 +1994,14 @@ fn step_by_step(
             taken += entry.size;
         }
     }
+    // Last, as what is inside a folder can still change.
+    let itself = grip.metadata().unwrap();
+    let (size, cloud) = if itself.is_dir() {
+        count(&place)
+    } else {
+        (itself.len(), false)
+    };
+    assert!(!cloud && itself.file_attributes() & IN_THE_CLOUD == 0);
     let total = volume_of(&root).unwrap().total;
     let most = u64::from(most.unwrap_or(default_capacity(total))) * MB;
     if taken + size + MB > most {
@@ -2093,14 +2100,13 @@ fn all_the_steps_in_order() {
         assert_eq!(refused, Err(No::Disabled), "{what}");
         assert!(there(&item) && !there(&disk.bin()), "{what}");
         assert_eq!(volume_settings(), settings, "{what}");
-        // What asking the Shell first would have done.
-        let asked = shell(&["query".into()]);
-        disk.fact(format!(
-            "asked with the Bin off, {what}: {:x?}, made {}, settings {settings:?} then {:?}",
-            asked.query,
-            there(&disk.bin()),
-            volume_settings()
-        ));
+        // What asking the Shell first would have done: a Bin where it is off, and settings for it.
+        assert_eq!(shell(&["query".into()]).query, [(0, 0, 0)], "{what}");
+        assert!(there(&disk.bin()), "{what}");
+        let (most, off) = settings;
+        let total = volume_of(&disk.root).unwrap().total;
+        let written = (most.or(Some(default_capacity(total))), off.or(Some(0)));
+        assert_eq!(volume_settings(), written, "{what}");
     }
 
     // No room: of the size that the grip tells.
@@ -2749,12 +2755,6 @@ fn other_ways_to_the_disk() {
         public static extern int SHQueryRecycleBinW(string root, ref Info info); }'; \
         $i = New-Object Info; $i.Size = 24; \
         [Bin]::SHQueryRecycleBinW($env:UNHOARD_ARGUMENT, [ref]$i).ToString('x')";
-    let by_name = answer(ask, &volume, 30);
-    let made = there(&mounted.join("$RECYCLE.BIN"));
-    disk.fact(format!(
-        "asked by the name of the volume: {by_name:?}, made {made}"
-    ));
-    remove_if_there(&mounted.join("$RECYCLE.BIN"));
     let root = root_of(&path);
     assert_eq!(root, mounted.join(""));
     assert_eq!(
