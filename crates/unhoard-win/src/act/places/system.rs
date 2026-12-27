@@ -403,7 +403,7 @@ impl Source for Windows {
             installs: install_locations()?,
             synced,
             data,
-            program_folder: program.parent().map(Path::to_path_buf),
+            program: Some(program),
         })
     }
 }

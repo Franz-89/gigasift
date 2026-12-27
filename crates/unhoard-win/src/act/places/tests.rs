@@ -73,6 +73,7 @@ impl Sim {
         fs::write(root.join("pagefile.sys"), b"x").unwrap();
         set_system(&root.join("pagefile.sys"));
         fs::write(root.join(r"Program Files\App\app.exe"), b"x").unwrap();
+        fs::write(root.join(r"Tools\unhoard\unhoard.exe"), b"x").unwrap();
         Self { _temp: temp, root }
     }
 
@@ -108,7 +109,7 @@ impl Sim {
             installs: vec![at(r"Program Files\App").into()],
             synced: vec![at(r"Users\me\OneDrive").into()],
             data: vec![at(r"Users\me\AppData\Local\Unhoard")],
-            program_folder: Some(at(r"Tools\unhoard")),
+            program: Some(at(r"Tools\unhoard\unhoard.exe")),
         }
     }
 
@@ -230,7 +231,8 @@ fn every_kind_of_place_is_found() {
         (r"Users\other", vec![OtherProfile]),
         (r"Users\me\OneDrive", vec![Synced]),
         (r"Users\me\AppData\Local\Unhoard", vec![OwnData]),
-        (r"Tools\unhoard", vec![OwnData]),
+        (r"Tools\unhoard\unhoard.exe", vec![OwnData]),
+        (r"Tools\unhoard", vec![]),
         ("Tools", vec![]),
     ] {
         assert_eq!(kinds(&tree, &protected, path), expected, "{path}");
@@ -251,6 +253,96 @@ fn every_kind_of_place_is_found() {
     assert_eq!(
         verdict(&tree, &protected, r"Users\me\OneDrive\notes"),
         Verdict::Warned(Warning::InSynced(synced))
+    );
+}
+
+#[test]
+fn this_pc_names_the_executable_and_not_its_folder() {
+    let pc = super::system::Windows.pc(&std::env::temp_dir()).unwrap();
+    assert_eq!(pc.program, Some(std::env::current_exe().unwrap()));
+}
+
+#[test]
+fn what_lies_beside_the_program_stays_free() {
+    let sim = Sim::new();
+    let program = sim.at(r"Users\me\Downloads\stuff\unhoard.exe");
+    fs::write(&program, b"x").unwrap();
+    fs::write(sim.at(r"Users\me\Downloads\stuff\movie.mkv"), b"x").unwrap();
+    let (tree, result) = sim.with(|pc| pc.program = Some(program.clone()));
+    let protected = result.unwrap();
+    assert_eq!(
+        verdict(&tree, &protected, r"Users\me\Downloads\stuff\movie.mkv"),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        refused_as(&tree, &protected, r"Users\me\Downloads\stuff\unhoard.exe"),
+        PlaceKind::OwnData
+    );
+    assert_eq!(
+        refused_as(&tree, &protected, r"Users\me\Downloads"),
+        PlaceKind::RootOnly
+    );
+    let holding = verdict(&tree, &protected, r"Users\me\Downloads\stuff");
+    assert!(
+        matches!(
+            holding,
+            Verdict::Refused(Refusal::Holds(place)) if place.kind == PlaceKind::OwnData
+        ),
+        "{holding:?}"
+    );
+}
+
+#[test]
+fn a_file_of_windows_that_a_rule_proposes_is_free_and_no_other() {
+    let sim = Sim::new();
+    for file in [
+        r"Windows\MEMORY.DMP",
+        r"Windows\other.dmp",
+        r"Windows\System32\MEMORY.DMP",
+        r"Windows\Minidump\one.dmp",
+    ] {
+        fs::write(sim.at(file), b"x").unwrap();
+    }
+    let (tree, result) = sim.with(|_| {});
+    let protected = result.unwrap();
+    assert_eq!(
+        kinds(&tree, &protected, r"Windows\MEMORY.DMP"),
+        [PlaceKind::Free]
+    );
+    for path in [r"Windows\MEMORY.DMP", r"Windows\Minidump\one.dmp"] {
+        assert_eq!(verdict(&tree, &protected, path), Verdict::Allowed, "{path}");
+    }
+    for path in [r"Windows\other.dmp", r"Windows\System32\MEMORY.DMP"] {
+        assert_eq!(
+            refused_as(&tree, &protected, path),
+            PlaceKind::Locked,
+            "{path}"
+        );
+    }
+    assert_eq!(refused_as(&tree, &protected, "Windows"), PlaceKind::Locked);
+
+    // A folder of that name is not the file a rule proposes.
+    let sim = Sim::new();
+    fs::create_dir(sim.at(r"Windows\MEMORY.DMP")).unwrap();
+    let (tree, result) = sim.with(|_| {});
+    assert!(kinds(&tree, &result.unwrap(), r"Windows\MEMORY.DMP").is_empty());
+}
+
+#[test]
+fn own_data_made_after_the_scan_is_told_as_missing() {
+    let sim = Sim::new();
+    fs::remove_dir_all(sim.at(r"Users\me\AppData\Local\Unhoard")).unwrap();
+    let tree = scan(&sim.root);
+    fs::create_dir_all(sim.at(r"Users\me\AppData\Local\Unhoard\scans")).unwrap();
+    let protected = protect(&tree, &sim.root, &sim).unwrap();
+    assert_eq!(
+        protected.missing,
+        [sim.at(r"Users\me\AppData\Local\Unhoard")]
+    );
+    assert!(Guard::new(&tree, &protected.places).is_ok());
+    assert_eq!(
+        refused_as(&tree, &protected, r"Tools\unhoard\unhoard.exe"),
+        PlaceKind::OwnData
     );
 }
 
@@ -643,11 +735,14 @@ fn the_places_of_this_pc_are_found() {
     // A tree of the folders the places lie in, not of the whole volume.
     let pc = super::system::Windows.pc(&volume).unwrap();
     let mut paths = vec![pc.windows.clone(), pc.profile.clone()];
-    paths.extend(FREE_IN_THIS_WINDOWS.map(|name| pc.windows.join(name)));
+    let free = super::FREE_FOLDERS_IN_WINDOWS
+        .iter()
+        .chain(&super::FREE_FILES_IN_WINDOWS);
+    paths.extend(free.map(|name| pc.windows.join(name)));
     paths.extend(pc.program_files.iter().cloned());
     paths.extend(pc.folders.iter().cloned());
     paths.extend(pc.data.iter().cloned());
-    paths.extend(pc.program_folder.clone());
+    paths.extend(pc.program.clone());
     for raw in pc.profiles.iter().chain(&pc.installs).chain(&pc.synced) {
         paths.extend(super::system::cleaned(raw));
     }
@@ -682,6 +777,7 @@ fn the_places_of_this_pc_are_found() {
         PlaceKind::OwnData,
         PlaceKind::Synced,
         PlaceKind::FreeInside,
+        PlaceKind::Free,
     ] {
         println!("{kind:?} {}", count(kind));
     }
@@ -690,8 +786,6 @@ fn the_places_of_this_pc_are_found() {
     assert!(count(PlaceKind::FreeInside) >= 1);
     assert!(Guard::new(&tree, &protected.places).is_ok());
 }
-
-const FREE_IN_THIS_WINDOWS: [&str; 3] = super::FREE_IN_WINDOWS;
 
 /// The root of a volume with the entries of every folder on the way to the
 /// paths, and nothing below them.

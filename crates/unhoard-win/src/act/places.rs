@@ -29,7 +29,8 @@ use crate::walk::absolute;
 pub struct Protected {
     pub places: Vec<Place>,
     /// Places Windows names that are not on this PC, or are on a server that was
-    /// not asked because the scan is of a local disk.
+    /// not asked because the scan is of a local disk, and data of Unhoard that
+    /// the tree does not have yet.
     pub missing: Vec<PathBuf>,
 }
 
@@ -100,15 +101,19 @@ struct Pc {
     installs: Vec<OsString>,
     synced: Vec<OsString>,
     data: Vec<PathBuf>,
-    program_folder: Option<PathBuf>,
+    /// The executable alone: it is one file that people start from Downloads or
+    /// the desktop, whose other content is theirs.
+    program: Option<PathBuf>,
 }
 
 trait Source {
     fn pc(&self, root: &Path) -> io::Result<Pc>;
 }
 
-/// Folders of Windows whose content a rule may propose to delete.
-const FREE_IN_WINDOWS: [&str; 3] = ["Temp", "Minidump", "LiveKernelReports"];
+/// What a rule may propose to delete inside the folder of Windows: the content
+/// of these folders, and these files.
+const FREE_FOLDERS_IN_WINDOWS: [&str; 3] = ["Temp", "Minidump", "LiveKernelReports"];
+const FREE_FILES_IN_WINDOWS: [&str; 1] = ["MEMORY.DMP"];
 /// Names Windows gives to folders at the root of a volume.
 const AT_VOLUME_ROOT: [&str; 6] = [
     "$Recycle.Bin",
@@ -126,6 +131,8 @@ const MOST_LINKS: usize = 63;
 /// A real position on the disk, to be protected.
 struct Location {
     path: PathBuf,
+    /// As Windows names it.
+    spelled: PathBuf,
     kind: PlaceKind,
 }
 
@@ -180,7 +187,11 @@ impl Finder {
 
     fn add_one(&mut self, path: &Path, kind: PlaceKind) -> bool {
         match locate(path) {
-            Looked::Found { real, .. } => self.found.push(Location { path: real, kind }),
+            Looked::Found { real, .. } => self.found.push(Location {
+                path: real,
+                spelled: path.to_path_buf(),
+                kind,
+            }),
             Looked::Blocked { above } => self.hidden.push(Hidden {
                 spelled: path.to_path_buf(),
                 above,
@@ -193,7 +204,11 @@ impl Finder {
     /// The link itself, not what it leads to.
     fn add_one_link(&mut self, at: &Path, kind: PlaceKind) -> bool {
         match system::locate_entry(at) {
-            Looked::Found { real, .. } => self.found.push(Location { path: real, kind }),
+            Looked::Found { real, .. } => self.found.push(Location {
+                path: real,
+                spelled: at.to_path_buf(),
+                kind,
+            }),
             Looked::Blocked { above } => self.hidden.push(Hidden {
                 spelled: at.to_path_buf(),
                 above,
@@ -272,14 +287,19 @@ fn fixed_places(finder: &mut Finder, pc: &Pc) {
     finder.place(&pc.windows, PlaceKind::Locked);
     // An exception must not reach, through a link, outside the folder of Windows.
     if let Looked::Found { real: windows, .. } = locate(&pc.windows) {
-        for name in FREE_IN_WINDOWS {
-            if let Looked::Found { real, .. } = locate(&pc.windows.join(name))
+        let folders = FREE_FOLDERS_IN_WINDOWS.map(|name| (name, false, PlaceKind::FreeInside));
+        let files = FREE_FILES_IN_WINDOWS.map(|name| (name, true, PlaceKind::Free));
+        for (name, is_file, kind) in folders.into_iter().chain(files) {
+            let spelled = pc.windows.join(name);
+            if let Looked::Found { real, file } = locate(&spelled)
+                && file == is_file
                 && real != windows
                 && real.starts_with(&windows)
             {
                 finder.found.push(Location {
                     path: real,
-                    kind: PlaceKind::FreeInside,
+                    spelled,
+                    kind,
                 });
             }
         }
@@ -317,7 +337,7 @@ fn user_places(finder: &mut Finder, pc: &Pc) {
     for folder in &pc.data {
         finder.place(folder, PlaceKind::OwnData);
     }
-    if let Some(folder) = &pc.program_folder {
+    if let Some(folder) = &pc.program {
         finder.place(folder, PlaceKind::OwnData);
     }
 }
@@ -381,6 +401,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
 fn map(tree: &Tree, pc: &Pc, finder: Finder) -> Result<Protected, PlacesError> {
     let mut places = Vec::new();
     let mut done = HashSet::new();
+    let mut missing = Vec::new();
     let mut add = |node: NodeId, kind: PlaceKind| {
         if done.insert((node, kind)) {
             places.push(Place { node, kind });
@@ -392,6 +413,12 @@ fn map(tree: &Tree, pc: &Pc, finder: Finder) -> Result<Protected, PlacesError> {
             match descend(tree, below) {
                 Ok(node) => add(node, location.kind),
                 Err(()) if finder.covered(tree, &location.path) => {}
+                // Made by the first save, after the first scan. What the tree
+                // lacks cannot be chosen, and a folder found to hold more than
+                // the tree says is left alone.
+                Err(()) if location.kind == PlaceKind::OwnData => {
+                    missing.push(location.spelled.clone());
+                }
                 Err(()) => return Err(PlacesError::NotInTree(location.path.clone())),
             }
         } else if finder.root.starts_with(&location.path) && covers_content(&finder, location) {
@@ -419,7 +446,7 @@ fn map(tree: &Tree, pc: &Pc, finder: Finder) -> Result<Protected, PlacesError> {
         }
     }
 
-    let mut missing = finder.missing;
+    missing.extend(finder.missing);
     missing.sort_unstable();
     missing.dedup();
     Ok(Protected { places, missing })
