@@ -96,5 +96,8 @@ Same machine and volume, time of the whole process, from the start to the end.
 | WizTree 4.35 | 22.0, 22.3, 23.5 | 978 | as administrator, with the export of the first level of folders, without which it cannot be timed |
 | TreeSize Free 4.8.1 | 45.0, 45.8, 57.3 | 392 | elevated, until its process stops working; measured five hours earlier |
 
+Without administrator rights Unhoard reads folder by folder: 17.8 s on the same volume, with 607
+folders or files it may not read and 5% of the used space unattributed (one run, by hand).
+
 Unhoard has no window yet, so the time to draw one is not in its figures. The peak memory of
 WizTree is from an earlier run on the same day.

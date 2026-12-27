@@ -473,6 +473,6 @@ Un file per volume, `<volume_id in esadecimale>.unhd`, leggibile solo dall'utent
 ### Task 5.2: decisione con l'utente
 
 - [x] **Passo 1:** chiedere all'utente se installare TreeSize Free e WizTree per il confronto; in caso affermativo, misurare sullo stesso disco e aggiungere i tempi a `docs/bench.md`.
-- [ ] **Passo 2:** provare insieme all'utente la richiesta senza privilegi, un'unità USB e, se disponibile, un disco meccanico.
+- [x] **Passo 2:** provare insieme all'utente la scansione senza privilegi (riuscita, con avvisi e cartelle non leggibili contate) e un disco di rete (riuscita). Unità USB e disco meccanico non disponibili: da provare prima della pubblicazione.
 - [ ] **Passo 3:** presentare i risultati. Se gli obiettivi non sono raggiunti, decidere con l'utente prima di scrivere il piano 2.
 - [ ] **Passo 4:** spostare questo piano in `docs/plans/archivio/`.
