@@ -213,6 +213,7 @@ impl TreeBuilder {
         let by_file_id = self.index_by_file_id();
         go_on()?;
         let orphaned = self.resolve_parents(&by_file_id);
+        let by_file_id = by_file_id.into_iter().map(|(_, n)| n).collect();
         go_on()?;
         let orphaned_cycles = self.cycle_members();
         go_on()?;
@@ -267,27 +268,29 @@ impl TreeBuilder {
         self.parent_ids.push(parent_id);
     }
 
-    /// Node indices sorted by file id, then by arrival.
-    fn index_by_file_id(&self) -> Vec<u32> {
-        let mut index: Vec<u32> = (0..self.nodes.len() as u32).collect();
-        index.sort_unstable_by_key(|&i| (self.nodes[i as usize].file_id, i));
+    /// File ids with their node indices, sorted by file id, then by arrival.
+    ///
+    /// The ids are there because looking each up in its node, all over the
+    /// memory, takes most of the time of sorting and searching.
+    fn index_by_file_id(&self) -> Vec<(u64, u32)> {
+        let ids = self.nodes.iter().map(|node| node.file_id);
+        let mut index: Vec<_> = ids.zip(0..).collect();
+        index.sort_unstable();
         index
     }
 
     /// Sets the parent of every node and returns those whose parent is not a
     /// known directory. Links are never followed, so they hold nothing.
-    fn resolve_parents(&mut self, by_file_id: &[u32]) -> Vec<u32> {
+    fn resolve_parents(&mut self, by_file_id: &[(u64, u32)]) -> Vec<u32> {
         let mut orphaned = Vec::new();
         for (i, &parent_id) in self.parent_ids.iter().enumerate().skip(1) {
-            let first = by_file_id.partition_point(|&n| self.nodes[n as usize].file_id < parent_id);
-            let parent = by_file_id.get(first).copied().filter(|&n| {
-                let node = &self.nodes[n as usize];
-                node.file_id == parent_id
-                    && node.flags.contains(Flags::DIRECTORY)
-                    && !node.flags.contains(Flags::LINK)
+            let first = by_file_id.partition_point(|&(id, _)| id < parent_id);
+            let parent = by_file_id.get(first).filter(|&&(id, n)| {
+                let flags = self.nodes[n as usize].flags;
+                id == parent_id && flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::LINK)
             });
             match parent {
-                Some(parent) => self.nodes[i].parent = parent,
+                Some(&(_, parent)) => self.nodes[i].parent = parent,
                 None => orphaned.push(i as u32),
             }
         }
