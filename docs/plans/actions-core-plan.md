@@ -8,7 +8,7 @@
 
 - Solo metodi pubblici di `Tree`. Nessuna ricorsione sulla profondità, nessun panic su dati del disco o del registro, nessun errore perso.
 - Nessuna chiamata di sistema, tranne il file del registro. Nessun codice per Windows.
-- Costo lineare (con un logaritmo dove si cerca un file per identificativo) nei nodi scelti e nel loro contenuto, anche con dati costruiti apposta: cartelle profonde un milione di livelli, un file con un milione di nomi.
+- Costo lineare (con un logaritmo dove si cerca un file per identificativo) nei nodi scelti e nel loro contenuto, anche con dati costruiti apposta: cartelle profonde un milione di livelli, un file con un milione di nomi. Unica eccezione: nell'esecuzione ogni elemento costa anche la lunghezza del suo percorso, che i sistemi limitano.
 - I motivi sono dati (`enum`), mai testo da mostrare.
 - In dubbio si rifiuta o si salta: mai si elimina.
 - Un ramo e una PR per passo verso `initial-development`; revisione di un agente diverso da chi ha scritto; merge solo con la CI verde.
@@ -96,32 +96,30 @@ pub struct Shared { pub allocated: u64, pub items: Vec<usize> }
 - Ordine: prima il Cestino, poi gli zip, ciascuno nell'ordine della richiesta.
 - La compressione sul posto si aggancerà con una nuova voce di `Choice` e `Action`.
 
-- [ ] `Plan` con test: cartella e contenuto, doppioni, richieste in conflitto, zip con dentro elementi da eliminare, nomi aggiuntivi dentro, fuori e divisi, collegamenti, avvisi, rifiuti, somme al limite
-- [ ] Un milione di nodi scelti in larghezza e in profondità, un file con moltissimi nomi: tempo lineare
-- [ ] Revisione, CI verde, merge
+- [x] `Plan` con test: cartella e contenuto, doppioni, richieste in conflitto, zip con dentro elementi da eliminare, nomi aggiuntivi dentro, fuori e divisi, collegamenti, avvisi, rifiuti, somme al limite
+- [x] Un milione di nodi scelti in larghezza e in profondità, un file con moltissimi nomi: tempo lineare
+- [x] Revisione, CI verde, merge
 
-## Passo C. Esecuzione (`actions-run`)
+## Passo C1. Esecuzione nel Cestino (`actions-run`)
 
 ```rust
 pub trait Platform {
     type Held;      // an opened item: what is checked is what is acted on
-    type Receipt;   // finds again, with certainty, one item put in the Bin
+    type Receipt;   // finds again, with certainty, one item this operation put in the Bin
     fn lasting_id(&self, file_id: u64) -> bool;
     fn open(&self, path: &[&[u8]]) -> Result<Self::Held, Failure>;
     fn state(&self, held: &Self::Held) -> Result<State, Failure>;
     fn contents(&self, held: &Self::Held, visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>) -> Result<(), Failure>;
     fn bin_accepts(&self, held: &Self::Held, size: &Size) -> Result<(), NoBin>;
     fn recycle(&self, held: Self::Held) -> Result<Option<Self::Receipt>, RecycleError>;
-    fn open_recycled(&self, receipt: &Self::Receipt) -> Result<Self::Held, Failure>;
-    fn delete(&self, held: Self::Held, approve: &mut dyn FnMut(&Entry<'_>) -> bool) -> Result<Deletion, Failure>;
 }
-pub struct State { pub file_id: u64, pub kind: Kind, pub logical: u64, pub modified: i64 }
+pub struct State { pub file_id: u64, pub kind: Kind, pub logical: u64, pub modified: i64, pub cloud: bool }
 pub enum Kind { File, Directory, Link }
 pub struct Entry<'a> { pub folder: u64, pub name: &'a [u8], pub state: State }  // folder: 0 is the item, n the n-th entry of this walk
-pub enum NoBin { Disabled, TooLarge, Full, PathTooLong, Unsupported, Unknown }
+pub struct Size { pub logical: u64, pub entries: u64, pub longest: u64, pub cloud: bool }       // longest: relative path in bytes, never less than in UTF-16 units
+pub enum NoBin { Disabled, TooLarge, Full, PathTooLong, Unsupported, CloudOnly, Unknown }
 pub enum Failure { Missing, InUse, Denied, Other(String) }
 pub enum RecycleError { NoBin(NoBin), Failed(Failure) }
-pub enum Deletion { Whole, Partial { left: u64 } }
 
 pub trait Ledger {   // step D writes it to a file
     fn intend(&mut self, intent: &Intent<'_>) -> io::Result<Ticket>;
@@ -129,29 +127,56 @@ pub trait Ledger {   // step D writes it to a file
 }
 pub type Before<'a> = dyn FnMut(&Item) -> Result<Prepared, Box<dyn Error + Send + Sync>> + 'a;
 pub struct Prepared { pub written: u64 }   // size of the archive just made; zero for a plain check
-
 pub fn run<P: Platform>(plan: &Plan<'_>, platform: &P, before: &mut Before<'_>, ledger: &mut dyn Ledger, progress: &Progress) -> Outcome<P::Receipt>;
+```
+
+- **Un elemento alla volta:** intenzione nel registro → per gli zip, prima una prova completa (apertura, stato, contenuto, Cestino), così non si crea un archivio inutile → `before` → apertura, stato, contenuto, Cestino → `recycle` → esito nel registro.
+- `before` viene sempre prima dell'ultimo controllo: può durare a lungo, e il controllo deve essere l'ultima cosa prima di agire.
+- `recycle` non elimina mai in modo definitivo, nemmeno voci più vecchie del Cestino: se non può, restituisce `NoBin` e l'elemento è messo da parte.
+- **Zip e Cestino non disponibile:** l'originale resta dov'è ed è saltato, non messo da parte. Metterlo da parte offrirebbe di eliminare per sempre una cartella che l'utente voleva conservare in un archivio.
+- **Zip con elementi da togliere prima** (`Item::after`): se uno di questi non è finito nel Cestino, lo zip è saltato, perché l'utente ha approvato l'archivio di ciò che resta.
+- Contenuto: ogni voce si riconosce dal percorso relativo, con un'impronta a 64 bit dalla chiave casuale per ogni esecuzione.
+- L'annullamento vale tra un elemento e l'altro e durante il controllo del contenuto, mai durante un'azione.
+- Registro: se l'intenzione non si scrive l'elemento non si tocca e l'operazione si ferma; se non si scrive l'esito l'operazione si ferma dopo quell'elemento e lo dice.
+- L'esito tiene separati spazio nel Cestino e byte scritti negli archivi, e contiene le `Change` per l'albero e i nodi da rileggere, quando non si sa che cosa è rimasto.
+- Chiamate sullo stesso `Held`: `open`, `state`, per le cartelle un `contents` completo, `bin_accepts`, `recycle`; il `Held` può essere lasciato in qualsiasi punto.
+- `open` vuole ogni componente sotto la radice uguale al nome sul disco, maiuscole comprese, e la radice deve essere ancora quella scansionata. `state` legge dall'elemento aperto; `contents` può usare gli elenchi delle cartelle, che per file con più nomi o aperti in scrittura possono essere in ritardo.
+- Se il sistema agisce solo per percorso, `recycle` blocca le cartelle intorno (l'elemento non si può, lo spostamento è una rinomina), riduce al minimo il tempo dall'ultimo controllo, controlla cosa è arrivato nel Cestino e, se non è quello, lo rimette a posto. Un suo errore può lasciare lo stato ignoto. Lo spazio del Cestino si giudica con un margine.
+- `State::cloud` vale per ciò che adesso non è sul disco, e leggerlo lo scaricherebbe: non è il `Flags::CLOUD` della scansione. È un cambiamento solo se la scansione non lo segnava; per il Cestino serve `NoBin::CloudOnly`, a meno che finisca di sicuro nel Cestino locale (`Size::cloud` lo segnala).
+- Un file senza identificativo del disco e senza data nota conta come cambiato.
+- Due voci con lo stesso nome nell'albero, all'elemento o a una cartella che lo contiene: `Ambiguous`, perché un nodo protetto potrebbe avere un doppione.
+- L'annullamento si ricontrolla dopo `before` e subito prima di `recycle`; non sostituisce un arresto per il registro.
+- Ogni elemento raggiunto va nel registro, anche `NotCleared`.
+- `rescan` contiene percorsi (`Tree::apply` non conserva i nodi): si rilegge ciò che c'è lì, o la cartella più vicina che esiste ancora se non c'è nulla, e la cartella di uno zip con `written` diverso da zero. `in_bin` è una stima dalla scansione.
+
+- [ ] Disco simulato condiviso dai test, con Cestino, elementi scambiati, errori e chiamate annotate
+- [ ] `run`: elemento cambiato, sostituito, sparito, diventato collegamento; contenuto nuovo, cambiato, sparito; identificativi inventati; file in uso; Cestino disattivato, elemento troppo grande, Cestino pieno, percorso troppo lungo; `before` che fallisce; zip con elementi da togliere prima; annullamento ed errore a metà; registro non scrivibile all'inizio e a metà
+- [ ] Modifiche per l'albero: l'albero aggiornato è uguale a una scansione nuova, anche con file a più nomi
+- [ ] Un milione di elementi e una cartella con un milione di voci: tempo lineare
+- [ ] Revisione, CI verde, merge
+
+## Passo C2. Eliminazione definitiva (`actions-final`)
+
+```rust
+// Platform also gets:
+fn open_recycled(&self, receipt: &Self::Receipt) -> Result<Self::Held, Failure>;
+fn delete(&self, held: Self::Held, approve: &mut dyn FnMut(&Entry<'_>) -> bool) -> Result<Deletion, Failure>;
+pub enum Deletion { Whole, Partial { left: u64 } }
+
+pub struct Irrevocable(());   // Irrevocable::confirmed_by_user(), consumed by each use
 pub fn review_set_aside<'t>(guard: &Guard<'t>, items: &[SetAside]) -> FinalPlan<'t>;
 pub fn delete_for_good<P: Platform>(plan: FinalPlan<'_>, consent: Irrevocable, ...) -> Outcome<P::Receipt>;
 pub fn free_now<P: Platform>(bin: InBin<P::Receipt>, consent: Irrevocable, ...) -> Freed<P::Receipt>;
 ```
 
-- **Un elemento alla volta:** intenzione nel registro → per gli zip, prima prova di apertura, stato e Cestino, così non si crea un archivio inutile → `before` → apertura, stato, contenuto, Cestino → azione → esito nel registro.
-- `before` viene sempre prima del controllo sul disco: può durare a lungo, e il controllo deve essere l'ultima cosa prima di agire.
-- `recycle` non elimina mai in modo definitivo: se non può, restituisce `NoBin` e l'elemento è messo da parte.
-- Contenuto: ogni voce si riconosce dal percorso relativo, con un'impronta a 64 bit dalla chiave casuale per ogni esecuzione. Dopo lo spostamento nel Cestino resta solo il riassunto del contenuto; `free_now` lo ricalcola nel Cestino e salta l'elemento se è diverso.
-- `review_set_aside` ritrova gli elementi nell'albero aggiornato per percorso e identità e li ricontrolla con le protezioni.
-- L'annullamento vale tra un elemento e l'altro e durante il controllo del contenuto, mai durante un'azione.
-- Registro: se l'intenzione non si scrive l'elemento non si tocca e l'operazione si ferma; se non si scrive l'esito l'operazione si ferma dopo quell'elemento e lo dice.
-- L'esito tiene separati `in_bin`, `freed` e `written` e contiene le `Change` per l'albero e i nodi da rileggere, quando non si sa che cosa è rimasto.
+- `review_set_aside` ritrova gli elementi nell'albero aggiornato per percorso e identità, li ricontrolla con le protezioni e dà i numeri di adesso: l'utente conferma quelli.
+- Prima il controllo completo, poi `delete`, che chiede l'approvazione di ogni voce appena prima di eliminarla: una cartella prima del suo contenuto. Ciò che non è approvato resta, con le cartelle che lo contengono.
+- Dell'elemento nel Cestino resta il riassunto del contenuto preso subito prima dello spostamento. `free_now` lo ricalcola nel Cestino e salta l'elemento se è diverso o se il Cestino non lo riconosce con certezza.
+- Durante l'eliminazione definitiva lo stato di ogni voce si legge dalla voce aperta, mai dall'elenco della cartella.
 
-- [ ] Disco simulato condiviso dai test, con Cestino, elementi scambiati, errori e chiamate annotate
-- [ ] `run`: elemento cambiato, sostituito, sparito, diventato collegamento; contenuto nuovo, cambiato, sparito; identificativi inventati; file in uso; Cestino disattivato, elemento troppo grande, Cestino pieno, percorso troppo lungo; `before` che fallisce; annullamento ed errore a metà; registro non scrivibile all'inizio e a metà
-- [ ] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; contenuto comparso durante l'eliminazione resta
-- [ ] `free_now`: non tocca ciò che era già nel Cestino, elementi ripristinati o cambiati
-- [ ] Modifiche per l'albero: l'albero aggiornato è uguale a una scansione nuova, anche con file a più nomi
+- [ ] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; albero aggiornato nel frattempo; contenuto comparso durante l'eliminazione resta
+- [ ] `free_now`: non tocca ciò che era già nel Cestino, elementi ripristinati, eliminati di nuovo o cambiati
 - [ ] Prove su cartelle temporanee vere, con una `Platform` di prova che ha un Cestino finto
-- [ ] Un milione di elementi e una cartella con un milione di voci: tempo lineare
 - [ ] Revisione, CI verde, merge
 
 ## Passo D. Registro (`actions-journal`)
