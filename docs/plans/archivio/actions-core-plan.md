@@ -1,7 +1,7 @@
 # Cuore delle azioni: piano di implementazione
 
 - **Obiettivo:** il crate `crates/unhoard-actions`: dice che cosa si può togliere, prepara l'elenco da rivedere, lo esegue tramite un trait e annota tutto in un registro.
-- **Autorità:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 1-3, 6, 8, 9 e 13; [incarico](../handoff/mac-actions.md).
+- **Autorità:** [documento di progetto](../../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 1-3, 6, 8, 9 e 13; [incarico](../../handoff/mac-actions.md).
 - **Dipendenze:** `unhoard-core`, `crc32fast` (già nel workspace, per il registro); `tempfile` nei test.
 
 ## Regole comuni
@@ -217,9 +217,9 @@ pub struct Logged { started, ended: Option<i64>, path: Vec<Vec<u8>>, action, siz
 - Gli esiti si rileggono come `Ending`; il testo del sistema o del controllo (al più 4096 byte) è dentro `Failure::Other` e `Skip::Refused`. Righe oltre 4 MiB non si scrivono né si leggono.
 - Un solo programma alla volta scrive nel registro, con un file di blocco accanto: se è occupato, l'operazione non parte.
 
-- [ ] Formato e lettura: percorsi non Unicode, riga tronca, riga rovinata, byte qualsiasi, voce interrotta
-- [ ] Scrittura: file non scrivibile, blocco, limite, accorciamento interrotto
-- [ ] Operazione completa con registro vero, disco simulato e interruzione a metà
-- [ ] Esempio completo nella documentazione del crate
-- [ ] Test su macOS con `parts-macos.yml`; piano in `docs/plans/archivio/`; descrizione della PR con funzioni, decisioni, punti aperti e garanzie richieste a Windows
-- [ ] Revisione, CI verde, merge
+- [x] Formato e lettura: percorsi non Unicode, riga tronca, riga rovinata, byte qualsiasi, voce interrotta
+- [x] Scrittura: file non scrivibile, blocco, limite, accorciamento interrotto
+- [x] Operazione completa con registro vero, disco simulato e interruzione a metà
+- [x] Esempio completo nella documentazione del crate
+- [x] Test su macOS con `parts-macos.yml`; piano in `docs/plans/archivio/`; descrizione della PR con funzioni, decisioni, punti aperti e garanzie richieste a Windows
+- [x] Revisione, CI verde, merge
