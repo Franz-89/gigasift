@@ -221,13 +221,18 @@ folder around it: seen in an earlier run, with no test that holds it.
 
 ## Decision
 
-To be taken by the coordinator. The evidence for each way:
+**Items go to the Bin by a move of the opened handle, with a card of ours, under the six conditions
+above.** `IFileOperation` is not used, not even as a fallback.
 
-- **`IFileOperation`**: it answers questions 1, 3 and 6 as we need, and keeps to the format of Windows
-  by itself. It fails question 2: one case, but a loss for good that nothing announces, and our own
-  check of the size cannot close it, because the process may use a capacity it read earlier.
-- **Move by handle**: no way was found to lose anything, and the item moved is the one that was
-  opened. What it asks for in exchange is above. It writes a format that Microsoft does not document,
-  so a new version of Windows needs these tests before it is trusted.
-
-Recommended: the move by handle.
+- `IFileOperation` answers questions 1, 3 and 6 as we need and keeps to the format of Windows by
+  itself. It fails question 2: one case, but a loss for good that nothing announces, and our own check
+  of the size cannot close it, because the process may use a capacity it read earlier.
+- With the move by handle no way was found to lose anything, and the item moved is the one that was
+  opened and checked.
+- An item that does not fit is refused, never moved beyond the capacity: Windows may drop such an
+  entry, and older ones with it, whenever it likes.
+- The price is a format that Microsoft does not document. Whatever differs from what is described
+  here (version of the card, access of the folder, kind of volume) is refused with `NoBin::Unknown`,
+  and the tests are repeated on new versions of Windows.
+- Windows 10 and a user without administrator rights are tried by hand, on a folder made for it,
+  before the first release that moves anything.
