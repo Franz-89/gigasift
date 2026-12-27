@@ -17,7 +17,7 @@ use std::mem::{self, offset_of};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -111,17 +111,48 @@ fn set_volume(name: &str, value: u32) {
     set(HKEY_CURRENT_USER, &volume_key(), name, value);
 }
 
-fn powershell(script: &str, argument: &str) -> String {
-    let output = Command::new("powershell")
+/// Runs a script of Windows PowerShell. `None` if it did not end by itself: then a window waits
+/// for an answer.
+fn answer(script: &str, argument: &str, seconds: u64) -> Option<String> {
+    let mut child = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("UNHOARD_ARGUMENT", argument)
         // The one of PowerShell 7, which runs these tests, hides the modules of this one.
         .env_remove("PSModulePath")
-        .output()
+        .stdout(Stdio::piped())
+        .spawn()
         .unwrap();
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{script}: {errors}");
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    let text = read_all(child.stdout.take().unwrap());
+    let status = wait(&mut child, seconds)?;
+    let text = text.join().unwrap();
+    assert!(status.success(), "{script}: {text}");
+    Some(text.trim().to_owned())
+}
+
+fn powershell(script: &str, argument: &str) -> String {
+    answer(script, argument, 120).unwrap()
+}
+
+fn read_all(mut output: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut text = Vec::new();
+        output.read_to_end(&mut text).unwrap();
+        String::from_utf8_lossy(&text).into_owned()
+    })
+}
+
+/// Waits for the end of a process of ours, and ends it when the time is over.
+fn wait(child: &mut Child, seconds: u64) -> Option<ExitStatus> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(seconds) {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    None
 }
 
 /// The access list of a file or folder, in the language of Windows.
@@ -747,31 +778,12 @@ fn shell(commands: &[String]) -> Report {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut output = child.stdout.take().unwrap();
-    let reader = thread::spawn(move || {
-        let mut text = Vec::new();
-        output.read_to_end(&mut text).unwrap();
-        String::from_utf8_lossy(&text).into_owned()
-    });
-    let started = Instant::now();
-    let mut report = Report::default();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if started.elapsed()
-            > Duration::from_secs(if commands.iter().any(|line| line.starts_with("wait")) {
-                60
-            } else {
-                15
-            })
-        {
-            report.hung = true;
-            child.kill().unwrap();
-            child.wait().unwrap();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
+    let reader = read_all(child.stdout.take().unwrap());
+    let waits = commands.iter().any(|line| line.starts_with("wait"));
+    let status = wait(&mut child, if waits { 60 } else { 15 });
+    let mut report = Report {
+        hung: status.is_none(),
+        ..Report::default()
     };
     let text = reader.join().unwrap();
     if let Some(status) = status {
@@ -815,7 +827,8 @@ fn recycle(path: &Path, flags: u32, rules: &str) -> Report {
 
 /// Moves what the handle has open, and nothing else, to a name that must be free.
 fn rename(item: &File, target: &Path) -> io::Result<()> {
-    rename_as(item, FileRenameInfoEx, None, &long(target))
+    // The class every file system takes: exFAT knows no other.
+    rename_as(item, FileRenameInfo, None, &long(target))
 }
 
 fn rename_as(item: &File, class: i32, folder: Option<&File>, target: &Path) -> io::Result<()> {
@@ -873,10 +886,14 @@ fn listed() -> Vec<[String; 4]> {
 /// Restores an entry with the command of Explorer.
 fn restore(content: &Path) -> bool {
     let script = "foreach ($i in (New-Object -ComObject Shell.Application).NameSpace(10).Items()) { \
-        if ($i.Path -eq $env:UNHOARD_ARGUMENT) { $i.InvokeVerb('undelete') } }; \
-        for ($n = 0; $n -lt 50 -and (Test-Path -LiteralPath $env:UNHOARD_ARGUMENT); $n++) \
+        if ($i.Path -eq $env:UNHOARD_ARGUMENT) { $i.InvokeVerb('undelete'); 'asked' } }; \
+        for ($n = 0; $n -lt 30 -and (Test-Path -LiteralPath $env:UNHOARD_ARGUMENT); $n++) \
         { Start-Sleep -Milliseconds 100 }";
-    powershell(script, content.to_str().unwrap());
+    match answer(script, content.to_str().unwrap(), 20).as_deref() {
+        None => println!("FACT restoring {} asks something", content.display()),
+        Some("asked") => {}
+        Some(_) => println!("FACT {} is not listed", content.display()),
+    }
     !there(content)
 }
 
@@ -1934,22 +1951,42 @@ fn who_makes_room() {
     show("the Bin is listed", 5);
     let at = fill();
     let last = file(at.join("e"), 6 * MB);
-    let script = "Add-Type -AssemblyName Microsoft.VisualBasic; \
-        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:UNHOARD_ARGUMENT, 'OnlyErrorDialogs', 'SendToRecycleBin'); \
-        Start-Sleep 5";
-    powershell(script, last.to_str().unwrap());
-    show("deleted with SHFileOperation", 5);
+    let script = "$w = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('9BA05972-F6A8-11CF-A442-00A0C90A8F39')); \
+        if ($w.Count -eq 0) { Start-Process explorer 'C:\\'; Start-Sleep 5 }; \
+        $p = $env:UNHOARD_ARGUMENT; $a = $w.Item(0).Document.Application; \
+        $a.NameSpace((Split-Path $p)).ParseName((Split-Path $p -Leaf)).InvokeVerb('delete'); \
+        Start-Sleep 5; \"$($w.Count) windows, left $(Test-Path $p)\"";
+    let output = powershell(script, last.to_str().unwrap());
+    show(&format!("deleted by Explorer itself: {output}"), 30);
+
+    let at = fill();
+    let mut fillers = Vec::new();
+    let free = || {
+        let script = "(Get-PSDrive $env:UNHOARD_ARGUMENT).Free";
+        powershell(script, &disk.root.to_str().unwrap()[..1])
+            .parse::<u64>()
+            .unwrap()
+    };
+    fillers.push(file(at.join("filler"), free() - 3 * MB));
+    let report = recycle(&file(at.join("e"), MB), USUAL, "refuse");
+    disk.fact(format!("ROOM on a full disk with {} free {report}", free()));
+    show("the disk is full", 30);
+    remove(&fillers[0]);
+
     fill();
-    let _ = Command::new("explorer")
-        .arg("shell:RecycleBinFolder")
-        .status();
-    show("the Bin is opened in Explorer", 20);
+    let output = powershell(
+        "$t = Get-ScheduledTask | Where-Object TaskName -in 'SilentCleanup','StorageSense','StartComponentCleanup' | \
+        ForEach-Object { $_.TaskName }; Start-ScheduledTask -TaskPath '\\Microsoft\\Windows\\DiskCleanup\\' -TaskName SilentCleanup -ErrorAction SilentlyContinue; \"$t\"",
+        "",
+    );
+    show(&format!("Disk Cleanup by itself ({output})"), 60);
+
     fill();
     powershell(
         "Stop-Process -Name explorer -Force; Start-Sleep 3; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }",
         "",
     );
-    show("Explorer starts again", 60);
+    show("Explorer starts again", 240);
 }
 
 /// The Bin takes what is moved there by handle, in every way the system offers.
