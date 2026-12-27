@@ -57,7 +57,7 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 
-use crate::ci_disk::{done, drive, expected, only_on_hosted_runners, text, wide};
+use crate::ci_disk::{done, drive, expected, text, wide};
 use crate::standard_user::{restricted_token, run_with_token};
 
 const NO_WINDOWS: u32 = 0x4 | 0x10 | 0x200 | 0x400;
@@ -1842,7 +1842,7 @@ fn cards_of_other_kinds() {
         bytes[..8].copy_from_slice(&number.to_le_bytes());
         bytes
     };
-    // Up to Windows 8: no length, and always room for 260 characters.
+    // Before Windows 10: no length, and always room for 260 characters.
     let first = |path: &Path| {
         let mut bytes = version(1, path);
         bytes.drain(24..28);
@@ -1850,14 +1850,23 @@ fn cards_of_other_kinds() {
         bytes
     };
     let longer = |path: &Path| [version(2, path), vec![7; 10]].concat();
+    /// What Windows does with an entry that has such a card.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Taken {
+        AsItsOwn,
+        /// Shown without a name, and whoever asks to restore it crashes.
+        Crashes,
+        NotSeen,
+    }
+    use Taken::{AsItsOwn, Crashes, NotSeen};
     type Make<'a> = &'a dyn Fn(&Path) -> Vec<u8>;
-    let kinds: [(&str, Make); 4] = [
-        ("version 1", &first),
-        ("version 3", &|path| version(3, path)),
-        ("version 0", &|path| version(0, path)),
-        ("more after the path", &longer),
+    let kinds: [(&str, Taken, Make); 4] = [
+        ("version 1", AsItsOwn, &first),
+        ("version 3", Crashes, &|path| version(3, path)),
+        ("version 0", NotSeen, &|path| version(0, path)),
+        ("more after the path", AsItsOwn, &longer),
     ];
-    for (what, make) in kinds {
+    for (what, taken, make) in kinds {
         disk.reset();
         let original = at.join("old.txt");
         let content = file(user.join("$RUNH001.txt"), 5);
@@ -1870,7 +1879,7 @@ fn cards_of_other_kinds() {
         let fate = disk.fate(std::slice::from_ref(&next));
         let kept = there(&content) && there(&info);
         let asked = attempt(RESTORE, content.to_str().unwrap(), 20);
-        let asked = asked.map(|text| text.map_err(|_| "crashed"));
+        let crashed = asked.unwrap().is_err();
         let back = there(&original);
         if back {
             remove(&original);
@@ -1882,10 +1891,20 @@ fn cards_of_other_kinds() {
         fs::write(&info, make(&original)).unwrap();
         shell(&["empty".into()]);
         let stays = (there(&info), there(&content));
-        disk.fact(format!(
-            "card {what}: query {query:x?}, listed {list:?} | {report}| {fate:?}, kept {kept}, \
-             restoring {asked:?} {back}, after emptying {stays:?}"
-        ));
+        let seen = taken != NotSeen;
+        let count = if seen { (1, 5, 0) } else { (0, 0, 0) };
+        assert_eq!(query, [count], "{what}");
+        let (from, name) = match taken {
+            AsItsOwn => (at.to_str().unwrap(), "old"),
+            _ => ("", ""),
+        };
+        let entry = [content.to_str().unwrap(), from, name, "5"].map(str::to_owned);
+        let expected = if seen { vec![entry] } else { Vec::new() };
+        assert_eq!(list, Some(expected), "{what}");
+        assert_eq!(back, taken == AsItsOwn, "{what}");
+        assert_eq!(crashed, taken == Crashes, "{what}");
+        assert_eq!(stays, (!seen, !seen), "{what}");
+        assert!(report.asked[0].recycles(), "{what}");
         assert_eq!((fate, kept), (Fate::in_bin(1), true), "{what}");
     }
 }
@@ -1951,17 +1970,6 @@ fn something_in_the_place_of_the_bin() {
         }
         let moved = own(&user, &new, "UNH001", 10);
         let list = listed();
-        let shown = moved.as_ref().ok().map(|(_, content)| {
-            let real = fs::canonicalize(content).unwrap();
-            (real, restore(content))
-        });
-        disk.fact(format!(
-            "{what}: query {:x?} hung {} | {report}left {left} | by handle {:?}, listed {list:?}, \
-             then {shown:?}",
-            asked.query,
-            asked.hung,
-            moved.as_ref().err()
-        ));
         if kind == "file" {
             assert!(left && moved.is_err() && there(&new), "{what}");
             // On exFAT a window seems to wait for an answer.
@@ -1971,6 +1979,21 @@ fn something_in_the_place_of_the_bin() {
                 assert_eq!(asked.query, [(0, 0, error)], "{what}");
                 assert!(!report.asked[0].recycles(), "{what}");
             }
+        } else {
+            // Nothing stops a move that does not look: it ends elsewhere.
+            let (_, content) = moved.unwrap();
+            let real = content.strip_prefix(&place).unwrap();
+            assert!(there(&elsewhere.join(real)) && !there(&new), "{what}");
+            // Windows itself follows the outer one, and does not see what is behind the inner.
+            let error = if outer { 0 } else { E_FAIL };
+            assert_eq!(asked.query, [(0, 0, error)], "{what}");
+            assert_eq!(
+                (report.asked[0].recycles(), left),
+                (outer, !outer),
+                "{what}"
+            );
+            assert_eq!(list.unwrap().len(), if outer { 2 } else { 0 }, "{what}");
+            assert_eq!(restore(&content), outer, "{what}");
         }
         remove(&place);
     }
@@ -2021,13 +2044,7 @@ fn without_rights() {
 }
 
 fn without_rights_inside() {
-    only_on_hosted_runners();
     assert!(!is_elevated());
-    let root = PathBuf::from(format!("{}\\", expected("UNHOARD_TEST_DRIVE")));
-    println!("FACT list {:?}", fs::read_dir(&root).map(Iterator::count));
-    println!("FACT look {:?}", fs::metadata(&root).map(drop));
-    let made = fs::create_dir(root.join(format!("probe {}", std::process::id())));
-    println!("FACT make {made:?}");
     let (root, volume) = drive();
     let disk = Disk {
         root,
@@ -2383,16 +2400,13 @@ fn other_ways_to_the_disk() {
     let letter = disk.root.to_str().unwrap();
     let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
     let user = mounted.join(user.strip_prefix(&disk.root).unwrap());
-    let moved = own(&user, &path, "UNH002", 10);
-    let held = moved.as_ref().ok().map(|(info, content)| {
-        let entry = Entry::read(info.clone(), content.clone()).unwrap();
-        let list = listed_on(mount);
-        (entry.original, list, restore(content), there(&path))
-    });
-    disk.fact(format!("only in a folder: {:?} {held:?}", moved.err()));
-    if !there(&path) {
-        file(&path, 10);
-    }
+    let (info, content) = own(&user, &path, "UNH002", 10).unwrap();
+    let entry = Entry::read(info, content.clone()).unwrap();
+    assert_eq!(entry.original, path.to_str().unwrap());
+    let shown = [&content, &inner, Path::new("b"), Path::new("10")];
+    let shown = shown.map(|text| text.to_str().unwrap().to_owned());
+    assert_eq!(listed_on(mount).unwrap(), [shown]);
+    assert!(restore(&content) && there(&path));
     drop(mounting);
     let nowhere = Path::new(&volume).join(real.strip_prefix(&disk.root).unwrap());
     let opened = OpenOptions::new()
@@ -2401,8 +2415,8 @@ fn other_ways_to_the_disk() {
         .open(&nowhere);
     let place = real_place(&opened.unwrap());
     drop(hidden);
-    disk.fact(format!("mounted nowhere: {place:?}"));
-    assert!(place.is_err() && there(&real));
+    assert_eq!(place.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(there(&real));
 
     let mut letters = "QRPO".chars();
     let letter = letters.find(|letter| !Path::new(&format!(r"{letter}:\")).exists());

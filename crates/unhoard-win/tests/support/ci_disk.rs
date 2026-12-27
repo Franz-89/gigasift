@@ -6,7 +6,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use unhoard_win::volume::{Volume, volume_of};
+use unhoard_win::volume::{Volume, is_elevated, volume_of};
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, QueryDosDeviceW,
 };
@@ -89,7 +89,13 @@ pub fn drive() -> (PathBuf, Volume) {
             target.len() as u32,
         )
     };
-    done(read as i32);
+    // Without administrator rights Windows may refuse to tell. The comparison of the volumes below
+    // holds all the same.
+    if read == 0 {
+        let error = io::Error::last_os_error();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(!is_elevated(), "{error}");
+    }
     assert!(
         !text(&target).starts_with(r"\??\"),
         "{drive} stands for a folder"
