@@ -20,6 +20,18 @@ fn is_ambiguous(name: &str) -> bool {
     name.contains(forbidden) || name.ends_with([' ', '.']) || is_device(name)
 }
 
+/// The longest name a zip entry can have, in bytes.
+const ARCHIVE_NAME_LIMIT: usize = u16::MAX as usize;
+
+/// Checks a whole archive name, the trailing `/` of a folder included.
+pub(crate) fn check_length(archive_name: &str) -> Result<(), Reason> {
+    if archive_name.len() > ARCHIVE_NAME_LIMIT {
+        Err(Reason::NameTooLong)
+    } else {
+        Ok(())
+    }
+}
+
 /// Windows opens a device instead of a file for these, whatever the extension.
 fn is_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
@@ -27,12 +39,9 @@ fn is_device(name: &str) -> bool {
     if ["CON", "PRN", "AUX", "NUL"].into_iter().any(is) {
         return true;
     }
-    match stem.as_bytes() {
-        [port @ .., b'1'..=b'9'] => {
-            port.eq_ignore_ascii_case(b"COM") || port.eq_ignore_ascii_case(b"LPT")
-        }
-        _ => false,
-    }
+    // Superscript digits name ports too.
+    stem.strip_suffix(|c| matches!(c, '1'..='9' | '¹' | '²' | '³'))
+        .is_some_and(|port| port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT"))
 }
 
 /// The names met in one folder, to find those that differ only in case.
@@ -42,7 +51,8 @@ pub(crate) struct Siblings(HashSet<String>);
 impl Siblings {
     /// False if an earlier name is the same on a case-insensitive system.
     pub(crate) fn insert(&mut self, name: &str) -> bool {
-        self.0.insert(name.to_lowercase())
+        // Through upper case, so that letters with two lower case forms meet.
+        self.0.insert(name.to_uppercase().to_lowercase())
     }
 }
 
@@ -89,6 +99,9 @@ mod tests {
             "nul .txt",
             "com1",
             "LPT9.log",
+            "COM¹",
+            "lpt².txt",
+            "Com³",
         ] {
             assert_eq!(
                 check(OsStr::new(name)),
@@ -123,5 +136,15 @@ mod tests {
         assert!(siblings.insert("Città"));
         assert!(siblings.insert("other"));
         assert!(!siblings.insert("CITTÀ"));
+        assert!(siblings.insert("οδοσ"));
+        assert!(!siblings.insert("οδος"));
+    }
+
+    #[test]
+    fn refuses_archive_names_beyond_the_zip_limit() {
+        assert_eq!(check_length(&"a".repeat(65_535)), Ok(()));
+        assert_eq!(check_length(&"a".repeat(65_536)), Err(Reason::NameTooLong));
+        // Bytes count, not characters.
+        assert_eq!(check_length(&"à".repeat(32_768)), Err(Reason::NameTooLong));
     }
 }

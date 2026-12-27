@@ -6,6 +6,10 @@ use std::path::Path;
 
 pub trait Platform: Sync {
     /// Must neither follow a link nor read the contents of the entry.
+    ///
+    /// Look at `metadata` first: it comes from the directory listing (except for
+    /// the chosen folder), and only there is a cloud placeholder visible before
+    /// an open recalls it. Such a placeholder must be reported without being opened.
     fn facts(&self, path: &Path, metadata: &Metadata) -> io::Result<Facts>;
 
     /// Bytes that can still be written under `folder`.
@@ -24,7 +28,8 @@ pub struct Facts {
     pub encrypted: bool,
     /// A placeholder whose contents would have to be downloaded.
     pub cloud: bool,
-    /// Has named data streams, which an archive would drop.
+    /// Has named data streams, which an archive would drop. `Zone.Identifier`,
+    /// the "downloaded from the internet" mark, does not count: it may be lost.
     pub extra_streams: bool,
     /// An opaque stamp that differs after any change to the entry.
     pub changed: i64,

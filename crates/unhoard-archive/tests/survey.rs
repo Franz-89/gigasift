@@ -237,7 +237,7 @@ fn an_entry_that_vanishes_is_a_change() {
             fs::write(&gone, "x").unwrap();
         }
 
-        let error = run(&data, &Fake::new("a", Answer::Remove(gone.clone()))).unwrap_err();
+        let error = run(&data, &Fake::new("a", Answer::Remove(gone.clone(), PLAIN))).unwrap_err();
 
         assert!(matches!(error.kind, ErrorKind::Changed(path) if path == gone));
     }
@@ -255,6 +255,46 @@ fn stops_when_cancelled() {
 
     assert!(matches!(error.kind, ErrorKind::Cancelled));
     assert!(progress.items() < 3);
+}
+
+#[test]
+fn cancellation_comes_before_any_lookup() {
+    let (temp, _) = folder();
+    let progress = Progress::default();
+    progress.cancel();
+
+    let error = survey(&temp.path().join("missing"), &Fake::default(), &progress).unwrap_err();
+
+    assert!(matches!(error.kind, ErrorKind::Cancelled));
+}
+
+#[test]
+fn a_placeholder_or_link_is_not_looked_up_by_path() {
+    let cases = [
+        (
+            Facts {
+                cloud: true,
+                ..PLAIN
+            },
+            Reason::Cloud,
+        ),
+        (
+            Facts {
+                link: true,
+                ..PLAIN
+            },
+            Reason::Link,
+        ),
+    ];
+    for (facts, reason) in cases {
+        let (_temp, data) = folder();
+        let odd = data.join("odd");
+        fs::write(&odd, "x").unwrap();
+        // A later lookup of the removed file would report a change instead.
+        let platform = Fake::new("odd", Answer::Remove(odd, facts));
+
+        assert_eq!(reasons(&refusals(run(&data, &platform))), [reason]);
+    }
 }
 
 #[test]
@@ -325,7 +365,9 @@ fn names_that_extract_differently_are_refused() {
     for name in ["a\\b", "dot.", "what?", "nul.txt"] {
         fs::write(data.join(name), "x").unwrap();
     }
-    let found = refusals(run(&data, &Fake::default()));
+    // A refused name must not be used in any lookup, the platform's included.
+    let platform = Fake::new("dot.", Answer::Fail(io::ErrorKind::NotFound));
+    let found = refusals(run(&data, &platform));
     assert_eq!(reasons(&found), [Reason::AmbiguousName; 4]);
 
     let chosen = temp.path().join("trailing ");
@@ -337,11 +379,11 @@ fn names_that_extract_differently_are_refused() {
 #[cfg(unix)]
 #[test]
 fn a_socket_is_neither_file_nor_folder() {
-    let (_temp, data) = folder();
-    // Fails only where the temporary path is too long for a socket address.
-    let Ok(_socket) = std::os::unix::net::UnixListener::bind(data.join("s")) else {
-        return;
-    };
+    // Socket addresses are short, and the default temporary path may not be.
+    let temp = TempDir::new_in("/tmp").unwrap();
+    let data = temp.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(data.join("s")).unwrap();
     let found = refusals(run(&data, &Fake::default()));
     assert_eq!(reasons(&found), [Reason::Special]);
 }

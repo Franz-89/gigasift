@@ -22,7 +22,8 @@ pub enum Answer<'a> {
     Facts(Facts),
     Fail(io::ErrorKind),
     Cancel(&'a Progress),
-    Remove(PathBuf),
+    /// Deletes the path, then gives these facts.
+    Remove(PathBuf, Facts),
 }
 
 #[derive(Default)]
@@ -45,12 +46,13 @@ impl Platform for Fake<'_> {
             Some(Answer::Facts(facts)) => return Ok(*facts),
             Some(Answer::Fail(kind)) => return Err((*kind).into()),
             Some(Answer::Cancel(progress)) => progress.cancel(),
-            Some(Answer::Remove(path)) => {
+            Some(Answer::Remove(path, facts)) => {
                 if path.is_dir() {
                     fs::remove_dir_all(path)?;
                 } else {
                     fs::remove_file(path)?;
                 }
+                return Ok(*facts);
             }
             None => {}
         }

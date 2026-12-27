@@ -18,6 +18,8 @@ pub enum Reason {
     AmbiguousName,
     /// Neither a file nor a folder.
     Special,
+    /// The path inside the archive is longer than a zip entry can hold.
+    NameTooLong,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

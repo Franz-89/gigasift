@@ -3,8 +3,8 @@
 //! No link is followed and no file is opened. Depth is unbounded, so the walk
 //! keeps its own stack.
 
-use std::ffi::OsString;
-use std::fs::{self, Metadata};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirEntry, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -107,14 +107,6 @@ pub fn survey(
     // Drops trailing separators, which would make a link be followed.
     let folder: PathBuf = folder.components().collect();
     let name = folder_name(&folder)?;
-    let metadata = fs::symlink_metadata(&folder).map_err(|e| io_failure(&folder, e))?;
-    let facts = platform
-        .facts(&folder, &metadata)
-        .map_err(|e| entry_failure(&folder, e))?;
-    if !metadata.is_dir() && !metadata.is_symlink() && !facts.link {
-        return Err(io_failure(&folder, io::ErrorKind::NotADirectory.into()));
-    }
-
     let mut walk = Walk {
         folder: &folder,
         platform,
@@ -125,12 +117,7 @@ pub fn survey(
         files: 0,
         bytes: 0,
     };
-    walk.add(
-        &folder,
-        &metadata,
-        &facts,
-        names::check(&name).map(|name| format!("{name}/")),
-    )?;
+    walk.root(&name)?;
     while let Some(directory) = walk.pending.pop() {
         walk.list(&directory)?;
     }
@@ -169,31 +156,88 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
+    /// The chosen folder, which has no directory listing to be looked up in.
+    fn root(&mut self, name: &OsStr) -> Result<(), Error> {
+        self.check_cancelled()?;
+        self.progress.add_items(1);
+        let folder = self.folder;
+        // Before any lookup: Windows would drop a trailing dot or space.
+        let name = match names::check(name) {
+            Ok(name) => name,
+            Err(reason) => {
+                self.refusals.add(folder, reason);
+                return Ok(());
+            }
+        };
+        let metadata = fs::symlink_metadata(folder).map_err(|e| io_failure(folder, e))?;
+        let facts = self
+            .platform
+            .facts(folder, &metadata)
+            .map_err(|e| entry_failure(folder, e))?;
+        if !metadata.is_dir() && !metadata.is_symlink() && !facts.link {
+            return Err(io_failure(folder, io::ErrorKind::NotADirectory.into()));
+        }
+        self.add(folder, &metadata, &facts, format!("{name}/"))
+    }
+
     fn list(&mut self, directory: &str) -> Result<(), Error> {
         let relative = directory.split_once('/').map_or("", |(_, below)| below);
         let path = below(self.folder, relative);
-        let mut children = read_names(&path)?;
-        // So that the same folder always reports the same refusals.
-        children.sort_unstable();
         let mut siblings = Siblings::default();
-        for child in children {
+        for child in self.read(&path)? {
             self.check_cancelled()?;
-            let path = path.join(&child);
-            let metadata = fs::symlink_metadata(&path).map_err(|e| entry_failure(&path, e))?;
+            self.progress.add_items(1);
+            let file_name = child.file_name();
+            let path = path.join(&file_name);
+            // Before any lookup: Windows would drop a trailing dot or space.
+            let name = names::check(&file_name).and_then(|name| {
+                if siblings.insert(name) {
+                    Ok(name)
+                } else {
+                    Err(Reason::AmbiguousName)
+                }
+            });
+            let name = match name {
+                Ok(name) => name,
+                Err(reason) => {
+                    self.refusals.add(&path, reason);
+                    continue;
+                }
+            };
+            let listed = child.metadata().map_err(|e| entry_failure(&path, e))?;
             let facts = self
                 .platform
-                .facts(&path, &metadata)
+                .facts(&path, &listed)
                 .map_err(|e| entry_failure(&path, e))?;
-            let name = names::check(&child).and_then(|name| {
-                if !siblings.insert(name) {
-                    return Err(Reason::AmbiguousName);
-                }
-                let slash = if metadata.is_dir() { "/" } else { "" };
-                Ok(format!("{directory}{name}{slash}"))
-            });
-            self.add(&path, &metadata, &facts, name)?;
+            // Opening a placeholder could download it.
+            if let Some(reason) = unopenable(&listed, &facts) {
+                self.refusals.add(&path, reason);
+                continue;
+            }
+            // The listing may hold stale sizes and dates.
+            let metadata = fs::symlink_metadata(&path).map_err(|e| entry_failure(&path, e))?;
+            let slash = if metadata.is_dir() { "/" } else { "" };
+            self.add(
+                &path,
+                &metadata,
+                &facts,
+                format!("{directory}{name}{slash}"),
+            )?;
         }
         Ok(())
+    }
+
+    /// The listing of a folder, in name order so that the same folder always
+    /// reports the same refusals.
+    fn read(&self, directory: &Path) -> Result<Vec<DirEntry>, Error> {
+        let failure = |e| entry_failure(directory, e);
+        let mut children = Vec::new();
+        for child in fs::read_dir(directory).map_err(failure)? {
+            self.check_cancelled()?;
+            children.push(child.map_err(failure)?);
+        }
+        children.sort_by_cached_key(DirEntry::file_name);
+        Ok(children)
     }
 
     /// Records one entry, or why it is refused.
@@ -202,17 +246,15 @@ impl Walk<'_> {
         path: &Path,
         metadata: &Metadata,
         facts: &Facts,
-        name: Result<String, Reason>,
+        name: String,
     ) -> Result<(), Error> {
-        self.check_cancelled()?;
-        self.progress.add_items(1);
-        let name = match refusal(metadata, facts).map_or(name, Err) {
-            Ok(name) => name,
-            Err(reason) => {
-                self.refusals.add(path, reason);
-                return Ok(());
-            }
-        };
+        let reason = names::check_length(&name)
+            .err()
+            .or_else(|| refusal(metadata, facts));
+        if let Some(reason) = reason {
+            self.refusals.add(path, reason);
+            return Ok(());
+        }
         let modified = metadata.modified().map_err(|e| io_failure(path, e))?;
         let size = if metadata.is_dir() {
             self.pending.push(name.clone());
@@ -254,30 +296,31 @@ impl Walk<'_> {
     }
 }
 
-/// What the entry itself, apart from its name, forbids.
-fn refusal(metadata: &Metadata, facts: &Facts) -> Option<Reason> {
-    let kind = metadata.file_type();
+/// What shows that an entry must not even be opened.
+fn unopenable(metadata: &Metadata, facts: &Facts) -> Option<Reason> {
     if facts.cloud {
         Some(Reason::Cloud)
-    } else if kind.is_symlink() || facts.link {
+    } else if metadata.is_symlink() || facts.link {
         Some(Reason::Link)
-    } else if !kind.is_dir() && !kind.is_file() {
-        Some(Reason::Special)
-    } else if facts.encrypted {
-        Some(Reason::Encrypted)
-    } else if facts.extra_streams {
-        Some(Reason::ExtraStreams)
-    } else if kind.is_file() && facts.names > 1 {
-        Some(Reason::SeveralNames)
     } else {
         None
     }
 }
 
-fn read_names(directory: &Path) -> Result<Vec<OsString>, Error> {
-    let failure = |e| entry_failure(directory, e);
-    fs::read_dir(directory)
-        .map_err(failure)?
-        .map(|entry| entry.map(|entry| entry.file_name()).map_err(failure))
-        .collect()
+/// What the entry itself, apart from its name, forbids.
+fn refusal(metadata: &Metadata, facts: &Facts) -> Option<Reason> {
+    let kind = metadata.file_type();
+    unopenable(metadata, facts).or_else(|| {
+        if !kind.is_dir() && !kind.is_file() {
+            Some(Reason::Special)
+        } else if facts.encrypted {
+            Some(Reason::Encrypted)
+        } else if facts.extra_streams {
+            Some(Reason::ExtraStreams)
+        } else if kind.is_file() && facts.names > 1 {
+            Some(Reason::SeveralNames)
+        } else {
+            None
+        }
+    })
 }
