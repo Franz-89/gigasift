@@ -206,17 +206,17 @@ impl Settled for Vec<OwnedRecord> {
 }
 
 /// Settles records with the rules of a full scan. What would be read again there is looked up
-/// in `records`.
+/// in `records`. Returns with the files the number of those that could not be made sense of.
 pub(super) fn settle(
     batch: Batch,
     records: impl Reread,
     bytes_per_cluster: u64,
-) -> Result<Vec<OwnedRecord>, ScanError> {
+) -> Result<(Vec<OwnedRecord>, u64), ScanError> {
     let mut collector = Collector::new(Vec::new());
     collector.add(batch);
     let progress = Progress::default();
     collector.settle(&mut Again::known(records, bytes_per_cluster, &progress))?;
-    Ok(collector.files)
+    Ok((collector.files, collector.unreadable))
 }
 
 /// The lowest of the numbers added, as many as are read again at most. The others are only

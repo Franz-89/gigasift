@@ -192,6 +192,8 @@ pub(crate) enum Gathered {
         cursor: Option<Cursor>,
         taken_at: i64,
         changed: u64,
+        /// Files and records that could not be made sense of.
+        unreadable: u64,
     },
 }
 
@@ -247,11 +249,13 @@ pub(crate) fn gather(
     let held = doubtful
         .iter()
         .any(|group| group.ids.iter().any(|id| named.contains(id)));
+    let (changes, unreadable) = readings.changes(tree, &doubtful)?;
     Ok(Gathered::Changes {
-        changes: readings.changes(tree, &doubtful)?,
+        changes,
         cursor: (!held).then_some(next),
         taken_at,
         changed: changed.len() as u64,
+        unreadable,
     })
 }
 
@@ -264,7 +268,11 @@ pub(crate) fn commit(gathered: Gathered, tree: &mut Tree, meta: &mut SnapshotMet
             cursor,
             taken_at,
             changed,
+            unreadable,
         } => {
+            // What stays damaged is found by each refresh and may have been counted by the scan
+            // too, so it only counts as far as it is more than what is known.
+            tree.add_skipped(unreadable.saturating_sub(tree.skipped()));
             tree.apply(&changes);
             if let Some(cursor) = cursor {
                 meta.cursor = cursor.to_bytes();
@@ -453,16 +461,20 @@ impl Readings<'_> {
     }
 
     /// Settles everything that was read, but leaves the files in `doubtful` as they are in
-    /// `tree`. Those that are new come in by what is readable of them.
-    fn changes(&self, tree: &Tree, doubtful: &[Group]) -> Result<Vec<Change>, ScanError> {
+    /// `tree`. Those that are new come in by what is readable of them. Returns with the changes
+    /// how many files and records could not be made sense of.
+    fn changes(&self, tree: &Tree, doubtful: &[Group]) -> Result<(Vec<Change>, u64), ScanError> {
         let known = |id: u64| !tree.nodes_of(id).is_empty();
         let mut kept = HashSet::new();
+        // A file whose base record is damaged can be in doubt because of its extensions too.
+        let mut damaged = HashSet::new();
         for group in doubtful {
             let base = self.piece(group.base_id);
             let readable = base.is_some_and(|base| base.record.base_id.is_none());
             if readable && !group.ids.iter().any(|&id| known(id)) {
                 continue;
             }
+            damaged.insert(group.base_id);
             // A list may name what has become a part of another file.
             kept.extend(group.ids.iter().filter(|&&id| {
                 let now = self.piece(id);
@@ -480,11 +492,12 @@ impl Readings<'_> {
                 batch.pieces.push(piece.clone());
             }
         }
-        let settled = settle(batch, self, self.source.bytes_per_cluster())?;
+        let (settled, unreadable) = settle(batch, self, self.source.bytes_per_cluster())?;
         let present: HashSet<u64> = settled.iter().map(|file| file.file_id).collect();
         ids.retain(|&id| !present.contains(&id) && known(id));
         let gone = ids.into_iter().map(|file_id| Change::Remove { file_id });
-        Ok(gone.chain(settled.into_iter().map(Change::Set)).collect())
+        let changes = gone.chain(settled.into_iter().map(Change::Set)).collect();
+        Ok((changes, damaged.len() as u64 + unreadable))
     }
 }
 

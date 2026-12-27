@@ -868,16 +868,24 @@ fn a_damaged_record_keeps_its_entry_and_is_read_again_next_time() {
         v.put(24, named(root(), "file").resident(DATA, "", &[1; 5]));
         v
     };
-    let mut damaged = with_file();
-    let at = damaged.offset(24 * 1024) as usize;
-    damaged.disk.bytes[at + 0x14] = 0xFF;
+    let damaged = || {
+        let mut v = with_file();
+        let at = v.offset(24 * 1024) as usize;
+        v.disk.bytes[at + 0x14] = 0xFF;
+        v
+    };
     let mut old = with_file().scan();
     let before = everything(&old.tree);
-    let entries = vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
-    refresh(&mut old, damaged, entries).unwrap();
+    let entries = || vec![entry(2, 5_000, reference(24, 1), root(), GREW, "file")];
+    refresh(&mut old, damaged(), entries()).unwrap();
 
     assert_eq!(everything(&old.tree), before);
-    assert_eq!(old.tree.skipped(), 0);
+    assert_eq!(old.tree.skipped(), 1);
+    assert_eq!(cursor(&old.meta), (77, 4_096));
+
+    // The same record, not one more.
+    refresh(&mut old, damaged(), entries()).unwrap();
+    assert_eq!(old.tree.skipped(), 1);
     assert_eq!(cursor(&old.meta), (77, 4_096));
 }
 
@@ -1185,7 +1193,7 @@ fn a_file_whose_parts_do_not_fit_keeps_its_entry_and_is_read_again_next_time() {
 
         assert_eq!(result, Refresh::Updated { changed: 1 }, "{case}");
         assert_eq!(everything(&old.tree), before, "{case}");
-        assert_eq!(old.tree.skipped(), 0, "{case}");
+        assert_eq!(old.tree.skipped(), 1, "{case}");
         // The journal is read from the same place again.
         assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
 
@@ -1229,6 +1237,7 @@ fn a_new_file_whose_parts_do_not_fit_is_added_by_its_base_alone() {
         refresh(&mut old, now(), named_entry()).unwrap();
 
         assert_eq!(everything(&old.tree), everything(&expected.tree), "{case}");
+        assert_eq!(old.tree.skipped(), 1, "{case}");
         assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
     }
 }
@@ -1343,8 +1352,10 @@ fn a_stray_extension_stays_apart() {
     };
     let mut old = now().scan();
     assert!(old.tree.orphans().is_some());
+    assert_eq!(old.unreadable, 1);
     refresh(&mut old, now(), Vec::new()).unwrap();
     assert_eq!(everything(&old.tree), everything(&now().scan().tree));
+    assert_eq!(old.tree.skipped(), 1);
 }
 
 #[test]
@@ -1363,7 +1374,7 @@ fn a_record_on_a_damaged_place_keeps_its_entry_and_a_new_one_is_not_added() {
         refresh(&mut old, now, entries()).unwrap();
 
         assert_eq!(everything(&old.tree), before, "{case}");
-        assert_eq!(old.tree.skipped(), 0, "{case}");
+        assert_eq!(old.tree.skipped(), 1, "{case}");
         assert_eq!(cursor(&old.meta), (77, 4_096), "{case}");
     }
 }
