@@ -4,5 +4,6 @@
 pub mod ntfs;
 mod reparse;
 pub mod scanner;
+pub mod store;
 pub mod volume;
 pub mod walk;

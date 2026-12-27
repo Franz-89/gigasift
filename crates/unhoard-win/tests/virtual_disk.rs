@@ -26,11 +26,14 @@ use std::thread;
 use std::time::Duration;
 
 use unhoard_core::record::Flags;
-use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome, Scanner};
-use unhoard_core::tree::{NodeId, Tree};
+use unhoard_core::scan::{
+    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+};
+use unhoard_core::tree::{NodeId, Own, Totals, Tree};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
+use unhoard_win::store::{Opened, Store, open};
 use unhoard_win::volume::{Volume, is_elevated, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, WAIT_OBJECT_0};
@@ -46,13 +49,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    FILE_ALLOCATED_RANGE_BUFFER, FILE_LAYOUT_ENTRY, FSCTL_GET_COMPRESSION,
-    FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES,
-    FSCTL_QUERY_FILE_LAYOUT, NTFS_VOLUME_DATA_BUFFER, QUERY_FILE_LAYOUT_FILTER_TYPE_NONE,
-    QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
+    CREATE_USN_JOURNAL_DATA, DELETE_USN_JOURNAL_DATA, FILE_ALLOCATED_RANGE_BUFFER,
+    FILE_LAYOUT_ENTRY, FSCTL_CREATE_USN_JOURNAL, FSCTL_DELETE_USN_JOURNAL, FSCTL_GET_COMPRESSION,
+    FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS,
+    FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_QUERY_FILE_LAYOUT, FSCTL_QUERY_USN_JOURNAL,
+    NTFS_VOLUME_DATA_BUFFER, QUERY_FILE_LAYOUT_FILTER_TYPE_NONE, QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
     QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED, QUERY_FILE_LAYOUT_INPUT,
     QUERY_FILE_LAYOUT_OUTPUT, QUERY_FILE_LAYOUT_RESTART, STREAM_LAYOUT_ENTRY,
     STREAM_LAYOUT_ENTRY_NO_CLUSTERS_ALLOCATED, STREAM_LAYOUT_ENTRY_RESIDENT,
+    USN_DELETE_FLAG_DELETE, USN_DELETE_FLAG_NOTIFY, USN_JOURNAL_DATA_V0,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -1354,4 +1359,654 @@ fn standard_user_falls_back_to_walk() {
     assert_eq!(reason, Some(ScanError::AccessDenied.to_string()));
     println!("both scans without administrator rights listed folders");
     std::process::exit(PASSED as i32);
+}
+
+/// The volume by its own name, not by its letter, for what changes the volume itself. Only for
+/// the disk that `drive` has checked.
+fn made_volume() -> File {
+    drive();
+    let name = expected("UNHOARD_TEST_VOLUME");
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name.trim_end_matches('\\'))
+        .unwrap()
+}
+
+/// A new volume may have no change journal. The program never makes one.
+fn create_journal() {
+    let input = CREATE_USN_JOURNAL_DATA {
+        MaximumSize: 64 << 20,
+        AllocationDelta: 8 << 20,
+    };
+    control(
+        &made_volume(),
+        FSCTL_CREATE_USN_JOURNAL,
+        Some(&input),
+        &mut [0u64; 1],
+    )
+    .unwrap();
+}
+
+fn journal() -> USN_JOURNAL_DATA_V0 {
+    let mut buffer = [0u64; 16];
+    let written =
+        control::<()>(&made_volume(), FSCTL_QUERY_USN_JOURNAL, None, &mut buffer).unwrap();
+    assert!(written >= mem::size_of::<USN_JOURNAL_DATA_V0>());
+    // SAFETY: filled by the call, aligned, and a structure of integers.
+    unsafe { ptr::read(buffer.as_ptr().cast()) }
+}
+
+/// Returns once the journal is gone.
+fn delete_journal() {
+    let input = DELETE_USN_JOURNAL_DATA {
+        UsnJournalID: journal().UsnJournalID,
+        DeleteFlags: USN_DELETE_FLAG_DELETE | USN_DELETE_FLAG_NOTIFY,
+    };
+    control(
+        &made_volume(),
+        FSCTL_DELETE_USN_JOURNAL,
+        Some(&input),
+        &mut [0u64; 1],
+    )
+    .unwrap();
+}
+
+/// What the test has on the disk while it keeps changing it. Every method does to the disk
+/// what it does to the list.
+struct Model {
+    root: PathBuf,
+    /// Whether the name is a folder, and which file it is a name of.
+    names: BTreeMap<Key, (bool, usize)>,
+    /// The size of each file, by its number here.
+    sizes: Vec<u64>,
+    changes: usize,
+}
+
+impl Model {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            names: BTreeMap::new(),
+            sizes: Vec::new(),
+            changes: 0,
+        }
+    }
+
+    fn key(&self, path: &Path) -> Key {
+        Fixture::new(&self.root).key(path)
+    }
+
+    fn add(&mut self, path: &Path, folder: bool, size: u64) {
+        let key = self.key(path);
+        let file = self.sizes.len();
+        self.sizes.push(size);
+        assert!(self.names.insert(key, (folder, file)).is_none());
+        self.changes += 1;
+    }
+
+    fn folder(&mut self, path: PathBuf) -> PathBuf {
+        fs::create_dir(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        self.add(&path, true, 0);
+        path
+    }
+
+    fn file(&mut self, path: PathBuf, size: u64) -> PathBuf {
+        write_data(&path, size);
+        self.add(&path, false, size);
+        path
+    }
+
+    /// Takes note of the size a file was given.
+    fn set_size(&mut self, path: &Path, size: u64) {
+        let (_, file) = self.names[&self.key(path)];
+        self.sizes[file] = size;
+        self.changes += 1;
+    }
+
+    fn write(&mut self, path: &Path, size: u64) {
+        write_data(path, size);
+        self.set_size(path, size);
+    }
+
+    fn link(&mut self, original: &Path, name: PathBuf) {
+        fs::hard_link(original, &name).unwrap();
+        let item = self.names[&self.key(original)];
+        assert!(self.names.insert(self.key(&name), item).is_none());
+        self.changes += 1;
+    }
+
+    fn remove(&mut self, path: &Path) {
+        fs::remove_file(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert!(self.names.remove(&self.key(path)).is_some());
+        self.changes += 1;
+    }
+
+    /// A file or a folder with all it holds.
+    fn rename(&mut self, from: &Path, to: &Path) {
+        fs::rename(from, to).unwrap_or_else(|error| panic!("{}: {error}", from.display()));
+        let (from, to) = (self.key(from), self.key(to));
+        let moved: Vec<Key> = self
+            .names
+            .range(from.clone()..)
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(&from))
+            .cloned()
+            .collect();
+        assert!(!moved.is_empty());
+        for key in moved {
+            let item = self.names.remove(&key).unwrap();
+            let mut new = to.clone();
+            new.extend_from_slice(&key[from.len()..]);
+            assert!(self.names.insert(new, item).is_none());
+        }
+        self.changes += 1;
+    }
+
+    /// The list as the checks of the other tests take it.
+    fn fixture(&self) -> Fixture {
+        let mut fixture = Fixture::new(&self.root);
+        let mut first: HashMap<usize, &Key> = HashMap::new();
+        for (key, &(folder, file)) in &self.names {
+            let item = Item {
+                folder,
+                link: false,
+                size: self.sizes[file],
+                file: (*first.entry(file).or_insert(key)).clone(),
+            };
+            fixture.items.insert(key.clone(), item);
+        }
+        fixture
+    }
+}
+
+const FOLDERS: u64 = 400;
+/// Enough files that the changes stay below the share at which a refresh gives up.
+const FILES_PER_FOLDER: u64 = 320;
+/// Names or separate pieces that do not fit in one record.
+const MANY_NAMES: u64 = 200;
+const MANY_PIECES: u64 = 1_000;
+
+/// The files of the first content, by a number that says what will happen to each.
+struct Files {
+    base: PathBuf,
+}
+
+impl Files {
+    /// Where a file that kept its name is once the folders have been renamed.
+    fn path_afterwards(&self, number: u64) -> PathBuf {
+        let folder = number / FILES_PER_FOLDER;
+        assert!(folder < FOLDERS - 10, "moved with its folder");
+        match folder {
+            0 => self.base.join("folder zero").join(format!("file {number}")),
+            _ => self.path(number),
+        }
+    }
+
+    fn path(&self, number: u64) -> PathBuf {
+        let folder = self
+            .base
+            .join(format!("folder {}", number / FILES_PER_FOLDER));
+        folder.join(format!("file {number}"))
+    }
+
+    /// `count` files of which no other group has any, spread over the folders.
+    fn group(&self, group: u64, count: u64) -> impl Iterator<Item = (u64, PathBuf)> {
+        (0..count).map(move |at| {
+            let number = at * 64 + group;
+            (number, self.path(number))
+        })
+    }
+}
+
+const GROWN: u64 = 1;
+const SHRUNK: u64 = 2;
+const RENAMED: u64 = 3;
+const MOVED: u64 = 4;
+const DELETED: u64 = 5;
+const LINKED_BEFORE: u64 = 6;
+const LINKED_AFTER: u64 = 7;
+const GIVEN_STREAMS: u64 = 8;
+const COMPRESSED: u64 = 9;
+const MADE_SPARSE: u64 = 10;
+
+/// How many further records each of these records has, as the records themselves say.
+fn further_records(root: &Path, of: &[u64]) -> Vec<usize> {
+    let data = ntfs_data(root);
+    let record = u64::from(data.BytesPerFileRecordSegment);
+    let volume = File::open(device(root)).unwrap();
+    // The answer: the number of the record, its length, and the record itself.
+    const RECORD_AT: usize = 12;
+    /// Where a further record names the one it belongs to.
+    const BASE_AT: usize = 0x20;
+    let mut buffer = [0u64; 1024];
+    let mut counts = vec![0; of.len()];
+    let mut number = data.MftValidDataLength / record as i64 - 1;
+    // Asked for a record that is not in use, NTFS hands out the nearest one before it.
+    while number > 0 {
+        control(
+            &volume,
+            FSCTL_GET_NTFS_FILE_RECORD,
+            Some(&number),
+            &mut buffer,
+        )
+        .unwrap();
+        let bytes = as_bytes(&buffer);
+        let found = u64_at(bytes, 0) & RECORD_NUMBER_MASK;
+        assert!(found <= number as u64, "record {found} for {number}");
+        let base = u64_at(bytes, RECORD_AT + BASE_AT) & RECORD_NUMBER_MASK;
+        if let Some(at) = of.iter().position(|&wanted| wanted == base) {
+            counts[at] += 1;
+        }
+        number = found as i64 - 1;
+    }
+    counts
+}
+
+/// The files whose names or pieces come to need further records, or stop needing them.
+const GAINING: [&str; 2] = ["gains names", "gains pieces"];
+const LOSING: [&str; 2] = ["loses names", "loses pieces"];
+
+/// Whether each of those files has a list of further records, and how many it has.
+fn records_of(root: &Path, tree: &Tree, special: &Path, names: &[&str]) -> Vec<(bool, usize)> {
+    let found = entries(tree, |_| false);
+    let ids: Vec<NodeId> = names
+        .iter()
+        .map(|name| found[&Fixture::new(root).key(&special.join(name))])
+        .collect();
+    let numbers: Vec<u64> = ids
+        .iter()
+        .map(|&id| tree.file_id(id) & RECORD_NUMBER_MASK)
+        .collect();
+    let layout = file_layout(root);
+    ids.iter()
+        .map(|&id| has_list(&layout, tree, id))
+        .zip(further_records(root, &numbers))
+        .collect()
+}
+
+/// The files that were given a stream, compressed or made sparse really are so.
+fn check_kinds(root: &Path, tree: &Tree, files: &Files, cluster: u64) {
+    let found = entries(tree, |_| false);
+    let layout = file_layout(root);
+    let streams_of = |path: &Path| {
+        let id = found[&Fixture::new(root).key(path)];
+        &layout[&(tree.file_id(id) & RECORD_NUMBER_MASK)]
+    };
+
+    let mut added = 0;
+    for (number, _) in files.group(GIVEN_STREAMS, 100) {
+        let streams = streams_of(&files.path_afterwards(number));
+        assert!(
+            streams.iter().any(|s| s.name == ":added:$DATA"),
+            "{number}: {streams:?}"
+        );
+        added += 1;
+    }
+
+    let (mut by_ntfs, mut for_programs) = (0, 0);
+    for (at, (number, _)) in files.group(COMPRESSED, 13).enumerate() {
+        let path = files.path_afterwards(number);
+        if at >= 10 {
+            // The file provider, with LZX.
+            assert_eq!(compression(&path), 0, "{number}");
+            assert_eq!(external_compression(&path), Some((2, 1)), "{number}");
+            for_programs += 1;
+        } else if cluster <= 4096 {
+            assert_ne!(compression(&path), 0, "{number}");
+            assert_eq!(external_compression(&path), None, "{number}");
+            by_ntfs += 1;
+        } else {
+            // NTFS cannot compress with clusters this large: these files were only written.
+            assert_eq!(compression(&path), 0, "{number}");
+        }
+    }
+
+    let mut sparse = 0;
+    for (number, _) in files.group(MADE_SPARSE, 20) {
+        let path = files.path_afterwards(number);
+        let attributes =
+            std::os::windows::fs::MetadataExt::file_attributes(&fs::metadata(&path).unwrap());
+        assert_ne!(attributes & FILE_ATTRIBUTE_SPARSE_FILE, 0, "{number}");
+        let ranges = allocated_ranges(&path, 1 << 20);
+        assert!((1..1 << 20).contains(&ranges), "{number}: {ranges}");
+        sparse += 1;
+    }
+    println!(
+        "{added} files with an added stream, {by_ntfs} compressed by NTFS, {for_programs} for \
+         programs, {sparse} sparse"
+    );
+}
+
+/// A sparse file of `pieces` separate runs of clusters; returns its size.
+fn write_pieces(path: &Path, pieces: u64, cluster: u64) -> u64 {
+    File::create(path).unwrap();
+    run("fsutil", &["sparse", "setflag"], path);
+    // Twice the unit in which NTFS gives a sparse file its clusters.
+    let step = 2 * cluster.max(1 << 16);
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    for piece in 0..pieces {
+        file.seek(SeekFrom::Start(piece * step)).unwrap();
+        file.write_all(&[1]).unwrap();
+    }
+    (pieces - 1) * step + 1
+}
+
+fn first_content(model: &mut Model, cluster: u64) -> Files {
+    // Its own folder: the other tests of a job leave theirs on the same disk.
+    let base = model.folder(model.root.join("changed"));
+    let files = Files { base: base.clone() };
+    for folder in 0..FOLDERS {
+        let path = model.folder(base.join(format!("folder {folder}")));
+        for file in 0..FILES_PER_FOLDER {
+            let number = folder * FILES_PER_FOLDER + file;
+            let size = match number % 64 {
+                SHRUNK => 5_000,
+                _ if number.is_multiple_of(5) => 100,
+                _ => 0,
+            };
+            model.file(path.join(format!("file {number}")), size);
+        }
+    }
+
+    let links = model.folder(base.join("links"));
+    for (number, path) in files.group(LINKED_BEFORE, 200) {
+        model.link(&path, links.join(format!("before {number}")));
+    }
+
+    let special = model.folder(base.join("special"));
+    model.file(special.join("gains names"), 1_000);
+    model.file(special.join("gains pieces"), 0);
+    let loses_names = model.file(special.join("loses names"), 1_000);
+    for number in 0..MANY_NAMES {
+        model.link(&loses_names, links.join(format!("to lose {number}")));
+    }
+    let loses_pieces = special.join("loses pieces");
+    let size = write_pieces(&loses_pieces, MANY_PIECES, cluster);
+    model.add(&loses_pieces, false, size);
+    files
+}
+
+/// Everything that happens between the two scans, to files and folders that the first had.
+fn change(model: &mut Model, files: &Files, cluster: u64) {
+    let base = files.base.clone();
+    let new = model.folder(base.join("new"));
+    let moved = model.folder(base.join("moved"));
+    let links = base.join("links");
+    let special = base.join("special");
+
+    // Deleted first, so that new files take their records.
+    for (_, path) in files.group(DELETED, 2_000) {
+        model.remove(&path);
+    }
+    for number in 0..2_200 {
+        model.file(new.join(format!("new {number}")), number % 3 * 700);
+    }
+    for (_, path) in files.group(GROWN, 1_500) {
+        model.write(&path, 3_000);
+    }
+    for (number, path) in files.group(SHRUNK, 1_000) {
+        let size = number % 2 * 100;
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(size).unwrap();
+        model.set_size(&path, size);
+    }
+    for (number, path) in files.group(RENAMED, 1_500) {
+        model.rename(&path, &path.with_file_name(format!("renamed {number}")));
+    }
+    for (number, path) in files.group(MOVED, 1_000) {
+        model.rename(&path, &moved.join(format!("file {number}")));
+    }
+
+    // Some lose the second name, some the first.
+    for (at, (number, path)) in files.group(LINKED_BEFORE, 150).enumerate() {
+        if at < 100 {
+            model.remove(&links.join(format!("before {number}")));
+        } else {
+            model.remove(&path);
+        }
+    }
+    for (number, path) in files.group(LINKED_AFTER, 200) {
+        model.link(&path, links.join(format!("after {number}")));
+    }
+
+    for (_, path) in files.group(GIVEN_STREAMS, 100) {
+        let mut name = path.into_os_string();
+        name.push(":added");
+        write_data(name, STREAM_LEN);
+        model.changes += 1;
+    }
+    for (at, (_, path)) in files.group(COMPRESSED, 13).enumerate() {
+        model.write(&path, 200_000);
+        // NTFS compresses only with clusters of 4 KiB or less.
+        if at >= 10 {
+            run("compact", &["/c", "/exe:lzx"], &path);
+        } else if cluster <= 4096 {
+            run("compact", &["/c"], &path);
+        }
+    }
+    for (_, path) in files.group(MADE_SPARSE, 20) {
+        model.write(&path, 1 << 20);
+        run("fsutil", &["sparse", "setflag"], &path);
+        let output = Command::new("fsutil")
+            .args(["sparse", "setrange"])
+            .arg(&path)
+            .args(["0", "524288"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let gains_names = special.join("gains names");
+    for number in 0..MANY_NAMES {
+        model.link(&gains_names, links.join(format!("gained {number}")));
+    }
+    for number in 0..MANY_NAMES {
+        model.remove(&links.join(format!("to lose {number}")));
+    }
+    let gains_pieces = special.join("gains pieces");
+    let size = write_pieces(&gains_pieces, MANY_PIECES, cluster);
+    model.set_size(&gains_pieces, size);
+    model.write(&special.join("loses pieces"), 100);
+
+    // Folders with all they hold, after the changes inside them.
+    let elsewhere = model.folder(new.join("folders"));
+    for folder in FOLDERS - 10..FOLDERS {
+        let name = format!("folder {folder}");
+        model.rename(&base.join(&name), &elsewhere.join(format!("was {name}")));
+    }
+    model.rename(&base.join("folder 0"), &base.join("folder zero"));
+}
+
+type Entry = (Flags, u64, Own, Totals, Option<u64>);
+
+/// Every entry of a tree with all the tree says of it.
+fn contents(tree: &Tree) -> BTreeMap<Key, Entry> {
+    let of = |id| {
+        (
+            tree.flags(id),
+            tree.file_id(id),
+            tree.own(id),
+            tree.totals(id),
+            tree.adopted_parent_id(id),
+        )
+    };
+    let mut contents: BTreeMap<Key, Entry> = entries(tree, |_| false)
+        .into_iter()
+        .map(|(key, id)| (key, of(id)))
+        .collect();
+    contents.insert(Vec::new(), of(tree.root()));
+    contents
+}
+
+fn same_trees(what: &str, tree: &Tree, other: &Tree) {
+    let (ours, theirs) = (contents(tree), contents(other));
+    let mut differences = Vec::new();
+    for (key, entry) in &ours {
+        match theirs.get(key) {
+            None => differences.push(format!("{}: only in the first, {entry:?}", shown(key))),
+            Some(other) if other != entry => {
+                differences.push(format!("{}: {entry:?} against {other:?}", shown(key)));
+            }
+            Some(_) => {}
+        }
+    }
+    for (key, entry) in theirs.iter().filter(|(key, _)| !ours.contains_key(*key)) {
+        differences.push(format!("{}: only in the second, {entry:?}", shown(key)));
+    }
+    report(what, differences);
+    assert_eq!(tree.len(), other.len(), "{what}: entries");
+    assert_eq!(tree.skipped(), other.skipped(), "{what}: skipped");
+}
+
+fn open_disk(volume: &Volume, store: &Store) -> Opened {
+    let target = Target::Volume(volume.clone());
+    let opened = open(&target, Some(store), false, &Progress::default()).unwrap();
+    assert_eq!(opened.outcome.method, Method::FileIndex);
+    assert!(opened.save_error.is_none(), "{:?}", opened.save_error);
+    opened
+}
+
+fn index_scan(volume: &Volume) -> ScanOutcome {
+    NtfsScanner::new(volume).scan(&Progress::default()).unwrap()
+}
+
+/// The records of the files with an attribute list, which have further records.
+fn has_list(layout: &HashMap<u64, Vec<Stream>>, tree: &Tree, id: NodeId) -> bool {
+    layout[&(tree.file_id(id) & RECORD_NUMBER_MASK)]
+        .iter()
+        .any(|stream| stream.name.contains("$ATTRIBUTE_LIST"))
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn refresh_equals_full_scan_after_10000_changes() {
+    let (root, volume) = drive();
+    assert_eq!(volume.file_system, "NTFS");
+    let cluster = u64::from(ntfs_data(&root).BytesPerCluster);
+    create_journal();
+
+    let mut model = Model::new(&root);
+    let files = first_content(&mut model, cluster);
+    flush(&root);
+
+    // Outside the test disk, which the saving must not change.
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let store = Store {
+        dir: temporary.path().join("Unhoard").join("scans"),
+    };
+    let first = open_disk(&volume, &store);
+    assert_eq!(first.full_scan_reason, Some(FullScanReason::NoSnapshot));
+    assert!(first.save_due);
+    let saved = store.dir.join(format!("{:016x}.unhd", volume.volume_id));
+    let first_saved = fs::read(&saved).unwrap();
+
+    let special = files.base.join("special");
+    let gaining = records_of(&root, &first.outcome.tree, &special, &GAINING);
+    assert_eq!(gaining, [(false, 0); 2], "{GAINING:?}");
+    let losing = records_of(&root, &first.outcome.tree, &special, &LOSING);
+    assert!(
+        losing.iter().all(|&(list, further)| list && further > 0),
+        "{LOSING:?}: {losing:?}"
+    );
+
+    model.changes = 0;
+    change(&mut model, &files, cluster);
+    println!("{} changes", model.changes);
+    assert!(model.changes >= 10_000);
+
+    // The two scans are compared only if nothing wrote to the disk between them.
+    let (refreshed, full, data) = (0..5)
+        .find_map(|_| {
+            fs::write(&saved, &first_saved).unwrap();
+            flush(&root);
+            let before = (ntfs_data(&root).FreeClusters, journal().NextUsn);
+            let refreshed = open_disk(&volume, &store);
+            let full = index_scan(&volume);
+            let data = ntfs_data(&root);
+            (before == (data.FreeClusters, journal().NextUsn)).then_some((refreshed, full, data))
+        })
+        .expect("something keeps writing to the test disk");
+    assert_eq!(refreshed.full_scan_reason, None, "not refreshed");
+    assert!(refreshed.seconds.refresh.is_some() && refreshed.seconds.scan.is_none());
+    assert!(refreshed.save_due);
+    println!(
+        "seconds {:?}, full scan {:?}",
+        refreshed.seconds, first.seconds.scan
+    );
+
+    let tree = &refreshed.outcome.tree;
+    same_trees("refresh against full scan", tree, &full.tree);
+    assert_eq!(refreshed.outcome.unreadable, full.unreadable);
+    assert_eq!(full.unreadable, 0);
+    let in_use = (data.TotalClusters - data.FreeClusters) as u64 * cluster;
+    assert_eq!(
+        tree.totals(tree.root()).allocated,
+        in_use,
+        "total against clusters in use"
+    );
+    let fixture = model.fixture();
+    check_tree(&fixture, tree, "refresh");
+
+    // The changes were what they were meant to be.
+    let gained = records_of(&root, tree, &special, &GAINING);
+    println!("{GAINING:?}: (list, further records) {gaining:?}, then {gained:?}");
+    assert!(
+        gained.iter().all(|&(list, further)| list && further > 0),
+        "{GAINING:?}: {gained:?}"
+    );
+    // NTFS may keep the list of a file that no longer needs it, so it is the records that
+    // tell.
+    let lost = records_of(&root, tree, &special, &LOSING);
+    println!("{LOSING:?}: (list, further records) {losing:?}, then {lost:?}");
+    assert!(
+        lost.iter()
+            .zip(&losing)
+            .all(|(after, before)| after.1 < before.1),
+        "{LOSING:?}: {losing:?}, then {lost:?}"
+    );
+    check_kinds(&root, tree, &files, cluster);
+    let numbers = |tree: &Tree| -> HashMap<u64, u64> {
+        entries(tree, |_| false)
+            .values()
+            .map(|&id| (tree.file_id(id) & RECORD_NUMBER_MASK, tree.file_id(id)))
+            .collect()
+    };
+    let before = numbers(&first.outcome.tree);
+    let used_again = numbers(tree)
+        .iter()
+        .filter(|(number, id)| before.get(number).is_some_and(|old| old != *id))
+        .count();
+    println!("{used_again} record numbers used again");
+    assert!(used_again > 0);
+
+    // A second refresh right after one, again only judged if nothing wrote to the disk.
+    let (saved_tree, again, outcome, second) = (0..5)
+        .find_map(|_| {
+            let latest = open_disk(&volume, &store).outcome;
+            store.save(&latest.tree, &latest.meta).unwrap();
+            flush(&root);
+            let before = (ntfs_data(&root).FreeClusters, journal().NextUsn);
+            let (mut again, mut meta) = store.load(volume.volume_id).unwrap();
+            let outcome = NtfsScanner::new(&volume)
+                .refresh(&mut again, &mut meta, &Progress::default())
+                .unwrap();
+            let second = open_disk(&volume, &store);
+            let after = (ntfs_data(&root).FreeClusters, journal().NextUsn);
+            (before == after).then_some((latest.tree, again, outcome, second))
+        })
+        .expect("something keeps writing to the test disk");
+    assert_eq!(outcome, Refresh::Updated { changed: 0 });
+    same_trees("a second refresh", &again, &saved_tree);
+    assert_eq!(second.full_scan_reason, None);
+    assert!(!second.save_due);
+
+    // Another journal does not tell what happened since the scan.
+    delete_journal();
+    create_journal();
+    let anew = open_disk(&volume, &store);
+    assert_eq!(anew.full_scan_reason, Some(FullScanReason::HistoryLost));
+    assert!(anew.save_due);
+    check_tree(&fixture, &anew.outcome.tree, "after another journal");
+    assert_eq!(open_disk(&volume, &store).full_scan_reason, None);
 }

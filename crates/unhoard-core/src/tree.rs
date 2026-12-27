@@ -459,13 +459,21 @@ impl Tree {
     }
 
     /// Names that did not fit the tree (a root name is kept, cut short) or are
-    /// not one path component (empty, `.`, `..`, or with NUL or `/`), and
-    /// records that came without any. The totals miss what was left out.
+    /// not one path component (empty, `.`, `..`, or with NUL or `/`), records
+    /// that came without any, and what a scanner reported with
+    /// [`add_skipped`](Self::add_skipped), such as entries it could not read.
+    /// The totals miss what was left out.
     ///
     /// The counter only grows: it tells that something was left out, not how
     /// many files are missing now.
     pub fn skipped(&self) -> u64 {
         self.skipped
+    }
+
+    /// Counts in [`skipped`](Self::skipped) what a scanner could not give the tree, so that
+    /// a saved scan still tells of it.
+    pub fn add_skipped(&mut self, count: u64) {
+        self.skipped = self.skipped.saturating_add(count);
     }
 
     /// Memory reserved by the tree on the heap.
@@ -786,6 +794,15 @@ mod tests {
         // The limit leaves room for the orphans node.
         assert_eq!((tree.len(), tree.skipped()), (3, 2));
         assert_eq!(tree.totals(tree.root()).files, 1);
+    }
+
+    #[test]
+    fn what_a_scanner_skipped_is_added_and_never_wraps() {
+        let mut tree = TreeBuilder::with_name_limit(5, b"root", 2).finish();
+        tree.add_skipped(3);
+        assert_eq!(tree.skipped(), 4);
+        tree.add_skipped(u64::MAX);
+        assert_eq!(tree.skipped(), u64::MAX);
     }
 
     #[test]
