@@ -101,11 +101,13 @@ pub struct Prepared {
 }
 
 /// How an item was found, kept after the tree has changed.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Identity {
     pub(crate) path: Vec<Vec<u8>>,
     /// As the scan saw it.
     pub(crate) state: State,
+    /// What a folder held on the disk at the last check.
+    pub(crate) content: Option<Summary>,
 }
 
 /// An item now in the Bin.
@@ -171,10 +173,10 @@ impl<R> Binned<R> {
 
 /// An item the Bin does not take. It is where it was, for the user to decide:
 /// see [`review_set_aside`](crate::review_set_aside).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub struct SetAside {
     pub(crate) identity: Identity,
-    why: NoBin,
+    pub(crate) why: NoBin,
 }
 
 impl SetAside {
@@ -240,7 +242,8 @@ pub struct Outcome<R> {
     /// items.
     pub in_bin: u64,
     /// Disk space of what was deleted for good, estimated in the same way. What
-    /// was deleted in part is not counted.
+    /// was deleted in part is not counted. Too high if another name of a file is
+    /// outside the scanned folder or already in the Bin.
     pub freed: u64,
     /// Bytes of the archives made.
     pub written: u64,
@@ -361,14 +364,14 @@ pub(crate) fn carry_out<P: Platform>(
             let left_out = item.after.iter().map(|&first| items[first].node).collect();
             let doubled = doubles.on_path(tree, item.node);
             let target = Target::new(tree, item.node, &path, doubled, &left_out, &mut linked);
-            let (done, moved) = act(item, &target, platform, before, progress);
+            let (done, moved, content) = act(item, &target, platform, before, progress);
             if let Some(moved) = moved {
                 bin_index.insert(index, bin.len());
                 bin.push(moved);
             }
             if let Status::SetAside(why) = done.status {
                 set_aside.push(SetAside {
-                    identity: target.identity(),
+                    identity: target.identity(content),
                     why,
                 });
             }
@@ -497,10 +500,11 @@ impl<'p> Target<'p> {
         }
     }
 
-    fn identity(&self) -> Identity {
+    fn identity(&self, content: Option<Summary>) -> Identity {
         Identity {
             path: owned(self.path),
             state: self.state,
+            content,
         }
     }
 }
@@ -512,17 +516,19 @@ enum Problem {
     NoBin(NoBin),
 }
 
-/// What happened to the item, and what is now in the Bin.
+/// What happened to the item, what is now in the Bin, and what a folder held at
+/// the last check as the scan would number it.
 fn act<P: Platform>(
     item: &Item,
     target: &Target<'_>,
     platform: &P,
     before: &mut Before<'_>,
     progress: &Progress,
-) -> (Done, Option<InBin<P::Receipt>>) {
+) -> (Done, Option<InBin<P::Receipt>>, Option<Summary>) {
     let zip = matches!(item.action, Action::Zip { .. });
     let mut written = 0;
     let mut moved = None;
+    let mut as_scanned = None;
     let mut attempt = || {
         // So that no archive is made of what would not be acted on anyway.
         if zip {
@@ -542,6 +548,7 @@ fn act<P: Platform>(
             go_on()?;
             return delete(target, platform, checked);
         }
+        as_scanned = checked.as_scanned.clone();
         accepted(platform, &checked)?;
         go_on()?;
         let receipt = platform
@@ -570,7 +577,7 @@ fn act<P: Platform>(
         Err(Problem::Skip(skip)) => Status::Skipped(skip),
         Err(Problem::Failed(failure)) => Status::Failed(failure),
     };
-    (Done { status, written }, moved)
+    (Done { status, written }, moved, as_scanned)
 }
 
 /// An item found as the scan saw it.
@@ -579,6 +586,7 @@ struct Checked<H> {
     found: State,
     size: Size,
     content: Option<Summary>,
+    as_scanned: Option<Summary>,
 }
 
 /// Opens the item and checks it against the scan. What is returned is what was
@@ -604,7 +612,7 @@ fn verify<P: Platform>(
         None => {}
     }
 
-    let (size, content) = if target.state.kind == Kind::Directory {
+    let (size, content, as_scanned) = if target.state.kind == Kind::Directory {
         let expected = target.content.as_ref();
         let expected = expected.ok_or(Problem::Skip(Skip::Ambiguous))?;
         let mut walk = Walk::new(expected, &found);
@@ -612,7 +620,8 @@ fn verify<P: Platform>(
             walk.check(entry, lasting_id).map_err(Skip::from)
         })
         .map_err(Problem::Skip)?;
-        (walk.size(), Some(walk.summary().clone()))
+        let content = Some(walk.summary().clone());
+        (walk.size(), content, Some(walk.as_scanned().clone()))
     } else {
         let size = Size {
             logical: found.logical,
@@ -620,13 +629,14 @@ fn verify<P: Platform>(
             longest: 0,
             cloud: found.cloud,
         };
-        (size, None)
+        (size, None, None)
     };
     Ok(Checked {
         held,
         found,
         size,
         content,
+        as_scanned,
     })
 }
 

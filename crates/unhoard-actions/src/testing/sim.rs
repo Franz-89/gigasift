@@ -62,6 +62,8 @@ pub struct Disk {
     used: u64,
     /// Longest path, in bytes and without the root, the Bin takes.
     pub path_limit: Option<u64>,
+    /// Lists every folder the other way round.
+    pub backwards: bool,
 }
 
 impl Disk {
@@ -78,6 +80,7 @@ impl Disk {
             quota: u64::MAX,
             used: 0,
             path_limit: None,
+            backwards: false,
         };
         disk.inode(Kind::Directory, 0);
         disk
@@ -167,7 +170,11 @@ impl Disk {
         let mut folders = vec![(top, 0)];
         let mut number = 0;
         while let Some((folder, of)) = folders.pop() {
-            for (name, &inode) in &self.inodes[folder].children {
+            let mut children: Vec<_> = self.inodes[folder].children.iter().collect();
+            if self.backwards {
+                children.reverse();
+            }
+            for (name, &inode) in children {
                 number += 1;
                 if visit(of, name, inode).is_break() {
                     return;
@@ -254,6 +261,8 @@ pub enum Op {
     Open,
     State,
     Contents,
+    /// Once a listing is over.
+    Listed,
     BinAccepts,
     Recycle,
     OpenRecycled,
@@ -304,6 +313,8 @@ pub struct Sim<'a> {
     pub no_lasting_ids: bool,
     /// Goes on listing after being told to stop.
     pub ignores_break: bool,
+    /// Goes into folders it was told to leave.
+    pub ignores_refusal: bool,
     /// The sizes the Bin was asked about.
     pub asked: RefCell<Vec<Size>>,
     confirmed: RefCell<HashSet<Confirmed>>,
@@ -325,6 +336,7 @@ impl<'a> Sim<'a> {
             no_receipts: false,
             no_lasting_ids: false,
             ignores_break: false,
+            ignores_refusal: false,
             asked: RefCell::default(),
             confirmed: RefCell::default(),
         }
@@ -449,9 +461,18 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// Where ids do not last, what is in the Bin has other ones.
+    fn entry_state(&self, disk: &Disk, inode: usize, recycled: bool) -> State {
+        let mut state = disk.state(inode);
+        if recycled && self.no_lasting_ids {
+            state.file_id += 1 << 20;
+        }
+        state
+    }
+
     /// Runs the hooks of this call, then fails it if asked to.
     fn call(&self, op: Op, what: impl FnOnce() -> String) -> Result<(), Failure> {
-        if !self.quiet {
+        if !self.quiet && op != Op::Listed {
             self.log.borrow_mut().push(what());
         }
         let nth = {
@@ -513,7 +534,8 @@ impl Platform for Sim<'_> {
 
     fn state(&self, held: &Held) -> Result<State, Failure> {
         self.call(Op::State, || format!("state {}", held.number))?;
-        let state = self.disk.borrow().state(held.inode);
+        let recycled = held.recycled.is_some();
+        let state = self.entry_state(&self.disk.borrow(), held.inode, recycled);
         held.seen.set(Some(state));
         Ok(state)
     }
@@ -526,7 +548,7 @@ impl Platform for Sim<'_> {
         self.call(Op::Contents, || format!("contents {}", held.number))?;
         let disk = self.disk.borrow();
         disk.below(held.inode, |folder, name, inode| {
-            let state = disk.state(inode);
+            let state = self.entry_state(&disk, inode, held.recycled.is_some());
             let told = visit(&Entry {
                 folder,
                 name,
@@ -537,7 +559,8 @@ impl Platform for Sim<'_> {
                 false => told,
             }
         });
-        Ok(())
+        drop(disk);
+        self.call(Op::Listed, String::new)
     }
 
     fn bin_accepts(&self, held: &Held, size: &Size) -> Result<(), NoBin> {
@@ -618,8 +641,11 @@ impl Platform for Sim<'_> {
         if kind != Kind::Directory {
             let mut disk = self.disk.borrow_mut();
             // Written to since `state`: it must not go.
-            let written = held.seen.get() != Some(disk.state(held.inode));
-            if written || disk.inodes[held.inode].in_use {
+            let now = self.entry_state(&disk, held.inode, held.recycled.is_some());
+            if held.seen.get() != Some(now) {
+                return Err(Failure::Other("written to".to_owned()));
+            }
+            if disk.inodes[held.inode].in_use {
                 return Err(Failure::InUse);
             }
             self.destroy(&mut disk, &held.path, held.inode);
@@ -637,7 +663,10 @@ impl Platform for Sim<'_> {
         }
         let listed = |inode: usize, number, path, name| {
             let disk = self.disk.borrow();
-            let names: Vec<Vec<u8>> = disk.inodes[inode].children.keys().cloned().collect();
+            let mut names: Vec<Vec<u8>> = disk.inodes[inode].children.keys().cloned().collect();
+            if disk.backwards {
+                names.reverse();
+            }
             Folder {
                 inode,
                 number,
@@ -690,7 +719,8 @@ impl Platform for Sim<'_> {
             let opened = {
                 let disk = self.disk.borrow();
                 let inode = disk.inodes[above].children.get(&name).copied();
-                inode.map(|inode| (inode, disk.state(inode)))
+                let recycled = held.recycled.is_some();
+                inode.map(|inode| (inode, self.entry_state(&disk, inode, recycled)))
             };
             let Some((inode, state)) = opened else {
                 continue;
@@ -701,7 +731,7 @@ impl Platform for Sim<'_> {
                 name: &name,
                 state,
             });
-            if !approved {
+            if !approved && !(self.ignores_refusal && state.kind == Kind::Directory) {
                 continue;
             }
             if state.kind == Kind::Directory {

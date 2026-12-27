@@ -11,7 +11,7 @@ use unhoard_core::tree::{NodeId, Tree};
 use crate::contents::{Again, LinkedSizes, scanned};
 use crate::guard::Guard;
 use crate::plan::{Action, Choice, Included, Item, Plan, Refused, Request, Shared};
-use crate::platform::{Failure, Kind, Platform, State};
+use crate::platform::{Failure, Kind, NoBin, Platform, State};
 use crate::run::{
     Before, Binned, Book, Identity, InBin, Intent, Ledger, Outcome, SetAside, Skip, Status, Stop,
     carry_out, list,
@@ -63,7 +63,8 @@ impl FinalPlan<'_> {
         self.plan.shared()
     }
 
-    /// Disk space the deletion would free.
+    /// Disk space the deletion would free. Too high if another name of a file is
+    /// outside the scanned folder or already in the Bin.
     pub fn space(&self) -> u64 {
         self.plan.space()
     }
@@ -86,12 +87,15 @@ pub enum Loss {
     /// The tree has nothing at the path, or two entries that cannot be told
     /// apart.
     NotFound,
-    /// The tree has there another item, or a file written to since.
+    /// The tree has there another item, a file written to since, or a folder
+    /// that does not hold what it held when set aside.
     Changed,
 }
 
 /// Finds the set aside items in the tree of the guard, which may have been
-/// updated or scanned again since, and judges them as it is now.
+/// updated or scanned again since, and judges them as it is now. A folder must
+/// hold what it held on the disk when it was set aside: a tree that still has
+/// what had vanished by then is to be refreshed first.
 ///
 /// Takes time linear in the items with their paths, the folders around them,
 /// what they hold and the size of the tree.
@@ -105,12 +109,23 @@ pub fn review_set_aside<'t, P: Platform>(
     let mut linked = LinkedSizes::new();
     let mut requests = Vec::new();
     let mut lost = Vec::new();
+    let mut cloudy = Vec::new();
+    let lasting_id = |file_id| platform.lasting_id(file_id);
     for item in items {
         let why = match names.find(tree, &item.identity.path) {
             None => Loss::NotFound,
             Some(node) => {
                 let now = scanned(tree, node, &mut linked);
-                if still(&item.identity, &now, platform) {
+                let content = item.identity.content.as_ref();
+                if still(&item.identity, &now, platform)
+                    && (now.kind != Kind::Directory
+                        || content.is_some_and(|content| {
+                            content.matches_tree(tree, node, lasting_id, &mut linked)
+                        }))
+                {
+                    if item.why() == NoBin::CloudOnly {
+                        cloudy.push(node);
+                    }
                     requests.push(Request {
                         node,
                         choice: Choice::Recycle,
@@ -125,10 +140,9 @@ pub fn review_set_aside<'t, P: Platform>(
             why,
         });
     }
-    FinalPlan {
-        plan: Plan::new(guard, &requests).for_good(),
-        lost,
-    }
+    let mut plan = Plan::new(guard, &requests).for_good();
+    plan.warn_cloud(&cloudy);
+    FinalPlan { plan, lost }
 }
 
 /// Whether what the tree has now is the item set aside: kind, and for a file
@@ -180,6 +194,10 @@ impl<'t> Names<'t> {
 /// in the same steps as [`run`](crate::run). Nothing brings them back.
 ///
 /// Cancelling `progress` stops before the deletion of an item, never during it.
+///
+/// `before` must check again what it checked for the Bin, such as the copy to
+/// keep of a duplicate. The nodes of the items it is given belong to the tree of
+/// the [`FinalPlan`], not to the one of the first plan.
 pub fn delete_for_good<P: Platform>(
     plan: FinalPlan<'_>,
     consent: Irrevocable,
@@ -214,7 +232,8 @@ pub struct Freed<R> {
     /// counted.
     pub freed: u64,
     /// What is still in the Bin, to try again with a new consent. An item deleted
-    /// in part is no longer as it was moved, and will stay.
+    /// in part is no longer as it was moved: it stays in the Bin and can only be
+    /// removed by emptying it.
     pub bin: Binned<R>,
     pub stopped: Option<Stop>,
 }
@@ -236,7 +255,7 @@ pub fn free_now<P: Platform>(
         let names: Vec<&[u8]> = item.path.iter().map(Vec::as_slice).collect();
         let intent = Intent {
             path: &names,
-            action: Action::DeleteForGood,
+            action: Action::DeleteFromBin,
             size: item.logical,
         };
         let status = match book.begin(&intent) {
@@ -287,13 +306,10 @@ fn free<P: Platform>(
             return Err(Skip::Replaced.into());
         }
         let id = |state: &State| lasting_id(state.file_id).then_some(state.file_id);
-        let written = State {
-            file_id: 0,
-            ..found
-        } != State {
-            file_id: 0,
-            ..*moved
-        };
+        // As for the scan, the size and date of folders and links say nothing.
+        let written = found.cloud != moved.cloud
+            || (found.kind == Kind::File
+                && (found.logical, found.modified) != (moved.logical, moved.modified));
         if written || id(&found) != id(moved) {
             return Err(Skip::Changed.into());
         }

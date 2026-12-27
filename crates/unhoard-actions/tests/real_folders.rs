@@ -180,7 +180,9 @@ impl Platform for Folders {
             };
             for name in names {
                 let path = folder.join(&name);
+                // Unreadable: it stays, with all it holds.
                 let Ok(state) = state_of(&path) else {
+                    left += count(&path);
                     continue;
                 };
                 calls += 1;
@@ -221,7 +223,8 @@ fn count(path: &Path) -> u64 {
 
 /// The tree of a folder, numbered as the disk does where it can.
 fn scan(root: &Path) -> Tree {
-    const ROOT_ID: u64 = u64::MAX;
+    // Not the very last, which the tree keeps for itself.
+    const ROOT_ID: u64 = u64::MAX - 1;
     let mut builder = TreeBuilder::new(ROOT_ID, b"root");
     let mut folders = vec![(root.to_owned(), ROOT_ID)];
     let mut invented = 0;

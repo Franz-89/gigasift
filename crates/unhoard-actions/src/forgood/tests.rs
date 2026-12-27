@@ -2,11 +2,11 @@ use std::error::Error;
 
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::Progress;
-use unhoard_core::tree::Tree;
+use unhoard_core::tree::{Tree, TreeBuilder};
 
 use super::*;
 use crate::guard::{Place, PlaceKind, Refusal};
-use crate::plan::Reason;
+use crate::plan::{ItemWarning, Reason};
 use crate::platform::NoBin;
 use crate::run::tests::*;
 use crate::run::{Ending, Prepared, run};
@@ -222,23 +222,250 @@ fn the_item_is_checked_and_deleted_with_nothing_between_and_no_question_to_the_b
 }
 
 #[test]
-fn a_tree_scanned_again_still_finds_what_was_set_aside() {
+fn a_tree_scanned_again_with_new_invented_ids_still_finds_what_was_set_aside() {
     let mut sim = small();
     sim.invented = true;
     let tree = sim.scan();
     let aside = set_aside(&sim, &tree, &["work/old", "keep"]);
-    sim.change(|disk| {
-        disk.dir("new");
-        disk.file("work/old/later", 3);
-    });
-    // New ids for the folders, and new content that the user now sees.
+    // A folder that comes first, so that the others are numbered anew.
+    sim.change(|disk| disk.dir("new"));
     let again = sim.scan();
 
     let plan = review(&sim, &again, &aside);
 
     assert!(plan.lost().is_empty());
-    assert_eq!(plan.space(), 40);
     assert_eq!(letters(&delete(&sim, plan)), "DD");
+}
+
+/// The review of one item against a new scan of a changed disk.
+fn reviewed(sim: &Sim<'_>, chosen: &str, change: impl FnOnce(&mut Disk)) -> Option<Loss> {
+    let tree = sim.scan();
+    let aside = set_aside(sim, &tree, &[chosen]);
+    sim.change(change);
+    let again = sim.scan();
+    let plan = review(sim, &again, &aside);
+    assert_eq!(plan.items().len() + plan.lost().len(), 1);
+    plan.lost().first().map(|lost| lost.why)
+}
+
+#[test]
+fn a_folder_holding_something_else_than_when_set_aside_is_changed() {
+    let changes: [Meddle; 7] = [
+        |disk| disk.file("work/old/deep/new", 1),
+        |disk| disk.get("work/old/a").logical += 1,
+        |disk| disk.get("work/old/a").modified += 1,
+        |disk| disk.remove("work/old/deep/b"),
+        |disk| disk.rename("work/old/a", "work/old/c"),
+        // The same content, another file.
+        |disk| disk.file("work/old/a", 10),
+        |disk| {
+            disk.remove("work/old/link");
+            disk.dir("work/old/link");
+        },
+    ];
+    for (number, change) in changes.into_iter().enumerate() {
+        let why = reviewed(&small(), "work/old", change);
+        assert_eq!(why, Some(Loss::Changed), "{number}");
+    }
+}
+
+#[test]
+fn another_folder_with_the_same_name_and_an_invented_id_is_changed() {
+    let mut sim = small();
+    sim.invented = true;
+
+    let why = reviewed(&sim, "work/old", |disk| {
+        disk.dir("work/old");
+        disk.file("work/old/precious", 1);
+    });
+
+    assert_eq!(why, Some(Loss::Changed));
+}
+
+#[test]
+fn the_dates_and_sizes_of_folders_and_links_do_not_matter() {
+    let changes: [(&[&str], Kind); 3] = [
+        (&[], Kind::Directory),
+        (&["deep"], Kind::Directory),
+        (&["link"], Kind::Link),
+    ];
+    let touch = |disk: &mut Disk, at: usize, kind: Kind| {
+        disk.inodes[at].modified += 1;
+        disk.inodes[at].logical += u64::from(kind == Kind::Link);
+    };
+    for (names, kind) in changes {
+        let why = reviewed(&small(), "work/old", |disk| {
+            let top = disk.find("work/old").unwrap();
+            let at = below(disk, top, names);
+            touch(disk, at, kind);
+        });
+        assert_eq!(why, None, "{names:?}");
+
+        let sim = small();
+        let tree = sim.scan();
+        let bin = to_bin(&sim, &tree, &["work/old"]);
+        sim.change(|disk| {
+            let at = below(disk, binned_inode(disk), names);
+            touch(disk, at, kind);
+        });
+        assert_eq!(freed_letters(&free(&sim, bin)), "D", "{names:?}");
+    }
+}
+
+#[test]
+fn what_had_vanished_before_the_check_is_not_missed_in_a_refreshed_tree() {
+    let sim = small();
+    let tree = sim.scan();
+    sim.change(|disk| disk.remove("work/old/deep/b"));
+    let aside = set_aside(&sim, &tree, &["work/old"]);
+
+    let stale = review(&sim, &tree, &aside);
+    assert_eq!(stale.lost()[0].why, Loss::Changed);
+    let again = sim.scan();
+    let plan = review(&sim, &again, &aside);
+
+    assert_eq!(letters(&delete(&sim, plan)), "D");
+}
+
+#[test]
+fn what_the_scan_flags_as_cloud_does_not_count_as_changed() {
+    let sim = small();
+    sim.change(|disk| disk.get("work/old/a").flags = Flags::CLOUD);
+
+    assert_eq!(reviewed(&sim, "work/old", |_| {}), None);
+}
+
+#[test]
+fn a_folder_the_move_itself_refused_is_compared_too() {
+    let sim = small();
+    let tree = sim.scan();
+    sim.at(Op::Recycle, 0, |disk| disk.bin_disabled = true);
+    let aside = run_on(&sim, &tree, &owned(&tree, &["work/old"])).set_aside;
+    sim.change(|disk| disk.file("work/old/new", 1));
+
+    let again = sim.scan();
+
+    assert_eq!(review(&sim, &again, &aside).lost()[0].why, Loss::Changed);
+}
+
+#[test]
+fn the_reason_of_the_bin_warns_of_the_cloud_on_the_item_that_covers_it() {
+    // The item itself, and one now inside another.
+    for chosen in [&["keep"][..], &["work/old/a", "work/old"]] {
+        let sim = small();
+        let tree = sim.scan();
+        let mut aside = Vec::new();
+        for path in chosen {
+            aside.extend(set_aside(&sim, &tree, &[path]));
+        }
+        // The tree has no flag: only the reason tells.
+        aside[0].why = NoBin::CloudOnly;
+
+        let plan = review(&sim, &tree, &aside);
+
+        assert_eq!(plan.items().len(), 1);
+        let warnings = &plan.items()[0].warnings;
+        assert_eq!(warnings[..], [ItemWarning::CloudPlaceholder], "{chosen:?}");
+    }
+}
+
+#[test]
+fn what_tells_the_item_set_aside_from_another() {
+    let sim = small();
+    // Alike in all but the kind, with ids that tell nothing.
+    let mut blind = small();
+    blind.no_lasting_ids = true;
+    let why = reviewed(&blind, "keep", |disk| {
+        disk.create("keep", Kind::Link, 7);
+    });
+    assert_eq!(why, Some(Loss::Changed));
+    // Only the size.
+    let why = reviewed(&sim, "keep", |disk| disk.get("keep").logical += 1);
+    assert_eq!(why, Some(Loss::Changed));
+}
+
+#[test]
+fn a_file_with_no_date_and_no_lasting_id_cannot_be_told_from_another() {
+    for lasting in [true, false] {
+        let mut sim = small();
+        sim.change(|disk| disk.get("keep").modified = i64::MIN);
+        let tree = sim.scan();
+        let aside = set_aside(&sim, &tree, &["keep"]);
+        sim.no_lasting_ids = !lasting;
+
+        let plan = review(&sim, &tree, &aside);
+
+        assert_eq!(plan.items().len(), usize::from(lasting));
+    }
+}
+
+#[test]
+fn an_id_is_compared_only_when_both_are_the_disks() {
+    for invented_first in [true, false] {
+        let mut sim = small();
+        sim.change(|disk| disk.dir("empty"));
+        sim.invented = invented_first;
+        let tree = sim.scan();
+        let aside = set_aside(&sim, &tree, &["empty"]);
+        sim.invented = !invented_first;
+        let again = sim.scan();
+
+        let plan = review(&sim, &again, &aside);
+
+        assert_eq!(plan.items().len(), 1, "{invented_first}");
+    }
+}
+
+#[test]
+fn the_name_of_the_root_must_match() {
+    let sim = small();
+    let tree = sim.scan();
+    let aside = set_aside(&sim, &tree, &["keep"]);
+    let mut other = TreeBuilder::new(100, b"elsewhere");
+    let keep = node(&tree, "keep");
+    let own = tree.own(keep);
+    other.add(&Record {
+        file_id: tree.file_id(keep),
+        links: &[Link {
+            parent_id: 100,
+            name: b"keep",
+        }],
+        logical: own.logical,
+        allocated: own.allocated,
+        modified: own.modified,
+        flags: Flags::default(),
+    });
+    let other = other.finish();
+
+    let plan = review(&sim, &other, &aside);
+
+    assert_eq!(plan.lost()[0].why, Loss::NotFound);
+}
+
+#[test]
+fn a_folder_named_like_the_one_for_orphans_is_still_found() {
+    let sim = small();
+    sim.change(|disk| disk.dir("<orphans>"));
+    let tree = sim.scan();
+    let aside = set_aside(&sim, &tree, &["<orphans>"]);
+    let with_orphans = sim.scan_with(|builder| {
+        builder.add(&Record {
+            file_id: 9_999,
+            links: &[Link {
+                parent_id: 5_555,
+                name: b"lost",
+            }],
+            logical: 0,
+            allocated: 0,
+            modified: 0,
+            flags: Flags::default(),
+        });
+    });
+    assert!(with_orphans.orphans().is_some());
+
+    let plan = review(&sim, &with_orphans, &aside);
+
+    assert_eq!(plan.items().len(), 1);
 }
 
 #[test]
@@ -556,7 +783,7 @@ fn free_now_deletes_what_the_operation_put_in_the_bin_and_nothing_that_was_there
     assert_eq!(sim.disk.borrow().bin, [old]);
     assert_eq!(
         ledger.intents[1],
-        ("keep".to_owned(), Action::DeleteForGood, 7)
+        ("keep".to_owned(), Action::DeleteFromBin, 7)
     );
     assert_eq!((progress.items(), progress.bytes_done()), (2, 37));
 }
@@ -1040,4 +1267,226 @@ fn a_folder_with_a_million_entries_is_deleted_both_ways_in_linear_time() {
 
     assert_eq!(letters(&delete(&sim, review(&sim, &tree, &aside))), "D");
     assert_eq!(freed_letters(&free(&sim, bin)), "D");
+}
+
+#[test]
+fn a_file_written_to_after_its_state_was_read_is_an_error_of_the_system() {
+    let sim = small();
+    let tree = sim.scan();
+    let bin = to_bin(&sim, &tree, &["keep"]);
+    sim.at(Op::Delete, 0, |disk| {
+        let at = binned_inode(disk);
+        disk.inodes[at].modified += 1;
+    });
+
+    let freed = free(&sim, bin);
+
+    let status = &freed.results[0].status;
+    assert!(matches!(status, Status::Failed(Failure::Other(_))));
+    assert_eq!(in_bin(&sim), ["keep"]);
+}
+
+#[test]
+fn the_ledger_tells_a_deletion_in_the_bin_from_one_in_place() {
+    let sim = small();
+    let tree = sim.scan();
+    let bin = to_bin(&sim, &tree, &["keep"]);
+    let mut ledger = Memory::default();
+
+    free_with(&sim, bin, &mut ledger, &Progress::default());
+
+    assert_eq!(ledger.intents[0].1, Action::DeleteFromBin);
+}
+
+#[test]
+fn an_entry_of_the_bin_that_became_cloud_only_stays() {
+    for names in [&["a"][..], &["deep", "b"], &["link"]] {
+        let sim = small();
+        let tree = sim.scan();
+        let bin = to_bin(&sim, &tree, &["work/old"]);
+        sim.change(|disk| {
+            let at = below(disk, binned_inode(disk), names);
+            disk.inodes[at].cloud = true;
+        });
+
+        let freed = free(&sim, bin);
+
+        let status = &freed.results[0].status;
+        assert!(matches!(why_skipped(status), Skip::ContentChanged));
+    }
+}
+
+#[test]
+fn an_entry_that_becomes_cloud_only_at_the_moment_of_its_deletion_stays() {
+    let sim = small();
+    let tree = sim.scan();
+    let bin = to_bin(&sim, &tree, &["work/old"]);
+    sim.at(Op::Approve, 2, |disk| {
+        let at = below(disk, binned_inode(disk), &["deep", "b"]);
+        disk.inodes[at].cloud = true;
+    });
+
+    let freed = free(&sim, bin);
+
+    assert_eq!(freed_letters(&freed), "P");
+}
+
+#[test]
+fn an_entry_of_the_bin_of_another_size_or_kind_stays() {
+    let changes: [Meddle; 2] = [
+        |disk| {
+            let at = below(disk, binned_inode(disk), &["a"]);
+            disk.inodes[at].logical += 1;
+        },
+        // An empty folder for a link: only the kind tells.
+        |disk| {
+            let at = below(disk, binned_inode(disk), &["link"]);
+            disk.inodes[at].kind = Kind::Directory;
+        },
+    ];
+    for change in changes {
+        let sim = small();
+        let tree = sim.scan();
+        let bin = to_bin(&sim, &tree, &["work/old"]);
+        sim.change(change);
+
+        let freed = free(&sim, bin);
+
+        let status = &freed.results[0].status;
+        assert!(matches!(why_skipped(status), Skip::ContentChanged));
+    }
+}
+
+#[test]
+fn an_item_of_the_bin_of_another_kind_is_replaced() {
+    for kind in [Kind::Link, Kind::Directory] {
+        let sim = small();
+        let tree = sim.scan();
+        let bin = to_bin(&sim, &tree, &["keep"]);
+        sim.change(|disk| {
+            let at = binned_inode(disk);
+            disk.inodes[at].kind = kind;
+        });
+
+        let freed = free(&sim, bin);
+
+        let status = &freed.results[0].status;
+        assert!(matches!(why_skipped(status), Skip::Replaced));
+    }
+}
+
+#[test]
+fn an_item_of_the_bin_that_became_cloud_only_itself_stays() {
+    for chosen in ["keep", "work/old"] {
+        let sim = small();
+        let tree = sim.scan();
+        let bin = to_bin(&sim, &tree, &[chosen]);
+        sim.change(|disk| {
+            let at = binned_inode(disk);
+            disk.inodes[at].cloud = true;
+        });
+
+        let freed = free(&sim, bin);
+
+        let status = &freed.results[0].status;
+        assert!(matches!(why_skipped(status), Skip::Changed), "{chosen}");
+    }
+}
+
+#[test]
+fn ids_that_change_in_the_bin_are_not_compared_and_the_order_of_a_listing_does_not_count() {
+    let mut sim = small();
+    sim.no_lasting_ids = true;
+    let tree = sim.scan();
+    let bin = to_bin(&sim, &tree, &["work/old", "keep"]);
+    sim.change(|disk| disk.backwards = true);
+
+    assert_eq!(freed_letters(&free(&sim, bin)), "DD");
+}
+
+#[test]
+fn what_lies_in_a_refused_folder_is_not_approved_even_if_the_system_asks() {
+    // Another folder for `deep`, holding the very same file.
+    fn swap(disk: &mut Disk, old: usize) {
+        let new = disk.inode(Kind::Directory, 0);
+        let deep = below(disk, old, &["deep"]);
+        disk.inodes[new].children = std::mem::take(&mut disk.inodes[deep].children);
+        disk.inodes[old].children.insert(b"deep".to_vec(), new);
+        disk.limbo.push(deep);
+    }
+
+    let mut sim = small();
+    sim.ignores_refusal = true;
+    let tree = sim.scan();
+    let aside = set_aside(&sim, &tree, &["work/old"]);
+    sim.at(Op::Approve, 1, |disk| {
+        let old = disk.find("work/old").unwrap();
+        swap(disk, old);
+    });
+
+    assert_eq!(letters(&delete(&sim, review(&sim, &tree, &aside))), "P");
+    assert!(exists(&sim, "work/old/deep/b"));
+
+    let mut sim = small();
+    sim.ignores_refusal = true;
+    let tree = sim.scan();
+    let bin = to_bin(&sim, &tree, &["work/old"]);
+    sim.at(Op::Approve, 1, |disk| {
+        let old = binned_inode(disk);
+        swap(disk, old);
+    });
+
+    assert_eq!(freed_letters(&free(&sim, bin)), "P");
+    let disk = sim.disk.borrow();
+    below(&disk, binned_inode(&disk), &["deep", "b"]);
+}
+
+#[test]
+fn cancelling_right_before_a_deletion_leaves_the_item() {
+    // A file has no listing to notice it; a folder is cancelled once listed.
+    // The run that came before read one state and listed one folder.
+    for (chosen, op) in [("keep", Op::State), ("work/old", Op::Listed)] {
+        let progress = Progress::default();
+        let sim = small();
+        let tree = sim.scan();
+        let aside = set_aside(&sim, &tree, &[chosen]);
+        sim.at(op, 1, |_| progress.cancel());
+
+        let plan = review(&sim, &tree, &aside);
+        let outcome = delete_with(&sim, plan, &mut Memory::default(), &progress);
+
+        let status = &outcome.results[0].status;
+        assert!(matches!(why_skipped(status), Skip::Cancelled), "{chosen}");
+        assert!(exists(&sim, chosen));
+
+        let progress = Progress::default();
+        let sim = small();
+        let tree = sim.scan();
+        let bin = to_bin(&sim, &tree, &[chosen]);
+        sim.at(op, 1, |_| progress.cancel());
+
+        let freed = free_with(&sim, bin, &mut Memory::default(), &progress);
+
+        let status = &freed.results[0].status;
+        assert!(matches!(why_skipped(status), Skip::Cancelled), "{chosen}");
+        assert_eq!(in_bin(&sim), [chosen]);
+    }
+}
+
+#[test]
+fn cancelling_during_the_check_of_the_caller_opens_nothing_in_the_bin() {
+    let progress = Progress::default();
+    let sim = small();
+    let tree = sim.scan();
+    let bin = to_bin(&sim, &tree, &["keep"]);
+    let mut check = |_: &InBin<u64>| {
+        progress.cancel();
+        Ok(())
+    };
+    let mut ledger = Memory::default();
+
+    let freed = free_now(bin, yes(), &sim, &mut check, &mut ledger, &progress);
+
+    assert_eq!(freed_letters(&freed), "S");
+    assert_eq!(*sim.log.borrow(), Vec::<String>::new());
 }

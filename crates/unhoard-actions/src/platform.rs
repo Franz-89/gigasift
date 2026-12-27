@@ -114,7 +114,8 @@ pub trait Platform {
     /// Opens the very entry of the Bin that [`recycle`](Self::recycle) gave this
     /// receipt for: that one or an error. Never another with the same name, nor a
     /// later one for the same original place. [`Failure::Missing`] means it is
-    /// no longer in the Bin, restored or deleted.
+    /// no longer in the Bin, restored or deleted: a Bin or a volume that cannot
+    /// be reached is [`Failure::Other`].
     ///
     /// No link is followed: the entry is opened itself, as for
     /// [`open`](Self::open), and the `Held` is used in the same way.
@@ -125,7 +126,8 @@ pub trait Platform {
     /// A file or link is deleted itself, and `approve` is not called: what
     /// [`state`](Self::state) answered is all that was checked. From then on
     /// nobody must be able to write to it, or, where the system cannot keep
-    /// them from it, it must be read again right before and stay if it changed.
+    /// them from it, it must be read again right before: if it changed, the
+    /// answer is [`Failure::Other`] and nothing is deleted.
     ///
     /// For a folder, `approve` is called for each entry below it, a folder before
     /// what it holds, right before acting on that entry. The state is read from
@@ -141,10 +143,22 @@ pub trait Platform {
     /// appears in it meanwhile stays.
     ///
     /// It never goes through a link: the link itself is deleted. It never forces
-    /// a file in use. After an error on one entry it goes on with the others.
+    /// a file in use. After an error on one entry it goes on with the others. An
+    /// entry whose state cannot be read is not given to `approve` and has no
+    /// number; it stays, and counts in `left` with all it holds.
+    ///
+    /// The read-only attribute does not stop it, as the user confirmed the
+    /// deletion: it is lifted on the opened entry only, right before that entry
+    /// is deleted, so that what stays keeps it.
     /// Where the system can keep the content of an entry from being written to
     /// between the reading of its state and its deletion, it should. What is
     /// only in the cloud is not downloaded.
+    ///
+    /// The Bin may keep a record beside the content of an entry, such as its
+    /// original place. For an item of the Bin the record goes last, only once
+    /// the content is entirely gone, and stays on [`Deletion::Partial`] or on an
+    /// error. If only the record cannot be removed, the answer is
+    /// [`Deletion::Whole`].
     ///
     /// [`Deletion::Whole`] only if nothing is left. An error means that nothing
     /// was deleted, as far as can be told; if anything was, the answer is
@@ -182,7 +196,9 @@ pub struct State {
     /// This is not the scan's [`Flags::CLOUD`](unhoard_core::record::Flags),
     /// which some scanners also set on files already downloaded. So a file that
     /// was local and no longer is counts as changed only if the scan had not
-    /// flagged it; otherwise [`Platform::bin_accepts`] is what stops it.
+    /// flagged it; otherwise [`Platform::bin_accepts`] is what stops it. For a
+    /// deletion for good `bin_accepts` is not asked: there the warning in the
+    /// reviewed plan is what the user relies on.
     pub cloud: bool,
 }
 

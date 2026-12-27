@@ -42,12 +42,16 @@ pub enum Action {
     },
     /// Only in a [`FinalPlan`](crate::FinalPlan): no [`Choice`] asks for it.
     DeleteForGood,
+    /// Deletion of what an operation put in the Bin. Only in the
+    /// [`Intent`](crate::Intent) of [`free_now`](crate::free_now), whose path is
+    /// where the item was before the Bin: no plan has it.
+    DeleteFromBin,
 }
 
 impl Action {
     fn archive(self) -> u64 {
         match self {
-            Self::Recycle | Self::DeleteForGood => 0,
+            Self::Recycle | Self::DeleteForGood | Self::DeleteFromBin => 0,
             Self::Zip { archive } => archive,
         }
     }
@@ -235,6 +239,24 @@ impl<'t> Plan<'t> {
             item.action = Action::DeleteForGood;
         }
         self
+    }
+
+    /// Warns of the cloud on the item that takes each of these nodes.
+    pub(crate) fn warn_cloud(&mut self, nodes: &[NodeId]) {
+        let items = self.items.iter().enumerate();
+        let covering: HashMap<NodeId, usize> = items
+            .map(|(index, item)| (item.node, index))
+            .chain(self.included.iter().map(|held| (held.node, held.item)))
+            .collect();
+        for node in nodes {
+            let Some(&index) = covering.get(node) else {
+                continue;
+            };
+            let warnings = &mut self.items[index].warnings;
+            if !warnings.contains(&ItemWarning::CloudPlaceholder) {
+                warnings.push(ItemWarning::CloudPlaceholder);
+            }
+        }
     }
 
     /// The tree the plan was made from.
@@ -435,7 +457,7 @@ fn fates(tree: &Tree, asked: &[Asked], regions: &[Region]) -> Vec<Fate> {
             }
             (Ok(_), Some(by)) => Fate::Included(by),
             (Ok(None), None) => Fate::Refused(Reason::Conflict),
-            (Ok(Some(Action::Recycle | Action::DeleteForGood)), None) => {
+            (Ok(Some(Action::Recycle | Action::DeleteForGood | Action::DeleteFromBin)), None) => {
                 Fate::Item { out_of: None }
             }
             (Ok(Some(Action::Zip { .. })), None) => match no_zip(tree, node, held[index]) {

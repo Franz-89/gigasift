@@ -172,13 +172,22 @@ pub fn free_now<P: Platform>(bin: Binned<P::Receipt>, consent: Irrevocable, plat
 ```
 
 - `review_set_aside` ritrova gli elementi nell'albero aggiornato per percorso e identità, li ricontrolla con le protezioni e dà i numeri di adesso: l'utente conferma quelli.
+- Una cartella deve contenere ciò che conteneva sul disco all'ultimo controllo (percorsi, tipi, dimensione e data dei file, identificativi duraturi); altrimenti è `Loss::Changed` e si seleziona di nuovo. Se l'albero ha ancora ciò che allora era già sparito, va prima aggiornato.
+- Un elemento messo da parte per `NoBin::CloudOnly` ha l'avviso `CloudPlaceholder` sull'elemento che lo copre.
+- Nel registro `free_now` usa `Action::DeleteFromBin` (il percorso è quello di prima del Cestino).
 - Prima il controllo completo, poi `delete`, che chiede l'approvazione di ogni voce appena prima di eliminarla: una cartella prima del suo contenuto. Ciò che non è approvato resta, con le cartelle che lo contengono.
 - `FinalPlan` mostra elementi (azione `DeleteForGood`, che nessuna richiesta può chiedere), rifiutati, inclusi, spazio e, a parte, quelli non più trovati o cambiati.
 - Il file o collegamento scelto non passa da `approve`: da `state` in poi la piattaforma deve impedire che venga scritto, o rifiutare l'eliminazione.
 - La numerazione delle cartelle in `delete` conta le chiamate ad `approve`, anche quelle rifiutate.
 - L'annullamento non interrompe l'eliminazione di un elemento già iniziata.
+- `delete`: la sola lettura non la ferma (si toglie sulla voce aperta, subito prima); un file cambiato dopo `state` dà `Failure::Other`; una voce di stato illeggibile non passa da `approve` e conta in `left`.
+- Nel Cestino la scheda accanto al contenuto (posizione originale) va per ultima, solo se il contenuto è sparito del tutto. Un Cestino o un volume irraggiungibile non è `Missing`.
+- Lo spazio stimato è troppo alto se un altro nome di un file è fuori dalla cartella scansionata o già nel Cestino.
+- `before` di `delete_for_good` ricontrolla la copia da tenere di un duplicato; i nodi degli elementi sono quelli dell'albero del `FinalPlan`.
 - Un'eliminazione a metà (`Partial`) non conta come spazio liberato; dopo, nel Cestino, l'elemento non è più quello spostato e `free_now` non lo tocca.
 - Dell'elemento nel Cestino resta il riassunto del contenuto preso subito prima dello spostamento. `free_now` lo ricalcola nel Cestino e salta l'elemento se è diverso o se il Cestino non lo riconosce con certezza.
+- Il riassunto non guarda dimensioni e date di cartelle e collegamenti, che cambiano da sole (vale anche per l'elemento stesso); si accorge invece di ciò che è diventato solo cloud.
+- Un elemento eliminato a metà resta nel Cestino: si toglie solo svuotandolo.
 - Durante l'eliminazione definitiva lo stato di ogni voce si legge dalla voce aperta, mai dall'elenco della cartella.
 
 - [ ] `review_set_aside` e `delete_for_good`: solo ciò che è stato messo da parte e confermato; albero aggiornato nel frattempo; contenuto comparso durante l'eliminazione resta
