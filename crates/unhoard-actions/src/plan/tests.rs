@@ -1,10 +1,11 @@
 use std::time::Instant;
 
+use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 
 use super::*;
-use crate::testing::{Dice, Disk, FIRST_ID, ROOT};
+use crate::testing::{Dice, Disk, FIRST_ID, ROOT, random_changes, set};
 use crate::{Guard, Place, PlaceKind, Refusal, Warning};
 
 const RECYCLE: Choice = Choice::Recycle;
@@ -120,7 +121,7 @@ fn both_actions_for_one_node_are_a_conflict_that_covers_nothing() {
     let n = nest();
     let requests = [
         (n.inner, RECYCLE),
-        (n.c, zip(0)),
+        (n.deep, zip(0)),
         (n.inner, zip(0)),
         (n.inner, RECYCLE),
     ];
@@ -130,7 +131,7 @@ fn both_actions_for_one_node_are_a_conflict_that_covers_nothing() {
         reason: Reason::Conflict,
     };
     assert_eq!(plan.refused(), [refused]);
-    assert_eq!(figures(&plan), [(n.c, 4, 4, 1)]);
+    assert_eq!(figures(&plan), [(n.deep, 4, 4, 2)]);
     assert!(plan.included().is_empty());
 }
 
@@ -187,7 +188,7 @@ fn a_zip_inside_a_zip_is_included_and_a_recycle_inside_both_is_not() {
 #[test]
 fn items_keep_the_order_of_the_requests_with_the_bin_first() {
     let mut disk = Disk::new();
-    let files: Vec<NodeId> = (0..4).map(|_| file(&mut disk, ROOT, 1)).collect();
+    let files: Vec<NodeId> = (0..4).map(|_| folder(&mut disk, ROOT)).collect();
     let tree = disk.finish();
     let requests = [
         (files[3], zip(0)),
@@ -253,8 +254,8 @@ fn a_file_with_all_names_in_one_item_counts_there() {
 #[test]
 fn a_file_split_between_items_is_shared_by_them() {
     let n = names();
-    let plan = plan(&n.tree, &[(n.b, zip(0)), (n.a, RECYCLE)]);
-    assert_eq!(figures(&plan), [(n.a, 0, 10, 3), (n.b, 0, 10, 2)]);
+    let plan = plan(&n.tree, &[(n.b, RECYCLE), (n.a, RECYCLE)]);
+    assert_eq!(figures(&plan), [(n.b, 0, 10, 2), (n.a, 0, 10, 3)]);
     let shared = Shared {
         allocated: 10,
         items: vec![0, 1],
@@ -282,23 +283,236 @@ fn files_shared_by_the_same_items_are_listed_together() {
 }
 
 #[test]
-fn a_zip_pays_its_archive_from_what_it_shares() {
-    let n = names();
-    for (archive, space) in [(4, 6), (10, 0), (25, 0)] {
-        let plan = plan(&n.tree, &[(n.a, RECYCLE), (n.b, zip(archive))]);
-        assert_eq!(plan.space(), space);
+fn the_space_is_what_is_freed_less_all_the_archives() {
+    let mut disk = Disk::new();
+    let small = folder(&mut disk, ROOT);
+    file(&mut disk, small, 2);
+    let large = file(&mut disk, ROOT, 20);
+    let other = folder(&mut disk, ROOT);
+    file(&mut disk, other, 8);
+    let tree = disk.finish();
+    for (archive, space) in [(0, 27), (10, 17), (27, 0), (100, 0)] {
+        let requests = [(small, zip(archive)), (large, RECYCLE), (other, zip(3))];
+        assert_eq!(plan(&tree, &requests).space(), space);
     }
 }
 
 #[test]
-fn an_archive_larger_than_its_content_does_not_eat_other_savings() {
+fn a_conflict_inside_an_item_goes_with_it() {
+    let n = nest();
+    for outer in [RECYCLE, zip(0)] {
+        let requests = [(n.outer, outer), (n.deep, RECYCLE), (n.deep, zip(0))];
+        let plan = plan(&n.tree, &requests);
+        assert_eq!(figures(&plan), [(n.outer, 7, 7, 6)]);
+        assert_eq!(plan.included(), [included(n.deep, 0)]);
+        assert!(plan.refused().is_empty());
+    }
+}
+
+#[test]
+fn what_is_below_a_conflict_follows_what_is_above_it() {
+    let n = nest();
+    let requests = [
+        (n.outer, zip(0)),
+        (n.inner, RECYCLE),
+        (n.inner, zip(0)),
+        (n.deep, RECYCLE),
+    ];
+    let plan = plan(&n.tree, &requests);
+    assert_eq!(figures(&plan), [(n.deep, 4, 4, 2), (n.outer, 3, 3, 4)]);
+    assert_eq!(plan.included(), [included(n.inner, 1)]);
+}
+
+fn cannot(node: NodeId, why: NoZip) -> Refused {
+    Refused {
+        node,
+        reason: Reason::CannotZip(why),
+    }
+}
+
+/// `holder/sub/odd`, where `odd` is what a zip cannot keep.
+struct Barred {
+    tree: Tree,
+    holder: NodeId,
+    sub: NodeId,
+    odd: NodeId,
+}
+
+fn barred(flags: Flags, several: bool) -> Barred {
     let mut disk = Disk::new();
-    let small = file(&mut disk, ROOT, 2);
-    let large = file(&mut disk, ROOT, 20);
-    let other = file(&mut disk, ROOT, 8);
+    let holder = folder(&mut disk, ROOT);
+    let sub = folder(&mut disk, holder);
+    let odd = disk.add_sized(500, id(sub), flags, 1, 1);
+    if several {
+        disk.add_sized(500, id(ROOT), flags, 1, 1);
+    }
+    Barred {
+        tree: disk.finish(),
+        holder,
+        sub,
+        odd,
+    }
+}
+
+#[test]
+fn a_folder_with_what_a_zip_cannot_keep_is_not_zipped() {
+    let link = Flags::LINK;
+    let dir_link = Flags::DIRECTORY | Flags::LINK;
+    let none = Flags::default();
+    for (flags, several, why) in [
+        (link, false, NoZip::Link),
+        (dir_link, false, NoZip::Link),
+        (none, true, NoZip::SeveralNames),
+        (Flags::CLOUD, false, NoZip::Cloud),
+        (link | Flags::CLOUD, true, NoZip::Link),
+        (Flags::CLOUD, true, NoZip::SeveralNames),
+    ] {
+        let b = barred(flags, several);
+        let plan = plan(&b.tree, &[(b.holder, zip(0))]);
+        assert_eq!(plan.refused(), [cannot(b.holder, why)], "{flags:?}");
+        assert!(plan.items().is_empty() && plan.included().is_empty());
+    }
+}
+
+#[test]
+fn only_a_folder_can_be_zipped() {
+    for flags in [Flags::default(), Flags::LINK, Flags::CLOUD] {
+        let b = barred(flags, false);
+        let plan = plan(&b.tree, &[(b.odd, zip(0))]);
+        assert_eq!(plan.refused(), [cannot(b.odd, NoZip::NotAFolder)]);
+    }
+    let b = barred(Flags::DIRECTORY | Flags::LINK, false);
+    let plan = plan(&b.tree, &[(b.odd, zip(0))]);
+    assert_eq!(plan.refused(), [cannot(b.odd, NoZip::Link)]);
+}
+
+#[test]
+fn what_goes_to_the_bin_first_does_not_bar_the_zip() {
+    let b = barred(Flags::CLOUD, true);
+    for taken in [b.odd, b.sub] {
+        let plan = plan(&b.tree, &[(b.holder, zip(0)), (taken, RECYCLE)]);
+        assert!(plan.refused().is_empty());
+        assert_eq!(plan.items().len(), 2);
+    }
+}
+
+#[test]
+fn a_zip_refused_covers_nothing() {
+    let mut disk = Disk::new();
+    let outer = folder(&mut disk, ROOT);
+    disk.add_sized(500, id(outer), Flags::LINK, 1, 1);
+    let good = folder(&mut disk, outer);
+    let x = file(&mut disk, good, 2);
+    let y = file(&mut disk, outer, 4);
     let tree = disk.finish();
-    let requests = [(small, zip(100)), (large, RECYCLE), (other, zip(3))];
-    assert_eq!(plan(&tree, &requests).space(), 25);
+    let requests = [(x, zip(0)), (good, zip(0)), (y, RECYCLE), (outer, zip(0))];
+    let plan = plan(&tree, &requests);
+    assert_eq!(plan.refused(), [cannot(outer, NoZip::Link)]);
+    assert_eq!(figures(&plan), [(y, 4, 4, 1), (good, 2, 2, 2)]);
+    assert_eq!(plan.included(), [included(x, 1)]);
+}
+
+#[test]
+fn what_an_included_zip_holds_bars_the_outer_one() {
+    let b = barred(Flags::LINK, false);
+    let requests = [(b.holder, zip(0)), (b.sub, zip(0))];
+    let plan = plan(&b.tree, &requests);
+    assert_eq!(
+        plan.refused(),
+        [cannot(b.holder, NoZip::Link), cannot(b.sub, NoZip::Link)]
+    );
+}
+
+#[test]
+fn refusals_keep_the_order_of_the_requests() {
+    let b = barred(Flags::LINK, false);
+    let requests = [(b.holder, zip(0)), (ROOT, RECYCLE)];
+    let root = Refused {
+        node: ROOT,
+        reason: Reason::Guard(Refusal::Root),
+    };
+    assert_eq!(
+        plan(&b.tree, &requests).refused(),
+        [cannot(b.holder, NoZip::Link), root]
+    );
+}
+
+#[test]
+fn a_zip_waits_for_what_is_taken_out_of_it() {
+    let mut disk = Disk::new();
+    let outer = folder(&mut disk, ROOT);
+    let inner = folder(&mut disk, outer);
+    let deep = folder(&mut disk, inner);
+    let x = file(&mut disk, deep, 1);
+    let y = file(&mut disk, outer, 1);
+    let other = folder(&mut disk, ROOT);
+    let tree = disk.finish();
+    let requests = [
+        (outer, zip(0)),
+        (deep, RECYCLE),
+        (x, RECYCLE),
+        (other, zip(0)),
+        (inner, zip(0)),
+        (y, RECYCLE),
+    ];
+    let plan = plan(&tree, &requests);
+    let after: Vec<&[usize]> = plan.items().iter().map(|i| &i.after[..]).collect();
+    let none: &[usize] = &[];
+    assert_eq!(after, [none, none, &[0, 1], none]);
+}
+
+#[test]
+fn a_changed_tree_is_planned_as_it_is_now() {
+    let mut disk = Disk::new();
+    let a = folder(&mut disk, ROOT);
+    let b = folder(&mut disk, ROOT);
+    let gone = file(&mut disk, a, 5);
+    let x = file(&mut disk, a, 10);
+    name_of(&mut disk, x, b, 10);
+    let mut tree = disk.finish();
+    // The name that carried the sizes goes, the one in `b` stays.
+    let main = tree.nodes_of(id(x));
+    let main = main
+        .into_iter()
+        .find(|&n| !tree.flags(n).contains(Flags::EXTRA_NAME));
+    let in_a = main == Some(x);
+    let (from, to) = if in_a { (a, b) } else { (b, a) };
+    tree.apply(&[
+        Change::Remove { file_id: id(gone) },
+        Change::Set(OwnedRecord {
+            file_id: id(x),
+            links: vec![OwnedLink {
+                parent_id: id(to),
+                name: b"left".to_vec(),
+            }],
+            logical: 10,
+            allocated: 10,
+            modified: 0,
+            flags: Flags::default(),
+        }),
+    ]);
+    let left = tree.nodes_of(id(x))[0];
+    let kept = plan(&tree, &[(to, RECYCLE), (from, RECYCLE)]);
+    assert_eq!(figures(&kept), [(to, 10, 10, 2), (from, 0, 0, 1)]);
+    assert!(kept.shared().is_empty());
+
+    // Ids of removed nodes name nothing until they are used again.
+    let free: Vec<NodeId> = (0..tree.id_limit() as u32)
+        .map(NodeId)
+        .filter(|&n| !tree.contains(n))
+        .collect();
+    assert!(!free.is_empty());
+    let asked: Vec<_> = free.iter().map(|&n| (n, RECYCLE)).collect();
+    let none = plan(&tree, &asked);
+    assert!(none.items().is_empty());
+    assert_eq!(none.refused().len(), free.len());
+
+    tree.apply(&[set(900, from, Flags::DIRECTORY)]);
+    let new = tree.nodes_of(id(NodeId(900)))[0];
+    assert!(free.contains(&new));
+    let changed = plan(&tree, &[(new, zip(0)), (left, RECYCLE)]);
+    assert!(changed.refused().is_empty());
+    assert_eq!(changed.items().len(), 2);
 }
 
 #[test]
@@ -403,50 +617,97 @@ impl Naive<'_> {
         ids.filter(|&node| self.tree.contains(node))
     }
 
-    fn refusal(&self, node: NodeId) -> Option<Reason> {
-        if let Verdict::Refused(refusal) = self.guard.verdict(node) {
-            return Some(Reason::Guard(refusal));
-        }
-        let mut choices = self.requests.iter().filter(|r| r.node == node);
-        let recycled = choices.clone().any(|r| r.choice == Choice::Recycle);
-        let zipped = choices.any(|r| r.choice != Choice::Recycle);
-        (recycled && zipped).then_some(Reason::Conflict)
-    }
-
-    fn action(&self, node: NodeId) -> Option<Action> {
-        if self.refusal(node).is_some() {
+    /// `None` if the node was not asked for, or the guard keeps it. The inner
+    /// `None` is a conflict.
+    fn choice(&self, node: NodeId) -> Option<Option<Action>> {
+        if matches!(self.guard.verdict(node), Verdict::Refused(_)) {
             return None;
         }
         let asked = self.requests.iter().filter(|r| r.node == node);
-        asked
+        let actions: Vec<Action> = asked
             .map(|r| match r.choice {
                 Choice::Recycle => Action::Recycle,
                 Choice::Zip { archive } => Action::Zip { archive },
             })
-            .max_by_key(|action| match action {
-                Action::Recycle => 0,
-                Action::Zip { archive } => *archive,
-            })
+            .collect();
+        let recycled = actions.contains(&Action::Recycle);
+        if recycled && actions.iter().any(|&a| a != Action::Recycle) {
+            return Some(None);
+        }
+        let largest = actions.into_iter().max_by_key(|action| match action {
+            Action::Recycle => 0,
+            Action::Zip { archive } => *archive,
+        });
+        largest.map(Some)
     }
 
-    /// The selected node whose item takes this one away.
-    fn governor(&self, node: NodeId) -> Option<NodeId> {
+    fn path(&self, node: NodeId) -> Vec<NodeId> {
         let mut down = vec![node];
         while let Some(parent) = self.tree.parent(down[down.len() - 1]) {
             down.push(parent);
         }
+        down.reverse();
+        down
+    }
+
+    /// Why a zip of this node cannot be made.
+    fn barred(&self, node: NodeId) -> Option<NoZip> {
+        if !self.tree.flags(node).contains(Flags::DIRECTORY) {
+            return Some(NoZip::NotAFolder);
+        }
+        let held: Vec<NodeId> = self
+            .all()
+            .filter(|&n| {
+                let path = self.path(n);
+                let Some(at) = path.iter().position(|&p| p == node) else {
+                    return false;
+                };
+                let mut below = path[at + 1..].iter();
+                !below.any(|&p| self.choice(p) == Some(Some(Action::Recycle)))
+            })
+            .collect();
+        let flagged = |flag| held.iter().any(|&n| self.tree.flags(n).contains(flag));
+        let several = held
+            .iter()
+            .any(|&n| self.tree.nodes_of(self.tree.file_id(n)).len() > 1);
+        if flagged(Flags::LINK) {
+            Some(NoZip::Link)
+        } else if several {
+            Some(NoZip::SeveralNames)
+        } else {
+            flagged(Flags::CLOUD).then_some(NoZip::Cloud)
+        }
+    }
+
+    /// The selected node whose item takes this one away.
+    fn governor(&self, node: NodeId) -> Option<NodeId> {
         let mut governor = None;
-        for &at in down.iter().rev() {
-            let Some(action) = self.action(at) else {
-                continue;
+        for at in self.path(node) {
+            let taken = match self.choice(at) {
+                Some(Some(Action::Recycle)) => {
+                    governor.is_none_or(|g| self.choice(g) != Some(Some(Action::Recycle)))
+                }
+                Some(Some(Action::Zip { .. })) => governor.is_none() && self.barred(at).is_none(),
+                _ => false,
             };
-            let carved = action == Action::Recycle
-                && governor.and_then(|g| self.action(g)) != Some(Action::Recycle);
-            if governor.is_none() || carved {
+            if taken {
                 governor = Some(at);
             }
         }
         governor
+    }
+
+    fn refusal(&self, node: NodeId) -> Option<Reason> {
+        if let Verdict::Refused(refusal) = self.guard.verdict(node) {
+            return Some(Reason::Guard(refusal));
+        }
+        if self.governor(node).is_some() {
+            return None;
+        }
+        match self.choice(node)? {
+            None => Some(Reason::Conflict),
+            Some(_) => Some(Reason::CannotZip(self.barred(node)?)),
+        }
     }
 
     /// The requested nodes, each once.
@@ -472,12 +733,12 @@ impl Naive<'_> {
             .collect();
         assert_eq!(plan.refused(), refused);
 
-        let selected = asked.iter().copied().filter(|&n| self.action(n).is_some());
+        let selected = asked.iter().copied().filter(|&n| self.refusal(n).is_none());
         let (items, inside): (Vec<NodeId>, Vec<NodeId>) =
             selected.partition(|&n| self.governor(n) == Some(n));
         let (mut ordered, zips): (Vec<NodeId>, Vec<NodeId>) = items
             .into_iter()
-            .partition(|&n| self.action(n) == Some(Action::Recycle));
+            .partition(|&n| self.choice(n) == Some(Some(Action::Recycle)));
         ordered.extend(zips);
         let index = |node| ordered.iter().position(|&n| n == node).unwrap();
         let inside: Vec<Included> = inside
@@ -490,7 +751,7 @@ impl Naive<'_> {
             .iter()
             .map(|&node| Item {
                 node,
-                action: self.action(node).unwrap(),
+                action: self.choice(node).unwrap().unwrap(),
                 space: 0,
                 logical: 0,
                 entries: 0,
@@ -498,8 +759,17 @@ impl Naive<'_> {
                     Verdict::Warned(warning) => vec![ItemWarning::Guard(warning)],
                     _ => Vec::new(),
                 },
+                after: Vec::new(),
             })
             .collect();
+        for (taken, &node) in ordered.iter().enumerate() {
+            let above = tree.parent(node).and_then(|parent| self.governor(parent));
+            if let Some(above) = above.map(index)
+                && matches!(expected[above].action, Action::Zip { .. })
+            {
+                expected[above].after.push(taken);
+            }
+        }
         let mut shared: Vec<Shared> = Vec::new();
         let mut seen: Vec<u64> = Vec::new();
         for node in self.all() {
@@ -557,8 +827,7 @@ impl Naive<'_> {
                 Action::Recycle => 0,
             })
             .sum();
-        assert!(plan.space() <= gross);
-        assert!(plan.space() >= gross.saturating_sub(archives));
+        assert_eq!(plan.space(), gross.saturating_sub(archives));
     }
 }
 
@@ -599,7 +868,11 @@ fn random_tree(dice: &mut Dice) -> Tree {
             }
         }
     }
-    disk.finish()
+    let mut tree = disk.finish();
+    for _ in 0..dice.below(3) {
+        random_changes(dice, &mut tree);
+    }
+    tree
 }
 
 #[test]
@@ -611,7 +884,8 @@ fn random_selections_agree_with_the_plain_reference() {
         PlaceKind::Free,
     ];
     let mut dice = Dice(1);
-    let (mut items, mut inside, mut groups) = (0, 0, 0);
+    let (mut items, mut inside, mut groups, mut waits) = (0, 0, 0, 0);
+    let mut unzippable = [0; 4];
     for round in 0..4000 {
         let tree = random_tree(&mut dice);
         let nodes = tree.id_limit() as u32;
@@ -621,7 +895,7 @@ fn random_selections_agree_with_the_plain_reference() {
                 kind: kinds[dice.below(4) as usize],
             })
             .collect();
-        places.retain(|p| !tree.is_unplaced(p.node));
+        places.retain(|p| tree.contains(p.node) && !tree.is_unplaced(p.node));
         let requests: Vec<Request> = (0..dice.below(14))
             .map(|_| Request {
                 node: NodeId(dice.below(nodes + 1)),
@@ -643,12 +917,19 @@ fn random_selections_agree_with_the_plain_reference() {
         items += plan.items().len();
         inside += plan.included().len();
         groups += plan.shared().len();
+        waits += plan.items().iter().filter(|i| !i.after.is_empty()).count();
+        for refused in plan.refused() {
+            if let Reason::CannotZip(why) = refused.reason {
+                unzippable[why as usize] += 1;
+            }
+        }
     }
     // The cases of interest do come up.
     assert!(
-        items > 4000 && inside > 500 && groups > 100,
-        "{items} {inside} {groups}"
+        items > 4000 && inside > 500 && groups > 50 && waits > 50,
+        "{items} {inside} {groups} {waits}"
     );
+    assert!(unzippable.iter().all(|&n| n > 20), "{unzippable:?}");
 }
 
 const MILLION: u32 = 1_000_000;
@@ -696,7 +977,28 @@ fn a_million_selected_files_in_one_folder_take_linear_time() {
     }
     let tree = disk.finish();
     let plan = timed(&tree, &alternating(first, MILLION));
-    assert_eq!(plan.items().len() as u32, MILLION);
+    // A zip of a file is refused.
+    assert_eq!(plan.items().len() as u32, MILLION / 2);
+    assert_eq!(plan.refused().len() as u32, MILLION / 2);
+}
+
+#[test]
+fn a_million_zips_barred_from_the_bottom_take_linear_time() {
+    let mut disk = Disk::new();
+    let mut parent = ROOT;
+    for _ in 0..MILLION {
+        parent = disk.dir(parent);
+    }
+    disk.add(id(parent), Flags::LINK);
+    let tree = disk.finish();
+    let requests: Vec<Request> = (1..=MILLION)
+        .map(|n| Request {
+            node: NodeId(n),
+            choice: zip(1),
+        })
+        .collect();
+    let plan = timed(&tree, &requests);
+    assert_eq!(plan.refused().len() as u32, MILLION);
 }
 
 #[test]
@@ -709,7 +1011,13 @@ fn a_file_with_a_million_names_takes_linear_time() {
         disk.add_as(id(file), id(folder), Flags::default());
     }
     let tree = disk.finish();
-    let plan = timed(&tree, &alternating(first, MILLION));
+    let requests: Vec<Request> = (first..first + MILLION)
+        .map(|n| Request {
+            node: NodeId(n),
+            choice: RECYCLE,
+        })
+        .collect();
+    let plan = timed(&tree, &requests);
     assert_eq!(plan.items().len() as u32, MILLION);
     assert_eq!(plan.shared().len(), 1);
     assert_eq!(plan.shared()[0].items.len() as u32, MILLION);

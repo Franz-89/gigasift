@@ -1,5 +1,6 @@
 //! Small trees and repeatable random numbers for the tests.
 
+use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
@@ -89,4 +90,53 @@ impl Dice {
             .wrapping_add(1);
         ((self.0 >> 32) % u64::from(limit)) as u32
     }
+}
+
+/// The node with this index in a new [`Disk`], now in `parent`.
+pub fn set(node: u32, parent: NodeId, flags: Flags) -> Change {
+    Change::Set(OwnedRecord {
+        file_id: FIRST_ID + u64::from(node),
+        links: vec![OwnedLink {
+            parent_id: FIRST_ID + u64::from(parent.0),
+            name: format!("changed {node}").into_bytes(),
+        }],
+        logical: 1,
+        allocated: 1,
+        modified: 0,
+        flags,
+    })
+}
+
+/// Moves, adds, lists twice and removes some entries.
+pub fn random_changes(dice: &mut Dice, tree: &mut Tree) {
+    let ids = tree.id_limit() as u32 + 4;
+    let changes: Vec<Change> = (0..1 + dice.below(6))
+        .map(|_| {
+            // Never the root, which changes do not move.
+            let file_id = FIRST_ID + u64::from(1 + dice.below(ids));
+            if dice.below(4) == 0 {
+                return Change::Remove { file_id };
+            }
+            let flags = match dice.below(6) {
+                0 => Flags::default(),
+                1 => Flags::DIRECTORY | Flags::LINK,
+                _ => Flags::DIRECTORY,
+            };
+            let links = (0..1 + dice.below(5) / 4)
+                .map(|i| OwnedLink {
+                    parent_id: FIRST_ID + u64::from(dice.below(ids)),
+                    name: format!("{file_id} {i}").into_bytes(),
+                })
+                .collect();
+            Change::Set(OwnedRecord {
+                file_id,
+                links,
+                logical: 1,
+                allocated: 1,
+                modified: 0,
+                flags,
+            })
+        })
+        .collect();
+    tree.apply(&changes);
 }

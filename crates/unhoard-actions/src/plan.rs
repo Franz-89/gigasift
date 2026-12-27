@@ -1,10 +1,9 @@
 //! The list of what an operation would do, for the user to review.
 
 use std::collections::{HashMap, HashSet};
-use std::marker::PhantomData;
 
 use unhoard_core::record::Flags;
-use unhoard_core::tree::{NodeId, Own, Tree};
+use unhoard_core::tree::{NodeId, Tree};
 
 use crate::guard::{Guard, Refusal, Verdict, Warning};
 
@@ -26,7 +25,8 @@ pub enum Choice {
     Recycle,
     /// Zip, then move the originals to the Bin.
     Zip {
-        /// Expected size of the archive.
+        /// Expected size of the archive of the folder, without what is nested
+        /// in it for the Bin.
         archive: u64,
     },
 }
@@ -37,7 +37,7 @@ pub enum Choice {
 pub enum Action {
     Recycle,
     Zip {
-        /// Expected size of the archive.
+        /// Expected size of the archive, as in [`Choice::Zip`].
         archive: u64,
     },
 }
@@ -60,12 +60,16 @@ pub struct Item {
     /// Disk space freed once this item alone is gone for good. A file with
     /// several names counts only if the item holds all of them: see [`Shared`].
     pub space: u64,
-    /// What goes into the Bin: the logical size of every node of the item, each
-    /// file once, whether or not other names of it stay.
+    /// What goes into the Bin: the logical size of every node of the item,
+    /// whether or not other names of a file stay. A file counts once per item,
+    /// so one split between items appears in each.
     pub logical: u64,
     /// Files and folders in the item, itself included.
     pub entries: u64,
     pub warnings: Vec<ItemWarning>,
+    /// For a zip, the items taken out of it, as indices in [`Plan::items`]:
+    /// they must be gone before the archive is made. Empty for the Bin.
+    pub after: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,7 +79,8 @@ pub enum ItemWarning {
     CloudPlaceholder,
 }
 
-/// A selection that is left alone. What it holds is not covered by it.
+/// A selection that nothing will be done to. It covers nothing itself: what is
+/// selected below it is judged by what lies above it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Refused {
     pub node: NodeId,
@@ -85,11 +90,28 @@ pub struct Refused {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reason {
     Guard(Refusal),
-    /// Both actions were asked for this one node.
+    /// Both actions were asked for this one node, and no item holds it.
     Conflict,
+    CannotZip(NoZip),
 }
 
-/// A selection that another item already takes care of.
+/// Why a zip would not keep what it is given. Where several reasons apply, the
+/// first one listed here is given. What goes to the Bin first does not count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoZip {
+    /// The selection itself is not a folder.
+    NotAFolder,
+    /// It is or holds a link.
+    Link,
+    /// It holds a file with several names.
+    SeveralNames,
+    /// Some content is only in the cloud.
+    Cloud,
+}
+
+/// A selection that another item already takes care of. What was asked for it
+/// may differ from what happens, and the interface has to show that: a zip
+/// inside a folder for the Bin leaves no archive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Included {
     pub node: NodeId,
@@ -98,7 +120,7 @@ pub struct Included {
 }
 
 /// Space of files whose names are split between items: it is freed only when
-/// all of these are gone.
+/// all of these are gone. They are all items for the Bin.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Shared {
     pub allocated: u64,
@@ -112,13 +134,13 @@ pub struct Shared {
 /// The sizes are what the scan saw. A file that also has a name outside the
 /// scanned folder looks like it has one name less, which can make the space
 /// too high. Sums stop at `u64::MAX`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Plan<'t> {
     items: Vec<Item>,
     refused: Vec<Refused>,
     included: Vec<Included>,
     shared: Vec<Shared>,
-    tree: PhantomData<&'t Tree>,
+    tree: &'t Tree,
 }
 
 impl<'t> Plan<'t> {
@@ -126,44 +148,63 @@ impl<'t> Plan<'t> {
     /// the tree.
     pub fn new(guard: &Guard<'t>, requests: &[Request]) -> Self {
         let tree = guard.tree();
-        let (selected, refused) = judge(guard, requests);
-        let regions = regions(tree, &selected);
-        let governor = governors(&selected, &regions);
+        let asked = judge(guard, requests);
+        let regions = regions(tree, &asked);
+        let fates = fates(tree, &asked, &regions);
 
         // Everything for the Bin first, so that what is taken out of a zip is
         // gone before the archive is made.
         let mut items = Vec::new();
-        let mut item_of = vec![0; selected.len()];
+        let mut item_of = vec![0; asked.len()];
         for recycle in [true, false] {
-            for (index, one) in selected.iter().enumerate() {
-                if governor[index] == index && (one.action == Action::Recycle) == recycle {
-                    item_of[index] = items.len();
-                    items.push(Item {
-                        node: one.node,
-                        action: one.action,
-                        space: 0,
-                        logical: 0,
-                        entries: 0,
-                        warnings: match guard.verdict(one.node) {
-                            Verdict::Warned(warning) => vec![ItemWarning::Guard(warning)],
-                            _ => Vec::new(),
-                        },
-                    });
+            for (index, (&(node, ref ask), fate)) in asked.iter().zip(&fates).enumerate() {
+                let (&Ok(Some(action)), Fate::Item { .. }) = (ask, fate) else {
+                    continue;
+                };
+                if (action == Action::Recycle) != recycle {
+                    continue;
                 }
+                item_of[index] = items.len();
+                items.push(Item {
+                    node,
+                    action,
+                    space: 0,
+                    logical: 0,
+                    entries: 0,
+                    warnings: match guard.verdict(node) {
+                        Verdict::Warned(warning) => vec![ItemWarning::Guard(warning)],
+                        _ => Vec::new(),
+                    },
+                    after: Vec::new(),
+                });
             }
         }
 
-        let included = (0..selected.len())
-            .filter(|&index| governor[index] != index)
-            .map(|index| Included {
-                node: selected[index].node,
-                item: item_of[governor[index]],
-            })
-            .collect();
+        let mut refused = Vec::new();
+        let mut included = Vec::new();
+        // The item of each region that has one.
+        let mut owned = Vec::new();
+        for (index, fate) in fates.iter().enumerate() {
+            let node = asked[index].0;
+            match *fate {
+                Fate::Item { out_of } => {
+                    let item = item_of[index];
+                    if let Some(zip) = out_of {
+                        items[item_of[zip]].after.push(item);
+                    }
+                    owned.push((&regions[index], item));
+                }
+                Fate::Included(by) => {
+                    let item = item_of[by];
+                    included.push(Included { node, item });
+                    owned.push((&regions[index], item));
+                }
+                Fate::Refused(reason) => refused.push(Refused { node, reason }),
+            }
+        }
 
         let mut cloud = vec![false; items.len()];
-        for (region, &governor) in regions.iter().zip(&governor) {
-            let item = item_of[governor];
+        for &(region, item) in &owned {
             cloud[item] |= region.cloud;
             let item = &mut items[item];
             item.space = item.space.saturating_add(region.allocated);
@@ -175,17 +216,20 @@ impl<'t> Plan<'t> {
                 item.warnings.push(ItemWarning::CloudPlaceholder);
             }
         }
-
-        let owners = governor.iter().map(|&governor| item_of[governor]);
-        let shared = count_names(tree, &regions, owners, &mut items);
+        let shared = count_names(tree, &owned, &mut items);
 
         Self {
             items,
             refused,
             included,
             shared,
-            tree: PhantomData,
+            tree,
         }
+    }
+
+    /// The tree the plan was made from.
+    pub fn tree(&self) -> &'t Tree {
+        self.tree
     }
 
     /// All the items for the Bin, then all the zips, each in the order of the
@@ -209,40 +253,28 @@ impl<'t> Plan<'t> {
     }
 
     /// Disk space the whole plan frees once everything is gone for good, less
-    /// the expected archives. An archive larger than what its item frees saves
-    /// nothing, but takes nothing from what the others save.
+    /// the expected archives. Zero if the archives take as much or more.
     pub fn space(&self) -> u64 {
-        let mut total: u64 = 0;
-        // The part of each archive that its own item does not make up for.
-        let mut owed = Vec::with_capacity(self.items.len());
-        for item in &self.items {
-            let archive = item.action.archive();
-            total = total.saturating_add(item.space.saturating_sub(archive));
-            owed.push(archive.saturating_sub(item.space));
-        }
-        // It comes out of what the item shares with others.
-        for group in &self.shared {
-            let mut left = group.allocated;
-            for &item in &group.items {
-                let paid = left.min(owed[item]);
-                left -= paid;
-                owed[item] -= paid;
-            }
-            total = total.saturating_add(left);
-        }
-        total
+        let items = self.items.iter().map(|item| item.space);
+        let gross = items
+            .chain(self.shared.iter().map(|group| group.allocated))
+            .fold(0, u64::saturating_add);
+        let archives = self
+            .items
+            .iter()
+            .map(|item| item.action.archive())
+            .fold(0, u64::saturating_add);
+        gross.saturating_sub(archives)
     }
 }
 
-/// A node that the guard lets go and that was asked for one action.
-struct Selected {
-    node: NodeId,
-    action: Action,
-}
+/// A requested node: what the guard says against it, or the one action asked
+/// for it, `None` if both were.
+type Asked = (NodeId, Result<Option<Action>, Refusal>);
 
 /// Merges the requests for each node, in the order each node first appears.
-fn judge(guard: &Guard<'_>, requests: &[Request]) -> (Vec<Selected>, Vec<Refused>) {
-    let mut judged: Vec<(NodeId, Result<Action, Reason>)> = Vec::new();
+fn judge(guard: &Guard<'_>, requests: &[Request]) -> Vec<Asked> {
+    let mut asked: Vec<Asked> = Vec::new();
     let mut seen = HashMap::new();
     for request in requests {
         let action = match request.choice {
@@ -251,59 +283,53 @@ fn judge(guard: &Guard<'_>, requests: &[Request]) -> (Vec<Selected>, Vec<Refused
         };
         let index = *seen.entry(request.node).or_insert_with(|| {
             let first = match guard.verdict(request.node) {
-                Verdict::Refused(refusal) => Err(Reason::Guard(refusal)),
-                Verdict::Allowed | Verdict::Warned(_) => Ok(action),
+                Verdict::Refused(refusal) => Err(refusal),
+                Verdict::Allowed | Verdict::Warned(_) => Ok(Some(action)),
             };
-            judged.push((request.node, first));
-            judged.len() - 1
+            asked.push((request.node, first));
+            asked.len() - 1
         });
-        let held = &mut judged[index].1;
-        *held = match (*held, action) {
-            (Ok(Action::Recycle), Action::Recycle) => Ok(Action::Recycle),
-            // Of two claims of savings, the smaller one.
-            (Ok(Action::Zip { archive: a }), Action::Zip { archive: b }) => {
-                Ok(Action::Zip { archive: a.max(b) })
-            }
-            (Ok(_), _) => Err(Reason::Conflict),
-            (Err(reason), _) => Err(reason),
-        };
-    }
-
-    let mut selected = Vec::new();
-    let mut refused = Vec::new();
-    for (node, judged) in judged {
-        match judged {
-            Ok(action) => selected.push(Selected { node, action }),
-            Err(reason) => refused.push(Refused { node, reason }),
+        if let Ok(held) = &mut asked[index].1 {
+            *held = match (*held, action) {
+                (Some(Action::Recycle), Action::Recycle) => Some(Action::Recycle),
+                // Of two claims of savings, the smaller one.
+                (Some(Action::Zip { archive: a }), Action::Zip { archive: b }) => {
+                    Some(Action::Zip { archive: a.max(b) })
+                }
+                _ => None,
+            };
         }
     }
-    (selected, refused)
+    asked
 }
 
-/// A selected node with what lies below it, down to the next selected nodes.
-/// The sizes leave out files with several names.
+/// A requested node with what lies below it, down to the next requested nodes
+/// that the guard lets go. The sizes leave out files with several names.
 #[derive(Default)]
 struct Region {
     logical: u64,
     allocated: u64,
     entries: u64,
+    link: bool,
     cloud: bool,
     /// Nodes of files with several names.
     names: Vec<NodeId>,
-    /// The selected nodes right below, as indices in the selection.
+    /// The requested nodes right below, as indices in the requested ones.
     nested: Vec<usize>,
 }
 
-/// Walks each node below the selection once, and never climbs.
-fn regions(tree: &Tree, selected: &[Selected]) -> Vec<Region> {
-    if selected.is_empty() {
-        return Vec::new();
-    }
-    let index_of: HashMap<NodeId, usize> = selected
+/// Walks each node below the requested ones once, and never climbs. A node the
+/// guard keeps gets an empty region.
+fn regions(tree: &Tree, asked: &[Asked]) -> Vec<Region> {
+    let index_of: HashMap<NodeId, usize> = asked
         .iter()
         .enumerate()
-        .map(|(index, one)| (one.node, index))
+        .filter(|(_, (_, ask))| ask.is_ok())
+        .map(|(index, &(node, _))| (node, index))
         .collect();
+    if index_of.is_empty() {
+        return asked.iter().map(|_| Region::default()).collect();
+    }
     let several: HashSet<u64> = (0..tree.id_limit() as u32)
         .map(NodeId)
         .filter(|&node| tree.contains(node) && tree.flags(node).contains(Flags::EXTRA_NAME))
@@ -311,18 +337,19 @@ fn regions(tree: &Tree, selected: &[Selected]) -> Vec<Region> {
         .collect();
 
     let mut to_visit = Vec::new();
-    selected
+    asked
         .iter()
-        .map(|one| {
+        .map(|(start, ask)| {
             let mut region = Region::default();
-            to_visit.push(one.node);
+            to_visit.extend(ask.is_ok().then_some(*start));
             while let Some(node) = to_visit.pop() {
                 region.entries += 1;
+                region.link |= tree.flags(node).contains(Flags::LINK);
                 region.cloud |= tree.flags(node).contains(Flags::CLOUD);
                 if several.contains(&tree.file_id(node)) {
                     region.names.push(node);
                 } else {
-                    let own = own(tree, node);
+                    let own = tree.own(node);
                     region.logical = region.logical.saturating_add(own.logical);
                     region.allocated = region.allocated.saturating_add(own.allocated);
                 }
@@ -338,42 +365,102 @@ fn regions(tree: &Tree, selected: &[Selected]) -> Vec<Region> {
         .collect()
 }
 
-/// [`Tree::own`] without its search where there is nothing below the node.
-fn own(tree: &Tree, node: NodeId) -> Own {
-    let directory = tree.flags(node).contains(Flags::DIRECTORY);
-    if directory || tree.children(node).next().is_some() {
-        return tree.own(node);
-    }
-    let totals = tree.totals(node);
-    Own {
-        logical: totals.logical,
-        allocated: totals.allocated,
-        modified: totals.newest,
-    }
+/// What becomes of a requested node.
+#[derive(Clone, Copy)]
+enum Fate {
+    /// An item of its own. `out_of` is the zip it is taken out of.
+    Item {
+        out_of: Option<usize>,
+    },
+    /// Taken care of by the item of this other one.
+    Included(usize),
+    Refused(Reason),
 }
 
-/// For each selected node, the one whose item takes it away: itself if it is an
-/// item. Below an item for the Bin everything goes with it; below a zip only
-/// what goes to the Bin stands on its own.
-fn governors(selected: &[Selected], regions: &[Region]) -> Vec<usize> {
-    let mut outermost = vec![true; selected.len()];
+/// Decides top down: below an item for the Bin everything goes with it; below a
+/// zip only what goes to the Bin stands on its own. A node that is refused
+/// holds nothing.
+fn fates(tree: &Tree, asked: &[Asked], regions: &[Region]) -> Vec<Fate> {
+    // Each requested node comes after the one that holds it.
+    let mut outermost = vec![true; asked.len()];
     for &nested in regions.iter().flat_map(|region| &region.nested) {
         outermost[nested] = false;
     }
-    let mut governor: Vec<usize> = (0..selected.len()).collect();
-    let mut to_visit: Vec<usize> = (0..selected.len()).filter(|&i| outermost[i]).collect();
-    while let Some(above) = to_visit.pop() {
-        let by = governor[above];
-        for &index in &regions[above].nested {
-            let apart =
-                selected[by].action != Action::Recycle && selected[index].action == Action::Recycle;
-            if !apart {
-                governor[index] = by;
+    let mut order: Vec<usize> = (0..asked.len()).filter(|&i| outermost[i]).collect();
+    let mut next = 0;
+    while let Some(&index) = order.get(next) {
+        order.extend(&regions[index].nested);
+        next += 1;
+    }
+
+    // What a zip of each node would hold, gathered bottom up.
+    let recycled = |index: usize| asked[index].1 == Ok(Some(Action::Recycle));
+    let mut held = vec![Held::default(); asked.len()];
+    for &index in order.iter().rev() {
+        let region = &regions[index];
+        let mut all = Held {
+            link: region.link,
+            several_names: !region.names.is_empty(),
+            cloud: region.cloud,
+        };
+        for &nested in region.nested.iter().filter(|&&i| !recycled(i)) {
+            all.link |= held[nested].link;
+            all.several_names |= held[nested].several_names;
+            all.cloud |= held[nested].cloud;
+        }
+        held[index] = all;
+    }
+
+    // The requested node whose item holds each one from above.
+    let mut above: Vec<Option<usize>> = vec![None; asked.len()];
+    let mut fates = vec![Fate::Refused(Reason::Conflict); asked.len()];
+    for &index in &order {
+        let (node, ask) = asked[index];
+        let over = above[index];
+        let zipped = over.filter(|&by| !recycled(by));
+        let fate = match (ask, over) {
+            (Err(refusal), _) => Fate::Refused(Reason::Guard(refusal)),
+            (Ok(Some(Action::Recycle)), Some(_)) if zipped.is_some() => {
+                Fate::Item { out_of: zipped }
             }
-            to_visit.push(index);
+            (Ok(_), Some(by)) => Fate::Included(by),
+            (Ok(None), None) => Fate::Refused(Reason::Conflict),
+            (Ok(Some(Action::Recycle)), None) => Fate::Item { out_of: None },
+            (Ok(Some(Action::Zip { .. })), None) => match no_zip(tree, node, held[index]) {
+                Some(why) => Fate::Refused(Reason::CannotZip(why)),
+                None => Fate::Item { out_of: None },
+            },
+        };
+        fates[index] = fate;
+        let by = match fate {
+            Fate::Item { .. } => Some(index),
+            Fate::Included(by) => Some(by),
+            Fate::Refused(_) => over,
+        };
+        for &nested in &regions[index].nested {
+            above[nested] = by;
         }
     }
-    governor
+    fates
+}
+
+#[derive(Clone, Copy, Default)]
+struct Held {
+    link: bool,
+    several_names: bool,
+    cloud: bool,
+}
+
+fn no_zip(tree: &Tree, node: NodeId, held: Held) -> Option<NoZip> {
+    if !tree.flags(node).contains(Flags::DIRECTORY) {
+        Some(NoZip::NotAFolder)
+    } else if held.link {
+        Some(NoZip::Link)
+    } else if held.several_names {
+        Some(NoZip::SeveralNames)
+    } else {
+        held.cloud.then_some(NoZip::Cloud)
+    }
 }
 
 /// A file with several names, and the items that take some of them.
@@ -386,16 +473,11 @@ struct File {
 }
 
 /// Adds the files with several names to the items, and returns those that only
-/// several items free together. `owners` gives the item of each region.
-fn count_names(
-    tree: &Tree,
-    regions: &[Region],
-    owners: impl Iterator<Item = usize>,
-    items: &mut [Item],
-) -> Vec<Shared> {
+/// several items free together. `owned` pairs each region with its item.
+fn count_names(tree: &Tree, owned: &[(&Region, usize)], items: &mut [Item]) -> Vec<Shared> {
     let mut files: Vec<File> = Vec::new();
     let mut file_of = HashMap::new();
-    for (region, item) in regions.iter().zip(owners) {
+    for &(region, item) in owned {
         for &node in &region.names {
             let id = tree.file_id(node);
             let index = *file_of.entry(id).or_insert_with(|| {
@@ -408,7 +490,7 @@ fn count_names(
                     taken: Vec::new(),
                 };
                 for name in names {
-                    let own = own(tree, name);
+                    let own = tree.own(name);
                     file.logical = file.logical.saturating_add(own.logical);
                     file.allocated = file.allocated.saturating_add(own.allocated);
                 }

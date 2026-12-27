@@ -11,5 +11,5 @@ mod testing;
 
 pub use guard::{Guard, Place, PlaceKind, Refusal, UnknownPlace, Verdict, Warning};
 pub use plan::{
-    Action, Choice, Included, Item, ItemWarning, Plan, Reason, Refused, Request, Shared,
+    Action, Choice, Included, Item, ItemWarning, NoZip, Plan, Reason, Refused, Request, Shared,
 };

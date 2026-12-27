@@ -74,17 +74,22 @@ impl<'t> Plan<'t> {
     pub fn shared(&self) -> &[Shared];
     pub fn space(&self) -> u64;
 }
-pub struct Item { node, action, space, logical, entries, warnings }
+pub struct Item { node, action, space, logical, entries, warnings, after }
 pub enum ItemWarning { Guard(Warning), CloudPlaceholder }
 pub struct Refused { pub node: NodeId, pub reason: Reason }
 pub struct Included { pub node: NodeId, pub item: usize }   // index in items()
-pub enum Reason { Guard(Refusal), Conflict }             // Conflict: both actions asked for one node
+pub enum Reason { Guard(Refusal), Conflict, CannotZip(NoZip) }   // Conflict: both actions asked for one node
+pub enum NoZip { NotAFolder, Link, SeveralNames, Cloud }
 pub struct Shared { pub allocated: u64, pub items: Vec<usize> }
 ```
 
 - `space` è lo spazio allocato che l'elemento libera da solo quando sparisce davvero. Un file con più nomi conta solo se tutti i nomi sono nella selezione; se sono divisi tra più elementi sta in `Shared`, e conta quando sono spariti tutti.
-- `logical` è quanto va nel Cestino: la dimensione logica di ogni nodo dell'elemento, un file una sola volta, anche se altri suoi nomi restano fuori.
-- Il totale toglie la dimensione prevista degli archivi; un archivio più grande di ciò che l'elemento libera non toglie nulla agli altri. Le somme si fermano a `u64::MAX`.
+- `logical` è quanto va nel Cestino: la dimensione logica di ogni nodo dell'elemento, anche se altri nomi di un file restano fuori. Un file conta una volta per elemento: se è diviso tra più elementi compare in ciascuno.
+- Il totale è lo spazio lordo (elementi più `Shared`) meno la somma di tutti gli archivi previsti, mai sotto zero: un archivio più grande della sua cartella occupa spazio davvero. Le somme si fermano a `u64::MAX`. `Choice::Zip.archive` è la dimensione senza ciò che è annidato per il Cestino.
+- **Zip impossibile:** non si pianifica (`CannotZip`, primo motivo nell'ordine di `NoZip`). Si giudica su ciò che lo zip conterrebbe, zip inclusi compresi, ciò che va prima nel Cestino escluso. Uno zip rifiutato non copre nulla: i Cestino sotto restano elementi propri, gli zip sotto si giudicano da soli. Solo gli elementi per il Cestino hanno `CloudPlaceholder` o compaiono in `Shared`.
+- **Conflitto dentro un elemento:** è `Included`; `Conflict` resta quando nulla sopra lo copre, e in ogni caso non copre nulla.
+- **`after`:** per uno zip, gli elementi tolti direttamente da esso, che devono essere spariti prima di crearlo.
+- Un nodo `Included` può avere una scelta diversa da ciò che succede (uno zip dentro una cartella da eliminare non lascia archivio): l'interfaccia deve mostrarlo.
 - Un file con un nome fuori dalla cartella scansionata sembra avere un nome in meno: la stima può risultare troppo alta.
 - Non esiste `Action::DeleteForGood`: nessuna richiesta lo crea.
 - Avvisi: quelli delle protezioni e `CloudPlaceholder`, se dentro ci sono file che stanno solo nel cloud.

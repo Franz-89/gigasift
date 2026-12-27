@@ -1,12 +1,12 @@
 use std::time::Instant;
 
-use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
+use unhoard_core::change::Change;
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 
 use super::PlaceKind::*;
 use super::*;
-use crate::testing::{Dice, Disk, FIRST_ID, ROOT};
+use crate::testing::{Dice, Disk, FIRST_ID, ROOT, random_changes, set};
 
 const ALL_KINDS: [PlaceKind; 8] = [
     Locked,
@@ -482,20 +482,6 @@ fn further_names_of_files_and_links_are_not_folders_listed_twice() {
     assert_eq!(guard.verdict(other_link), Verdict::Allowed);
 }
 
-fn set(node: u32, parent: NodeId, flags: Flags) -> Change {
-    Change::Set(OwnedRecord {
-        file_id: FIRST_ID + u64::from(node),
-        links: vec![OwnedLink {
-            parent_id: FIRST_ID + u64::from(parent.0),
-            name: format!("changed {node}").into_bytes(),
-        }],
-        logical: 1,
-        allocated: 1,
-        modified: 0,
-        flags,
-    })
-}
-
 fn remove(node: NodeId) -> Change {
     let file_id = FIRST_ID + u64::from(node.0);
     Change::Remove { file_id }
@@ -667,40 +653,6 @@ fn class(verdict: Verdict) -> u8 {
         Verdict::Warned(_) => 1,
         Verdict::Refused(_) => 2,
     }
-}
-
-/// Moves, adds, lists twice and removes some entries.
-fn random_changes(dice: &mut Dice, tree: &mut Tree) {
-    let ids = tree.id_limit() as u32 + 4;
-    let changes: Vec<Change> = (0..1 + dice.below(6))
-        .map(|_| {
-            // Never the root, which changes do not move.
-            let file_id = FIRST_ID + u64::from(1 + dice.below(ids));
-            if dice.below(4) == 0 {
-                return Change::Remove { file_id };
-            }
-            let flags = match dice.below(6) {
-                0 => Flags::default(),
-                1 => Flags::DIRECTORY | Flags::LINK,
-                _ => Flags::DIRECTORY,
-            };
-            let links = (0..1 + dice.below(5) / 4)
-                .map(|i| OwnedLink {
-                    parent_id: FIRST_ID + u64::from(dice.below(ids)),
-                    name: format!("{file_id} {i}").into_bytes(),
-                })
-                .collect();
-            Change::Set(OwnedRecord {
-                file_id,
-                links,
-                logical: 1,
-                allocated: 1,
-                modified: 0,
-                flags,
-            })
-        })
-        .collect();
-    tree.apply(&changes);
 }
 
 fn random_tree(dice: &mut Dice) -> Tree {
