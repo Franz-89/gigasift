@@ -154,13 +154,13 @@ impl Scratch {
         if self.removed {
             return Ok(());
         }
-        // Taken, so that only the first call deletes by path: once the folder is no longer
-        // held, its path may lead anywhere.
-        let Some(held) = self.held.take() else {
+        // Only while the folder is held is anything in it deleted by path: once it is not, its
+        // path may lead anywhere. It stays held until it is empty, for another try.
+        if self.held.is_none() {
             remove_if_empty(&self.dir)?;
             self.removed = true;
             return Ok(());
-        };
+        }
         // The saved scans first: they hold names, and must go whatever else stays.
         let store = patiently(|| remove_tree(&self.dir.join(STORE)));
         let files = patiently(|| self.delete_files());
@@ -172,7 +172,7 @@ impl Scratch {
             delete_on_close(marker)?;
         }
         self.marker = None;
-        drop(held);
+        self.held = None;
         patiently(|| remove_if_empty(&self.dir))?;
         self.removed = true;
         Ok(())
@@ -695,14 +695,31 @@ mod tests {
     }
 
     #[test]
-    fn a_second_removal_deletes_nothing_in_the_folder() {
+    fn a_folder_that_could_not_be_emptied_stays_held_for_another_try() {
         let Some(root) = root() else { return };
         let mut scratch = Scratch::create(root.path()).unwrap();
-        let store = scratch.dir().join(STORE);
-        fs::write(scratch.dir().join(FILES).join("foreign"), b"keep").unwrap();
+        let dir = scratch.dir().to_path_buf();
+        let foreign = dir.join(FILES).join("foreign");
+        fs::write(&foreign, b"keep").unwrap();
+
         assert!(scratch.remove().is_err());
-        // The folder is no longer held: what is there now is not to be trusted.
-        fs::create_dir(&store).unwrap();
+
+        assert!(fs::rename(&dir, dir.with_extension("moved")).is_err());
+        fs::remove_file(foreign).unwrap();
+        scratch.remove().unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_folder_that_is_no_longer_held_loses_nothing() {
+        let Some(root) = root() else { return };
+        let mut scratch = Scratch::create(root.path()).unwrap();
+        // As after the emptying, when only the folder itself could not be removed: what is
+        // there now is not to be trusted.
+        scratch.marker = None;
+        scratch.held_files = None;
+        scratch.held = None;
+        let store = scratch.dir().join(STORE);
         fs::write(store.join("precious"), b"keep").unwrap();
 
         assert!(scratch.remove().is_err());
