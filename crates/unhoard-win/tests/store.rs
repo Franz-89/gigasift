@@ -892,6 +892,36 @@ fn a_file_made_just_now_is_kept_whatever_its_name_says() {
 }
 
 #[test]
+fn a_name_that_is_not_a_plain_entry_is_refused() {
+    let folder = tempfile::TempDir::new().unwrap();
+    // Only this spelling keeps `..` and `/` as the name of an entry.
+    let verbatim = fs::canonicalize(folder.path()).unwrap();
+    let verbatim = verbatim.to_str().unwrap();
+
+    for dir in [
+        folder
+            .path()
+            .join("Unhoard")
+            .join("scans::$INDEX_ALLOCATION"),
+        folder.path().join("Unhoard").join(":stream"),
+        PathBuf::from(format!(r"{verbatim}\Unhoard\..")),
+        PathBuf::from(format!(r"{verbatim}\Unhoard\a/b")),
+        PathBuf::from(format!(r"{verbatim}\..\scans")),
+    ] {
+        let store = Store { dir: dir.clone() };
+        let error = store
+            .save(&small_tree("T:\\"), &meta(VOLUME_ID))
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidInput,
+            "{dir:?}: {error}"
+        );
+        assert_eq!(files_in(folder.path()), [""; 0], "{dir:?}");
+    }
+}
+
+#[test]
 fn nothing_is_made_above_the_folder_of_the_program() {
     let folder = tempfile::TempDir::new().unwrap();
     let missing = folder.path().join("missing");

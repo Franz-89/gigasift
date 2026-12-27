@@ -26,8 +26,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, LocalFree, NTSTATUS,
-    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+    HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -70,9 +70,8 @@ const SHARE_FOLDER: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
 /// The folder of the saved scans, open and checked.
 pub(super) struct Folder {
+    /// While it is open neither it nor any folder above can be renamed.
     handle: File,
-    /// The two folders above, which keep the way here from being renamed.
-    _above: [File; 2],
     /// What it was asked for as, for messages.
     path: PathBuf,
 }
@@ -94,10 +93,11 @@ fn open_folder_if(
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     let above = dir.parent().ok_or_else(invalid)?;
     let base = above.parent().ok_or_else(invalid)?;
-    let names = [above.file_name(), dir.file_name()];
-    let [Some(above_name), Some(name)] = names else {
-        return Err(invalid());
-    };
+    let above_name = above.file_name().ok_or_else(invalid)?;
+    let name = dir.file_name().ok_or_else(invalid)?;
+    // Refused before the first of the two is made.
+    child_name(above_name)?;
+    child_name(name)?;
 
     let base = OpenOptions::new()
         .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
@@ -107,12 +107,16 @@ fn open_folder_if(
     // Before anything is made or changed.
     accept(&base)?;
 
-    let descriptor = Descriptor::private(user, "OICI")?;
-    let made = make.then_some(&descriptor);
+    let descriptor = if make {
+        Some(Descriptor::private(user, "OICI")?)
+    } else {
+        None
+    };
+    let made = descriptor.as_ref();
     let outer = own_folder(&base, above_name, above, made, user, 0)?;
     let access = if make { WRITE_DAC } else { 0 };
     let inner = own_folder(&outer, name, &dir, made, user, access)?;
-    if make {
+    if let Some(descriptor) = made {
         // It may have been there already, open to whoever its parent lets in.
         // SAFETY: the handle is open with the right to set the access list, and the
         // descriptor is a valid one.
@@ -129,7 +133,6 @@ fn open_folder_if(
     }
     Ok(Folder {
         handle: inner,
-        _above: [base, outer],
         path: dir,
     })
 }
@@ -186,7 +189,7 @@ impl Folder {
     }
 
     /// A new file that only the user, the system and the administrators can open.
-    pub(super) fn create_file(&self, name: &OsStr, user: &str) -> io::Result<Provisional<'_>> {
+    pub(super) fn create_file(&self, name: &OsStr, user: &str) -> io::Result<Provisional> {
         let descriptor = Descriptor::private(user, "")?;
         let file = open_at(
             &self.handle,
@@ -201,7 +204,6 @@ impl Folder {
         Ok(Provisional {
             file,
             renamed: false,
-            _folder: self,
         })
     }
 
@@ -282,32 +284,64 @@ impl Folder {
 }
 
 /// A file being written under a name of its own, removed unless it is renamed.
-pub(super) struct Provisional<'a> {
+pub(super) struct Provisional {
     pub file: File,
     renamed: bool,
-    /// The file must not outlive the hold on its folder.
-    _folder: &'a Folder,
 }
 
-impl Provisional<'_> {
+impl Provisional {
     /// Gives the file the name `name` in its folder, replacing in one step what has it.
     pub(super) fn rename(&mut self, name: &OsStr) -> io::Result<()> {
         // With POSIX semantics a file is replaced even while others read it.
-        const REPLACE: u32 = 0x1;
         const POSIX: u32 = 0x2;
         match set_name(&self.file, name, FileRenameInformationEx, REPLACE | POSIX) {
-            // File systems that know only the older way.
-            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
-                set_name(&self.file, name, FileRenameInformation, REPLACE)?;
+            Err(error) if wants_plain_rename(&error) => self.rename_plain(name),
+            result => {
+                self.renamed = result.is_ok();
+                result
             }
-            result => result?,
         }
+    }
+
+    /// The rename every file system knows, which fails while the file it replaces is open.
+    fn rename_plain(&mut self, name: &OsStr) -> io::Result<()> {
+        set_name(&self.file, name, FileRenameInformation, REPLACE)?;
         self.renamed = true;
         Ok(())
     }
 }
 
-impl Drop for Provisional<'_> {
+/// Replace what has the name.
+const REPLACE: u32 = 0x1;
+
+/// Whether the newer rename failed for being unknown here, as on some file systems.
+fn wants_plain_rename(error: &io::Error) -> bool {
+    let unknown = [
+        ERROR_INVALID_PARAMETER,
+        ERROR_NOT_SUPPORTED,
+        ERROR_INVALID_FUNCTION,
+    ];
+    error
+        .raw_os_error()
+        .is_some_and(|code| unknown.contains(&(code as u32)))
+}
+
+/// The UTF-16 of the name of an entry in a folder: nothing that would lead elsewhere, to the
+/// folder itself or to a stream of a file.
+fn child_name(name: &OsStr) -> io::Result<Vec<u16>> {
+    let units: Vec<u16> = name.encode_wide().collect();
+    let forbidden = ['\\', '/', ':', '\0'].map(|c| c as u16);
+    if units.is_empty()
+        || name == "."
+        || name == ".."
+        || units.iter().any(|unit| forbidden.contains(unit))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(units)
+}
+
+impl Drop for Provisional {
     fn drop(&mut self) {
         if !self.renamed {
             // What stays is removed once it is old.
@@ -327,7 +361,7 @@ fn open_at(
     options: u32,
     descriptor: Option<&Descriptor>,
 ) -> io::Result<File> {
-    let mut name: Vec<u16> = name.encode_wide().collect();
+    let mut name = child_name(name)?;
     let length =
         u16::try_from(2 * name.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let name = UNICODE_STRING {
@@ -377,6 +411,9 @@ fn nt_result(status: NTSTATUS) -> io::Result<()> {
 }
 
 /// What Windows takes to rename a file within its folder.
+///
+/// Passed to the native call: the Win32 one takes a bare name as relative to the current
+/// folder of the process, and no folder to start from.
 #[repr(C)]
 struct RenameInformation {
     flags: u32,
@@ -394,15 +431,13 @@ fn set_name(file: &File, name: &OsStr, class: i32, flags: u32) -> io::Result<()>
         length: 0,
         name: [0; 64],
     };
-    let mut units = 0;
-    for unit in name.encode_wide() {
-        *information
-            .name
-            .get_mut(units)
-            .ok_or(io::ErrorKind::InvalidInput)? = unit;
-        units += 1;
-    }
-    information.length = 2 * units as u32;
+    let units = child_name(name)?;
+    information
+        .name
+        .get_mut(..units.len())
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .copy_from_slice(&units);
+    information.length = 2 * units.len() as u32;
     let mut status = IO_STATUS_BLOCK::default();
     // SAFETY: the handle is open with the right to delete, and `information` is readable for
     // its size and laid out as the class requires.
@@ -651,7 +686,8 @@ fn joined(parent: &Path, name: &[u16]) -> PathBuf {
 
 /// Fails unless the open folder is on a volume this computer has: only those have a GUID.
 fn on_this_computer(folder: &File) -> io::Result<()> {
-    let mut path = vec![0u16; 32 * 1024];
+    // Only whether there is such a path matters: too little room for one still says so.
+    let mut path = [0u16; 1];
     // SAFETY: the handle is open and `path` is writable for the length passed.
     let len = unsafe {
         GetFinalPathNameByHandleW(
@@ -801,6 +837,8 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 
@@ -958,6 +996,75 @@ mod tests {
 
         assert!(result.is_err_and(|error| error.to_string() == "no GUID"));
         assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_a_plain_name_of_an_entry_is_taken() {
+        for name in ["scans", "0123.unhd", "...", ".a", "a b"] {
+            assert_eq!(child_name(OsStr::new(name)).unwrap(), wide(name), "{name}");
+        }
+        for name in [
+            "", ".", "..", r"a\b", r"\a", "a/b", "/", ":stream", "a::$DATA", "a\0b", "\0",
+        ] {
+            let error = child_name(OsStr::new(name)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_system_without_the_newer_rename_gets_the_plain_one() {
+        for code in [
+            ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_FUNCTION,
+        ] {
+            assert!(wants_plain_rename(&io::Error::from_raw_os_error(
+                code as i32
+            )));
+        }
+        // A file in use or closed to this user: the older way would not help.
+        for code in [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION] {
+            assert!(!wants_plain_rename(&io::Error::from_raw_os_error(
+                code as i32
+            )));
+        }
+    }
+
+    #[test]
+    fn the_plain_rename_replaces_in_the_same_folder() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let dir = temporary.path().join("Unhoard").join("scans");
+        let user = current_user().unwrap();
+        let folder = open_folder(&dir, &user, true).unwrap();
+        fs::write(dir.join("kept"), "old").unwrap();
+        let mut provisional = folder.create_file(OsStr::new("new"), &user).unwrap();
+        io::Write::write_all(&mut provisional.file, b"new").unwrap();
+
+        provisional.rename_plain(OsStr::new("kept")).unwrap();
+        drop(provisional);
+
+        assert_eq!(fs::read(dir.join("kept")).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_open_folder_keeps_the_way_to_it_from_being_renamed() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let top = temporary.path().join("top");
+        let base = top.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let dir = base.join("Unhoard").join("scans");
+        let folder = open_folder(&dir, &current_user().unwrap(), true).unwrap();
+
+        for held in [dir.as_path(), &base.join("Unhoard"), &base, &top] {
+            assert!(
+                fs::rename(held, held.with_extension("moved")).is_err(),
+                "{held:?}"
+            );
+        }
+
+        drop(folder);
+        fs::rename(&top, temporary.path().join("moved")).unwrap();
     }
 
     #[test]
