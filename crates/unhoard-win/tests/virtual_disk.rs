@@ -2271,12 +2271,31 @@ fn check_ids_last(root: &Path, scan: &ScanOutcome, last: Option<bool>) {
     }
 }
 
+/// Another folder in the place of a scanned one is told from it on every file system.
+fn check_replaced_root(root: &Path, volume: &Volume) {
+    let folder = root.join("scanned");
+    fs::create_dir(&folder).unwrap();
+    write_data(folder.join("file"), 100);
+    let scan = walk(&folder, volume);
+    let platform = WinPlatform::new(&folder, &scan.tree, scan.meta.volume_id, scan.method).unwrap();
+    let path = [scan.tree.name(scan.tree.root()), b"file"];
+    assert!(platform.open(&path).is_ok());
+
+    // At once, when Windows gives a new folder the date of the one that had its name.
+    fs::rename(&folder, root.join("scanned before")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    write_data(folder.join("file"), 100);
+    let opened = platform.open(&path);
+    assert!(matches!(opened, Err(Failure::Other(_))), "{opened:?}");
+}
+
 #[test]
 #[ignore = "needs a virtual disk, made only in CI"]
 fn opened_items_match_the_scans() {
     let (root, volume) = drive();
     let items = root.join("items");
     fs::create_dir(&items).unwrap();
+    probe_names(&root);
     let mut fixture = Fixture::new(&items);
     if volume.file_system != "NTFS" {
         for folder in 0..5 {
@@ -2298,6 +2317,7 @@ fn opened_items_match_the_scans() {
         // On FAT an id is only the place of an entry; on ReFS most do not fit the tree.
         let last = (volume.file_system == "exFAT").then_some(false);
         check_ids_last(&root, &scan, last);
+        check_replaced_root(&root, &volume);
         return;
     }
 
@@ -2314,6 +2334,7 @@ fn opened_items_match_the_scans() {
     let scan = walk(&root, &volume);
     check_opened(&fixture, &scan, &root, "folders");
     check_ids_last(&root, &index, Some(true));
+    check_replaced_root(&root, &volume);
     check_mounted_in_a_folder(&volume);
 }
 
@@ -2336,4 +2357,71 @@ fn check_mounted_in_a_folder(volume: &Volume) {
     let opened = platform.open(&path);
     assert!(matches!(opened, Err(Failure::Other(_))), "{opened:?}");
     assert!(new().is_err());
+}
+
+fn probe_names(root: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let ask = |path: &Path| {
+        for access in [
+            FILE_READ_ATTRIBUTES,
+            FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+        ] {
+            let file = OpenOptions::new()
+                .access_mode(access)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .unwrap();
+            for flags in 0..16u32 {
+                if flags & 3 == 3 || (flags & 4 != 0 && flags & 3 != 0) {
+                    continue;
+                }
+                let mut out = [0u16; 600];
+                // SAFETY: the handle is open and the buffer writable.
+                let n = unsafe {
+                    GetFinalPathNameByHandleW(file.as_raw_handle(), out.as_mut_ptr(), 600, flags)
+                };
+                let error = io::Error::last_os_error();
+                if n == 0 {
+                    println!("probe {} {access:x} {flags}: {error}", path.display());
+                } else {
+                    println!(
+                        "probe {} {access:x} {flags}: {}",
+                        path.display(),
+                        text(&out)
+                    );
+                }
+            }
+            for class in [
+                FileNameInfo,
+                FileNormalizedNameInfo,
+                FileIdInfo,
+                FileAttributeTagInfo,
+            ] {
+                let mut out = [0u64; 200];
+                // SAFETY: the handle is open and the buffer writable.
+                let got = unsafe {
+                    GetFileInformationByHandleEx(
+                        file.as_raw_handle(),
+                        class,
+                        out.as_mut_ptr().cast(),
+                        1600,
+                    )
+                };
+                let error = io::Error::last_os_error();
+                println!(
+                    "probe {} class {class}: {got} {error} {:x?}",
+                    path.display(),
+                    &out[..5]
+                );
+            }
+        }
+    };
+    ask(root);
+    fs::create_dir(root.join("A long Folder name")).unwrap();
+    write_data(root.join("A long Folder name").join("The File name"), 5);
+    ask(&root.join("a long folder name"));
+    if root.join("ALONGF~1").exists() {
+        ask(&root.join("ALONGF~1"));
+    }
+    ask(&root.join("a long folder name").join("the file name"));
 }

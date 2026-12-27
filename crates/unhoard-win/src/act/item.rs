@@ -100,7 +100,7 @@ pub(super) struct Mark {
     volume: u64,
     /// `None` where the file system tells none.
     identity: Option<Identity>,
-    /// All there is without an identity, and never the same for two folders made by hand.
+    /// What there is to go by without an identity.
     created: i64,
 }
 
@@ -118,7 +118,7 @@ impl Mark {
     }
 }
 
-/// Opens the root of a scan, by a path that is followed as the scan did, and holds it in place.
+/// Opens the root of a scan by its path, followed as the scan did, and holds it in place.
 pub(super) fn open_root(path: &OsStr) -> io::Result<(File, VolumeFacts)> {
     let folder = OpenOptions::new()
         .access_mode(FOLDER_ACCESS)
@@ -381,9 +381,9 @@ impl WinPlatform {
     /// it by this one. The tree has the real size of such a file, from the index or from the file
     /// itself, and would never match.
     ///
-    /// Only what is in the cloud is taken as listed, as it must not be opened. A folder that is
-    /// there as a whole is not entered, like in a scan: its [`State::cloud`] tells that there may
-    /// be more in it.
+    /// Only what is in the cloud is taken as listed, as it must not be opened. As in a scan, a
+    /// folder that is there as a whole is not entered, and one that is partly here is listed. Of
+    /// both [`State::cloud`] tells that there may be more in them.
     ///
     /// An entry that is gone when its turn comes, or is something else, is an error.
     pub fn contents(
