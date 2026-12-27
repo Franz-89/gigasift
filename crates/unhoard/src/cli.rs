@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use serde_json::json;
-use unhoard_win::volume::{DriveKind, Volume, list_volumes};
+use unhoard_win::volume::{DriveKind, SkipReason, SkippedVolume, Volume, survey_volumes};
 
 const USAGE: &str = "\
 Usage:
@@ -50,9 +50,15 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("-V" | "--version") => Command::Version,
         _ => return Err(format!("unknown command '{}'", first.display())),
     };
-    for arg in args {
+    while let Some(arg) = args.next() {
         match (&mut command, arg.to_str()) {
-            (_, Some("-h" | "--help")) => return Ok(Command::Help),
+            // Help on a command; nothing may follow it.
+            (Command::Volumes { .. }, Some("-h" | "--help")) => {
+                return match args.next() {
+                    None => Ok(Command::Help),
+                    Some(extra) => Err(format!("unexpected argument '{}'", extra.display())),
+                };
+            }
             (Command::Volumes { json }, Some("--json")) => *json = true,
             _ => return Err(format!("unexpected argument '{}'", arg.display())),
         }
@@ -64,9 +70,30 @@ fn execute(command: Command, out: &mut impl Write) -> io::Result<()> {
     match command {
         Command::Help => out.write_all(USAGE.as_bytes()),
         Command::Version => writeln!(out, "unhoard {}", env!("CARGO_PKG_VERSION")),
-        Command::Volumes { json: true } => write_json(&list_volumes(), out),
-        Command::Volumes { json: false } => write_table(&list_volumes(), out),
+        Command::Volumes { json } => {
+            let survey = survey_volumes();
+            // The list is still worth printing if the warnings cannot be.
+            let _ = write_warnings(&survey.skipped, &mut io::stderr().lock());
+            if json {
+                write_json(&survey.volumes, out)
+            } else {
+                write_table(&survey.volumes, out)
+            }
+        }
     }
+}
+
+fn write_warnings(skipped: &[SkippedVolume], out: &mut impl Write) -> io::Result<()> {
+    for volume in skipped {
+        let reason = match volume.reason {
+            SkipReason::Locked => "locked",
+            SkipReason::NotResponding => "not responding",
+            SkipReason::Unreadable => "unreadable",
+        };
+        let root = printable(&volume.root);
+        writeln!(out, "unhoard: warning: {root} left out: {reason}")?;
+    }
+    Ok(())
 }
 
 fn kind_name(kind: DriveKind) -> &'static str {
@@ -184,6 +211,29 @@ mod tests {
         ] {
             assert_eq!(size(bytes), text, "{bytes}");
         }
+    }
+
+    #[test]
+    fn every_volume_left_out_gets_a_warning_line() {
+        let skipped = [
+            (r"D:\", SkipReason::Locked),
+            ("Z:\\", SkipReason::NotResponding),
+            ("C:\\mnt\\a\x1b\\", SkipReason::Unreadable),
+        ]
+        .map(|(root, reason)| SkippedVolume {
+            root: root.to_string(),
+            reason,
+        });
+        let mut out = Vec::new();
+
+        write_warnings(&skipped, &mut out).unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "unhoard: warning: D:\\ left out: locked\n\
+             unhoard: warning: Z:\\ left out: not responding\n\
+             unhoard: warning: C:\\mnt\\a?\\ left out: unreadable\n"
+        );
     }
 
     #[test]

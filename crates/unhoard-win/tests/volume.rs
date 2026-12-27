@@ -1,11 +1,14 @@
 #![cfg(windows)]
 
 use std::env;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use unhoard_core::scan::ScanError;
-use unhoard_win::volume::{DriveKind, Volume, is_elevated, list_volumes, volume_of};
+use unhoard_win::volume::{
+    DriveKind, Volume, is_elevated, list_volumes, survey_volumes, volume_of,
+};
 
 fn system_root() -> String {
     format!("{}\\", env::var("SystemDrive").unwrap().to_uppercase())
@@ -80,13 +83,45 @@ fn every_spelling_of_a_local_path_gives_the_same_root() {
 }
 
 #[test]
+fn a_relative_path_is_on_the_volume_of_the_current_folder() {
+    let current = env::current_dir().unwrap();
+    let drive = current.to_str().unwrap()[..2].to_uppercase();
+
+    assert_eq!(resolve(".").root, format!("{drive}\\"));
+}
+
+#[test]
+fn survey_lists_the_same_volumes_and_reports_none_of_them_as_left_out() {
+    let survey = survey_volumes();
+
+    assert!(
+        survey
+            .volumes
+            .iter()
+            .any(|volume| volume.root == system_root())
+    );
+    for skipped in &survey.skipped {
+        assert!(
+            !survey
+                .volumes
+                .iter()
+                .any(|volume| volume.root == skipped.root),
+            "{}",
+            skipped.root
+        );
+    }
+}
+
+#[test]
 fn missing_drive_is_not_found() {
+    let listed = list_volumes();
     let letter = ('D'..='Z')
         .rev()
         .find(|letter| {
             let root = format!("{letter}:\\");
-            std::fs::metadata(&root).is_err()
-                && !list_volumes().iter().any(|volume| volume.root == root)
+            // A locked drive is there too, but fails in another way.
+            std::fs::metadata(&root).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                && !listed.iter().any(|volume| volume.root == root)
         })
         .expect("a free drive letter");
 
@@ -128,7 +163,11 @@ fn elevation_matches_the_integrity_level_of_the_process() {
     let whoami = Path::new(&env::var("SystemRoot").unwrap()).join(r"System32\whoami.exe");
     let output = Command::new(whoami).arg("/groups").output().unwrap();
     assert!(output.status.success());
-    let high_integrity = String::from_utf8_lossy(&output.stdout).contains("S-1-16-12288");
+    let groups = String::from_utf8_lossy(&output.stdout);
+    // High integrity, or the system account.
+    let elevated = ["S-1-16-12288", "S-1-16-16384"]
+        .iter()
+        .any(|level| groups.contains(level));
 
-    assert_eq!(is_elevated(), high_integrity);
+    assert_eq!(is_elevated(), elevated);
 }
