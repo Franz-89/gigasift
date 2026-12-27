@@ -1,0 +1,31 @@
+//! What the caller knows about files and volumes and `std` does not.
+
+use std::fs::Metadata;
+use std::io;
+use std::path::Path;
+
+pub trait Platform: Sync {
+    /// Must neither follow a link nor read the contents of the entry.
+    fn facts(&self, path: &Path, metadata: &Metadata) -> io::Result<Facts>;
+
+    /// Bytes that can still be written under `folder`.
+    fn free_space(&self, folder: &Path) -> io::Result<u64>;
+
+    /// Seconds to add to UTC to get the local time at that moment: zip dates are local.
+    fn utc_offset(&self, unix_seconds: i64) -> i32;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Facts {
+    /// Names the file has on its volume (hard links).
+    pub names: u64,
+    /// Also set for reparse points that `std` does not report as symbolic links.
+    pub link: bool,
+    pub encrypted: bool,
+    /// A placeholder whose contents would have to be downloaded.
+    pub cloud: bool,
+    /// Has named data streams, which an archive would drop.
+    pub extra_streams: bool,
+    /// An opaque stamp that differs after any change to the entry.
+    pub changed: i64,
+}

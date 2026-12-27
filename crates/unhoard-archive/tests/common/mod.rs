@@ -1,0 +1,67 @@
+//! A platform whose answers the tests choose by file name.
+
+use std::collections::HashMap;
+use std::fs::{self, Metadata};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use unhoard_archive::{Facts, Platform};
+use unhoard_core::scan::Progress;
+
+pub const PLAIN: Facts = Facts {
+    names: 1,
+    link: false,
+    encrypted: false,
+    cloud: false,
+    extra_streams: false,
+    changed: 7,
+};
+
+/// What happens when the facts of a given name are asked for.
+pub enum Answer<'a> {
+    Facts(Facts),
+    Fail(io::ErrorKind),
+    Cancel(&'a Progress),
+    Remove(PathBuf),
+}
+
+#[derive(Default)]
+pub struct Fake<'a> {
+    pub answers: HashMap<String, Answer<'a>>,
+}
+
+impl<'a> Fake<'a> {
+    pub fn new(name: &str, answer: Answer<'a>) -> Self {
+        Self {
+            answers: HashMap::from([(name.to_owned(), answer)]),
+        }
+    }
+}
+
+impl Platform for Fake<'_> {
+    fn facts(&self, path: &Path, _: &Metadata) -> io::Result<Facts> {
+        let name = path.file_name().and_then(|name| name.to_str());
+        match name.and_then(|name| self.answers.get(name)) {
+            Some(Answer::Facts(facts)) => return Ok(*facts),
+            Some(Answer::Fail(kind)) => return Err((*kind).into()),
+            Some(Answer::Cancel(progress)) => progress.cancel(),
+            Some(Answer::Remove(path)) => {
+                if path.is_dir() {
+                    fs::remove_dir_all(path)?;
+                } else {
+                    fs::remove_file(path)?;
+                }
+            }
+            None => {}
+        }
+        Ok(PLAIN)
+    }
+
+    fn free_space(&self, _: &Path) -> io::Result<u64> {
+        Ok(u64::MAX)
+    }
+
+    fn utc_offset(&self, _: i64) -> i32 {
+        0
+    }
+}
