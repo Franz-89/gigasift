@@ -27,7 +27,8 @@ pub struct Place {
 /// set on the same node or below an exception holds.
 ///
 /// A protection set on one name of a folder listed twice applies to all its
-/// names, as either may be the real one. An exception stays where it was set.
+/// names, so that it is the reason given for the folder whichever is asked
+/// about.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PlaceKind {
     /// The folder and everything below it.
@@ -101,9 +102,9 @@ pub enum Refusal {
     /// This place lies inside it. Of several places of one kind, the first in
     /// the list given to [`Guard::new`] is named.
     Holds(Place),
-    /// It is a folder the tree lists twice, having moved during the scan, or
-    /// holds one of its names: which position is real is not known. The content,
-    /// which hangs from one name, is not refused for this.
+    /// It is, lies inside or holds a folder the tree lists twice, having moved
+    /// during the scan: which position is real, and so what lies around its
+    /// content, is not known.
     ListedTwice,
 }
 
@@ -117,7 +118,10 @@ const HOLDING: [PlaceKind; 6] = [
     PlaceKind::FreeInside,
 ];
 
-/// The kinds set on one node, one bit each.
+/// Set in [`Kinds`] on each name of a folder listed twice.
+const TWICE: u16 = 1 << 8;
+
+/// The kinds set on one node, one bit each, and [`TWICE`].
 #[derive(Clone, Copy, Default)]
 struct Kinds(u16);
 
@@ -137,6 +141,7 @@ struct Zone {
     program: Option<NodeId>,
     synced: Option<NodeId>,
     unplaced: bool,
+    listed_twice: bool,
 }
 
 impl Zone {
@@ -153,6 +158,7 @@ impl Zone {
         self.other_profile = set(PlaceKind::OtherProfile, self.other_profile);
         self.program = set(PlaceKind::Program, self.program);
         self.synced = set(PlaceKind::Synced, self.synced);
+        self.listed_twice |= kinds.0 & TWICE != 0;
         self
     }
 }
@@ -174,8 +180,8 @@ pub struct Guard<'t> {
     /// Folders with a protected place inside, and the one to report.
     holds: HashMap<NodeId, Place>,
     holds_synced: HashMap<NodeId, NodeId>,
-    /// The names of folders listed twice, and every folder around them.
-    listed_twice: HashMap<NodeId, ()>,
+    /// Every folder around a name of a folder listed twice.
+    around_twice: HashMap<NodeId, ()>,
 }
 
 impl<'t> Guard<'t> {
@@ -197,11 +203,10 @@ impl<'t> Guard<'t> {
             kinds.entry(place.node).or_default().0 |= 1 << place.kind as u16;
         }
 
-        let mut listed_twice = HashMap::new();
+        let mut around_twice = HashMap::new();
         for &name in twice.values().flatten() {
-            // The folders around it first, which `mark_ancestors` relies on.
-            mark_ancestors(tree, name, (), &mut listed_twice);
-            listed_twice.insert(name, ());
+            kinds.entry(name).or_default().0 |= TWICE;
+            mark_ancestors(tree, name, (), &mut around_twice);
         }
 
         let mut holds = HashMap::new();
@@ -211,7 +216,7 @@ impl<'t> Guard<'t> {
             }
         }
         let mut holds_synced = HashMap::new();
-        for place in spread.iter().filter(|p| p.kind == PlaceKind::Synced) {
+        for place in places.iter().filter(|p| p.kind == PlaceKind::Synced) {
             mark_ancestors(tree, place.node, place.node, &mut holds_synced);
         }
 
@@ -253,7 +258,7 @@ impl<'t> Guard<'t> {
             places: kinds,
             holds,
             holds_synced,
-            listed_twice,
+            around_twice,
         })
     }
 
@@ -275,7 +280,7 @@ impl<'t> Guard<'t> {
         if let Some(&place) = self.holds.get(&node) {
             return Verdict::Refused(Refusal::Holds(place));
         }
-        if self.listed_twice.contains_key(&node) {
+        if zone.listed_twice || self.around_twice.contains_key(&node) {
             return Verdict::Refused(Refusal::ListedTwice);
         }
         if let Some(synced) = zone.synced {
@@ -343,10 +348,14 @@ fn spread_over_names(
     let mut spread = Vec::with_capacity(places.len());
     let mut done = HashSet::new();
     for &place in places {
-        let exception = matches!(place.kind, PlaceKind::Free | PlaceKind::FreeInside);
+        // An exception or a warning changes nothing on a folder that is refused.
+        let protects = !matches!(
+            place.kind,
+            PlaceKind::Free | PlaceKind::FreeInside | PlaceKind::Synced
+        );
         let id = tree.file_id(place.node);
         match twice.get(&id) {
-            Some(names) if !exception && is_folder(tree, place.node) => {
+            Some(names) if protects && is_folder(tree, place.node) => {
                 // A further place of this kind on this folder adds nothing, and
                 // repeating it would not be linear.
                 if done.insert((id, place.kind)) {

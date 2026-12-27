@@ -465,14 +465,22 @@ fn twins() -> Twins {
 }
 
 #[test]
-fn a_folder_listed_twice_keeps_both_names_and_the_folders_around_them() {
+fn a_folder_listed_twice_keeps_its_names_its_content_and_the_folders_around_it() {
     let t = twins();
     let guard = guard(&t.tree, &[]);
-    for node in [t.before, t.folder, t.after, t.twin] {
+    for node in [t.before, t.folder, t.inner, t.leaf, t.after, t.twin] {
         assert_eq!(guard.verdict(node), TWICE);
     }
-    for node in [t.inner, t.leaf] {
-        assert_eq!(guard.verdict(node), Verdict::Allowed);
+}
+
+#[test]
+fn a_protection_around_the_second_name_leaves_the_content_of_the_first_refused() {
+    let t = twins();
+    for kind in SUBTREE_BLOCKS.into_iter().chain([Synced]) {
+        let guard = guard(&t.tree, &[place(t.after, kind)]);
+        for node in [t.folder, t.inner, t.leaf] {
+            assert_eq!(guard.verdict(node), TWICE, "{kind:?}");
+        }
     }
 }
 
@@ -514,13 +522,9 @@ fn an_exception_stays_on_the_name_it_was_set_on() {
 fn listed_twice_comes_before_a_warning() {
     let t = twins();
     let guard = guard(&t.tree, &[place(t.twin, Synced)]);
-    for node in [t.before, t.folder, t.after, t.twin] {
+    for node in [t.before, t.folder, t.leaf, t.after, t.twin] {
         assert_eq!(guard.verdict(node), TWICE);
     }
-    assert_eq!(
-        guard.verdict(t.leaf),
-        Verdict::Warned(Warning::InSynced(t.folder))
-    );
 }
 
 #[test]
@@ -706,7 +710,7 @@ impl Naive<'_> {
             }
         }
         let mut twins = self.all().filter(|&n| !self.twins(n).is_empty());
-        if twins.any(|n| n == node || self.below(n, node)) {
+        if twins.any(|n| n == node || self.below(n, node) || self.below(node, n)) {
             return TWICE;
         }
         if let Some(at) = synced {
