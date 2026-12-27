@@ -1,0 +1,1347 @@
+//! Both ways of scanning on real volumes: virtual disks that CI creates and throws away.
+//!
+//! `.github/scripts/virtual-disk.ps1` makes the disk and says which volume it is. Everything
+//! written here goes to that volume and nowhere else.
+//!
+//! What the scans report is checked against the list of what was created, and the space each
+//! entry takes against what Windows itself says, never against our own reading of the disk.
+
+#![cfg(windows)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::mem::{self, offset_of};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use unhoard_core::record::Flags;
+use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome, Scanner};
+use unhoard_core::tree::{NodeId, Tree};
+use unhoard_win::scanner::{
+    NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
+};
+use unhoard_win::volume::{Volume, is_elevated, volume_of};
+use unhoard_win::walk::{WalkScanner, default_threads};
+use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, WAIT_OBJECT_0};
+use windows_sys::Win32::Security::{
+    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, LUA_TOKEN,
+    SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileStandardInfo, GetDiskFreeSpaceW,
+    GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    QueryDosDeviceW, WofIsExternalFile,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    FILE_ALLOCATED_RANGE_BUFFER, FILE_LAYOUT_ENTRY, FSCTL_GET_COMPRESSION,
+    FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES,
+    FSCTL_QUERY_FILE_LAYOUT, NTFS_VOLUME_DATA_BUFFER, QUERY_FILE_LAYOUT_FILTER_TYPE_NONE,
+    QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
+    QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED, QUERY_FILE_LAYOUT_INPUT,
+    QUERY_FILE_LAYOUT_OUTPUT, QUERY_FILE_LAYOUT_RESTART, STREAM_LAYOUT_ENTRY,
+    STREAM_LAYOUT_ENTRY_NO_CLUSTERS_ALLOCATED, STREAM_LAYOUT_ENTRY_RESIDENT,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess,
+    OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
+};
+
+const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// NTFS keeps its own files in the records below this one.
+const FIRST_USER_RECORD: u64 = 16;
+const SYSTEM_FOLDER: &str = "System Volume Information";
+/// What Windows may add to the root of a new volume.
+const ADDED_BY_WINDOWS: [&str; 2] = [SYSTEM_FOLDER, "$RECYCLE.BIN"];
+const STREAMS: usize = 60;
+const STREAM_LEN: u64 = 5_000;
+const NAMES_OF_ONE_FILE: usize = 300;
+/// A file that is given a second name at this size, and then grows to the next.
+const SIZE_WHEN_LINKED: u64 = 100;
+const SIZE_GROWN: u64 = 1 << 20;
+
+/// A path below the root, one name per component.
+type Key = Vec<Vec<u8>>;
+
+fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+fn text(units: &[u16]) -> String {
+    let end = units.iter().position(|&unit| unit == 0);
+    String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
+}
+
+fn done(success: i32) {
+    assert_ne!(success, 0, "{}", io::Error::last_os_error());
+}
+
+fn expected(variable: &str) -> String {
+    env::var(variable).unwrap_or_else(|_| {
+        panic!(
+            "{variable} is not set: these tests run only on the virtual disks of CI \
+             (.github/scripts/virtual-disk.ps1)"
+        )
+    })
+}
+
+/// The volume mounted at `mount`, by the name that stays its own whatever letter it has.
+fn volume_name(mount: &str) -> io::Result<String> {
+    let mount = wide(mount);
+    let mut name = [0u16; 64];
+    // SAFETY: `mount` is null-terminated and `name` is writable for the length passed.
+    let read = unsafe {
+        GetVolumeNameForVolumeMountPointW(mount.as_ptr(), name.as_mut_ptr(), name.len() as u32)
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(text(&name))
+}
+
+fn windows_volume() -> String {
+    let mut folder = [0u16; 260];
+    // SAFETY: `folder` is writable for the length passed.
+    let length = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), folder.len() as u32) };
+    assert!(length > 0 && (length as usize) < folder.len());
+    let mut mount = [0u16; 260];
+    // SAFETY: `folder` is null-terminated and `mount` is writable for the length passed.
+    done(unsafe { GetVolumePathNameW(folder.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) });
+    volume_name(&text(&mount)).unwrap()
+}
+
+/// Nothing here is meant for anyone's own PC, nor for a runner that someone looks after.
+fn only_on_hosted_runners() {
+    assert_eq!(expected("GITHUB_ACTIONS"), "true", "only in CI");
+    assert_eq!(
+        expected("RUNNER_ENVIRONMENT"),
+        "github-hosted",
+        "only on runners hosted by GitHub"
+    );
+}
+
+/// The test drive, refused unless it is the volume the script made.
+fn drive() -> (PathBuf, Volume) {
+    only_on_hosted_runners();
+    let drive = expected("UNHOARD_TEST_DRIVE");
+    let made = expected("UNHOARD_TEST_VOLUME");
+    let bytes = drive.as_bytes();
+    assert!(
+        bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':',
+        "UNHOARD_TEST_DRIVE must be a drive such as T:, not {drive}"
+    );
+    let mut target = [0u16; 512];
+    // SAFETY: the name is null-terminated and `target` is writable for the length passed.
+    let read = unsafe {
+        QueryDosDeviceW(
+            wide(&drive).as_ptr(),
+            target.as_mut_ptr(),
+            target.len() as u32,
+        )
+    };
+    done(read as i32);
+    assert!(
+        !text(&target).starts_with(r"\??\"),
+        "{drive} stands for a folder"
+    );
+    let root = format!("{}\\", drive.to_ascii_uppercase());
+    let actual = volume_name(&root).unwrap();
+    assert!(
+        actual.eq_ignore_ascii_case(&made),
+        "{drive} is {actual}, not the volume made for the test"
+    );
+    assert!(
+        !actual.eq_ignore_ascii_case(&windows_volume()),
+        "the volume of Windows is never written to"
+    );
+    let root = PathBuf::from(root);
+    let volume = volume_of(&root).unwrap();
+
+    // The job must get the disk it was meant to test.
+    assert_eq!(volume.file_system, expected("UNHOARD_TEST_FILE_SYSTEM"));
+    let (mut sectors, mut bytes, mut free, mut total) = (0, 0, 0, 0);
+    // SAFETY: the root is null-terminated and the four numbers are writable.
+    done(unsafe {
+        GetDiskFreeSpaceW(
+            wide(&root).as_ptr(),
+            &mut sectors,
+            &mut bytes,
+            &mut free,
+            &mut total,
+        )
+    });
+    assert_eq!(
+        u64::from(sectors) * u64::from(bytes),
+        expected("UNHOARD_TEST_CLUSTER").parse::<u64>().unwrap(),
+        "cluster size"
+    );
+    (root, volume)
+}
+
+fn write_data(path: impl AsRef<Path>, size: u64) {
+    let path = path.as_ref();
+    let bytes: Vec<u8> = (0..size).map(|at| (at / 512 % 7) as u8 + b'a').collect();
+    fs::write(path, bytes).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+}
+
+fn run(program: &str, args: &[&str], path: &Path) {
+    let output = Command::new(program).args(args).arg(path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{program} {args:?} {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn mklink(kind: &[&str], link: &Path, target: &Path) {
+    let output = Command::new("cmd")
+        .args(["/c", "mklink"])
+        .args(kind)
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "mklink {kind:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// One name that was created.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Item {
+    folder: bool,
+    link: bool,
+    /// The size of the file; zero for folders and links.
+    size: u64,
+    /// The name the file was created with: all its names share it.
+    file: Key,
+}
+
+/// The test drive and the list of everything created on it that is still there.
+struct Fixture {
+    root: PathBuf,
+    items: BTreeMap<Key, Item>,
+}
+
+impl Fixture {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            items: BTreeMap::new(),
+        }
+    }
+
+    fn key(&self, path: &Path) -> Key {
+        path.strip_prefix(&self.root)
+            .unwrap()
+            .iter()
+            .map(|name| name.as_encoded_bytes().to_vec())
+            .collect()
+    }
+
+    fn path(&self, key: &Key) -> PathBuf {
+        let mut path = self.root.clone();
+        for name in key {
+            // SAFETY: the bytes of a name that came out of `as_encoded_bytes`.
+            path.push(unsafe { OsStr::from_encoded_bytes_unchecked(name) });
+        }
+        path
+    }
+
+    fn add(&mut self, path: &Path, folder: bool, link: bool, size: u64) {
+        let key = self.key(path);
+        let item = Item {
+            folder,
+            link,
+            size,
+            file: key.clone(),
+        };
+        assert!(self.items.insert(key, item).is_none(), "{}", path.display());
+    }
+
+    fn folder(&mut self, path: PathBuf) -> PathBuf {
+        fs::create_dir(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        self.add(&path, true, false, 0);
+        path
+    }
+
+    fn file(&mut self, path: PathBuf, size: u64) -> PathBuf {
+        write_data(&path, size);
+        self.add(&path, false, false, size);
+        path
+    }
+
+    fn other_name(&mut self, original: &Path, name: PathBuf) {
+        fs::hard_link(original, &name).unwrap();
+        let item = self.items[&self.key(original)].clone();
+        let key = self.key(&name);
+        assert!(self.items.insert(key, item).is_none());
+    }
+
+    fn set_size(&mut self, path: &Path, size: u64) {
+        let file = self.items[&self.key(path)].file.clone();
+        for item in self.items.values_mut() {
+            if item.file == file {
+                item.size = size;
+            }
+        }
+    }
+
+    /// The names of each file and folder, by the name it was created with.
+    fn files(&self) -> BTreeMap<&Key, Vec<&Key>> {
+        let mut files: BTreeMap<&Key, Vec<&Key>> = BTreeMap::new();
+        for (key, item) in &self.items {
+            files.entry(&item.file).or_default().push(key);
+        }
+        files
+    }
+}
+
+/// What the test put on an NTFS disk that needs a closer look.
+struct Made {
+    in_record: Key,
+    sparse: Key,
+    compressed: Option<Key>,
+    for_programs: Key,
+    streams: Key,
+    many_names: Key,
+    /// The name whose folder is not told that the file grew.
+    looked_at: Key,
+}
+
+fn populate(fixture: &mut Fixture, cluster: u64) -> Made {
+    let base = fixture.folder(fixture.root.join("set"));
+
+    // 5,000 files, some with a second or third name in another folder.
+    let names = fixture.folder(base.join("more names"));
+    for folder in 0..50 {
+        let path = fixture.folder(base.join(format!("folder {folder}")));
+        for file in 0..100 {
+            let number = folder * 100 + file;
+            let size = match file % 5 {
+                0 => 0,
+                1 => 100,
+                2 => 700,
+                3 => 4_096,
+                _ => 1_000 + number * 7,
+            };
+            let original = fixture.file(path.join(format!("file {number}")), size);
+            if number % 40 == 3 {
+                fixture.other_name(&original, names.join(format!("second {number}")));
+            }
+            if number % 200 == 3 {
+                fixture.other_name(&original, base.join(format!("third {number}")));
+            }
+        }
+    }
+
+    let special = fixture.folder(base.join("special"));
+    fixture.file(special.join("empty"), 0);
+    let in_record = fixture.file(special.join("in its record"), 200);
+
+    let sparse = special.join("sparse");
+    File::create(&sparse).unwrap();
+    fixture.add(&sparse, false, false, 0);
+    run("fsutil", &["sparse", "setflag"], &sparse);
+    let mut file = OpenOptions::new().write(true).open(&sparse).unwrap();
+    file.seek(SeekFrom::Start(8 << 20)).unwrap();
+    file.write_all(&[1; 70_000]).unwrap();
+    drop(file);
+    fixture.set_size(&sparse, (8 << 20) + 70_000);
+
+    // NTFS compresses only with clusters of 4 KiB or less.
+    let compressed = (cluster <= 4096).then(|| {
+        let path = fixture.file(special.join("compressed"), 1 << 20);
+        run("compact", &["/c"], &path);
+        fixture.key(&path)
+    });
+
+    let for_programs = fixture.file(special.join("compressed for programs.exe"), 1 << 20);
+    run("compact", &["/c", "/exe:lzx"], &for_programs);
+
+    // Enough streams that the file needs extension records.
+    let streams = fixture.file(special.join("streams"), 10_000);
+    for number in 0..STREAMS {
+        let mut name = streams.clone().into_os_string();
+        name.push(format!(
+            ":a stream with a rather long name, number {number}"
+        ));
+        write_data(name, STREAM_LEN);
+    }
+    let one_stream = fixture.file(special.join("one stream"), 10_000);
+    let mut name = one_stream.into_os_string();
+    name.push(":other");
+    write_data(name, STREAM_LEN);
+
+    let many = fixture.folder(base.join("many names"));
+    let first = fixture.file(many.join("name 0"), 12_345);
+    for number in 1..NAMES_OF_ONE_FILE {
+        fixture.other_name(&first, many.join(format!("name {number}")));
+    }
+
+    let mut deep = fixture.folder(base.join("deep"));
+    for level in 0..8 {
+        // Windows drops a space at the end of a name.
+        deep = fixture.folder(deep.join(format!("{level}{}", " long name".repeat(5))));
+    }
+    let deep = fixture.file(deep.join("at the bottom"), 5_000);
+    assert!(deep.as_os_str().len() > 260);
+
+    let surrogate = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+    fixture.file(special.join(surrogate), 3_000);
+
+    let junction = special.join("junction");
+    mklink(&["/J"], &junction, &base.join("folder 0"));
+    fixture.add(&junction, true, true, 0);
+    let file_link = special.join("file link");
+    mklink(&[], &file_link, &sparse);
+    fixture.add(&file_link, false, true, 0);
+    let folder_link = special.join("folder link");
+    mklink(&["/D"], &folder_link, &base.join("folder 1"));
+    fixture.add(&folder_link, true, true, 0);
+
+    let deleted = base.join("deleted");
+    fs::create_dir(&deleted).unwrap();
+    for number in 0..3_000 {
+        write_data(deleted.join(format!("gone {number}")), 2_000);
+    }
+    fs::remove_dir_all(&deleted).unwrap();
+
+    // Last, so that nothing opens the other name afterwards: written through one name, a file
+    // grows without the folder of the other being told.
+    let grown = fixture.folder(base.join("grown"));
+    let written = fixture.file(grown.join("written through"), SIZE_WHEN_LINKED);
+    // The first of the two paths, which carries the sizes in a folder scan.
+    let looked_at = grown.join("looked at");
+    fixture.other_name(&written, looked_at.clone());
+    write_data(&written, SIZE_GROWN);
+    fixture.set_size(&written, SIZE_GROWN);
+
+    Made {
+        in_record: fixture.key(&in_record),
+        sparse: fixture.key(&sparse),
+        compressed,
+        for_programs: fixture.key(&for_programs),
+        streams: fixture.key(&streams),
+        many_names: fixture.key(&first),
+        looked_at: fixture.key(&looked_at),
+    }
+}
+
+/// Writes what Windows still holds in memory to the disk, which the index scan reads directly.
+fn flush(root: &Path) {
+    let volume = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device(root))
+        .unwrap();
+    volume.sync_all().unwrap();
+}
+
+/// `\\.\T:`, the volume itself.
+fn device(root: &Path) -> String {
+    format!(r"\\.\{}", &root.to_str().unwrap()[..2])
+}
+
+/// Grows the file table into holes of three clusters, so that with clusters smaller than a
+/// record some records begin in one run and end in the next.
+fn fragment(fixture: &mut Fixture) {
+    const FILES: usize = 30_000;
+    let root = fixture.root.clone();
+    let holes = fixture.folder(root.join("holes"));
+    let grow = fixture.folder(root.join("grow"));
+    for number in 0..FILES {
+        let path = holes.join(format!("{number}"));
+        if number % 2 == 0 {
+            write_data(path, 1_536);
+        } else {
+            fixture.file(path, 1_536);
+        }
+    }
+    flush(&root);
+
+    let filler = root.join("filler");
+    let file = File::create(&filler).unwrap();
+    let free = volume_of(&root).unwrap().free;
+    // Nearly all that is free, so that the table finds little room outside the holes.
+    let mut margin = 2 << 20;
+    while let Err(error) = file.set_len(free - margin) {
+        margin *= 2;
+        assert!(margin < free, "cannot fill the disk: {error}");
+    }
+    drop(file);
+
+    for number in (0..FILES).step_by(2) {
+        fs::remove_file(holes.join(format!("{number}"))).unwrap();
+    }
+    flush(&root);
+    for number in 0..FILES {
+        fixture.file(grow.join(format!("{number}")), 0);
+    }
+    fs::remove_file(filler).unwrap();
+}
+
+/// Opens a file, folder or link itself, to ask about it.
+fn open_to_ask(path: impl AsRef<Path>) -> File {
+    let path = path.as_ref();
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// A question to a file or volume. `Ok` with the bytes written; `more` also when the answer
+/// did not fit.
+fn control<I>(file: &File, code: u32, input: Option<&I>, output: &mut [u64]) -> io::Result<usize> {
+    let mut written = 0;
+    // SAFETY: the handle is open, `input` is readable and `output` writable for the sizes
+    // passed, and both outlive this call on a handle that is not overlapped.
+    let asked = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            input.map_or(ptr::null(), |input| ptr::from_ref(input).cast()),
+            input.map_or(0, |input| mem::size_of_val(input) as u32),
+            output.as_mut_ptr().cast(),
+            mem::size_of_val(output) as u32,
+            &mut written,
+            ptr::null_mut(),
+        )
+    };
+    if asked == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(written as usize)
+}
+
+fn as_bytes(buffer: &[u64]) -> &[u8] {
+    // SAFETY: the same memory, and every byte of an integer is a valid `u8`.
+    unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), mem::size_of_val(buffer)) }
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+/// What NTFS says about itself.
+fn ntfs_data(root: &Path) -> NTFS_VOLUME_DATA_BUFFER {
+    let volume = File::open(device(root)).unwrap();
+    let mut buffer = [0u64; 64];
+    let written = control::<()>(&volume, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut buffer).unwrap();
+    assert!(written >= mem::size_of::<NTFS_VOLUME_DATA_BUFFER>());
+    // SAFETY: filled by the call, aligned, and a structure of integers.
+    unsafe { ptr::read(buffer.as_ptr().cast()) }
+}
+
+/// One stream of a file, as Windows lays it out.
+#[derive(Debug)]
+struct Stream {
+    /// Empty for the content, `:name:$DATA` for a named stream, `::$ATTRIBUTE_LIST` and so on.
+    name: String,
+    resident: bool,
+    /// The clusters it takes, in bytes.
+    allocated: u64,
+}
+
+/// Every stream of every file of the volume, by record number: Windows' own account.
+fn file_layout(root: &Path) -> HashMap<u64, Vec<Stream>> {
+    let volume = File::open(device(root)).unwrap();
+    // SAFETY: a structure of integers, for which zero means "no filter".
+    let mut input: QUERY_FILE_LAYOUT_INPUT = unsafe { mem::zeroed() };
+    input.FilterType = QUERY_FILE_LAYOUT_FILTER_TYPE_NONE;
+    input.Flags = QUERY_FILE_LAYOUT_RESTART
+        | QUERY_FILE_LAYOUT_INCLUDE_STREAMS
+        | QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED;
+    let mut buffer = vec![0u64; 1 << 17];
+    let mut files = HashMap::new();
+    loop {
+        match control(&volume, FSCTL_QUERY_FILE_LAYOUT, Some(&input), &mut buffer) {
+            Ok(_) => {}
+            Err(error) if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => return files,
+            Err(error) => panic!("file layout: {error}"),
+        }
+        input.Flags &= !QUERY_FILE_LAYOUT_RESTART;
+        let bytes = as_bytes(&buffer);
+        let count = u32_at(bytes, offset_of!(QUERY_FILE_LAYOUT_OUTPUT, FileEntryCount));
+        let mut at = u32_at(bytes, offset_of!(QUERY_FILE_LAYOUT_OUTPUT, FirstFileOffset)) as usize;
+        for _ in 0..count {
+            let entry = &bytes[at..];
+            let number = u64_at(entry, offset_of!(FILE_LAYOUT_ENTRY, FileReferenceNumber));
+            let mut streams = Vec::new();
+            let mut next = u32_at(entry, offset_of!(FILE_LAYOUT_ENTRY, FirstStreamOffset)) as usize;
+            let mut stream_at = 0;
+            while next != 0 {
+                stream_at += next;
+                let stream = &entry[stream_at..];
+                let flags = u32_at(stream, offset_of!(STREAM_LAYOUT_ENTRY, Flags));
+                let length = u32_at(
+                    stream,
+                    offset_of!(STREAM_LAYOUT_ENTRY, StreamIdentifierLength),
+                ) as usize;
+                let name_at = offset_of!(STREAM_LAYOUT_ENTRY, StreamIdentifier);
+                let name: Vec<u16> = stream[name_at..name_at + length]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&unit| u16::from_le_bytes(unit))
+                    .collect();
+                let none = STREAM_LAYOUT_ENTRY_RESIDENT | STREAM_LAYOUT_ENTRY_NO_CLUSTERS_ALLOCATED;
+                streams.push(Stream {
+                    name: text(&name),
+                    resident: flags & STREAM_LAYOUT_ENTRY_RESIDENT != 0,
+                    allocated: if flags & none != 0 {
+                        0
+                    } else {
+                        u64_at(stream, offset_of!(STREAM_LAYOUT_ENTRY, AllocationSize))
+                    },
+                });
+                next = u32_at(stream, offset_of!(STREAM_LAYOUT_ENTRY, NextStreamOffset)) as usize;
+            }
+            // A file with many streams can come in more than one piece.
+            files
+                .entry(number & RECORD_NUMBER_MASK)
+                .or_insert_with(Vec::new)
+                .extend(streams);
+            let step = u32_at(entry, offset_of!(FILE_LAYOUT_ENTRY, NextFileOffset)) as usize;
+            at += step;
+        }
+    }
+}
+
+/// What a file takes as Windows answers for that file alone.
+fn standard_allocation(path: &Path) -> u64 {
+    let file = open_to_ask(path);
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: the handle is open and `info` is writable for the size passed.
+    done(unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    });
+    u64::try_from(info.AllocationSize).unwrap()
+}
+
+/// The bytes of a sparse file that have clusters.
+fn allocated_ranges(path: &Path, length: u64) -> u64 {
+    let file = File::open(path).unwrap();
+    let all = FILE_ALLOCATED_RANGE_BUFFER {
+        FileOffset: 0,
+        Length: length as i64,
+    };
+    let mut buffer = [0u64; 512];
+    let written = control(&file, FSCTL_QUERY_ALLOCATED_RANGES, Some(&all), &mut buffer).unwrap();
+    let size = mem::size_of::<FILE_ALLOCATED_RANGE_BUFFER>();
+    let length_at = offset_of!(FILE_ALLOCATED_RANGE_BUFFER, Length);
+    as_bytes(&buffer)[..written]
+        .chunks_exact(size)
+        .map(|range| u64_at(range, length_at))
+        .sum()
+}
+
+/// The NTFS compression format of a file; zero for none.
+fn compression(path: &Path) -> u16 {
+    let file = File::open(path).unwrap();
+    let mut buffer = [0u64; 1];
+    control::<()>(&file, FSCTL_GET_COMPRESSION, None, &mut buffer).unwrap();
+    buffer[0] as u16
+}
+
+/// The provider and algorithm that hold the content of a file compressed for programs.
+fn external_compression(path: &Path) -> Option<(u32, u32)> {
+    let mut external = 0;
+    let mut provider = 0;
+    // The file provider answers with the algorithm and flags.
+    let mut info = [0u32; 4];
+    let mut length = mem::size_of_val(&info) as u32;
+    // SAFETY: the path is null-terminated and every output is writable for its size.
+    let result = unsafe {
+        WofIsExternalFile(
+            wide(path).as_ptr(),
+            &mut external,
+            &mut provider,
+            info.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    assert_eq!(result, 0, "{}", path.display());
+    (external != 0).then_some((provider, info[0]))
+}
+
+/// The records of the file table that begin in one of its runs and end in the next, as the
+/// runs Windows reports for it say.
+fn records_across_runs(root: &Path, cluster: u64, record: u64) -> (usize, BTreeSet<u64>) {
+    let table = open_to_ask(root.join("$Mft"));
+    let mut start = 0i64;
+    let mut runs = 0;
+    let mut across = BTreeSet::new();
+    let mut buffer = vec![0u64; 1 << 13];
+    loop {
+        let more = match control(
+            &table,
+            FSCTL_GET_RETRIEVAL_POINTERS,
+            Some(&start),
+            &mut buffer,
+        ) {
+            Ok(_) => false,
+            Err(error) if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) => true,
+            Err(error) => panic!("runs of the file table: {error}"),
+        };
+        let bytes = as_bytes(&buffer);
+        // ExtentCount, padding, StartingVcn, then pairs of NextVcn and Lcn.
+        let count = u32_at(bytes, 0) as usize;
+        for extent in 0..count {
+            let end = u64_at(bytes, 16 + 16 * extent);
+            start = end as i64;
+            runs += 1;
+            let boundary = end * cluster;
+            // The end of the last run cuts no record.
+            if !boundary.is_multiple_of(record) && (more || extent + 1 < count) {
+                across.insert(boundary / record);
+            }
+        }
+        if !more {
+            return (runs, across);
+        }
+    }
+}
+
+/// Every entry below the root, leaving out what `skip` names together with all it holds.
+fn entries(tree: &Tree, skip: impl Fn(NodeId) -> bool) -> BTreeMap<Key, NodeId> {
+    let mut found = BTreeMap::new();
+    let mut pending: Vec<(NodeId, Key)> = vec![(tree.root(), Vec::new())];
+    while let Some((folder, path)) = pending.pop() {
+        for child in tree.children(folder) {
+            if skip(child) {
+                continue;
+            }
+            let mut key = path.clone();
+            key.push(tree.name(child).to_vec());
+            pending.push((child, key.clone()));
+            assert!(
+                found.insert(key.clone(), child).is_none(),
+                "listed twice: {}",
+                shown(&key)
+            );
+        }
+    }
+    found
+}
+
+fn shown(key: &Key) -> String {
+    let names: Vec<_> = key
+        .iter()
+        .map(|name| String::from_utf8_lossy(name))
+        .collect();
+    names.join("\\")
+}
+
+/// The entries of the fixture in a tree, checked against what was created: the same paths,
+/// kinds and links, the same names for each file, and the size of each on one of them.
+fn check_tree(fixture: &Fixture, tree: &Tree, what: &str) -> BTreeMap<Key, NodeId> {
+    let found = entries(tree, |id| {
+        tree.parent(id) == Some(tree.root())
+            && !fixture.items.contains_key(&vec![tree.name(id).to_vec()])
+    });
+    let mut differences = Vec::new();
+    for key in fixture.items.keys().filter(|key| !found.contains_key(*key)) {
+        differences.push(format!("{}: missing", shown(key)));
+    }
+    for key in found.keys().filter(|key| !fixture.items.contains_key(*key)) {
+        differences.push(format!("{}: never created", shown(key)));
+    }
+    for (file, names) in fixture.files() {
+        let item = &fixture.items[file];
+        let nodes: Vec<NodeId> = names
+            .iter()
+            .filter_map(|&name| found.get(name).copied())
+            .collect();
+        if nodes.len() != names.len() {
+            continue;
+        }
+        for (&name, &id) in names.iter().zip(&nodes) {
+            let flags = tree.flags(id);
+            if flags.contains(Flags::DIRECTORY) != item.folder
+                || flags.contains(Flags::LINK) != item.link
+            {
+                differences.push(format!("{}: kind {flags:?}", shown(name)));
+            }
+            if item.link && tree.children(id).next().is_some() {
+                differences.push(format!("{}: a link was followed", shown(name)));
+            }
+        }
+        let mut same = tree.nodes_of(tree.file_id(nodes[0]));
+        let mut all = nodes.clone();
+        same.sort_unstable_by_key(|id| id.0);
+        all.sort_unstable_by_key(|id| id.0);
+        if same != all {
+            differences.push(format!("{}: its names are not one file", shown(file)));
+        }
+        let (extra, carriers): (Vec<NodeId>, Vec<NodeId>) = nodes
+            .iter()
+            .partition(|&&id| tree.flags(id).contains(Flags::EXTRA_NAME));
+        let sizes: Vec<u64> = carriers.iter().map(|&id| tree.own(id).logical).collect();
+        if sizes != [item.size] {
+            differences.push(format!(
+                "{}: sizes {sizes:?} where {} was written",
+                shown(file),
+                item.size
+            ));
+        }
+        if extra
+            .iter()
+            .any(|&id| tree.own(id).logical != 0 || tree.own(id).allocated != 0)
+        {
+            differences.push(format!("{}: a further name weighs something", shown(file)));
+        }
+    }
+    report(what, differences);
+    found
+}
+
+fn report(what: &str, mut differences: Vec<String>) {
+    let count = differences.len();
+    differences.truncate(40);
+    assert!(
+        count == 0,
+        "{what}: {count} differences:\n{}",
+        differences.join("\n")
+    );
+}
+
+fn allocated(tree: &Tree, found: &BTreeMap<Key, NodeId>, names: &[&Key]) -> u64 {
+    names
+        .iter()
+        .map(|&name| tree.own(found[name]).allocated)
+        .sum()
+}
+
+fn walk(root: &Path, volume: &Volume) -> ScanOutcome {
+    WalkScanner {
+        root: root.to_path_buf(),
+        threads: default_threads(volume),
+    }
+    .scan(&Progress::default())
+    .unwrap()
+}
+
+/// Not even an administrator may list the folder where Windows keeps restore points.
+fn system_folder_closed(root: &Path) -> bool {
+    fs::read_dir(root.join(SYSTEM_FOLDER))
+        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// Nothing but what was created and what Windows adds.
+fn check_root(fixture: &Fixture, tree: &Tree, of_file_system: impl Fn(NodeId) -> bool) {
+    for id in tree.children(tree.root()) {
+        let name = tree.name(id);
+        let known = fixture.items.contains_key(&vec![name.to_vec()])
+            || ADDED_BY_WINDOWS
+                .iter()
+                .any(|added| added.as_bytes() == name)
+            || of_file_system(id);
+        assert!(known, "unexpected: {}", String::from_utf8_lossy(name));
+    }
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn index_and_walk_agree_on_ntfs() {
+    let (root, volume) = drive();
+    assert_eq!(volume.file_system, "NTFS");
+    let data = ntfs_data(&root);
+    let cluster = u64::from(data.BytesPerCluster);
+    let record = u64::from(data.BytesPerFileRecordSegment);
+    println!("cluster {cluster}, record {record}");
+
+    let mut fixture = Fixture::new(&root);
+    if cluster < record {
+        fragment(&mut fixture);
+    }
+    let made = populate(&mut fixture, cluster);
+
+    // The total is compared with the clusters in use, which must hold still meanwhile.
+    let (index, data) = (0..5)
+        .find_map(|_| {
+            flush(&root);
+            let before = ntfs_data(&root);
+            let index = NtfsScanner::new(&volume)
+                .scan(&Progress::default())
+                .unwrap();
+            let after = ntfs_data(&root);
+            (before.FreeClusters == after.FreeClusters).then_some((index, after))
+        })
+        .expect("something keeps writing to the test disk");
+    // Before anything asks about single files, which tells their folders what they missed.
+    let walk = walk(&root, &volume);
+
+    assert_eq!(index.method, Method::FileIndex);
+    assert_eq!(walk.method, Method::Walk);
+    assert_eq!(index.meta.volume_id, walk.meta.volume_id);
+    assert_eq!(index.unreadable, 0);
+    assert!(index.tree.orphans().is_none(), "entries without a parent");
+    let closed = system_folder_closed(&root);
+    assert_eq!(walk.unreadable, u64::from(closed), "unreadable by the walk");
+
+    // All that is in use belongs to some entry; what NTFS only keeps aside is not in use.
+    let total = index.tree.totals(index.tree.root()).allocated;
+    let in_use = (data.TotalClusters - data.FreeClusters) as u64 * cluster;
+    println!("index total {total}, in use {in_use}");
+    assert_eq!(total, in_use, "index total against clusters in use");
+
+    // The files of NTFS itself show only in the index.
+    let of_ntfs = |id: NodeId| index.tree.file_id(id) & RECORD_NUMBER_MASK < FIRST_USER_RECORD;
+    check_root(&fixture, &index.tree, of_ntfs);
+    check_root(&fixture, &walk.tree, |_| false);
+
+    let indexed = check_tree(&fixture, &index.tree, "index");
+
+    // A folder scan learns sizes from the folders, and NTFS tells only the folder of the name a
+    // file was written through. The other keeps the size the file had when it got that name,
+    // and the folder scan counts that one if its path comes first: by any amount too little,
+    // or too much for a file that shrank. The index scan is not affected. The folder scan will
+    // be corrected in a separate change, which will also change what is asserted here.
+    let mut seen_by_walk = Fixture {
+        root: fixture.root.clone(),
+        items: fixture.items.clone(),
+    };
+    seen_by_walk.set_size(&fixture.path(&made.looked_at), SIZE_WHEN_LINKED);
+    let walked = check_tree(&seen_by_walk, &walk.tree, "folders");
+    assert!(
+        !walk
+            .tree
+            .flags(walked[&made.looked_at])
+            .contains(Flags::EXTRA_NAME)
+    );
+
+    // The space each takes, against what Windows says. The index counts every stream that
+    // has clusters; a listing only the content, or its size rounded up to 8 bytes while it
+    // fits in the record.
+    let layout = file_layout(&root);
+    let streams = |key: &Key| {
+        let number = index.tree.file_id(indexed[key]) & RECORD_NUMBER_MASK;
+        layout
+            .get(&number)
+            .unwrap_or_else(|| panic!("{}: Windows lays out no such file", shown(key)))
+    };
+    for key in [
+        &made.in_record,
+        &made.sparse,
+        &made.for_programs,
+        &made.streams,
+        &made.many_names,
+    ]
+    .into_iter()
+    .chain(&made.compressed)
+    {
+        let mut of_file: Vec<_> = streams(key).iter().take(4).collect();
+        of_file.extend(streams(key).iter().filter(|s| s.name.contains("LIST")));
+        println!("{}: {of_file:?}", shown(key));
+    }
+
+    let mut differences = Vec::new();
+    for (file, names) in fixture.files() {
+        let item = &fixture.items[file];
+        let by_windows: u64 = streams(file).iter().map(|stream| stream.allocated).sum();
+        let by_index = allocated(&index.tree, &indexed, &names);
+        if by_index != by_windows {
+            differences.push(format!(
+                "{}: takes {by_index} in the index, {by_windows} according to Windows: {:?}",
+                shown(file),
+                streams(file)
+            ));
+        }
+        let by_walk = allocated(&walk.tree, &walked, &names);
+        let listed = if item.folder {
+            // A listing does not say what the index of a folder takes.
+            0
+        } else if names.contains(&&made.looked_at) {
+            SIZE_WHEN_LINKED.next_multiple_of(8)
+        } else {
+            standard_allocation(&fixture.path(file))
+        };
+        if by_walk != listed {
+            differences.push(format!(
+                "{}: takes {by_walk} in the folders, {listed} according to Windows",
+                shown(file)
+            ));
+        }
+    }
+    report("allocated", differences);
+
+    // What Windows added is listed by both alike.
+    let added = |tree: &Tree| -> BTreeSet<(Key, bool)> {
+        entries(tree, |id| {
+            let parent = tree.parent(id).unwrap();
+            let inside_closed = closed
+                && tree.parent(parent) == Some(tree.root())
+                && tree.name(parent) == SYSTEM_FOLDER.as_bytes();
+            let top = parent == tree.root()
+                && !ADDED_BY_WINDOWS
+                    .iter()
+                    .any(|added| added.as_bytes() == tree.name(id));
+            inside_closed || top
+        })
+        .into_iter()
+        .map(|(key, id)| (key, tree.flags(id).contains(Flags::DIRECTORY)))
+        .collect()
+    };
+    assert_eq!(added(&index.tree), added(&walk.tree));
+
+    // Every special file is what it was meant to be.
+    let content = |key: &Key| streams(key).iter().find(|s| s.name.is_empty()).unwrap();
+    assert!(content(&made.in_record).resident);
+    let sparse = fixture.path(&made.sparse);
+    let attributes =
+        std::os::windows::fs::MetadataExt::file_attributes(&fs::metadata(&sparse).unwrap());
+    assert_ne!(attributes & FILE_ATTRIBUTE_SPARSE_FILE, 0);
+    let ranges = allocated_ranges(&sparse, fixture.items[&made.sparse].size);
+    assert!((70_000..1 << 20).contains(&ranges), "{ranges}");
+    if let Some(compressed) = &made.compressed {
+        assert_ne!(compression(&fixture.path(compressed)), 0);
+        assert_eq!(external_compression(&fixture.path(compressed)), None);
+    }
+    let for_programs = fixture.path(&made.for_programs);
+    assert_eq!(compression(&for_programs), 0);
+    // The file provider, with LZX.
+    assert_eq!(external_compression(&for_programs), Some((2, 1)));
+    let named: Vec<_> = streams(&made.streams)
+        .iter()
+        .filter(|s| s.name.ends_with(":$DATA"))
+        .collect();
+    assert_eq!(named.len(), STREAMS);
+    assert!(
+        named
+            .iter()
+            .all(|s| s.allocated == STREAM_LEN.next_multiple_of(cluster)),
+        "{named:?}"
+    );
+    for key in [&made.streams, &made.many_names] {
+        let list = streams(key)
+            .iter()
+            .find(|s| s.name.contains("$ATTRIBUTE_LIST"));
+        assert!(
+            list.is_some_and(|list| !list.resident && list.allocated > 0),
+            "{}: {list:?}",
+            shown(key)
+        );
+    }
+
+    if cluster < record {
+        let (runs, across) = records_across_runs(&root, cluster, record);
+        let of_fixture = indexed
+            .values()
+            .map(|&id| index.tree.file_id(id) & RECORD_NUMBER_MASK)
+            .filter(|number| across.contains(number))
+            .collect::<BTreeSet<_>>()
+            .len();
+        println!(
+            "file table: {runs} runs, {} records across two, {of_fixture} of them of the fixture",
+            across.len()
+        );
+        assert!(of_fixture > 0, "no record of the fixture is split");
+    }
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn exfat_and_refs_use_walk() {
+    let (root, volume) = drive();
+    assert!(
+        ["exFAT", "ReFS"].contains(&volume.file_system.as_str()),
+        "{}",
+        volume.file_system
+    );
+
+    let mut fixture = Fixture::new(&root);
+    let base = fixture.folder(root.join("set"));
+    for folder in 0..10 {
+        let path = fixture.folder(base.join(format!("folder {folder}")));
+        for file in 0..100 {
+            fixture.file(path.join(format!("file {file}")), file * 100);
+        }
+    }
+    let mut deep = fixture.folder(base.join("deep"));
+    for level in 0..8 {
+        deep = fixture.folder(deep.join(format!("{level}{}", " long name".repeat(5))));
+    }
+    fixture.file(deep.join("at the bottom"), 5_000);
+    fixture.file(base.join(OsString::from_wide(&[0x61, 0xD800, 0x62])), 3_000);
+    fixture.file(base.join("large"), 3 << 20);
+    if volume.file_system == "ReFS" {
+        let original = fixture.file(base.join("two names"), 100_000);
+        fixture.other_name(&original, base.join("the second name"));
+    }
+
+    let target = Target::Volume(volume.clone());
+    assert_eq!(method_for(&target, true), Method::Walk);
+    let outcome = choose_scanner(&target).scan(&Progress::default()).unwrap();
+    let tree = &outcome.tree;
+
+    assert_eq!(outcome.method, Method::Walk);
+    assert_eq!(outcome.unreadable, u64::from(system_folder_closed(&root)));
+    check_root(&fixture, tree, |_| false);
+    let found = check_tree(&fixture, tree, "folders");
+
+    let mut differences = Vec::new();
+    for (file, names) in fixture.files() {
+        if fixture.items[file].folder {
+            continue;
+        }
+        let by_walk = allocated(tree, &found, &names);
+        let by_windows = standard_allocation(&fixture.path(file));
+        if by_walk != by_windows {
+            differences.push(format!(
+                "{}: takes {by_walk} in the folders, {by_windows} according to Windows",
+                shown(file)
+            ));
+        }
+    }
+    report("allocated", differences);
+}
+
+/// The token of this process as an administrator who has not asked for elevation has it.
+fn restricted_token() -> OwnedHandle {
+    let mut process = ptr::null_mut();
+    // SAFETY: the pseudo handle of this process is valid and `process` is writable.
+    done(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut process) });
+    // SAFETY: the call succeeded, so the handle is owned by nothing else.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+
+    // Room for the longest identifier, aligned as one must be.
+    let mut administrators = [0u32; 17];
+    let mut length = mem::size_of_val(&administrators) as u32;
+    // SAFETY: `administrators` is writable for `length` bytes.
+    done(unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            ptr::null_mut(),
+            administrators.as_mut_ptr().cast(),
+            &mut length,
+        )
+    });
+    let disabled = SID_AND_ATTRIBUTES {
+        Sid: administrators.as_mut_ptr().cast(),
+        Attributes: 0,
+    };
+    let mut restricted = ptr::null_mut();
+    // SAFETY: one identifier is passed, the other lists are empty, `restricted` is writable.
+    done(unsafe {
+        CreateRestrictedToken(
+            process.as_raw_handle(),
+            DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+            1,
+            &disabled,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut restricted,
+        )
+    });
+    // SAFETY: the call succeeded, so the handle is owned by nothing else.
+    unsafe { OwnedHandle::from_raw_handle(restricted) }
+}
+
+/// Runs this test program once more with `token` and returns its exit code. The process is
+/// ended if it takes longer than `limit`, and with this one if this one is ended first.
+fn run_with_token(token: &OwnedHandle, arguments: &str, limit: Duration) -> u32 {
+    // SAFETY: default security and no name.
+    let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    assert!(!job.is_null(), "{}", io::Error::last_os_error());
+    // SAFETY: the call succeeded, so the handle is owned by nothing else.
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the handle is open and `limits` is readable for the size passed.
+    done(unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            mem::size_of_val(&limits) as u32,
+        )
+    });
+
+    let program = env::current_exe().unwrap();
+    let mut line = wide(format!("\"{}\" {arguments}", program.display()));
+    let startup = STARTUPINFOW {
+        cb: mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut started = PROCESS_INFORMATION::default();
+    // SAFETY: the token is open with all access, `line` is null-terminated and writable,
+    // `startup` and `started` outlive the call, and null stands for the defaults.
+    done(unsafe {
+        CreateProcessAsUserW(
+            token.as_raw_handle(),
+            ptr::null(),
+            line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            CREATE_SUSPENDED,
+            ptr::null(),
+            ptr::null(),
+            &startup,
+            &mut started,
+        )
+    });
+    // SAFETY: the call succeeded, so both handles are owned by nothing else.
+    let (process, first_thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(started.hProcess),
+            OwnedHandle::from_raw_handle(started.hThread),
+        )
+    };
+    // SAFETY: both handles are open.
+    let assigned =
+        unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) };
+    if assigned == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: the handle is open; the process has not run yet.
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+        panic!("{error}");
+    }
+    let mut code = 0;
+    // SAFETY: the handles are open and `code` is writable.
+    unsafe {
+        if ResumeThread(first_thread.as_raw_handle()) == u32::MAX {
+            let error = io::Error::last_os_error();
+            TerminateProcess(process.as_raw_handle(), 1);
+            panic!("the process does not start: {error}");
+        }
+        let waited = WaitForSingleObject(process.as_raw_handle(), limit.as_millis() as u32);
+        if waited != WAIT_OBJECT_0 {
+            TerminateProcess(process.as_raw_handle(), 1);
+            WaitForSingleObject(process.as_raw_handle(), 30_000);
+            panic!("the process did not end in {limit:?} ({waited})");
+        }
+        done(GetExitCodeProcess(process.as_raw_handle(), &mut code));
+    }
+    code
+}
+
+/// Says that the scan has ended when dropped, also if it ended in a panic.
+struct Ended<'a>(&'a AtomicBool);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Scans until the first entries are counted. Returns why the index was given up, if told.
+fn scan_until_listing(
+    build: impl FnOnce(Box<dyn Fn(&ScanError) + Send + Sync>) -> Box<dyn Scanner>,
+) -> Option<String> {
+    let reason = Arc::new(Mutex::new(None));
+    let told = Arc::clone(&reason);
+    let scanner = build(Box::new(move |error: &ScanError| {
+        *told.lock().unwrap() = Some(error.to_string());
+    }));
+    let progress = Progress::default();
+    let ended = AtomicBool::new(false);
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            // The index counts nothing before it is open, so what is counted is listed.
+            while progress.items() == 0 && !ended.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            progress.cancel();
+        });
+        let _ended = Ended(&ended);
+        scanner.scan(&progress)
+    });
+    assert!(progress.items() > 0, "no folder was listed: {result:?}");
+    match result {
+        Err(ScanError::Cancelled) => {}
+        Ok(outcome) => assert_eq!(outcome.method, Method::Walk),
+        Err(error) => panic!("{error}"),
+    }
+    reason.lock().unwrap().clone()
+}
+
+/// Marks the run of this program that has the restricted token.
+const AS_STANDARD_USER: &str = "as-standard-user";
+/// What that run exits with once all it checks holds.
+const PASSED: u32 = 42;
+
+/// The runner has no standard user, so the test runs itself again in a process with the token
+/// an administrator has without elevation: no rights of the administrators.
+///
+/// It scans the system drive, and only reads it: a new virtual disk lets everyone read its
+/// volume, so no standard user would be refused there. Listing that whole drive takes many
+/// minutes, so each scan is cancelled as soon as the folders have given their first entries.
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn standard_user_falls_back_to_walk() {
+    let system = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let volume = volume_of(Path::new(&format!("{system}\\"))).unwrap();
+    assert_eq!(volume.file_system, "NTFS");
+
+    // `--skip` with a name no test has only carries the mark.
+    if !env::args().any(|argument| argument == AS_STANDARD_USER) {
+        // Only where the other tests run: this is not a test for anyone's own PC.
+        drive();
+        let code = run_with_token(
+            &restricted_token(),
+            &format!(
+                "--exact standard_user_falls_back_to_walk --ignored --nocapture \
+                 --skip {AS_STANDARD_USER}"
+            ),
+            Duration::from_secs(300),
+        );
+        assert_eq!(code, PASSED, "the run without administrator rights failed");
+        return;
+    }
+
+    // It only reads, but the same holds.
+    only_on_hosted_runners();
+    assert!(!is_elevated(), "the restricted token counts as elevated");
+    let refused = File::open(format!(r"\\.\{system}"))
+        .map(drop)
+        .map_err(|error| error.kind());
+    assert_eq!(refused, Err(io::ErrorKind::PermissionDenied));
+
+    // The choice the program makes: straight to the folders, with nothing to give up.
+    let target = Target::Volume(volume.clone());
+    assert_eq!(method_for(&target, is_elevated()), Method::Walk);
+    let reason = scan_until_listing(|tell| choose_scanner_telling(&target, tell));
+    assert_eq!(reason, None, "the index was tried");
+
+    // And if the index is tried all the same, the refusal leads to the folders.
+    let reason = scan_until_listing(|tell| Box::new(NtfsScanner::new(&volume).on_fallback(tell)));
+    assert_eq!(reason, Some(ScanError::AccessDenied.to_string()));
+    println!("both scans without administrator rights listed folders");
+    std::process::exit(PASSED as i32);
+}
