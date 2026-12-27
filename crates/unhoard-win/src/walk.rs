@@ -21,6 +21,9 @@ use unhoard_core::scan::{
 };
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Own, Tree, TreeBuilder};
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileFsDeviceInformation, NtQueryVolumeInformationFile,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE,
     ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
@@ -36,8 +39,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdExtdDirectoryInfo,
     FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_HARD_LINKS;
+use windows_sys::Win32::System::SystemServices::{
+    FILE_SUPPORTS_HARD_LINKS, FILE_SUPPORTS_OPEN_BY_FILE_ID,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::ntfs::reader::discard;
@@ -123,7 +129,7 @@ impl Scanner for WalkScanner {
         let walk = Walk {
             progress,
             hard_links: volume.hard_links,
-            serial: volume.serial,
+            checked: volume.checked,
             without_ids: AtomicBool::new(false),
             state: Mutex::new(State {
                 builder,
@@ -182,7 +188,7 @@ impl Scanner for WalkScanner {
             }
             settle(
                 &opened,
-                volume.id,
+                &volume,
                 &ids,
                 tree,
                 names,
@@ -242,8 +248,9 @@ struct Walk<'a> {
     progress: &'a Progress,
     /// Without them a repeated id is not a second name of a file.
     hard_links: bool,
-    /// The volume every listed folder is on; `None` if the file system cannot be asked.
-    serial: Option<u64>,
+    /// The volume every listed folder is on, where opened folders are held against their
+    /// listing.
+    checked: Option<u64>,
     /// Set once the file system has refused to list ids.
     without_ids: AtomicBool,
     state: Mutex<State>,
@@ -284,17 +291,7 @@ impl Walk<'_> {
     /// Whether what was opened by path is what the listing named: a folder on the way may
     /// have been replaced since, by a junction too, which the open does not refuse.
     fn as_listed(&self, opened: &File, listed: Option<[u8; 16]>) -> bool {
-        let Some(serial) = self.serial else {
-            return true;
-        };
-        // SAFETY: the information class fills this type, which is made of integers only.
-        let info: Option<FILE_ID_INFO> = unsafe { query(opened, FileIdInfo) };
-        // Without hard links the file system's ids need not stay the same.
-        let listed = listed.filter(|_| self.hard_links);
-        info.is_some_and(|info| {
-            info.VolumeSerialNumber == serial
-                && listed.is_none_or(|id| id == info.FileId.Identifier)
-        })
+        self.checked.is_none() || matches_listing(self.checked, listed, identity_of(opened))
     }
 
     /// Lists every pending directory, and those found on the way, on `threads` threads.
@@ -639,8 +636,7 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
                     id.copy_from_slice(&rest[offset_of!(FILE_ID_EXTD_DIR_INFO, FileId)..][..16]);
                     (
                         u32_at(rest, offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag)),
-                        // All zeros or all ones stand for "no id".
-                        Some(id).filter(|id| *id != [0; 16] && *id != [0xff; 16]),
+                        Some(id).filter(is_id),
                     )
                 }
                 // Without ids, the size of the extended attributes holds the tag.
@@ -732,7 +728,7 @@ fn open_directory(path: &OsStr, extra_flags: u32) -> io::Result<File> {
 /// counted what each name listed.
 fn settle(
     root: &OsStr,
-    volume: u64,
+    volume: &VolumeFacts,
     ids: &HashMap<[u8; 16], u64>,
     tree: &Tree,
     names: &[(NodeId, Own)],
@@ -749,11 +745,12 @@ fn settle(
             join(&path, &os_name(name))
         });
         let file = open_attributes(&path)?;
-        let own = ask_file(&file, volume)
+        let own = ask_file(&file, volume.serial)
             .filter(|&(id, _)| known_id(ids, id) == Some(tree.file_id(node)))
             .map(|(_, own)| own);
-        // Something else is there now, or the path leads elsewhere.
-        elsewhere |= own.is_none();
+        // Something else is there now, or the path leads elsewhere: told only by ids that can
+        // be relied on.
+        elsewhere |= own.is_none() && volume.checked.is_some() && identity_of(&file).is_some();
         own
     });
     if asked.is_none() && elsewhere {
@@ -792,13 +789,13 @@ fn os_name(bytes: &[u8]) -> OsString {
 
 /// The id and values of a file on the given volume, asked without reading it and so without
 /// downloading it. `None` for folders and links too: they are not the file that was listed.
-fn ask_file(file: &File, volume: u64) -> Option<([u8; 16], Own)> {
+fn ask_file(file: &File, serial: Option<u64>) -> Option<([u8; 16], Own)> {
     // SAFETY (here and below): the information class fills the type asked for, which is made
     // of integers only.
     let id: FILE_ID_INFO = unsafe { query(file, FileIdInfo)? };
     let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { query(file, FileAttributeTagInfo)? };
     let what = flags(tag.FileAttributes, tag.ReparseTag);
-    if id.VolumeSerialNumber != volume
+    if serial.is_some_and(|serial| id.VolumeSerialNumber != serial)
         || what.contains(Flags::DIRECTORY)
         || what.contains(Flags::LINK)
     {
@@ -853,11 +850,75 @@ unsafe fn query<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
     (read != 0).then(|| unsafe { info.assume_init() })
 }
 
+/// Who a file is, as far as it tells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Identity {
+    serial: u64,
+    id: [u8; 16],
+}
+
+/// All zeros or all ones stand for "no id".
+fn is_id(id: &[u8; 16]) -> bool {
+    *id != [0; 16] && *id != [0xff; 16]
+}
+
+/// `None` if the question failed, or if what came back is no id.
+fn identity(answer: Option<(u64, [u8; 16])>) -> Option<Identity> {
+    let (serial, id) = answer?;
+    is_id(&id).then_some(Identity { serial, id })
+}
+
+fn identity_of(file: &File) -> Option<Identity> {
+    // SAFETY: the information class fills this type, which is made of integers only.
+    let info: Option<FILE_ID_INFO> = unsafe { query(file, FileIdInfo) };
+    identity(info.map(|info| (info.VolumeSerialNumber, info.FileId.Identifier)))
+}
+
+/// The serial number that what is opened below the root is held against, only where ids can be
+/// relied on: a server may make them up, change them or give none, and a healthy folder must
+/// not be taken for another one.
+fn trusted_serial(remote: bool, features: u32, root: Option<Identity>) -> Option<u64> {
+    let lasting = !remote && features & FILE_SUPPORTS_OPEN_BY_FILE_ID != 0;
+    root.filter(|_| lasting).map(|root| root.serial)
+}
+
+/// Whether what was found can be what was listed: only two ids that differ say otherwise.
+fn matches_listing(serial: Option<u64>, listed: Option<[u8; 16]>, found: Option<Identity>) -> bool {
+    let (Some(serial), Some(found)) = (serial, found) else {
+        return true;
+    };
+    found.serial == serial && listed.is_none_or(|id| id == found.id)
+}
+
 struct VolumeFacts {
     id: u64,
-    /// Set when the folder itself told the number, as every folder of the volume then can.
+    /// The 64-bit number as the files of the volume tell it, if the root told one.
     serial: Option<u64>,
+    /// See [`trusted_serial`].
+    checked: Option<u64>,
     hard_links: bool,
+}
+
+/// Whether the open directory is on another computer, however its path is spelled.
+fn is_remote(directory: &File) -> bool {
+    /// `FILE_REMOTE_DEVICE` among the characteristics of a device.
+    const REMOTE: u32 = 0x10;
+    // The type of the device and its characteristics.
+    let mut device = [0u32; 2];
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is open and synchronous, and both outputs are writable for the sizes
+    // of this information class.
+    let asked = unsafe {
+        NtQueryVolumeInformationFile(
+            directory.as_raw_handle(),
+            &mut status,
+            device.as_mut_ptr().cast(),
+            mem::size_of_val(&device) as u32,
+            FileFsDeviceInformation,
+        )
+    };
+    // What cannot say is not relied on.
+    asked < 0 || device[1] & REMOTE != 0
 }
 
 /// About the volume that holds an open directory.
@@ -903,7 +964,8 @@ fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
         } else {
             u64::from(serial)
         },
-        serial: (read != 0).then_some(long),
+        serial: (read != 0 && long != 0).then_some(long),
+        checked: trusted_serial(is_remote(directory), features, identity_of(directory)),
         hard_links: features & FILE_SUPPORTS_HARD_LINKS != 0,
     })
 }
@@ -1167,6 +1229,13 @@ mod tests {
     /// The ids of the scan and the entries `a/f` and `b/f` of one file that grew through its
     /// second name, and what settling makes of them once `change` has been at the disk.
     fn settled(change: impl FnOnce(&Path)) -> (u64, u64, u64) {
+        settled_on(|_| (), change)
+    }
+
+    fn settled_on(
+        adjust: impl FnOnce(&mut VolumeFacts),
+        change: impl FnOnce(&Path),
+    ) -> (u64, u64, u64) {
         let folder = tempfile::TempDir::new().unwrap();
         let root = folder.path();
         for name in ["a", "b"] {
@@ -1181,7 +1250,8 @@ mod tests {
         read_entries(&directory, Class::Extended.of(true), &mut buffer).unwrap();
         let id = parse(bytes(&buffer), Class::Extended).0[0].file_id;
         let id = u64::try_from(u128::from_le_bytes(id.unwrap())).unwrap();
-        let volume = volume_facts(&directory).unwrap().id;
+        let mut facts = volume_facts(&directory).unwrap();
+        adjust(&mut facts);
         drop(directory);
 
         let mut builder = TreeBuilder::new(ROOT_ID, root.as_os_str().as_encoded_bytes());
@@ -1211,7 +1281,7 @@ mod tests {
             |tree, names| {
                 settle(
                     verbatim(root).as_os_str(),
-                    volume,
+                    &facts,
                     &HashMap::new(),
                     tree,
                     names,
@@ -1263,6 +1333,29 @@ mod tests {
     }
 
     #[test]
+    fn without_a_volume_serial_no_name_is_turned_away_or_counted() {
+        let unknown = |facts: &mut VolumeFacts| {
+            // As where the folder told nothing and the number is the short one of the volume.
+            facts.id = !facts.id;
+            facts.serial = None;
+            facts.checked = None;
+        };
+
+        assert_eq!(settled_on(unknown, |_| ()), (5000, 1, 0));
+    }
+
+    #[test]
+    fn files_that_are_gone_are_counted_only_where_folders_are_checked() {
+        let unchecked = |facts: &mut VolumeFacts| facts.checked = None;
+        let gone = |root: &Path| {
+            replace(&root.join(r"a\f"));
+            replace(&root.join(r"b\f"));
+        };
+
+        assert_eq!(settled_on(unchecked, gone), (300, 1, 0));
+    }
+
+    #[test]
     fn only_a_file_of_the_same_volume_counts() {
         let folder = tempfile::TempDir::new().unwrap();
         let file = folder.path().join("f");
@@ -1270,9 +1363,11 @@ mod tests {
         let volume = volume_facts(&open_directory(folder.path().as_os_str(), 0).unwrap()).unwrap();
 
         let opened = |path: &Path| open_attributes(path.as_os_str()).unwrap();
-        assert!(ask_file(&opened(&file), volume.id).is_some());
-        assert!(ask_file(&opened(&file), volume.id.wrapping_add(1)).is_none());
-        assert!(ask_file(&opened(folder.path()), volume.id).is_none());
+        let serial = volume.serial.unwrap();
+        assert!(ask_file(&opened(&file), Some(serial)).is_some());
+        assert!(ask_file(&opened(&file), Some(serial.wrapping_add(1))).is_none());
+        assert!(ask_file(&opened(&file), None).is_some());
+        assert!(ask_file(&opened(folder.path()), Some(serial)).is_none());
     }
 
     #[test]
@@ -1330,7 +1425,7 @@ mod tests {
         Walk {
             progress,
             hard_links: facts.hard_links,
-            serial: facts.serial,
+            checked: facts.checked,
             without_ids: AtomicBool::new(false),
             state: Mutex::new(State {
                 builder: TreeBuilder::new(ROOT_ID, b"root"),
@@ -1385,6 +1480,53 @@ mod tests {
     }
 
     #[test]
+    fn folders_are_checked_only_where_the_ids_can_be_relied_on() {
+        const OPEN_BY_ID: u32 = FILE_SUPPORTS_OPEN_BY_FILE_ID;
+        let root = identity(Some((9, [1; 16])));
+
+        assert_eq!(trusted_serial(false, OPEN_BY_ID, root), Some(9));
+        assert_eq!(trusted_serial(true, OPEN_BY_ID, root), None, "remote");
+        let other_features = !OPEN_BY_ID;
+        assert_eq!(trusted_serial(false, other_features, root), None, "no flag");
+        for (why, answer) in [
+            ("zero id", Some((9, [0; 16]))),
+            ("all-ones id", Some((9, [0xff; 16]))),
+            ("no answer", None),
+        ] {
+            assert_eq!(identity(answer), None, "{why}");
+            assert_eq!(
+                trusted_serial(false, OPEN_BY_ID, identity(answer)),
+                None,
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_is_turned_away_only_by_an_id_that_differs() {
+        let listed = Some([1; 16]);
+        let matches = |answer| matches_listing(Some(9), listed, identity(answer));
+
+        assert!(matches(Some((9, [1; 16]))));
+        assert!(!matches(Some((9, [2; 16]))), "another folder");
+        assert!(!matches(Some((8, [1; 16]))), "another volume");
+        assert!(matches(Some((9, [0; 16]))), "zero id");
+        assert!(matches(Some((9, [0xff; 16]))), "all-ones id");
+        assert!(matches(None), "no answer");
+        assert!(matches_listing(Some(9), None, identity(Some((9, [2; 16])))));
+        assert!(matches_listing(None, listed, identity(Some((8, [2; 16])))));
+    }
+
+    #[test]
+    fn a_folder_of_this_pc_is_not_remote() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let directory = open_root(folder.path().as_os_str()).unwrap();
+
+        assert!(!is_remote(&directory));
+        assert!(volume_facts(&directory).unwrap().checked.is_some());
+    }
+
+    #[test]
     fn a_folder_is_listed_if_it_is_still_the_one_that_was_named() {
         assert_eq!(walked_after(|_| (), |_| ()), (1, 0));
     }
@@ -1396,14 +1538,14 @@ mod tests {
 
     #[test]
     fn without_stable_ids_the_folder_that_is_there_is_listed() {
-        let without = |walk: &mut Walk<'_>| walk.hard_links = false;
+        let without = |walk: &mut Walk<'_>| walk.checked = None;
 
         assert_eq!(walked_after(replace_folder, without), (2, 0));
     }
 
     #[test]
     fn a_folder_of_another_volume_is_skipped_and_counted() {
-        let other = |walk: &mut Walk<'_>| walk.serial = walk.serial.map(|serial| !serial);
+        let other = |walk: &mut Walk<'_>| walk.checked = walk.checked.map(|serial| !serial);
 
         assert_eq!(walked_after(|_| (), other), (0, 1));
     }
@@ -1523,7 +1665,7 @@ mod tests {
         let walk = Walk {
             progress: &progress,
             hard_links: true,
-            serial: None,
+            checked: None,
             without_ids: AtomicBool::new(false),
             state: Mutex::new(State {
                 builder: TreeBuilder::new(ROOT_ID, b"root"),
