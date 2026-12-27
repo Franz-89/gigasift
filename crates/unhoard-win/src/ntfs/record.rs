@@ -574,23 +574,73 @@ impl Parser {
     }
 }
 
-pub(super) fn list_references(mut entries: &[u8]) -> Result<Vec<u64>, RecordError> {
+fn list_references(mut entries: &[u8]) -> Result<Vec<u64>, RecordError> {
     // Entries are 0x20 bytes unless the attribute they point to has a name.
     let mut references = Vec::with_capacity(entries.len() / 0x20);
     while !entries.is_empty() {
-        let length = usize::from(u16_at(entries, 0x04)?);
-        if length < 0x1A {
-            return Err(RecordError::BadAttribute);
-        }
-        let (entry, rest) = entries
-            .split_at_checked(length)
-            .ok_or(RecordError::BadAttribute)?;
-        references.push(u64_at(entry, 0x10)?);
-        entries = rest;
+        references.push(u64_at(next_entry(&mut entries)?, 0x10)?);
     }
     references.sort_unstable();
     references.dedup();
     Ok(references)
+}
+
+/// Takes one entry off an attribute list.
+fn next_entry<'a>(entries: &mut &'a [u8]) -> Result<&'a [u8], RecordError> {
+    let length = usize::from(u16_at(entries, 0x04)?);
+    if length < 0x1A {
+        return Err(RecordError::BadAttribute);
+    }
+    let (entry, rest) = entries
+        .split_at_checked(length)
+        .ok_or(RecordError::BadAttribute)?;
+    *entries = rest;
+    Ok(entry)
+}
+
+/// One entry of an attribute list: where a part of an attribute is described.
+pub(super) struct ListEntry<'a> {
+    pub kind: u32,
+    /// UTF-16; empty for an unnamed attribute.
+    pub name: &'a [u8],
+    pub start_vcn: u64,
+    /// The record that holds the part.
+    pub reference: u64,
+}
+
+pub(super) fn list_entries(mut bytes: &[u8]) -> Result<Vec<ListEntry<'_>>, RecordError> {
+    let mut entries = Vec::new();
+    while !bytes.is_empty() {
+        let entry = next_entry(&mut bytes)?;
+        let [units, name_at] = chunk_at(entry, 0x06)?;
+        let name = if units == 0 {
+            &[]
+        } else {
+            bytes_at(entry, usize::from(name_at), 2 * usize::from(units))?
+        };
+        entries.push(ListEntry {
+            kind: u32_at(entry, 0)?,
+            name,
+            start_vcn: u64_at(entry, 0x08)?,
+            reference: u64_at(entry, 0x10)?,
+        });
+    }
+    Ok(entries)
+}
+
+/// The bytes of the attribute list held in a record that [`parse_record`] has
+/// accepted; `None` if the record has none, or holds it elsewhere.
+pub(super) fn resident_attribute_list(buf: &[u8]) -> Result<Option<&[u8]>, RecordError> {
+    let used = u32_at(buf, 0x18)? as usize;
+    let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
+    let mut at = usize::from(u16_at(used, 0x14)?);
+    while let Some((kind, attribute)) = attribute_at(used, at)? {
+        if kind == ATTRIBUTE_LIST && attribute[8] == 0 {
+            return Ok(Some(parts(attribute)?.body));
+        }
+        at += attribute.len();
+    }
+    Ok(None)
 }
 
 /// NTFS names are any 16-bit units: an unpaired surrogate is kept, encoded as if

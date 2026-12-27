@@ -14,7 +14,8 @@ use std::ops::Range;
 use unhoard_core::scan::ScanError;
 
 use super::record::{
-    AttributeExtent, AttributeList, RecordError, Run, attribute_runs, list_references, parse_record,
+    AttributeExtent, AttributeList, ListEntry, RecordError, Run, attribute_runs, list_entries,
+    parse_record, resident_attribute_list,
 };
 
 const DATA: u32 = 0x80;
@@ -29,7 +30,9 @@ const MAX_GAP_LEN: u64 = 256 * 1024;
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// A volume opened for reading. Every offset and length asked for here is a
-/// multiple of the sector size; the memory of `buf` has no particular alignment.
+/// multiple of the logical sector size, but the memory of `buf` is not aligned:
+/// an implementation that reads unbuffered must read into an aligned buffer of
+/// its own and copy from there.
 pub trait BlockSource: Sync {
     /// Fills the whole of `buf`.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
@@ -39,7 +42,8 @@ pub trait BlockSource: Sync {
 pub struct Geometry {
     pub bytes_per_cluster: u32,
     pub bytes_per_record: u32,
-    /// The physical sector, to which reads are aligned.
+    /// The logical sector: what Windows requires unbuffered reads to be aligned
+    /// to, whatever the physical sector of the disk is.
     pub bytes_per_sector: u32,
     pub mft_start_lcn: u64,
     /// Bytes of `$MFT` that hold records.
@@ -63,35 +67,40 @@ pub struct Extent {
     pub len: u64,
 }
 
-/// Records that follow one another in the stream, to be read into one buffer.
-///
-/// Read the stretches that [`ReadChunk::extents`] gives, one after the other,
-/// into the same buffer: record `first_record + i` then starts at byte
-/// `i * bytes_per_record`. Bytes after the last record are there only to end on a
-/// sector.
-///
-/// There is one stretch, starting at `disk_offset`, unless the chunk is a single
-/// record larger than a cluster whose clusters are not contiguous: `tail` then
-/// holds the stretches after the first one.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// Records that follow one another both in the stream and on the volume, to be
+/// read in one go: record `first_record + i` starts at byte
+/// `i * bytes_per_record` of what is read at `disk_offset`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReadChunk {
     pub disk_offset: u64,
     pub first_record: u64,
     pub records: u32,
-    pub tail: Vec<Extent>,
 }
 
 impl ReadChunk {
-    pub fn extents(&self, geometry: &Geometry) -> impl Iterator<Item = Extent> {
-        let len = (u64::from(self.records) * u64::from(geometry.bytes_per_record))
-            .next_multiple_of(u64::from(geometry.bytes_per_sector));
-        let tail: u64 = self.tail.iter().map(|extent| extent.len).sum();
-        let first = Extent {
-            disk_offset: self.disk_offset,
-            len: len - tail,
-        };
-        std::iter::once(first).chain(self.tail.iter().copied())
+    /// How much to read: the records, and whatever it takes to end on a sector.
+    pub fn byte_len(&self, geometry: &Geometry) -> u64 {
+        (u64::from(self.records) * u64::from(geometry.bytes_per_record))
+            .next_multiple_of(u64::from(geometry.bytes_per_sector))
     }
+}
+
+/// A record larger than a cluster whose clusters are not contiguous. Reading the
+/// `parts` in order, one after the other into the same buffer, gives the record.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SplitRecord {
+    pub record: u64,
+    pub parts: Vec<Extent>,
+}
+
+/// The reads that cover every record in use, each exactly once.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct ReadPlan {
+    /// In disk order.
+    pub chunks: Vec<ReadChunk>,
+    /// Few, and in no particular disk order: to be read one by one after the
+    /// chunks.
+    pub split: Vec<SplitRecord>,
 }
 
 /// Reads record 0 and whatever it points to.
@@ -101,41 +110,63 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
     let record_len = u64::from(geometry.bytes_per_record);
 
     // Record 0 is found without knowing the runs: it starts the first of them.
+    // Both products fit: the geometry has been checked.
+    let start = geometry.mft_start_lcn * cluster;
     let len = record_len.next_multiple_of(u64::from(geometry.bytes_per_sector));
+    if len > geometry.total_clusters * cluster - start {
+        return Err(refused(
+            "record 0 of the file table would end past the volume",
+        ));
+    }
     let mut buf = vec![0; len as usize];
-    source.read_at(geometry.mft_start_lcn * cluster, &mut buf)?;
+    source.read_at(start, &mut buf)?;
     buf.truncate(record_len as usize);
     let base = parse_record(&mut buf, 0)
-        .map_err(|error| refused(format!("record 0 of the file table is invalid: {error:?}")))?
+        .map_err(|error| invalid(0, error))?
         .ok_or_else(|| refused("record 0 of the file table is not in use"))?;
 
     let mut data = Chain::new(geometry);
     let mut bitmap = Chain::new(geometry);
     data.add_all(runs_of(&buf, DATA, 0)?)?;
     bitmap.add_all(runs_of(&buf, BITMAP, 0)?)?;
-    let first = data.stream.runs.first().and_then(|run| run.lcn);
-    if first != Some(geometry.mft_start_lcn) {
+    let Some(&first) = data.stream.runs.first() else {
+        return Err(refused("record 0 of the file table describes no runs"));
+    };
+    if first.lcn != Some(geometry.mft_start_lcn) {
         return Err(refused("the file table starts away from where it should"));
     }
+    if data.stream.ends[0] < record_len {
+        return Err(refused("the first run does not hold the whole of record 0"));
+    }
 
-    let mut references = match base.attribute_list {
+    let list = match base.attribute_list {
         None => Vec::new(),
-        Some(AttributeList::Resident(references)) => references,
+        Some(AttributeList::Resident(_)) => resident_attribute_list(&buf)
+            .map_err(|error| invalid(0, error))?
+            .unwrap_or_default()
+            .to_vec(),
         Some(AttributeList::NonResident { runs, len }) => {
             read_attribute_list(source, geometry, runs, len)?
         }
     };
-    references.retain(|reference| reference & RECORD_NUMBER_MASK != 0);
+    let sequence = base.file_id >> 48;
     // The runs known so far cover a prefix of the stream, which each record read
     // can only extend: in ascending order, a record out of reach stays so.
-    references.sort_unstable_by_key(|reference| reference & RECORD_NUMBER_MASK);
-
-    for reference in references {
-        let number = reference & RECORD_NUMBER_MASK;
+    for (number, listed) in listed_records(&list)? {
+        if number == 0 {
+            if !same_sequence(listed.sequence, sequence) {
+                return Err(refused("record 0 is listed with another sequence number"));
+            }
+            continue;
+        }
+        if listed.parts.is_empty() {
+            continue;
+        }
+        let known = data.stream.len().min(geometry.mft_valid_len);
         let range = number
             .checked_mul(record_len)
             .and_then(|at| Some(at..at.checked_add(record_len)?))
-            .filter(|range| range.end <= data.stream.len())
+            .filter(|range| range.end <= known)
             .ok_or_else(|| {
                 refused(format!(
                     "record {number} of the file table lies beyond the runs that are known"
@@ -146,19 +177,35 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
         let extends = parse_record(&mut buf, number)
             .map_err(|error| invalid(number, error))?
             .is_some_and(|record| {
-                record
-                    .base_id
-                    .is_some_and(|base| base & RECORD_NUMBER_MASK == 0)
-                    // A sequence number of 0 stands for any.
-                    && (reference >> 48 == 0 || record.file_id == reference)
+                record.base_id.is_some_and(|base| {
+                    base & RECORD_NUMBER_MASK == 0 && same_sequence(base >> 48, sequence)
+                }) && same_sequence(listed.sequence, record.file_id >> 48)
             });
         if !extends {
             return Err(refused(format!(
                 "record {number} does not extend the file table"
             )));
         }
-        data.add_all(runs_of(&buf, DATA, number)?)?;
-        bitmap.add_all(runs_of(&buf, BITMAP, number)?)?;
+
+        // Only the parts the list names are taken, each once.
+        let mut data_parts = runs_of(&buf, DATA, number)?;
+        let mut bitmap_parts = runs_of(&buf, BITMAP, number)?;
+        for (kind, start_vcn) in listed.parts {
+            let (held, chain) = if kind == DATA {
+                (&mut data_parts, &mut data)
+            } else {
+                (&mut bitmap_parts, &mut bitmap)
+            };
+            let at = held
+                .iter()
+                .position(|extent| extent.start_vcn == start_vcn)
+                .ok_or_else(|| {
+                    refused(format!(
+                        "record {number} does not hold what the attribute list says"
+                    ))
+                })?;
+            chain.add(held.swap_remove(at))?;
+        }
     }
 
     data.finish()?;
@@ -188,11 +235,12 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
     })
 }
 
-/// The reads that cover every record in use, in disk order. Expects a layout and
-/// a geometry that [`load_layout`] accepts.
-pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> Vec<ReadChunk> {
+/// Plans the reads of every record in use. Expects a layout and a geometry that
+/// [`load_layout`] accepts. The work grows with the size of the bitmap and the
+/// number of runs, not with their product.
+pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> ReadPlan {
     if geometry.check_sizes().is_err() {
-        return Vec::new();
+        return ReadPlan::default();
     }
     let cluster = u64::from(geometry.bytes_per_cluster);
     let record_len = u64::from(geometry.bytes_per_record);
@@ -212,7 +260,8 @@ pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> Vec<ReadChunk> {
         }
     }
 
-    let mut plan = Vec::new();
+    let mut chunks = Vec::new();
+    let mut split_records = Vec::new();
     let mut last_split = None;
     let mut start = 0;
     for (run, &end) in stream.runs.iter().zip(&stream.ends) {
@@ -222,7 +271,6 @@ pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> Vec<ReadChunk> {
             first_record: from * per_unit,
             // At most 4 MiB of records.
             records: (records.min(to * per_unit) - from * per_unit) as u32,
-            tail: Vec::new(),
         };
         // The units that lie entirely in this run.
         let last = units.min(end / unit);
@@ -233,36 +281,41 @@ pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> Vec<ReadChunk> {
             if used >= limit {
                 break;
             }
-            let from = used / per_unit;
-            let cap = limit.min((from + max_units) * per_unit);
-            let to = stretch_end(&layout.in_use, used, cap, per_unit, max_gap).div_ceil(per_unit);
-            plan.push(chunk((from, to)));
+            // Which gaps to read through is settled first, and only then the
+            // stretch is cut to size.
+            let to = stretch_end(&layout.in_use, used, limit, per_unit, max_gap);
+            let to = to.div_ceil(per_unit);
+            for from in (used / per_unit..to).step_by(max_units as usize) {
+                chunks.push(chunk((from, to.min(from + max_units))));
+            }
             position = to;
         }
 
-        // A record larger than a cluster can go on in another run.
+        // A record larger than a cluster can go on in another run. Each is
+        // looked at once, however many runs it spans.
         let split = end / unit;
         if end % unit != 0
             && split < units
             && last_split != Some(split)
             && (split + 1) * unit <= stream.len()
-            && next_in_use(&layout.in_use, split * per_unit, records) < (split + 1) * per_unit
         {
             last_split = Some(split);
-            let mut extents = stream.extents(split * unit..(split + 1) * unit);
-            if let Some(first) = extents.next() {
-                plan.push(ReadChunk {
-                    disk_offset: first.disk_offset,
-                    first_record: split,
-                    records: 1,
-                    tail: extents.collect(),
+            let first = split * per_unit;
+            let limit = records.min(first + per_unit);
+            if next_in_use(&layout.in_use, first, limit) < limit {
+                split_records.push(SplitRecord {
+                    record: first,
+                    parts: stream.extents(split * unit..(split + 1) * unit).collect(),
                 });
             }
         }
         start = end;
     }
-    plan.sort_unstable_by_key(|chunk| chunk.disk_offset);
-    plan
+    chunks.sort_unstable_by_key(|chunk| chunk.disk_offset);
+    ReadPlan {
+        chunks,
+        split: split_records,
+    }
 }
 
 /// The bits of the 64 records around `record` that are in `record..limit`. A
@@ -391,11 +444,18 @@ impl Stream {
         // Runs are whole clusters, so whole sectors: rounding stays inside them.
         let from = range.start - range.start % sector;
         let to = range.end.next_multiple_of(sector);
-        let mut buf = vec![0; (to - from) as usize];
+        let size = (to - from) as usize;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size)
+            .map_err(|_| refused("not enough memory to read the file table"))?;
+        buf.resize(size, 0);
         let mut filled = 0;
         for extent in self.extents(from..to) {
             let end = filled + extent.len as usize;
-            source.read_at(extent.disk_offset, &mut buf[filled..end])?;
+            let pieces = buf[filled..end].chunks_mut(MAX_CHUNK_LEN as usize);
+            for (piece, at) in pieces.zip((extent.disk_offset..).step_by(MAX_CHUNK_LEN as usize)) {
+                source.read_at(at, piece)?;
+            }
             filled = end;
         }
         buf.drain(..(range.start - from) as usize);
@@ -497,7 +557,7 @@ fn read_attribute_list(
     geometry: &Geometry,
     runs: Vec<Run>,
     len: u64,
-) -> Result<Vec<u64>, ScanError> {
+) -> Result<Vec<u8>, ScanError> {
     if len > MAX_LIST_LEN {
         return Err(refused("the attribute list of the file table is too long"));
     }
@@ -510,11 +570,54 @@ fn read_attribute_list(
     }
     let mut bytes = list.stream.read(source, geometry, 0..len)?;
     bytes.truncate(len as usize);
-    list_references(&bytes).map_err(|error| {
+    Ok(bytes)
+}
+
+/// What the attribute list says about one record.
+struct Listed {
+    /// 0 stands for any.
+    sequence: u64,
+    /// Attribute type and first cluster of each part of `$MFT` the record holds.
+    parts: Vec<(u32, u64)>,
+}
+
+/// The records of an attribute list by their number, each once however often and
+/// however it is referred to.
+fn listed_records(list: &[u8]) -> Result<BTreeMap<u64, Listed>, ScanError> {
+    let entries = list_entries(list).map_err(|error| {
         refused(format!(
             "invalid attribute list in the file table: {error:?}"
         ))
-    })
+    })?;
+    let mut records = BTreeMap::new();
+    for ListEntry {
+        kind,
+        name,
+        start_vcn,
+        reference,
+    } in entries
+    {
+        let number = reference & RECORD_NUMBER_MASK;
+        let sequence = reference >> 48;
+        let listed = records.entry(number).or_insert(Listed {
+            sequence,
+            parts: Vec::new(),
+        });
+        if !same_sequence(listed.sequence, sequence) {
+            return Err(refused(format!(
+                "record {number} is listed with two sequence numbers"
+            )));
+        }
+        listed.sequence = listed.sequence.max(sequence);
+        if name.is_empty() && (kind == DATA || kind == BITMAP) {
+            listed.parts.push((kind, start_vcn));
+        }
+    }
+    Ok(records)
+}
+
+fn same_sequence(one: u64, other: u64) -> bool {
+    one == 0 || other == 0 || one == other
 }
 
 fn runs_of(buf: &[u8], kind: u32, number: u64) -> Result<Vec<AttributeExtent>, ScanError> {
@@ -542,13 +645,16 @@ impl Geometry {
             && cluster.is_power_of_two()
             && (sector..=2 * 1024 * 1024).contains(&cluster)
             && record.is_power_of_two()
-            // NTFS records are 1 or 4 KiB; the planning relies on the upper bound.
+            // The most this program reads: the planning relies on the bound.
             && (512..=4096).contains(&record);
-        if valid {
-            Ok(())
-        } else {
-            Err(refused("unexpected sector, cluster or record size"))
+        if !valid {
+            return Err(refused("unsupported sector, cluster or record size"));
         }
+        // The tree numbers its entries with 32 bits.
+        if self.mft_valid_len / u64::from(record) > u64::from(u32::MAX) {
+            return Err(refused("the file table has too many records"));
+        }
+        Ok(())
     }
 
     fn check(&self) -> Result<(), ScanError> {

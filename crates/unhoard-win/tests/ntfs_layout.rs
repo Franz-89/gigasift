@@ -12,7 +12,7 @@ use std::time::Instant;
 use record_builder::*;
 use unhoard_core::scan::ScanError;
 use unhoard_win::ntfs::layout::{
-    BlockSource, Extent, Geometry, MftLayout, ReadChunk, load_layout, plan_reads,
+    BlockSource, Extent, Geometry, MftLayout, ReadChunk, SplitRecord, load_layout, plan_reads,
 };
 use unhoard_win::ntfs::record::{Run, attribute_runs, parse_record};
 
@@ -156,8 +156,14 @@ fn chunk(disk_offset: u64, first_record: u64, records: u32) -> ReadChunk {
         disk_offset,
         first_record,
         records,
-        tail: Vec::new(),
     }
+}
+
+/// The plan of a layout that has no record split across runs.
+fn chunks(layout: &MftLayout, geometry: &Geometry) -> Vec<ReadChunk> {
+    let plan = plan_reads(layout, geometry);
+    assert_eq!(plan.split, []);
+    plan.chunks
 }
 
 fn bitmap(records: u64, used: impl Fn(u64) -> bool) -> Vec<u8> {
@@ -175,7 +181,7 @@ fn contiguous_mft() {
     assert_eq!(layout.runs, [run(4, 16)]);
     assert_eq!(layout.in_use, [0xFF; 8]);
     assert_eq!(
-        plan_reads(&layout, &volume.geometry),
+        chunks(&layout, &volume.geometry),
         [chunk(4 * CLUSTER, 0, 64)]
     );
 }
@@ -187,7 +193,7 @@ fn fragmented_mft_in_disk_order() {
     let layout = volume.load().unwrap();
     assert_eq!(layout.runs, data);
     assert_eq!(
-        plan_reads(&layout, &volume.geometry),
+        chunks(&layout, &volume.geometry),
         [
             chunk(100 * CLUSTER, 8, 12),
             chunk(300 * CLUSTER, 20, 4),
@@ -203,7 +209,7 @@ fn adjacent_runs_are_read_together() {
         in_use: vec![0xFF; 2],
     };
     let geometry = geometry(CLUSTER, RECORD, 512, 16, TOTAL);
-    assert_eq!(plan_reads(&layout, &geometry), [chunk(10 * CLUSTER, 0, 16)]);
+    assert_eq!(chunks(&layout, &geometry), [chunk(10 * CLUSTER, 0, 16)]);
 }
 
 /// One entry of an attribute list, for an unnamed attribute.
@@ -478,10 +484,7 @@ fn records_without_a_bitmap_bit_are_in_use() {
         in_use: vec![0x01],
     };
     // Records 1 to 7 are free, but too few to skip; 8 onwards have no bit.
-    assert_eq!(
-        plan_reads(&layout, &geometry),
-        [chunk(10 * CLUSTER, 0, 400)]
-    );
+    assert_eq!(chunks(&layout, &geometry), [chunk(10 * CLUSTER, 0, 400)]);
 }
 
 #[test]
@@ -491,15 +494,9 @@ fn nothing_past_the_valid_length_is_read() {
         runs: vec![run(10, 8)],
         in_use: vec![0xFF; 16],
     };
-    let plan = plan_reads(&layout, &geometry);
+    let plan = chunks(&layout, &geometry);
     assert_eq!(plan, [chunk(10 * CLUSTER, 0, 6)]);
-    assert_eq!(
-        plan[0].extents(&geometry).collect::<Vec<_>>(),
-        [Extent {
-            disk_offset: 10 * CLUSTER,
-            len: 6 * RECORD
-        }]
-    );
+    assert_eq!(plan[0].byte_len(&geometry), 6 * RECORD);
 }
 
 #[test]
@@ -511,7 +508,7 @@ fn gap_over_256_kib_is_skipped() {
         in_use: bitmap(512, |record| record == 3 || record == 261),
     };
     assert_eq!(
-        plan_reads(&layout, &geometry),
+        chunks(&layout, &geometry),
         [
             chunk(10 * CLUSTER + 3 * RECORD, 3, 1),
             chunk(10 * CLUSTER + 261 * RECORD, 261, 1),
@@ -528,7 +525,7 @@ fn small_gap_is_read_through() {
         in_use: bitmap(512, |record| record == 3 || record == 260),
     };
     assert_eq!(
-        plan_reads(&layout, &geometry),
+        chunks(&layout, &geometry),
         [chunk(10 * CLUSTER + 3 * RECORD, 3, 258)]
     );
 }
@@ -541,7 +538,7 @@ fn chunks_are_at_most_4_mib() {
         in_use: vec![0xFF; 1250],
     };
     assert_eq!(
-        plan_reads(&layout, &geometry),
+        chunks(&layout, &geometry),
         [
             chunk(0, 0, 4096),
             chunk(4 * MIB, 4096, 4096),
@@ -557,15 +554,10 @@ fn records_smaller_than_the_sector_are_read_by_whole_sectors() {
         runs: vec![run(10, 33)],
         in_use: bitmap(130, |record| record == 6 || record == 129),
     };
-    let plan = plan_reads(&layout, &geometry);
+    let plan = chunks(&layout, &geometry);
     assert_eq!(plan, [chunk(10 * CLUSTER + 4 * RECORD, 4, 126)]);
-    assert_eq!(
-        plan[0].extents(&geometry).collect::<Vec<_>>(),
-        [Extent {
-            disk_offset: 11 * CLUSTER,
-            len: 128 * RECORD
-        }]
-    );
+    // Two records past the last valid one, to end on a sector.
+    assert_eq!(plan[0].byte_len(&geometry), 128 * RECORD);
 }
 
 #[test]
@@ -576,35 +568,18 @@ fn record_larger_than_cluster_split_across_runs() {
         in_use: vec![0x0F],
     };
     let plan = plan_reads(&layout, &geometry);
-    let split = ReadChunk {
-        disk_offset: 108 * 512,
-        first_record: 1,
-        records: 1,
-        tail: vec![
-            Extent {
-                disk_offset: 40 * 512,
-                len: 1024,
-            },
-            Extent {
-                disk_offset: 20 * 512,
-                len: 1536,
-            },
-        ],
-    };
+    assert_eq!(plan.chunks, [chunk(23 * 512, 2, 2), chunk(100 * 512, 0, 1)]);
+    let part = |disk_offset, len| Extent { disk_offset, len };
     assert_eq!(
-        plan,
-        [chunk(23 * 512, 2, 2), chunk(100 * 512, 0, 1), split.clone()]
-    );
-    assert_eq!(
-        split.extents(&geometry).collect::<Vec<_>>(),
-        [
-            Extent {
-                disk_offset: 108 * 512,
-                len: 1536
-            },
-            split.tail[0],
-            split.tail[1],
-        ]
+        plan.split,
+        [SplitRecord {
+            record: 1,
+            parts: vec![
+                part(108 * 512, 1536),
+                part(40 * 512, 1024),
+                part(20 * 512, 1536),
+            ],
+        }]
     );
 }
 
@@ -632,6 +607,254 @@ fn extension_record_split_across_runs_is_read() {
     };
     let layout = load_layout(&disk, &geometry).unwrap();
     assert_eq!(layout.in_use, [0x05]);
+}
+
+#[test]
+fn short_gap_at_the_size_limit_is_read_through() {
+    let geometry = geometry(CLUSTER, RECORD, 512, 8192, TOTAL);
+    // Records 4095 and 4096 are free, around the first 4 MiB.
+    let layout = MftLayout {
+        runs: vec![run(10, 2048)],
+        in_use: bitmap(8192, |record| record < 4095 || record == 4097),
+    };
+    assert_eq!(
+        chunks(&layout, &geometry),
+        [
+            chunk(10 * CLUSTER, 0, 4096),
+            chunk(10 * CLUSTER + 4 * MIB, 4096, 2),
+        ]
+    );
+}
+
+#[test]
+fn logical_sectors_of_512_bytes_and_clusters_as_small() {
+    // As on a disk with 4 KiB physical sectors, which alignment ignores.
+    let geometry = geometry(512, RECORD, 512, 16, TOTAL);
+    let layout = MftLayout {
+        runs: vec![run(3, 6), run(21, 26)],
+        in_use: vec![0xFF; 2],
+    };
+    assert_eq!(
+        chunks(&layout, &geometry),
+        [chunk(3 * 512, 0, 3), chunk(21 * 512, 3, 13)]
+    );
+}
+
+#[test]
+fn planning_time_does_not_depend_on_how_split_the_table_is() {
+    // Ten million records of 4 KiB on clusters of 512 bytes, one split about
+    // every hundred, and nothing in use: searching the rest of the bitmap at
+    // each split would take billions of steps.
+    let records = 10_000_000;
+    let geometry = geometry(512, 4096, 512, records, 1 << 28);
+    let layout = MftLayout {
+        runs: (0..records * 8 / 801 + 1)
+            .map(|i| run(i * 900, 801))
+            .collect(),
+        in_use: vec![0; records as usize / 8],
+    };
+    let start = Instant::now();
+    let plan = plan_reads(&layout, &geometry);
+    let time = start.elapsed();
+    assert!(plan.chunks.is_empty() && plan.split.is_empty());
+    assert!(time.as_secs() < 2, "{time:?}");
+}
+
+/// Reads of a disk given only by its non-zero parts.
+struct Sparse {
+    parts: Vec<(u64, Vec<u8>)>,
+    longest: Mutex<usize>,
+}
+
+impl BlockSource for Sparse {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut longest = self.longest.lock().unwrap();
+        *longest = longest.max(buf.len());
+        buf.fill(0);
+        for (at, bytes) in &self.parts {
+            if (*at..at + bytes.len() as u64).contains(&offset) {
+                let bytes = &bytes[(offset - at) as usize..];
+                let len = bytes.len().min(buf.len());
+                buf[..len].copy_from_slice(&bytes[..len]);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn large_bitmap_is_read_in_bounded_pieces() {
+    let records = 40_000_000;
+    let geometry = geometry(CLUSTER, RECORD, 512, records, 1 << 26);
+    let data = [run(0, records / 4)];
+    let record = RecordBuilder::new()
+        .non_resident(DATA, "", extent(0, &data, records * RECORD))
+        .non_resident(BITMAP, "", extent(0, &[run(20_000_000, 2000)], records / 8))
+        .build();
+    let disk = Sparse {
+        parts: vec![(0, record)],
+        longest: Mutex::new(0),
+    };
+    let layout = load_layout(&disk, &geometry).unwrap();
+    assert_eq!(layout.in_use.len() as u64, records / 8);
+    assert_eq!(*disk.longest.lock().unwrap(), 4 * MIB as usize);
+}
+
+#[test]
+fn more_records_than_the_tree_can_hold_are_refused() {
+    let volume = simple_volume(&[run(4, 4)], 16, &[0xFF; 2]);
+    let mut geometry = volume.geometry;
+    geometry.total_clusters = 1 << 34;
+    geometry.mft_valid_len = (1 << 32) * RECORD;
+    let result = load_layout(&volume.disk, &geometry);
+    assert!(matches!(result, Err(ScanError::Unsupported(_))));
+    assert!(volume.disk.reads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn record_zero_is_not_read_past_the_end_of_the_volume() {
+    let mut volume = Volume::new(4, 16);
+    volume.geometry = geometry(512, 4096, 512, 16, 2048);
+    volume.geometry.mft_start_lcn = 2047;
+    assert!(refused(&volume).contains("volume"));
+    assert!(volume.disk.reads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn first_run_shorter_than_record_zero_is_an_error() {
+    let data = [run(8, 4), run(100, 28)];
+    let mut geometry = geometry(512, 4096, 512, 4, 2048);
+    geometry.mft_start_lcn = 8;
+    let record = RecordBuilder::with_size(4096)
+        .non_resident(DATA, "", extent(0, &data, 4 * 4096))
+        .non_resident(BITMAP, "", extent(0, &[run(300, 1)], 1))
+        .build();
+    let mut bytes = vec![0; 2048 * 512];
+    bytes[8 * 512..16 * 512].copy_from_slice(&record);
+    let disk = Disk {
+        bytes,
+        sector: 512,
+        reads: Mutex::new(Vec::new()),
+    };
+    match load_layout(&disk, &geometry) {
+        Err(ScanError::Unsupported(what)) => assert!(what.contains("first run"), "{what}"),
+        other => panic!("{:?}", other.map(|layout| layout.runs)),
+    }
+}
+
+#[test]
+fn extension_record_past_the_valid_length_is_not_read() {
+    // The runs hold 32 records, but only 16 have been written.
+    let data = [run(4, 8)];
+    let mut volume = Volume::new(4, 16);
+    volume.record(
+        &data,
+        0,
+        mft_record(&data, 2).resident(ATTRIBUTE_LIST, "", &list_entry(DATA, 8, 20)),
+    );
+    assert!(refused(&volume).contains("record 20"));
+    assert_eq!(volume.disk.reads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn only_what_the_attribute_list_names_is_taken_from_a_record() {
+    let cases = [
+        ("another type", list_entry(BITMAP, 4, 3).to_vec()),
+        ("another cluster", list_entry(DATA, 5, 3).to_vec()),
+        ("a named stream", {
+            let mut entry = list_entry(DATA, 4, 3);
+            entry[6] = 1;
+            put16(&mut entry, 0x1A, u16::from(b'x'));
+            entry.to_vec()
+        }),
+        (
+            "nothing of the table",
+            list_entry(STANDARD_INFORMATION, 0, 3).to_vec(),
+        ),
+    ];
+    for (what, entry) in cases {
+        let data = [run(4, 4), run(60, 4)];
+        let mut volume = Volume::new(4, 32);
+        volume.record(
+            &data,
+            0,
+            RecordBuilder::new()
+                .resident(ATTRIBUTE_LIST, "", &entry)
+                .non_resident(DATA, "", extent(0, &data[..1], 8 * CLUSTER))
+                .non_resident(BITMAP, "", extent(0, &[run(1000, 1)], 4)),
+        );
+        volume.record(
+            &data,
+            3,
+            RecordBuilder::new().base(reference(0, 1)).non_resident(
+                DATA,
+                "",
+                extent(4, &data[1..], 0),
+            ),
+        );
+        let result = volume.load();
+        assert!(
+            matches!(result, Err(ScanError::Unsupported(_))),
+            "{what}: {:?}",
+            result.map(|layout| layout.runs)
+        );
+    }
+}
+
+#[test]
+fn extension_record_of_an_earlier_table_is_an_error() {
+    let data = [run(4, 4), run(60, 4)];
+    let mut volume = Volume::new(4, 32);
+    volume.record(
+        &data,
+        0,
+        mft_record(&data[..1], 4).resident(ATTRIBUTE_LIST, "", &list_entry(DATA, 4, 3)),
+    );
+    // Its base has the number of record 0, but not its sequence number.
+    volume.record(
+        &data,
+        3,
+        RecordBuilder::new()
+            .base(reference(0, 2))
+            .non_resident(DATA, "", extent(4, &data[1..], 0)),
+    );
+    assert!(refused(&volume).contains("record 3"));
+}
+
+#[test]
+fn a_record_listed_twice_is_read_once() {
+    let data = [run(4, 4), run(60, 4)];
+    for (second, contradiction) in [(0, false), (1, false), (2, true)] {
+        let mut volume = Volume::new(4, 32);
+        let mut bitmap_entry = list_entry(BITMAP, 0, 3);
+        put64(&mut bitmap_entry, 0x10, reference(3, second));
+        let entries = [list_entry(DATA, 4, 3), bitmap_entry].concat();
+        volume.record(
+            &data,
+            0,
+            RecordBuilder::new()
+                .resident(ATTRIBUTE_LIST, "", &entries)
+                .non_resident(DATA, "", extent(0, &data[..1], 8 * CLUSTER)),
+        );
+        volume.record(
+            &data,
+            3,
+            RecordBuilder::new()
+                .base(reference(0, 1))
+                .non_resident(DATA, "", extent(4, &data[1..], 0))
+                .non_resident(BITMAP, "", extent(0, &[run(1000, 1)], 4)),
+        );
+        if contradiction {
+            assert!(refused(&volume).contains("record 3"));
+            continue;
+        }
+        assert_eq!(volume.load().unwrap().runs, data);
+        let reads = volume.disk.reads.lock().unwrap();
+        let of_record_3 = reads
+            .iter()
+            .filter(|&&(at, _)| at == 4 * CLUSTER + 3 * RECORD);
+        assert_eq!(of_record_3.count(), 1);
+    }
 }
 
 /// A xorshift generator: the same layouts on every run.
@@ -714,35 +937,27 @@ fn every_in_use_record_is_covered_exactly_once() {
 
         let mut covered = vec![0u32; records as usize];
         let mut read_up_to = 0;
-        for chunk in &plan {
+        for chunk in &plan.chunks {
             assert!(chunk.records > 0, "case {case}");
-            let extents: Vec<Extent> = chunk.extents(&geometry).collect();
-            let total: u64 = extents.iter().map(|e| e.len).sum();
-            assert!(total <= 4 * MIB, "case {case}");
-            for extent in &extents {
-                assert!(extent.len > 0, "case {case}");
-                assert_eq!(extent.disk_offset % sector, 0, "case {case}");
-                assert_eq!(extent.len % sector, 0, "case {case}");
-            }
+            let len = chunk.byte_len(&geometry);
+            assert!(len <= 4 * MIB, "case {case}");
+            assert_eq!(chunk.disk_offset % sector, 0, "case {case}");
+            assert_eq!(len % sector, 0, "case {case}");
             // In disk order, and nothing is read twice.
-            assert!(extents[0].disk_offset >= read_up_to, "case {case}");
-            read_up_to = extents[0].disk_offset + extents[0].len;
-            split += u32::from(extents.len() > 1);
+            assert!(chunk.disk_offset >= read_up_to, "case {case}");
+            read_up_to = chunk.disk_offset + len;
 
             // The bytes read are those of the records, in order.
-            let mut stream = chunk.first_record * record;
+            let stream = chunk.first_record * record;
             assert!(chunk.first_record + u64::from(chunk.records) <= records);
-            assert!(total >= u64::from(chunk.records) * record, "case {case}");
-            assert!(total < u64::from(chunk.records) * record + sector);
-            for extent in &extents {
-                for offset in (0..extent.len).step_by(512) {
-                    assert_eq!(
-                        extent.disk_offset + offset,
-                        disk_of(&runs, cluster, stream),
-                        "case {case}"
-                    );
-                    stream += 512;
-                }
+            assert!(len >= u64::from(chunk.records) * record, "case {case}");
+            assert!(len < u64::from(chunk.records) * record + sector);
+            for offset in (0..len).step_by(512) {
+                assert_eq!(
+                    chunk.disk_offset + offset,
+                    disk_of(&runs, cluster, stream + offset),
+                    "case {case}"
+                );
             }
 
             let mut free = 0;
@@ -761,26 +976,45 @@ fn every_in_use_record_is_covered_exactly_once() {
             }
             assert!(needed, "case {case}: chunk with nothing in use");
         }
-        // The list is as short as it can be: two reads of one stretch of the disk
-        // are apart because of the gap or of the size limit.
+        for part in &plan.split {
+            split += 1;
+            assert!(in_use(part.record), "case {case}");
+            covered[part.record as usize] += 1;
+            let mut stream = part.record * record;
+            for extent in &part.parts {
+                assert!(extent.len > 0, "case {case}");
+                assert_eq!(extent.disk_offset % sector, 0, "case {case}");
+                assert_eq!(extent.len % sector, 0, "case {case}");
+                for offset in (0..extent.len).step_by(512) {
+                    let at = disk_of(&runs, cluster, stream);
+                    assert_eq!(extent.disk_offset + offset, at, "case {case}");
+                    stream += 512;
+                }
+            }
+            assert_eq!(stream, (part.record + 1) * record, "case {case}");
+            assert!(part.parts.len() > 1, "case {case}");
+        }
+
+        // A short free stretch is never skipped: two reads of one stretch of
+        // the disk are apart because of the gap, or the first one is full.
         let unit = record.max(sector);
-        for pair in plan.windows(2) {
+        let per_unit = unit / record;
+        for pair in plan.chunks.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
             let apart = (b.first_record.wrapping_sub(a.first_record)).wrapping_mul(record);
-            let contiguous = a.tail.is_empty()
-                && b.tail.is_empty()
-                && b.first_record > a.first_record
+            let contiguous = b.first_record > a.first_record
                 && (0..=apart).step_by(512).all(|at| {
                     disk_of(&runs, cluster, a.first_record * record + at) == a.disk_offset + at
                 });
-            if !contiguous {
+            if !contiguous || a.byte_len(&geometry) == 4 * MIB {
                 continue;
             }
-            let end = (a.first_record + u64::from(a.records)).div_ceil(unit / record);
-            let next = b.first_record / (unit / record);
+            let last = (a.first_record..a.first_record + u64::from(a.records))
+                .rfind(|&i| in_use(i))
+                .unwrap();
+            let next = (b.first_record..records).find(|&i| in_use(i)).unwrap();
             assert!(
-                (next - end) * unit > 256 * KIB
-                    || (next + 1 - a.first_record * record / unit) * unit > 4 * MIB,
+                (next / per_unit - last / per_unit - 1) * unit > 256 * KIB,
                 "case {case}: {a:?} and {b:?} could be one read"
             );
         }
@@ -844,6 +1078,10 @@ fn time_to_plan_five_million_records() {
         };
         let start = Instant::now();
         let plan = plan_reads(&layout, &geometry);
-        println!("{name}: {:?}, {} chunks", start.elapsed(), plan.len());
+        println!(
+            "{name}: {:?}, {} chunks",
+            start.elapsed(),
+            plan.chunks.len()
+        );
     }
 }
