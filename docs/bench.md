@@ -24,7 +24,12 @@ For numbers worth keeping, close other programs and do not use the PC while it r
   also after an error or Ctrl+C.
 - The 10,000 small files are made in the same folder if the temporary folder is on the measured
   volume, otherwise in a new folder at the root of that volume, and removed too.
+- If the temporary folder is on a volume without access lists (FAT32, exFAT) or on a server,
+  the saved scans too go in the folder at the root of the measured volume.
 - A run that is killed leaves its `unhoard-bench-*` folder behind; the next run removes it.
+  The saved scans in it are readable only by the user who ran the benchmark, SYSTEM and the
+  administrators: the folders and files that hold them get their own access list, which
+  inherits nothing.
 
 ## Rounds
 

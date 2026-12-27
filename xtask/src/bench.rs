@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use unhoard_win::volume::{Volume, is_elevated, volume_of};
+use unhoard_win::volume::{DriveKind, Volume, is_elevated, volume_of};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::core::BOOL;
 
@@ -104,13 +104,32 @@ fn measure(volume: &Volume, rounds: usize) -> Result<String, String> {
         eprintln!("removed {left} folders left by earlier runs");
     }
 
-    let failed = |error: io::Error| format!("cannot make the folders of the benchmark: {error}");
-    let mut scratch = Scratch::create(&temporary).map_err(failed)?;
-    // The files have to be on the measured volume; the saved scans need not.
-    let on_volume = volume_of(&temporary).is_ok_and(|found| found.root == volume.root);
-    let mut elsewhere = match on_volume {
-        true => None,
-        false => Some(Scratch::create(&root).map_err(failed)?),
+    let drive = volume.root.trim_end_matches('\\');
+    let found = volume_of(&real_path(&temporary)).ok();
+    let places = places(found.as_ref(), volume);
+    match places {
+        Places::Temporary => {}
+        Places::Apart => eprintln!(
+            "the temporary folder is on another drive: the files are made at the root of {drive}"
+        ),
+        Places::Measured => eprintln!(
+            "the temporary folder cannot keep the saved scans private: they and the files are \
+             made at the root of {drive}"
+        ),
+    }
+    let create = |parent: &Path| {
+        Scratch::create(parent).map_err(|error| {
+            let at = parent.display();
+            format!("cannot make the folder of the benchmark in {at}: {error}")
+        })
+    };
+    let mut scratch = create(match places {
+        Places::Measured => &root,
+        Places::Temporary | Places::Apart => &temporary,
+    })?;
+    let mut elsewhere = match places {
+        Places::Apart => Some(create(&root)?),
+        Places::Temporary | Places::Measured => None,
     };
 
     let measured = measure_rounds(
@@ -137,6 +156,40 @@ fn measure(volume: &Volume, rounds: usize) -> Result<String, String> {
     Ok(out)
 }
 
+/// Where a run makes its folders.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Places {
+    /// Everything in the temporary folder.
+    Temporary,
+    /// The saved scans in the temporary folder, the files on the measured volume.
+    Apart,
+    /// Everything on the measured volume.
+    Measured,
+}
+
+/// `temporary` is the volume of the temporary folder, if it could be found out.
+fn places(temporary: Option<&Volume>, measured: &Volume) -> Places {
+    // The saved scans hold the name of every file: without access lists, or on a server,
+    // others could read them.
+    let private = temporary.filter(|found| {
+        matches!(found.file_system.as_str(), "NTFS" | "ReFS") && found.kind != DriveKind::Network
+    });
+    match private {
+        Some(found) if same_root(found, measured) => Places::Temporary,
+        Some(_) => Places::Apart,
+        None => Places::Measured,
+    }
+}
+
+fn same_root(one: &Volume, other: &Volume) -> bool {
+    one.root.eq_ignore_ascii_case(&other.root)
+}
+
+/// Where `path` really leads, past junctions and links.
+fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn measure_rounds(
     unhoard: &Path,
     volume: &Volume,
@@ -146,6 +199,11 @@ fn measure_rounds(
 ) -> Result<Vec<Round>, String> {
     let failed = |error: io::Error| format!("cannot work on the files of the benchmark: {error}");
     let files = scratch.make_dir("files").map_err(failed)?;
+    // Only changes on the measured volume are in its journal.
+    if !volume_of(&real_path(&files)).is_ok_and(|found| same_root(&found, volume)) {
+        let root = &volume.root;
+        return Err(format!("the files of the benchmark would not be on {root}"));
+    }
     let drive = volume.root.trim_end_matches('\\');
 
     let read = || -> Result<(f64, u64, u64), String> {
@@ -388,6 +446,59 @@ mod tests {
 
         assert_eq!(run.save_seconds, Some(1.5));
         assert_eq!((run.load_seconds, run.refresh_seconds), (None, None));
+    }
+
+    fn volume(root: &str, file_system: &str, kind: DriveKind) -> Volume {
+        Volume {
+            root: root.to_string(),
+            label: String::new(),
+            file_system: file_system.to_string(),
+            volume_id: 1,
+            total: 0,
+            free: 0,
+            kind,
+            rotational: None,
+        }
+    }
+
+    #[test]
+    fn the_files_go_on_the_measured_volume_and_the_scans_where_they_can_be_private() {
+        let measured = volume("C:\\", "NTFS", DriveKind::Fixed);
+        for (temporary, expected) in [
+            (Some(("c:\\", "NTFS", DriveKind::Fixed)), Places::Temporary),
+            (Some(("D:\\", "NTFS", DriveKind::Fixed)), Places::Apart),
+            (Some(("D:\\", "ReFS", DriveKind::Removable)), Places::Apart),
+            // No access lists, or not to be had from this computer.
+            (Some(("G:\\", "FAT32", DriveKind::Fixed)), Places::Measured),
+            (
+                Some(("E:\\", "exFAT", DriveKind::Removable)),
+                Places::Measured,
+            ),
+            (Some(("Z:\\", "NTFS", DriveKind::Network)), Places::Measured),
+            (None, Places::Measured),
+        ] {
+            let found = temporary.map(|(root, system, kind)| volume(root, system, kind));
+            assert_eq!(places(found.as_ref(), &measured), expected, "{temporary:?}");
+        }
+    }
+
+    #[test]
+    fn a_junction_is_on_the_volume_it_leads_to() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let target = folder.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let link = folder.path().join("link");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &target])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        assert_eq!(real_path(&link), fs::canonicalize(&target).unwrap());
+        // One that is not there is taken as written.
+        let missing = folder.path().join("missing");
+        assert_eq!(real_path(&missing), missing);
     }
 
     #[test]
