@@ -4,6 +4,7 @@
 
 mod apply;
 
+use std::convert::Infallible;
 use std::iter;
 
 use crate::record::{Flags, Record};
@@ -173,10 +174,21 @@ impl TreeBuilder {
     /// its sizes: the first link if a single record holds them all, or else the
     /// name with the smallest path, so that the order of arrival does not count.
     /// A directory that comes twice keeps its first.
-    pub fn finish(mut self) -> Tree {
+    pub fn finish(self) -> Tree {
+        let Ok(tree) = self.try_finish(|| Ok::<_, Infallible>(()));
+        tree
+    }
+
+    /// Like [`finish`](Self::finish), which can take seconds for millions of
+    /// entries, but asks `go_on` between the steps and stops at its error.
+    pub fn try_finish<E>(mut self, go_on: impl Fn() -> Result<(), E>) -> Result<Tree, E> {
+        go_on()?;
         let by_file_id = self.index_by_file_id();
+        go_on()?;
         let orphaned = self.resolve_parents(&by_file_id);
+        go_on()?;
         let orphaned_cycles = self.cycle_members();
+        go_on()?;
 
         let mut tree = Tree {
             nodes: self.nodes,
@@ -200,13 +212,15 @@ impl TreeBuilder {
         }
         // Once every node has the parent it will keep, as paths decide.
         tree.mark_extra_names(&self.further_links);
+        go_on()?;
         tree.link_children();
         // Before the sums, while every node still holds its own values.
         tree.keep_directory_values();
+        go_on()?;
         tree.sum_totals();
         tree.nodes.shrink_to_fit();
         tree.names.shrink_to_fit();
-        tree
+        Ok(tree)
     }
 
     fn push(&mut self, mut node: Node, name: &[u8], parent_id: u64) {

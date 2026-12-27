@@ -4,6 +4,8 @@
 //! value that cannot be right refuses the whole record. Offsets are those of the
 //! on-disk structures; all numbers are little endian.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use unhoard_core::change::OwnedLink;
 use unhoard_core::record::Flags;
 
@@ -245,6 +247,64 @@ pub fn attribute_runs(
         });
     }
     Ok(extents)
+}
+
+/// The part of an attribute that one record holds, to tell whether the records of
+/// a file belong together. A resident attribute is a whole one without clusters.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct StreamPart {
+    /// Stands for the type and the name of the attribute.
+    pub stream: u64,
+    /// The clusters of the attribute, from the first to the one after the last.
+    pub start: u64,
+    pub end: u64,
+    /// Bytes of the whole attribute with its holes, if this part starts it and
+    /// they are worth believing.
+    pub allocated: Option<u64>,
+}
+
+/// The attributes in record `number`, which [`parse_record`] has accepted. Names
+/// of the file are left out, as it can have several.
+pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<Vec<StreamPart>, RecordError> {
+    let used = u32_at(buf, 0x18)? as usize;
+    let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
+    let mut at = usize::from(u16_at(used, 0x14)?);
+    let owner = owner(number, u64_at(buf, 0x20)?);
+    let mut found = Vec::new();
+    while let Some((kind, attribute)) = attribute_at(used, at)? {
+        at += attribute.len();
+        if kind == FILE_NAME {
+            continue;
+        }
+        let parts = parts(attribute)?;
+        let mut hasher = DefaultHasher::new();
+        (kind, parts.name).hash(&mut hasher);
+        let mut part = StreamPart {
+            stream: hasher.finish(),
+            start: 0,
+            end: 0,
+            allocated: Some(0),
+        };
+        if attribute[8] != 0 {
+            let mut runs = Runs::new(parts.body);
+            for run in &mut runs {
+                run?;
+            }
+            part.start = u64_at(attribute, 0x10)?;
+            part.end = part
+                .start
+                .checked_add(runs.covered.unsigned_abs())
+                .ok_or(RecordError::BadAttribute)?;
+            let believed = part.start == 0 && !is_bad_clusters(owner, kind, parts.name);
+            part.allocated = if believed {
+                Some(size_at(attribute, 0x28)?)
+            } else {
+                None
+            };
+        }
+        found.push(part);
+    }
+    Ok(found)
 }
 
 /// The number of the file that record `number` describes, itself or through
