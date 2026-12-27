@@ -162,9 +162,10 @@ fn scan_folder_json_has_all_fields() {
     assert_eq!(report["full_scan_reason"], "requested");
     let stages = &report["stage_seconds"];
     assert!(stages["scan"].as_f64().unwrap() >= 0.0);
-    for stage in ["load", "refresh", "save"] {
+    for stage in ["load", "refresh"] {
         assert!(stages.get(stage).unwrap().is_null(), "{stage}: {stages}");
     }
+    assert!(stages.get("save").is_none(), "{stages}");
     let scan_seconds = report["scan_seconds"].as_f64().unwrap();
     assert!(scan_seconds >= 0.0);
     assert!(report["total_seconds"].as_f64().unwrap() >= scan_seconds);
@@ -225,7 +226,6 @@ fn scan_of_a_folder_saves_nothing() {
     assert!(output.stderr.is_empty());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["full_scan_reason"], "not_supported");
-    assert!(report["stage_seconds"]["save"].is_null());
     assert_eq!(std::fs::read_dir(local.path()).unwrap().count(), 0);
 }
 

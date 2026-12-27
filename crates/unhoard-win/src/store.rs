@@ -3,15 +3,13 @@
 //! A saved scan holds the name of every file, and its reader may run elevated while any program
 //! of the user can write it: it is kept private, and nothing in it is taken on trust.
 
-use std::ffi::c_void;
-use std::fs::{self, File, OpenOptions};
+mod private;
+
+use std::fs;
 use std::io::{self, Read};
 use std::mem;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,27 +19,11 @@ use unhoard_core::scan::{
 };
 use unhoard_core::snapshot::{self, SnapshotMeta};
 use unhoard_core::tree::Tree;
-use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
-};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
-};
-use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID,
-    SECURITY_ATTRIBUTES, SetKernelObjectSecurity, TOKEN_QUERY, TOKEN_USER, TokenUser,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
-};
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::scanner::{NtfsScanner, Target, choose_scanner, method_for};
-use crate::volume::{Volume, extended, is_elevated};
+use crate::volume::{Volume, is_elevated};
 use crate::walk::unix_now;
 
 /// A refresh that found less than this share of the entries changed, in percent, leaves the
@@ -55,9 +37,10 @@ const SIZE_SLACK: u64 = 1 << 20;
 const MEMORY_PER_BYTE: u64 = 3;
 /// A provisional file this old was left by a run that did not end.
 const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// Tries to move a file over one that another instance is replacing at the same moment.
-const RENAME_TRIES: u32 = 10;
-const RENAME_PAUSE: Duration = Duration::from_millis(20);
+/// How long to wait for a file that another program holds for a moment: an instance replacing
+/// it, or a scanner for viruses reading what was just written.
+const PATIENCE: Duration = Duration::from_secs(2);
+const PAUSE: Duration = Duration::from_millis(20);
 
 /// Where saved scans are, one file for each volume.
 pub struct Store {
@@ -84,20 +67,16 @@ impl Store {
         largest: u64,
     ) -> Result<(Tree, SnapshotMeta), FullScanReason> {
         let unusable = FullScanReason::SnapshotUnusable;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(self.dir.join(file_name(volume_id)))
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::NotFound => FullScanReason::NoSnapshot,
-                _ => unusable,
-            })?;
-        let metadata = file.metadata().map_err(|_| unusable)?;
-        let length = metadata.len();
-        if !metadata.is_file()
-            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || length > largest.min(available_memory() / MEMORY_PER_BYTE)
-        {
+        let reason = |error: io::Error| match error.kind() {
+            io::ErrorKind::NotFound => FullScanReason::NoSnapshot,
+            _ => unusable,
+        };
+        let user = private::current_user().map_err(reason)?;
+        let folder = private::open_folder(&self.dir, &user, false).map_err(reason)?;
+        let path = folder.path.join(file_name(volume_id));
+        let file = private::open_file(&path, &user).map_err(reason)?;
+        let length = file.metadata().map_err(|_| unusable)?.len();
+        if length > largest.min(available_memory() / MEMORY_PER_BYTE) {
             return Err(unusable);
         }
         // No further than the length that was checked, even if the file grows meanwhile.
@@ -110,27 +89,32 @@ impl Store {
 
     /// Replaces the saved scan of a volume in one step: if this fails the old one is intact.
     pub fn save(&self, tree: &Tree, meta: &SnapshotMeta) -> io::Result<()> {
-        let dir = std::path::absolute(&self.dir)?;
-        let user = current_user()?;
-        // Held until the file is in place, so that neither folder can be swapped for a link.
-        let _folders = private_folder(&dir, &user)?;
-        remove_leftovers(&dir);
+        let user = private::current_user()?;
+        let folder = private::open_folder(&self.dir, &user, true)?;
+        let dir = &folder.path;
+        remove_leftovers(dir);
 
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let name = file_name(meta.volume_id);
+        let target = dir.join(&name);
+        // Nothing that is not ours is replaced.
+        match patiently(|| private::open_file(&target, &user)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         let count = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{name}.{}-{nanos}-{count}.tmp", process::id()));
-        let file = create_private(&path, &user)?;
+        let file = private::create_file(&path, &user)?;
         let provisional = Provisional(path);
         // Declared after the guard: it must be closed before the file can be removed.
         let mut file = file;
         snapshot::save(tree, meta, &mut file)?;
         file.sync_all()?;
         drop(file);
-        replace(&provisional.0, &dir.join(name))
+        patiently(|| fs::rename(&provisional.0, &target))
     }
 }
 
@@ -301,8 +285,11 @@ fn scan_anew(
     let mut outcome = scanner.scan(progress)?;
     seconds.scan = Some(started.elapsed().as_secs_f64());
     check_cancelled(progress)?;
-    // The folder ids of a folder scan are invented: nothing could refresh it.
-    let save_due = outcome.method == Method::FileIndex && outcome.meta.volume_id != 0;
+    // The folder ids of a folder scan are invented, and without a place in the journal
+    // there is nothing to resume from: neither could be refreshed.
+    let save_due = outcome.method == Method::FileIndex
+        && outcome.meta.volume_id != 0
+        && !outcome.meta.cursor.is_empty();
     if save_due {
         // Only the tree is saved: what could not be read must be counted in it.
         let missing = outcome.unreadable.saturating_sub(outcome.tree.skipped());
@@ -355,7 +342,7 @@ fn remove_leftovers(dir: &Path) {
         }
         // Neither call follows a link.
         let old = entry.metadata().is_ok_and(|metadata| {
-            metadata.is_file()
+            private::is_plain_file(&metadata)
                 && metadata
                     .modified()
                     .ok()
@@ -368,17 +355,17 @@ fn remove_leftovers(dir: &Path) {
     }
 }
 
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
-    let mut tries = 1;
+/// Tries again for a while what fails because the file is in use.
+fn patiently<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + PATIENCE;
     loop {
-        match fs::rename(from, to) {
+        match attempt() {
             Err(error)
-                if tries < RENAME_TRIES
+                if Instant::now() < deadline
                     && (error.kind() == io::ErrorKind::PermissionDenied
                         || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)) =>
             {
-                tries += 1;
-                thread::sleep(RENAME_PAUSE);
+                thread::sleep(PAUSE);
             }
             result => return result,
         }
@@ -396,216 +383,4 @@ fn available_memory() -> u64 {
         return 0;
     }
     status.ullAvailPhys
-}
-
-/// Makes `dir` and the folder above it, closed to other users, and returns them open. Fails if
-/// either is a link or belongs to someone else.
-fn private_folder(dir: &Path, user: &str) -> io::Result<[File; 2]> {
-    let parent = dir
-        .parent()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    if let Some(above) = parent.parent() {
-        fs::create_dir_all(above)?;
-    }
-    let descriptor = Descriptor::private(user, "OICI")?;
-    let parent = own_folder(parent, &descriptor, user, 0)?;
-    let folder = own_folder(dir, &descriptor, user, WRITE_DAC)?;
-    // It may have been there already, open to whoever its parent lets in.
-    // SAFETY: the handle is open with the right to set the access list, and the descriptor
-    // is a valid one.
-    let set = unsafe {
-        SetKernelObjectSecurity(
-            folder.as_raw_handle(),
-            DACL_SECURITY_INFORMATION,
-            descriptor.0,
-        )
-    };
-    if set == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok([parent, folder])
-}
-
-/// Opens the folder at `path`, made with `descriptor` if it is missing. While the handle is
-/// open the folder cannot be renamed or removed.
-fn own_folder(path: &Path, descriptor: &Descriptor, user: &str, access: u32) -> io::Result<File> {
-    let wide = extended(path);
-    let attributes = descriptor.attributes();
-    // SAFETY: `wide` is null-terminated and `attributes` points to a live descriptor.
-    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
-            return Err(error);
-        }
-    }
-    let folder = OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | access)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let metadata = folder.metadata()?;
-    let refuse = |what: &str| {
-        Err(io::Error::other(format!(
-            "{} {what}",
-            path.to_string_lossy().replace(char::is_control, "?")
-        )))
-    };
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return refuse("is a link");
-    }
-    if !metadata.is_dir() {
-        return refuse("is not a folder");
-    }
-    // An elevated process makes files that belong to the administrators.
-    let owner = owner(&folder)?;
-    if ![user, "S-1-5-32-544", "S-1-5-18"].contains(&owner.as_str()) {
-        return refuse("belongs to another user");
-    }
-    Ok(folder)
-}
-
-fn create_private(path: &Path, user: &str) -> io::Result<File> {
-    let descriptor = Descriptor::private(user, "")?;
-    let attributes = descriptor.attributes();
-    let wide = extended(path);
-    // SAFETY: `wide` is null-terminated, `attributes` points to a live descriptor and there is
-    // no template file.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call succeeded, so this is a handle that nothing else owns.
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) }.into())
-}
-
-/// A security descriptor allocated by Windows.
-struct Descriptor(*mut c_void);
-
-impl Descriptor {
-    /// Owned by `user`, with access for them, the system and the administrators only, and
-    /// nothing inherited.
-    fn private(user: &str, inheritance: &str) -> io::Result<Self> {
-        let entry = |who: &str| format!("(A;{inheritance};FA;;;{who})");
-        let text = format!("O:{user}D:P{}{}{}", entry(user), entry("SY"), entry("BA"));
-        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        let mut descriptor = ptr::null_mut();
-        // SAFETY: `text` is null-terminated, `descriptor` is writable and its size is not
-        // wanted.
-        let converted = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                text.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            )
-        };
-        if converted == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(descriptor))
-    }
-
-    /// Valid while the descriptor lives.
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES {
-            nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.0,
-            bInheritHandle: 0,
-        }
-    }
-}
-
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        // SAFETY: allocated by Windows for this value, which is its only owner.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
-/// The security id of the user this process runs as, as text.
-fn current_user() -> io::Result<String> {
-    let mut token = ptr::null_mut();
-    // SAFETY: the pseudo handle of this process is always valid and `token` is writable.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call succeeded, so `token` is a handle that nothing else owns.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-
-    // Room for the structure and the largest id, aligned for both.
-    let mut buffer = [0u64; 32];
-    let mut written = 0;
-    // SAFETY: the token is open for querying and `buffer` is writable for the size passed.
-    let read = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            mem::size_of_val(&buffer) as u32,
-            &mut written,
-        )
-    };
-    if read == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call filled the buffer with this structure, whose id points into it.
-    unsafe { sid_text((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
-}
-
-fn owner(file: &File) -> io::Result<String> {
-    let mut owner = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    // SAFETY: the handle is open for reading its security, the two outputs are writable and
-    // the others are not wanted.
-    let error = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if error != 0 {
-        return Err(io::Error::from_raw_os_error(error as i32));
-    }
-    let descriptor = Descriptor(descriptor);
-    // SAFETY: `owner` points into the descriptor, which is still alive.
-    let text = unsafe { sid_text(owner) };
-    drop(descriptor);
-    text
-}
-
-/// # Safety
-///
-/// `sid` must point to a valid security id.
-unsafe fn sid_text(sid: PSID) -> io::Result<String> {
-    let mut text = ptr::null_mut();
-    // SAFETY: the caller vouches for `sid`, and `text` is writable.
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut len = 0;
-    // SAFETY: the call returned a null-terminated text.
-    while unsafe { *text.add(len) } != 0 {
-        len += 1;
-    }
-    // SAFETY: the `len` units before the null were just read.
-    let result = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
-    // SAFETY: allocated by the conversion, and no longer used.
-    unsafe { LocalFree(text.cast()) };
-    Ok(result)
 }

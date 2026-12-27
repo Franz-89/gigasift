@@ -13,7 +13,7 @@ use unhoard_core::record::Flags;
 use unhoard_core::scan::{FullScanReason, Method, Progress, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::scanner::{Target, method_for};
-use unhoard_win::store::{Opened, Stages, Store, open_unsaved};
+use unhoard_win::store::{Opened, Store, open_unsaved};
 use unhoard_win::volume::{
     DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, plain_root, survey_volumes,
     volume_of,
@@ -221,42 +221,46 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
         scan_seconds: scanning.elapsed().as_secs_f64(),
         started,
     };
-    // The result first: nobody should wait for the save to see it.
-    let shown = if args.json {
-        write_report_json(&report, out)
-    } else {
-        write_report_text(&report, out)
-    }
-    .and_then(|()| out.flush());
-    // Also for a reader that has stopped listening: the next scan gains all the same.
-    if !args.no_save {
-        save(&mut report.opened, store.as_ref());
-    }
-    shown?;
-    if args.json {
-        write_stages_json(&report.opened.seconds, out)?;
-    }
+    show_and_save(&mut report, store.as_ref(), out, &mut io::stderr())?;
     Ok(())
 }
 
-/// Saves the scan if that is due; a failure is only worth a warning.
-fn save(opened: &mut Opened, store: Option<&Store>) {
-    let complaint = match store {
-        Some(store) => {
-            opened.save(store);
-            opened.save_error.as_ref().map(ToString::to_string)
-        }
-        None => opened
-            .save_due
-            .then(|| "LOCALAPPDATA does not name a folder".to_string()),
-    };
-    if let Some(complaint) = complaint {
-        let complaint = printable(&complaint);
-        let _ = writeln!(
-            io::stderr(),
-            "unhoard: warning: the scan was not saved: {complaint}"
-        );
+/// Writes the whole result and only then saves, so that nobody waits for the save to see it
+/// and an interruption leaves nothing half written. A failed save is only worth a warning.
+fn show_and_save(
+    report: &mut Report<'_>,
+    store: Option<&Store>,
+    out: &mut impl Write,
+    warnings: &mut impl Write,
+) -> io::Result<()> {
+    let shown = if report.args.json {
+        write_report_json(report, out)
+    } else {
+        write_report_text(report, out)
     }
+    .and_then(|()| out.flush());
+    // Also for a reader that has stopped listening: the next scan gains all the same.
+    if !report.args.no_save {
+        let complaint = match store {
+            Some(store) => {
+                report.opened.save(store);
+                report.opened.save_error.as_ref().map(ToString::to_string)
+            }
+            None => report
+                .opened
+                .save_due
+                .then(|| "LOCALAPPDATA does not name a folder".to_string()),
+        };
+        if let Some(complaint) = complaint {
+            let complaint = printable(&complaint);
+            // The result is out; a warning that cannot be written changes nothing.
+            let _ = writeln!(
+                warnings,
+                "unhoard: warning: the scan was not saved: {complaint}"
+            );
+        }
+    }
+    shown
 }
 
 /// Whether `path` is the folder `root`, a root as the list of volumes spells it.
@@ -310,7 +314,6 @@ fn reason_name(reason: FullScanReason) -> &'static str {
     }
 }
 
-/// The report without its end: [`write_stages_json`] closes it, once the save is timed.
 fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
     let tree = &report.opened.outcome.tree;
     let totals = tree.totals(tree.root());
@@ -335,20 +338,15 @@ fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         "unreadable": report.opened.outcome.unreadable,
         "peak_memory": peak_memory(),
         "top": top,
+        // The save comes after this is written.
+        "stage_seconds": {
+            "load": report.opened.seconds.load,
+            "refresh": report.opened.seconds.refresh,
+            "scan": report.opened.seconds.scan,
+        },
     });
-    let text = serde_json::to_string_pretty(&value)?;
-    let open = text.strip_suffix("\n}").unwrap_or(&text);
-    out.write_all(open.as_bytes())
-}
-
-fn write_stages_json(seconds: &Stages, out: &mut impl Write) -> io::Result<()> {
-    let stages = json!({
-        "load": seconds.load,
-        "refresh": seconds.refresh,
-        "scan": seconds.scan,
-        "save": seconds.save,
-    });
-    writeln!(out, ",\n  \"stage_seconds\": {stages}\n}}")
+    serde_json::to_writer_pretty(&mut *out, &value)?;
+    writeln!(out)
 }
 
 fn write_report_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
@@ -504,7 +502,160 @@ fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use unhoard_core::record::{Link, Record};
+    use unhoard_core::scan::ScanOutcome;
+    use unhoard_core::snapshot::SnapshotMeta;
+    use unhoard_core::tree::TreeBuilder;
+
+    use unhoard_win::store::Stages;
+
     use super::*;
+
+    fn opened(full_scan_reason: Option<FullScanReason>) -> Opened {
+        let mut builder = TreeBuilder::new(5, b"T:\\");
+        builder.add(&Record {
+            file_id: 24,
+            links: &[Link {
+                parent_id: 5,
+                name: b"one",
+            }],
+            logical: 10,
+            allocated: 4096,
+            modified: 0,
+            flags: Flags::default(),
+        });
+        Opened {
+            outcome: ScanOutcome {
+                tree: builder.finish(),
+                meta: SnapshotMeta {
+                    volume_id: 1,
+                    taken_at: 0,
+                    cursor: vec![0; 16],
+                },
+                method: Method::FileIndex,
+                unreadable: 0,
+            },
+            full_scan_reason,
+            seconds: Stages {
+                load: Some(0.25),
+                refresh: Some(0.5),
+                scan: None,
+                save: None,
+            },
+            save_due: true,
+            save_error: None,
+        }
+    }
+
+    /// Keeps what was written, and whether the saved scan was there at the last flush.
+    struct Watched<'a> {
+        text: Vec<u8>,
+        file: &'a Path,
+        saved_at_flush: Option<bool>,
+    }
+
+    impl Write for Watched<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.text.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.saved_at_flush = Some(self.file.exists());
+            Ok(())
+        }
+    }
+
+    /// Shows and saves a scan: what was printed, whether the file was saved by then, and the
+    /// warnings.
+    fn shown(json: bool, no_save: bool, store: Option<&Store>) -> (String, Option<bool>, String) {
+        let args = ScanArgs {
+            target: PathBuf::from("T:"),
+            json,
+            top: 1,
+            full: false,
+            no_save,
+        };
+        let mut report = Report {
+            opened: opened(None),
+            args: &args,
+            volume_used: None,
+            scan_seconds: 0.75,
+            started: Instant::now(),
+        };
+        let file = store.map_or_else(PathBuf::new, |store| {
+            store.dir.join("0000000000000001.unhd")
+        });
+        let mut out = Watched {
+            text: Vec::new(),
+            file: &file,
+            saved_at_flush: None,
+        };
+        let mut warnings = Vec::new();
+        show_and_save(&mut report, store, &mut out, &mut warnings).unwrap();
+        (
+            String::from_utf8(out.text).unwrap(),
+            out.saved_at_flush,
+            String::from_utf8(warnings).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_whole_result_is_out_before_the_save() {
+        for json in [true, false] {
+            let folder = tempfile::TempDir::new().unwrap();
+            let store = Store {
+                dir: folder.path().join("Unhoard").join("scans"),
+            };
+
+            let (text, saved_at_flush, warnings) = shown(json, false, Some(&store));
+
+            assert_eq!(saved_at_flush, Some(false), "{json}");
+            assert!(store.dir.join("0000000000000001.unhd").is_file());
+            assert_eq!(warnings, "");
+            if json {
+                let report: Value = serde_json::from_str(&text).unwrap();
+                assert!(report.get("full_scan_reason").unwrap().is_null());
+                assert_eq!(
+                    report["stage_seconds"],
+                    json!({ "load": 0.25, "refresh": 0.5, "scan": null })
+                );
+            } else {
+                assert!(text.contains("Largest folders") || text.contains("Method"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_that_is_not_wanted_is_not_made() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let store = Store {
+            dir: folder.path().join("Unhoard").join("scans"),
+        };
+
+        let (_, _, warnings) = shown(true, true, Some(&store));
+
+        assert_eq!(warnings, "");
+        assert!(!store.dir.exists());
+    }
+
+    #[test]
+    fn a_failed_save_is_a_warning() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let store = Store {
+            dir: folder.path().join("missing").join("Unhoard").join("scans"),
+        };
+
+        for store in [Some(&store), None] {
+            let (text, _, warnings) = shown(true, false, store);
+
+            assert!(serde_json::from_str::<Value>(&text).is_ok(), "{text}");
+            assert!(
+                warnings.starts_with("unhoard: warning: the scan was not saved: "),
+                "{warnings}"
+            );
+            assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        }
+    }
 
     #[test]
     fn sizes_use_binary_units() {

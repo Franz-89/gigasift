@@ -202,6 +202,8 @@ struct Fake {
     method: Method,
     volume_id: u64,
     unreadable: u64,
+    cursor: bool,
+    gone: bool,
     scanned: fn(&Progress),
 }
 
@@ -211,6 +213,8 @@ impl Fake {
             method: Method::FileIndex,
             volume_id: VOLUME_ID,
             unreadable: 0,
+            cursor: true,
+            gone: false,
             scanned: |_| {},
         }
     }
@@ -219,9 +223,13 @@ impl Fake {
 impl Scanner for Fake {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
         (self.scanned)(progress);
+        let mut meta = meta(self.volume_id);
+        if !self.cursor {
+            meta.cursor.clear();
+        }
         Ok(ScanOutcome {
             tree: small_tree("T:\\"),
-            meta: meta(self.volume_id),
+            meta,
             method: self.method,
             unreadable: self.unreadable,
         })
@@ -234,6 +242,9 @@ impl Scanner for Fake {
         progress: &Progress,
     ) -> Result<Refresh, ScanError> {
         (self.scanned)(progress);
+        if self.gone {
+            return Err(ScanError::NotFound);
+        }
         Ok(Refresh::Updated { changed: 0 })
     }
 }
@@ -462,6 +473,26 @@ fn a_forced_full_scan_ignores_the_saved_one_and_replaces_it() {
     assert!(opened.seconds.load.is_none());
     assert!(opened.save_due);
     assert_eq!(names(&opened.outcome.tree).len(), 4);
+
+    let mut opened = opened;
+    opened.save(&store);
+    assert!(opened.save_error.is_none(), "{:?}", opened.save_error);
+    let (saved, _) = store.load(VOLUME_ID).map_err(|r| format!("{r:?}")).unwrap();
+    assert_eq!(names(&saved).len(), 4);
+}
+
+#[test]
+fn a_drive_that_is_gone_ends_the_opening() {
+    let (_folder, store) = temporary();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    let fake = Fake {
+        gone: true,
+        ..Fake::new()
+    };
+
+    let result = open_fake(&fake, &store);
+
+    assert!(matches!(result, Err(ScanError::NotFound)));
 }
 
 #[test]
@@ -475,6 +506,11 @@ fn only_refreshable_scans_are_saved() {
         },
         Fake {
             volume_id: 0,
+            ..Fake::new()
+        },
+        // A volume without a change journal.
+        Fake {
+            cursor: false,
             ..Fake::new()
         },
     ] {
@@ -621,6 +657,28 @@ fn only_old_provisional_files_of_our_own_are_removed() {
     assert_eq!(files_in(&store.dir), kept);
 }
 
+#[test]
+fn a_save_waits_for_a_file_that_is_held_for_a_moment() {
+    let (_folder, store) = temporary();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(saved_file(&store))
+        .unwrap();
+
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            drop(held);
+        });
+        store.save(&small_tree("U:\\"), &meta(VOLUME_ID)).unwrap();
+    });
+
+    let (tree, _) = store.load(VOLUME_ID).map_err(|r| format!("{r:?}")).unwrap();
+    assert_eq!(tree.name(tree.root()), b"U:\\");
+}
+
 /// The access list of a file or folder, as text.
 fn access_list(path: &Path) -> String {
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -680,12 +738,18 @@ fn assert_private(path: &Path) {
             entry.rsplit(';').next().unwrap()
         })
         .collect();
-    assert_eq!(trustees.len(), 3, "{list}");
     assert!(trustees.contains(&"SY"), "{list}");
     assert!(trustees.contains(&"BA"), "{list}");
-    // The user, by id or, for the built-in accounts, by abbreviation.
-    let user = trustees.iter().find(|&&t| t != "SY" && t != "BA").unwrap();
-    assert!(user.starts_with("S-1-") || *user == "LA", "{list}");
+    // The user, by id or, for the built-in accounts, by abbreviation; none if it is the
+    // system that runs this.
+    let users: Vec<_> = trustees
+        .iter()
+        .filter(|&&t| t != "SY" && t != "BA")
+        .collect();
+    assert!(users.len() <= 1, "{list}");
+    for user in users {
+        assert!(user.starts_with("S-1-") || *user == "LA", "{list}");
+    }
 }
 
 #[test]
@@ -700,40 +764,159 @@ fn file_is_private_to_the_user() {
     assert_private(&saved_file(&store));
 }
 
+fn junction(at: &Path, to: &Path) {
+    let mut command = Command::new("cmd");
+    command.args([OsString::from("/c"), "mklink".into(), "/J".into()]);
+    let status = command.arg(at).arg(to).output().unwrap().status;
+    assert!(status.success());
+}
+
+/// Whether a symbolic link could be made: that takes a right that not every account has.
+fn symlink(made: io::Result<()>) -> bool {
+    // ERROR_PRIVILEGE_NOT_HELD
+    if let Err(error) = &made {
+        assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+        eprintln!("no right to make symbolic links: not tested");
+    }
+    made.is_ok()
+}
+
+fn assert_refused(store: &Store, why: &str) {
+    let error = store
+        .save(&small_tree("T:\\"), &meta(VOLUME_ID))
+        .unwrap_err();
+    assert!(error.to_string().contains(why), "{error}");
+    assert_eq!(
+        store.load(VOLUME_ID).map(|_| ()),
+        Err(FullScanReason::SnapshotUnusable),
+        "{why}"
+    );
+}
+
 #[test]
-fn a_folder_that_is_a_link_is_not_written_to() {
+fn a_junction_above_the_folder_is_followed() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let elsewhere = folder.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    // As when a profile has been moved to another disk, twice.
+    junction(&folder.path().join("first"), &elsewhere);
+    junction(&folder.path().join("moved"), &folder.path().join("first"));
+    let store = Store {
+        dir: folder.path().join("moved").join("Unhoard").join("scans"),
+    };
+
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+
+    let real = elsewhere.join("Unhoard").join("scans");
+    assert_eq!(files_in(&real), [format!("{VOLUME_ID:016x}.unhd")]);
+    assert_private(&real);
+    assert!(store.load(VOLUME_ID).is_ok());
+    fs::remove_dir(folder.path().join("moved")).unwrap();
+    fs::remove_dir(folder.path().join("first")).unwrap();
+}
+
+#[test]
+fn a_folder_that_is_a_link_is_refused() {
     let folder = tempfile::TempDir::new().unwrap();
     let elsewhere = folder.path().join("elsewhere");
     fs::create_dir_all(elsewhere.join("scans")).unwrap();
-    let junction = |at: &Path, to: &Path| {
-        let mut command = Command::new("cmd");
-        command.args([OsString::from("/c"), "mklink".into(), "/J".into()]);
-        let status = command.arg(at).arg(to).output().unwrap().status;
-        assert!(status.success());
-    };
+    // A saved scan is waiting there: it must not be read either.
+    let mut bytes = Vec::new();
+    snapshot::save(&small_tree("T:\\"), &meta(VOLUME_ID), &mut bytes).unwrap();
+    let planted = elsewhere
+        .join("scans")
+        .join(format!("{VOLUME_ID:016x}.unhd"));
+    fs::write(&planted, &bytes).unwrap();
     // The folder itself, and the one above it.
-    let linked = folder.path().join("linked");
+    fs::create_dir(folder.path().join("Unhoard")).unwrap();
+    let linked = folder.path().join("Unhoard").join("scans");
     junction(&linked, &elsewhere.join("scans"));
-    let above = folder.path().join("above");
+    fs::create_dir(folder.path().join("base")).unwrap();
+    let above = folder.path().join("base").join("Unhoard");
     junction(&above, &elsewhere);
 
     for dir in [linked.clone(), above.join("scans")] {
-        let store = Store { dir };
-        assert!(store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).is_err());
+        assert_refused(&Store { dir }, "is a link");
     }
-    assert!(files_in(&elsewhere.join("scans")).is_empty());
+    assert_eq!(fs::read(&planted).unwrap(), bytes);
+    assert_eq!(files_in(&elsewhere.join("scans")).len(), 1);
     fs::remove_dir(linked).unwrap();
     fs::remove_dir(above).unwrap();
 }
 
 #[test]
+fn a_saved_file_that_is_a_link_is_refused() {
+    let (folder, store) = temporary();
+    store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
+    let real = folder.path().join("real");
+    fs::rename(saved_file(&store), &real).unwrap();
+    let bytes = fs::read(&real).unwrap();
+
+    junction(&saved_file(&store), folder.path());
+    assert_refused(&store, "is not a file of this user");
+    fs::remove_dir(saved_file(&store)).unwrap();
+
+    if symlink(std::os::windows::fs::symlink_file(
+        &real,
+        saved_file(&store),
+    )) {
+        assert_refused(&store, "is not a file of this user");
+    }
+    assert_eq!(fs::read(&real).unwrap(), bytes);
+}
+
+#[test]
+fn nothing_is_made_above_the_folder_of_the_program() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let missing = folder.path().join("missing");
+    let store = Store {
+        dir: missing.join("Unhoard").join("scans"),
+    };
+
+    assert!(store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).is_err());
+
+    assert!(!missing.exists());
+    assert_eq!(
+        store.load(VOLUME_ID).map(|_| ()),
+        Err(FullScanReason::NoSnapshot)
+    );
+}
+
+#[test]
+fn a_network_path_is_refused() {
+    // The name cannot exist, should anything try to reach it all the same.
+    let share = r"\\server.invalid\share";
+    assert_refused(
+        &Store {
+            dir: PathBuf::from(share).join("Unhoard").join("scans"),
+        },
+        "network",
+    );
+
+    let folder = tempfile::TempDir::new().unwrap();
+    let link = folder.path().join("link");
+    if !symlink(std::os::windows::fs::symlink_dir(share, &link)) {
+        return;
+    }
+    assert_refused(
+        &Store {
+            dir: link.join("Unhoard").join("scans"),
+        },
+        "network",
+    );
+    fs::remove_dir(link).unwrap();
+}
+
+#[test]
 fn paths_over_260_characters_work() {
     let folder = tempfile::TempDir::new().unwrap();
-    let mut dir = folder.path().to_path_buf();
-    for _ in 0..6 {
-        dir.push("n".repeat(60));
+    let mut base = folder.path().to_path_buf();
+    for _ in 0..5 {
+        base.push("n".repeat(60));
     }
-    assert!(dir.as_os_str().len() > 260);
+    fs::create_dir_all(&base).unwrap();
+    let dir = base.join("Unhoard").join("scans");
+    assert!(base.as_os_str().len() > 260);
     let store = Store { dir };
 
     store.save(&small_tree("T:\\"), &meta(VOLUME_ID)).unwrap();
