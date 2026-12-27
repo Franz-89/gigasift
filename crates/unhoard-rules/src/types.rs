@@ -3,6 +3,10 @@
 use unhoard_core::tree::NodeId;
 
 /// What is known about the system the tree was read from.
+///
+/// Every id and answer belongs to the tree as it is now. After
+/// [`Tree::apply`](unhoard_core::tree::Tree::apply) an id may name another
+/// entry, so all of them must be collected again.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts<'a> {
     /// Unix seconds.
@@ -18,6 +22,9 @@ pub struct Facts<'a> {
     /// Folders the scan could not read completely. Nothing that is or holds one
     /// is proposed by a rule that depends on the age of the content.
     pub unreadable: &'a [NodeId],
+    /// The tree starts at the root of a volume. If not, a repository may lie
+    /// above it, out of sight.
+    pub whole_volume: bool,
 }
 
 /// Ages in days, sizes in allocated bytes.
@@ -39,6 +46,8 @@ pub struct Thresholds {
     pub large_file_days: u32,
     /// Smaller virtual disks are not mentioned.
     pub virtual_disk_bytes: u64,
+    /// A project still for longer than this is no longer being worked on.
+    pub project_still_days: u32,
 }
 
 impl Default for Thresholds {
@@ -53,6 +62,7 @@ impl Default for Thresholds {
             large_file_bytes: 1 << 30,
             large_file_days: 365,
             virtual_disk_bytes: 1 << 30,
+            project_still_days: 30,
         }
     }
 }
@@ -88,11 +98,14 @@ pub enum Question {
     /// Whether the file, or anything in the folder, is open. A yes also rules
     /// out every folder that holds it.
     InUse(NodeId),
+    /// Whether Git tracks anything in the folder.
+    Versioned(NodeId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
     InUse(NodeId, bool),
+    Versioned(NodeId, bool),
 }
 
 /// The bytes of [`Level::Info`] suggestions are not space that can be freed
@@ -131,6 +144,10 @@ pub enum RuleId {
     OldDownloads,
     PhoneBackup,
     RecycleBin,
+    /// Made again by a developer's tools; the evidence names which.
+    Regenerable,
+    /// Downloaded again by a package manager.
+    PackageCache,
     LargeFiles,
     /// Page and swap files.
     VirtualMemory,
@@ -166,8 +183,9 @@ pub enum Action {
 /// The facts a reason is written from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Evidence {
-    /// The application that owns the nodes.
+    /// The application that owns the nodes, or the kind of project.
     pub app: Option<&'static str>,
     /// Days since the latest change in any node; `None` if not known for all.
+    /// For [`RuleId::Regenerable`], since the latest change in the projects.
     pub days_still: Option<u64>,
 }

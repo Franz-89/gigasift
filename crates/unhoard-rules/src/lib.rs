@@ -4,11 +4,13 @@ mod claims;
 mod engine;
 mod index;
 mod pattern;
+mod projects;
 mod rules;
 mod system;
 mod types;
 mod user;
 
+pub use projects::project_internals;
 pub use types::{
     Action, Answer, Evidence, Facts, Level, Outcome, Place, PlaceKind, Question, RuleId,
     Suggestion, Thresholds,

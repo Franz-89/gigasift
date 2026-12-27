@@ -1,11 +1,14 @@
 //! Rules on the user's own files: downloads, phone backups, the recycle bin and
 //! large files.
 
+use std::ops::Range;
+
 use unhoard_core::record::Flags;
 use unhoard_core::tree::NodeId;
 
 use crate::engine::{Group, Run};
 use crate::pattern::matches;
+use crate::projects::project_internals;
 use crate::rules::matching;
 use crate::types::PlaceKind::{Downloads, Profile, RecycleBin, RoamingData};
 use crate::types::{Action, Level, RuleId};
@@ -107,9 +110,20 @@ pub(crate) fn recycle_bin(run: &mut Run<'_>) {
 pub(crate) fn large_files(run: &mut Run<'_>) {
     let thresholds = run.facts.thresholds;
     let group = Group::new(RuleId::LargeFiles, Level::Review, Action::Choose);
+    let mut internals: Vec<Range<u32>> = project_internals(run.tree)
+        .into_iter()
+        .map(|n| run.span(n))
+        .collect();
+    // Disjoint, so the one that may hold a position is the last to start before.
+    internals.sort_unstable_by_key(|span| span.start);
+    let internal = |at: u32| {
+        let after = internals.partition_point(|span| span.start <= at);
+        internals[..after].last().is_some_and(|span| at < span.end)
+    };
     for node in run.nodes() {
         if run.tree.flags(node).contains(Flags::DIRECTORY)
             || !run.is_users_own(node)
+            || internal(run.span(node).start)
             || !run.older_than(node, thresholds.large_file_days)
         {
             continue;

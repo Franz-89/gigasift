@@ -1,7 +1,7 @@
 //! Decides what may be proposed and collects it. It knows no application.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use unhoard_core::record::Flags;
@@ -22,6 +22,8 @@ pub(crate) struct Run<'a> {
     claims: Claims,
     /// Nodes an answer says are not open.
     closed: HashSet<NodeId>,
+    /// What answers say of Git; a yes holds over a no.
+    versioned: HashMap<NodeId, bool>,
     outcome: Outcome,
 }
 
@@ -57,17 +59,25 @@ impl Group {
 
 impl<'a> Run<'a> {
     pub(crate) fn new(tree: &'a Tree, facts: &'a Facts<'a>) -> Self {
-        let closed = facts
-            .answers
-            .iter()
-            .filter_map(|&Answer::InUse(node, used)| (!used).then_some(node))
-            .collect();
+        let mut closed = HashSet::new();
+        let mut versioned = HashMap::new();
+        for &answer in facts.answers {
+            match answer {
+                Answer::InUse(node, false) => {
+                    closed.insert(node);
+                }
+                // Marked in the index: it vetoes the folders above too.
+                Answer::InUse(_, true) => {}
+                Answer::Versioned(node, yes) => *versioned.entry(node).or_insert(false) |= yes,
+            }
+        }
         Self {
             tree,
             facts,
             marks: index::marks(tree, facts),
             claims: Claims::default(),
             closed,
+            versioned,
             outcome: Outcome::default(),
         }
     }
@@ -78,7 +88,7 @@ impl<'a> Run<'a> {
         self.facts
             .places
             .iter()
-            .filter(|p| p.kind == kind && (p.node.0 as usize) < self.tree.len())
+            .filter(|p| p.kind == kind && self.tree.contains(p.node))
             .map(|p| p.node)
             .filter(|&n| !self.tree.flags(n).contains(Flags::LINK) && seen.insert(n))
             .collect()
@@ -95,8 +105,8 @@ impl<'a> Run<'a> {
     }
 
     /// Every node of the tree.
-    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeId> + use<> {
-        (0..self.tree.len() as u32).map(NodeId)
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeId> + use<'a> {
+        index::nodes(self.tree)
     }
 
     pub(crate) fn zone(&self, node: NodeId) -> Option<PlaceKind> {
@@ -106,6 +116,38 @@ impl<'a> Run<'a> {
     /// Positions of the node and what it holds.
     pub(crate) fn span(&self, node: NodeId) -> Range<u32> {
         self.marks[node.0 as usize].span()
+    }
+
+    /// Whether a developer's folder there is the user's. `shipped` says that
+    /// installed programs come with folders like it.
+    pub(crate) fn may_be_a_project(&self, node: NodeId, shipped: bool) -> bool {
+        use PlaceKind::{Desktop, Downloads, Personal, Profile};
+        let zone = self.zone(node);
+        let above = self.tree.parent(node).map(|p| &self.marks[p.0 as usize]);
+        let apart = index::PRIVATE | if shipped { index::PROGRAM } else { 0 };
+        matches!(zone, None | Some(Desktop | Downloads | Personal | Profile))
+            && !self.marks[node.0 as usize].has(index::SYSTEM)
+            && !above.is_some_and(|mark| mark.has(apart))
+    }
+
+    /// True if Git is known to track nothing there; asks if that is not known.
+    pub(crate) fn unversioned(&mut self, node: NodeId, under_git: bool) -> bool {
+        match self.versioned.get(&node) {
+            Some(&yes) => !yes,
+            None if under_git || !self.facts.whole_volume => {
+                self.outcome.questions.push(Question::Versioned(node));
+                false
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn holds_git(&self, node: NodeId) -> bool {
+        self.marks[node.0 as usize].has(index::GIT)
+    }
+
+    pub(crate) fn partly_unread(&self, node: NodeId) -> bool {
+        self.marks[node.0 as usize].has(index::UNREAD)
     }
 
     /// Whether a file there is for the user to keep or not.
@@ -178,10 +220,19 @@ impl<'a> Run<'a> {
 
     /// Seconds since the latest change; `None` if that cannot be proven.
     pub(crate) fn age(&self, node: NodeId) -> Option<i64> {
-        let newest = self.tree.totals(node).newest;
         let dated = !self.marks[node.0 as usize].has(index::UNKNOWN_AGE);
-        (dated && newest != i64::MIN && newest <= self.facts.now)
+        self.still_since(self.tree.totals(node).newest)
+            .filter(|_| dated)
+    }
+
+    /// `None` for an unknown date or one in the future: neither proves anything.
+    pub(crate) fn still_since(&self, newest: i64) -> Option<i64> {
+        (newest != i64::MIN && newest <= self.facts.now)
             .then(|| self.facts.now.saturating_sub(newest))
+    }
+
+    pub(crate) fn seconds(&self, days: u32) -> i64 {
+        i64::from(days) * DAY
     }
 
     pub(crate) fn older_than(&self, node: NodeId, days: u32) -> bool {
@@ -217,8 +268,15 @@ impl<'a> Run<'a> {
     }
 
     pub(crate) fn propose(&mut self, group: Group, candidate: Candidate) {
+        let still = self.age(candidate.node);
+        self.propose_still(group, candidate, still);
+    }
+
+    /// As [`propose`](Self::propose), for a rule that tells by another age how
+    /// long things have been still, in seconds.
+    pub(crate) fn propose_still(&mut self, group: Group, candidate: Candidate, still: Option<i64>) {
         let Candidate { node, bytes } = candidate;
-        let days = self.age(node).map(|age| (age / DAY).unsigned_abs());
+        let days = still.map(|age| (age / DAY).unsigned_abs());
         let mark = &self.marks[node.0 as usize];
         let synced = mark.has(index::SYNCED);
         self.claims.take(mark.span());
