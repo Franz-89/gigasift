@@ -2552,7 +2552,7 @@ fn the_same_path_on_another_volume_is_not_the_item() {
     assert!(!seen.contains(&"foreign".to_string()), "{seen:?}");
 }
 
-/// A share is what the user chose to scan, unlike a link to one.
+/// A share is what the user chose to scan, unlike a link to one. It is acted on if it gives ids.
 #[test]
 #[ignore = "needs a virtual disk, made only in CI"]
 fn a_chosen_share_is_opened_like_a_folder() {
@@ -2569,6 +2569,12 @@ fn a_chosen_share_is_opened_like_a_folder() {
     let root = PathBuf::from(format!(r"\\localhost\{name}"));
     let scan = walk(&root, &volume);
     let new = || WinPlatform::new(&root, &scan.tree, scan.meta.volume_id, scan.method);
+    if volume.file_system == "exFAT" {
+        // It has no ids to give, and nothing tells what is opened again from another.
+        let why = new().map(|_| ()).unwrap_err().to_string();
+        assert!(why.contains("does not tell"), "{why}");
+        return;
+    }
     let platform = new().unwrap();
     let tree = &scan.tree;
     let root_name = tree.name(tree.root());
@@ -2600,7 +2606,7 @@ fn a_chosen_share_is_opened_like_a_folder() {
     };
     assert_eq!(contents(), Ok(vec![(b"file".to_vec(), expected(file))]));
 
-    // As from a server that gives no ids: nothing tells what is opened again from another.
+    // As from a server that stops giving ids.
     forget_ids(u32::MAX);
     let (again, listing) = (new().map(|_| ()), contents());
     forget_ids(0);
