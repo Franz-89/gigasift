@@ -21,12 +21,12 @@ use windows_sys::Win32::Foundation::{
     ERROR_SHARING_VIOLATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_LIST_DIRECTORY,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_LIST_DIRECTORY,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_STANDARD_INFO,
-    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFinalPathNameByHandleW,
-    VOLUME_NAME_NONE,
+    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
 };
 
 use super::WinPlatform;
@@ -35,7 +35,7 @@ use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at, reopen};
 use crate::volume::QuietErrors;
 use crate::walk::{
     self, BUFFER_WORDS, INVENTED_MIN, Identity, Listing, VolumeFacts, flags, identity_of,
-    matches_listing, narrow_id, os_name, query, volume_facts,
+    is_remote, matches_listing, narrow_id, os_name, query, volume_facts,
 };
 
 /// What the scan needed too. Being allowed to list a folder is also what makes Windows mind how
@@ -101,15 +101,25 @@ pub(super) struct Mark {
     volume: u64,
     /// `None` where the file system tells none.
     identity: Option<Identity>,
-    /// What there is to go by without an identity.
+    /// Without an identity, the place of its entry on the disk. The date alone is not enough:
+    /// exFAT counts it in steps of 10 ms, and a copy can be given that of the original.
+    place: Option<u64>,
     created: i64,
 }
 
 impl Mark {
     pub(super) fn of(folder: &File, facts: &VolumeFacts) -> io::Result<Self> {
+        let identity = identity_of(folder);
+        // A server may give another place each time, and would never be the same again.
+        let place = if identity.is_none() && !is_remote(folder) {
+            Some(entry_place(folder)?)
+        } else {
+            None
+        };
         Ok(Self {
             volume: facts.id,
-            identity: identity_of(folder),
+            identity,
+            place,
             created: basic_info(folder)?.CreationTime,
         })
     }
@@ -117,6 +127,17 @@ impl Mark {
     pub(super) fn id(&self) -> Option<[u8; 16]> {
         self.identity.map(|identity| identity.id)
     }
+}
+
+/// Where the entry of an open folder is on the disk, on a file system without ids. A rename puts
+/// it elsewhere, so the folder may no longer count as the same even with its old name back.
+fn entry_place(folder: &File) -> io::Result<u64> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and `info` is writable.
+    if unsafe { GetFileInformationByHandle(folder.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
 }
 
 /// Opens the root of a scan by its path, followed as the scan did, and holds it in place.

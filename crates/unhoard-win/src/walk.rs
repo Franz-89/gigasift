@@ -929,7 +929,7 @@ pub(crate) struct VolumeFacts {
 }
 
 /// Whether the open directory is on another computer, however its path is spelled.
-fn is_remote(directory: &File) -> bool {
+pub(crate) fn is_remote(directory: &File) -> bool {
     /// `FILE_REMOTE_DEVICE` among the characteristics of a device.
     const REMOTE: u32 = 0x10;
     // The type of the device and its characteristics.
