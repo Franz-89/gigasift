@@ -6,5 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 version.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+unhoard-core.workspace = true
+unhoard-win = { path = "../unhoard-win" }
+serde_json = "1"
+
+[build-dependencies]
+embed-manifest = "1.5.1"
+
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"

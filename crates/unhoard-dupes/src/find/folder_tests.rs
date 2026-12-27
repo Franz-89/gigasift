@@ -287,7 +287,7 @@ fn a_file_with_several_names_is_the_copy_to_keep() {
     let plain_file = world.file(TOP, "a", &plain(SMALL));
     let dir = world.dir(TOP, "d");
     let linked = world.name_of(dir, 50, "b", &plain(SMALL), 9);
-    world.name_of(TOP, 50, "c", &plain(SMALL), 9);
+    world.name_of(TOP, 50, "e", &plain(SMALL), 9);
     let (_, report) = report(world);
     assert_eq!(members(&report), [vec![plain_file, linked]]);
     assert_eq!(kept(&report), [(linked, KeepReason::SeveralNames)]);

@@ -1,0 +1,1132 @@
+//! Scanning directory by directory, for what the index of a volume cannot be read for.
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::mem::{self, MaybeUninit, offset_of};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use unhoard_core::record::{Flags, Link, Record};
+use unhoard_core::scan::{
+    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+};
+use unhoard_core::snapshot::SnapshotMeta;
+use unhoard_core::tree::{Tree, TreeBuilder};
+use windows_sys::Win32::Foundation::{
+    ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, ERROR_NOT_READY, ERROR_NOT_SUPPORTED,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW,
+};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemServices::{
+    FILE_SUPPORTS_HARD_LINKS, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_DFS,
+    IO_REPARSE_TAG_DFSR,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::volume::{DriveKind, QuietErrors, Volume};
+
+/// Ids from here up are the scanner's to give. NTFS does not reach them, and a system that does
+/// has its id replaced like one that does not fit 64 bits.
+const INVENTED_MIN: u64 = 0xFFFF_FFFF_0000_0000;
+/// The tree's id of the scanned folder; entries without one are numbered downwards from here.
+/// The tree keeps the value above it for itself.
+const ROOT_ID: u64 = u64::MAX - 1;
+/// Set in the tags of reparse points that stand for another name, as links do.
+const NAME_SURROGATE: u32 = 0x2000_0000;
+/// One read of a directory, in 8-byte units so that entries are aligned.
+const BUFFER_WORDS: usize = 8 * 1024;
+const MAX_THREADS: usize = 256;
+
+/// Scans a folder, or a volume, by listing its directories.
+pub struct WalkScanner {
+    pub root: PathBuf,
+    pub threads: usize,
+}
+
+/// Threads suited to the disk: seeking disks slow down when asked for many places at once.
+pub fn default_threads(volume: &Volume) -> usize {
+    if volume.kind == DriveKind::Network {
+        4
+    } else if volume.kind == DriveKind::Removable || volume.rotational == Some(true) {
+        2
+    } else {
+        let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+        cores.saturating_mul(2).min(32)
+    }
+}
+
+/// The most memory this process has had in use, in bytes; zero if Windows does not say.
+pub fn peak_memory() -> u64 {
+    let size = mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = MaybeUninit::<PROCESS_MEMORY_COUNTERS>::zeroed();
+    // SAFETY: the pseudo handle of this process is always valid and `counters` is writable
+    // for the size passed.
+    let read = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), counters.as_mut_ptr(), size) };
+    if read == 0 {
+        return 0;
+    }
+    // SAFETY: plain integers, zeroed before the call filled them.
+    unsafe { counters.assume_init() }.PeakWorkingSetSize as u64
+}
+
+impl Scanner for WalkScanner {
+    fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
+        let _quiet = QuietErrors::new();
+        let taken_at = unix_now();
+        if progress.is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
+        let root = absolute(&self.root)?;
+        let opened = verbatim(&root);
+        // Followed even if it is a junction: it is what the user chose.
+        let directory = open_root(&opened).map_err(open_error)?;
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir() {
+            return Err(ScanError::Unsupported(format!(
+                "{} is not a folder",
+                root.display()
+            )));
+        }
+        let volume = volume_facts(&directory)?;
+
+        let mut builder = TreeBuilder::new(ROOT_ID, root.as_os_str().as_encoded_bytes());
+        builder.add(&Record {
+            file_id: ROOT_ID,
+            links: &[],
+            logical: 0,
+            allocated: 0,
+            modified: unix_time(metadata.last_write_time() as i64),
+            flags: flags(metadata.file_attributes(), 0) | Flags::DIRECTORY,
+        });
+        let walk = Walk {
+            progress,
+            hard_links: volume.hard_links,
+            without_ids: AtomicBool::new(false),
+            state: Mutex::new(State {
+                builder,
+                ids: HashMap::new(),
+                next_id: ROOT_ID - 1,
+                pending: Vec::new(),
+                busy: 0,
+                stopped: false,
+                out_of_ids: false,
+                unreadable: 0,
+            }),
+            changed: Condvar::new(),
+        };
+
+        // Here, so that a root that cannot be listed is an error and not an empty result.
+        let mut buffer = vec![0u64; BUFFER_WORDS];
+        let threads = self.threads.clamp(1, MAX_THREADS);
+        walk.list(&directory, &Arc::new(opened.clone()), ROOT_ID, &mut buffer)
+            .map_err(open_error)?;
+        drop(directory);
+        walk.run(threads)?;
+
+        if progress.is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
+        let State {
+            builder,
+            ids,
+            pending,
+            unreadable,
+            out_of_ids,
+            ..
+        } = walk
+            .state
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if out_of_ids {
+            return Err(ScanError::Unsupported(
+                "too many entries without a file id".to_string(),
+            ));
+        }
+        // Before the tree is linked, which needs memory of its own.
+        drop((ids, pending));
+        // A drive unplugged on the way would otherwise look like many closed folders.
+        if unreadable > 0 {
+            open_root(&opened).map_err(open_error)?;
+        }
+        let tree = builder.finish();
+        Ok(ScanOutcome {
+            unreadable: unreadable.saturating_add(tree.skipped()),
+            tree,
+            meta: SnapshotMeta {
+                volume_id: volume.id,
+                taken_at,
+                cursor: Vec::new(),
+            },
+            method: Method::Walk,
+        })
+    }
+
+    fn refresh(
+        &self,
+        _tree: &mut Tree,
+        _meta: &mut SnapshotMeta,
+        _progress: &Progress,
+    ) -> Result<Refresh, ScanError> {
+        Ok(Refresh::FullScanNeeded(FullScanReason::NotSupported))
+    }
+}
+
+/// A directory that is still to be listed.
+struct Pending {
+    /// Shared by the directories next to each other, so that the queue stays small.
+    parent: Arc<OsString>,
+    name: OsString,
+    id: u64,
+}
+
+struct State {
+    builder: TreeBuilder,
+    /// The tree's id of every file whose id does not fit 64 bits, as on ReFS. Elsewhere the
+    /// file system's id is the tree's, and nothing has to be remembered.
+    ids: HashMap<[u8; 16], u64>,
+    next_id: u64,
+    /// A stack: going deep first keeps it short.
+    pending: Vec<Pending>,
+    /// Workers that may still add to `pending`.
+    busy: usize,
+    stopped: bool,
+    /// An entry needed an id and none was left: the tree would be wrong.
+    out_of_ids: bool,
+    unreadable: u64,
+}
+
+struct Walk<'a> {
+    progress: &'a Progress,
+    /// Without them a repeated id is not a second name of a file.
+    hard_links: bool,
+    /// Set once the file system has refused to list ids.
+    without_ids: AtomicBool,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+/// Marks a worker as idle again, however it stops being busy.
+struct Busy<'a, 'b>(&'a Walk<'b>);
+
+impl Drop for Busy<'_, '_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.busy -= 1;
+        // A worker that panicked must not leave the others waiting for its directories.
+        state.stopped |= thread::panicking();
+        if state.stopped || (state.busy == 0 && state.pending.is_empty()) {
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+impl Walk<'_> {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lists every pending directory, and those found on the way, on `threads` threads.
+    fn run(&self, threads: usize) -> Result<(), ScanError> {
+        thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(threads);
+            let mut failure = None;
+            for _ in 0..threads {
+                match thread::Builder::new().spawn_scoped(scope, || self.work()) {
+                    Ok(worker) => workers.push(worker),
+                    // Fewer threads only make the scan slower.
+                    Err(error) => {
+                        failure = Some(ScanError::Io(error));
+                        break;
+                    }
+                }
+            }
+            if !workers.is_empty() {
+                failure = None;
+            }
+            for worker in workers {
+                if worker.join().is_err() {
+                    failure = Some(ScanError::Io(io::Error::other("a scan thread failed")));
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        })
+    }
+
+    fn work(&self) {
+        let _quiet = QuietErrors::new();
+        let mut buffer = vec![0u64; BUFFER_WORDS];
+        loop {
+            let next = {
+                let mut state = self.lock();
+                loop {
+                    state.stopped |= self.progress.is_cancelled();
+                    if state.stopped {
+                        break None;
+                    }
+                    if let Some(next) = state.pending.pop() {
+                        state.busy += 1;
+                        break Some(next);
+                    }
+                    if state.busy == 0 {
+                        break None;
+                    }
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let Some(next) = next else {
+                self.changed.notify_all();
+                return;
+            };
+            let _busy = Busy(self);
+            let path = Arc::new(join(&next.parent, &next.name));
+            let listed = open_below(&path)
+                .and_then(|directory| self.list(&directory, &path, next.id, &mut buffer));
+            if listed.is_err() {
+                self.lock().unreadable += 1;
+            }
+        }
+    }
+
+    /// Adds the entries of one open directory, a buffer at a time.
+    fn list(
+        &self,
+        directory: &File,
+        path: &Arc<OsString>,
+        id: u64,
+        buffer: &mut [u64],
+    ) -> io::Result<()> {
+        let mut class = if self.without_ids.load(Ordering::Relaxed) {
+            Class::Full
+        } else {
+            Class::Extended
+        };
+        let mut first = true;
+        while !self.progress.is_cancelled() {
+            if let Err(error) = read_entries(directory, class.of(first), buffer) {
+                let code = error.raw_os_error().map(|code| code as u32);
+                match code {
+                    Some(ERROR_NO_MORE_FILES) => break,
+                    // What an empty directory without `.` and `..` may answer.
+                    Some(ERROR_FILE_NOT_FOUND) if first => break,
+                    Some(
+                        ERROR_INVALID_PARAMETER
+                        | ERROR_NOT_SUPPORTED
+                        | ERROR_INVALID_LEVEL
+                        | ERROR_INVALID_FUNCTION,
+                    ) if first && class == Class::Extended => {
+                        class = Class::Full;
+                        self.without_ids.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    _ => return Err(error),
+                }
+            }
+            first = false;
+            let (mut entries, damaged) = parse(bytes(buffer), class);
+            let unmeasured = measure(&mut entries, |name| real_size(&join(path, name)));
+            self.add(&entries, path, id, damaged.saturating_add(unmeasured));
+        }
+        Ok(())
+    }
+
+    fn add(&self, entries: &[Entry], path: &Arc<OsString>, parent_id: u64, unreadable: u64) {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        state.unreadable = state.unreadable.saturating_add(unreadable);
+        let waiting = state.pending.len();
+        let mut allocated = 0u64;
+        for entry in entries {
+            let directory = entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let flags = flags(entry.attributes, entry.tag);
+            // Directories have one name, and a number of their own keeps a server that
+            // repeats ids from mixing up what they hold.
+            let shared = entry.file_id.filter(|_| self.hard_links && !directory);
+            let Some(id) = state.id_for(shared) else {
+                state.out_of_ids = true;
+                state.stopped = true;
+                break;
+            };
+            // Every name counts here: telling the second ones apart would need all ids.
+            allocated = allocated.saturating_add(entry.allocated);
+            state.builder.add(&Record {
+                file_id: id,
+                links: &[Link {
+                    parent_id,
+                    name: entry.name.as_encoded_bytes(),
+                }],
+                // The size of a directory is that of its own bookkeeping, not of any content.
+                logical: if directory { 0 } else { entry.logical },
+                allocated: entry.allocated,
+                modified: entry.modified,
+                flags,
+            });
+            // Opening a folder that is all in the cloud would fetch it.
+            let remote = entry.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
+            if directory && !flags.contains(Flags::LINK) && !remote {
+                state.pending.push(Pending {
+                    parent: Arc::clone(path),
+                    name: entry.name.clone(),
+                    id,
+                });
+            }
+        }
+        let found = state.pending.len() - waiting;
+        drop(guard);
+        for _ in 0..found.min(MAX_THREADS) {
+            self.changed.notify_one();
+        }
+        self.progress.add_items(entries.len() as u64);
+        self.progress.add_bytes(allocated);
+    }
+}
+
+impl State {
+    /// The tree's id for a name, given the file system's id if names can share it. `None`
+    /// once every invented id is taken.
+    fn id_for(&mut self, shared: Option<[u8; 16]>) -> Option<u64> {
+        if let Some(wide) = shared {
+            let value = u128::from_le_bytes(wide);
+            if let Ok(narrow) = u64::try_from(value)
+                && narrow < INVENTED_MIN
+            {
+                return Some(narrow);
+            }
+            if let Some(&id) = self.ids.get(&wide) {
+                return Some(id);
+            }
+        }
+        let id = self.next_id;
+        if id < INVENTED_MIN {
+            return None;
+        }
+        // Cannot wrap: the lowest invented id is far above zero.
+        self.next_id -= 1;
+        if let Some(wide) = shared {
+            self.ids.insert(wide, id);
+        }
+        Some(id)
+    }
+}
+
+/// How directories are listed: with file ids, or without where the file system has none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    Extended,
+    Full,
+}
+
+impl Class {
+    fn of(self, first: bool) -> FILE_INFO_BY_HANDLE_CLASS {
+        match self {
+            Self::Extended => FileIdExtdDirectoryInfo,
+            // The listing with ids has been refused on this handle: start over.
+            Self::Full if first => FileFullDirectoryRestartInfo,
+            Self::Full => FileFullDirectoryInfo,
+        }
+    }
+}
+
+/// What a listing says about one name.
+#[derive(Debug)]
+struct Entry {
+    name: OsString,
+    /// `None` where the file system gives no stable id.
+    file_id: Option<[u8; 16]>,
+    attributes: u32,
+    /// The reparse tag, zero if the entry is not a reparse point.
+    tag: u32,
+    logical: u64,
+    allocated: u64,
+    modified: i64,
+}
+
+impl Entry {
+    /// Whether the listed allocation can be wrong. It is right for compressed and sparse
+    /// files, but zero for files compressed for programs, which show no attribute at all.
+    /// Of a file kept in the cloud only what is listed as local is in doubt.
+    fn needs_real_size(&self) -> bool {
+        const RECALL: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        if self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            || flags(self.attributes, self.tag).contains(Flags::LINK)
+        {
+            false
+        } else if self.attributes & RECALL != 0 {
+            self.allocated > 0
+        } else {
+            self.allocated == 0 && self.logical > 0
+        }
+    }
+}
+
+/// Asks for the sizes in doubt. Returns how many could not be had; those keep what was listed.
+fn measure(entries: &mut [Entry], ask: impl Fn(&OsStr) -> Option<u64>) -> u64 {
+    let mut failed = 0;
+    for entry in entries.iter_mut().filter(|entry| entry.needs_real_size()) {
+        match ask(&entry.name) {
+            Some(allocated) => entry.allocated = allocated,
+            None => failed += 1,
+        }
+    }
+    failed
+}
+
+fn flags(attributes: u32, tag: u32) -> Flags {
+    let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let cloud_tag = reparse && tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD;
+    let recall = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    [
+        (attributes & FILE_ATTRIBUTE_DIRECTORY != 0, Flags::DIRECTORY),
+        (
+            // Junctions, symbolic links and every other name surrogate, and the referrals
+            // of a distributed file system, which lead to another server.
+            reparse
+                && (tag & NAME_SURROGATE != 0
+                    || matches!(tag, IO_REPARSE_TAG_DFS | IO_REPARSE_TAG_DFSR)),
+            Flags::LINK,
+        ),
+        (cloud_tag || attributes & recall != 0, Flags::CLOUD),
+        (
+            attributes & FILE_ATTRIBUTE_COMPRESSED != 0,
+            Flags::COMPRESSED,
+        ),
+        (attributes & FILE_ATTRIBUTE_SYSTEM != 0, Flags::SYSTEM),
+        (attributes & FILE_ATTRIBUTE_HIDDEN != 0, Flags::HIDDEN),
+    ]
+    .into_iter()
+    .filter(|&(set, _)| set)
+    .fold(Flags::default(), |all, (_, flag)| all | flag)
+}
+
+/// The entries in one filled buffer, `.` and `..` left out, and how many were damaged: a
+/// server may send anything.
+fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
+    // The two layouts agree up to the size of the extended attributes.
+    let name_at = match class {
+        Class::Extended => offset_of!(FILE_ID_EXTD_DIR_INFO, FileName),
+        Class::Full => offset_of!(FILE_FULL_DIR_INFO, FileName),
+    };
+    let mut entries = Vec::new();
+    let mut damaged = 0;
+    let mut rest = buffer;
+    loop {
+        if rest.len() < name_at {
+            return (entries, damaged + 1);
+        }
+        let next = u32_at(rest, offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset)) as usize;
+        let length = u32_at(rest, offset_of!(FILE_FULL_DIR_INFO, FileNameLength)) as usize;
+        let Some(name) = rest[name_at..].get(..length) else {
+            return (entries, damaged + 1);
+        };
+        let even = length.is_multiple_of(2);
+        let name: Vec<u16> = name
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
+            .collect();
+
+        let dots = even && matches!(name[..], [0x2e] | [0x2e, 0x2e]);
+        // A separator would make the path lead somewhere else.
+        let usable = even
+            && !name.is_empty()
+            && !name
+                .iter()
+                .any(|&unit| unit == 0 || unit == u16::from(b'\\') || unit == u16::from(b'/'));
+        damaged += u64::from(!dots && !usable);
+        if !dots && usable {
+            let attributes = u32_at(rest, offset_of!(FILE_FULL_DIR_INFO, FileAttributes));
+            let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            let (tag, file_id) = match class {
+                Class::Extended => {
+                    let mut id = [0; 16];
+                    id.copy_from_slice(&rest[offset_of!(FILE_ID_EXTD_DIR_INFO, FileId)..][..16]);
+                    (
+                        u32_at(rest, offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag)),
+                        // All zeros or all ones stand for "no id".
+                        Some(id).filter(|id| *id != [0; 16] && *id != [0xff; 16]),
+                    )
+                }
+                // Without ids, the size of the extended attributes holds the tag.
+                Class::Full => (u32_at(rest, offset_of!(FILE_FULL_DIR_INFO, EaSize)), None),
+            };
+            let size = |at| u64::try_from(i64_at(rest, at)).unwrap_or(0);
+            entries.push(Entry {
+                name: OsString::from_wide(&name),
+                file_id,
+                attributes,
+                tag: if reparse { tag } else { 0 },
+                logical: size(offset_of!(FILE_FULL_DIR_INFO, EndOfFile)),
+                allocated: size(offset_of!(FILE_FULL_DIR_INFO, AllocationSize)),
+                modified: unix_time(i64_at(rest, offset_of!(FILE_FULL_DIR_INFO, LastWriteTime))),
+            });
+        }
+        if next == 0 {
+            return (entries, damaged);
+        }
+        // An entry that starts inside this one is made of its bytes.
+        match rest.get(next..) {
+            Some(after) if next >= name_at + length => rest = after,
+            _ => return (entries, damaged + 1),
+        }
+    }
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    let mut value = [0; 4];
+    value.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_le_bytes(value)
+}
+
+fn i64_at(bytes: &[u8], at: usize) -> i64 {
+    let mut value = [0; 8];
+    value.copy_from_slice(&bytes[at..at + 8]);
+    i64::from_le_bytes(value)
+}
+
+fn bytes(buffer: &[u64]) -> &[u8] {
+    // SAFETY: the same memory, and every byte of an integer is a valid `u8`.
+    unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), mem::size_of_val(buffer)) }
+}
+
+fn read_entries(
+    directory: &File,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+    buffer: &mut [u64],
+) -> io::Result<()> {
+    // Entries of an earlier read must not be taken for new ones.
+    buffer.fill(0);
+    // SAFETY: the handle is open and `buffer` is writable for the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            class,
+            buffer.as_mut_ptr().cast(),
+            mem::size_of_val(buffer) as u32,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_root(path: &OsStr) -> io::Result<File> {
+    open_directory(path, FILE_FLAG_OPEN_NO_RECALL)
+}
+
+/// What is on this disk and nothing else: a reparse point is opened itself, so a junction put
+/// here since the listing is not followed, and nothing is fetched from elsewhere.
+fn open_below(path: &OsStr) -> io::Result<File> {
+    open_directory(
+        path,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+    )
+}
+
+fn open_directory(path: &OsStr, extra_flags: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | extra_flags)
+        .open(path)
+}
+
+/// The space a file takes, asked without reading it and so without downloading it.
+fn real_size(path: &OsStr) -> Option<u64> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+        )
+        .open(path)
+        .ok()?;
+    let mut info = MaybeUninit::<FILE_STANDARD_INFO>::zeroed();
+    // SAFETY: the handle is open and `info` is writable for the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            info.as_mut_ptr().cast(),
+            mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    // SAFETY: integers and booleans that are zero or were set by the call.
+    u64::try_from(unsafe { info.assume_init() }.AllocationSize).ok()
+}
+
+struct VolumeFacts {
+    id: u64,
+    hard_links: bool,
+}
+
+/// About the volume that holds an open directory.
+fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
+    let mut serial = 0;
+    let mut features = 0;
+    // SAFETY: the handle is open, the two outputs are writable and the others may be null.
+    let read = unsafe {
+        GetVolumeInformationByHandleW(
+            directory.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            &mut serial,
+            ptr::null_mut(),
+            &mut features,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    // Some network file systems do not answer: their files then count name by name.
+    let (serial, features) = if read == 0 {
+        (0, 0)
+    } else {
+        (serial, features)
+    };
+
+    let mut info = MaybeUninit::<FILE_ID_INFO>::zeroed();
+    // SAFETY: the handle is open and `info` is writable for the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    // SAFETY: plain integers, zeroed before the call.
+    let long = unsafe { info.assume_init() }.VolumeSerialNumber;
+    Ok(VolumeFacts {
+        // The same number as for the volume list: 64 bits where the file system has them.
+        id: if read != 0 && long != 0 {
+            long
+        } else {
+            u64::from(serial)
+        },
+        hard_links: features & FILE_SUPPORTS_HARD_LINKS != 0,
+    })
+}
+
+/// The full path, with `C:` meaning the drive and not the current directory on it.
+pub fn absolute(path: &Path) -> io::Result<PathBuf> {
+    match path.as_os_str().as_encoded_bytes() {
+        [letter, b':'] if letter.is_ascii_alphabetic() => {
+            Ok(format!("{}:\\", *letter as char).into())
+        }
+        _ => std::path::absolute(path),
+    }
+}
+
+/// The `\\?\` spelling, which has no length limit and takes names as they are.
+fn verbatim(absolute: &Path) -> OsString {
+    let units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let separator = u16::from(b'\\');
+    let (prefix, rest) = match units[..] {
+        [a, b, c, ..]
+            if a == separator
+                && b == separator
+                && (c == u16::from(b'?') || c == u16::from(b'.')) =>
+        {
+            ("", &units[..])
+        }
+        [a, b, ..] if a == separator && b == separator => (r"\\?\UNC\", &units[2..]),
+        _ => (r"\\?\", &units[..]),
+    };
+    let mut path = OsString::from(prefix);
+    path.push(OsString::from_wide(rest));
+    path
+}
+
+/// By hand: `PathBuf::push` would let a name such as `C:` replace the path.
+fn join(directory: &OsStr, name: &OsStr) -> OsString {
+    let mut path = OsString::with_capacity(directory.len() + 1 + name.len());
+    path.push(directory);
+    if !directory.as_encoded_bytes().ends_with(b"\\") {
+        path.push("\\");
+    }
+    path.push(name);
+    path
+}
+
+fn open_error(error: io::Error) -> ScanError {
+    let gone = [
+        ERROR_NOT_READY,
+        ERROR_BAD_NETPATH,
+        ERROR_BAD_NET_NAME,
+        ERROR_INVALID_DRIVE,
+        ERROR_INVALID_NAME,
+    ];
+    match error.raw_os_error() {
+        Some(code) if gone.contains(&(code as u32)) => ScanError::NotFound,
+        _ => error.into(),
+    }
+}
+
+/// From hundreds of nanoseconds since 1601; zero means unknown.
+fn unix_time(file_time: i64) -> i64 {
+    const TO_1970: i64 = 116_444_736_000_000_000;
+    if file_time <= 0 {
+        return i64::MIN;
+    }
+    (file_time - TO_1970).div_euclid(10_000_000)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SPARSE_FILE,
+    };
+
+    use super::*;
+
+    /// One entry as the system would lay it out.
+    fn raw(class: Class, name: &str, attributes: u32, tag: u32, id: u8, next: u32) -> Vec<u8> {
+        let name_at = match class {
+            Class::Extended => offset_of!(FILE_ID_EXTD_DIR_INFO, FileName),
+            Class::Full => offset_of!(FILE_FULL_DIR_INFO, FileName),
+        };
+        let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut bytes = vec![0; (name_at + name.len()).next_multiple_of(8)];
+        let mut put = |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
+        put(0, &next.to_le_bytes());
+        put(
+            offset_of!(FILE_FULL_DIR_INFO, EndOfFile),
+            &10i64.to_le_bytes(),
+        );
+        put(
+            offset_of!(FILE_FULL_DIR_INFO, AllocationSize),
+            &16i64.to_le_bytes(),
+        );
+        put(
+            offset_of!(FILE_FULL_DIR_INFO, FileAttributes),
+            &attributes.to_le_bytes(),
+        );
+        put(
+            offset_of!(FILE_FULL_DIR_INFO, FileNameLength),
+            &(name.len() as u32).to_le_bytes(),
+        );
+        match class {
+            Class::Extended => {
+                put(
+                    offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag),
+                    &tag.to_le_bytes(),
+                );
+                put(offset_of!(FILE_ID_EXTD_DIR_INFO, FileId), &[id; 16]);
+            }
+            Class::Full => put(offset_of!(FILE_FULL_DIR_INFO, EaSize), &tag.to_le_bytes()),
+        }
+        put(name_at, &name);
+        bytes
+    }
+
+    #[test]
+    fn both_layouts_are_read() {
+        for (class, id) in [(Class::Extended, Some([7; 16])), (Class::Full, None)] {
+            let size = raw(class, "..", 0, 0, 0, 0).len() as u32;
+            let mut buffer = raw(class, "..", FILE_ATTRIBUTE_DIRECTORY, 0, 1, size);
+            buffer.extend(raw(
+                class,
+                "link",
+                FILE_ATTRIBUTE_REPARSE_POINT,
+                0xA000_000C,
+                7,
+                0,
+            ));
+
+            let (entries, damaged) = parse(&buffer, class);
+
+            assert_eq!(damaged, 0, "{class:?}");
+            assert_eq!(entries.len(), 1, "{class:?}");
+            assert_eq!(entries[0].name, "link");
+            assert_eq!(entries[0].file_id, id);
+            assert_eq!(entries[0].tag, 0xA000_000C);
+            assert_eq!((entries[0].logical, entries[0].allocated), (10, 16));
+        }
+    }
+
+    #[test]
+    fn missing_ids_are_not_ids() {
+        for byte in [0, 0xff] {
+            let buffer = raw(Class::Extended, "a", FILE_ATTRIBUTE_NORMAL, 0, byte, 0);
+
+            assert_eq!(parse(&buffer, Class::Extended).0[0].file_id, None);
+        }
+    }
+
+    #[test]
+    fn malformed_buffers_are_counted_without_a_panic() {
+        let good = raw(Class::Extended, "a", 0, 0, 1, 0);
+        let outside = raw(Class::Extended, "a", 0, 0, 1, u32::MAX);
+        let overlapping = raw(Class::Extended, "a", 0, 0, 1, 8);
+        let length_at = offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+        let mut long = good.clone();
+        long[length_at..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        for (buffer, read) in [
+            (&good[..40], 0),
+            (&long[..], 0),
+            (&outside[..], 1),
+            (&overlapping[..], 1),
+        ] {
+            let (entries, damaged) = parse(buffer, Class::Extended);
+
+            assert_eq!((entries.len(), damaged), (read, 1));
+        }
+    }
+
+    #[test]
+    fn a_bad_entry_does_not_hide_the_ones_after_it() {
+        let length_at = offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+        let mut odd = raw(Class::Extended, "abc", 0, 0, 1, 0);
+        odd[length_at..][..4].copy_from_slice(&5u32.to_le_bytes());
+        let mut bad = vec![
+            raw(Class::Extended, "a/b", 0, 0, 1, 0),
+            raw(Class::Extended, r"..\up", 0, 0, 1, 0),
+            raw(Class::Extended, "", 0, 0, 1, 0),
+            odd,
+        ];
+        let mut buffer = Vec::new();
+        for entry in &mut bad {
+            let size = entry.len() as u32;
+            entry[..4].copy_from_slice(&size.to_le_bytes());
+            buffer.extend_from_slice(entry);
+        }
+        buffer.extend(raw(Class::Extended, "good", 0, 0, 2, 0));
+
+        let (entries, damaged) = parse(&buffer, Class::Extended);
+
+        assert_eq!(damaged, 4);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "good");
+    }
+
+    /// File systems without ids are not at hand, so the listing they get is asked of NTFS.
+    #[test]
+    fn a_listing_without_ids_names_the_same_files() {
+        let folder = tempfile::TempDir::new().unwrap();
+        std::fs::write(folder.path().join("one"), [0; 20]).unwrap();
+        std::fs::create_dir(folder.path().join("two")).unwrap();
+        let directory = open_directory(folder.path().as_os_str(), 0).unwrap();
+        let mut buffer = vec![0u64; BUFFER_WORDS];
+
+        read_entries(&directory, Class::Full.of(true), &mut buffer).unwrap();
+        let (mut entries, damaged) = parse(bytes(&buffer), Class::Full);
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        assert_eq!(damaged, 0);
+        let listed: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.name.to_str().unwrap(), entry.logical))
+            .collect();
+        assert_eq!(listed, [("one", 20), ("two", 0)]);
+    }
+
+    #[test]
+    fn every_name_surrogate_and_dfs_referral_is_a_link() {
+        let point = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+        // Junction, symbolic link, WSL link, container link, DFS and DFSR.
+        for tag in [
+            0xA000_0003,
+            0xA000_000C,
+            0xA000_001D,
+            0xA000_0027,
+            0x8000_000A,
+            0x8000_0012,
+        ] {
+            assert!(flags(point, tag).contains(Flags::LINK), "{tag:x}");
+        }
+        // The cloud tags differ in one nibble.
+        for tag in [IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD | 0x7000] {
+            assert!(!flags(point, tag).contains(Flags::LINK));
+            assert!(flags(point, tag).contains(Flags::CLOUD));
+        }
+        assert_eq!(flags(point, 0x8000_0017), Flags::DIRECTORY);
+    }
+
+    fn entry(attributes: u32, logical: u64, allocated: u64) -> Entry {
+        Entry {
+            name: "a".into(),
+            file_id: None,
+            attributes,
+            tag: 0,
+            logical,
+            allocated,
+            modified: 0,
+        }
+    }
+
+    #[test]
+    fn only_sizes_the_listing_gets_wrong_are_asked_again() {
+        for (attributes, logical, allocated, asked) in [
+            (FILE_ATTRIBUTE_NORMAL, 10, 16, false),
+            (FILE_ATTRIBUTE_NORMAL, 0, 0, false),
+            (FILE_ATTRIBUTE_NORMAL, 10, 0, true),
+            (FILE_ATTRIBUTE_COMPRESSED, 10, 16, false),
+            (FILE_ATTRIBUTE_SPARSE_FILE, 10, 16, false),
+            (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 10, 0, false),
+            (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 10, 16, true),
+            (FILE_ATTRIBUTE_DIRECTORY, 10, 0, false),
+        ] {
+            let needed = entry(attributes, logical, allocated).needs_real_size();
+
+            assert_eq!(needed, asked, "{attributes:x} {logical} {allocated}");
+        }
+    }
+
+    #[test]
+    fn a_size_that_cannot_be_had_is_kept_and_counted() {
+        let mut entries = [entry(FILE_ATTRIBUTE_NORMAL, 10, 0)];
+        assert_eq!(measure(&mut entries, |_| None), 1);
+        assert_eq!(entries[0].allocated, 0);
+
+        assert_eq!(measure(&mut entries, |_| Some(4096)), 0);
+        assert_eq!(entries[0].allocated, 4096);
+    }
+
+    #[test]
+    fn system_ids_never_land_on_invented_ones() {
+        let mut state = State {
+            builder: TreeBuilder::new(ROOT_ID, b"root"),
+            ids: HashMap::new(),
+            next_id: ROOT_ID - 1,
+            pending: Vec::new(),
+            busy: 0,
+            stopped: false,
+            out_of_ids: false,
+            unreadable: 0,
+        };
+        let narrow = |id: u64| Some(u128::from(id).to_le_bytes());
+        const LIMIT: u64 = 0xFFFF_FFFF_0000_0000;
+        assert_eq!(state.id_for(narrow(LIMIT - 1)), Some(LIMIT - 1));
+        assert!(state.ids.is_empty());
+
+        let mut given = vec![Some(ROOT_ID), state.id_for(None), state.id_for(None)];
+        assert_eq!(given[1..], [Some(ROOT_ID - 1), Some(ROOT_ID - 2)]);
+        for system in [
+            LIMIT,
+            LIMIT + 1,
+            ROOT_ID,
+            ROOT_ID - 1,
+            ROOT_ID - 2,
+            u64::MAX,
+        ] {
+            let id = state.id_for(narrow(system));
+            assert_eq!(state.id_for(narrow(system)), id, "{system:x}");
+            assert!(!given.contains(&id), "{system:x} got {id:x?}");
+            given.push(id);
+        }
+    }
+
+    #[test]
+    fn running_out_of_invented_ids_stops_the_scan_without_reusing_one() {
+        let progress = Progress::default();
+        let walk = Walk {
+            progress: &progress,
+            hard_links: true,
+            without_ids: AtomicBool::new(false),
+            state: Mutex::new(State {
+                builder: TreeBuilder::new(ROOT_ID, b"root"),
+                ids: HashMap::new(),
+                next_id: INVENTED_MIN,
+                pending: Vec::new(),
+                busy: 0,
+                stopped: false,
+                out_of_ids: false,
+                unreadable: 0,
+            }),
+            changed: Condvar::new(),
+        };
+        let entries = [
+            entry(FILE_ATTRIBUTE_NORMAL, 1, 8),
+            entry(FILE_ATTRIBUTE_NORMAL, 1, 8),
+        ];
+
+        walk.add(&entries, &Arc::new(OsString::from("x")), ROOT_ID, 0);
+
+        let mut state = walk.lock();
+        assert!(state.out_of_ids && state.stopped);
+        assert_eq!(state.id_for(None), None);
+        let builder = mem::replace(&mut state.builder, TreeBuilder::new(ROOT_ID, b"root"));
+        let tree = builder.finish();
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree.nodes_of(INVENTED_MIN).len(), 1);
+    }
+
+    #[test]
+    fn ids_that_fit_are_kept_and_the_others_numbered() {
+        let mut state = State {
+            builder: TreeBuilder::new(ROOT_ID, b"root"),
+            ids: HashMap::new(),
+            next_id: ROOT_ID - 1,
+            pending: Vec::new(),
+            busy: 0,
+            stopped: false,
+            out_of_ids: false,
+            unreadable: 0,
+        };
+        let mut narrow = [0; 16];
+        narrow[0] = 7;
+        let mut wide = narrow;
+        wide[15] = 1;
+
+        assert_eq!(state.id_for(Some(narrow)), Some(7));
+        assert!(state.ids.is_empty());
+        let first = state.id_for(Some(wide));
+        assert_eq!(state.id_for(Some(wide)), first);
+        assert_ne!(state.id_for(None), first);
+        assert_eq!(state.ids.len(), 1);
+    }
+
+    #[test]
+    fn paths_are_spelled_without_limits() {
+        for (path, spelled) in [
+            (r"C:\", r"\\?\C:\"),
+            (r"C:\a\b", r"\\?\C:\a\b"),
+            (r"\\server\share\a", r"\\?\UNC\server\share\a"),
+            (r"\\?\C:\a", r"\\?\C:\a"),
+        ] {
+            assert_eq!(verbatim(Path::new(path)), spelled);
+        }
+        assert_eq!(join(r"\\?\C:\".as_ref(), "a".as_ref()), r"\\?\C:\a");
+        assert_eq!(join(r"\\?\C:\a".as_ref(), "C:".as_ref()), r"\\?\C:\a\C:");
+        assert_eq!(absolute(Path::new("c:")).unwrap(), Path::new(r"c:\"));
+    }
+
+    #[test]
+    fn times_are_counted_from_1970() {
+        assert_eq!(unix_time(0), i64::MIN);
+        assert_eq!(unix_time(116_444_736_000_000_000), 0);
+        assert_eq!(unix_time(116_444_736_000_000_000 - 1), -1);
+        assert_eq!(unix_time(116_444_736_000_000_000 + 25_000_000), 2);
+    }
+}

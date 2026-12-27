@@ -492,3 +492,96 @@ fn memory_stays_within_budget_with_directories_only() {
     println!("directories only: {per_entry:.1} bytes per entry, names excluded");
     assert!(per_entry <= 112.0, "{per_entry} bytes per entry");
 }
+
+/// Sizes of every folder, by path.
+fn folder_sizes(tree: &Tree) -> Vec<(Vec<u8>, u64, u64)> {
+    let mut sizes: Vec<_> = (0..tree.len() as u32)
+        .map(NodeId)
+        .filter(|&id| tree.flags(id).contains(Flags::DIRECTORY))
+        .map(|id| {
+            let totals = tree.totals(id);
+            (tree.path(id).join(&b'/'), totals.allocated, totals.files)
+        })
+        .collect();
+    sizes.sort();
+    sizes
+}
+
+#[test]
+fn shared_names_weigh_the_same_whatever_the_arrival_order() {
+    let mut items = vec![
+        dir(10, ROOT, b"b"),
+        dir(11, ROOT, b"a"),
+        dir(12, 10, b"deep"),
+        dir(13, 11, b"z"),
+        dir(14, ROOT, b"c"),
+        // Separate records of the same files, as a listing of folders gives them.
+        file(20, 12, b"one", 100),
+        file(20, 14, b"one", 100),
+        file(20, 13, b"two", 100),
+        file(21, 14, b"x", 7),
+        file(21, 10, b"y", 7),
+        file(22, 14, b"q", 3),
+        file(22, 14, b"p", 3),
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut first = None;
+    for _ in 0..100 {
+        for i in (1..items.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            items.swap(i, (seed % (i as u64 + 1)) as usize);
+        }
+        let sizes = folder_sizes(&build(&items));
+        assert_eq!(&sizes, first.get_or_insert_with(|| sizes.clone()));
+    }
+    let sizes = first.unwrap();
+    let of = |path: &str| {
+        let found = sizes.iter().find(|(p, ..)| p == path.as_bytes()).unwrap();
+        (found.1, found.2)
+    };
+    // The smallest paths are a/z/two, b/y and c/p.
+    assert_eq!(of("root/a/z"), (100, 1));
+    assert_eq!(of("root/a"), (100, 1));
+    assert_eq!(of("root/b/deep"), (0, 0));
+    assert_eq!(of("root/b"), (7, 1));
+    assert_eq!(of("root/c"), (3, 1));
+}
+
+#[test]
+fn shared_names_are_compared_component_by_component() {
+    // As one string "a.b\f" would come before "a\f"; as components "a" comes first.
+    let tree = build(&[
+        dir(10, ROOT, b"a.b"),
+        dir(11, ROOT, b"a"),
+        file(20, 10, b"f", 5),
+        file(20, 11, b"f", 5),
+    ]);
+    let folder = |id| tree.totals(node(&tree, id)).allocated;
+
+    assert_eq!((folder(11), folder(10)), (5, 0));
+}
+
+#[test]
+fn a_record_with_several_links_keeps_its_first() {
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    let links = [
+        Link {
+            parent_id: ROOT,
+            name: b"zzz",
+        },
+        Link {
+            parent_id: ROOT,
+            name: b"aaa",
+        },
+    ];
+    add(&mut builder, 20, &links, 4096, Flags::default());
+    let tree = builder.finish();
+    let sizes: Vec<_> = tree
+        .children(tree.root())
+        .map(|id| (tree.name(id), tree.totals(id).allocated))
+        .collect();
+
+    assert_eq!(sizes, [(&b"zzz"[..], 4096), (&b"aaa"[..], 0)]);
+}

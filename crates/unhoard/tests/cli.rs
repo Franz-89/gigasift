@@ -1,0 +1,226 @@
+#![cfg(windows)]
+
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn unhoard(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn system_root() -> String {
+    format!("{}\\", std::env::var("SystemDrive").unwrap().to_uppercase())
+}
+
+#[test]
+fn volumes_json_lists_the_system_drive() {
+    let output = unhoard(&["volumes", "--json"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    // A locked or offline drive of this PC is reported, and nothing else.
+    let warnings = String::from_utf8(output.stderr).unwrap();
+    for line in warnings.lines() {
+        assert!(line.starts_with("unhoard: warning: "), "{warnings}");
+    }
+    let volumes: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let system = volumes
+        .iter()
+        .find(|volume| volume["root"] == system_root().as_str())
+        .expect("the system drive is listed");
+
+    assert_eq!(system["file_system"], "NTFS");
+    assert_eq!(system["kind"], "fixed");
+    let total = system["total"].as_u64().unwrap();
+    let free = system["free"].as_u64().unwrap();
+    assert!(total > 1 << 30, "{total}");
+    assert!(free <= total, "{free} of {total}");
+    assert!(system["rotational"].is_boolean() || system["rotational"].is_null());
+    assert!(system["label"].is_string());
+    // A string: JSON readers that use doubles would round a 64-bit number.
+    let id = system["volume_id"].as_str().unwrap();
+    assert_eq!(id.len(), 16);
+    assert!(u64::from_str_radix(id, 16).unwrap() > 0);
+}
+
+#[test]
+fn volumes_prints_a_table() {
+    let output = unhoard(&["volumes"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    let header = lines.next().unwrap();
+    for column in [
+        "ROOT",
+        "LABEL",
+        "FILE SYSTEM",
+        "KIND",
+        "DISK",
+        "TOTAL",
+        "FREE",
+    ] {
+        assert!(header.contains(column), "{header}");
+    }
+    let system = lines
+        .find(|line| line.starts_with(&system_root()))
+        .expect("the system drive is listed");
+    assert!(system.contains("NTFS"), "{system}");
+    assert!(system.contains("fixed"), "{system}");
+    assert!(system.contains("iB"), "{system}");
+}
+
+fn assert_usage_error(args: &[&str], complaint: &str) {
+    let output = unhoard(args);
+
+    assert_eq!(output.status.code(), Some(2), "{args:?}");
+    assert!(output.stdout.is_empty(), "{args:?}");
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains(complaint), "{args:?}: {text}");
+    assert!(text.contains("Usage:"), "{args:?}: {text}");
+}
+
+#[test]
+fn unknown_command_exits_with_2() {
+    assert_usage_error(&["frobnicate"], "unknown command 'frobnicate'");
+}
+
+#[test]
+fn wrong_usage_exits_with_2() {
+    assert_usage_error(&[], "no command");
+    assert_usage_error(&["volumes", "--jsno"], "unexpected argument '--jsno'");
+    assert_usage_error(&["--frobnicate"], "unknown command '--frobnicate'");
+}
+
+#[test]
+fn help_with_extra_arguments_exits_with_2() {
+    assert_usage_error(&["--help", "--bogus"], "unexpected argument '--bogus'");
+    assert_usage_error(
+        &["volumes", "--help", "--bogus"],
+        "unexpected argument '--bogus'",
+    );
+    assert_usage_error(
+        &["volumes", "--help", "--json"],
+        "unexpected argument '--json'",
+    );
+    assert_usage_error(&["--version", "--help"], "unexpected argument '--help'");
+}
+
+#[test]
+fn help_and_version_are_printed() {
+    for args in [&["--help"][..], &["-h"], &["volumes", "--help"]] {
+        let output = unhoard(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Usage:"), "{args:?}: {text}");
+        assert!(text.contains("volumes [--json]"), "{args:?}: {text}");
+    }
+    for args in [["--version"], ["-V"]] {
+        let output = unhoard(&args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim_end(),
+            concat!("unhoard ", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
+#[cfg(target_env = "msvc")]
+#[test]
+fn executable_carries_the_application_manifest() {
+    let executable = std::fs::read(env!("CARGO_BIN_EXE_unhoard")).unwrap();
+    let executable = String::from_utf8_lossy(&executable);
+
+    for expected in [
+        "level=\"asInvoker\"",
+        ">true</longPathAware>",
+        ">UTF-8<",
+        // Windows 10 and 11.
+        "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}",
+    ] {
+        assert!(executable.contains(expected), "{expected}");
+    }
+}
+
+#[test]
+fn scan_folder_json_has_all_fields() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let big = folder.path().join("big");
+    std::fs::create_dir(&big).unwrap();
+    std::fs::write(big.join("data"), vec![1; 200_000]).unwrap();
+    std::fs::write(folder.path().join("note"), vec![1; 100_000]).unwrap();
+    let root = folder.path().to_str().unwrap();
+
+    let output = unhoard(&["scan", root, "--json", "--top", "2", "--full", "--no-save"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["method"], "walk");
+    assert_eq!(report["full_scan_reason"], "requested");
+    let scan_seconds = report["scan_seconds"].as_f64().unwrap();
+    assert!(scan_seconds >= 0.0);
+    assert!(report["total_seconds"].as_f64().unwrap() >= scan_seconds);
+    assert_eq!(report["files"], 2);
+    assert_eq!(report["dirs"], 2);
+    assert_eq!(report["logical"], 300_000);
+    assert!(report["allocated"].as_u64().unwrap() >= 300_000);
+    assert!(report["volume_used"].is_null());
+    assert!(report["unattributed"].is_null());
+    assert_eq!(report["unreadable"], 0);
+    assert!(report["peak_memory"].as_u64().unwrap() > 1 << 20);
+    let top = report["top"].as_array().unwrap();
+    assert_eq!(top.len(), 2);
+    // The folder and its only file weigh the same.
+    assert_eq!(top[0]["path"], format!("{root}\\big"));
+    assert_eq!(top[1]["path"], format!("{root}\\big\\data"));
+    assert!(top[0]["allocated"].as_u64().unwrap() >= 200_000);
+}
+
+#[test]
+fn scan_folder_prints_totals_and_largest_folders() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(folder.path().join("big")).unwrap();
+    std::fs::write(folder.path().join("big").join("data"), vec![1; 1 << 20]).unwrap();
+
+    let output = unhoard(&["scan", folder.path().to_str().unwrap()]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let value = |label: &str| {
+        let line = text.lines().find(|line| line.starts_with(label));
+        line.unwrap_or_else(|| panic!("{label}: {text}"))[label.len()..].trim()
+    };
+    assert_eq!(value("Files"), "1");
+    assert_eq!(value("Folders"), "2");
+    assert_eq!(value("File sizes"), "1.0 MiB");
+    assert_eq!(value("Size on disk"), "1.0 MiB");
+    let largest = text.lines().find(|line| line.ends_with("\\big")).unwrap();
+    assert!(largest.contains("1.0 MiB"), "{largest}");
+    assert!(!text.contains("data"), "{text}");
+}
+
+#[test]
+fn scan_missing_folder_exits_with_1() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let missing = folder.path().join("missing");
+
+    let output = unhoard(&["scan", missing.to_str().unwrap(), "--json"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("not found"), "{text}");
+}
+
+#[test]
+fn scan_wrong_usage_exits_with_2() {
+    assert_usage_error(&["scan"], "nothing to scan");
+    assert_usage_error(&["scan", "a", "b"], "unexpected argument 'b'");
+    assert_usage_error(&["scan", "a", "--top"], "--top needs a number");
+    assert_usage_error(&["scan", "a", "--top", "many"], "--top needs a number");
+    assert_usage_error(&["scan", "--jsno"], "unexpected argument '--jsno'");
+}

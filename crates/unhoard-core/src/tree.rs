@@ -2,9 +2,13 @@
 //!
 //! Depth comes from the disk and is unbounded, so nothing here recurses over it.
 
+mod apply;
+
 use std::iter;
 
 use crate::record::{Flags, Record};
+
+pub(crate) mod stored;
 
 const NONE: u32 = u32::MAX;
 const ROOT: u32 = 0;
@@ -68,6 +72,8 @@ pub struct TreeBuilder {
     names: Vec<u8>,
     /// Parent file id of each node, until `finish` turns it into an index.
     parent_ids: Vec<u64>,
+    /// Nodes that are not the first name of their record, in ascending order.
+    further_links: Vec<u32>,
     /// Both limits are lowered only by tests.
     node_limit: usize,
     name_limit: usize,
@@ -86,6 +92,7 @@ impl TreeBuilder {
             nodes: Vec::new(),
             names: Vec::new(),
             parent_ids: Vec::new(),
+            further_links: Vec::new(),
             // Indices are 32-bit and `NONE` is reserved.
             node_limit: NONE as usize,
             name_limit,
@@ -129,7 +136,12 @@ impl TreeBuilder {
             self.skipped += 1;
         }
         let is_directory = flags.contains(Flags::DIRECTORY);
+        let mut first = true;
         for link in record.links {
+            if !stored::is_component(link.name) {
+                self.skipped += 1;
+                continue;
+            }
             let node = Node {
                 file_id: record.file_id,
                 logical: record.logical,
@@ -146,6 +158,10 @@ impl TreeBuilder {
             };
             // One more slot is kept for the orphans node.
             if self.nodes.len() + 1 < self.node_limit && link.name.len() <= self.name_limit {
+                if !first {
+                    self.further_links.push(self.nodes.len() as u32);
+                }
+                first = false;
                 self.push(node, link.name, link.parent_id);
             } else {
                 self.skipped += 1;
@@ -153,9 +169,12 @@ impl TreeBuilder {
         }
     }
 
+    /// Links the records into a tree. Of the names of a file only one carries
+    /// its sizes: the first link if a single record holds them all, or else the
+    /// name with the smallest path, so that the order of arrival does not count.
+    /// A directory that comes twice keeps its first.
     pub fn finish(mut self) -> Tree {
         let by_file_id = self.index_by_file_id();
-        self.mark_extra_names(&by_file_id);
         let orphaned = self.resolve_parents(&by_file_id);
         let orphaned_cycles = self.cycle_members();
 
@@ -167,6 +186,8 @@ impl TreeBuilder {
             adopted: Vec::new(),
             orphans: None,
             skipped: self.skipped,
+            free: Vec::new(),
+            dead_name_bytes: 0,
         };
         if !orphaned.is_empty() || !orphaned_cycles.is_empty() {
             let mut adopted: Vec<(u32, u64)> = orphaned
@@ -177,6 +198,8 @@ impl TreeBuilder {
             adopted.sort_unstable();
             tree.adopt(adopted);
         }
+        // Once every node has the parent it will keep, as paths decide.
+        tree.mark_extra_names(&self.further_links);
         tree.link_children();
         // Before the sums, while every node still holds its own values.
         tree.keep_directory_values();
@@ -199,21 +222,6 @@ impl TreeBuilder {
         let mut index: Vec<u32> = (0..self.nodes.len() as u32).collect();
         index.sort_unstable_by_key(|&i| (self.nodes[i as usize].file_id, i));
         index
-    }
-
-    /// The first name of each file keeps the sizes; the others weigh nothing.
-    fn mark_extra_names(&mut self, by_file_id: &[u32]) {
-        for pair in by_file_id.windows(2) {
-            let file_id = self.nodes[pair[0] as usize].file_id;
-            let node = &mut self.nodes[pair[1] as usize];
-            if node.file_id == file_id {
-                node.flags = node.flags | Flags::EXTRA_NAME;
-                node.logical = 0;
-                node.allocated = 0;
-                node.files = 0;
-                node.dirs = 0;
-            }
-        }
     }
 
     /// Sets the parent of every node and returns those whose parent is not a
@@ -279,6 +287,9 @@ pub struct Tree {
     adopted: Vec<(u32, u64)>,
     orphans: Option<NodeId>,
     skipped: u64,
+    /// Slots left by removed nodes, waiting to be used again.
+    free: Vec<u32>,
+    dead_name_bytes: u64,
 }
 
 impl Tree {
@@ -286,10 +297,11 @@ impl Tree {
         NodeId(ROOT)
     }
 
-    /// Number of nodes, the root and the synthetic ones included.
+    /// Number of nodes, the root and the synthetic ones included. After
+    /// [`apply`](Self::apply) ids are not necessarily below it.
     #[allow(clippy::len_without_is_empty)] // The root is always there.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.nodes.len() - self.free.len()
     }
 
     pub fn name(&self, id: NodeId) -> &[u8] {
@@ -337,6 +349,11 @@ impl Tree {
     }
 
     /// Name of every component, the root first.
+    ///
+    /// The names are bytes from the disk or from a saved scan. Before acting on
+    /// a path, platform code must refuse a component below the root that its
+    /// system would read as more than one name, such as one with `\` on
+    /// Windows: a saved scan keeps it, because it is a legal name elsewhere.
     pub fn path(&self, id: NodeId) -> Vec<&[u8]> {
         let mut path: Vec<&[u8]> = iter::successors(Some(id), |&n| self.parent(n))
             .map(|n| self.name(n))
@@ -373,8 +390,12 @@ impl Tree {
         Some(self.adopted[found].1)
     }
 
-    /// Names that did not fit the tree (a root name is kept, cut short) and
+    /// Names that did not fit the tree (a root name is kept, cut short) or are
+    /// not one path component (empty, `.`, `..`, or with NUL or `/`), and
     /// records that came without any. The totals miss what was left out.
+    ///
+    /// The counter only grows: it tells that something was left out, not how
+    /// many files are missing now.
     pub fn skipped(&self) -> u64 {
         self.skipped
     }
@@ -386,6 +407,7 @@ impl Tree {
             + self.by_file_id.capacity() * size_of::<u32>()
             + self.directories.capacity() * size_of::<Directory>()
             + self.adopted.capacity() * size_of::<(u32, u64)>()
+            + self.free.capacity() * size_of::<u32>()
     }
 
     fn node(&self, id: NodeId) -> &Node {
@@ -416,6 +438,94 @@ impl Tree {
         self.adopted = adopted;
         self.adopted.shrink_to_fit();
         self.orphans = Some(NodeId(orphans));
+    }
+
+    /// One name of each file keeps the sizes; the others weigh nothing.
+    fn mark_extra_names(&mut self, further_links: &[u32]) {
+        let by_file_id = std::mem::take(&mut self.by_file_id);
+        let same_file =
+            |&a: &u32, &b: &u32| self.nodes[a as usize].file_id == self.nodes[b as usize].file_id;
+        let shared: Vec<&[u32]> = by_file_id
+            .chunk_by(same_file)
+            .filter(|names| names.len() > 1)
+            .collect();
+        let from_several_records = |names: &[u32]| {
+            let records = names
+                .iter()
+                .filter(|n| further_links.binary_search(n).is_err());
+            records.count() > 1
+        };
+        // A directory has one name; one listed twice was moved during the scan,
+        // and what it holds is already under the first.
+        let is_file = |n: u32| !self.nodes[n as usize].flags.contains(Flags::DIRECTORY);
+        let contested: Vec<u32> = shared
+            .iter()
+            .filter(|names| is_file(names[0]) && from_several_records(names))
+            .flat_map(|names| names.iter().copied())
+            .collect();
+        let ranks = self.path_ranks(&contested);
+        let rank = |n: u32| {
+            let found = ranks.binary_search_by_key(&n, |&(node, _)| node);
+            found.map_or(u32::MAX, |at| ranks[at].1)
+        };
+
+        let mut extra = Vec::new();
+        for names in shared {
+            // Names that were not ranked tie, and the first of equals is taken.
+            let kept = names.iter().copied().min_by_key(|&n| rank(n));
+            extra.extend(names.iter().copied().filter(|&n| Some(n) != kept));
+        }
+        for n in extra {
+            let node = &mut self.nodes[n as usize];
+            node.flags = node.flags | Flags::EXTRA_NAME;
+            node.logical = 0;
+            node.allocated = 0;
+            node.files = 0;
+            node.dirs = 0;
+        }
+        self.by_file_id = by_file_id;
+    }
+
+    /// The place of each given node, and of its ancestors, among their paths
+    /// compared component by component. Sorted by node index.
+    fn path_ranks(&self, nodes: &[u32]) -> Vec<(u32, u32)> {
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        // Each ancestor once: comparing whole paths would cost their depth for
+        // every name, and depth is not bounded.
+        let mut taken = vec![false; self.nodes.len()];
+        let mut branch = Vec::new();
+        for &start in nodes {
+            let mut at = start;
+            while at != ROOT && !taken[at as usize] {
+                taken[at as usize] = true;
+                branch.push(at);
+                at = self.nodes[at as usize].parent;
+            }
+        }
+        drop(taken);
+        let parent = |n: u32| self.nodes[n as usize].parent;
+        let key = |n: u32| (parent(n), self.name(NodeId(n)), n);
+        branch.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
+        let children = |of: u32| {
+            let first = branch.partition_point(|&n| parent(n) < of);
+            let end = branch.partition_point(|&n| parent(n) <= of);
+            branch[first..end].iter().rev().copied()
+        };
+
+        // A walk that visits a folder before its entries, and those by name.
+        let mut ranks = Vec::with_capacity(branch.len());
+        let mut to_visit: Vec<u32> = children(ROOT).collect();
+        while let Some(n) = to_visit.pop() {
+            ranks.push((n, ranks.len() as u32));
+            // Most of a branch is the files at its ends, which hold nothing.
+            if self.nodes[n as usize].flags.contains(Flags::DIRECTORY) {
+                to_visit.extend(children(n));
+            }
+        }
+        ranks.sort_unstable();
+        ranks
     }
 
     fn link_children(&mut self) {
@@ -451,18 +561,22 @@ impl Tree {
             next += 1;
         }
         for &NodeId(i) in order.iter().skip(1).rev() {
-            let child = &self.nodes[i as usize];
-            let (logical, allocated, newest) = (child.logical, child.allocated, child.newest);
-            let (files, dirs) = (child.files, child.dirs);
-            let parent = child.parent as usize;
-            let parent = &mut self.nodes[parent];
-            // Sizes come from the disk and are not trusted to add up.
-            parent.logical = parent.logical.saturating_add(logical);
-            parent.allocated = parent.allocated.saturating_add(allocated);
-            parent.files = parent.files.saturating_add(files);
-            parent.dirs = parent.dirs.saturating_add(dirs);
-            parent.newest = parent.newest.max(newest);
+            self.add_to_parent(i as usize);
         }
+    }
+
+    fn add_to_parent(&mut self, i: usize) {
+        let child = &self.nodes[i];
+        let (logical, allocated, newest) = (child.logical, child.allocated, child.newest);
+        let (files, dirs) = (child.files, child.dirs);
+        let parent = child.parent as usize;
+        let parent = &mut self.nodes[parent];
+        // Sizes come from the disk and are not trusted to add up.
+        parent.logical = parent.logical.saturating_add(logical);
+        parent.allocated = parent.allocated.saturating_add(allocated);
+        parent.files = parent.files.saturating_add(files);
+        parent.dirs = parent.dirs.saturating_add(dirs);
+        parent.newest = parent.newest.max(newest);
     }
 }
 
