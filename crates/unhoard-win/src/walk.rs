@@ -21,6 +21,9 @@ use unhoard_core::scan::{
 };
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Own, Tree, TreeBuilder};
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileFsDeviceInformation, NtQueryVolumeInformationFile,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE,
     ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
@@ -36,8 +39,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdExtdDirectoryInfo,
     FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_HARD_LINKS;
+use windows_sys::Win32::System::SystemServices::{
+    FILE_SUPPORTS_HARD_LINKS, FILE_SUPPORTS_OPEN_BY_FILE_ID,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::ntfs::reader::discard;
@@ -123,6 +129,7 @@ impl Scanner for WalkScanner {
         let walk = Walk {
             progress,
             hard_links: volume.hard_links,
+            checked: volume.checked,
             without_ids: AtomicBool::new(false),
             state: Mutex::new(State {
                 builder,
@@ -152,7 +159,7 @@ impl Scanner for WalkScanner {
             builder,
             ids,
             pending,
-            unreadable,
+            mut unreadable,
             out_of_ids,
             ..
         } = walk
@@ -179,7 +186,15 @@ impl Scanner for WalkScanner {
             if progress.is_cancelled() {
                 return None;
             }
-            settle(&opened, volume.id, &ids, tree, names, progress)
+            settle(
+                &opened,
+                &volume,
+                &ids,
+                tree,
+                names,
+                progress,
+                &mut unreadable,
+            )
         })?;
         Ok(ScanOutcome {
             unreadable: unreadable.saturating_add(tree.skipped()),
@@ -209,6 +224,8 @@ struct Pending {
     parent: Arc<OsString>,
     name: OsString,
     id: u64,
+    /// The file system's id in the parent's listing, if it gave one.
+    listed: Option<[u8; 16]>,
 }
 
 struct State {
@@ -231,10 +248,26 @@ struct Walk<'a> {
     progress: &'a Progress,
     /// Without them a repeated id is not a second name of a file.
     hard_links: bool,
+    /// The volume every listed folder is on, where opened folders are held against their
+    /// listing.
+    checked: Option<u64>,
     /// Set once the file system has refused to list ids.
     without_ids: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
+}
+
+/// Stops every worker if the one holding it panics: the others would go on, or wait for its
+/// directories.
+struct StopOnPanic<'a, 'b>(&'a Walk<'b>);
+
+impl Drop for StopOnPanic<'_, '_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.lock().stopped = true;
+            self.0.changed.notify_all();
+        }
+    }
 }
 
 /// Marks a worker as idle again, however it stops being busy.
@@ -244,8 +277,6 @@ impl Drop for Busy<'_, '_> {
     fn drop(&mut self) {
         let mut state = self.0.lock();
         state.busy -= 1;
-        // A worker that panicked must not leave the others waiting for its directories.
-        state.stopped |= thread::panicking();
         if state.stopped || (state.busy == 0 && state.pending.is_empty()) {
             self.0.changed.notify_all();
         }
@@ -255,6 +286,12 @@ impl Drop for Busy<'_, '_> {
 impl Walk<'_> {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether what was opened by path is what the listing named: a folder on the way may
+    /// have been replaced since, by a junction too, which the open does not refuse.
+    fn as_listed(&self, opened: &File, listed: Option<[u8; 16]>) -> bool {
+        self.checked.is_none() || matches_listing(self.checked, listed, identity_of(opened))
     }
 
     /// Lists every pending directory, and those found on the way, on `threads` threads.
@@ -286,6 +323,8 @@ impl Walk<'_> {
     }
 
     fn work(&self) {
+        // Dropped last, after the directory in hand is given back.
+        let _stop = StopOnPanic(self);
         let _quiet = QuietErrors::new();
         let mut buffer = vec![0u64; BUFFER_WORDS];
         loop {
@@ -315,8 +354,12 @@ impl Walk<'_> {
             };
             let _busy = Busy(self);
             let path = Arc::new(join(&next.parent, &next.name));
-            let listed = open_below(&path)
-                .and_then(|directory| self.list(&directory, &path, next.id, &mut buffer));
+            let listed = open_below(&path).and_then(|directory| {
+                if !self.as_listed(&directory, next.listed) {
+                    return Err(io::Error::other("not the folder that was listed"));
+                }
+                self.list(&directory, &path, next.id, &mut buffer)
+            });
             if listed.is_err() {
                 self.lock().unreadable += 1;
             }
@@ -359,13 +402,27 @@ impl Walk<'_> {
             }
             first = false;
             let (mut entries, damaged) = parse(bytes(buffer), class);
-            let unmeasured = measure(&mut entries, |name| real_size(&join(path, name)));
-            self.add(&entries, path, id, damaged.saturating_add(unmeasured));
+            let unmeasured = measure(&mut entries, |entry| {
+                real_size(&join(path, &entry.name), |file| {
+                    self.as_listed(file, entry.file_id)
+                })
+            });
+            // Also between the reads of a large folder, when another worker has had to stop.
+            if self.add(&entries, path, id, damaged.saturating_add(unmeasured)) {
+                break;
+            }
         }
         Ok(())
     }
 
-    fn add(&self, entries: &[Entry], path: &Arc<OsString>, parent_id: u64, unreadable: u64) {
+    /// Returns whether the walk is to stop.
+    fn add(
+        &self,
+        entries: &[Entry],
+        path: &Arc<OsString>,
+        parent_id: u64,
+        unreadable: u64,
+    ) -> bool {
         let mut guard = self.lock();
         let state = &mut *guard;
         state.unreadable = state.unreadable.saturating_add(unreadable);
@@ -403,16 +460,19 @@ impl Walk<'_> {
                     parent: Arc::clone(path),
                     name: entry.name.clone(),
                     id,
+                    listed: entry.file_id,
                 });
             }
         }
         let found = state.pending.len() - waiting;
+        let stopped = state.stopped;
         drop(guard);
         for _ in 0..found.min(MAX_THREADS) {
             self.changed.notify_one();
         }
         self.progress.add_items(entries.len() as u64);
         self.progress.add_bytes(allocated);
+        stopped
     }
 }
 
@@ -498,10 +558,10 @@ impl Entry {
 }
 
 /// Asks for the sizes in doubt. Returns how many could not be had; those keep what was listed.
-fn measure(entries: &mut [Entry], ask: impl Fn(&OsStr) -> Option<u64>) -> u64 {
+fn measure(entries: &mut [Entry], ask: impl Fn(&Entry) -> Option<u64>) -> u64 {
     let mut failed = 0;
     for entry in entries.iter_mut().filter(|entry| entry.needs_real_size()) {
-        match ask(&entry.name) {
+        match ask(entry) {
             Some(allocated) => entry.allocated = allocated,
             None => failed += 1,
         }
@@ -576,8 +636,7 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
                     id.copy_from_slice(&rest[offset_of!(FILE_ID_EXTD_DIR_INFO, FileId)..][..16]);
                     (
                         u32_at(rest, offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag)),
-                        // All zeros or all ones stand for "no id".
-                        Some(id).filter(|id| *id != [0; 16] && *id != [0xff; 16]),
+                        Some(id).filter(is_id),
                     )
                 }
                 // Without ids, the size of the extended attributes holds the tag.
@@ -669,12 +728,14 @@ fn open_directory(path: &OsStr, extra_flags: u32) -> io::Result<File> {
 /// counted what each name listed.
 fn settle(
     root: &OsStr,
-    volume: u64,
+    volume: &VolumeFacts,
     ids: &HashMap<[u8; 16], u64>,
     tree: &Tree,
     names: &[(NodeId, Own)],
     progress: &Progress,
+    unreadable: &mut u64,
 ) -> Option<Own> {
+    let mut elsewhere = false;
     let asked = names.iter().find_map(|&(node, _)| {
         if tree.is_unplaced(node) {
             return None;
@@ -683,9 +744,18 @@ fn settle(
         let path = below.fold(root.to_os_string(), |path, name| {
             join(&path, &os_name(name))
         });
-        let (id, own) = ask_file(&path, volume)?;
-        (known_id(ids, id) == Some(tree.file_id(node))).then_some(own)
+        let file = open_attributes(&path)?;
+        let own = ask_file(&file, volume.serial)
+            .filter(|&(id, _)| known_id(ids, id) == Some(tree.file_id(node)))
+            .map(|(_, own)| own);
+        // Something else is there now, or the path leads elsewhere: told only by ids that can
+        // be relied on.
+        elsewhere |= own.is_none() && volume.checked.is_some() && identity_of(&file).is_some();
+        own
     });
+    if asked.is_none() && elsewhere {
+        *unreadable = unreadable.saturating_add(1);
+    }
     // The last of equals is taken, and so the first in the order of the paths.
     let listed = || names.iter().rev().map(|&(_, own)| own);
     let actual = asked.or_else(|| listed().max_by_key(|own| own.modified))?;
@@ -719,21 +789,20 @@ fn os_name(bytes: &[u8]) -> OsString {
 
 /// The id and values of a file on the given volume, asked without reading it and so without
 /// downloading it. `None` for folders and links too: they are not the file that was listed.
-fn ask_file(path: &OsStr, volume: u64) -> Option<([u8; 16], Own)> {
-    let file = open_attributes(path)?;
+fn ask_file(file: &File, serial: Option<u64>) -> Option<([u8; 16], Own)> {
     // SAFETY (here and below): the information class fills the type asked for, which is made
     // of integers only.
-    let id: FILE_ID_INFO = unsafe { query(&file, FileIdInfo)? };
-    let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { query(&file, FileAttributeTagInfo)? };
+    let id: FILE_ID_INFO = unsafe { query(file, FileIdInfo)? };
+    let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { query(file, FileAttributeTagInfo)? };
     let what = flags(tag.FileAttributes, tag.ReparseTag);
-    if id.VolumeSerialNumber != volume
+    if serial.is_some_and(|serial| id.VolumeSerialNumber != serial)
         || what.contains(Flags::DIRECTORY)
         || what.contains(Flags::LINK)
     {
         return None;
     }
-    let sizes: FILE_STANDARD_INFO = unsafe { query(&file, FileStandardInfo)? };
-    let times: FILE_BASIC_INFO = unsafe { query(&file, FileBasicInfo)? };
+    let sizes: FILE_STANDARD_INFO = unsafe { query(file, FileStandardInfo)? };
+    let times: FILE_BASIC_INFO = unsafe { query(file, FileBasicInfo)? };
     let own = Own {
         logical: u64::try_from(sizes.EndOfFile).ok()?,
         allocated: u64::try_from(sizes.AllocationSize).ok()?,
@@ -743,8 +812,8 @@ fn ask_file(path: &OsStr, volume: u64) -> Option<([u8; 16], Own)> {
 }
 
 /// The space a file takes, asked the same way.
-fn real_size(path: &OsStr) -> Option<u64> {
-    let file = open_attributes(path)?;
+fn real_size(path: &OsStr, expected: impl Fn(&File) -> bool) -> Option<u64> {
+    let file = open_attributes(path).filter(|file| expected(file))?;
     // SAFETY: the information class fills this type, which is made of integers only.
     let sizes: FILE_STANDARD_INFO = unsafe { query(&file, FileStandardInfo)? };
     u64::try_from(sizes.AllocationSize).ok()
@@ -781,9 +850,75 @@ unsafe fn query<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
     (read != 0).then(|| unsafe { info.assume_init() })
 }
 
+/// Who a file is, as far as it tells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Identity {
+    serial: u64,
+    id: [u8; 16],
+}
+
+/// All zeros or all ones stand for "no id".
+fn is_id(id: &[u8; 16]) -> bool {
+    *id != [0; 16] && *id != [0xff; 16]
+}
+
+/// `None` if the question failed, or if what came back is no id.
+fn identity(answer: Option<(u64, [u8; 16])>) -> Option<Identity> {
+    let (serial, id) = answer?;
+    is_id(&id).then_some(Identity { serial, id })
+}
+
+fn identity_of(file: &File) -> Option<Identity> {
+    // SAFETY: the information class fills this type, which is made of integers only.
+    let info: Option<FILE_ID_INFO> = unsafe { query(file, FileIdInfo) };
+    identity(info.map(|info| (info.VolumeSerialNumber, info.FileId.Identifier)))
+}
+
+/// The serial number that what is opened below the root is held against, only where ids can be
+/// relied on: a server may make them up, change them or give none, and a healthy folder must
+/// not be taken for another one.
+fn trusted_serial(remote: bool, features: u32, root: Option<Identity>) -> Option<u64> {
+    let lasting = !remote && features & FILE_SUPPORTS_OPEN_BY_FILE_ID != 0;
+    root.filter(|_| lasting).map(|root| root.serial)
+}
+
+/// Whether what was found can be what was listed: only two ids that differ say otherwise.
+fn matches_listing(serial: Option<u64>, listed: Option<[u8; 16]>, found: Option<Identity>) -> bool {
+    let (Some(serial), Some(found)) = (serial, found) else {
+        return true;
+    };
+    found.serial == serial && listed.is_none_or(|id| id == found.id)
+}
+
 struct VolumeFacts {
     id: u64,
+    /// The 64-bit number as the files of the volume tell it, if the root told one.
+    serial: Option<u64>,
+    /// See [`trusted_serial`].
+    checked: Option<u64>,
     hard_links: bool,
+}
+
+/// Whether the open directory is on another computer, however its path is spelled.
+fn is_remote(directory: &File) -> bool {
+    /// `FILE_REMOTE_DEVICE` among the characteristics of a device.
+    const REMOTE: u32 = 0x10;
+    // The type of the device and its characteristics.
+    let mut device = [0u32; 2];
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is open and synchronous, and both outputs are writable for the sizes
+    // of this information class.
+    let asked = unsafe {
+        NtQueryVolumeInformationFile(
+            directory.as_raw_handle(),
+            &mut status,
+            device.as_mut_ptr().cast(),
+            mem::size_of_val(&device) as u32,
+            FileFsDeviceInformation,
+        )
+    };
+    // What cannot say is not relied on.
+    asked < 0 || device[1] & REMOTE != 0
 }
 
 /// About the volume that holds an open directory.
@@ -829,6 +964,8 @@ fn volume_facts(directory: &File) -> Result<VolumeFacts, ScanError> {
         } else {
             u64::from(serial)
         },
+        serial: (read != 0 && long != 0).then_some(long),
+        checked: trusted_serial(is_remote(directory), features, identity_of(directory)),
         hard_links: features & FILE_SUPPORTS_HARD_LINKS != 0,
     })
 }
@@ -848,10 +985,11 @@ fn verbatim(absolute: &Path) -> OsString {
     let units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
     let separator = u16::from(b'\\');
     let (prefix, rest) = match units[..] {
-        [a, b, c, ..]
+        [a, b, c, d, ..]
             if a == separator
                 && b == separator
-                && (c == u16::from(b'?') || c == u16::from(b'.')) =>
+                && (c == u16::from(b'?') || c == u16::from(b'.'))
+                && d == separator =>
         {
             ("", &units[..])
         }
@@ -1090,7 +1228,14 @@ mod tests {
 
     /// The ids of the scan and the entries `a/f` and `b/f` of one file that grew through its
     /// second name, and what settling makes of them once `change` has been at the disk.
-    fn settled(change: impl FnOnce(&Path)) -> (u64, u64) {
+    fn settled(change: impl FnOnce(&Path)) -> (u64, u64, u64) {
+        settled_on(|_| (), change)
+    }
+
+    fn settled_on(
+        adjust: impl FnOnce(&mut VolumeFacts),
+        change: impl FnOnce(&Path),
+    ) -> (u64, u64, u64) {
         let folder = tempfile::TempDir::new().unwrap();
         let root = folder.path();
         for name in ["a", "b"] {
@@ -1105,7 +1250,8 @@ mod tests {
         read_entries(&directory, Class::Extended.of(true), &mut buffer).unwrap();
         let id = parse(bytes(&buffer), Class::Extended).0[0].file_id;
         let id = u64::try_from(u128::from_le_bytes(id.unwrap())).unwrap();
-        let volume = volume_facts(&directory).unwrap().id;
+        let mut facts = volume_facts(&directory).unwrap();
+        adjust(&mut facts);
         drop(directory);
 
         let mut builder = TreeBuilder::new(ROOT_ID, root.as_os_str().as_encoded_bytes());
@@ -1129,21 +1275,23 @@ mod tests {
 
         change(root);
         let progress = Progress::default();
+        let mut unreadable = 0;
         let Ok(tree) = builder.try_finish_settling(
             || Ok::<_, std::convert::Infallible>(()),
             |tree, names| {
                 settle(
                     verbatim(root).as_os_str(),
-                    volume,
+                    &facts,
                     &HashMap::new(),
                     tree,
                     names,
                     &progress,
+                    &mut unreadable,
                 )
             },
         );
         let totals = tree.totals(tree.root());
-        (totals.logical, totals.files)
+        (totals.logical, totals.files, unreadable)
     }
 
     fn replace(path: &Path) {
@@ -1156,12 +1304,12 @@ mod tests {
 
     #[test]
     fn the_file_is_asked_by_its_first_name() {
-        assert_eq!(settled(|_| ()), (5000, 1));
+        assert_eq!(settled(|_| ()), (5000, 1, 0));
     }
 
     #[test]
     fn another_file_under_the_name_is_not_taken_for_it() {
-        assert_eq!(settled(|root| replace(&root.join(r"a\f"))), (5000, 1));
+        assert_eq!(settled(|root| replace(&root.join(r"a\f"))), (5000, 1, 0));
     }
 
     #[test]
@@ -1171,7 +1319,7 @@ mod tests {
             std::fs::create_dir(root.join(r"a\f")).unwrap();
         };
 
-        assert_eq!(settled(into_folder), (5000, 1));
+        assert_eq!(settled(into_folder), (5000, 1, 0));
     }
 
     #[test]
@@ -1181,7 +1329,30 @@ mod tests {
             replace(&root.join(r"b\f"));
         };
 
-        assert_eq!(settled(gone), (300, 1));
+        assert_eq!(settled(gone), (300, 1, 1));
+    }
+
+    #[test]
+    fn without_a_volume_serial_no_name_is_turned_away_or_counted() {
+        let unknown = |facts: &mut VolumeFacts| {
+            // As where the folder told nothing and the number is the short one of the volume.
+            facts.id = !facts.id;
+            facts.serial = None;
+            facts.checked = None;
+        };
+
+        assert_eq!(settled_on(unknown, |_| ()), (5000, 1, 0));
+    }
+
+    #[test]
+    fn files_that_are_gone_are_counted_only_where_folders_are_checked() {
+        let unchecked = |facts: &mut VolumeFacts| facts.checked = None;
+        let gone = |root: &Path| {
+            replace(&root.join(r"a\f"));
+            replace(&root.join(r"b\f"));
+        };
+
+        assert_eq!(settled_on(unchecked, gone), (300, 1, 0));
     }
 
     #[test]
@@ -1191,9 +1362,12 @@ mod tests {
         std::fs::write(&file, [0; 10]).unwrap();
         let volume = volume_facts(&open_directory(folder.path().as_os_str(), 0).unwrap()).unwrap();
 
-        assert!(ask_file(file.as_os_str(), volume.id).is_some());
-        assert!(ask_file(file.as_os_str(), volume.id.wrapping_add(1)).is_none());
-        assert!(ask_file(folder.path().as_os_str(), volume.id).is_none());
+        let opened = |path: &Path| open_attributes(path.as_os_str()).unwrap();
+        let serial = volume.serial.unwrap();
+        assert!(ask_file(&opened(&file), Some(serial)).is_some());
+        assert!(ask_file(&opened(&file), Some(serial.wrapping_add(1))).is_none());
+        assert!(ask_file(&opened(&file), None).is_some());
+        assert!(ask_file(&opened(folder.path()), Some(serial)).is_none());
     }
 
     #[test]
@@ -1220,6 +1394,225 @@ mod tests {
 
             assert_eq!(needed, asked, "{attributes:x} {logical} {allocated}");
         }
+    }
+
+    #[test]
+    fn a_size_is_not_taken_from_a_file_that_was_not_listed() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let file = folder.path().join("f");
+        std::fs::write(&file, [0; 5000]).unwrap();
+        let progress = Progress::default();
+        let walk = walk_of(folder.path(), &progress);
+        let own = id_of(&file);
+        let size = |listed| real_size(file.as_os_str(), |file| walk.as_listed(file, listed));
+
+        assert!(size(Some(own)).is_some());
+        assert!(size(None).is_some());
+        assert_eq!(size(Some([1; 16])), None);
+    }
+
+    fn id_of(path: &Path) -> [u8; 16] {
+        let file = open_attributes(path.as_os_str()).unwrap();
+        // SAFETY: the information class fills this type, which is made of integers only.
+        let info: FILE_ID_INFO = unsafe { query(&file, FileIdInfo) }.unwrap();
+        info.FileId.Identifier
+    }
+
+    /// A walk of `root` as a scan makes it, before anything is listed.
+    fn walk_of<'a>(root: &Path, progress: &'a Progress) -> Walk<'a> {
+        let directory = open_root(root.as_os_str()).unwrap();
+        let facts = volume_facts(&directory).unwrap();
+        Walk {
+            progress,
+            hard_links: facts.hard_links,
+            checked: facts.checked,
+            without_ids: AtomicBool::new(false),
+            state: Mutex::new(State {
+                builder: TreeBuilder::new(ROOT_ID, b"root"),
+                ids: HashMap::new(),
+                next_id: ROOT_ID - 1,
+                pending: Vec::new(),
+                busy: 0,
+                stopped: false,
+                out_of_ids: false,
+                unreadable: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn list_root(walk: &Walk<'_>, root: &Path) {
+        let path = Arc::new(verbatim(root));
+        let directory = open_root(&path).unwrap();
+        let mut buffer = vec![0u64; BUFFER_WORDS];
+        walk.list(&directory, &path, ROOT_ID, &mut buffer).unwrap();
+    }
+
+    /// The files of the finished walk and how many entries it could not read.
+    fn files_and_unreadable(walk: Walk<'_>) -> (u64, u64) {
+        walk.run(1).unwrap();
+        let state = walk.state.into_inner().unwrap();
+        let tree = state.builder.finish();
+        (tree.totals(tree.root()).files, state.unreadable)
+    }
+
+    /// Lists a root that holds the folder `a`, lets `change` at the disk, and walks on.
+    fn walked_after(change: impl FnOnce(&Path), adjust: impl FnOnce(&mut Walk<'_>)) -> (u64, u64) {
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path().join("root");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join(r"a\listed"), b"1").unwrap();
+        let progress = Progress::default();
+        let mut walk = walk_of(&root, &progress);
+        list_root(&walk, &root);
+        change(folder.path());
+        adjust(&mut walk);
+        files_and_unreadable(walk)
+    }
+
+    /// `a` moved away and another folder of that name in its place.
+    fn replace_folder(folder: &Path) {
+        std::fs::rename(folder.join(r"root\a"), folder.join("moved")).unwrap();
+        std::fs::create_dir(folder.join(r"root\a")).unwrap();
+        for name in ["one", "two"] {
+            std::fs::write(folder.join(r"root\a").join(name), b"1").unwrap();
+        }
+    }
+
+    #[test]
+    fn folders_are_checked_only_where_the_ids_can_be_relied_on() {
+        const OPEN_BY_ID: u32 = FILE_SUPPORTS_OPEN_BY_FILE_ID;
+        let root = identity(Some((9, [1; 16])));
+
+        assert_eq!(trusted_serial(false, OPEN_BY_ID, root), Some(9));
+        assert_eq!(trusted_serial(true, OPEN_BY_ID, root), None, "remote");
+        let other_features = !OPEN_BY_ID;
+        assert_eq!(trusted_serial(false, other_features, root), None, "no flag");
+        for (why, answer) in [
+            ("zero id", Some((9, [0; 16]))),
+            ("all-ones id", Some((9, [0xff; 16]))),
+            ("no answer", None),
+        ] {
+            assert_eq!(identity(answer), None, "{why}");
+            assert_eq!(
+                trusted_serial(false, OPEN_BY_ID, identity(answer)),
+                None,
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_is_turned_away_only_by_an_id_that_differs() {
+        let listed = Some([1; 16]);
+        let matches = |answer| matches_listing(Some(9), listed, identity(answer));
+
+        assert!(matches(Some((9, [1; 16]))));
+        assert!(!matches(Some((9, [2; 16]))), "another folder");
+        assert!(!matches(Some((8, [1; 16]))), "another volume");
+        assert!(matches(Some((9, [0; 16]))), "zero id");
+        assert!(matches(Some((9, [0xff; 16]))), "all-ones id");
+        assert!(matches(None), "no answer");
+        assert!(matches_listing(Some(9), None, identity(Some((9, [2; 16])))));
+        assert!(matches_listing(None, listed, identity(Some((8, [2; 16])))));
+    }
+
+    #[test]
+    fn a_folder_of_this_pc_is_not_remote() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let directory = open_root(folder.path().as_os_str()).unwrap();
+
+        assert!(!is_remote(&directory));
+        assert!(volume_facts(&directory).unwrap().checked.is_some());
+    }
+
+    #[test]
+    fn a_folder_is_listed_if_it_is_still_the_one_that_was_named() {
+        assert_eq!(walked_after(|_| (), |_| ()), (1, 0));
+    }
+
+    #[test]
+    fn a_folder_replaced_after_its_listing_is_skipped_and_counted() {
+        assert_eq!(walked_after(replace_folder, |_| ()), (0, 1));
+    }
+
+    #[test]
+    fn without_stable_ids_the_folder_that_is_there_is_listed() {
+        let without = |walk: &mut Walk<'_>| walk.checked = None;
+
+        assert_eq!(walked_after(replace_folder, without), (2, 0));
+    }
+
+    #[test]
+    fn a_folder_of_another_volume_is_skipped_and_counted() {
+        let other = |walk: &mut Walk<'_>| walk.checked = walk.checked.map(|serial| !serial);
+
+        assert_eq!(walked_after(|_| (), other), (0, 1));
+    }
+
+    #[test]
+    fn a_junction_put_on_the_way_to_a_folder_is_not_walked_through() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path().join("root");
+        std::fs::create_dir_all(root.join(r"a\b")).unwrap();
+        std::fs::create_dir_all(folder.path().join(r"elsewhere\b")).unwrap();
+        std::fs::write(folder.path().join(r"elsewhere\b\foreign"), b"1").unwrap();
+        let progress = Progress::default();
+        let walk = walk_of(&root, &progress);
+        list_root(&walk, &root);
+        // `a` is listed, so that `a\b` waits.
+        let a = walk.lock().pending.pop().unwrap();
+        let path = Arc::new(join(&a.parent, &a.name));
+        let mut buffer = vec![0u64; BUFFER_WORDS];
+        walk.list(&open_below(&path).unwrap(), &path, a.id, &mut buffer)
+            .unwrap();
+        std::fs::rename(root.join("a"), folder.path().join("moved")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([root.join("a"), folder.path().join("elsewhere")])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        assert_eq!(files_and_unreadable(walk), (0, 1));
+    }
+
+    #[test]
+    fn a_walk_that_is_told_to_stop_leaves_the_rest_of_a_large_folder() {
+        let folder = tempfile::TempDir::new().unwrap();
+        // More than one read of the directory returns.
+        for n in 0..1000 {
+            std::fs::write(folder.path().join(format!("{n:0100}")), []).unwrap();
+        }
+        let progress = Progress::default();
+        let walk = walk_of(folder.path(), &progress);
+        walk.lock().stopped = true;
+
+        list_root(&walk, folder.path());
+
+        assert!(
+            (1..1000).contains(&progress.items()),
+            "{}",
+            progress.items()
+        );
+    }
+
+    #[test]
+    fn a_worker_that_panics_stops_the_others() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let progress = Progress::default();
+        let walk = walk_of(folder.path(), &progress);
+
+        let ended = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _stop = StopOnPanic(&walk);
+                panic!("before any directory is taken");
+            });
+            worker.join()
+        });
+
+        assert!(ended.is_err());
+        assert!(walk.lock().stopped);
     }
 
     #[test]
@@ -1272,6 +1665,7 @@ mod tests {
         let walk = Walk {
             progress: &progress,
             hard_links: true,
+            checked: None,
             without_ids: AtomicBool::new(false),
             state: Mutex::new(State {
                 builder: TreeBuilder::new(ROOT_ID, b"root"),
@@ -1333,6 +1727,9 @@ mod tests {
             (r"C:\a\b", r"\\?\C:\a\b"),
             (r"\\server\share\a", r"\\?\UNC\server\share\a"),
             (r"\\?\C:\a", r"\\?\C:\a"),
+            // Servers whose names only start like the prefix of a device.
+            (r"\\.srv\share", r"\\?\UNC\.srv\share"),
+            (r"\\?srv\share", r"\\?\UNC\?srv\share"),
         ] {
             assert_eq!(verbatim(Path::new(path)), spelled);
         }

@@ -213,8 +213,8 @@ impl TreeBuilder {
         let by_file_id = self.index_by_file_id();
         go_on()?;
         let orphaned = self.resolve_parents(&by_file_id);
-        let by_file_id = by_file_id.into_iter().map(|(_, n)| n).collect();
         go_on()?;
+        let by_file_id = by_file_id.into_iter().map(|(_, n)| n).collect();
         let orphaned_cycles = self.cycle_members();
         go_on()?;
 
@@ -238,10 +238,17 @@ impl TreeBuilder {
             adopted.sort_unstable();
             tree.adopt(adopted);
         }
+        // Not needed any more, and the steps to come need memory of their own.
+        drop(self.parent_ids);
         // Once every node has the parent it will keep, as paths decide.
-        for names in tree.mark_extra_names(&self.further_links) {
-            if let Some(own) = settle(&tree, &names) {
-                for &(NodeId(n), _) in &names {
+        let (names, ends) = tree.mark_extra_names(&self.further_links);
+        drop(self.further_links);
+        let mut start = 0;
+        for end in ends {
+            let names = &names[start..end];
+            start = end;
+            if let Some(own) = settle(&tree, names) {
+                for &(NodeId(n), _) in names {
                     tree.nodes[n as usize].newest = own.modified;
                 }
                 let node = &mut tree.nodes[names[0].0.0 as usize];
@@ -249,6 +256,7 @@ impl TreeBuilder {
                 node.allocated = own.allocated;
             }
         }
+        drop(names);
         go_on()?;
         tree.link_children();
         // Before the sums, while every node still holds its own values.
@@ -285,9 +293,12 @@ impl TreeBuilder {
         let mut orphaned = Vec::new();
         for (i, &parent_id) in self.parent_ids.iter().enumerate().skip(1) {
             let first = by_file_id.partition_point(|&(id, _)| id < parent_id);
+            // The id first: the node is elsewhere in memory.
             let parent = by_file_id.get(first).filter(|&&(id, n)| {
-                let flags = self.nodes[n as usize].flags;
-                id == parent_id && flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::LINK)
+                id == parent_id && {
+                    let flags = self.nodes[n as usize].flags;
+                    flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::LINK)
+                }
             });
             match parent {
                 Some(&(_, parent)) => self.nodes[i].parent = parent,
@@ -523,8 +534,9 @@ impl Tree {
     ///
     /// Returns the names of every file whose records differ, in the order of
     /// their paths, so that the one that keeps the sizes is first, each with
-    /// what it had.
-    fn mark_extra_names(&mut self, further_links: &[u32]) -> Vec<Vec<(NodeId, Own)>> {
+    /// what it had. The names of all such files are in one list, with the place
+    /// where those of each file end.
+    fn mark_extra_names(&mut self, further_links: &[u32]) -> (Vec<(NodeId, Own)>, Vec<usize>) {
         let by_file_id = std::mem::take(&mut self.by_file_id);
         let same_file =
             |&a: &u32, &b: &u32| self.nodes[a as usize].file_id == self.nodes[b as usize].file_id;
@@ -554,6 +566,7 @@ impl Tree {
 
         let mut extra = Vec::new();
         let mut differing = Vec::new();
+        let mut ends = Vec::new();
         for names in shared {
             // Names that were not ranked tie, and the first of equals is taken.
             let Some(kept) = names.iter().copied().min_by_key(|&n| rank(n)) else {
@@ -562,10 +575,11 @@ impl Tree {
             let others = names.iter().copied().filter(|&n| n != kept);
             let own = |n: u32| own_of(&self.nodes[n as usize]);
             if is_file(kept) && others.clone().any(|n| own(n) != own(kept)) {
-                let mut all = names.to_vec();
+                let start = differing.len();
+                differing.extend(names.iter().map(|&n| (NodeId(n), own(n))));
                 // Stable, so that the name that keeps the sizes stays first.
-                all.sort_by_key(|&n| (n != kept, rank(n)));
-                differing.push(all.into_iter().map(|n| (NodeId(n), own(n))).collect());
+                differing[start..].sort_by_key(|&(NodeId(n), _)| (n != kept, rank(n)));
+                ends.push(differing.len());
             }
             extra.extend(others);
         }
@@ -578,7 +592,7 @@ impl Tree {
             node.dirs = 0;
         }
         self.by_file_id = by_file_id;
-        differing
+        (differing, ends)
     }
 
     /// The place of each given node, and of its ancestors, among their paths

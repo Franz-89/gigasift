@@ -7,7 +7,7 @@ use std::process::Command;
 
 use unhoard_core::scan::ScanError;
 use unhoard_win::volume::{
-    DriveKind, Volume, is_elevated, list_volumes, survey_volumes, volume_of,
+    DriveKind, Volume, is_elevated, list_volumes, survey_volumes, used_space, volume_of,
 };
 
 fn system_root() -> String {
@@ -170,4 +170,15 @@ fn elevation_matches_the_integrity_level_of_the_process() {
         .any(|level| groups.contains(level));
 
     assert_eq!(is_elevated(), elevated);
+}
+
+#[test]
+fn used_space_of_a_volume_without_quotas_is_total_less_free() {
+    let volume = volume_of(&std::env::temp_dir()).unwrap();
+
+    let used = used_space(&volume);
+
+    // Other programs write meanwhile.
+    let seen = volume.total - volume.free;
+    assert!(used.abs_diff(seen) < 1 << 30, "{used} and {seen}");
 }

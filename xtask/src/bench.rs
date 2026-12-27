@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use unhoard_win::volume::{DriveKind, Volume, is_elevated, volume_of};
+use unhoard_win::volume::{DriveKind, Volume, is_elevated, is_substituted, volume_of};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::core::BOOL;
 
@@ -69,20 +69,22 @@ fn asked(args: &[OsString]) -> Result<(Volume, usize), String> {
         );
     }
     let volume = volume_of(Path::new(&drive)).map_err(|error| error.to_string())?;
-    match refusal(&drive, &volume) {
+    match refusal(&drive, &volume, is_substituted(&volume.root)) {
         Some(reason) => Err(reason.to_string()),
         None => Ok((volume, rounds)),
     }
 }
 
 /// Why the volume of what was given cannot be measured.
-fn refusal(drive: &OsStr, volume: &Volume) -> Option<&'static str> {
+fn refusal(drive: &OsStr, volume: &Volume, substituted: bool) -> Option<&'static str> {
     let drive = drive.to_string_lossy();
     let drive = drive.trim_end_matches('\\');
     // A volume mounted in a folder cannot be flushed by its path, and has no drive's root.
     let letter = matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
     if !letter || !drive.eq_ignore_ascii_case(volume.root.trim_end_matches('\\')) {
         Some("give the root of a drive, such as C:")
+    } else if substituted {
+        Some("a substituted drive stands for a folder: give the drive that holds it")
     } else if volume.kind == DriveKind::Network {
         Some("network drives are not measured")
     } else if volume.file_system != "NTFS" {
@@ -427,7 +429,7 @@ mod tests {
         };
         let ntfs = volume("NTFS", DriveKind::Fixed);
         for drive in ["D:", "d:\\"] {
-            assert_eq!(refusal(OsStr::new(drive), &ntfs), None, "{drive}");
+            assert_eq!(refusal(OsStr::new(drive), &ntfs, false), None, "{drive}");
         }
         for (drive, volume) in [
             ("D:\\folder", &ntfs),
@@ -442,8 +444,13 @@ mod tests {
                 },
             ),
         ] {
-            assert!(refusal(OsStr::new(drive), volume).is_some(), "{drive}");
+            assert!(
+                refusal(OsStr::new(drive), volume, false).is_some(),
+                "{drive}"
+            );
         }
+        // What `subst` makes is a folder: the run would not be at the root of a drive.
+        assert!(refusal(OsStr::new("D:"), &ntfs, true).is_some());
     }
 
     #[test]

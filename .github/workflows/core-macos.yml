@@ -15,7 +15,7 @@ on:
 
 concurrency:
   group: core-macos-${{ github.ref }}
-  cancel-in-progress: ${{ !contains(fromJSON('["refs/heads/main","refs/heads/master","refs/heads/develop"]'), github.ref) }}
+  cancel-in-progress: ${{ !contains(fromJSON('["refs/heads/main","refs/heads/master","refs/heads/develop","refs/heads/initial-development"]'), github.ref) }}
 
 permissions:
   contents: read
