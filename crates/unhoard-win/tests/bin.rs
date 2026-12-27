@@ -60,6 +60,8 @@ const RECYCLE_ON_DELETE: u32 = 0x8_0000;
 const USUAL: u32 = NO_WINDOWS | RECYCLE_ON_DELETE;
 const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
 const E_ABORT: u32 = 0x8000_4004;
+/// `ERROR_PATH_NOT_FOUND` as an `HRESULT`.
+const ERROR_NO_BIN: u32 = 0x8007_0003;
 
 const BIT_BUCKET: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket";
 const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
@@ -1159,6 +1161,12 @@ fn junction(link: &Path, target: &Path) {
     assert!(command.output().unwrap().status.success());
 }
 
+fn grant(folder: &Path, access: &str) {
+    let mut command = Command::new("icacls");
+    command.arg(folder).args(["/grant", access]);
+    assert!(command.output().unwrap().status.success());
+}
+
 fn deny(folder: &Path) {
     let mut command = Command::new("icacls");
     command.arg(folder).args(["/deny", "*S-1-1-0:(OI)(CI)F"]);
@@ -1219,6 +1227,18 @@ fn first_use() {
     }
     let expected = (Some(default_capacity(disk.total)), Some(0));
     assert_eq!(volume_settings(), expected);
+    if disk.file_system != "exFAT" {
+        // The access is the same when only the folder of the user is missing.
+        let rights = access(&folder);
+        let list = "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;";
+        assert!(
+            rights.contains(list) && rights.matches("(A;").count() == 3,
+            "{rights}"
+        );
+        remove(&folder);
+        assert_eq!(shell(&["query".into()]).query, [(0, 0, 0)]);
+        assert_eq!(access(&folder), rights);
+    }
 
     for threads in ["threads\n", ""] {
         let path = file(disk.folder().join("a.txt"), 10);
@@ -1381,7 +1401,8 @@ fn what_arrives() {
             "access {rights} | in the Bin {there_rights} | back {}",
             access(&item)
         ));
-        disk.fact(format!("card after restoring: {}", there(&entry.card)));
+        // Restoring leaves the card behind.
+        assert!(there(&entry.card));
     }
     // Twice from the same place.
     let path = at.join("again.txt");
@@ -1692,6 +1713,10 @@ fn an_entry_of_our_own() {
     let disk = Disk::new();
     set_volume("MaxCapacity", QUOTA);
     let at = disk.folder();
+    if disk.file_system != "exFAT" {
+        // What is created in it then says which access it has from there, as on any system disk.
+        grant(&at, "*S-1-5-11:(OI)(CI)M");
+    }
     let by_shell = file(at.join("first.txt"), 10);
     recycle(&by_shell, USUAL, "refuse");
     let user = disk.user_folder();
@@ -1700,11 +1725,11 @@ fn an_entry_of_our_own() {
     // Shown as those of Windows, with the original folder and the size of the card.
     let single = file(at.join("own.txt"), 1000);
     let (folder, _) = small_folder(at.join("own folder"));
-    let mut rights = vec![access(&single), access(&folder)];
+    let rights = [access(&single), access(&folder)];
     let (info, content) = own(&user, &single, "UNH001", 1000).unwrap();
     let (_, folder_content) = own(&user, &folder, "UNH002", 20).unwrap();
     assert_eq!(access(&info), access(&theirs.card));
-    assert_eq!([access(&content), access(&folder_content)], rights[..]);
+    assert_eq!([access(&content), access(&folder_content)], rights);
     let shown = |path: &Path, name: &str, size: u64| {
         let from = at.to_str().unwrap().to_owned();
         [
@@ -1726,9 +1751,9 @@ fn an_entry_of_our_own() {
     assert_eq!(list.len(), 3);
     assert_eq!(shell(&["query".into()]).query, [(3, 1030, 0)]);
     assert!(restore(&content) && restore(&folder_content));
-    rights.extend([access(&single), access(&folder)]);
-    disk.fact(format!("access before and after: {rights:?}"));
-    disk.fact(format!("card after restoring: {}", there(&info)));
+    let back = [access(&single), access(&folder)];
+    disk.fact(format!("access before {rights:?}, after {back:?}"));
+    assert!(there(&info));
 
     // To a folder that is no longer there.
     let gone = directory(at.join("gone"));
@@ -1796,11 +1821,7 @@ fn a_bin_of_our_own() {
     let at = disk.folder();
     let rights: Vec<String> = folders.iter().map(|path| access(path)).collect();
     let ini = fs::read(user.join("desktop.ini")).unwrap();
-    let everyone = |folder: &Path| {
-        let mut command = Command::new("icacls");
-        command.arg(folder).args(["/grant", "*S-1-1-0:(OI)(CI)F"]);
-        assert!(command.output().unwrap().status.success());
-    };
+    let everyone = |folder: &Path| grant(folder, "*S-1-1-0:(OI)(CI)F");
     let as_windows = |path: &Path, rights: &str| {
         let script = "$path, $rights = $env:UNHOARD_ARGUMENT.Split('|'); \
             $list = Get-Acl -LiteralPath $path; $list.SetSecurityDescriptorSddlForm($rights); \
@@ -1812,7 +1833,7 @@ fn a_bin_of_our_own() {
         ("access of Windows", true),
         ("no desktop.ini", true),
         ("open to everyone", !has_access),
-        ("only the outer folder open to everyone", !has_access),
+        ("only the outer folder open to everyone", true),
     ] {
         remove(&disk.bin());
         for (folder, rights) in folders.iter().zip(&rights) {
@@ -1844,9 +1865,8 @@ fn a_bin_of_our_own() {
             "bin with {what}: query {query:x?}, access after {after}, listed {list:?} | \
              {report}| {fate:?} restored {back}"
         ));
-        if !what.starts_with("only") {
-            assert_eq!((list == Some(1), !told, back), (good, good, good), "{what}");
-        }
+        assert_eq!((list == Some(1), !told, back), (good, good, good), "{what}");
+        assert_eq!(query == [(1, 7, 0)], good, "{what}");
         assert_eq!(fate.gone, 0, "{what}");
         for path in [item, next] {
             if there(&path) {
@@ -1901,10 +1921,7 @@ fn other_ways_to_the_disk() {
     let report = recycle(&path, USUAL, "refuse");
     assert!(!report.asked[0].recycles() && there(&path));
     set_volume("NukeOnDelete", 0);
-    disk.fact(format!(
-        "query of the mounted folder {:?}",
-        query(&mounted.join(""))
-    ));
+    assert_eq!(query(&mounted.join("")), [(1, 10, 0)]);
     mountvol("/D");
 
     let mut letters = "QRPO".chars();
@@ -1915,14 +1932,13 @@ fn other_ways_to_the_disk() {
     let path = file(format!(r"{drive}\subst.txt"), 10);
     let report = recycle(&path, USUAL, "refuse");
     assert!(!report.asked[0].recycles() && there(&path));
-    disk.fact(format!(
-        "query of a folder as a drive {:?}",
-        query(Path::new(&format!(r"{drive}\")))
-    ));
+    // Asking for a Bin tells the places that have none.
+    let none = [(0, 0, ERROR_NO_BIN)];
+    assert_eq!(query(Path::new(&format!(r"{drive}\"))), none);
     let mut command = Command::new("subst");
     assert!(command.arg(&drive).arg("/D").status().unwrap().success());
     let share = format!(r"\\localhost\{}$\", &disk.root.to_str().unwrap()[..1]);
-    disk.fact(format!("query of a share {:?}", query(Path::new(&share))));
+    assert_eq!(query(Path::new(&share)), none);
 }
 
 /// The Bin holds more than it may: what makes Windows drop the oldest entries?
@@ -1943,11 +1959,8 @@ fn who_makes_room() {
         'OnlyErrorDialogs', 'SendToRecycleBin'); Start-Sleep 3";
     let restart = "Stop-Process -Name explorer -Force; Start-Sleep 3; \
         if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }";
-    let clean = "Start-ScheduledTask -TaskPath '\\Microsoft\\Windows\\DiskCleanup\\' \
-        -TaskName SilentCleanup -ErrorAction SilentlyContinue; \
-        \"started $?\"; exit 0";
     type Act<'a> = &'a dyn Fn(&Path) -> String;
-    let ways: [(&str, u64, Act); 9] = [
+    let ways: [(&str, u64, Act); 8] = [
         ("nothing", 10, &|_| String::new()),
         ("a deletion by a process that goes on", 1, &|at| {
             let delete = format!("delete\t{}", last(at).display());
@@ -1976,9 +1989,6 @@ fn who_makes_room() {
             file(at.join("filler"), free() - 9 * MB);
             let report = recycle(&last(at), USUAL, "refuse").to_string();
             format!("{report}, {} free", free())
-        }),
-        ("Disk Cleanup", 45, &|_| {
-            format!("{:?}", answer(clean, "", 20))
         }),
         ("Explorer starts again", 200, &|_| {
             format!("{:?}", answer(restart, "", 20))
