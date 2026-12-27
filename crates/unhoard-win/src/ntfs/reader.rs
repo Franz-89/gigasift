@@ -528,7 +528,7 @@ fn result_of<T>(ended: thread::Result<Result<T, ScanError>>) -> Result<T, ScanEr
 }
 
 /// The cause of a panic can be anything, even something that panics again when it is dropped.
-fn discard(cause: Box<dyn Any + Send>) {
+pub(crate) fn discard(cause: Box<dyn Any + Send>) {
     mem::forget(cause);
 }
 
