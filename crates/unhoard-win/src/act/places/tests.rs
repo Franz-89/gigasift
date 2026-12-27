@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -259,7 +259,10 @@ fn every_kind_of_place_is_found() {
 #[test]
 fn this_pc_names_the_executable_and_not_its_folder() {
     let pc = super::system::Windows.pc(&std::env::temp_dir()).unwrap();
-    assert_eq!(pc.program, Some(std::env::current_exe().unwrap()));
+    assert!(
+        pc.program == Some(std::env::current_exe().unwrap()),
+        "not the executable"
+    );
 }
 
 #[test]
@@ -665,38 +668,83 @@ fn system_entries_count_only_at_the_root_of_a_volume() {
     assert!(kinds(&tree, &protected, "hidden.sys").is_empty());
 }
 
-/// Takes away the right to read a folder and to list the one around it.
+/// Rights taken from a folder or a link, until dropped.
 struct Closed {
-    folder: PathBuf,
+    denied: Vec<(PathBuf, bool)>,
 }
 
 impl Closed {
-    fn new(folder: PathBuf) -> Self {
+    /// Nothing can open the folder or list the one around it. `None` if the
+    /// process is not stopped by rights.
+    fn new(folder: PathBuf) -> Option<Self> {
+        let around = folder.parent().unwrap().to_path_buf();
+        Self::deny(
+            vec![(around, "(RD)", false), (folder.clone(), "(F)", false)],
+            || fs::metadata(&folder).is_err(),
+        )
+    }
+
+    /// Neither the folder nor the one inside it can be opened or listed, though
+    /// the folders around them can.
+    fn unopened(folder: PathBuf, inside: PathBuf) -> Option<Self> {
+        let held = folder.clone();
+        Self::deny(
+            vec![(inside, "(S)", false), (folder, "(S)", false)],
+            move || fs::read_dir(&held).is_err(),
+        )
+    }
+
+    /// Where the link leads cannot be read.
+    fn link(link: PathBuf) -> Option<Self> {
+        let around = link.parent().unwrap().to_path_buf();
+        // Listing stays: it is what tells that there is a link.
+        Self::deny(vec![(link.clone(), "(S,RA)", true)], || {
+            fs::read_link(&link).is_err() && fs::read_dir(&around).is_ok()
+        })
+    }
+
+    fn deny(rights: Vec<(PathBuf, &str, bool)>, held: impl Fn() -> bool) -> Option<Self> {
         let user = std::env::var("USERNAME").unwrap();
-        icacls(
-            folder.parent().unwrap(),
-            &["/deny", &format!("{user}:(RD)")],
+        let mut closed = Self { denied: Vec::new() };
+        for (path, right, link) in rights {
+            icacls(&path, &["/deny", &format!("{user}:{right}")], link);
+            closed.denied.push((path, link));
+        }
+        if held() {
+            return Some(closed);
+        }
+        // A process with the backup privilege turned on, as under an elevated
+        // Git Bash, is not stopped. In CI the test must run.
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "rights were not enforced"
         );
-        icacls(&folder, &["/deny", &format!("{user}:(F)")]);
-        Self { folder }
+        let _ = writeln!(io::stderr(), "skipped: rights do not stop this process");
+        None
     }
 }
 
 impl Drop for Closed {
     fn drop(&mut self) {
         let user = std::env::var("USERNAME").unwrap();
-        icacls(self.folder.parent().unwrap(), &["/remove:d", &user]);
-        icacls(&self.folder, &["/remove:d", &user]);
+        // In the order they were denied: the one around must allow listing again first.
+        for (path, link) in &self.denied {
+            icacls(path, &["/remove:d", &user], *link);
+        }
     }
 }
 
-fn icacls(path: &Path, arguments: &[&str]) {
-    let done = Command::new("icacls")
-        .arg(path)
-        .args(arguments)
-        .output()
-        .unwrap();
-    assert!(done.status.success(), "icacls failed");
+fn icacls(path: &Path, arguments: &[&str], link: bool) {
+    let mut command = Command::new("icacls");
+    command.arg(path).args(arguments);
+    if link {
+        command.arg("/L");
+    }
+    let done = command.output().unwrap();
+    // A second panic while unwinding would end the whole run.
+    if !std::thread::panicking() {
+        assert!(done.status.success(), "icacls failed");
+    }
 }
 
 #[test]
@@ -706,12 +754,9 @@ fn a_place_that_cannot_be_looked_at_is_an_error_unless_all_there_is_refused() {
     fs::create_dir_all(sim.at(r"Users\other\closed\secret")).unwrap();
     let tree = scan(&sim.root);
 
-    let _shut = Closed::new(sim.at(r"Data\closed\secret"));
-    // A process with the backup privilege turned on, as under an elevated Git
-    // Bash, is not stopped by permissions.
-    if fs::read_dir(sim.at(r"Data\closed")).is_ok() {
+    let Some(_shut) = Closed::new(sim.at(r"Data\closed\secret")) else {
         return;
-    }
+    };
     let mut pc = sim.pc_value();
     pc.synced = vec![sim.at(r"Data\closed\secret").into()];
     let result = protect(&tree, &sim.root, &once(pc));
@@ -720,10 +765,330 @@ fn a_place_that_cannot_be_looked_at_is_an_error_unless_all_there_is_refused() {
         "not refused"
     );
 
-    let _also_shut = Closed::new(sim.at(r"Users\other\closed\secret"));
+    let _also_shut = Closed::new(sim.at(r"Users\other\closed\secret")).unwrap();
     let mut pc = sim.pc_value();
     pc.synced = vec![sim.at(r"Users\other\closed\secret").into()];
     assert!(protect(&tree, &sim.root, &once(pc)).is_ok());
+}
+
+fn symlink_dir(link: &Path, target: &Path) {
+    // Needs administrator rights or developer mode, which the runners have.
+    std::os::windows::fs::symlink_dir(target, link).unwrap();
+}
+
+/// The root handed to the source of places.
+struct Asked<'a> {
+    sim: &'a Sim,
+    root: std::cell::RefCell<Option<PathBuf>>,
+}
+
+impl Source for Asked<'_> {
+    fn pc(&self, root: &Path) -> io::Result<Pc> {
+        *self.root.borrow_mut() = Some(root.to_path_buf());
+        self.sim.pc(root)
+    }
+}
+
+#[test]
+fn the_source_is_asked_about_the_folder_that_is_really_scanned() {
+    let sim = Sim::new();
+    let tree = sim.scan("Users");
+    junction(&sim.at("People"), &sim.at("Users"));
+    let asked = Asked {
+        sim: &sim,
+        root: Default::default(),
+    };
+    protect(&tree, &sim.at("People"), &asked).unwrap();
+    let root = asked.root.take().unwrap();
+    assert!(root.as_os_str().as_encoded_bytes().starts_with(br"\\?\"));
+    assert!(root.ends_with("Users"), "not the folder behind the link");
+}
+
+/// A drive letter standing for a folder, removed when dropped.
+struct Substituted(String);
+
+impl Substituted {
+    fn new(folder: &Path) -> Self {
+        let drive = (b'H'..=b'Z')
+            .rev()
+            .map(|letter| format!("{}:", letter as char))
+            .find(|drive| !Path::new(&format!("{drive}\\")).exists())
+            .unwrap();
+        let made = Command::new("subst").arg(&drive).arg(folder).output();
+        assert!(made.unwrap().status.success(), "subst failed");
+        Self(drive)
+    }
+}
+
+impl Drop for Substituted {
+    fn drop(&mut self) {
+        let _ = Command::new("subst").args([&self.0, "/D"]).output();
+    }
+}
+
+#[test]
+fn a_substituted_drive_is_the_folder_it_stands_for() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("child")).unwrap();
+    let drive = Substituted::new(temp.path());
+    let root = PathBuf::from(format!("{}\\", drive.0));
+    let tree = scan(&root);
+    let result = protected_places(&tree, &root);
+    assert!(
+        result.is_ok(),
+        "{:?}",
+        result.err().map(|e| e.to_string().len())
+    );
+}
+
+#[test]
+fn a_link_inside_windows_frees_nothing() {
+    let sim = Sim::new();
+    fs::write(sim.at(r"Windows\explorer.exe"), b"x").unwrap();
+    fs::write(sim.at(r"Windows\System32\kernel32.dll"), b"x").unwrap();
+    fs::remove_dir_all(sim.at(r"Windows\Temp")).unwrap();
+    junction(&sim.at(r"Windows\Temp"), &sim.at(r"Windows\System32"));
+    std::os::windows::fs::symlink_file(
+        sim.at(r"Windows\explorer.exe"),
+        sim.at(r"Windows\MEMORY.DMP"),
+    )
+    .unwrap();
+    let (tree, result) = sim.with(|_| {});
+    let protected = result.unwrap();
+    for path in [r"Windows\System32\kernel32.dll", r"Windows\explorer.exe"] {
+        assert_eq!(
+            refused_as(&tree, &protected, path),
+            PlaceKind::Locked,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_system_folder_of_the_volume_stays_locked_when_scanned_alone() {
+    let sim = Sim::new();
+    fs::create_dir_all(sim.at(r"Config.Msi\Logs\old")).unwrap();
+    set_system(&sim.at("Config.Msi"));
+    for (scanned, child) in [("Config.Msi", "Logs"), (r"Config.Msi\Logs", "old")] {
+        let tree = sim.scan(scanned);
+        let protected = protect(&tree, &sim.at(scanned), &sim).unwrap();
+        assert_eq!(
+            refused_as(&tree, &protected, child),
+            PlaceKind::Locked,
+            "{scanned}"
+        );
+    }
+}
+
+#[test]
+fn a_blocked_place_of_unknown_position_is_never_dropped() {
+    let sim = Sim::new();
+    let tree = sim.scan(r"Windows\System32");
+    let root = match super::resolve(&sim.at(r"Windows\System32"), true).looked {
+        super::Looked::Found { real, .. } => real,
+        _ => panic!("not found"),
+    };
+    let finder = super::Finder {
+        root,
+        local_only: true,
+        found: Vec::new(),
+        hidden: vec![super::Hidden {
+            spelled: PathBuf::from(r"C:\Windows"),
+            above: None,
+        }],
+        missing: Vec::new(),
+    };
+    let result = super::map(&tree, &sim.pc_value(), finder);
+    assert!(
+        matches!(result, Err(PlacesError::Unreadable(_))),
+        "not refused"
+    );
+}
+
+#[test]
+fn links_in_a_circle_are_never_covered() {
+    let sim = Sim::new();
+    fs::create_dir(sim.at(r"Data")).unwrap();
+    fs::create_dir(sim.at(r"Data\b")).unwrap();
+    junction(&sim.at(r"Data\a"), &sim.at(r"Data\b"));
+    fs::remove_dir(sim.at(r"Data\b")).unwrap();
+    junction(&sim.at(r"Data\b"), &sim.at(r"Data\a"));
+    let tree = sim.scan("Windows");
+    let mut pc = sim.pc_value();
+    pc.synced = vec![sim.at(r"Data\a").into()];
+    let result = protect(&tree, &sim.at("Windows"), &once(pc));
+    assert!(
+        matches!(result, Err(PlacesError::Unreadable(_))),
+        "not refused"
+    );
+}
+
+#[test]
+fn a_blocked_place_under_an_exception_is_not_covered_by_what_it_lifts() {
+    let sim = Sim::new();
+    fs::create_dir(sim.at(r"Windows\Temp\secret")).unwrap();
+    let tree = scan(&sim.root);
+    let Some(_shut) = Closed::new(sim.at(r"Windows\Temp\secret")) else {
+        return;
+    };
+    let mut pc = sim.pc_value();
+    pc.synced = vec![sim.at(r"Windows\Temp\secret").into()];
+    let result = protect(&tree, &sim.root, &once(pc));
+    assert!(
+        matches!(result, Err(PlacesError::Unreadable(_))),
+        "not refused"
+    );
+}
+
+#[test]
+fn a_folder_windows_does_not_name_is_an_error_or_its_usual_one() {
+    use windows_sys::Win32::UI::Shell::*;
+    use windows_sys::core::GUID;
+
+    let same = |a: &GUID, b: &GUID| {
+        (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+    };
+    let without = |lacked: GUID| {
+        super::system::known_folders(&|id| {
+            Ok((!same(id, &lacked)).then(|| {
+                if same(id, &FOLDERID_Profile) {
+                    PathBuf::from(r"C:\Users\me")
+                } else {
+                    PathBuf::from(format!(r"C:\known\{:x}", id.data1))
+                }
+            }))
+        })
+    };
+    for id in [
+        FOLDERID_ProgramData,
+        FOLDERID_RoamingAppData,
+        FOLDERID_LocalAppDataLow,
+        FOLDERID_ProgramFilesX86,
+    ] {
+        assert!(without(id).is_err(), "{:x}", id.data1);
+    }
+    for (id, name) in [
+        (FOLDERID_Desktop, "Desktop"),
+        (FOLDERID_Documents, "Documents"),
+        (FOLDERID_Downloads, "Downloads"),
+        (FOLDERID_Pictures, "Pictures"),
+        (FOLDERID_Music, "Music"),
+        (FOLDERID_Videos, "Videos"),
+    ] {
+        let usual = PathBuf::from(r"C:\Users\me").join(name);
+        assert!(without(id).unwrap().folders.contains(&usual), "{name}");
+    }
+    assert!(without(FOLDERID_ProgramFilesX64).is_ok());
+}
+
+#[test]
+fn own_data_spelled_with_forward_slashes_is_found() {
+    let sim = Sim::new();
+    let data = sim.at(r"Users\me\AppData\Local\Unhoard");
+    let spelled = data.to_str().unwrap().replace('\\', "/");
+    let (tree, result) = sim.with(|pc| pc.data = vec![PathBuf::from(&spelled)]);
+    assert_eq!(
+        kinds(&tree, &result.unwrap(), r"Users\me\AppData\Local\Unhoard"),
+        [PlaceKind::OwnData]
+    );
+}
+
+#[test]
+fn every_link_of_a_chain_is_protected() {
+    let sim = Sim::new();
+    fs::create_dir_all(sim.at(r"Data\RealDocs")).unwrap();
+    fs::remove_dir(sim.at(r"Users\me\Documents")).unwrap();
+    junction(&sim.at(r"Data\Mid2"), &sim.at(r"Data\RealDocs"));
+    symlink_dir(&sim.at(r"Data\Mid1"), Path::new(r"..\Data\Mid2"));
+    junction(&sim.at(r"Users\me\Documents"), &sim.at(r"Data\Mid1"));
+    let (tree, result) = sim.with(|_| {});
+    let protected = result.unwrap();
+    for path in [
+        r"Users\me\Documents",
+        r"Data\Mid1",
+        r"Data\Mid2",
+        r"Data\RealDocs",
+    ] {
+        assert_eq!(
+            kinds(&tree, &protected, path),
+            [PlaceKind::RootOnly],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_link_deeper_than_the_old_limit_of_paths_is_followed() {
+    let sim = Sim::new();
+    let deep = format!(r"Data\{}\{}", "a".repeat(150), "b".repeat(150));
+    fs::create_dir_all(sim.at(&deep)).unwrap();
+    fs::create_dir_all(sim.at(r"Data\target")).unwrap();
+    let link = format!(r"{deep}\link");
+    symlink_dir(&sim.at(&link), &sim.at(r"Data\target"));
+    let (tree, result) = sim.with(|pc| pc.synced = vec![sim.at(&link).into()]);
+    let protected = result.unwrap();
+    for path in [link.as_str(), r"Data\target"] {
+        assert_eq!(
+            kinds(&tree, &protected, path),
+            [PlaceKind::Synced],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_blocked_place_behind_a_link_is_looked_for_where_the_link_leads() {
+    let sim = Sim::new();
+    fs::create_dir_all(sim.at(r"Area\Target\Sub")).unwrap();
+    fs::create_dir(sim.at("Data")).unwrap();
+    junction(&sim.at(r"Data\Link"), &sim.at(r"Area\Target"));
+    let tree = sim.scan("Area");
+    let Some(_shut) = Closed::unopened(sim.at(r"Area\Target"), sim.at(r"Area\Target\Sub")) else {
+        return;
+    };
+    let mut pc = sim.pc_value();
+    pc.synced = vec![sim.at(r"Data\Link\Sub").into()];
+    let result = protect(&tree, &sim.at("Area"), &once(pc));
+    assert!(
+        matches!(result, Err(PlacesError::Unreadable(_))),
+        "not refused"
+    );
+}
+
+#[test]
+fn a_link_that_cannot_be_read_is_not_taken_for_its_target() {
+    let sim = Sim::new();
+    fs::create_dir_all(sim.at(r"Data\shut")).unwrap();
+    fs::create_dir_all(sim.at("Target")).unwrap();
+    let link = sim.at(r"Data\shut\Link");
+    junction(&link, &sim.at("Target"));
+    let tree = scan(&sim.root);
+    let Some(_shut) = Closed::link(link.clone()) else {
+        return;
+    };
+    let mut pc = sim.pc_value();
+    pc.synced = vec![link.into()];
+    let result = protect(&tree, &sim.root, &once(pc));
+    assert!(
+        matches!(result, Err(PlacesError::Unreadable(_))),
+        "not refused"
+    );
+}
+
+#[test]
+fn a_link_to_a_server_is_not_followed() {
+    let sim = Sim::new();
+    let link = sim.at(r"Users\me\RemoteLink");
+    // A name no server can have.
+    symlink_dir(&link, Path::new(r"\\server.invalid\share\folder"));
+    let tree = scan(&sim.root);
+    let mut pc = sim.pc_value();
+    pc.synced = vec![link.into()];
+    let protected = protect(&tree, &sim.root, &once(pc)).unwrap();
+    assert_eq!(
+        kinds(&tree, &protected, r"Users\me\RemoteLink"),
+        [PlaceKind::Synced]
+    );
 }
 
 /// Only reads, and prints numbers alone: the paths of a PC are private.
@@ -797,11 +1162,12 @@ fn listed_tree(volume: &Path, paths: &[PathBuf]) -> Tree {
 
     let mut folders: BTreeSet<PathBuf> = BTreeSet::from([volume.to_path_buf()]);
     for path in paths {
-        if let super::Looked::Found { .. } = super::locate(path) {
+        if let super::Looked::Found { .. } = super::resolve(path, true).looked {
             // The real names, to list what is really on the way.
             let real = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             for spelled in [path.as_path(), real.as_path()] {
-                folders.extend(spelled.ancestors().skip(1).map(Path::to_path_buf));
+                // The folders themselves too, for what a rule keeps inside them.
+                folders.extend(spelled.ancestors().map(Path::to_path_buf));
             }
         }
     }

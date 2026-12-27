@@ -17,13 +17,15 @@ use std::path::{Path, PathBuf};
 use unhoard_actions::{Place, PlaceKind};
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_SYSTEM};
 
 mod system;
 #[cfg(test)]
 mod tests;
 
-use system::{Looked, is_remote, locate};
+use system::{Looked, Walked, is_remote, resolve};
 
+use crate::volume::QuietErrors;
 use crate::walk::absolute;
 
 pub struct Protected {
@@ -125,9 +127,6 @@ const AT_VOLUME_ROOT: [&str; 6] = [
 ];
 /// Folders of installed apps inside `Program Files`.
 const IN_PROGRAM_FILES: [&str; 2] = ["WindowsApps", "ModifiableWindowsApps"];
-/// Links followed from one place before giving up.
-const MOST_LINKS: usize = 63;
-
 /// A real position on the disk, to be protected.
 struct Location {
     path: PathBuf,
@@ -136,15 +135,17 @@ struct Location {
     kind: PlaceKind,
 }
 
-/// A place that exists, as far as can be told, but whose position is not known
-/// beyond one of its folders.
+/// A place that exists, as far as can be told, but whose position is not known.
 struct Hidden {
     spelled: PathBuf,
-    above: PathBuf,
+    /// The folder it lies below, if even that is known.
+    above: Option<PathBuf>,
 }
 
 struct Finder {
     root: PathBuf,
+    /// The scan is of a local disk, so no server is asked about anything.
+    local_only: bool,
     found: Vec<Location>,
     hidden: Vec<Hidden>,
     missing: Vec<PathBuf>,
@@ -159,34 +160,14 @@ impl Finder {
     /// Every position that protecting `path` covers: where it leads, and each
     /// link on the way there. `false` if there is nothing at the path.
     fn add(&mut self, path: &Path, kind: PlaceKind) -> bool {
-        // Asking a server can take a minute, and hands it the user's
-        // credentials.
-        if is_remote(path) && !is_remote(&self.root) {
-            return false;
-        }
-        let mut exists = self.add_one(path, kind);
-        let mut next = path.to_path_buf();
-        for _ in 0..MOST_LINKS {
-            let Some(link) = system::first_link(&next) else {
-                return exists;
-            };
-            exists |= self.add_one_link(&link.at, kind);
-            next = link.leads_to;
-            if is_remote(&next) && !is_remote(&self.root) {
-                return exists;
-            }
-            exists |= self.add_one(&next, kind);
-        }
-        // Links in a circle: where the place lies is not known.
-        self.hidden.push(Hidden {
+        let Walked { looked, links } = resolve(path, self.local_only);
+        let followed = !links.is_empty();
+        self.found.extend(links.into_iter().map(|link| Location {
+            path: link,
             spelled: path.to_path_buf(),
-            above: self.root.clone(),
-        });
-        true
-    }
-
-    fn add_one(&mut self, path: &Path, kind: PlaceKind) -> bool {
-        match locate(path) {
+            kind,
+        }));
+        match looked {
             Looked::Found { real, .. } => self.found.push(Location {
                 path: real,
                 spelled: path.to_path_buf(),
@@ -196,26 +177,17 @@ impl Finder {
                 spelled: path.to_path_buf(),
                 above,
             }),
-            Looked::Absent => return false,
+            Looked::Absent | Looked::Remote => return followed,
         }
         true
     }
 
-    /// The link itself, not what it leads to.
-    fn add_one_link(&mut self, at: &Path, kind: PlaceKind) -> bool {
-        match system::locate_entry(at) {
-            Looked::Found { real, .. } => self.found.push(Location {
-                path: real,
-                spelled: at.to_path_buf(),
-                kind,
-            }),
-            Looked::Blocked { above } => self.hidden.push(Hidden {
-                spelled: at.to_path_buf(),
-                above,
-            }),
-            Looked::Absent => return false,
+    /// Where `path` really lies, and whether it is a file.
+    fn real(&self, path: &Path) -> Option<(PathBuf, bool)> {
+        match resolve(path, self.local_only).looked {
+            Looked::Found { real, file } => Some((real, file)),
+            _ => None,
         }
-        true
     }
 
     fn place(&mut self, path: &Path, kind: PlaceKind) {
@@ -232,43 +204,60 @@ impl Finder {
     /// Whether everything at `path` is refused whatever else is said of it, by
     /// a place around it that the tree has.
     fn covered(&self, tree: &Tree, path: &Path) -> bool {
+        self.shielded(tree, path, |exception| {
+            exception != path && path.starts_with(exception)
+        })
+    }
+
+    /// [`covered`](Self::covered) for what lies somewhere below `above`, maybe
+    /// inside an exception that is further down.
+    fn covered_below(&self, tree: &Tree, above: &Path) -> bool {
+        self.shielded(tree, above, |exception| {
+            above.starts_with(exception) || exception.starts_with(above)
+        })
+    }
+
+    /// Whether a protection in force around `path` holds, `lifts` saying which
+    /// of the exceptions inside it undo a lock.
+    fn shielded(&self, tree: &Tree, path: &Path, lifts: impl Fn(&Path) -> bool) -> bool {
         self.found.iter().any(|shield| {
-            let lifted = || {
-                self.found.iter().any(|exception| {
-                    exception.kind == PlaceKind::FreeInside
-                        && exception.path != path
-                        && exception.path.starts_with(&shield.path)
-                        && path.starts_with(&exception.path)
-                })
-            };
             // One that is itself missing from the tree protects nothing.
             let there = || match shield.path.strip_prefix(&self.root) {
                 Ok(below) => descend(tree, below).is_ok(),
-                Err(_) => self.root.starts_with(&shield.path),
+                Err(_) => self.root.starts_with(&shield.path) && covers_content(self, shield),
             };
-            path.starts_with(&shield.path)
-                && there()
-                && match shield.kind {
-                    PlaceKind::OtherProfile => true,
-                    PlaceKind::Locked => !lifted(),
-                    _ => false,
-                }
+            let holds = || match shield.kind {
+                PlaceKind::OtherProfile => true,
+                PlaceKind::Locked => !self.found.iter().any(|exception| {
+                    matches!(exception.kind, PlaceKind::FreeInside | PlaceKind::Free)
+                        && exception.path.starts_with(&shield.path)
+                        && lifts(&exception.path)
+                }),
+                _ => false,
+            };
+            path.starts_with(&shield.path) && holds() && there()
         })
     }
 }
 
 fn protect(tree: &Tree, root: &Path, source: &dyn Source) -> Result<Protected, PlacesError> {
+    // A registry path on an empty drive must not put up a dialog.
+    let _quiet = QuietErrors::new();
     // As the scanner reads it.
-    let root = &absolute(root).map_err(PlacesError::Root)?;
-    let real_root = match locate(root) {
+    let root = absolute(root).map_err(PlacesError::Root)?;
+    // The user chose it: it is followed wherever it leads, as the scanner does.
+    let real_root = match resolve(&root, false).looked {
         Looked::Found { real, .. } => real,
-        Looked::Absent => return Err(PlacesError::Root(io::ErrorKind::NotFound.into())),
+        Looked::Absent | Looked::Remote => {
+            return Err(PlacesError::Root(io::ErrorKind::NotFound.into()));
+        }
         Looked::Blocked { .. } => {
             return Err(PlacesError::Root(io::ErrorKind::PermissionDenied.into()));
         }
     };
-    let pc = source.pc(root).map_err(PlacesError::System)?;
+    let pc = source.pc(&real_root).map_err(PlacesError::System)?;
     let mut finder = Finder {
+        local_only: !is_remote(&real_root),
         root: real_root,
         found: Vec::new(),
         hidden: Vec::new(),
@@ -285,25 +274,26 @@ fn protect(tree: &Tree, root: &Path, source: &dyn Source) -> Result<Protected, P
 /// Windows, the folders of programs and of the user, and the names of volumes.
 fn fixed_places(finder: &mut Finder, pc: &Pc) {
     finder.place(&pc.windows, PlaceKind::Locked);
-    // An exception must not reach, through a link, outside the folder of Windows.
-    if let Looked::Found { real: windows, .. } = locate(&pc.windows) {
+    // Only an entry that is itself there frees anything: through a link an
+    // exception would reach what no rule proposes.
+    if let Some((windows, _)) = finder.real(&pc.windows) {
         let folders = FREE_FOLDERS_IN_WINDOWS.map(|name| (name, false, PlaceKind::FreeInside));
         let files = FREE_FILES_IN_WINDOWS.map(|name| (name, true, PlaceKind::Free));
         for (name, is_file, kind) in folders.into_iter().chain(files) {
-            let spelled = pc.windows.join(name);
-            if let Looked::Found { real, file } = locate(&spelled)
-                && file == is_file
-                && real != windows
-                && real.starts_with(&windows)
+            let path = windows.join(name);
+            if let Ok(entry) = system::entry(&path)
+                && !entry.link
+                && (entry.attributes & FILE_ATTRIBUTE_DIRECTORY == 0) == is_file
             {
                 finder.found.push(Location {
-                    path: real,
-                    spelled,
+                    path,
+                    spelled: pc.windows.join(name),
                     kind,
                 });
             }
         }
     }
+    system_entry_around(finder, pc);
     for name in AT_VOLUME_ROOT {
         finder.optional(&pc.volume_root.join(name), PlaceKind::Locked);
     }
@@ -318,16 +308,43 @@ fn fixed_places(finder: &mut Finder, pc: &Pc) {
     }
 }
 
+/// A system entry at the root of the volume holds for a scan made inside it
+/// too. At the root itself the tree tells them.
+fn system_entry_around(finder: &mut Finder, pc: &Pc) {
+    let Some((volume, _)) = finder.real(&pc.volume_root) else {
+        return;
+    };
+    let Ok(below) = finder.root.strip_prefix(&volume) else {
+        return;
+    };
+    let Some(first) = below.components().next() else {
+        return;
+    };
+    let path = volume.join(first);
+    match system::entry(&path) {
+        Ok(entry) if entry.attributes & FILE_ATTRIBUTE_SYSTEM != 0 => {
+            finder.found.push(Location {
+                spelled: path.clone(),
+                path,
+                kind: PlaceKind::Locked,
+            });
+        }
+        Ok(_) => {}
+        // The scan is inside it, so it is there.
+        Err(_) => finder.hidden.push(Hidden {
+            spelled: path,
+            above: Some(volume),
+        }),
+    }
+}
+
 /// Other users, synced folders and Unhoard itself.
 fn user_places(finder: &mut Finder, pc: &Pc) {
     finder.place(&pc.profile, PlaceKind::RootOnly);
-    let own = match locate(&pc.profile) {
-        Looked::Found { real, .. } => Some(real),
-        _ => None,
-    };
+    let own = finder.real(&pc.profile).map(|(real, _)| real);
     for path in pc.profiles.iter().filter_map(|raw| system::cleaned(raw)) {
-        match locate(&path) {
-            Looked::Found { real, .. } if Some(&real) == own.as_ref() => {}
+        match finder.real(&path) {
+            Some((real, _)) if Some(&real) == own.as_ref() => {}
             _ => finder.place(&path, PlaceKind::OtherProfile),
         }
     }
@@ -348,10 +365,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
     let roots: Vec<PathBuf> = pc
         .program_files
         .iter()
-        .filter_map(|folder| match locate(folder) {
-            Looked::Found { real, .. } => Some(real),
-            _ => None,
-        })
+        .filter_map(|folder| Some(finder.real(folder)?.0))
         .collect();
     let inside = |path: &Path| {
         !roots.iter().any(|root| root == path) && roots.iter().any(|root| path.starts_with(root))
@@ -359,6 +373,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
 
     let mut own = Finder {
         root: finder.root.clone(),
+        local_only: finder.local_only,
         found: Vec::new(),
         hidden: Vec::new(),
         missing: Vec::new(),
@@ -366,7 +381,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
     let mut seen = HashSet::new();
     for mut path in pc.installs.iter().filter_map(|raw| system::cleaned(raw)) {
         // Some entries name the executable.
-        if let Looked::Found { file: true, .. } = locate(&path) {
+        if finder.real(&path).is_some_and(|(_, file)| file) {
             path.pop();
         }
         if seen.insert(path.clone()) {
@@ -388,10 +403,11 @@ fn programs(finder: &mut Finder, pc: &Pc) {
     finder.found.extend(programs);
     // One that cannot be seen matters only if it may be a program folder.
     let hidden = own.hidden.into_iter().filter(|program| {
-        let above = &program.above;
-        roots
-            .iter()
-            .any(|root| above.starts_with(root) || root.starts_with(above))
+        program.above.as_ref().is_none_or(|above| {
+            roots
+                .iter()
+                .any(|root| above.starts_with(root) || root.starts_with(above))
+        })
     });
     finder.hidden.extend(hidden);
     finder.missing.extend(own.missing);
@@ -426,7 +442,11 @@ fn map(tree: &Tree, pc: &Pc, finder: Finder) -> Result<Protected, PlacesError> {
         }
     }
     for hidden in &finder.hidden {
-        if finder.concerns(&hidden.above) && !finder.covered(tree, &hidden.above) {
+        let harmless = hidden
+            .above
+            .as_ref()
+            .is_some_and(|above| !finder.concerns(above) || finder.covered_below(tree, above));
+        if !harmless {
             return Err(PlacesError::Unreadable(hidden.spelled.clone()));
         }
     }
@@ -434,10 +454,9 @@ fn map(tree: &Tree, pc: &Pc, finder: Finder) -> Result<Protected, PlacesError> {
     if pc.cloud_volume {
         add(tree.root(), PlaceKind::Synced);
     }
-    let at_volume_root = matches!(
-        locate(&pc.volume_root),
-        Looked::Found { real, .. } if real == finder.root
-    );
+    let at_volume_root = finder
+        .real(&pc.volume_root)
+        .is_some_and(|(real, _)| real == finder.root);
     if at_volume_root {
         for node in tree.children(tree.root()) {
             if tree.flags(node).contains(Flags::SYSTEM) {
@@ -457,7 +476,7 @@ fn covers_content(finder: &Finder, location: &Location) -> bool {
     match location.kind {
         PlaceKind::OtherProfile | PlaceKind::OwnData | PlaceKind::Synced => true,
         PlaceKind::Locked | PlaceKind::Program => !finder.found.iter().any(|exception| {
-            exception.kind == PlaceKind::FreeInside
+            matches!(exception.kind, PlaceKind::FreeInside | PlaceKind::Free)
                 && exception.path.starts_with(&location.path)
                 && finder.root.starts_with(&exception.path)
         }),

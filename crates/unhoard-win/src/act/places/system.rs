@@ -18,10 +18,11 @@ use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS, ERROR_UNRECOGNIZED_VOLUME, FVE_E_LOCKED_VOLUME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindClose, FindFirstFileW, GetDriveTypeW,
-    GetFinalPathNameByHandleW, GetVolumePathNameW, OPEN_EXISTING, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FindClose,
+    FindFirstFileW, GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    OPEN_EXISTING, QueryDosDeviceW, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -41,8 +42,12 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::GUID;
 
 use super::{Pc, Source};
+use crate::reparse::is_link;
 use crate::store::Store;
 use crate::volume::volume_of;
+
+/// Links followed from one place before giving up.
+const MOST_LINKS: usize = 63;
 
 /// Where a path really lies.
 pub(super) enum Looked {
@@ -50,66 +55,243 @@ pub(super) enum Looked {
     Found { real: PathBuf, file: bool },
     /// Nothing is there.
     Absent,
-    /// Something is in the way of looking below `above`.
-    Blocked { above: PathBuf },
+    /// It cannot be told. It lies below `above`, or anywhere if that is not
+    /// known.
+    Blocked { above: Option<PathBuf> },
+    /// On a server, which was not asked.
+    Remote,
 }
 
-pub(super) fn locate(path: &Path) -> Looked {
-    let error = match final_path(path) {
-        Ok((real, file)) => return Looked::Found { real, file },
-        Err(error) => error,
-    };
-    if is_absence(&error) {
+pub(super) struct Walked {
+    pub looked: Looked,
+    /// The real position of each link followed on the way.
+    pub links: Vec<PathBuf>,
+}
+
+/// The only place where a spelling becomes a position on the disk. It goes down
+/// one entry at a time and follows the links itself, so that nothing is opened
+/// before it is known where it leads: with `local_only`, never to a server.
+pub(super) fn resolve(path: &Path, local_only: bool) -> Walked {
+    let mut links = Vec::new();
+    let looked = follow(path, local_only, &mut links);
+    Walked { looked, links }
+}
+
+fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
+    let unknown = Looked::Blocked { above: None };
+    let Some(mut path) = normal(path) else {
         return Looked::Absent;
-    }
-    // Closed to this user, perhaps: the listing of the folders above may still
-    // tell the names.
-    let mut names = Vec::new();
-    let mut at = path;
-    let mut real = loop {
-        let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
-            return Looked::Blocked {
-                above: path.ancestors().last().unwrap_or(path).to_path_buf(),
-            };
-        };
-        names.push(name);
-        at = parent;
-        match final_path(at) {
-            Ok((real, _)) => break real,
-            Err(error) if is_absence(&error) => return Looked::Absent,
-            Err(_) => {}
-        }
     };
-    let mut file = false;
-    while let Some(name) = names.pop() {
-        match listed(&real.join(name)) {
-            Ok((name, attributes)) => {
-                real.push(name);
-                file = attributes & FILE_ATTRIBUTE_DIRECTORY == 0;
-            }
-            Err(error) if is_absence(&error) => return Looked::Absent,
-            Err(_) => return Looked::Blocked { above: real },
+    'link: for _ in 0..=MOST_LINKS {
+        if local_only && is_remote(&path) {
+            return Looked::Remote;
         }
+        if let Some(target) = substituted(&path) {
+            path = target;
+            continue;
+        }
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return unknown;
+        };
+        // Other prefixes name devices, which may stand for anything.
+        let volume = match prefix.kind() {
+            Prefix::Verbatim(name) => name.as_encoded_bytes().starts_with(b"Volume{"),
+            Prefix::DeviceNS(_) => false,
+            _ => true,
+        };
+        if !volume || components.next() != Some(Component::RootDir) {
+            return unknown;
+        }
+        let mut start = prefix.as_os_str().to_os_string();
+        start.push("\\");
+        let mut real = match volume_name_of(Path::new(&start)) {
+            Ok(real) => real,
+            Err(error) if is_absence(&error) => return Looked::Absent,
+            Err(_) => return unknown,
+        };
+        let mut file = false;
+        while let Some(component) = components.next() {
+            let entry = match entry(&real.join(component)) {
+                Ok(entry) => entry,
+                Err(error) if is_absence(&error) => return Looked::Absent,
+                Err(_) => return Looked::Blocked { above: Some(real) },
+            };
+            if entry.link {
+                let at = real.join(&entry.name);
+                links.push(at.clone());
+                let Ok(target) = fs::read_link(&at) else {
+                    return unknown;
+                };
+                let mut next = followed(&real, &target);
+                next.extend(components);
+                path = next;
+                continue 'link;
+            }
+            real.push(entry.name);
+            file = entry.attributes & FILE_ATTRIBUTE_DIRECTORY == 0;
+        }
+        return Looked::Found { real, file };
     }
-    Looked::Found { real, file }
+    unknown
 }
 
-/// [`locate`], without following the last component.
-pub(super) fn locate_entry(path: &Path) -> Looked {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return locate(path);
+/// The full path without `.`, `..` or forward slashes. `None` if Windows cannot
+/// make one.
+fn normal(path: &Path) -> Option<PathBuf> {
+    let verbatim = path.as_os_str().as_encoded_bytes().starts_with(br"\\?\");
+    let path = if verbatim {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).ok()?
     };
-    match locate(parent) {
-        Looked::Found { real, .. } => match listed(&real.join(name)) {
-            Ok((name, attributes)) => Looked::Found {
-                real: real.join(name),
-                file: attributes & FILE_ATTRIBUTE_DIRECTORY == 0,
-            },
-            Err(error) if is_absence(&error) => Looked::Absent,
-            Err(_) => Looked::Blocked { above: real },
-        },
-        other => other,
+    Some(collapsed(&path))
+}
+
+/// `.` and `..` taken away by the text alone, which Windows does not do for a
+/// `\\?\` path.
+fn collapsed(path: &Path) -> PathBuf {
+    let mut kept: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(kept.last(), Some(Component::Normal(_))) {
+                    kept.pop();
+                }
+            }
+            other => kept.push(other),
+        }
     }
+    kept.iter().collect()
+}
+
+/// The path a link in `folder` leads to.
+fn followed(folder: &Path, target: &Path) -> PathBuf {
+    let units: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let nt: Vec<u16> = r"\??\".encode_utf16().collect();
+    let target = match units.strip_prefix(&nt[..]) {
+        Some(rest) => {
+            let mut path = OsString::from(r"\\?\");
+            path.push(OsString::from_wide(rest));
+            PathBuf::from(path)
+        }
+        None => target.to_path_buf(),
+    };
+    collapsed(&folder.join(target))
+}
+
+/// What a drive letter made by `subst` stands for.
+fn substituted(path: &Path) -> Option<PathBuf> {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return None;
+    };
+    let drive = [u16::from(letter), u16::from(b':'), 0];
+    let mut target = vec![0u16; 32 * 1024];
+    // SAFETY: `drive` is null-terminated and `target` is writable for the length passed.
+    let length =
+        unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) }
+            as usize;
+    let end = target[..length].iter().position(|&unit| unit == 0)?;
+    // A volume leads to a device, a substituted drive to another path.
+    let nt: Vec<u16> = r"\??\".encode_utf16().collect();
+    let target = target[..end].strip_prefix(&nt[..])?;
+    let share: Vec<u16> = r"UNC\".encode_utf16().collect();
+    let mut stands_for = match target.strip_prefix(&share[..]) {
+        Some(rest) => {
+            let mut path = OsString::from(r"\\");
+            path.push(OsString::from_wide(rest));
+            PathBuf::from(path)
+        }
+        None => PathBuf::from(OsString::from_wide(target)),
+    };
+    // Without the root of the drive, which the target replaces.
+    stands_for.extend(components.skip(1));
+    Some(stands_for)
+}
+
+pub(super) struct Entry {
+    /// As the disk spells it.
+    name: OsString,
+    pub attributes: u32,
+    /// Stands for another path: not a placeholder of a file in the cloud.
+    pub link: bool,
+}
+
+impl Entry {
+    fn new(name: OsString, attributes: u32, tag: u32) -> Self {
+        let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        Self {
+            name,
+            attributes,
+            link: reparse && is_link(tag),
+        }
+    }
+}
+
+/// What is at `path` itself, whose folder is already a real position. The
+/// listing of the folder tells it, or else the entry opened by itself.
+pub(super) fn entry(path: &Path) -> io::Result<Entry> {
+    match listed(path) {
+        Err(error) if !is_absence(&error) => opened(path),
+        answer => answer,
+    }
+}
+
+/// Opened without following it, and without asking for any access: the name can
+/// be read of what may not be opened, and nothing is downloaded.
+fn open(path: &Path, flags: u32) -> io::Result<OwnedHandle> {
+    let name = verbatim(path);
+    // SAFETY: `name` is null-terminated and the pointers may be null.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | flags,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so the handle is open and owned by nobody else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn opened(path: &Path) -> io::Result<Entry> {
+    let handle = open(path, FILE_FLAG_OPEN_REPARSE_POINT)?;
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the handle is open and `tag` is writable for the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut tag).cast(),
+            mem::size_of_val(&tag) as u32,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let real = name_of(handle.as_raw_handle(), VOLUME_NAME_GUID)
+        .or_else(|_| name_of(handle.as_raw_handle(), VOLUME_NAME_DOS))?;
+    let name = real.file_name().unwrap_or_default().to_os_string();
+    Ok(Entry::new(name, tag.FileAttributes, tag.ReparseTag))
+}
+
+/// The real name of the root of a volume.
+fn volume_name_of(root: &Path) -> io::Result<PathBuf> {
+    let handle = open(root, 0)?;
+    // A share has no volume name.
+    name_of(handle.as_raw_handle(), VOLUME_NAME_GUID)
+        .or_else(|_| name_of(handle.as_raw_handle(), VOLUME_NAME_DOS))
 }
 
 fn is_absence(error: &io::Error) -> bool {
@@ -128,48 +310,6 @@ fn is_absence(error: &io::Error) -> bool {
     ];
     let code = error.raw_os_error().unwrap_or_default();
     code == FVE_E_LOCKED_VOLUME || absent.contains(&(code as u32))
-}
-
-pub(super) struct Link {
-    pub at: PathBuf,
-    /// Where the path goes on after the link.
-    pub leads_to: PathBuf,
-}
-
-/// The outermost link or junction on the way to `path`.
-pub(super) fn first_link(path: &Path) -> Option<Link> {
-    let mut prefixes: Vec<&Path> = path.ancestors().collect();
-    prefixes.reverse();
-    // The first is the volume itself.
-    prefixes.into_iter().skip(1).find_map(|at| {
-        let metadata = fs::symlink_metadata(at).ok()?;
-        if !metadata.file_type().is_symlink() {
-            return None;
-        }
-        let target = fs::read_link(at).ok()?;
-        let target = plain_target(at.parent()?, &target);
-        let rest = path.strip_prefix(at).ok()?;
-        Some(Link {
-            at: at.to_path_buf(),
-            leads_to: target.components().chain(rest.components()).collect(),
-        })
-    })
-}
-
-/// The target of a link, as a path that can be opened.
-fn plain_target(folder: &Path, target: &Path) -> PathBuf {
-    let units: Vec<u16> = target.as_os_str().encode_wide().collect();
-    let nt: Vec<u16> = r"\??\".encode_utf16().collect();
-    let target = match units.strip_prefix(&nt[..]) {
-        Some(rest) => {
-            let mut path = OsString::from(r"\\?\");
-            path.push(OsString::from_wide(rest));
-            PathBuf::from(path)
-        }
-        None => target.to_path_buf(),
-    };
-    let joined = folder.join(target);
-    std::path::absolute(&joined).unwrap_or(joined)
 }
 
 fn wide(text: &OsStr) -> Vec<u16> {
@@ -193,36 +333,6 @@ fn verbatim(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// The path of what `path` leads to, and whether that is a file.
-fn final_path(path: &Path) -> io::Result<(PathBuf, bool)> {
-    let name = verbatim(path);
-    // No access is asked for: the name can be read of what may not be opened,
-    // and nothing is downloaded.
-    // SAFETY: `name` is null-terminated and the pointers may be null.
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call succeeded, so the handle is open and owned by nobody else.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let file = fs::File::from(handle);
-    let is_file = !file.metadata()?.is_dir();
-    // A share has no volume name.
-    let real = name_of(file.as_raw_handle() as HANDLE, VOLUME_NAME_GUID)
-        .or_else(|_| name_of(file.as_raw_handle() as HANDLE, VOLUME_NAME_DOS))?;
-    Ok((real, is_file))
-}
-
 fn name_of(handle: HANDLE, volume: u32) -> io::Result<PathBuf> {
     let mut name = vec![0u16; 512];
     loop {
@@ -240,7 +350,7 @@ fn name_of(handle: HANDLE, volume: u32) -> io::Result<PathBuf> {
         }
         if length < name.len() {
             let path = PathBuf::from(OsString::from_wide(&name[..length]));
-            // Without the separator that the root of a volume ends with.
+            // One spelling: no separator at the end but that of a root.
             return Ok(path.components().collect());
         }
         name.resize(length + 1, 0);
@@ -248,7 +358,7 @@ fn name_of(handle: HANDLE, volume: u32) -> io::Result<PathBuf> {
 }
 
 /// The name an entry has in the listing of its folder, and its attributes.
-fn listed(path: &Path) -> io::Result<(OsString, u32)> {
+fn listed(path: &Path) -> io::Result<Entry> {
     // They would ask for every name that matches.
     let wildcard = |unit: u16| "*?<>\"".encode_utf16().any(|c| c == unit);
     let name = path.file_name().unwrap_or_default();
@@ -267,23 +377,34 @@ fn listed(path: &Path) -> io::Result<(OsString, u32)> {
     unsafe { FindClose(search) };
     let length = data.cFileName.iter().position(|&unit| unit == 0);
     let name = &data.cFileName[..length.unwrap_or(data.cFileName.len())];
-    Ok((OsString::from_wide(name), data.dwFileAttributes))
+    Ok(Entry::new(
+        OsString::from_wide(name),
+        data.dwFileAttributes,
+        data.dwReserved0,
+    ))
 }
 
 /// A path of a server, by its spelling or by its drive letter.
 pub(super) fn is_remote(path: &Path) -> bool {
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    match prefix.kind() {
-        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-            let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
-            // SAFETY: `root` is null-terminated.
-            unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+    let mut path = path.to_path_buf();
+    for _ in 0..=MOST_LINKS {
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return true,
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => match substituted(&path) {
+                Some(target) => path = target,
+                None => {
+                    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+                    // SAFETY: `root` is null-terminated.
+                    return unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE };
+                }
+            },
+            _ => return false,
         }
-        _ => false,
     }
+    false
 }
 
 /// A path as programs write them in the registry: perhaps quoted, with
@@ -353,29 +474,13 @@ const ONEDRIVE_MOUNTS: &str = r"SOFTWARE\SyncEngines\Providers\OneDrive";
 
 impl Source for Windows {
     fn pc(&self, root: &Path) -> io::Result<Pc> {
-        let windows = required(&FOLDERID_Windows)?;
-        let profile = required(&FOLDERID_Profile)?;
-        let local = required(&FOLDERID_LocalAppData)?;
-
-        let mut program_files = vec![required(&FOLDERID_ProgramFiles)?];
-        for id in [&FOLDERID_ProgramFilesX86, &FOLDERID_ProgramFilesX64] {
-            program_files.extend(known_folder(id)?);
-        }
-        let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone()];
-        folders.extend(local.parent().map(Path::to_path_buf));
-        for id in [
-            &FOLDERID_ProgramData,
-            &FOLDERID_RoamingAppData,
-            &FOLDERID_LocalAppDataLow,
-            &FOLDERID_Desktop,
-            &FOLDERID_Documents,
-            &FOLDERID_Downloads,
-            &FOLDERID_Pictures,
-            &FOLDERID_Music,
-            &FOLDERID_Videos,
-        ] {
-            folders.extend(known_folder(id)?);
-        }
+        let KnownFolders {
+            windows,
+            profile,
+            local,
+            program_files,
+            folders,
+        } = known_folders(&known_folder)?;
 
         let mut data = vec![local.join("Unhoard")];
         if let Some(scans) = Store::for_user() {
@@ -386,7 +491,8 @@ impl Source for Windows {
         let mut synced = sync_roots()?;
         synced.extend(known_folder(&FOLDERID_SkyDrive)?.map(PathBuf::into_os_string));
 
-        let mount = volume_root(root)?;
+        // `root` is a real position, so it starts at its volume.
+        let mount = root.ancestors().last().unwrap_or(root).to_path_buf();
         let volume = volume_of(root).map_err(io::Error::other)?;
         // Drives of cloud services that register no synced folder.
         let cloud_volume =
@@ -408,17 +514,57 @@ impl Source for Windows {
     }
 }
 
-fn volume_root(path: &Path) -> io::Result<PathBuf> {
-    let path = wide(std::path::absolute(path)?.as_os_str());
-    // The mount point is never longer than the path, plus a trailing separator.
-    let mut root = vec![0u16; path.len() + 1];
-    // SAFETY: `path` is null-terminated and `root` is writable for the length passed.
-    let found = unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
-    if found == 0 {
-        return Err(io::Error::last_os_error());
+pub(super) struct KnownFolders {
+    pub windows: PathBuf,
+    pub profile: PathBuf,
+    pub local: PathBuf,
+    pub program_files: Vec<PathBuf>,
+    pub folders: Vec<PathBuf>,
+}
+
+/// The folders Windows is asked for, through `find`.
+pub(super) fn known_folders(
+    find: &dyn Fn(&GUID) -> io::Result<Option<PathBuf>>,
+) -> io::Result<KnownFolders> {
+    let required = |id: &GUID| {
+        find(id)?.ok_or_else(|| io::Error::other("Windows lacks one of its own folders"))
+    };
+    let windows = required(&FOLDERID_Windows)?;
+    let profile = required(&FOLDERID_Profile)?;
+    let local = required(&FOLDERID_LocalAppData)?;
+
+    let mut program_files = vec![
+        required(&FOLDERID_ProgramFiles)?,
+        required(&FOLDERID_ProgramFilesX86)?,
+    ];
+    // Not told to a 32-bit process.
+    program_files.extend(find(&FOLDERID_ProgramFilesX64)?);
+    let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone()];
+    folders.extend(local.parent().map(Path::to_path_buf));
+    for id in [
+        &FOLDERID_ProgramData,
+        &FOLDERID_RoamingAppData,
+        &FOLDERID_LocalAppDataLow,
+    ] {
+        folders.push(required(id)?);
     }
-    let length = root.iter().position(|&unit| unit == 0).unwrap_or(0);
-    Ok(PathBuf::from(OsString::from_wide(&root[..length])))
+    for (id, name) in [
+        (&FOLDERID_Desktop, "Desktop"),
+        (&FOLDERID_Documents, "Documents"),
+        (&FOLDERID_Downloads, "Downloads"),
+        (&FOLDERID_Pictures, "Pictures"),
+        (&FOLDERID_Music, "Music"),
+        (&FOLDERID_Videos, "Videos"),
+    ] {
+        folders.push(find(id)?.unwrap_or_else(|| profile.join(name)));
+    }
+    Ok(KnownFolders {
+        windows,
+        profile,
+        local,
+        program_files,
+        folders,
+    })
 }
 
 /// `None` if this Windows has no such folder.
@@ -448,10 +594,6 @@ fn known_folder(id: &GUID) -> io::Result<Option<PathBuf>> {
         None if none.contains(&result) => Ok(None),
         None => Err(io::Error::from_raw_os_error(result)),
     }
-}
-
-fn required(id: &GUID) -> io::Result<PathBuf> {
-    known_folder(id)?.ok_or_else(|| io::Error::other("Windows lacks one of its own folders"))
 }
 
 /// An open key of the registry.
