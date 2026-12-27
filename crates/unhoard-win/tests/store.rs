@@ -228,6 +228,16 @@ impl Fake {
     }
 }
 
+impl Fake {
+    fn answer(&self, progress: &Progress) -> Result<Refresh, ScanError> {
+        (self.scanned)(progress);
+        if self.gone {
+            return Err(ScanError::NotFound);
+        }
+        Ok(Refresh::Updated { changed: 0 })
+    }
+}
+
 impl Scanner for Fake {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
         self.asked.borrow_mut().push("scan");
@@ -257,11 +267,7 @@ impl Scanner for Fake {
         progress: &Progress,
     ) -> Result<Refresh, ScanError> {
         self.asked.borrow_mut().push("refresh");
-        (self.scanned)(progress);
-        if self.gone {
-            return Err(ScanError::NotFound);
-        }
-        Ok(Refresh::Updated { changed: 0 })
+        self.answer(progress)
     }
 }
 
@@ -270,11 +276,12 @@ struct FakePrepared<'a>(&'a Fake);
 impl PreparedRefresh for FakePrepared<'_> {
     fn refresh(
         self: Box<Self>,
-        tree: &mut Tree,
-        meta: &mut SnapshotMeta,
+        _tree: &mut Tree,
+        _meta: &mut SnapshotMeta,
         progress: &Progress,
     ) -> Result<Refresh, ScanError> {
-        self.0.refresh(tree, meta, progress)
+        self.0.asked.borrow_mut().push("prepared_refresh");
+        self.0.answer(progress)
     }
 }
 
@@ -323,7 +330,7 @@ fn only_a_saved_scan_has_the_refresh_prepared() {
     open_and_save(disk(30), &store);
     assert_eq!(
         asked(Some(&store), false),
-        ["prepare", "refresh", "release"]
+        ["prepare", "prepared_refresh", "release"]
     );
     assert_eq!(asked(Some(&store), true), ["scan"]);
 }

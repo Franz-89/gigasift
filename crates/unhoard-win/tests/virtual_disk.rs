@@ -36,7 +36,9 @@ use unhoard_win::scanner::{
 use unhoard_win::store::{Opened, Store, open};
 use unhoard_win::volume::{Volume, is_elevated, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
-use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, LUA_TOKEN,
     SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
@@ -2101,109 +2103,42 @@ fn refresh_equals_full_scan_after_10000_changes() {
     check_tree(&fixture, &anew.outcome.tree, "after another journal");
     assert_eq!(open_disk(&volume, &store).full_scan_reason, None);
 
-    explore_dismount(&root, &volume, &store);
-    panic!("diagnostics only");
-}
-
-/// Temporary: what answers what after a dismount.
-fn explore_dismount(root: &Path, volume: &Volume, store: &Store) {
-    use std::time::Instant;
-    let name = expected("UNHOARD_TEST_VOLUME");
-    let name = name.trim_end_matches('\\').to_string();
+    // What was prepared is of no use once the volume was dismounted. Windows does not mount it
+    // again as long as the handle that dismounted it is open, and lets nobody open it: a refresh
+    // fails then, prepared or not.
     let progress = Progress::default();
-    let plain = || {
-        let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
-        NtfsScanner::new(volume).refresh(&mut tree, &mut meta, &progress)
+    let scanner = NtfsScanner::new(&volume);
+    let prepare = || scanner.prepare(&progress).expect("nothing was prepared");
+    let (while_dismounted, once_mounted) = (prepare(), prepare());
+    let name = expected("UNHOARD_TEST_VOLUME");
+    let from_before = File::open(name.trim_end_matches('\\')).unwrap();
+    let is_dead = |handle: &File| {
+        let mut answer = [0u64; 16];
+        control::<()>(handle, FSCTL_QUERY_USN_JOURNAL, None, &mut answer).is_err()
     };
-    // Each layer on its own, on a handle of its own.
-    let layers = |what: &str| {
-        let started = Instant::now();
-        let mounted = volume_name(root.to_str().unwrap()).map(drop);
-        println!("  {what}: name {mounted:?}");
-        match File::open(&name) {
-            Err(error) => println!("  {what}: open {error:?}"),
-            Ok(file) => {
-                let mut data = [0u64; 16];
-                let ntfs = control::<()>(&file, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut data);
-                let ntfs_again = control::<()>(&file, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut data);
-                let usn = control::<()>(&file, FSCTL_QUERY_USN_JOURNAL, None, &mut data);
-                let mut record = [0u64; 600];
-                let record = control(&file, FSCTL_GET_NTFS_FILE_RECORD, Some(&5u64), &mut record);
-                let mut sector = [0u8; 4096];
-                let read = io::Read::read(&mut &file, &mut sector);
-                println!(
-                    "  {what}: opened; data {ntfs:?}, again {ntfs_again:?}, journal {usn:?}, \
-                     record {record:?}, read {read:?}"
-                );
-            }
-        }
-        println!("  {what}: took {:?}", started.elapsed());
-    };
-    for keep in [true, false] {
-        for prepare in [false, true] {
-            for first in ["refresh", "layers", "folder", "pause", "scan"] {
-                println!("== test handle kept {keep}, prepared {prepare}, first {first}");
-                let scanner = NtfsScanner::new(volume);
-                let prepared = prepare.then(|| scanner.prepare(&progress).expect("prepared"));
-                let handle = made_volume();
-                let mut out = [0u64; 16];
-                let dismount = control::<()>(&handle, FSCTL_DISMOUNT_VOLUME, None, &mut out[..1]);
-                let stale = control::<()>(&handle, FSCTL_QUERY_USN_JOURNAL, None, &mut out);
-                println!("  dismount {dismount:?}, old handle then {stale:?}");
-                let handle = keep.then_some(handle);
-                let started = Instant::now();
-                match first {
-                    "layers" => layers("layers"),
-                    "folder" => {
-                        let listed = fs::read_dir(root).map(Iterator::count);
-                        println!("  folder {listed:?} after {:?}", started.elapsed());
-                    }
-                    "pause" => thread::sleep(Duration::from_secs(2)),
-                    "scan" => {
-                        let scan = scanner.scan(&progress).map(|outcome| outcome.method);
-                        println!("  scan {scan:?} after {:?}", started.elapsed());
-                    }
-                    _ => {}
-                }
-                if let Some(prepared) = prepared {
-                    let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
-                    let result = prepared.refresh(&mut tree, &mut meta, &progress);
-                    println!(
-                        "  prepared refresh {result:?} after {:?}",
-                        started.elapsed()
-                    );
-                }
-                let mut last = String::new();
-                for attempt in 0..40 {
-                    let result = plain();
-                    let now = format!("{result:?}");
-                    if now != last {
-                        println!(
-                            "  plain refresh {attempt}: {now} after {:?}",
-                            started.elapsed()
-                        );
-                    }
-                    last = now;
-                    if result.is_ok() {
-                        break;
-                    }
-                    if attempt == 0 {
-                        layers("after the failure");
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-                let mut out = [0u64; 16];
-                let old = handle
-                    .as_ref()
-                    .map(|handle| control::<()>(handle, FSCTL_QUERY_USN_JOURNAL, None, &mut out));
-                println!("  old handle at the end {old:?}");
-                drop(handle);
-                let closed = Instant::now();
-                let after = plain();
-                println!("  all closed: plain {after:?} after {:?}", closed.elapsed());
-                let listed = fs::read_dir(root).map(Iterator::count);
-                println!("  folder at the end {listed:?}, then plain {:?}", plain());
-            }
-        }
+    assert!(!is_dead(&from_before));
+    let dismounting = made_volume();
+    control::<()>(&dismounting, FSCTL_DISMOUNT_VOLUME, None, &mut [0u64; 1]).unwrap();
+
+    let (mut tree, mut meta) = store.load(volume.volume_id).unwrap();
+    let with = while_dismounted.refresh(&mut tree, &mut meta, &progress);
+    let without = scanner.refresh(&mut tree, &mut meta, &progress);
+    for result in [with, without] {
+        let Err(ScanError::Io(error)) = &result else {
+            panic!("a volume that cannot be opened: {result:?}");
+        };
+        assert_eq!(error.raw_os_error(), Some(ERROR_NOT_READY as i32));
     }
+    let target = Target::Volume(volume.clone());
+    let opened = open(&target, Some(&store), false, &progress);
+    let opened = opened.map(|opened| opened.outcome.method);
+    assert!(matches!(opened, Err(ScanError::Io(_))), "{opened:?}");
+
+    // From then on it can be opened anew, but the handles from before stay dead.
+    drop(dismounting);
+    let refresh = once_mounted.refresh(&mut tree, &mut meta, &progress);
+    assert!(is_dead(&from_before), "the prepared handle may still work");
+    let refresh = refresh.unwrap();
+    assert!(matches!(refresh, Refresh::Updated { .. }), "{refresh:?}");
+    check_tree(&fixture, &tree, "after the volume was dismounted");
 }
