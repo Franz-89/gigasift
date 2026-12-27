@@ -143,6 +143,9 @@ struct Location {
     /// As Windows names it.
     spelled: PathBuf,
     kind: PlaceKind,
+    /// A folder that Windows or the user has, not the scanned one marked for
+    /// what is said of its volume or of the way to it.
+    folder: bool,
 }
 
 /// A place that exists, as far as can be told, but whose position is not known.
@@ -178,12 +181,14 @@ impl Finder {
             path: link,
             spelled: path.to_path_buf(),
             kind,
+            folder: true,
         }));
         match looked {
             Looked::Found { real, .. } => self.found.push(Location {
                 path: real,
                 spelled: path.to_path_buf(),
                 kind,
+                folder: true,
             }),
             Looked::Blocked { above } => self.hidden.push(Hidden {
                 spelled: path.to_path_buf(),
@@ -224,6 +229,13 @@ impl Finder {
                 above.is_some_and(|above| above.starts_with(windows))
             });
         }
+    }
+
+    /// A variable that is not set stays in the text as written: unless there is
+    /// a folder of that very name, what it stands for cannot be told.
+    fn untold(&self, path: &Path) -> bool {
+        system::has_variable(path)
+            && matches!(resolve(path, self.local_only).looked, Looked::Absent)
     }
 
     fn place(&mut self, path: &Path, kind: PlaceKind) {
@@ -333,6 +345,7 @@ fn fixed_places(finder: &mut Finder, pc: &Pc) {
                     path: windows.join(&entry.name),
                     spelled: pc.windows.join(name),
                     kind,
+                    folder: true,
                 });
             }
         }
@@ -377,6 +390,7 @@ fn volume_places(finder: &mut Finder, pc: &Pc, hops: &[PathBuf]) -> bool {
             path: finder.root.clone(),
             spelled: finder.root.clone(),
             kind: PlaceKind::Synced,
+            folder: false,
         });
     }
     at_volume_root
@@ -401,6 +415,7 @@ fn system_entry(finder: &mut Finder, volume: &Path, name: &OsStr, link: bool) {
                 },
                 spelled: path,
                 kind: PlaceKind::Locked,
+                folder: !link,
             });
         }
         Ok(_) => {}
@@ -416,6 +431,7 @@ fn user_places(finder: &mut Finder, pc: &Pc) {
     let windows = finder.real(&pc.windows).map(|(real, _)| real);
     for raw in &pc.profiles {
         match system::cleaned(raw) {
+            Ok(Some(path)) if finder.untold(&path) => finder.lost(raw),
             Ok(Some(path)) => match finder.real(&path) {
                 Some((real, _)) if Some(&real) == own.as_ref() => {}
                 _ => finder.profile(&path, windows.as_deref()),
@@ -426,6 +442,7 @@ fn user_places(finder: &mut Finder, pc: &Pc) {
     }
     for raw in &pc.synced {
         match system::cleaned(raw) {
+            Ok(Some(path)) if finder.untold(&path) => finder.lost(raw),
             Ok(Some(path)) => finder.place(&path, PlaceKind::Synced),
             Ok(None) => {}
             Err(()) => finder.lost(raw),
@@ -470,7 +487,8 @@ fn programs(finder: &mut Finder, pc: &Pc) {
         }
     }
 
-    let others: Vec<&Path> = finder.found.iter().map(|at| at.path.as_path()).collect();
+    let folders = finder.found.iter().filter(|at| at.folder);
+    let others: Vec<&Path> = folders.map(|at| at.path.as_path()).collect();
     let programs: Vec<Location> = own
         .found
         .into_iter()

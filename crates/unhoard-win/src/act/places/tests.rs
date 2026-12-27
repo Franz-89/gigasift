@@ -1411,6 +1411,95 @@ fn a_path_that_cannot_be_made_whole_is_not_taken_for_absent() {
     assert!(matches!(looked, super::Looked::Blocked { above: None }));
 }
 
+#[test]
+fn a_cloud_volume_takes_no_program_away() {
+    let sim = Sim::new();
+    fs::write(sim.at(r"Program Files\App\bin\tool.dll"), b"x").unwrap();
+    let scanned = r"Program Files\App\bin";
+    let mut pc = sim.pc_value();
+    pc.volumes[0].cloud = true;
+    let tree = sim.scan(scanned);
+    let protected = protect(&tree, &sim.at(scanned), &once(pc)).unwrap();
+    assert_eq!(
+        kinds(&tree, &protected, ""),
+        [PlaceKind::Program, PlaceKind::Synced]
+    );
+    assert_eq!(
+        refused_as(&tree, &protected, "tool.dll"),
+        PlaceKind::Program
+    );
+}
+
+#[test]
+fn a_lock_from_the_way_takes_no_program_away() {
+    let sim = Sim::new();
+    fs::create_dir(sim.at("Recovery")).unwrap();
+    junction(&sim.at(r"Recovery\Link"), &sim.at(r"Program Files\App\bin"));
+    let tree = sim.scan(r"Recovery\Link");
+    let protected = protect(&tree, &sim.at(r"Recovery\Link"), &sim).unwrap();
+    assert_eq!(
+        kinds(&tree, &protected, ""),
+        [PlaceKind::Locked, PlaceKind::Program]
+    );
+}
+
+#[test]
+fn prefixes_are_read_in_any_case() {
+    let sim = Sim::new();
+    let real = match super::resolve(&sim.at(r"Users\other"), true).looked {
+        super::Looked::Found { real, .. } => real,
+        _ => panic!("not found"),
+    };
+    let lower = real.to_str().unwrap().replacen("Volume{", "volume{", 1);
+    assert_ne!(Path::new(&lower), real);
+    assert!(matches!(
+        super::resolve(Path::new(&lower), true).looked,
+        super::Looked::Found { .. }
+    ));
+    let (tree, result) = sim.with(|pc| pc.profiles = vec![lower.clone().into()]);
+    assert_eq!(
+        kinds(&tree, &result.expect("refused"), r"Users\other"),
+        [PlaceKind::OtherProfile]
+    );
+    // A name no server can have: it is not asked either way.
+    let share = r"\\?\unc\server.invalid\share\folder";
+    assert!(matches!(
+        super::resolve(Path::new(share), true).looked,
+        super::Looked::Remote
+    ));
+    let (_, result) = sim.with(|pc| pc.synced.push(share.into()));
+    assert!(result.is_ok(), "refused");
+}
+
+#[test]
+fn a_variable_that_is_not_set_leaves_a_place_untold() {
+    let sim = Sim::new();
+    let unset = sim.at(r"Users\%UNHOARD_NOT_SET%\Alice");
+    for synced in [false, true] {
+        let (_, result) = sim.with(|pc| {
+            let list = if synced {
+                &mut pc.synced
+            } else {
+                &mut pc.profiles
+            };
+            list.push(unset.clone().into());
+        });
+        assert!(
+            matches!(result, Err(PlacesError::Unreadable(_))),
+            "not refused: {synced}"
+        );
+    }
+    // A folder may have such a name.
+    for name in [r"Users\%UNHOARD_NOT_SET%", r"Users\50% of 100%"] {
+        fs::create_dir(sim.at(name)).unwrap();
+        let (tree, result) = sim.with(|pc| pc.profiles.push(sim.at(name).into()));
+        assert_eq!(
+            kinds(&tree, &result.expect("refused"), name),
+            [PlaceKind::OtherProfile]
+        );
+    }
+}
+
 /// Only reads, and prints numbers alone: the paths of a PC are private.
 #[test]
 fn the_places_of_this_pc_are_found() {
@@ -1470,7 +1559,10 @@ fn the_places_of_this_pc_are_found() {
     }
     assert!(count(PlaceKind::Locked) > 0);
     assert!(count(PlaceKind::RootOnly) >= 8);
-    assert!(count(PlaceKind::FreeInside) >= 1);
+    // Nothing is free in a Windows folder that a link leads to.
+    if super::resolve(&pc.windows, true).links.is_empty() {
+        assert!(count(PlaceKind::FreeInside) >= 1);
+    }
     assert!(Guard::new(&tree, &protected.places).is_ok());
 }
 

@@ -83,6 +83,7 @@ fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
         return unknown;
     };
     'link: for _ in 0..=MOST_LINKS {
+        path = known_case(path);
         if local_only && is_remote(&path) {
             return Looked::Remote;
         }
@@ -96,7 +97,7 @@ fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
         };
         // Other prefixes name devices, which may stand for anything.
         let volume = match prefix.kind() {
-            Prefix::Verbatim(name) => name.as_encoded_bytes().starts_with(b"Volume{"),
+            Prefix::Verbatim(name) => names_volume(name),
             Prefix::DeviceNS(_) => false,
             _ => true,
         };
@@ -134,6 +135,31 @@ fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
         return Looked::Found { real, file };
     }
     unknown
+}
+
+/// `\\?\UNC\` in the case the standard library knows it by: Windows takes any.
+fn known_case(path: PathBuf) -> PathBuf {
+    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let start: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let share: Vec<u16> = r"UNC\".encode_utf16().collect();
+    let upper = |unit: u16| match u8::try_from(unit) {
+        Ok(byte) => u16::from(byte.to_ascii_uppercase()),
+        Err(_) => unit,
+    };
+    let here = units.get(start.len()..start.len() + share.len());
+    if !units.starts_with(&start)
+        || !here.is_some_and(|here| here.iter().map(|&u| upper(u)).eq(share.iter().copied()))
+    {
+        return path;
+    }
+    units[start.len()..start.len() + share.len()].copy_from_slice(&share);
+    PathBuf::from(OsString::from_wide(&units))
+}
+
+/// Whether a `\\?\` prefix names a volume.
+fn names_volume(name: &OsStr) -> bool {
+    let start = name.as_encoded_bytes().get(..b"Volume{".len());
+    start.is_some_and(|start| start.eq_ignore_ascii_case(b"Volume{"))
 }
 
 /// The full path without `.`, `..` or forward slashes. `None` if Windows cannot
@@ -200,8 +226,10 @@ fn substituted(path: &Path) -> Option<PathBuf> {
     // A volume leads to a device, a substituted drive to another path.
     let nt: Vec<u16> = r"\??\".encode_utf16().collect();
     let target = target[..end].strip_prefix(&nt[..])?;
-    let share: Vec<u16> = r"UNC\".encode_utf16().collect();
-    let mut stands_for = match target.strip_prefix(&share[..]) {
+    let share = target
+        .get(..4)
+        .filter(|start| OsString::from_wide(start).eq_ignore_ascii_case(r"UNC\"));
+    let mut stands_for = match share.map(|share| &target[share.len()..]) {
         Some(rest) => {
             let mut path = OsString::from(r"\\");
             path.push(OsString::from_wide(rest));
@@ -388,6 +416,7 @@ fn listed(path: &Path) -> io::Result<Entry> {
 pub(super) fn is_remote(path: &Path) -> bool {
     let mut path = path.to_path_buf();
     for _ in 0..=MOST_LINKS {
+        path = known_case(path);
         let Some(Component::Prefix(prefix)) = path.components().next() else {
             return false;
         };
@@ -436,7 +465,7 @@ pub(super) fn cleaned(raw: &OsStr) -> Result<Option<PathBuf>, ()> {
             *unit = u16::from(b'\\');
         }
     }
-    let path = PathBuf::from(OsString::from_wide(&units));
+    let path = known_case(PathBuf::from(OsString::from_wide(&units)));
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         // From the root of the current drive, or after a variable that is not
         // set, it is somewhere; otherwise it is no path at all.
@@ -446,7 +475,7 @@ pub(super) fn cleaned(raw: &OsStr) -> Result<Option<PathBuf>, ()> {
     // Not relative to a drive, and of the devices only the volumes.
     let named = match prefix.kind() {
         Prefix::DeviceNS(_) => false,
-        Prefix::Verbatim(name) => name.as_encoded_bytes().starts_with(b"Volume{"),
+        Prefix::Verbatim(name) => names_volume(name),
         _ => true,
     };
     if !named || !path.has_root() {
@@ -454,6 +483,16 @@ pub(super) fn cleaned(raw: &OsStr) -> Result<Option<PathBuf>, ()> {
     }
     let whole = std::path::absolute(&path).map_err(|_| ())?;
     Ok(Some(whole.components().collect()))
+}
+
+/// Whether the path has text between percent signs, as a variable is written.
+pub(super) fn has_variable(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let first = bytes.iter().position(|&byte| byte == b'%');
+    let last = bytes.iter().rposition(|&byte| byte == b'%');
+    first
+        .zip(last)
+        .is_some_and(|(first, last)| last > first + 1)
 }
 
 fn expanded(units: &[u16]) -> Option<Vec<u16>> {
