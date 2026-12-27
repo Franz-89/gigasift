@@ -243,7 +243,7 @@ pub fn is_elevated() -> bool;
 
 Comando: `unhoard scan <unità o cartella> [--json] [--top N] [--full] [--no-save]`. Campi JSON: `method`, `full_scan_reason`, `scan_seconds`, `total_seconds`, `files`, `dirs`, `logical`, `allocated`, `volume_used`, `unattributed`, `unreadable`, `peak_memory`, `top` (percorso e spazio allocato). `volume_used` e `unattributed` sono `null` se si scansiona una cartella. Codici di uscita: 0 riuscito, 1 errore, 2 uso errato.
 
-- [ ] **Passo 1:** scrivere i test in `tests/walk.rs`, su cartelle temporanee:
+- [x] **Passo 1:** scrivere i test in `tests/walk.rs`, su cartelle temporanee:
 
 ```rust
 sizes_match_the_files_created
@@ -257,10 +257,10 @@ cancel_stops_the_scan                   // Err(Cancelled)
 ```
 
   e in `cli.rs` `scan_folder_json_has_all_fields`, `scan_missing_folder_exits_with_1`.
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare con `GetFileInformationByHandleEx` e `FileIdExtdDirectoryInfo`, ripiegando su `FileFullDirectoryInfo` dove non è supportato (FAT32, alcune reti). Stesso identificativo già visto: nome aggiuntivo.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Scan folders in parallel`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare con `GetFileInformationByHandleEx` e `FileIdExtdDirectoryInfo`, ripiegando su `FileFullDirectoryInfo` dove non è supportato (FAT32, alcune reti). Stesso identificativo già visto: nome aggiuntivo.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Scan folders in parallel`, push, CI verde.
 
 ## Fase 3: scansione veloce NTFS
 
