@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !contains(fromJSON('["refs/heads/main","refs/heads/master","refs/heads/develop"]'), github.ref) }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, lint, test, build
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # Reads rust-toolchain.toml, caches the cargo build and registers problem
+      # matchers so rustc, clippy and rustfmt messages become file:line annotations.
+      - id: install
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Format
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --quiet -- -D warnings
+
+      - name: Tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo nextest run --workspace --profile ci
+
+      - name: Test annotations
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: mikepenz/action-junit-report@v6
+        with:
+          report_paths: target/nextest/ci/junit.xml
+          annotate_only: true
+          require_tests: true
+
+      - name: Release build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo build --release --workspace --quiet
+
+  build-arm64:
+    name: Release build (ARM64, cross-compiled)
+    # The x64 runner cross-compiles for ARM64: its image ships the MSVC ARM64 build tools
+    # and the Windows SDK. The result cannot run here, so this only builds.
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: aarch64-pc-windows-msvc
+          cache-key: arm64
+
+      - name: Release build (aarch64-pc-windows-msvc)
+        run: cargo build --release --workspace --target aarch64-pc-windows-msvc --quiet
+
+  # GitHub filters paths per workflow, not per job, so the macOS job asks this one.
+  changes:
+    name: Detect core changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      core: ${{ steps.diff.outputs.core }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        # A new branch, a forced push or a manual run has no usable previous
+        # commit: run the job then.
+        run: |
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
+            && git diff --quiet "$BEFORE" HEAD -- crates/unhoard-core Cargo.lock .github/workflows/ci.yml; then
+            echo "core=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "core=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  core-macos:
+    name: Core tests (macOS)
+    needs: changes
+    if: ${{ needs.changes.outputs.core == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Tests
+        run: cargo nextest run -p unhoard-core
