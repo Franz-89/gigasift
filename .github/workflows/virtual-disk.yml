@@ -25,15 +25,15 @@ jobs:
           - name: NTFS, 4 KB clusters
             file-system: NTFS
             cluster: 4096
-            tests: index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk
+            tests: index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes
           - name: NTFS, 64 KB clusters
             file-system: NTFS
             cluster: 65536
-            tests: index_and_walk_agree_on_ntfs
+            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes
           - name: NTFS, 512 byte clusters
             file-system: NTFS
             cluster: 512
-            tests: index_and_walk_agree_on_ntfs
+            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes
           - name: exFAT
             file-system: exFAT
             cluster: 32768
