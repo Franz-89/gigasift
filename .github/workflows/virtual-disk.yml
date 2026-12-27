@@ -78,7 +78,7 @@ jobs:
         os: [windows-2022, windows-2025, windows-11-arm]
         file-system: [NTFS, ReFS, exFAT]
         include:
-          - tests: first_use,what_is_lost,what_changes_meanwhile,what_arrives,when_the_bin_is_full,where_the_settings_are,with_things_held,moved_by_handle,an_entry_of_our_own,a_bin_of_our_own,other_ways_to_the_disk,who_makes_room
+          - tests: first_use,what_is_lost,what_changes_meanwhile,what_arrives,when_the_bin_is_full,where_the_settings_are,with_things_held,moved_by_handle,names_that_are_taken,an_entry_of_our_own,cards_of_other_kinds,a_bin_of_our_own,something_in_the_place_of_the_bin,without_rights,other_ways_to_the_disk,who_makes_room
             size: 4096
           - os: windows-2025
             file-system: NTFS, large

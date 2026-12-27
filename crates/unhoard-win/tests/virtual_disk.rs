@@ -10,6 +10,8 @@
 
 #[path = "support/ci_disk.rs"]
 mod ci_disk;
+#[path = "support/standard_user.rs"]
+mod standard_user;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -19,7 +21,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::mem::{self, offset_of};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
@@ -39,13 +41,7 @@ use unhoard_win::scanner::{
 use unhoard_win::store::{Opened, Store, open};
 use unhoard_win::volume::{Volume, is_elevated, list_volumes, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
-use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY, WAIT_OBJECT_0,
-};
-use windows_sys::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, LUA_TOKEN,
-    SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
-};
+use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY};
 use windows_sys::Win32::Storage::FileSystem::{
     DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileStandardInfo,
@@ -64,18 +60,9 @@ use windows_sys::Win32::System::Ioctl::{
     STREAM_LAYOUT_ENTRY_NO_CLUSTERS_ALLOCATED, STREAM_LAYOUT_ENTRY_RESIDENT,
     USN_DELETE_FLAG_DELETE, USN_DELETE_FLAG_NOTIFY, USN_JOURNAL_DATA_V0,
 };
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
-};
-use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess,
-    OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
-};
 
 use crate::ci_disk::{done, drive, expected, only_on_hosted_runners, text, wide};
+use crate::standard_user::{restricted_token, run_with_token};
 
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// NTFS keeps its own files in the records below this one.
@@ -1137,128 +1124,6 @@ fn a_volume_is_walked_however_it_is_reached_but_not_once_gone() {
     let scan = choose_scanner(&Target::Volume(listed)).scan(&Progress::default());
     let scan = scan.map(|outcome| outcome.tree.len());
     assert!(matches!(scan, Err(ScanError::NotFound)), "{scan:?}");
-}
-
-/// The token of this process as an administrator who has not asked for elevation has it.
-fn restricted_token() -> OwnedHandle {
-    let mut process = ptr::null_mut();
-    // SAFETY: the pseudo handle of this process is valid and `process` is writable.
-    done(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut process) });
-    // SAFETY: the call succeeded, so the handle is owned by nothing else.
-    let process = unsafe { OwnedHandle::from_raw_handle(process) };
-
-    // Room for the longest identifier, aligned as one must be.
-    let mut administrators = [0u32; 17];
-    let mut length = mem::size_of_val(&administrators) as u32;
-    // SAFETY: `administrators` is writable for `length` bytes.
-    done(unsafe {
-        CreateWellKnownSid(
-            WinBuiltinAdministratorsSid,
-            ptr::null_mut(),
-            administrators.as_mut_ptr().cast(),
-            &mut length,
-        )
-    });
-    let disabled = SID_AND_ATTRIBUTES {
-        Sid: administrators.as_mut_ptr().cast(),
-        Attributes: 0,
-    };
-    let mut restricted = ptr::null_mut();
-    // SAFETY: one identifier is passed, the other lists are empty, `restricted` is writable.
-    done(unsafe {
-        CreateRestrictedToken(
-            process.as_raw_handle(),
-            DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
-            1,
-            &disabled,
-            0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            &mut restricted,
-        )
-    });
-    // SAFETY: the call succeeded, so the handle is owned by nothing else.
-    unsafe { OwnedHandle::from_raw_handle(restricted) }
-}
-
-/// Runs this test program once more with `token` and returns its exit code. The process is
-/// ended if it takes longer than `limit`, and with this one if this one is ended first.
-fn run_with_token(token: &OwnedHandle, arguments: &str, limit: Duration) -> u32 {
-    // SAFETY: default security and no name.
-    let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-    assert!(!job.is_null(), "{}", io::Error::last_os_error());
-    // SAFETY: the call succeeded, so the handle is owned by nothing else.
-    let job = unsafe { OwnedHandle::from_raw_handle(job) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: the handle is open and `limits` is readable for the size passed.
-    done(unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            mem::size_of_val(&limits) as u32,
-        )
-    });
-
-    let program = env::current_exe().unwrap();
-    let mut line = wide(format!("\"{}\" {arguments}", program.display()));
-    let startup = STARTUPINFOW {
-        cb: mem::size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut started = PROCESS_INFORMATION::default();
-    // SAFETY: the token is open with all access, `line` is null-terminated and writable,
-    // `startup` and `started` outlive the call, and null stands for the defaults.
-    done(unsafe {
-        CreateProcessAsUserW(
-            token.as_raw_handle(),
-            ptr::null(),
-            line.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            1,
-            CREATE_SUSPENDED,
-            ptr::null(),
-            ptr::null(),
-            &startup,
-            &mut started,
-        )
-    });
-    // SAFETY: the call succeeded, so both handles are owned by nothing else.
-    let (process, first_thread) = unsafe {
-        (
-            OwnedHandle::from_raw_handle(started.hProcess),
-            OwnedHandle::from_raw_handle(started.hThread),
-        )
-    };
-    // SAFETY: both handles are open.
-    let assigned =
-        unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) };
-    if assigned == 0 {
-        let error = io::Error::last_os_error();
-        // SAFETY: the handle is open; the process has not run yet.
-        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-        panic!("{error}");
-    }
-    let mut code = 0;
-    // SAFETY: the handles are open and `code` is writable.
-    unsafe {
-        if ResumeThread(first_thread.as_raw_handle()) == u32::MAX {
-            let error = io::Error::last_os_error();
-            TerminateProcess(process.as_raw_handle(), 1);
-            panic!("the process does not start: {error}");
-        }
-        let waited = WaitForSingleObject(process.as_raw_handle(), limit.as_millis() as u32);
-        if waited != WAIT_OBJECT_0 {
-            TerminateProcess(process.as_raw_handle(), 1);
-            WaitForSingleObject(process.as_raw_handle(), 30_000);
-            panic!("the process did not end in {limit:?} ({waited})");
-        }
-        done(GetExitCodeProcess(process.as_raw_handle(), &mut code));
-    }
-    code
 }
 
 /// Says that the scan has ended when dropped, also if it ended in a panic.
