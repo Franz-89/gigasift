@@ -91,6 +91,20 @@ fn wrong_usage_exits_with_2() {
 }
 
 #[test]
+fn help_with_extra_arguments_exits_with_2() {
+    assert_usage_error(&["--help", "--bogus"], "unexpected argument '--bogus'");
+    assert_usage_error(
+        &["volumes", "--help", "--bogus"],
+        "unexpected argument '--bogus'",
+    );
+    assert_usage_error(
+        &["volumes", "--help", "--json"],
+        "unexpected argument '--json'",
+    );
+    assert_usage_error(&["--version", "--help"], "unexpected argument '--help'");
+}
+
+#[test]
 fn help_and_version_are_printed() {
     for args in [&["--help"][..], &["-h"], &["volumes", "--help"]] {
         let output = unhoard(args);
@@ -117,7 +131,7 @@ fn executable_carries_the_application_manifest() {
 
     for expected in [
         "level=\"asInvoker\"",
-        "longPathAware",
+        ">true</longPathAware>",
         ">UTF-8<",
         // Windows 10 and 11.
         "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}",

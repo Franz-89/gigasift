@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_win::volume::{DriveKind, Volume, is_elevated, list_volumes, volume_of};
+use unhoard_win::volume::{
+    DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, survey_volumes, volume_of,
+};
 use unhoard_win::walk::{WalkScanner, absolute, default_threads, peak_memory};
 
 const USAGE: &str = "\
@@ -94,9 +96,15 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("-V" | "--version") => Command::Version,
         _ => return Err(format!("unknown command '{}'", first.display())),
     };
-    for arg in args {
+    while let Some(arg) = args.next() {
         match (&mut command, arg.to_str()) {
-            (_, Some("-h" | "--help")) => return Ok(Command::Help),
+            // Help on a command; nothing may follow it.
+            (Command::Volumes { .. }, Some("-h" | "--help")) => {
+                return match args.next() {
+                    None => Ok(Command::Help),
+                    Some(extra) => Err(format!("unexpected argument '{}'", extra.display())),
+                };
+            }
             (Command::Volumes { json }, Some("--json")) => *json = true,
             _ => return Err(format!("unexpected argument '{}'", arg.display())),
         }
@@ -107,9 +115,16 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
 fn parse_scan(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut target = None;
     let (mut json, mut full, mut top) = (false, false, DEFAULT_TOP);
+    let mut first = true;
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("-h" | "--help") => return Ok(Command::Help),
+            // Help on a command; nothing may follow it.
+            Some("-h" | "--help") if first => {
+                return match args.next() {
+                    None => Ok(Command::Help),
+                    Some(extra) => Err(format!("unexpected argument '{}'", extra.display())),
+                };
+            }
             Some("--json") => json = true,
             Some("--full") => full = true,
             // Nothing is saved yet.
@@ -125,6 +140,7 @@ fn parse_scan(mut args: impl Iterator<Item = OsString>) -> Result<Command, Strin
             }
             _ => target = Some(PathBuf::from(arg)),
         }
+        first = false;
     }
     let target = target.ok_or("nothing to scan")?;
     Ok(Command::Scan(ScanArgs {
@@ -139,8 +155,16 @@ fn execute(command: Command, out: &mut impl Write) -> Result<(), Failure> {
     match command {
         Command::Help => out.write_all(USAGE.as_bytes())?,
         Command::Version => writeln!(out, "unhoard {}", env!("CARGO_PKG_VERSION"))?,
-        Command::Volumes { json: true } => write_json(&list_volumes(), out)?,
-        Command::Volumes { json: false } => write_table(&list_volumes(), out)?,
+        Command::Volumes { json } => {
+            let survey = survey_volumes();
+            // The list is still worth printing if the warnings cannot be.
+            let _ = write_warnings(&survey.skipped, &mut io::stderr().lock());
+            if json {
+                write_json(&survey.volumes, out)?;
+            } else {
+                write_table(&survey.volumes, out)?;
+            }
+        }
         Command::Scan(args) => scan(&args, out)?,
     }
     Ok(())
@@ -288,6 +312,19 @@ fn write_report_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
     Ok(())
 }
 
+fn write_warnings(skipped: &[SkippedVolume], out: &mut impl Write) -> io::Result<()> {
+    for volume in skipped {
+        let reason = match volume.reason {
+            SkipReason::Locked => "locked",
+            SkipReason::NotResponding => "not responding",
+            SkipReason::Unreadable => "unreadable",
+        };
+        let root = printable(&volume.root);
+        writeln!(out, "unhoard: warning: {root} left out: {reason}")?;
+    }
+    Ok(())
+}
+
 fn kind_name(kind: DriveKind) -> &'static str {
     match kind {
         DriveKind::Fixed => "fixed",
@@ -411,6 +448,29 @@ mod tests {
             assert!(same_folder(Path::new(path), r"C:\"), "{path}");
         }
         assert!(!same_folder(Path::new(r"C:\Windows"), r"C:\"));
+    }
+
+    #[test]
+    fn every_volume_left_out_gets_a_warning_line() {
+        let skipped = [
+            (r"D:\", SkipReason::Locked),
+            ("Z:\\", SkipReason::NotResponding),
+            ("C:\\mnt\\a\x1b\\", SkipReason::Unreadable),
+        ]
+        .map(|(root, reason)| SkippedVolume {
+            root: root.to_string(),
+            reason,
+        });
+        let mut out = Vec::new();
+
+        write_warnings(&skipped, &mut out).unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "unhoard: warning: D:\\ left out: locked\n\
+             unhoard: warning: Z:\\ left out: not responding\n\
+             unhoard: warning: C:\\mnt\\a?\\ left out: unreadable\n"
+        );
     }
 
     #[test]
