@@ -330,7 +330,7 @@ pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> Vec<ReadChunk>;
 
 Regole del piano di lettura: blocchi di 4 MB al massimo, in ordine di posizione sul disco, allineati al settore fisico; si salta un tratto senza record in uso solo se supera 256 KB. Un record a cavallo di due tratti dell'MFT viene ricomposto.
 
-- [ ] **Passo 1:** scrivere i test con un `BlockSource` in memoria:
+- [x] **Passo 1:** scrivere i test con un `BlockSource` in memoria:
 
 ```rust
 contiguous_mft; fragmented_mft_in_disk_order
@@ -341,10 +341,10 @@ record_larger_than_cluster_split_across_runs // 4 KiB records, 512-byte clusters
 runs_past_the_end_of_volume_are_an_error
 ```
 
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `layout.rs`.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Plan reads of the NTFS file table`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `layout.rs`.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Plan reads of the NTFS file table`, push, CI verde.
 
 ### Task 3.3: scansione completa del volume
 
@@ -361,7 +361,7 @@ pub fn choose_scanner(target: &Target) -> Box<dyn Scanner>; // NtfsScanner: whol
 
 Un thread legge con 4 richieste in volo; gli altri interpretano e producono blocchi di record; l'unione finale collega i record estesi al record principale. La posizione del registro modifiche si annota prima della prima lettura e finisce in `cursor`. Se il registro è disattivato, `cursor` resta vuoto. Se la lettura veloce fallisce con `Unsupported`, si passa alla scansione per cartelle.
 
-- [ ] **Passo 1:** scrivere i test con un volume in memoria:
+- [x] **Passo 1:** scrivere i test con un volume in memoria:
 
 ```rust
 small_volume_builds_the_expected_tree
@@ -372,11 +372,11 @@ cancel_midway_returns_cancelled
 folder_target_uses_walk; non_elevated_uses_walk
 ```
 
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `reader.rs` e `scanner.rs`; collegare `unhoard scan`. Senza privilegi il comando scrive su stderr `Not elevated: using the slower folder scan`.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** da terminale amministratore, eseguire `target\release\unhoard.exe scan C: --full --no-save --json`. Atteso: `method` uguale a `file_index`, `unattributed` entro l'1% di `volume_used`. Se è oltre, cercare la causa prima di proseguire.
-- [ ] **Passo 6:** commit `Scan NTFS volumes from the file table`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `reader.rs` e `scanner.rs`; collegare `unhoard scan`. Senza privilegi il comando scrive su stderr `Not elevated: using the slower folder scan`.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** da terminale amministratore, eseguire `target\release\unhoard.exe scan C: --full --no-save --json`. Atteso: `method` uguale a `file_index`, `unattributed` entro l'1% di `volume_used`. Se è oltre, cercare la causa prima di proseguire.
+- [x] **Passo 6:** commit `Scan NTFS volumes from the file table`, push, CI verde.
 
 ### Task 3.4: confronto su dischi virtuali nella CI
 
@@ -384,10 +384,10 @@ folder_target_uses_walk; non_elevated_uses_walk
 
 Lo script crea un disco virtuale da 2 GB con `diskpart`, lo formatta e lo scollega alla fine. Si rifiuta di partire se la variabile `GITHUB_ACTIONS` non è `true`. I test hanno `#[ignore]` e leggono l'unità da `UNHOARD_TEST_DRIVE`.
 
-- [ ] **Passo 1:** scrivere i test: `index_and_walk_agree_on_ntfs` (5.000 file con nomi multipli, sparsi, compressi, flussi alternativi, giunzioni, un file con 300 nomi: stessi percorsi e stesse dimensioni logiche), `exfat_and_refs_use_walk`, `standard_user_falls_back_to_walk`.
-- [ ] **Passo 2:** aggiungere il workflow `virtual-disk.yml`, avviato a mano, su `windows-latest`: NTFS con cluster da 4 KB, NTFS con cluster da 64 KB, exFAT, e ReFS se l'immagine lo consente. Se ReFS non è disponibile, il job lo scrive nel riepilogo.
-- [ ] **Passo 3:** push. Atteso: job verde. Correggere le differenze nel codice, non nel test.
-- [ ] **Passo 4:** commit `Compare both scan methods on virtual disks`.
+- [x] **Passo 1:** scrivere i test: `index_and_walk_agree_on_ntfs` (5.000 file con nomi multipli, sparsi, compressi, flussi alternativi, giunzioni, un file con 300 nomi: stessi percorsi e stesse dimensioni logiche), `exfat_and_refs_use_walk`, `standard_user_falls_back_to_walk`.
+- [x] **Passo 2:** aggiungere il workflow `virtual-disk.yml`, avviato a mano, su `windows-latest`: NTFS con cluster da 4 KB, NTFS con cluster da 64 KB, exFAT, NTFS con cluster da 512 byte e ReFS. Ogni errore fa fallire il job, anche per ReFS.
+- [x] **Passo 3:** push. Atteso: job verde. Correggere le differenze nel codice, non nel test.
+- [x] **Passo 4:** commit `Compare both scan methods on virtual disks`.
 
 ## Fase 4: riapertura veloce
 

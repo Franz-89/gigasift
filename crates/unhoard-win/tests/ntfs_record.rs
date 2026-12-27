@@ -165,8 +165,16 @@ fn program_compressed_file_is_not_a_link() {
 
 #[test]
 fn junction_and_symlink_are_links() {
-    // Junction, Win32 symbolic link and the symbolic link of the Linux subsystem.
-    for tag in [0xA000_0003, 0xA000_000C, 0xA000_001D] {
+    // Junction, Win32 symbolic link, the symbolic link of the Linux subsystem, the link of
+    // containers, and the two referrals of distributed file systems.
+    for tag in [
+        0xA000_0003,
+        0xA000_000C,
+        0xA000_001D,
+        0xA000_0027,
+        0x8000_000A,
+        0x8000_0012,
+    ] {
         let record = parse(file().reparse_point(tag).build(), 40);
         assert_eq!(record.flags, Flags::LINK, "tag {tag:#x}");
     }

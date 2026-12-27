@@ -29,7 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, FindFirstVolumeW, FindNextVolumeW,
     FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx,
     GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    GetVolumePathNamesForVolumeNameW,
+    GetVolumePathNamesForVolumeNameW, QueryDosDeviceW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
@@ -337,7 +337,7 @@ fn long_serial(root: &str) -> Option<u64> {
 /// Whether seeking costs time, as on a spinning disk.
 fn rotational(root: &str) -> Option<bool> {
     // The volume device is named without the trailing separator.
-    let device = volume_name(root)?;
+    let device = volume_name(root).ok()?;
     let device: File = OpenOptions::new()
         .access_mode(0)
         .open(device.trim_end_matches('\\'))
@@ -373,14 +373,32 @@ fn rotational(root: &str) -> Option<bool> {
 }
 
 /// The `\\?\Volume{...}\` name of a mount point; network and substituted drives have none.
-fn volume_name(root: &str) -> Option<String> {
+pub(crate) fn volume_name(root: &str) -> io::Result<String> {
     let root = extended(Path::new(root));
     let mut name = [0u16; 64];
     // SAFETY: `root` is null-terminated and `name` is writable for the length passed.
     let read = unsafe {
         GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32)
     };
-    (read != 0).then(|| text(&name))
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(text(&name))
+}
+
+/// Whether the root is that of a drive which only stands for a folder, as `subst` makes them.
+pub(crate) fn is_substituted(root: &str) -> bool {
+    let drive: Vec<u16> = root
+        .trim_end_matches('\\')
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut target = [0u16; 512];
+    // SAFETY: `drive` is null-terminated and `target` is writable for the length passed.
+    let length =
+        unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    // A volume leads to a device, a substituted drive to another path.
+    length != 0 && text(&target).starts_with(r"\??\")
 }
 
 fn drive_roots() -> Vec<String> {
@@ -572,7 +590,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn scan_error(error: io::Error) -> ScanError {
+pub(crate) fn scan_error(error: io::Error) -> ScanError {
     let gone = [
         ERROR_NOT_READY,
         ERROR_BAD_NETPATH,
@@ -767,6 +785,7 @@ mod tests {
         let root = format!("{}\\", std::env::var("SystemDrive").unwrap());
 
         let name = volume_name(&root).unwrap();
+        assert!(!is_substituted(&root));
 
         assert!(name.starts_with(r"\\?\Volume{"), "{name}");
     }

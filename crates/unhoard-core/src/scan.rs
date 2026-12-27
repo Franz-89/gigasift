@@ -16,6 +16,14 @@ pub enum Method {
     Walk,
 }
 
+/// What a scan found.
+///
+/// How it was made matters to whoever uses the tree further:
+/// - The ids of folders are those of the file system only with [`Method::FileIndex`]. A walk
+///   makes them up, so they mean nothing outside of that one tree.
+/// - Both methods count a file with several names once, but not always under the same one. The
+///   whole adds up to the same, while the sizes of single folders can differ between methods
+///   without anything having changed.
 pub struct ScanOutcome {
     pub tree: Tree,
     pub meta: SnapshotMeta,
@@ -112,6 +120,22 @@ impl Progress {
         self.bytes_done.fetch_add(count, Ordering::Relaxed);
     }
 
+    /// Takes back bytes that were counted and counts what turned out to be there instead.
+    pub fn correct_bytes(&self, counted: u64, actual: u64) {
+        // The difference alone is applied, so that only the end result can reach a limit.
+        let corrected = |done: u64| {
+            Some(if actual >= counted {
+                done.saturating_add(actual - counted)
+            } else {
+                done.saturating_sub(counted - actual)
+            })
+        };
+        // Cannot fail: the closure always gives a value.
+        let _ = self
+            .bytes_done
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, corrected);
+    }
+
     pub fn set_bytes_total(&self, total: u64) {
         self.bytes_total.store(total, Ordering::Relaxed);
     }
@@ -148,4 +172,22 @@ pub trait Scanner {
         meta: &mut SnapshotMeta,
         progress: &Progress,
     ) -> Result<Refresh, ScanError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_correction_never_wraps_the_bytes_counted() {
+        let progress = Progress::default();
+        progress.add_bytes(100);
+
+        progress.correct_bytes(200, 50);
+        assert_eq!(progress.bytes_done(), 0);
+
+        progress.correct_bytes(0, u64::MAX);
+        progress.correct_bytes(5, 10);
+        assert_eq!(progress.bytes_done(), u64::MAX);
+    }
 }

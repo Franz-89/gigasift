@@ -4,8 +4,12 @@
 //! value that cannot be right refuses the whole record. Offsets are those of the
 //! on-disk structures; all numbers are little endian.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use unhoard_core::change::OwnedLink;
 use unhoard_core::record::Flags;
+
+use crate::reparse::{is_cloud, is_link};
 
 /// The update sequence protects the record in blocks of this size, whatever the
 /// sector and record sizes are.
@@ -32,15 +36,8 @@ const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0800;
 
-const TAG_MOUNT_POINT: u32 = 0xA000_0003;
-const TAG_SYMLINK: u32 = 0xA000_000C;
-/// A symbolic link made by the Linux subsystem.
-const TAG_LINUX_SYMLINK: u32 = 0xA000_001D;
 /// Program compression (CompactOS and `compact /exe`).
 const TAG_WOF: u32 = 0x8000_0017;
-/// Cloud placeholders: one tag per provider variant, which differ only in bits 12 to 15.
-const TAG_CLOUD: u32 = 0x9000_001A;
-const TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
 
 const NAMESPACE_DOS: u8 = 2;
 
@@ -173,13 +170,9 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
         record.flags = record.flags | Flags::DIRECTORY;
     }
     match parser.resident_tag.or(parser.name_tag) {
-        Some(TAG_MOUNT_POINT | TAG_SYMLINK | TAG_LINUX_SYMLINK) => {
-            record.flags = record.flags | Flags::LINK
-        }
+        Some(tag) if is_link(tag) => record.flags = record.flags | Flags::LINK,
         Some(TAG_WOF) => record.flags = record.flags | Flags::COMPRESSED,
-        Some(tag) if tag & TAG_CLOUD_MASK == TAG_CLOUD => {
-            record.flags = record.flags | Flags::CLOUD;
-        }
+        Some(tag) if is_cloud(tag) => record.flags = record.flags | Flags::CLOUD,
         _ => {}
     }
     if parser.file_attributes & FILE_ATTRIBUTE_COMPRESSED != 0 {
@@ -254,6 +247,107 @@ pub fn attribute_runs(
         });
     }
     Ok(extents)
+}
+
+/// The part of an attribute that one record holds, to tell whether the records of
+/// a file belong together. A resident attribute is a whole one without clusters.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct StreamPart {
+    /// Stands for the type and the name of the attribute.
+    pub stream: u64,
+    /// The clusters of the attribute, from the first to the one after the last.
+    pub start: u64,
+    pub end: u64,
+    /// Bytes of the whole attribute with its holes, if this part starts it and
+    /// they are worth believing.
+    pub allocated: Option<u64>,
+}
+
+/// Which attributes a record holds: a sum over their types, names and first
+/// clusters, so that their order does not matter. An attribute list says the same
+/// of each record it refers to, itself left out.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) struct Held {
+    pub reference: u64,
+    pub attributes: u64,
+}
+
+fn stream_hash(kind: u32, name: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (kind, name).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn part_hash(stream: u64, start: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (stream, start).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What an attribute list says about each of its records, by their references.
+pub(super) fn listed_records(list: &[u8]) -> Result<Vec<Held>, RecordError> {
+    let mut records: Vec<_> = list_entries(list)?
+        .iter()
+        .map(|entry| Held {
+            reference: entry.reference,
+            attributes: part_hash(stream_hash(entry.kind, entry.name), entry.start_vcn),
+        })
+        .collect();
+    records.sort_unstable();
+    records.dedup_by(|next, record| {
+        let same = next.reference == record.reference;
+        if same {
+            record.attributes = record.attributes.wrapping_add(next.attributes);
+        }
+        same
+    });
+    Ok(records)
+}
+
+/// The attributes in record `number`, which [`parse_record`] has accepted, with
+/// their sum for [`Held`]. Names of the file are only in the sum, as it can have
+/// several.
+pub(super) fn stream_parts(buf: &[u8], number: u64) -> Result<(Vec<StreamPart>, u64), RecordError> {
+    let used = u32_at(buf, 0x18)? as usize;
+    let used = buf.get(..used).ok_or(RecordError::BadAttribute)?;
+    let mut at = usize::from(u16_at(used, 0x14)?);
+    let owner = owner(number, u64_at(buf, 0x20)?);
+    let mut found = Vec::new();
+    let mut sum = 0_u64;
+    while let Some((kind, attribute)) = attribute_at(used, at)? {
+        at += attribute.len();
+        let parts = parts(attribute)?;
+        let mut part = StreamPart {
+            stream: stream_hash(kind, parts.name),
+            start: 0,
+            end: 0,
+            allocated: Some(0),
+        };
+        if attribute[8] != 0 {
+            let mut runs = Runs::new(parts.body);
+            for run in &mut runs {
+                run?;
+            }
+            part.start = u64_at(attribute, 0x10)?;
+            part.end = part
+                .start
+                .checked_add(runs.covered.unsigned_abs())
+                .ok_or(RecordError::BadAttribute)?;
+            let believed = part.start == 0 && !is_bad_clusters(owner, kind, parts.name);
+            part.allocated = if believed {
+                Some(size_at(attribute, 0x28)?)
+            } else {
+                None
+            };
+        }
+        if kind != ATTRIBUTE_LIST {
+            sum = sum.wrapping_add(part_hash(part.stream, part.start));
+        }
+        if kind != FILE_NAME {
+            found.push(part);
+        }
+    }
+    Ok((found, sum))
 }
 
 /// The number of the file that record `number` describes, itself or through
