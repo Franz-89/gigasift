@@ -20,8 +20,8 @@ use crate::ntfs::reader::{
 use crate::volume::{DriveKind, QuietErrors, Volume, is_elevated, volume_of};
 use crate::walk::{WalkScanner, default_threads, unix_now};
 
-/// For disks without moving parts. Measured on a SATA one: gaps of 16 KiB are quicker skipped
-/// than read. Shorter ones gain only with more reads at a time, each of which needs memory.
+/// For disks without moving parts. Measured on one of them, on SATA: with 8 reads at a time,
+/// reading through gaps of up to 8 KiB is quicker than through those of up to 16 KiB.
 const PACE: Pace = Pace {
     reads: 8,
     max_gap_len: 8 * 1024,

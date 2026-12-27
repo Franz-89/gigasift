@@ -197,20 +197,7 @@ impl VolumeSource {
                     ScanError::Io(error)
                 }
             })?;
-        let positive = |value: i64| {
-            u64::try_from(value).map_err(|_| {
-                ScanError::Unsupported("the volume states a negative size".to_string())
-            })
-        };
-        let geometry = Geometry {
-            bytes_per_cluster: data.BytesPerCluster,
-            bytes_per_record: data.BytesPerFileRecordSegment,
-            bytes_per_sector: data.BytesPerSector,
-            mft_start_lcn: positive(data.MftStartLcn)?,
-            mft_valid_len: positive(data.MftValidDataLength)?,
-            total_clusters: positive(data.TotalClusters)?,
-        };
-        Ok((data.VolumeSerialNumber as u64, geometry))
+        Ok((data.VolumeSerialNumber as u64, geometry_of(&data)?))
     }
 
     fn described(mut self, volume_id: u64, geometry: &Geometry) -> Self {
@@ -351,6 +338,24 @@ impl VolumeSource {
         }
         Ok(())
     }
+}
+
+/// What a driver says about its volume, if it can be: memory is sized after it.
+fn geometry_of(data: &NTFS_VOLUME_DATA_BUFFER) -> Result<Geometry, ScanError> {
+    let positive = |value: i64| {
+        u64::try_from(value)
+            .map_err(|_| ScanError::Unsupported("the volume states a negative size".to_string()))
+    };
+    let geometry = Geometry {
+        bytes_per_cluster: data.BytesPerCluster,
+        bytes_per_record: data.BytesPerFileRecordSegment,
+        bytes_per_sector: data.BytesPerSector,
+        mft_start_lcn: positive(data.MftStartLcn)?,
+        mft_valid_len: positive(data.MftValidDataLength)?,
+        total_clusters: positive(data.TotalClusters)?,
+    };
+    geometry.check()?;
+    Ok(geometry)
 }
 
 /// The answers to [`VolumeSource::query`]: structures of integers, valid whatever their bytes.
@@ -945,6 +950,33 @@ mod tests {
         let mut bytes = [0; 4];
         assert_eq!(out_buffer(&mut bytes), bytes.as_mut_ptr().cast());
         assert_eq!(in_buffer(&bytes), bytes.as_ptr().cast());
+    }
+
+    #[test]
+    fn a_volume_that_states_senseless_sizes_is_refused() {
+        let good = NTFS_VOLUME_DATA_BUFFER {
+            TotalClusters: 1 << 20,
+            BytesPerSector: 512,
+            BytesPerCluster: 4096,
+            BytesPerFileRecordSegment: 1024,
+            MftValidDataLength: 1 << 20,
+            MftStartLcn: 786_432,
+            ..Default::default()
+        };
+        let geometry = geometry_of(&good).unwrap();
+        assert_eq!(memory_alignment(&geometry), 4096);
+        let edits: [fn(&mut NTFS_VOLUME_DATA_BUFFER); 4] = [
+            |data| data.BytesPerSector = u32::MAX,
+            |data| data.BytesPerCluster = 0,
+            |data| data.MftStartLcn = data.TotalClusters,
+            |data| data.TotalClusters = -1,
+        ];
+        for (case, edit) in edits.into_iter().enumerate() {
+            let mut data = good;
+            edit(&mut data);
+            let result = geometry_of(&data);
+            assert!(matches!(result, Err(ScanError::Unsupported(_))), "{case}");
+        }
     }
 
     #[test]
