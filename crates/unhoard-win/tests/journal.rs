@@ -12,6 +12,7 @@ mod test_volume;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use record_builder::*;
 use test_volume::*;
@@ -23,7 +24,8 @@ use unhoard_core::tree::{NodeId, Own, Totals, Tree, TreeBuilder};
 use unhoard_win::ntfs::journal::{ChangeSource, Cursor, JournalInfo, refresh_tree};
 use windows_sys::Win32::System::Ioctl::{
     USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
-    USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
+    USN_REASON_HARD_LINK_CHANGE, USN_REASON_NAMED_DATA_EXTEND, USN_REASON_RENAME_NEW_NAME,
+    USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE,
 };
 
 const GREW: u32 = USN_REASON_DATA_EXTEND | USN_REASON_CLOSE;
@@ -410,6 +412,298 @@ fn entries_this_program_does_not_know_are_history_lost() {
 }
 
 #[test]
+fn a_journal_replaced_while_it_is_read_is_history_lost() {
+    // The new one ends before the position the scan left off at.
+    assert_full_scan(
+        |now| {
+            now.disk.entries = Vec::new();
+            now.disk.replaced_by = Some(Cursor {
+                journal_id: 78,
+                next_usn: 500,
+            });
+        },
+        FullScanReason::HistoryLost,
+    );
+    // Same range, another journal.
+    assert_full_scan(
+        |now| {
+            now.disk.replaced_by = Some(Cursor {
+                journal_id: 78,
+                next_usn: 20_000,
+            });
+        },
+        FullScanReason::HistoryLost,
+    );
+}
+
+#[test]
+fn a_journal_read_that_does_not_advance_is_history_lost() {
+    for at in [4_096, 0, -1] {
+        assert_full_scan(
+            |now| now.disk.stuck_at = Some(at),
+            FullScanReason::HistoryLost,
+        );
+    }
+}
+
+/// Refreshes a volume with a new file, after `change`, and returns the error, having checked
+/// that nothing changed.
+fn refresh_error(change: impl FnOnce(&mut TestVolume)) -> ScanError {
+    let mut old = volume().scan();
+    let before = (everything(&old.tree), old.meta.clone());
+    let mut now = volume();
+    now.put(24, named(root(), "new").resident(DATA, "", &[1; 5]));
+    now.disk.entries = vec![entry(2, 5_000, reference(24, 1), root(), CREATED, "new")];
+    now.disk.journal = Some(Cursor {
+        journal_id: 77,
+        next_usn: 10_000,
+    });
+    change(&mut now);
+    let scanner = now.scanner(None).0;
+    let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
+    assert_eq!((everything(&old.tree), old.meta), before);
+    result.expect_err("a refresh that fails")
+}
+
+fn assert_invalid_data(error: ScanError) {
+    let ScanError::Io(error) = error else {
+        panic!("{error}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+}
+
+#[test]
+fn a_record_reply_of_the_wrong_length_is_an_error() {
+    // Cut short, too short to hold what it states, and stating another length.
+    for (written, stated) in [
+        (12 + 512, 1024),
+        (12 + 512, 512),
+        (12 + 1024, 4096),
+        (5, 1024),
+    ] {
+        assert_invalid_data(refresh_error(|now| {
+            now.disk.reply = Some((24, written, stated))
+        }));
+    }
+}
+
+#[test]
+fn a_journal_answer_that_cannot_be_right_is_an_error() {
+    let answer = |first: i64, next: i64, lowest: i64| {
+        let fields = [77, first, next, lowest, i64::MAX, 1, 1];
+        fields
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    for bytes in [
+        answer(i64::MIN, 10_000, -1),
+        answer(0, -1, 0),
+        answer(-1, 10_000, 0),
+        answer(0, 10_000, -1),
+        answer(20_000, 10_000, 0),
+        answer(0, 10_000, 20_000),
+        answer(0, 10_000, 0)[..48].to_vec(),
+    ] {
+        assert_invalid_data(refresh_error(|now| now.disk.journal_answer = Some(bytes)));
+    }
+}
+
+#[test]
+fn a_base_a_scan_could_not_read_is_looked_at_with_its_parts() {
+    let base = || {
+        let list = [list_entry(DATA, 0, reference(170, 1))].concat();
+        named(root(), "file").resident(ATTRIBUTE_LIST, "", &list)
+    };
+    let after = || {
+        let mut v = volume();
+        v.put(24, base());
+        v.put(
+            170,
+            RecordBuilder::new().base(reference(24, 1)).non_resident(
+                DATA,
+                "",
+                NonResident::plain(5, 20_000),
+            ),
+        );
+        v
+    };
+    let damaged = || {
+        let mut v = after();
+        let at = v.offset(24 * 1024) as usize;
+        v.disk.bytes[at + 510] ^= 1;
+        v
+    };
+    let mut old = damaged().scan();
+    assert!(old.tree.orphans().is_some());
+    assert_eq!(old.tree.nodes_of(reference(24, 1)), []);
+    refresh(&mut old, after(), Vec::new()).unwrap();
+
+    assert!(old.tree.orphans().is_none());
+    assert_eq!(everything(&old.tree), everything(&after().scan().tree));
+}
+
+/// Scans `before`, refreshes it against `after` and compares with a scan of `after`.
+fn assert_matches_a_full_scan(
+    before: impl Fn() -> TestVolume,
+    after: impl Fn() -> TestVolume,
+    entries: Vec<(i64, Vec<u8>)>,
+) {
+    let mut old = before().scan();
+    let expected = after().scan();
+    assert_ne!(
+        everything(&old.tree),
+        everything(&expected.tree),
+        "no change to see"
+    );
+    refresh(&mut old, after(), entries).unwrap();
+    assert_eq!(everything(&old.tree), everything(&expected.tree));
+}
+
+#[test]
+fn folders_renamed_and_moved_into_one_another() {
+    let (a, b, c) = (reference(150, 1), reference(151, 1), reference(152, 1));
+    let tree = |first: &'static str, parent_of_b: u64, parent_of_c: u64| {
+        move || {
+            let mut v = volume();
+            put_folder(&mut v, folder(150, 1, root(), first, 1));
+            put_folder(&mut v, folder(151, 1, parent_of_b, "b", 1));
+            put_folder(&mut v, folder(152, 1, parent_of_c, "c", 1));
+            v.put(24, named(b, "inside").resident(DATA, "", &[1; 5]));
+            v
+        }
+    };
+    let renamed = vec![
+        entry(2, 5_000, a, root(), USN_REASON_RENAME_OLD_NAME, "a"),
+        entry(2, 5_001, a, root(), USN_REASON_RENAME_NEW_NAME, "z"),
+    ];
+    assert_matches_a_full_scan(
+        tree("a", root(), root()),
+        tree("z", root(), root()),
+        renamed,
+    );
+
+    // b goes into c, which goes into a.
+    let moved = vec![
+        entry(2, 5_000, b, root(), USN_REASON_RENAME_OLD_NAME, "b"),
+        entry(2, 5_001, b, c, USN_REASON_RENAME_NEW_NAME, "b"),
+        entry(2, 5_002, c, root(), USN_REASON_RENAME_OLD_NAME, "c"),
+        entry(2, 5_003, c, a, USN_REASON_RENAME_NEW_NAME, "c"),
+    ];
+    assert_matches_a_full_scan(tree("a", root(), root()), tree("a", c, a), moved);
+}
+
+#[test]
+fn a_hard_link_a_stream_and_a_reparse_point_are_seen() {
+    let docs = reference(150, 1);
+    let tree = |link: bool, stream: u64, reparse: bool| {
+        move || {
+            let mut v = volume();
+            let (number, mut record) = folder(150, 1, root(), "docs", 1);
+            if reparse {
+                record = record.reparse_point(0xA000_0003);
+            }
+            v.put(number, record);
+            let mut file = named(root(), "file");
+            if link {
+                file = file.file_name(root(), "again", WIN32);
+            }
+            v.put(
+                24,
+                file.non_resident(DATA, "more", NonResident::plain(stream, 1)),
+            );
+            v
+        }
+    };
+    let file = reference(24, 1);
+    for (after, entry) in [
+        (
+            (true, 1, false),
+            entry(2, 5_000, file, root(), USN_REASON_HARD_LINK_CHANGE, "again"),
+        ),
+        (
+            (false, 9, false),
+            entry(2, 5_000, file, root(), USN_REASON_NAMED_DATA_EXTEND, "file"),
+        ),
+        (
+            (false, 1, true),
+            entry(
+                2,
+                5_000,
+                docs,
+                root(),
+                USN_REASON_REPARSE_POINT_CHANGE,
+                "docs",
+            ),
+        ),
+    ] {
+        let (link, stream, reparse) = after;
+        assert_matches_a_full_scan(
+            tree(false, 1, false),
+            tree(link, stream, reparse),
+            vec![entry],
+        );
+    }
+}
+
+#[test]
+fn a_file_that_no_longer_needs_an_attribute_list_is_read_on_its_own() {
+    let before = || {
+        let mut v = volume();
+        put_spread_file(&mut v, 100, [30, 160]);
+        v
+    };
+    let after = || {
+        let mut v = volume();
+        v.put(
+            100,
+            named(root(), "one")
+                .sequence(7)
+                .resident(DATA, "", &[1; 10]),
+        );
+        v
+    };
+    let entries = vec![entry(2, 5_000, reference(100, 7), root(), GREW, "one")];
+    assert_matches_a_full_scan(before, after, entries);
+}
+
+#[test]
+fn records_are_read_in_the_order_of_their_numbers() {
+    let (mut tree, mut meta, mut source) = told(40);
+    // The sequence number is above the record number in an id.
+    source.changed = vec![
+        reference(3_000, 1),
+        reference(2_000, 9),
+        reference(2_500, 2),
+    ];
+    for &id in &source.changed {
+        source.records.insert(id, None);
+    }
+    refresh_tree(&source, &mut tree, &mut meta).unwrap();
+
+    let order = source.order.lock().unwrap();
+    let numbers: Vec<u64> = order.iter().map(|id| id & 0xFFFF_FFFF_FFFF).collect();
+    assert!(numbers.is_sorted(), "{numbers:?}");
+    assert_eq!(numbers.len(), 44);
+}
+
+#[test]
+fn a_reader_that_panics_stops_the_others() {
+    let (mut tree, mut meta, mut source) = told(20_000);
+    source.changed = (1_000..3_000).collect();
+    source.panics_on = Some(1_000);
+    // Slow enough that the others could not get far before they are told to stop.
+    source.delay = Some(Duration::from_millis(2));
+    let before = meta.clone();
+    let result = refresh_tree(&source, &mut tree, &mut meta);
+
+    assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
+    assert_eq!(meta, before);
+    let read = source.order.lock().unwrap().len();
+    assert!(read < 200, "{read} records read after the panic");
+}
+
+#[test]
 fn a_volume_that_lost_its_journal_or_was_replaced_needs_a_full_scan() {
     assert_full_scan(|now| now.disk.journal = None, FullScanReason::NotSupported);
 
@@ -650,6 +944,9 @@ struct Told {
     /// `None` for a file that is gone; a file not listed cannot be read.
     records: BTreeMap<u64, Option<OwnedRecord>>,
     read: Mutex<BTreeSet<u64>>,
+    order: Mutex<Vec<u64>>,
+    panics_on: Option<u64>,
+    delay: Option<Duration>,
 }
 
 impl ChangeSource for Told {
@@ -663,6 +960,11 @@ impl ChangeSource for Told {
 
     fn read_record(&self, file_id: u64) -> Result<Option<OwnedRecord>, ScanError> {
         self.read.lock().unwrap().insert(file_id);
+        self.order.lock().unwrap().push(file_id);
+        assert!(self.panics_on != Some(file_id), "as asked");
+        if let Some(delay) = self.delay {
+            std::thread::sleep(delay);
+        }
         let record = self.records.get(&file_id).cloned();
         record.ok_or_else(|| ScanError::Io(std::io::Error::other("unreadable")))
     }
@@ -721,6 +1023,9 @@ fn told(files: u64) -> (Tree, SnapshotMeta, Told) {
         changed: Vec::new(),
         records,
         read: Mutex::new(BTreeSet::new()),
+        order: Mutex::new(Vec::new()),
+        panics_on: None,
+        delay: None,
     };
     (builder.finish(), meta, source)
 }

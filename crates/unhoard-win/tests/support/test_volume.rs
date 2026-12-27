@@ -51,6 +51,15 @@ pub struct Disk {
     pub broken_record: Option<u64>,
     /// What reading the journal fails with.
     pub journal_error: Option<u32>,
+    /// The journal that takes over once the first question about it has been answered.
+    pub replaced_by: Option<Cursor>,
+    pub journal_queries: AtomicU64,
+    /// The position every read of the journal ends at, without any entry.
+    pub stuck_at: Option<i64>,
+    /// The answer to the question about the journal.
+    pub journal_answer: Option<Vec<u8>>,
+    /// (record, bytes handed back, record length stated) of a reply that is not right.
+    pub reply: Option<(u64, usize, u32)>,
     record_len: usize,
     cluster: u64,
     runs: Vec<(u64, u64)>,
@@ -140,14 +149,26 @@ impl VolumeReader for Disk {
             if self.broken_record == Some(asked) {
                 return Err(io::Error::other("unreadable"));
             }
-            return Ok(self.file_record(asked, output));
+            let written = self.file_record(asked, output);
+            if let Some((record, written, stated)) = self.reply
+                && record == asked
+            {
+                output[8..12].copy_from_slice(&stated.to_le_bytes());
+                return Ok(written);
+            }
+            return Ok(written);
         }
-        let journal = self
-            .journal
-            .ok_or_else(|| windows(ERROR_JOURNAL_NOT_ACTIVE))?;
+        let replaced = self.journal_queries.load(Ordering::Relaxed) > 0;
+        let journal = self.replaced_by.filter(|_| replaced).or(self.journal);
+        let journal = journal.ok_or_else(|| windows(ERROR_JOURNAL_NOT_ACTIVE))?;
         let next_usn = self.next_usn(journal);
         if code == FSCTL_QUERY_USN_JOURNAL {
             self.asked.lock().unwrap().push("journal");
+            self.journal_queries.fetch_add(1, Ordering::Relaxed);
+            if let Some(answer) = &self.journal_answer {
+                output[..answer.len()].copy_from_slice(answer);
+                return Ok(answer.len());
+            }
             let fields = [
                 journal.journal_id,
                 self.first_usn as u64,
@@ -170,6 +191,10 @@ impl VolumeReader for Disk {
         assert_eq!(number(32), journal.journal_id);
         // Versions 2 and 3 are asked for.
         assert_eq!(input[40..44], [2, 0, 3, 0]);
+        if let Some(at) = self.stuck_at {
+            output[..8].copy_from_slice(&at.to_le_bytes());
+            return Ok(8);
+        }
         let start = number(0) as i64;
         if start < self.first_usn {
             return Err(windows(ERROR_JOURNAL_ENTRY_DELETED));
@@ -232,6 +257,11 @@ impl TestVolume {
                 record_reads: Mutex::new(Vec::new()),
                 broken_record: None,
                 journal_error: None,
+                replaced_by: None,
+                journal_queries: AtomicU64::new(0),
+                stuck_at: None,
+                journal_answer: None,
+                reply: None,
                 record_len: record,
                 cluster,
                 runs: runs.to_vec(),

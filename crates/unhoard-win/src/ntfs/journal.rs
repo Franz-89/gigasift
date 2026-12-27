@@ -1,8 +1,9 @@
 //! The change journal of a volume, which tells what has changed since a scan.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
@@ -63,6 +64,13 @@ pub struct JournalInfo {
     pub next_usn: i64,
 }
 
+impl JournalInfo {
+    /// Whether everything written since `cursor` can still be read.
+    fn holds(&self, cursor: &Cursor) -> bool {
+        self.id == cursor.journal_id && (self.first_usn..=self.next_usn).contains(&cursor.next_usn)
+    }
+}
+
 /// What a volume can tell about its changes since a scan.
 pub trait ChangeSource: Sync {
     /// `None` if there is no journal.
@@ -82,8 +90,11 @@ const MOST_CHANGED_PERCENT: usize = 10;
 /// A file that is held open can grow without the journal saying so again, so the largest ones
 /// are always looked at.
 const LARGEST_REREAD: usize = 256;
-/// The threads that read records: each read waits for the disk on its own.
+/// The most threads that read records, and the records that make one more of them worth it.
 const READERS: usize = 32;
+const RECORDS_PER_READER: usize = 64;
+/// What the answer to `FSCTL_QUERY_USN_JOURNAL` takes at least.
+const JOURNAL_DATA_LEN: usize = 56;
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// Records below this number belong to the file system.
 const FIRST_USER_RECORD: u64 = 16;
@@ -92,6 +103,9 @@ const EXTEND_RECORD: u64 = 11;
 
 /// Brings `tree` up to date with what the journal says has changed since `meta` was made. If it
 /// cannot, or fails, `tree` and `meta` are left as they were.
+///
+/// A file held open for writing can keep an old size and time until it is closed: the journal
+/// does not mention it again while it grows. Only the largest files are read anyway.
 pub fn refresh_tree(
     source: &dyn ChangeSource,
     tree: &mut Tree,
@@ -109,10 +123,7 @@ pub fn refresh_tree(
     let Some(journal) = source.journal()? else {
         return full(FullScanReason::NotSupported);
     };
-    if journal.id != cursor.journal_id
-        || cursor.next_usn < journal.first_usn
-        || cursor.next_usn > journal.next_usn
-    {
+    if !journal.holds(&cursor) {
         return full(FullScanReason::HistoryLost);
     }
     // Before any record is read: what changes from here on is looked at again next time.
@@ -133,7 +144,8 @@ pub fn refresh_tree(
 
     let mut ids = unannounced(tree);
     ids.extend_from_slice(&changed);
-    ids.sort_unstable();
+    // By where the records are: the sequence number is above the record number in an id.
+    ids.sort_unstable_by_key(|&id| (id & RECORD_NUMBER_MASK, id));
     ids.dedup();
     let records = read_records(source, &ids)?;
 
@@ -164,10 +176,12 @@ pub(crate) fn most_changed(entries: usize) -> usize {
 }
 
 /// The files that can change without an entry in the journal: those of the file system, those
-/// a scan could not place, as it may have caught them half made, and the largest ones.
+/// a scan could not place, as it may have caught them half made, with the folders or files
+/// they belong to, and the largest ones.
 fn unannounced(tree: &Tree) -> Vec<u64> {
     let mut ids = Vec::new();
-    let mut files = Vec::new();
+    // The smallest of the largest is on top.
+    let mut largest = BinaryHeap::with_capacity(LARGEST_REREAD + 1);
     let mut pending = vec![(tree.root(), false)];
     while let Some((folder, within)) = pending.pop() {
         for id in tree.children(folder) {
@@ -178,21 +192,39 @@ fn unannounced(tree: &Tree) -> Vec<u64> {
             let special = within || synthetic || number == EXTEND_RECORD;
             if !synthetic && (special || number < FIRST_USER_RECORD) {
                 ids.push(file_id);
+                // What could not be read then would not have an entry of its own now.
+                ids.extend(tree.adopted_parent_id(id));
             }
             if flags.contains(Flags::DIRECTORY) {
                 pending.push((id, special));
             } else if !flags.contains(Flags::EXTRA_NAME) {
-                files.push((tree.totals(id).allocated, file_id));
+                largest.push(Reverse((tree.totals(id).allocated, file_id)));
+                if largest.len() > LARGEST_REREAD {
+                    largest.pop();
+                }
             }
         }
     }
     ids.push(tree.file_id(tree.root()));
-    if files.len() > LARGEST_REREAD {
-        files.select_nth_unstable_by(LARGEST_REREAD, |a, b| b.cmp(a));
-        files.truncate(LARGEST_REREAD);
-    }
-    ids.extend(files.into_iter().map(|(_, file_id)| file_id));
+    ids.extend(largest.into_iter().map(|Reverse((_, file_id))| file_id));
     ids
+}
+
+fn reader_threads(records: usize, processors: usize) -> usize {
+    // A read mostly waits, so there can be more of them than processors.
+    let most = READERS.min(processors.saturating_mul(4)).max(1);
+    (records / RECORDS_PER_READER).clamp(1, most)
+}
+
+/// Sets the flag if its thread unwinds, so that the other ones do not go on for nothing.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What [`ChangeSource::read_record`] says of each id, in the same order.
@@ -200,35 +232,51 @@ fn read_records(
     source: &dyn ChangeSource,
     ids: &[u64],
 ) -> Result<Vec<Option<OwnedRecord>>, ScanError> {
-    let failed = AtomicBool::new(false);
-    let failed = &failed;
-    let read = move |ids: &[u64]| {
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    // Each thread takes the next id in turn, so that together they go along the file table.
+    let read = || {
         let _quiet = QuietErrors::new();
-        let mut records = Vec::with_capacity(ids.len());
-        for &file_id in ids {
-            if failed.load(Ordering::Relaxed) {
+        let _stop = StopOnPanic(&stopped);
+        let mut records = Vec::new();
+        while !stopped.load(Ordering::Relaxed) {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&file_id) = ids.get(at) else {
                 break;
+            };
+            match source.read_record(file_id) {
+                Ok(record) => records.push((at, record)),
+                Err(error) => {
+                    stopped.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
             }
-            let record = source.read_record(file_id);
-            if record.is_err() {
-                failed.store(true, Ordering::Relaxed);
-            }
-            records.push(record?);
         }
-        Ok::<_, ScanError>(records)
+        Ok(records)
     };
+    let processors = thread::available_parallelism().map_or(1, usize::from);
+    let threads = reader_threads(ids.len(), processors);
     thread::scope(|scope| {
-        let parts = ids.chunks(ids.len().div_ceil(READERS).max(1));
-        let mut workers = Vec::with_capacity(READERS);
-        for part in parts {
-            let worker = thread::Builder::new().spawn_scoped(scope, move || read(part));
-            workers.push(worker?);
-        }
-        let mut records = Vec::with_capacity(ids.len());
+        let mut workers = Vec::with_capacity(threads);
         let mut failure = None;
+        for _ in 0..threads {
+            match thread::Builder::new().spawn_scoped(scope, read) {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    stopped.store(true, Ordering::Relaxed);
+                    failure = Some(ScanError::Io(error));
+                    break;
+                }
+            }
+        }
+        let mut records = vec![None; ids.len()];
         for worker in workers {
             match worker.join() {
-                Ok(Ok(part)) => records.extend(part),
+                Ok(Ok(part)) => {
+                    for (at, record) in part {
+                        records[at] = record;
+                    }
+                }
                 Ok(Err(error)) => failure = failure.or(Some(error)),
                 Err(_) => failure = Some(thread_failed()),
             }
@@ -285,15 +333,18 @@ impl VolumeChanges<'_> {
             )
             .map_err(scan_error)?;
         let answer = answer.get_mut(..written).unwrap_or_default();
-        let Some((header, bytes)) = answer.split_at_mut_checked(RECORD_HEADER) else {
-            return Err(ScanError::Io(io::ErrorKind::InvalidData.into()));
-        };
+        let invalid = || ScanError::Io(io::ErrorKind::InvalidData.into());
+        let (header, bytes) = answer
+            .split_at_mut_checked(RECORD_HEADER)
+            .ok_or_else(invalid)?;
+        if u32_at(header, 8) != Some(self.geometry.bytes_per_record) || bytes.len() < record_len {
+            return Err(invalid());
+        }
         // For a record that is free the nearest one in use before it is handed out.
         if u64_at(header, 0).is_none_or(|found| found & RECORD_NUMBER_MASK != number) {
             return Ok(None);
         }
-        let length = bytes.len().min(record_len);
-        let bytes = &mut bytes[..length];
+        let bytes = &mut bytes[..record_len];
         self.progress.add_items(1);
         Ok(match parse_restored_record(bytes, number) {
             Ok(None) => None,
@@ -401,24 +452,33 @@ impl ChangeSource for VolumeChanges<'_> {
             Err(error) if says(&error, &NO_JOURNAL) => return Ok(None),
             Err(error) => return Err(scan_error(error)),
         };
-        let answer = answer.get(..written).unwrap_or_default();
-        let field = |at| u64_at(answer, at);
-        let (Some(id), Some(first), Some(next), Some(lowest)) =
-            (field(0), field(8), field(16), field(24))
-        else {
-            return Err(ScanError::Io(io::ErrorKind::InvalidData.into()));
+        let invalid = || ScanError::Io(io::ErrorKind::InvalidData.into());
+        let answer = answer
+            .get(..written)
+            .filter(|answer| answer.len() >= JOURNAL_DATA_LEN)
+            .ok_or_else(invalid)?;
+        // Positions are signed and count from zero.
+        let position = |at| {
+            u64_at(answer, at)
+                .and_then(|value| i64::try_from(value).ok())
+                .ok_or_else(invalid)
         };
+        let first_usn = position(8)?.max(position(24)?);
+        let next_usn = position(16)?;
+        if first_usn > next_usn {
+            return Err(invalid());
+        }
         Ok(Some(JournalInfo {
-            id,
-            first_usn: (first as i64).max(lowest as i64),
-            next_usn: next as i64,
+            id: u64_at(answer, 0).ok_or_else(invalid)?,
+            first_usn,
+            next_usn,
         }))
     }
 
     fn changed_since(&self, cursor: &Cursor) -> Result<Vec<u64>, ScanError> {
-        let Some(journal) = self.journal()? else {
-            return Err(history_lost());
-        };
+        // Asked again: the journal can have been made anew since the last time.
+        let journal = self.journal()?.filter(|journal| journal.holds(cursor));
+        let journal = journal.ok_or_else(history_lost)?;
         let mut changed = HashSet::new();
         let mut buffer = vec![0; JOURNAL_BUFFER];
         let mut start = cursor.next_usn;
@@ -438,9 +498,7 @@ impl ChangeSource for VolumeChanges<'_> {
             let answer = buffer.get(..written).ok_or_else(history_lost)?;
             let next = u64_at(answer, 0).ok_or_else(history_lost)? as i64;
             let entries = &answer[8..];
-            if entries.is_empty() && next <= start {
-                break;
-            }
+            // There is more to read, so anything else would leave some of it out.
             if next <= start {
                 return Err(history_lost());
             }
@@ -599,6 +657,15 @@ mod tests {
     }
 
     #[test]
+    fn the_readers_follow_the_batch_and_the_processors() {
+        assert_eq!(reader_threads(0, 8), 1);
+        assert_eq!(reader_threads(100, 8), 1);
+        assert_eq!(reader_threads(700, 8), 10);
+        assert_eq!(reader_threads(200_000, 8), 32);
+        assert_eq!(reader_threads(200_000, 2), 8);
+    }
+
+    #[test]
     fn a_folder_is_named_only_when_its_own_record_changed() {
         let entries = [
             entry(1, 10, USN_REASON_FILE_CREATE),
@@ -611,17 +678,36 @@ mod tests {
         assert_eq!(changed, HashSet::from([1, 2, 10, 30]));
     }
 
+    fn wide_entry(file: u64, parent: u64, reason: u32) -> Vec<u8> {
+        let mut entry = vec![0; 80];
+        entry[0..4].copy_from_slice(&80u32.to_le_bytes());
+        entry[4..6].copy_from_slice(&3u16.to_le_bytes());
+        entry[8..16].copy_from_slice(&file.to_le_bytes());
+        entry[24..32].copy_from_slice(&parent.to_le_bytes());
+        entry[56..60].copy_from_slice(&reason.to_le_bytes());
+        entry[72..74].copy_from_slice(&2u16.to_le_bytes());
+        entry[74..76].copy_from_slice(&76u16.to_le_bytes());
+        entry
+    }
+
     #[test]
     fn no_bytes_make_the_journal_parser_panic() {
-        let good = entry(1, 10, USN_REASON_FILE_CREATE);
-        for cut in 1..good.len() {
-            assert_eq!(collect(&good[..cut], 100, &mut HashSet::new()), None);
-        }
-        for at in 0..good.len() {
-            for value in [0, 1, 3, 4, 7, 0x40, 0xFF] {
-                let mut bytes = [good.clone(), good.clone()].concat();
-                bytes[at] = value;
-                collect(&bytes, 100, &mut HashSet::new());
+        for good in [
+            entry(1, 10, USN_REASON_FILE_CREATE),
+            wide_entry(1, 10, USN_REASON_FILE_CREATE),
+        ] {
+            let mut changed = HashSet::new();
+            assert_eq!(collect(&good, 100, &mut changed), Some(()));
+            assert_eq!(changed, HashSet::from([1, 10]));
+            for cut in 1..good.len() {
+                assert_eq!(collect(&good[..cut], 100, &mut HashSet::new()), None);
+            }
+            for at in 0..good.len() {
+                for value in [0, 1, 2, 3, 4, 7, 0x40, 0xFF] {
+                    let mut bytes = [good.clone(), good.clone()].concat();
+                    bytes[at] = value;
+                    collect(&bytes, 100, &mut HashSet::new());
+                }
             }
         }
     }
