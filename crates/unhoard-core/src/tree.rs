@@ -79,6 +79,8 @@ pub struct TreeBuilder {
     node_limit: usize,
     name_limit: usize,
     skipped: u64,
+    /// The root is there from the start, its own values only with its record.
+    has_root_record: bool,
 }
 
 impl TreeBuilder {
@@ -98,6 +100,7 @@ impl TreeBuilder {
             node_limit: NONE as usize,
             name_limit,
             skipped: 0,
+            has_root_record: false,
         };
         let root = Node {
             file_id: root_file_id,
@@ -120,9 +123,11 @@ impl TreeBuilder {
         builder
     }
 
-    /// The file id of each entry so far, the root included, in the order they were added.
+    /// The file id of each entry added so far. The root comes first, once its record has been
+    /// added.
     pub fn file_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.nodes.iter().map(|node| node.file_id)
+        let nodes = self.nodes.iter().skip(usize::from(!self.has_root_record));
+        nodes.map(|node| node.file_id)
     }
 
     /// Adds every name of a record. A file id may come more than once.
@@ -131,6 +136,7 @@ impl TreeBuilder {
     pub fn add(&mut self, record: &Record<'_>) {
         let flags = Flags(record.flags.0 & !(Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0));
         if record.file_id == self.nodes[ROOT as usize].file_id {
+            self.has_root_record = true;
             let root = &mut self.nodes[ROOT as usize];
             root.logical = record.logical;
             root.allocated = record.allocated;

@@ -624,23 +624,15 @@ impl Reading<'_> {
             if let (Some(error), 0) = (not_started, started) {
                 self.stop(ScanError::Io(error));
             }
-            if self.progress.is_cancelled() {
-                self.stop(ScanError::Cancelled);
-            }
+            // Whatever else has happened, and in whatever order the threads have seen it.
+            check(self.progress)?;
             self.stop.cause().take().map_or(Ok(()), Err)
         })
     }
 
-    /// Ends the reading. The first cause counts, but no error does once the user has cancelled:
-    /// it may only say that its read has been.
+    /// Ends the reading. The first cause counts.
     fn stop(&self, cause: ScanError) {
-        self.stop.cause().get_or_insert_with(|| {
-            if self.progress.is_cancelled() {
-                ScanError::Cancelled
-            } else {
-                cause
-            }
-        });
+        self.stop.cause().get_or_insert(cause);
         self.stop.is_set.store(true, Ordering::Release);
     }
 
@@ -1224,12 +1216,20 @@ mod tests {
         }
     }
 
-    /// Every read meets the wish of the user to end the scan.
-    struct Unwanted<'a>(&'a Progress);
+    /// Its reads meet the wish of the user to end the scan: at once, or after the disk is gone
+    /// and the other reads are being ended.
+    struct Unwanted<'a> {
+        progress: &'a Progress,
+        ending: AtomicBool,
+    }
 
     impl BlockSource for Unwanted<'_> {
-        fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<()> {
-            self.0.cancel();
+        fn read_at(&self, offset: u64, _: &mut [u8]) -> io::Result<()> {
+            if offset > 0 {
+                return Err(io::Error::from_raw_os_error(1167));
+            }
+            assert!(in_time(|| self.ending.load(Ordering::Relaxed), || ()));
+            self.progress.cancel();
             Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as i32))
         }
     }
@@ -1243,7 +1243,9 @@ mod tests {
             None
         }
 
-        fn cancel_reads(&self) {}
+        fn cancel_reads(&self) {
+            self.ending.store(true, Ordering::Relaxed);
+        }
 
         fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
             unreachable!("only one scan reads it");
@@ -1257,30 +1259,35 @@ mod tests {
             bytes_per_record: 1024,
             bytes_per_sector: 512,
             mft_start_lcn: 0,
-            mft_valid_len: 4 * 1024,
-            total_clusters: 1,
+            mft_valid_len: 8 * 1024,
+            total_clusters: 2,
         };
-        let plan = ReadPlan {
-            chunks: vec![ReadChunk {
-                disk_offset: 0,
-                first_record: 0,
-                records: 4,
-            }],
-            split: Vec::new(),
+        let chunk = |first_record| ReadChunk {
+            disk_offset: first_record * 1024,
+            first_record,
+            records: 4,
         };
-        let progress = Progress::default();
-        let result = Reading {
-            source: &Unwanted(&progress),
-            geometry: &geometry,
-            in_use: &[0xFF],
-            plan: &plan,
-            progress: &progress,
-            failures: &Failures::default(),
-            next: AtomicUsize::new(0),
-            stop: Stop::default(),
+        for (chunks, ending) in [(vec![chunk(0)], true), (vec![chunk(0), chunk(4)], false)] {
+            let progress = Progress::default();
+            let result = Reading {
+                source: &Unwanted {
+                    progress: &progress,
+                    ending: AtomicBool::new(ending),
+                },
+                geometry: &geometry,
+                in_use: &[0xFF],
+                plan: &ReadPlan {
+                    chunks,
+                    split: Vec::new(),
+                },
+                progress: &progress,
+                failures: &Failures::default(),
+                next: AtomicUsize::new(0),
+                stop: Stop::default(),
+            }
+            .run(2, |_| ());
+            assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
         }
-        .run(1, |_| ());
-        assert!(matches!(result, Err(ScanError::Cancelled)), "{result:?}");
     }
 
     #[test]
