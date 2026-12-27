@@ -25,7 +25,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 use super::assembly::{List, Packed, Piece, RECORD_NUMBER_MASK, assemble, names, starts};
-use super::layout::{BlockSource, Geometry, MftLayout, Records, check, read_attribute_list};
+use super::layout::{BlockSource, Geometry, MftLayout, Records, Space, check, read_attribute_list};
 use super::record::{Held, ParsedRecord, RecordError, Run, listed_records};
 
 /// Records below this number belong to the file system, some of them reserved and empty.
@@ -110,13 +110,13 @@ pub(super) struct Batch {
 
 impl Batch {
     /// Interprets record `number`, which `in_use` says the bitmap has as such.
-    pub fn add(&mut self, bytes: &mut [u8], number: u64, in_use: bool) {
+    pub fn add(&mut self, bytes: &mut [u8], number: u64, in_use: bool, space: Space) {
         // Which of the others are read depends on the disk, so none of them counts. A file made
         // since the bitmap was read is in the change journal.
         if !in_use {
             return;
         }
-        match look_at(bytes, number) {
+        match slot(Piece::parse(bytes, number), bytes, space) {
             Slot::Record(piece) if piece.is_whole() => self.whole.push(piece.record),
             Slot::Record(piece) => self.pieces.push(piece),
             Slot::Damaged => self.suspicious.push(number),
@@ -141,19 +141,15 @@ pub(super) enum Slot {
     Record(Piece),
 }
 
-fn look_at(bytes: &mut [u8], number: u64) -> Slot {
-    let parsed = Piece::parse(bytes, number);
-    slot(parsed, bytes)
-}
-
 /// Looks at a record again. `parse` is [`Piece::parse`] or [`Piece::parse_restored`].
 pub(super) fn look_closely(
     bytes: &mut [u8],
     number: u64,
+    space: Space,
     parse: impl FnOnce(&mut [u8], u64) -> Result<Option<Piece>, RecordError>,
 ) -> Slot {
     let parsed = parse(bytes, number);
-    match slot(parsed, bytes) {
+    match slot(parsed, bytes, space) {
         // Of a whole file too: a stray record may claim one of its streams.
         Slot::Record(piece) if piece.is_whole() => {
             Piece::with_parts(piece.record, bytes, number).map_or(Slot::Damaged, Slot::Record)
@@ -162,8 +158,14 @@ pub(super) fn look_closely(
     }
 }
 
-fn slot(parsed: Result<Option<Piece>, RecordError>, bytes: &[u8]) -> Slot {
+fn slot(parsed: Result<Option<Piece>, RecordError>, bytes: &[u8], space: Space) -> Slot {
     match parsed {
+        // The clusters of a file in several records are only known with all of them.
+        Ok(Some(piece))
+            if piece.is_whole() && !space.fits(piece.record.mapped, piece.record.allocated) =>
+        {
+            Slot::Damaged
+        }
         Ok(Some(piece)) => Slot::Record(piece),
         // All zeros: nothing was ever written here.
         Ok(None) if !bytes.starts_with(b"FILE") => Slot::Damaged,
@@ -210,12 +212,12 @@ impl Settled for Vec<OwnedRecord> {
 pub(super) fn settle(
     batch: Batch,
     records: impl Reread,
-    bytes_per_cluster: u64,
+    space: Space,
 ) -> Result<(Vec<OwnedRecord>, u64), ScanError> {
     let mut collector = Collector::new(Vec::new());
     collector.add(batch);
     let progress = Progress::default();
-    collector.settle(&mut Again::known(records, bytes_per_cluster, &progress))?;
+    collector.settle(&mut Again::known(records, space, &progress))?;
     Ok((collector.files, collector.unreadable))
 }
 
@@ -280,7 +282,7 @@ impl Collector {
                 records: layout.records(geometry)?,
                 failures,
             },
-            bytes_per_cluster: u64::from(geometry.bytes_per_cluster),
+            space: Space::of(geometry),
             progress,
             left: MAX_RECORDS_READ_AGAIN,
             lists: MOST_LISTS,
@@ -421,7 +423,7 @@ impl<T: Settled> Collector<T> {
             }
         }
         let streams = (!others.is_empty()).then(|| starts(extensions.iter().chain([&base])));
-        let Some(file) = assemble(base, extensions, listed, again.bytes_per_cluster) else {
+        let Some(file) = assemble(base, extensions, listed, again.space) else {
             return false;
         };
         self.place(&file);
@@ -468,7 +470,10 @@ impl<T: Settled> Collector<T> {
         }
         for group in doubtful {
             check(again.progress)?;
-            if let Some(base) = base_of(&pieces[group]) {
+            let group = &pieces[group];
+            if let Some(mut base) = base_of(group) {
+                let most = again.space.bytes(mapped(group));
+                base.record.allocated = base.record.allocated.min(most);
                 if base.record.links.is_empty() {
                     self.place_apart(base.record);
                 } else {
@@ -513,6 +518,10 @@ impl<T: Settled> Collector<T> {
             // Of a file in the tree nothing may be counted twice, so in doubt it is left out.
             let unknown = is_in_tree && streams.is_none();
             let mut taken = streams.unwrap_or_default();
+            // One can say the size of a stream that goes on in the others.
+            let mut most = again
+                .space
+                .bytes(mapped(group.iter().map(|&at| &pieces[at])));
             for &index in group {
                 // The file has grown since it was read, or has only now been read.
                 if names(&listed, pieces[index].file_id) {
@@ -524,6 +533,8 @@ impl<T: Settled> Collector<T> {
                         stray.record.allocated = 0;
                         stray.record.logical = 0;
                     }
+                    stray.record.allocated = stray.record.allocated.min(most);
+                    most -= stray.record.allocated;
                     taken.extend(own);
                     stray.record.flags = Flags(stray.record.flags.0 & !Flags::DIRECTORY.0);
                     self.place_apart(stray.record);
@@ -596,6 +607,12 @@ fn base_of(group: &[Packed]) -> Option<Piece> {
     base.unpack().filter(|base| base.record.base_id.is_none())
 }
 
+/// The clusters of some pieces of a file.
+fn mapped<'a>(pieces: impl IntoIterator<Item = &'a Packed>) -> u64 {
+    let pieces = pieces.into_iter().filter_map(Packed::unpack);
+    pieces.fold(0, |sum, piece| sum.saturating_add(piece.record.mapped))
+}
+
 /// Extensions that no file is known to have, by their places among the pieces.
 #[derive(Default)]
 struct Strays {
@@ -647,7 +664,12 @@ struct OnDisk<'a> {
 impl Reread for OnDisk<'_> {
     fn record(&mut self, number: u64) -> Result<Slot, ScanError> {
         match self.records.read(self.source, number) {
-            Ok(Some(mut bytes)) => Ok(look_closely(&mut bytes, number, Piece::parse)),
+            Ok(Some(mut bytes)) => Ok(look_closely(
+                &mut bytes,
+                number,
+                Space::of(self.geometry),
+                Piece::parse,
+            )),
             Ok(None) => Ok(Slot::Damaged),
             Err(ScanError::Io(error)) => {
                 self.failures.note(error).map_err(ScanError::Io)?;
@@ -705,7 +727,7 @@ impl Lists {
 /// Looks at single records again, after everything has been read.
 pub(super) struct Again<'a, R> {
     records: R,
-    bytes_per_cluster: u64,
+    space: Space,
     progress: &'a Progress,
     /// How many more records may be read.
     left: u32,
@@ -716,10 +738,10 @@ pub(super) struct Again<'a, R> {
 
 impl<'a, R: Reread> Again<'a, R> {
     /// For records that are at hand, and will not change by waiting.
-    pub fn known(records: R, bytes_per_cluster: u64, progress: &'a Progress) -> Self {
+    pub fn known(records: R, space: Space, progress: &'a Progress) -> Self {
         Self {
             records,
-            bytes_per_cluster,
+            space,
             progress,
             left: u32::MAX,
             lists: Lists {
@@ -765,16 +787,14 @@ impl<'a, R: Reread> Again<'a, R> {
             }
         }
         let streams = starts(extensions.iter().chain([&base]));
-        Ok(
-            match assemble(base, extensions, &listed, self.bytes_per_cluster) {
-                Some(file) => Now::Whole(Whole {
-                    file,
-                    listed,
-                    streams,
-                }),
-                None => Now::Broken,
-            },
-        )
+        Ok(match assemble(base, extensions, &listed, self.space) {
+            Some(file) => Now::Whole(Whole {
+                file,
+                listed,
+                streams,
+            }),
+            None => Now::Broken,
+        })
     }
 
     /// What the attribute list of a base record says, wherever it is stored. `None` if that
@@ -1030,7 +1050,7 @@ mod tests {
                 if number != NEW {
                     disk.read_at(at, &mut bytes).unwrap();
                 }
-                batch.add(&mut bytes, number, true);
+                batch.add(&mut bytes, number, true, Space::of(&geometry));
             }
             collector.add(batch);
         }
@@ -1041,7 +1061,7 @@ mod tests {
                 records: layout.records(&geometry).unwrap(),
                 failures: &Failures::default(),
             },
-            bytes_per_cluster: CLUSTER,
+            space: Space::of(&geometry),
             progress: &Progress::default(),
             left,
             lists,

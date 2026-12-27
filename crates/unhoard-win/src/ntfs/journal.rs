@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Ioctl::{
 
 use super::assembly::{List, Piece, RECORD_NUMBER_MASK, names};
 use super::collect::{Again, Batch, Failures, Now, Reread, Slot, look_closely, read_list, settle};
-use super::layout::{Geometry, MAX_LIST_LEN, check};
+use super::layout::{Geometry, MAX_LIST_LEN, Space, check};
 use super::reader::{VolumeReader, discard, thread_failed, watch};
 use super::record::{Held, ParsedRecord, Run};
 use crate::volume::{QuietErrors, scan_error};
@@ -97,6 +97,11 @@ pub trait ChangeSource: Sync {
         4096
     }
 
+    /// Clusters of the volume, which no file can have more of.
+    fn total_clusters(&self) -> u64 {
+        u64::MAX
+    }
+
     /// [`ScanError::Cancelled`] if the result is no longer wanted.
     fn check_cancelled(&self) -> Result<(), ScanError> {
         Ok(())
@@ -121,6 +126,8 @@ impl From<Option<OwnedRecord>> for Found {
                 links: file.links,
                 logical: file.logical,
                 allocated: file.allocated,
+                // Enough for any size, as the clusters are not known.
+                mapped: file.allocated,
                 modified: Some(file.modified),
                 flags: file.flags,
                 attribute_list: None,
@@ -449,7 +456,7 @@ impl Readings<'_> {
             }
         }
         let progress = Progress::default();
-        let mut again = Again::known(self, self.source.bytes_per_cluster(), &progress);
+        let mut again = Again::known(self, space(self.source), &progress);
         for (base_id, mut ids) in spread {
             let base = self.piece(base_id);
             let list = base.map_or(&[][..], listed);
@@ -502,7 +509,7 @@ impl Readings<'_> {
                 batch.pieces.push(piece.clone());
             }
         }
-        let (settled, unreadable) = settle(batch, self, self.source.bytes_per_cluster())?;
+        let (settled, unreadable) = settle(batch, self, space(self.source))?;
         let present: HashSet<u64> = settled.iter().map(|file| file.file_id).collect();
         ids.retain(|&id| !present.contains(&id) && known(id));
         let gone = ids.into_iter().map(|file_id| Change::Remove { file_id });
@@ -528,6 +535,13 @@ fn listed(base: &Piece) -> &[Held] {
     match &base.list {
         Some(List::Here(listed)) => listed,
         _ => &[],
+    }
+}
+
+fn space(source: &dyn ChangeSource) -> Space {
+    Space {
+        bytes_per_cluster: source.bytes_per_cluster(),
+        clusters: source.total_clusters(),
     }
 }
 
@@ -768,6 +782,7 @@ impl<'a> VolumeChanges<'a> {
         Ok(look_closely(
             &mut bytes[..record_len],
             number,
+            Space::of(self.geometry),
             Piece::parse_restored,
         ))
     }
@@ -826,6 +841,10 @@ impl ChangeSource for VolumeChanges<'_> {
 
     fn bytes_per_cluster(&self) -> u64 {
         u64::from(self.geometry.bytes_per_cluster)
+    }
+
+    fn total_clusters(&self) -> u64 {
+        self.geometry.total_clusters
     }
 
     fn check_readable(&self) -> Result<(), ScanError> {

@@ -43,7 +43,7 @@ use windows_sys::Win32::System::Threading::CreateEventW;
 use super::collect::{Batch, Collector, Failures};
 use super::journal::Cursor;
 use super::layout::{
-    BlockSource, Geometry, MftLayout, ReadPlan, check, load_layout, plan_reads_with_gap,
+    BlockSource, Geometry, MftLayout, ReadPlan, Space, check, load_layout, plan_reads_with_gap,
 };
 use super::record::parse_record;
 use crate::volume::{QuietErrors, is_substituted, volume_name};
@@ -796,6 +796,7 @@ impl Reading<'_> {
     /// Reads one part of the plan and interprets its records; `None` past the last part.
     fn read_part(&self, part: usize, buffer: &mut AlignedBuffer) -> Result<Option<Batch>, End> {
         let record_len = self.geometry.bytes_per_record as usize;
+        let space = Space::of(self.geometry);
         let mut batch = Batch::default();
         if let Some(chunk) = self.plan.chunks.get(part) {
             let bytes = buffer.get(chunk.byte_len(self.geometry) as usize);
@@ -820,7 +821,7 @@ impl Reading<'_> {
                         batch.lost.push(number);
                     }
                 } else {
-                    batch.add(record, number, in_use);
+                    batch.add(record, number, in_use, space);
                 }
             }
             return Ok(Some(batch));
@@ -843,7 +844,7 @@ impl Reading<'_> {
             rest = after;
         }
         if self.interpret {
-            batch.add(bytes, record.record, true);
+            batch.add(bytes, record.record, true, space);
         }
         Ok(Some(batch))
     }

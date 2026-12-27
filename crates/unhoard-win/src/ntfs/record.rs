@@ -84,6 +84,9 @@ pub struct ParsedRecord {
     pub links: Vec<OwnedLink>,
     pub logical: u64,
     pub allocated: u64,
+    /// Clusters that the runs in this record have on the volume. The attributes say themselves
+    /// how much is allocated, which can be no more than this in all records of the file.
+    pub mapped: u64,
     /// Unix seconds.
     pub modified: Option<i64>,
     pub flags: Flags,
@@ -144,6 +147,7 @@ fn parse(buf: &mut [u8], number: u64, on_disk: bool) -> Result<Option<ParsedReco
             links: Vec::new(),
             logical: 0,
             allocated: 0,
+            mapped: 0,
             modified: None,
             flags: Flags::default(),
             attribute_list: None,
@@ -561,13 +565,19 @@ fn repeats(
 
 /// Walks the run list of a non-resident attribute: it must end inside the
 /// attribute and cover exactly the clusters that its header states. If the sizes
-/// of the attribute are not `trusted`, they are not read.
-fn check_runs(bytes: &[u8], attribute: &[u8], trusted: bool) -> Result<(), RecordError> {
+/// of the attribute are not `trusted`, they are not read. Returns how many of the clusters are on
+/// the volume.
+fn check_runs(bytes: &[u8], attribute: &[u8], trusted: bool) -> Result<u64, RecordError> {
     let first = u64_at(attribute, 0x10)?;
     let last = u64_at(attribute, 0x18)?;
     let mut runs = Runs::new(bytes);
+    let mut mapped = 0;
     for run in &mut runs {
-        run?;
+        let run = run?;
+        if run.lcn.is_some() {
+            // No more than all that is covered, which has been summed up.
+            mapped += run.clusters;
+        }
     }
     let covered = runs.covered.unsigned_abs();
     // In the first part, a last cluster of zero can mean that none is stated.
@@ -581,7 +591,7 @@ fn check_runs(bytes: &[u8], attribute: &[u8], trusted: bool) -> Result<(), Recor
     };
     // The virtual cluster numbers are signed too.
     match first.checked_add(covered) {
-        Some(end) if fits && i64::try_from(end).is_ok() => Ok(()),
+        Some(end) if fits && i64::try_from(end).is_ok() => Ok(mapped),
         _ => Err(RecordError::BadAttribute),
     }
 }
@@ -676,9 +686,13 @@ impl Parser {
             return Err(RecordError::BadAttribute);
         }
         let bad_clusters = is_bad_clusters(self.owner, kind, parts.name);
-        check_runs(parts.body, attribute, !bad_clusters)?;
+        let mapped = check_runs(parts.body, attribute, !bad_clusters)?;
+        if bad_clusters {
+            return Ok(());
+        }
+        self.record.mapped = self.record.mapped.saturating_add(mapped);
         // A later part of an attribute: the sizes are in the first one.
-        if bad_clusters || u64_at(attribute, 0x10)? != 0 {
+        if u64_at(attribute, 0x10)? != 0 {
             return Ok(());
         }
         // Compressed and sparse attributes take less than their allocated size:

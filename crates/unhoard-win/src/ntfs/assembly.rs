@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use unhoard_core::change::OwnedLink;
 use unhoard_core::record::Flags;
 
+use super::layout::Space;
 use super::record::{
     AttributeList, Held, ParsedRecord, RecordError, Run, StreamPart, listed_records, parse_record,
     parse_restored_record, resident_attribute_list, stream_parts,
@@ -123,13 +124,14 @@ pub(super) fn names(listed: &[Held], reference: u64) -> bool {
     found.is_ok()
 }
 
-/// Puts a file together, or returns `None` if its records do not belong together or are not
-/// exactly those of its attribute list. `listed` is empty for a file that has no list.
+/// Puts a file together, or returns `None` if its records do not belong together, are not
+/// exactly those of its attribute list, or say that it takes more than its clusters. `listed` is
+/// empty for a file that has no list.
 pub(super) fn assemble(
     base: Piece,
     mut extensions: Vec<Piece>,
     listed: &[Held],
-    bytes_per_cluster: u64,
+    space: Space,
 ) -> Option<ParsedRecord> {
     let base_id = base.record.file_id;
     if extensions.iter().any(|e| e.record.base_id != Some(base_id)) {
@@ -150,7 +152,9 @@ pub(super) fn assemble(
         parts.extend(extension.parts);
         merge(&mut file, extension.record);
     }
-    let whole = streams_join_up(&mut parts, bytes_per_cluster) && names_differ(&file.links);
+    let whole = streams_join_up(&mut parts, space.bytes_per_cluster)
+        && names_differ(&file.links)
+        && space.fits(file.mapped, file.allocated);
     whole.then_some(file)
 }
 
@@ -160,6 +164,7 @@ fn merge(file: &mut ParsedRecord, extension: ParsedRecord) {
     // Each stream states its size once, in the record where it starts.
     file.logical = file.logical.saturating_add(extension.logical);
     file.allocated = file.allocated.saturating_add(extension.allocated);
+    file.mapped = file.mapped.saturating_add(extension.mapped);
     file.modified = file.modified.or(extension.modified);
     let flags = extension.flags.0 & !Flags::DIRECTORY.0;
     file.flags = file.flags | Flags(flags);
@@ -220,6 +225,7 @@ impl Packed {
         out.extend(record.flags.0.to_le_bytes());
         pack_number(record.logical, &mut out);
         pack_number(record.allocated, &mut out);
+        pack_number(record.mapped, &mut out);
         pack_number(record.links.len() as u64, &mut out);
         for link in &record.links {
             out.extend(link.parent_id.to_le_bytes());
@@ -274,6 +280,7 @@ impl Packed {
         let flags = Flags(u16::from_le_bytes(rest.bytes()?));
         let logical = rest.number()?;
         let allocated = rest.number()?;
+        let mapped = rest.number()?;
         let links = rest.many(|rest| {
             let parent_id = rest.id()?;
             let length = rest.number()? as usize;
@@ -318,6 +325,7 @@ impl Packed {
                 links,
                 logical,
                 allocated,
+                mapped,
                 modified,
                 flags,
                 attribute_list: None,
@@ -387,6 +395,7 @@ mod tests {
                 }],
                 logical: 70_000,
                 allocated: 73_728,
+                mapped: 18,
                 modified: Some(1_000_000_000),
                 flags: Flags::HIDDEN | Flags::COMPRESSED,
                 attribute_list: None,
@@ -399,6 +408,14 @@ mod tests {
             }],
             attributes: !file_id,
             list,
+        }
+    }
+
+    /// A volume of so many clusters.
+    fn space(clusters: u64) -> Space {
+        Space {
+            bytes_per_cluster: 4096,
+            clusters,
         }
     }
 
@@ -451,7 +468,7 @@ mod tests {
 
     #[test]
     fn only_the_records_of_the_list_make_a_file() {
-        let file = assemble(base(), vec![extension()], &listed(), 4096).unwrap();
+        let file = assemble(base(), vec![extension()], &listed(), space(36)).unwrap();
         assert_eq!((file.file_id, file.links.len()), (BASE, 2));
         assert_eq!(file.allocated, 2 * 73_728);
 
@@ -460,24 +477,48 @@ mod tests {
         let mut changed = extension();
         changed.attributes += 1;
         for extensions in [vec![], vec![reused], vec![changed]] {
-            assert_eq!(assemble(base(), extensions, &listed(), 4096), None);
+            assert_eq!(assemble(base(), extensions, &listed(), space(36)), None);
         }
         let mut changed = base();
         changed.attributes += 1;
-        assert_eq!(assemble(changed, vec![extension()], &listed(), 4096), None);
+        assert_eq!(
+            assemble(changed, vec![extension()], &listed(), space(36)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_file_takes_no_more_than_its_clusters() {
+        let assembled = |extension: Piece, clusters| {
+            let file = assemble(base(), vec![extension], &listed(), space(clusters));
+            file.map(|file| (file.allocated, file.mapped))
+        };
+        assert_eq!(assembled(extension(), 36), Some((2 * 73_728, 36)));
+        assert_eq!(assembled(extension(), 35), None);
+        let mut inflated = extension();
+        inflated.record.mapped -= 1;
+        assert_eq!(assembled(inflated, 36), None);
+        // Holes take nothing.
+        let mut sparse = extension();
+        sparse.record.allocated = 4096;
+        sparse.record.mapped = 1;
+        assert_eq!(assembled(sparse, 36), Some((73_728 + 4096, 19)));
     }
 
     #[test]
     fn a_list_that_names_the_base_with_another_sequence_is_not_its_own() {
         let mut listed = listed();
         listed[1].reference += 1 << 48;
-        assert_eq!(assemble(base(), vec![extension()], &listed, 4096), None);
+        assert_eq!(
+            assemble(base(), vec![extension()], &listed, space(36)),
+            None
+        );
     }
 
     #[test]
     fn a_name_that_comes_twice_is_not_two_names() {
         let mut twin = extension();
         twin.record.links = base().record.links;
-        assert_eq!(assemble(base(), vec![twin], &listed(), 4096), None);
+        assert_eq!(assemble(base(), vec![twin], &listed(), space(36)), None);
     }
 }

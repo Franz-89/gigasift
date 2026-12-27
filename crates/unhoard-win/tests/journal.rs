@@ -890,6 +890,28 @@ fn a_damaged_record_keeps_its_entry_and_is_read_again_next_time() {
 }
 
 #[test]
+fn a_size_that_cannot_be_true_keeps_the_entry() {
+    let with = |data: NonResident| {
+        let mut v = volume();
+        v.put(24, named(root(), "file").non_resident(DATA, "", data));
+        v
+    };
+    let mut old = with(NonResident::plain(2, 5_000)).scan();
+    let before = everything(&old.tree);
+    let inflated = NonResident {
+        allocated: 1 << 40,
+        ..NonResident::plain(2, 5_000)
+    };
+    let too_large = NonResident::plain(TOTAL_CLUSTERS + 1, 5_000);
+    for data in [inflated, too_large] {
+        refresh(&mut old, with(data), grew(24)).unwrap();
+        assert_eq!(everything(&old.tree), before);
+        assert_eq!(old.tree.skipped(), 1);
+        assert_eq!(cursor(&old.meta), (77, 4_096));
+    }
+}
+
+#[test]
 fn directory_moved_during_scan_has_no_cycle() {
     let (a, b) = (reference(150, 1), reference(151, 1));
     // The scan saw one folder before the move and the other after it.

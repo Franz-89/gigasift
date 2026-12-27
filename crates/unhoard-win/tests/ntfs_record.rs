@@ -50,6 +50,7 @@ fn resident_file() {
             links: vec![link(root(), "a.bin")],
             logical: 100,
             allocated: 0,
+            mapped: 0,
             modified: Some(1_000_000_000),
             flags: Flags::default(),
             attribute_list: None,

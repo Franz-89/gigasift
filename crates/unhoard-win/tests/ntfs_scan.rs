@@ -931,6 +931,94 @@ fn lists_outside_the_records_are_not_read_without_end() {
     assert_eq!(outcome.unreadable, FILES);
 }
 
+const TERABYTE: u64 = 1 << 40;
+
+/// Two clusters on the disk that say they are a terabyte.
+fn inflated() -> [NonResident; 2] {
+    [
+        NonResident {
+            allocated: TERABYTE,
+            ..NonResident::plain(2, 5_000)
+        },
+        NonResident {
+            compressed: TERABYTE,
+            ..NonResident::with_holes(SPARSE, 32, 2, 100_000)
+        },
+    ]
+}
+
+#[test]
+fn a_file_larger_than_its_clusters_is_damaged() {
+    let beyond = NonResident::plain(TOTAL_CLUSTERS + 1, 5_000);
+    let [plain, sparse] = inflated();
+    for (case, data) in [plain, sparse, beyond].into_iter().enumerate() {
+        let mut volume = populated();
+        volume.put(33, named(root(), "inflated").non_resident(DATA, "", data));
+        let outcome = volume.scan();
+        assert_eq!(entries(&outcome.tree), populated_entries(), "{case}");
+        assert_eq!(outcome.unreadable, 1, "{case}");
+    }
+
+    // As large as the volume and as its clusters is fine.
+    let mut volume = TestVolume::new();
+    let data = NonResident::plain(TOTAL_CLUSTERS, 5_000);
+    volume.put(33, named(root(), "large").non_resident(DATA, "", data));
+    let outcome = volume.scan();
+    let large = expected([("large", (5_000, TOTAL_CLUSTERS * CLUSTER))]);
+    assert_eq!(placed(&outcome.tree), large);
+    assert_eq!(outcome.unreadable, 0);
+}
+
+#[test]
+fn a_spread_file_larger_than_its_clusters_is_kept_by_its_base_alone() {
+    let own = reference(100, 1);
+    let list = [
+        list_entry(STANDARD_INFORMATION, 0, own),
+        list_entry(FILE_NAME, 0, own),
+        list_entry(DATA, 0, own),
+        named_list_entry(DATA, "extra", reference(30, 1)),
+    ]
+    .concat();
+    let [_, inflated] = inflated();
+    let healthy = NonResident::with_holes(SPARSE, 32, 2, 100_000);
+    let both_large = NonResident::plain(TOTAL_CLUSTERS, 100_000);
+    // Of the two clusters in the base and the ones in the extension.
+    for (case, data, extra, clusters, unreadable) in [
+        ("healthy", healthy.clone(), healthy.clone(), 4, 0),
+        ("the base", inflated.clone(), healthy.clone(), 4, 1),
+        ("the extension", healthy, inflated, 2, 1),
+        // Each fits the volume, but not with the other.
+        ("both", both_large.clone(), both_large, TOTAL_CLUSTERS, 1),
+    ] {
+        let mut volume = TestVolume::new();
+        let base = named(root(), "spread")
+            .resident(ATTRIBUTE_LIST, "", &list)
+            .non_resident(DATA, "", data);
+        volume.put(100, base);
+        let extension = RecordBuilder::new().base(own);
+        volume.put(30, extension.non_resident(DATA, "extra", extra));
+        let outcome = volume.scan();
+        let spread = expected([("spread", (100_000, clusters * CLUSTER))]);
+        assert_eq!(placed(&outcome.tree), spread, "{case}");
+        assert_eq!(outcome.unreadable, unreadable, "{case}");
+    }
+}
+
+#[test]
+fn a_stray_extension_takes_no_more_than_the_clusters_of_its_file() {
+    let [_, inflated] = inflated();
+    let mut volume = TestVolume::new();
+    let part = |name: &str, data| {
+        let extension = RecordBuilder::new().base(reference(100, 1));
+        extension.non_resident(DATA, name, data)
+    };
+    volume.put(30, part("a", inflated));
+    volume.put(31, part("b", NonResident::plain(3, 10_000)));
+    let outcome = volume.scan();
+    assert_eq!(orphaned(&outcome.tree), (5 * CLUSTER, 2));
+    assert_eq!(outcome.unreadable, 2);
+}
+
 #[test]
 fn the_bitmap_decides_whether_a_record_counts() {
     // Records 101 and 103 are read with the ones between them, and look like those of files.

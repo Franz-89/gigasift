@@ -59,6 +59,32 @@ pub struct Geometry {
     pub total_clusters: u64,
 }
 
+/// The clusters of a volume, to tell whether the sizes of files can be true.
+#[derive(Clone, Copy)]
+pub(super) struct Space {
+    pub bytes_per_cluster: u64,
+    pub clusters: u64,
+}
+
+impl Space {
+    pub fn of(geometry: &Geometry) -> Self {
+        Self {
+            bytes_per_cluster: u64::from(geometry.bytes_per_cluster),
+            clusters: geometry.total_clusters,
+        }
+    }
+
+    /// The most that files with so many clusters can take.
+    pub fn bytes(&self, mapped: u64) -> u64 {
+        let clusters = mapped.min(self.clusters);
+        clusters.saturating_mul(self.bytes_per_cluster)
+    }
+
+    pub fn fits(&self, mapped: u64, allocated: u64) -> bool {
+        mapped <= self.clusters && allocated <= self.bytes(mapped)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct MftLayout {
     /// The stream of `$MFT`, in its own order.
