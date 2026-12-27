@@ -828,6 +828,12 @@ impl Drop for Substituted {
 
 #[test]
 fn a_substituted_drive_is_the_folder_it_stands_for() {
+    // A drive letter is seen by the whole session of whoever runs the tests, and
+    // stays if the run is ended: only a runner of CI is given one.
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        let _ = writeln!(io::stderr(), "skipped: makes a drive letter, only in CI");
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("child")).unwrap();
     let drive = Substituted::new(temp.path());
