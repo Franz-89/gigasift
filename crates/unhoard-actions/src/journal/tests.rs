@@ -721,19 +721,53 @@ fn a_log_taken_away_while_open_is_made_again_at_its_path() {
     check(&log, &["b", "c"], 0);
 }
 
+/// Another log, with one entry of this number and a cut line.
+fn another(number: u64) -> Vec<u8> {
+    let mut log = seal(&format!("1\tI\t{number}\t0\trecycle\t7\troot/x"));
+    log.extend(b"cut");
+    log
+}
+
 #[test]
 fn a_log_replaced_while_open_takes_the_next_entries() {
+    // The number the journal would use next, and a higher one.
+    for number in [2, 50] {
+        let (_folder, log) = folder();
+        let mut journal = open(&log);
+        journal.force_folder = count_folder;
+        entry(&mut journal, "a");
+        let forced = FOLDER_FORCED.get();
+        fs::write(&log, another(number)).unwrap();
+
+        entry(&mut journal, "b");
+
+        check(&log, &["x?", "b"], 1);
+        // At once, as nothing of this file was.
+        assert_eq!(FOLDER_FORCED.get(), forced + 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_log_that_cannot_be_read_at_first_is_looked_at_again() {
+    use std::os::unix::fs::PermissionsExt;
+
     let (_folder, log) = folder();
     let mut journal = open(&log);
     entry(&mut journal, "a");
-    // Another one, with higher numbers and a cut line.
-    let mut other = seal("1\tI\t50\t0\trecycle\t7\troot/x");
-    other.extend(b"cut");
-    fs::write(&log, other).unwrap();
+    fs::write(&log, another(2)).unwrap();
+    let set = |mode| fs::set_permissions(&log, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o200);
+    // As for root: nothing to check then.
+    if File::open(&log).is_ok() {
+        return;
+    }
+    assert!(intend_as(&mut journal, b"b", Action::DeleteForGood).is_err());
+    set(0o600);
 
-    entry(&mut journal, "b");
+    entry(&mut journal, "c");
 
-    check(&log, &["x?", "b"], 1);
+    check(&log, &["x?", "c"], 1);
 }
 
 #[test]

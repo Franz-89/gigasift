@@ -41,8 +41,8 @@ const PAUSE: Duration = Duration::from_millis(250);
 const RETRY: u64 = 4096;
 
 /// The log of operations, open for writing: the [`Ledger`] to give to
-/// [`run`](crate::run). Open one for each operation and drop it at its end; do
-/// not keep it for the life of the application.
+/// [`run`](crate::run). Open one for an operation and the deletions for good that
+/// follow from it, then drop it; do not keep it for the life of the application.
 ///
 /// The intent of an item is in the file before [`intend`](Ledger::intend)
 /// returns. It is also forced to the physical disk before that for a deletion
@@ -109,7 +109,8 @@ impl Journal {
     /// Opens the log at `path`, creating it if there is none, to keep it around
     /// `limit` bytes.
     ///
-    /// Fails if it cannot be written or its entry numbers ran out, and with
+    /// Fails if it cannot be written, if the system cannot give its canonical
+    /// path, as on some virtual drives, or if its entry numbers ran out, and with
     /// [`io::ErrorKind::WouldBlock`] if another journal has it open.
     pub fn open(path: &Path, limit: u64) -> io::Result<Self> {
         // It has to exist to have a canonical path, which keeps the lock and
@@ -179,9 +180,13 @@ impl Journal {
         if same {
             return Ok(());
         }
+        // Kept only once nothing can fail: until then the next line looks again.
         self.file = None;
-        self.end = self.file()?.metadata()?.len();
+        let file = appending(&self.path)?;
+        let end = file.metadata()?.len();
         self.next = self.next.max(highest(&self.path)? + 1);
+        self.file = Some(file);
+        self.end = end;
         self.open = self.open.map(|(number, _)| (number, None));
         self.torn = true;
         self.synced = None;
@@ -242,15 +247,11 @@ impl Journal {
         // Before anything is in it: the log may be private.
         file.set_permissions(self.file()?.metadata()?.permissions())?;
         let mut out = BufWriter::new(file);
-        let mut moved = None;
         let mut new_len = 0;
         each_line(reader_at(&self.path, start)?, start, |at, line| {
             let Some(line) = line.filter(|_| kept.contains(&at)) else {
                 return Ok(());
             };
-            if intent == Some(at) {
-                moved = Some(new_len);
-            }
             out.write_all(line)?;
             out.write_all(b"\n")?;
             new_len += line.len() as u64 + 1;
@@ -260,11 +261,8 @@ impl Journal {
 
         // Some systems do not rename over a file that is open.
         self.file = None;
-        if let Err(error) = fs::rename(&new, &self.path) {
-            self.file = Some(appending(&self.path)?);
-            return Err(error);
-        }
-        self.open = self.open.map(|(number, _)| (number, moved));
+        fs::rename(&new, &self.path)?;
+        self.open = self.open.map(|(number, _)| (number, None));
         self.end = new_len;
         self.torn = false;
         self.unsynced = false;
