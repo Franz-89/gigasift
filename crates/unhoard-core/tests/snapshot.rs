@@ -1,3 +1,4 @@
+use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::snapshot::{MAX_CURSOR_BYTES, SnapshotError, SnapshotMeta, load, save};
 use unhoard_core::tree::{NodeId, Own, Totals, Tree, TreeBuilder};
@@ -587,7 +588,11 @@ fn counts_that_cannot_go_together_are_refused_from_the_header() {
     let nodes = word(&bytes, at + NODE_COUNT);
     let cases: [&[(usize, u32)]; 7] = [
         &[(NODE_COUNT, 0)],
-        &[(NODE_COUNT, u32::MAX)],
+        &[
+            (NODE_COUNT, u32::MAX),
+            (ORPHANS, u32::MAX),
+            (ADOPTED_COUNT, 0),
+        ],
         &[(ORPHANS, u32::MAX)],
         &[(ORPHANS, nodes)],
         &[(ORPHANS, 0)],
@@ -635,4 +640,126 @@ fn valid_crc_with_a_linked_root_is_corrupt() {
     let bytes = bytes_of(&sample(), &meta());
     let flags = (Flags::DIRECTORY | Flags::LINK).0.to_le_bytes();
     assert_corrupt(patched(field(&bytes, 0, 40), &flags), "linked root");
+}
+
+fn owned(id: u64, links: &[(u64, &str)], size: u64, flags: Flags) -> OwnedRecord {
+    OwnedRecord {
+        file_id: id,
+        links: links
+            .iter()
+            .map(|&(parent_id, name)| OwnedLink {
+                parent_id,
+                name: name.as_bytes().to_vec(),
+            })
+            .collect(),
+        logical: size,
+        allocated: size * 2,
+        modified: id as i64,
+        flags,
+    }
+}
+
+fn built(records: &[OwnedRecord]) -> Tree {
+    let mut builder = TreeBuilder::new(ROOT, b"C:");
+    for record in records {
+        record.with_record(|r| builder.add(r));
+    }
+    builder.finish()
+}
+
+/// Sorted, for trees whose children are in a different order.
+fn seen_in_any_order(tree: &Tree) -> Vec<Seen> {
+    let mut all = seen(tree);
+    all.sort_by(|a, b| (&a.path, a.file_id).cmp(&(&b.path, b.file_id)));
+    all
+}
+
+#[test]
+fn a_tree_changed_in_place_round_trips_and_takes_more_changes() {
+    let dir = |id, parent, name| owned(id, &[(parent, name)], 0, Flags::DIRECTORY);
+    let file = |id, parent, name, size| owned(id, &[(parent, name)], size, Flags::default());
+    let linked = |id, links, size| owned(id, links, size, Flags::default());
+
+    let mut tree = built(&[
+        dir(10, ROOT, "a"),
+        dir(11, 10, "b"),
+        file(12, 11, "gone", 1),
+        file(13, 10, "renamed", 2),
+        linked(14, &[(10, "first"), (11, "second")], 3),
+        file(15, ROOT, "gone too", 4),
+        file(16, ROOT, "also gone", 5),
+        file(21, ROOT, "gone three", 6),
+        file(22, ROOT, "gone four", 7),
+        file(23, ROOT, "gone five", 8),
+        file(24, ROOT, "last", 9),
+    ]);
+    tree.apply(&[
+        Change::Remove { file_id: 12 },
+        Change::Remove { file_id: 15 },
+        Change::Remove { file_id: 16 },
+        Change::Remove { file_id: 21 },
+        Change::Remove { file_id: 22 },
+        Change::Remove { file_id: 23 },
+        Change::Set(file(13, 11, "a longer new name", 20)),
+        // The first name goes, and the one left carries the size.
+        Change::Set(file(14, 11, "second", 30)),
+        // The primary name is deeper than the other, so it is saved after it.
+        Change::Set(linked(17, &[(11, "deep"), (ROOT, "shallow")], 40)),
+        Change::Set(file(18, 999, "lost", 50)),
+    ]);
+    // The changes in the order a fresh scan would list them.
+    let mut disk = vec![
+        dir(10, ROOT, "a"),
+        dir(11, 10, "b"),
+        file(13, 11, "a longer new name", 20),
+        file(14, 11, "second", 30),
+        linked(17, &[(11, "deep"), (ROOT, "shallow")], 40),
+        file(18, 999, "lost", 50),
+        file(24, ROOT, "last", 9),
+    ];
+    assert!(tree.dead_name_bytes() > 0);
+    assert_eq!(seen_in_any_order(&tree), seen_in_any_order(&built(&disk)));
+    let highest = seen_ids(&tree).into_iter().max().unwrap();
+    assert!(highest as usize >= tree.len(), "no free slot left behind");
+
+    let (mut loaded, _) = load_bytes(&bytes_of(&tree, &meta())).unwrap();
+    assert_eq!(seen(&loaded), seen(&tree));
+    assert_eq!(loaded.len(), tree.len());
+    assert_eq!(loaded.skipped(), tree.skipped());
+    assert_eq!(loaded.dead_name_bytes(), 0);
+    let positions = seen(&loaded);
+    let position = |name: &[u8]| {
+        positions
+            .iter()
+            .position(|node| node.path.last().is_some_and(|last| last == name))
+            .unwrap()
+    };
+    assert!(position(b"shallow") < position(b"deep"));
+
+    loaded.apply(&[
+        Change::Remove { file_id: 18 },
+        Change::Set(dir(19, 11, "new")),
+        Change::Set(file(17, 19, "moved", 41)),
+        Change::Set(file(20, 998, "lost later", 60)),
+    ]);
+    disk.retain(|record| ![17, 18].contains(&record.file_id));
+    disk.extend([
+        dir(19, 11, "new"),
+        file(17, 19, "moved", 41),
+        file(20, 998, "lost later", 60),
+    ]);
+    assert_eq!(seen_in_any_order(&loaded), seen_in_any_order(&built(&disk)));
+    let (again, _) = load_bytes(&bytes_of(&loaded, &meta())).unwrap();
+    assert_eq!(seen(&again), seen(&loaded));
+}
+
+/// Node numbers, which after changes can go beyond the number of nodes.
+fn seen_ids(tree: &Tree) -> Vec<u32> {
+    let mut queue: Vec<NodeId> = vec![tree.root()];
+    let mut next = 0;
+    while let Some(&id) = queue.get(next) {
+        queue.extend(tree.children(id));
+        next += 1;
+    }
+    queue.into_iter().map(|id| id.0).collect()
 }

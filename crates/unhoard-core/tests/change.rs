@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
+use unhoard_core::snapshot::{self, SnapshotMeta};
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
 const ROOT: u64 = 5;
@@ -498,6 +499,17 @@ impl Disk {
     }
 }
 
+fn saved_and_loaded(tree: &Tree) -> Tree {
+    let meta = SnapshotMeta {
+        volume_id: 1,
+        taken_at: 2,
+        cursor: Vec::new(),
+    };
+    let mut bytes = Vec::new();
+    snapshot::save(tree, &meta, &mut bytes).unwrap();
+    snapshot::load(&mut &bytes[..]).unwrap().0
+}
+
 /// Files whose last change in the batch gives them no name.
 fn left_out(changes: &[Change]) -> u64 {
     let mut seen = HashSet::new();
@@ -553,6 +565,16 @@ fn applying_changes_equals_building_from_scratch() {
             let gone = (100..100 + IDS).filter(|id| !disk.files.contains_key(id));
             for id in gone.chain([0]) {
                 assert!(tree.nodes_of(id).is_empty(), "seed {seed}, id {id}");
+            }
+            // Every other run goes on from a saved copy of the changed tree.
+            let loaded = saved_and_loaded(&tree);
+            assert_eq!(
+                describe(&loaded),
+                describe(&tree),
+                "seed {seed}, after {done}"
+            );
+            if seed % 2 == 1 {
+                tree = loaded;
             }
         }
     }

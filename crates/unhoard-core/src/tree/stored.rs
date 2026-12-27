@@ -9,6 +9,12 @@ use crate::snapshot::SnapshotError;
 /// Stands for "no node", as the parent of the root and as a missing orphans node.
 pub(crate) const NO_NODE: u32 = NONE;
 
+/// Most nodes a saved tree can have: indices are 32-bit, `NONE` is reserved,
+/// and without an orphans node a later change may need a slot for one.
+pub(crate) fn node_limit(orphans: u32) -> u32 {
+    NONE - u32::from(orphans == NONE)
+}
+
 /// Whether a name below the root can be saved: one component, on any system.
 /// `\` is left in, being a legal name on macOS.
 pub(crate) fn is_component(name: &[u8]) -> bool {
@@ -47,7 +53,7 @@ pub(crate) struct Compacted<'a> {
 
 impl Tree {
     pub(crate) fn compacted(&self) -> Compacted<'_> {
-        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut order = Vec::with_capacity(self.len());
         let mut renumbered = vec![NONE; self.nodes.len()];
         order.push(ROOT);
         renumbered[ROOT as usize] = 0;
@@ -189,7 +195,7 @@ impl Rebuilder {
             name_len,
             flags,
         } = node;
-        if self.nodes.len() >= NONE as usize {
+        if self.nodes.len() >= node_limit(self.orphans) as usize {
             return Err(SnapshotError::Corrupt);
         }
         let index = self.nodes.len() as u32;

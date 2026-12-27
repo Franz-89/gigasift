@@ -24,7 +24,7 @@ use std::io::{self, Read, Write};
 use crc32fast::Hasher;
 
 use crate::record::Flags;
-use crate::tree::stored::{NO_NODE, Rebuilder, StoredNode, grow};
+use crate::tree::stored::{NO_NODE, Rebuilder, StoredNode, grow, node_limit};
 use crate::tree::{Own, Tree};
 
 const MAGIC: [u8; 4] = *b"UNHD";
@@ -159,7 +159,7 @@ pub fn load(input: &mut impl Read) -> Result<(Tree, SnapshotMeta), SnapshotError
                 && adopted_count <= node_count - 2
         }
     };
-    if node_count == 0 || node_count == NO_NODE || !possible {
+    if node_count == 0 || node_count > node_limit(orphans) || !possible {
         return Err(SnapshotError::Corrupt);
     }
 
