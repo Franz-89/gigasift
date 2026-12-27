@@ -828,6 +828,18 @@ fn check_tree(fixture: &Fixture, tree: &Tree, what: &str) -> BTreeMap<Key, NodeI
     found
 }
 
+/// The size that the folder of `path` has for it.
+fn listed_size(path: &Path) -> u64 {
+    fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| Some(entry.file_name().as_os_str()) == path.file_name())
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .len()
+}
+
 fn report(what: &str, mut differences: Vec<String>) {
     let count = differences.len();
     differences.truncate(40);
@@ -902,6 +914,14 @@ fn index_and_walk_agree_on_ntfs() {
         })
         .expect("something keeps writing to the test disk");
     // Before anything asks about single files, which tells their folders what they missed.
+    // NTFS tells only the folder of the name a file was written through: a listing, which asks
+    // about no file, must still show the other at its old size, or the folder scan would have
+    // nothing to correct here.
+    assert_eq!(
+        listed_size(&fixture.path(&made.looked_at)),
+        SIZE_WHEN_LINKED,
+        "the other name's folder was told"
+    );
     let walk = walk(&root, &volume);
 
     assert_eq!(index.method, Method::FileIndex);
@@ -925,17 +945,9 @@ fn index_and_walk_agree_on_ntfs() {
 
     let indexed = check_tree(&fixture, &index.tree, "index");
 
-    // A folder scan learns sizes from the folders, and NTFS tells only the folder of the name a
-    // file was written through. The other keeps the size the file had when it got that name,
-    // and the folder scan counts that one if its path comes first: by any amount too little,
-    // or too much for a file that shrank. The index scan is not affected. The folder scan will
-    // be corrected in a separate change, which will also change what is asserted here.
-    let mut seen_by_walk = Fixture {
-        root: fixture.root.clone(),
-        items: fixture.items.clone(),
-    };
-    seen_by_walk.set_size(&fixture.path(&made.looked_at), SIZE_WHEN_LINKED);
-    let walked = check_tree(&seen_by_walk, &walk.tree, "folders");
+    // The folder scan sees that the names disagree and asks the file, although the name that
+    // carries the sizes is the one listed with the old size.
+    let walked = check_tree(&fixture, &walk.tree, "folders");
     assert!(
         !walk
             .tree
@@ -984,8 +996,6 @@ fn index_and_walk_agree_on_ntfs() {
         let listed = if item.folder {
             // A listing does not say what the index of a folder takes.
             0
-        } else if names.contains(&&made.looked_at) {
-            SIZE_WHEN_LINKED.next_multiple_of(8)
         } else {
             standard_allocation(&fixture.path(file))
         };
