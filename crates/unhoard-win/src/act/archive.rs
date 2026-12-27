@@ -10,21 +10,21 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 
+use unhoard_actions::Failure;
 use unhoard_archive::{Facts, Platform};
-use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
-    ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
-    ERROR_SHARING_VIOLATION, FILETIME, SYSTEMTIME,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, FILETIME, SYSTEMTIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_STANDARD_INFO, FileAttributeTagInfo, FileStandardInfo, FileStreamInfo,
-    GetDiskFreeSpaceExW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileAttributeTagInfo,
+    FileStandardInfo, FileStreamInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW, WOF_PROVIDER_FILE,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{FSCTL_GET_EXTERNAL_BACKING, WOF_CURRENT_VERSION};
 use windows_sys::Win32::System::SystemServices::{
     FILE_NAMED_STREAMS, IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF,
 };
@@ -33,11 +33,11 @@ use windows_sys::Win32::System::Time::{
     SystemTimeToTzSpecificLocalTimeEx,
 };
 
-use super::item::{basic_info, is_away};
-use crate::relative::{SHARE_ALL, reopen};
+use super::item::{basic_info, io_error, is_away, probe_writer};
+use crate::relative::SHARE_ALL;
 use crate::reparse::is_cloud;
 use crate::volume::QuietErrors;
-use crate::walk::{query, verbatim};
+use crate::walk::{is_remote, query, verbatim};
 
 /// Where a name of `FILE_STREAM_INFO` starts, after its two lengths and two sizes.
 const STREAM_HEADER: usize = 24;
@@ -130,22 +130,13 @@ fn wide_absolute(path: &Path) -> io::Result<Vec<u16>> {
 ///
 /// Never to be asked of a placeholder.
 pub(super) fn check_no_writer(file: &File) -> io::Result<()> {
-    let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
-    match reopen(file, FILE_GENERIC_READ, share, FILE_OPEN_NO_RECALL) {
-        Ok(_) => Ok(()),
-        Err(error)
-            if matches!(
-                error.raw_os_error().map(|code| code as u32),
-                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-            ) =>
-        {
-            Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "another program has it open for writing",
-            ))
-        }
-        Err(error) => Err(error),
-    }
+    probe_writer(file).map_err(|failure| match failure {
+        Failure::InUse => io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "another program has it open for writing",
+        ),
+        other => io_error(other),
+    })
 }
 
 /// `listed` are the attributes that the listing of the folder gave.
@@ -172,6 +163,14 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
         )
         .open(path)?;
+    // A server may answer the time of the last change with that of the last write, and has no
+    // Bin for the original either.
+    if is_remote(&file) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "it is, or may be, on a network volume, where no change could be ruled out",
+        ));
+    }
     let basic = basic_info(&file)?;
     let attributes = basic.FileAttributes;
     if is_away(attributes) {
@@ -183,7 +182,9 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
     }
     let tag = reparse_tag(&file, attributes)?;
     let link = reparse_holds_data(attributes, tag);
-    if !link && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+    let encrypted = (attributes | listed) & FILE_ATTRIBUTE_ENCRYPTED != 0;
+    // What is encrypted is refused anyway, and its content may be closed to this user.
+    if !encrypted && !link && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
         check_no_writer(&file)?;
     }
     // Minutes can pass before the folder is looked at again, and size and date can be put back.
@@ -197,7 +198,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
     Ok(Facts {
         names: u64::from(standard.NumberOfLinks),
         link,
-        encrypted: (attributes | listed) & FILE_ATTRIBUTE_ENCRYPTED != 0,
+        encrypted,
         cloud: false,
         // A link is refused as one, and need not answer anything more.
         extra_streams: link || named_streams(&file, tag)?,
@@ -254,7 +255,8 @@ pub(super) fn named_streams(file: &File, tag: u32) -> io::Result<bool> {
         };
         if told != 0 {
             let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
-            return has_other_stream(&bytes, tag);
+            let in_place = tag == IO_REPARSE_TAG_WOF && compressed_in_place(file);
+            return has_other_stream(&bytes, in_place);
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error().map(|code| code as u32) {
@@ -268,6 +270,29 @@ pub(super) fn named_streams(file: &File, tag: u32) -> io::Result<bool> {
             _ => return streams_refused(error, || keeps_streams(file)),
         }
     }
+}
+
+/// Whether Windows holds the content of the file compressed in a stream of the file itself. With
+/// an image of Windows behind it, or with no filter to say, a stream of that name is other data.
+fn compressed_in_place(file: &File) -> bool {
+    // The version and the provider, then what the provider adds.
+    let mut backing = [0u32; 32];
+    let mut length = 0;
+    // SAFETY: the handle is open and synchronous, `backing` is writable for the size passed and
+    // there is no input.
+    let told = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_EXTERNAL_BACKING,
+            ptr::null(),
+            0,
+            backing.as_mut_ptr().cast(),
+            mem::size_of_val(&backing) as u32,
+            &mut length,
+            ptr::null_mut(),
+        )
+    };
+    told != 0 && backing[..2] == [WOF_CURRENT_VERSION, WOF_PROVIDER_FILE]
 }
 
 /// What the failure to list the streams says: there are none where the question is one that a
@@ -329,7 +354,8 @@ fn volume_of_file(file: &File) -> io::Result<FileSystem> {
     })
 }
 
-fn has_other_stream(list: &[u8], tag: u32) -> io::Result<bool> {
+/// `in_place` says that the file is compressed into a stream of its own.
+fn has_other_stream(list: &[u8], in_place: bool) -> io::Result<bool> {
     let damaged = || io::Error::new(io::ErrorKind::InvalidData, "the list of streams is damaged");
     let number = |entry: &[u8], at: usize| -> io::Result<usize> {
         let bytes = entry.get(at..at + 4).ok_or_else(damaged)?;
@@ -351,7 +377,7 @@ fn has_other_stream(list: &[u8], tag: u32) -> io::Result<bool> {
             name == "::$DATA"
                 || name.eq_ignore_ascii_case(":Zone.Identifier:$DATA")
                 // Where the content of a compressed program is kept, which is read as content.
-                || tag == IO_REPARSE_TAG_WOF
+                || in_place
                     && name.eq_ignore_ascii_case(":WofCompressedData:$DATA")
         });
         if !ordinary {
@@ -396,6 +422,7 @@ fn offset_at(zone: *const DYNAMIC_TIME_ZONE_INFORMATION, unix_seconds: i64) -> O
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::process::Command;
 
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
@@ -411,6 +438,7 @@ mod tests {
     };
     use windows_sys::Win32::System::Time::EnumDynamicTimeZoneInformation;
 
+    use super::super::hooks;
     use super::*;
 
     /// Nothing has this path, so only an answer that opens nothing can be given.
@@ -478,7 +506,7 @@ mod tests {
 
     #[test]
     fn only_the_content_and_the_download_mark_are_no_extra_stream() {
-        let other = |names: &[&str]| has_other_stream(&streams(names), 0).unwrap();
+        let other = |names: &[&str]| has_other_stream(&streams(names), false).unwrap();
         assert!(!other(&["::$DATA"]));
         assert!(!other(&["::$DATA", ":Zone.Identifier:$DATA"]));
         assert!(!other(&[":zone.identifier:$DATA"]));
@@ -488,35 +516,50 @@ mod tests {
             ":Zone.Identifier2:$DATA"
         ]));
         for damaged in [&[0u8; 3][..], &streams(&["::$DATA"])[..STREAM_HEADER]] {
-            assert!(has_other_stream(damaged, 0).is_err());
+            assert!(has_other_stream(damaged, false).is_err());
         }
         let mut lost = streams(&["::$DATA", "::$DATA"]);
         lost[0] = 200;
-        assert!(has_other_stream(&lost, 0).is_err());
+        assert!(has_other_stream(&lost, false).is_err());
         lost[0] = 4;
-        assert!(has_other_stream(&lost, 0).is_err());
+        assert!(has_other_stream(&lost, false).is_err());
     }
 
     #[test]
-    fn the_stream_of_a_compressed_program_is_extra_under_any_other_tag() {
+    fn the_stream_of_compression_is_content_only_of_a_file_compressed_into_it() {
         let list = streams(&["::$DATA", ":WofCompressedData:$DATA"]);
-        assert!(!has_other_stream(&list, IO_REPARSE_TAG_WOF).unwrap());
-        for tag in [0, IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_CLOUD] {
-            assert!(has_other_stream(&list, tag).unwrap(), "{tag:x}");
-        }
+        assert!(!has_other_stream(&list, true).unwrap());
+        assert!(has_other_stream(&list, false).unwrap());
         let more = streams(&[":WofCompressedData:$DATA", ":notes:$DATA"]);
-        assert!(has_other_stream(&more, IO_REPARSE_TAG_WOF).unwrap());
+        assert!(has_other_stream(&more, true).unwrap());
+    }
+
+    #[test]
+    fn windows_says_which_file_it_holds_compressed_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("program");
+        fs::write(&path, b"abcdefgh".repeat(12_800)).unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(!compressed_in_place(&file));
+        drop(file);
+        let made = Command::new("compact")
+            .args(["/c", "/exe:xpress4k"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(compressed_in_place(&File::open(&path).unwrap()));
     }
 
     #[test]
     fn a_name_cut_in_half_or_run_over_is_damage() {
         let mut odd = streams(&["::$DATA"]);
         odd[4] -= 1;
-        assert!(has_other_stream(&odd, 0).is_err());
+        assert!(has_other_stream(&odd, false).is_err());
         // The next entry starts within the name of this one.
         let mut overlapping = streams(&["::$DATA", "::$DATA"]);
         overlapping[0] = STREAM_HEADER as u8;
-        assert!(has_other_stream(&overlapping, 0).is_err());
+        assert!(has_other_stream(&overlapping, false).is_err());
     }
 
     #[test]
@@ -539,6 +582,31 @@ mod tests {
         let unknown = io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED as i32);
         let silent = || Err(io::ErrorKind::PermissionDenied.into());
         assert!(streams_refused(unknown, silent).is_err());
+    }
+
+    /// As on a server, where opening again goes by path and can find something else.
+    #[test]
+    fn the_writer_is_asked_after_on_the_very_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let (one, other) = (temp.path().join("one"), temp.path().join("other"));
+        fs::write(&one, "text").unwrap();
+        fs::write(&other, "text").unwrap();
+        let held = File::open(&one).unwrap();
+        hooks::reopen_as(File::open(&other).unwrap());
+        assert!(check_no_writer(&held).is_err());
+        check_no_writer(&held).unwrap();
+    }
+
+    #[test]
+    fn an_encrypted_file_is_told_without_opening_its_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        fs::write(&path, "text").unwrap();
+        // Its content cannot be opened beside a writer, which a question about it would tell.
+        let _writer = OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(facts_of(&path, 0).is_err());
+        let told = facts_of(&path, FILE_ATTRIBUTE_ENCRYPTED).unwrap();
+        assert!(told.encrypted && !told.cloud, "{told:?}");
     }
 
     #[test]

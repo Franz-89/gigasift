@@ -2578,6 +2578,10 @@ fn a_chosen_share_is_opened_like_a_folder() {
         return;
     }
     let platform = new().unwrap();
+    // Nothing there is zipped: a server may answer the time of the last change with another.
+    let shared = root.join(r"sub\file");
+    let told = ArchivePlatform.facts(&shared, &fs::symlink_metadata(&shared).unwrap());
+    assert_eq!(told.unwrap_err().kind(), io::ErrorKind::Unsupported);
     let tree = &scan.tree;
     let root_name = tree.name(tree.root());
     let sub = tree.children(tree.root()).next().unwrap();

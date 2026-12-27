@@ -23,7 +23,7 @@ use unhoard_archive::{
 use unhoard_core::scan::{Progress, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Kind, Mismatch, Options, Report, Source, find, verify};
-use unhoard_win::act::{ArchivePlatform, DupeSource, WinPlatform, list_as};
+use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, list_as};
 use unhoard_win::volume::volume_of;
 use unhoard_win::walk::WalkScanner;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -573,6 +573,35 @@ fn a_reparse_point_that_is_no_link_is_never_read() {
     let report = scanned.find();
     assert!(report.groups.is_empty(), "{:?}", report.groups);
     assert_eq!(report.unread.len(), tags.len(), "{:?}", report.unread);
+}
+
+#[test]
+fn a_tag_that_comes_before_the_file_is_opened_to_be_read_is_seen() {
+    let (temp, first, _) = two_copies();
+    let scanned = Scanned::new(temp.path());
+    let node = scanned.node(&first);
+    let path = temp.path().join(&first);
+    at(Step::ReadingChosen, move || set_reparse(&path, 0x42));
+    let refused = scanned.source().open(node).unwrap_err();
+    assert!(refused.to_string().contains("changed"), "{refused}");
+}
+
+/// Through the share that Windows makes of a drive for its administrators.
+#[test]
+fn nothing_on_a_network_volume_is_to_be_zipped() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    fs::write(&file, TEXT).unwrap();
+    facts(&file);
+    let spelled = file.to_str().unwrap();
+    let (drive, rest) = spelled.split_once(r":\").unwrap();
+    let shared = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+    let Ok(metadata) = fs::symlink_metadata(&shared) else {
+        eprintln!("skipped: {} cannot be reached", shared.display());
+        return;
+    };
+    let told = ArchivePlatform.facts(&shared, &metadata);
+    assert_eq!(told.unwrap_err().kind(), io::ErrorKind::Unsupported);
 }
 
 #[test]

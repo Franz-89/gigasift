@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 
-use unhoard_actions::{Failure, Kind, PlaceKind};
+use unhoard_actions::{Kind, PlaceKind};
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Source, Stamp};
@@ -11,14 +11,15 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF};
 
 use super::archive::{check_no_writer, named_streams, reparse_tag, standard_info};
-use super::item::basic_info;
+use super::hooks::{self, Step};
+use super::item::{basic_info, io_error};
 use super::places::Protected;
 use super::{Held, WinPlatform};
 
 /// An item and what its reparse point, if it has one, asks of whoever reads it.
 struct Found {
     held: Held,
-    tag: u32,
+    point: Option<u32>,
     /// Its content is what a filter of Windows makes of what the disk holds.
     filtered: bool,
 }
@@ -44,8 +45,11 @@ impl<'t> DupeSource<'t> {
         if !self.tree.contains(node) || self.tree.is_unplaced(node) {
             return Err(refused("the node has no place on the disk"));
         }
-        let held = self.platform.open(&self.tree.path(node)).map_err(error)?;
-        let state = self.platform.state(&held).map_err(error)?;
+        let held = self
+            .platform
+            .open(&self.tree.path(node))
+            .map_err(io_error)?;
+        let state = self.platform.state(&held).map_err(io_error)?;
         if state.cloud {
             return Err(refused("it is only in the cloud"));
         }
@@ -62,19 +66,26 @@ impl<'t> DupeSource<'t> {
         if state.kind != kind || self.tree.flags(node).contains(Flags::LINK) || !same {
             return Err(refused("it is not what was scanned"));
         }
-        let attributes = basic_info(held.item())?.FileAttributes;
-        let tag = reparse_tag(held.item(), attributes)?;
-        let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-        let filtered = reparse && matches!(tag, IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP);
-        if reparse && !filtered {
+        let point = reparse_point(held.item())?;
+        let filtered = matches!(point, Some(IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP));
+        if point.is_some() && !filtered {
             return Err(refused("what it holds is not read as a file is"));
         }
         Ok(Found {
             held,
-            tag,
+            point,
             filtered,
         })
     }
+}
+
+/// The tag of the reparse point of an open item, if it has one.
+fn reparse_point(file: &File) -> io::Result<Option<u32>> {
+    let attributes = basic_info(file)?.FileAttributes;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(None);
+    }
+    reparse_tag(file, attributes).map(Some)
 }
 
 impl Source for DupeSource<'_> {
@@ -88,7 +99,13 @@ impl Source for DupeSource<'_> {
         }
         let found = self.held(node)?;
         check_no_writer(found.held.item())?;
-        WinPlatform::reading(&found.held, found.filtered).map_err(error)
+        hooks::reached(Step::ReadingChosen);
+        let file = WinPlatform::reading(&found.held, found.filtered).map_err(io_error)?;
+        // It can have got a tag since the way to read it was chosen.
+        if reparse_point(&file)? != found.point {
+            return Err(refused("its reparse point has changed"));
+        }
+        Ok(file)
     }
 
     /// Fails while another program has the file open for writing. Where the disk keeps no time
@@ -100,32 +117,26 @@ impl Source for DupeSource<'_> {
         Ok(Stamp {
             size: u64::try_from(size).map_err(|_| io::ErrorKind::InvalidData)?,
             modified: basic.LastWriteTime,
+            // Whatever is answered, also by FAT or a server, where it may be no more than the
+            // time of the last write: one more value to compare can only refuse more.
             changed: basic.ChangeTime.max(0),
         })
     }
 
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
-        self.platform.names(&self.held(node)?.held).map_err(error)
+        self.platform
+            .names(&self.held(node)?.held)
+            .map_err(io_error)
     }
 
     fn has_extra_data(&self, node: NodeId) -> io::Result<bool> {
         let found = self.held(node)?;
-        named_streams(found.held.item(), found.tag)
+        named_streams(found.held.item(), found.point.unwrap_or(0))
     }
 }
 
 fn refused(why: &str) -> io::Error {
     io::Error::other(why.to_string())
-}
-
-/// The search tells a file that is gone by the kind of the error.
-fn error(failure: Failure) -> io::Error {
-    match failure {
-        Failure::Missing => io::ErrorKind::NotFound.into(),
-        Failure::Denied => io::ErrorKind::PermissionDenied.into(),
-        Failure::InUse => io::Error::new(io::ErrorKind::ResourceBusy, "another program uses it"),
-        Failure::Other(why) => io::Error::other(why),
-    }
 }
 
 /// Folders the duplicate search leaves out: Windows, programs, app data, other profiles.

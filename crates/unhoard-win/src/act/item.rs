@@ -26,8 +26,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo,
-    FileStandardInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO,
+    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
 };
 
 use super::WinPlatform;
@@ -105,6 +106,12 @@ impl Grip {
     const READING: Self = Self {
         access: FILE_GENERIC_READ,
         share: SHARE_ALL,
+    };
+
+    /// Reads, and is opened only while nothing else has the item open for writing.
+    const PROBING: Self = Self {
+        access: FILE_GENERIC_READ,
+        share: FILE_SHARE_READ | FILE_SHARE_DELETE,
     };
 
     /// Can delete and rename through the handle, and nobody else can, nor open the item for
@@ -307,6 +314,11 @@ fn regrip(file: &File, grip: Grip) -> Result<File, Failure> {
     regrip_by(reopen, file, grip)
 }
 
+/// Fails with [`Failure::InUse`] while another program has the file open for writing.
+pub(super) fn probe_writer(file: &File) -> Result<(), Failure> {
+    regrip(file, Grip::PROBING).map(drop)
+}
+
 /// [`regrip`], with `open` to say what becomes of a reparse point.
 fn regrip_by(
     open: fn(&File, u32, u32, u32) -> io::Result<File>,
@@ -412,6 +424,16 @@ fn failure(error: io::Error) -> Failure {
         Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Failure::InUse,
         Some(ERROR_ACCESS_DENIED) => Failure::Denied,
         _ => Failure::Other(error.to_string()),
+    }
+}
+
+/// For what answers in errors of `io`. The kind tells a file that is gone or in use.
+pub(super) fn io_error(failure: Failure) -> io::Error {
+    match failure {
+        Failure::Missing => io::ErrorKind::NotFound.into(),
+        Failure::Denied => io::ErrorKind::PermissionDenied.into(),
+        Failure::InUse => io::Error::new(io::ErrorKind::ResourceBusy, "another program uses it"),
+        Failure::Other(why) => io::Error::other(why),
     }
 }
 
