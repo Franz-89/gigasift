@@ -413,6 +413,7 @@ name = "unhoard-win"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "unhoard-actions",
  "unhoard-core",
  "windows-sys 0.101.0",
 ]
