@@ -15,8 +15,8 @@
 Un piano alla volta, scritto quando il precedente è concluso e archiviato in `docs/plans/archivio/`:
 
 1. **Motore di scansione** (questo).
-2. **Suggerimenti e azioni:** regole, protezioni, Cestino, zip, registro delle operazioni.
-3. **Duplicati:** ricerca nei file personali, scelta della copia da tenere.
+2. **Azioni:** protezioni, Cestino, registro delle operazioni. Regole dei suggerimenti e zip sono affidati al [secondo agente](../handoff/second-agent.md).
+3. **Duplicati:** ricerca affidata al [secondo agente](../handoff/second-agent.md); qui restano le cartelle di Windows da escludere.
 4. **Interfaccia Windows:** finestra, Cartelle, Mappa, Suggerimenti, Duplicati, revisione.
 5. **Programmi e compressione sul posto:** elenco, ultimo uso, disinstallazione, residui.
 6. **Pubblicazione:** installer, aggiornamenti, firma, pagina del progetto.
