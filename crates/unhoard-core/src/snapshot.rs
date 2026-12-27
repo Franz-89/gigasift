@@ -164,8 +164,9 @@ pub fn load(input: &mut impl Read) -> Result<(Tree, SnapshotMeta), SnapshotError
     }
 
     // The length of the input is unknown, so no count is reserved for: the
-    // vectors grow with the entries that really arrive and pass their checks.
-    let mut tree = Rebuilder::new(orphans);
+    // vectors grow with the entries that really arrive and pass their checks,
+    // the counts only capping how far.
+    let mut tree = Rebuilder::new(orphans, node_count);
     for _ in 0..node_count {
         tree.push(decode(&input.array()?))?;
     }

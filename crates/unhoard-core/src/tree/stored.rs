@@ -6,6 +6,9 @@ use super::{NONE, Node, NodeId, ORPHANS_FILE_ID, ORPHANS_NAME, Own, ROOT, Tree};
 use crate::record::Flags;
 use crate::snapshot::SnapshotError;
 
+const GROWTH: usize = 4;
+const FIRST_STEP: usize = 1 << 14;
+
 /// Stands for "no node", as the parent of the root and as a missing orphans node.
 pub(crate) const NO_NODE: u32 = NONE;
 
@@ -29,6 +32,22 @@ pub(crate) fn is_component(name: &[u8]) -> bool {
 /// abort the process.
 pub(crate) fn grow<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), SnapshotError> {
     vec.try_reserve(additional)
+        .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
+}
+
+/// [`grow`] towards a `total` that the input claims and has not yet proved:
+/// room is taken in large steps, which saves most of the copying, but never for
+/// more than a fixed multiple of what has arrived, nor beyond the claim.
+fn grow_towards<T>(vec: &mut Vec<T>, additional: usize, total: u64) -> Result<(), SnapshotError> {
+    if vec.capacity() - vec.len() >= additional {
+        return Ok(());
+    }
+    let needed = vec.len() + additional;
+    let step = vec.len().saturating_mul(GROWTH).max(FIRST_STEP);
+    let room = step
+        .min(usize::try_from(total).unwrap_or(usize::MAX))
+        .max(needed);
+    vec.try_reserve_exact(room - vec.len())
         .map_err(|_| SnapshotError::Io(std::io::ErrorKind::OutOfMemory.into()))
 }
 
@@ -161,6 +180,8 @@ pub(crate) struct Rebuilder {
     by_file_id: Vec<u32>,
     adopted: Vec<(u32, u64)>,
     orphans: u32,
+    /// Nodes the header claims.
+    node_count: u32,
     /// Direct children of the orphans node taken so far.
     orphaned: u32,
     names_len: u64,
@@ -171,13 +192,14 @@ pub(crate) struct Rebuilder {
 }
 
 impl Rebuilder {
-    pub fn new(orphans: u32) -> Self {
+    pub fn new(orphans: u32, node_count: u32) -> Self {
         Self {
             nodes: Vec::new(),
             names: Vec::new(),
             by_file_id: Vec::new(),
             adopted: Vec::new(),
             orphans,
+            node_count,
             orphaned: 0,
             names_len: 0,
             previous: None,
@@ -233,7 +255,7 @@ impl Rebuilder {
         }
 
         let counted = !is_extra && !is_synthetic;
-        grow(&mut self.nodes, 1)?;
+        grow_towards(&mut self.nodes, 1, self.node_count.into())?;
         self.nodes.push(Node {
             file_id,
             logical: own.logical,
@@ -292,7 +314,7 @@ impl Rebuilder {
             }
             self.primary = true;
         }
-        grow(&mut self.by_file_id, 1)?;
+        grow_towards(&mut self.by_file_id, 1, self.node_count.into())?;
         self.by_file_id.push(index);
         Ok(())
     }
@@ -328,7 +350,7 @@ impl Rebuilder {
 
     /// Takes the name of the next node, whole or in pieces, then checks it.
     pub fn push_name(&mut self, piece: &[u8]) -> Result<(), SnapshotError> {
-        grow(&mut self.names, piece.len())?;
+        grow_towards(&mut self.names, piece.len(), self.names_len)?;
         self.names.extend_from_slice(piece);
         Ok(())
     }
@@ -408,6 +430,28 @@ mod tests {
             SnapshotError::Io(error) => assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn room_follows_what_arrived_and_stops_at_the_claim() {
+        for claim in [1_000_000, u64::MAX] {
+            let mut list = Vec::<u32>::new();
+            let mut moves = 0;
+            for n in 0..1_000_000 {
+                let before = list.capacity();
+                super::grow_towards(&mut list, 1, claim).unwrap();
+                moves += usize::from(list.capacity() != before);
+                list.push(n);
+                assert!(list.capacity() <= (4 * list.len()).max(1 << 14), "{n}");
+                assert!(list.capacity() as u64 <= claim);
+            }
+            assert!(moves <= 5, "{moves} reallocations");
+            assert!(claim == u64::MAX || list.capacity() == 1_000_000);
+        }
+        // A claim that understates what arrives does not stop it.
+        let mut list = vec![0u8; 3];
+        super::grow_towards(&mut list, 100_000, 1).unwrap();
+        assert!(list.capacity() >= 100_003);
     }
 
     #[test]
