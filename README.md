@@ -19,7 +19,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 CI runs the tests with [cargo-nextest](https://nexte.st/): `cargo nextest run --workspace`.
 
-Once per clone, to format Rust files on commit:
+Once per clone, to refuse commits with unformatted Rust:
 
 ```sh
 git config core.hooksPath .githooks

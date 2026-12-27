@@ -1,10 +1,21 @@
 #!/bin/sh
-# Formats the staged Rust files before each commit, so CI only has to check formatting.
+# Refuses a commit whose staged Rust is not formatted. It checks what is staged, not the
+# working tree, and never edits or stages files.
 # Enable once per clone with: git config core.hooksPath .githooks
 
-files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')
-[ -z "$files" ] && exit 0
-
 PATH="$HOME/.cargo/bin:$PATH"
-echo "$files" | xargs rustfmt --edition 2024 || exit 1
-echo "$files" | xargs git add
+git diff --cached --name-only --diff-filter=ACMR -z -- '*.rs' |
+    xargs -0 sh -c '
+        status=0
+        for file do
+            # On standard input rustfmt exits 0 on a difference and only prints it.
+            diff=$(git show ":0:$file" | rustfmt --edition 2024 --check) && [ -z "$diff" ] || {
+                echo "pre-commit: not formatted as staged: $file" >&2
+                status=1
+            }
+        done
+        exit $status
+    ' sh || {
+    echo "pre-commit: commit refused. Run cargo fmt --all, stage the changes and commit again." >&2
+    exit 1
+}

@@ -275,34 +275,170 @@ fn deep_trees_and_long_cycles_do_not_overflow_the_stack() {
 }
 
 #[test]
-fn memory_stays_within_budget() {
+fn a_link_is_a_leaf() {
+    let junction = Item {
+        flags: Flags::DIRECTORY | Flags::LINK,
+        ..file(10, ROOT, b"junction", 0)
+    };
+    let tree = build(&[junction, file(11, 10, b"file", 4096)]);
+    assert_eq!(tree.children(node(&tree, 10)).count(), 0);
+    assert_eq!(tree.totals(node(&tree, 10)).allocated, 0);
+    assert_eq!(tree.parent(node(&tree, 11)), tree.orphans());
+}
+
+#[test]
+fn the_root_holds_children_even_if_it_is_a_link() {
+    let root = Item {
+        flags: Flags::LINK,
+        ..dir(ROOT, ROOT, b".")
+    };
+    let tree = build(&[root, file(10, ROOT, b"f", 1)]);
+    assert_eq!(tree.parent(node(&tree, 10)), Some(tree.root()));
+}
+
+#[test]
+fn unplaced_entries_are_told_apart_from_real_ones_with_the_same_path() {
+    // `<` is a legal character in a macOS name.
+    let tree = build(&[
+        dir(10, ROOT, b"<orphans>"),
+        file(11, 10, b"report", 1),
+        dir(12, 999, b"lost"),
+        file(13, 12, b"deeper", 1),
+        file(14, 999, b"report", 1),
+    ]);
+    assert_eq!(tree.path(node(&tree, 11)), tree.path(node(&tree, 14)));
+    for id in [10, 11] {
+        assert!(!tree.is_unplaced(node(&tree, id)), "{id}");
+    }
+    for id in [12, 13, 14] {
+        assert!(tree.is_unplaced(node(&tree, id)), "{id}");
+    }
+    assert!(tree.is_unplaced(tree.orphans().unwrap()));
+    assert!(!tree.is_unplaced(tree.root()));
+}
+
+#[test]
+fn newest_invents_no_time_when_the_root_record_is_absent() {
+    let empty = TreeBuilder::new(ROOT, b"root").finish();
+    assert_eq!(empty.totals(empty.root()).newest, i64::MIN);
+
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    builder.add(&Record {
+        file_id: 10,
+        links: &[Link {
+            parent_id: ROOT,
+            name: b"old",
+        }],
+        logical: 1,
+        allocated: 1,
+        modified: -1,
+        flags: Flags::default(),
+    });
+    let tree = builder.finish();
+    assert_eq!(tree.totals(tree.root()).newest, -1);
+}
+
+#[test]
+fn own_values_of_directories_stay_recoverable() {
+    let mut builder = TreeBuilder::new(ROOT, b"root");
+    let entries: [(u64, u64, u64, u64, i64, Flags); 4] = [
+        (ROOT, ROOT, 7, 8, 50, Flags::DIRECTORY),
+        (10, ROOT, u64::MAX, 4096, 100, Flags::DIRECTORY),
+        (11, 10, 2, 512, 200, Flags::default()),
+        (12, 999, 3, 1024, 300, Flags::DIRECTORY),
+    ];
+    for (file_id, parent_id, logical, allocated, modified, flags) in entries {
+        builder.add(&Record {
+            file_id,
+            links: &[Link {
+                parent_id,
+                name: b"n",
+            }],
+            logical,
+            allocated,
+            modified,
+            flags,
+        });
+    }
+    let tree = builder.finish();
+    let own = |id: NodeId| {
+        let own = tree.own(id);
+        (own.logical, own.allocated, own.modified)
+    };
+
+    assert_eq!(own(tree.root()), (7, 8, 50));
+    assert_eq!(own(node(&tree, 10)), (u64::MAX, 4096, 100));
+    assert_eq!(own(node(&tree, 11)), (2, 512, 200));
+    assert_eq!(own(node(&tree, 12)), (3, 1024, 300));
+    assert_eq!(own(tree.orphans().unwrap()), (0, 0, i64::MIN));
+    let directory = tree.totals(node(&tree, 10));
+    assert_eq!((directory.newest, directory.logical), (200, u64::MAX));
+}
+
+#[test]
+fn adopted_entries_keep_their_original_parent_id() {
+    let tree = build(&[
+        dir(10, 11, b"x"),
+        dir(11, 10, b"y"),
+        file(12, 999, b"lost", 1),
+        file(13, 10, b"below", 1),
+        file(14, 998, b"first", 1),
+        file(14, 997, b"second", 1),
+    ]);
+    for (id, parent_id) in [(10, 11), (11, 10), (12, 999)] {
+        assert_eq!(tree.adopted_parent_id(node(&tree, id)), Some(parent_id));
+    }
+    let names: Vec<_> = tree
+        .nodes_of(14)
+        .into_iter()
+        .map(|n| tree.adopted_parent_id(n))
+        .collect();
+    assert_eq!(names, [Some(998), Some(997)]);
+    assert_eq!(tree.adopted_parent_id(node(&tree, 13)), None);
+    assert_eq!(tree.adopted_parent_id(tree.root()), None);
+    assert_eq!(tree.adopted_parent_id(tree.orphans().unwrap()), None);
+}
+
+fn assert_memory_within_budget(name_len: usize) {
     const FILES: u64 = 1_000_000;
     const PER_DIR: u64 = 50;
     let mut builder = TreeBuilder::new(ROOT, b"root");
+    let mut name_bytes = b"root".len();
     for i in 0..FILES {
         let parent_id = 2_000_000 + i / PER_DIR;
         if i % PER_DIR == 0 {
-            let name = format!("directory-{:014}", i / PER_DIR);
+            let name = format!("{:0name_len$}", i / PER_DIR);
             let links = [Link {
                 parent_id: ROOT,
                 name: name.as_bytes(),
             }];
             add(&mut builder, parent_id, &links, 0, Flags::DIRECTORY);
+            name_bytes += name.len();
         }
-        let name = format!("file-{i:019}");
-        assert_eq!(name.len(), 24);
+        let name = format!("{i:0name_len$}");
         let links = [Link {
             parent_id,
             name: name.as_bytes(),
         }];
         add(&mut builder, 100 + i, &links, 1, Flags::default());
+        name_bytes += name.len();
     }
     let tree = builder.finish();
 
     assert_eq!(tree.len() as u64, FILES + FILES / PER_DIR + 1);
     assert_eq!(tree.totals(tree.root()).files, FILES);
-    let per_entry = tree.heap_bytes() as f64 / tree.len() as f64;
-    println!("bytes per entry: {per_entry:.1}");
-    assert!(per_entry >= 24.0, "names alone take 24 bytes: {per_entry}");
-    assert!(per_entry <= 120.0, "{per_entry} bytes per entry");
+    assert_eq!(tree.skipped(), 0);
+    let per_entry = (tree.heap_bytes() - name_bytes) as f64 / tree.len() as f64;
+    println!("{name_len}-byte names: {per_entry:.1} bytes per entry, names excluded");
+    assert!(per_entry <= 96.0, "{per_entry} bytes per entry");
+}
+
+#[test]
+fn memory_stays_within_budget_with_24_byte_names() {
+    assert_memory_within_budget(24);
+}
+
+#[test]
+fn memory_stays_within_budget_with_64_byte_names() {
+    assert_memory_within_budget(64);
 }

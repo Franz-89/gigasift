@@ -74,35 +74,8 @@ jobs:
       - name: Release build (aarch64-pc-windows-msvc)
         run: cargo build --release --workspace --target aarch64-pc-windows-msvc --quiet
 
-  # GitHub filters paths per workflow, not per job, so the macOS job asks this one.
-  changes:
-    name: Detect core changes
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      core: ${{ steps.diff.outputs.core }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - id: diff
-        env:
-          BEFORE: ${{ github.event.before }}
-        # A new branch, a forced push or a manual run has no usable previous
-        # commit: run the job then.
-        run: |
-          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
-            && git diff --quiet "$BEFORE" HEAD -- crates/unhoard-core Cargo.lock .github/workflows/ci.yml; then
-            echo "core=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "core=true" >> "$GITHUB_OUTPUT"
-          fi
-
   core-macos:
     name: Core tests (macOS)
-    needs: changes
-    if: ${{ needs.changes.outputs.core == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 25
     steps:

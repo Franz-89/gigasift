@@ -9,12 +9,15 @@ use crate::record::{Flags, Record};
 const NONE: u32 = u32::MAX;
 const ROOT: u32 = 0;
 const ORPHANS_FILE_ID: u64 = u64::MAX;
-/// `<` cannot appear in a Windows name, so no real entry is mistaken for this one.
+/// A real entry can have this name too: [`Tree::is_unplaced`] tells them apart.
 const ORPHANS_NAME: &[u8] = b"<orphans>";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NodeId(pub u32);
 
+/// Sums stop at `u64::MAX` (`u32::MAX` entries for the counts): a value at the
+/// limit means "at least this much". An update must therefore recompute the
+/// ancestors from their children and never subtract from them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Totals {
     pub logical: u64,
@@ -22,8 +25,17 @@ pub struct Totals {
     /// Entries that are not directories, each file counted under one of its names.
     pub files: u64,
     pub dirs: u64,
-    /// Latest modification time, in Unix seconds.
+    /// Latest modification time, in Unix seconds; `i64::MIN` if none is known.
     pub newest: i64,
+}
+
+/// The values of one entry, without anything below it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Own {
+    pub logical: u64,
+    pub allocated: u64,
+    /// Unix seconds; `i64::MIN` if unknown.
+    pub modified: i64,
 }
 
 /// The sizes, counts and time of a node include everything below it.
@@ -37,9 +49,15 @@ struct Node {
     parent: u32,
     first_child: u32,
     next_sibling: u32,
-    name_start: u32,
+    name_start: u64,
     name_len: u32,
     flags: Flags,
+}
+
+/// A directory's own values, which its node loses to the totals.
+struct Directory {
+    node: u32,
+    own: Own,
 }
 
 /// Collects records in any order and links them into a [`Tree`].
@@ -48,6 +66,9 @@ pub struct TreeBuilder {
     names: Vec<u8>,
     /// Parent file id of each node, until `finish` turns it into an index.
     parent_ids: Vec<u64>,
+    /// Lowered only by tests.
+    node_limit: usize,
+    skipped: u64,
 }
 
 impl TreeBuilder {
@@ -56,12 +77,15 @@ impl TreeBuilder {
             nodes: Vec::new(),
             names: Vec::new(),
             parent_ids: Vec::new(),
+            // Indices are 32-bit and `NONE` is reserved.
+            node_limit: NONE as usize,
+            skipped: 0,
         };
         let root = Node {
             file_id: root_file_id,
             logical: 0,
             allocated: 0,
-            newest: 0,
+            newest: i64::MIN,
             files: 0,
             dirs: 1,
             parent: NONE,
@@ -77,7 +101,7 @@ impl TreeBuilder {
 
     /// Adds every name of a record. A file id may come more than once.
     ///
-    /// Names that do not fit the 32-bit indices are skipped.
+    /// Names over the 32-bit node limit are counted in [`Tree::skipped`].
     pub fn add(&mut self, record: &Record<'_>) {
         let flags = Flags(record.flags.0 & !(Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0));
         if record.file_id == self.nodes[ROOT as usize].file_id {
@@ -104,7 +128,12 @@ impl TreeBuilder {
                 name_len: 0,
                 flags,
             };
-            self.push(node, link.name, link.parent_id);
+            // One more slot is kept for the orphans node.
+            if self.nodes.len() + 1 < self.node_limit && u32::try_from(link.name.len()).is_ok() {
+                self.push(node, link.name, link.parent_id);
+            } else {
+                self.skipped += 1;
+            }
         }
     }
 
@@ -118,12 +147,23 @@ impl TreeBuilder {
             nodes: self.nodes,
             names: self.names,
             by_file_id,
+            directories: Vec::new(),
+            adopted: Vec::new(),
             orphans: None,
+            skipped: self.skipped,
         };
         if !orphaned.is_empty() || !orphaned_cycles.is_empty() {
-            tree.adopt(orphaned.into_iter().chain(orphaned_cycles));
+            let mut adopted: Vec<(u32, u64)> = orphaned
+                .into_iter()
+                .chain(orphaned_cycles)
+                .map(|n| (n, self.parent_ids[n as usize]))
+                .collect();
+            adopted.sort_unstable();
+            tree.adopt(adopted);
         }
         tree.link_children();
+        // Before the sums, while every node still holds its own values.
+        tree.keep_directory_values();
         tree.sum_totals();
         tree.nodes.shrink_to_fit();
         tree.names.shrink_to_fit();
@@ -131,15 +171,7 @@ impl TreeBuilder {
     }
 
     fn push(&mut self, mut node: Node, name: &[u8], parent_id: u64) {
-        // `NONE` is reserved, and one more slot is kept for the orphans node.
-        if self.nodes.len() >= NONE as usize - 1 {
-            return;
-        }
-        let end = self.names.len() + name.len();
-        if end > u32::MAX as usize - ORPHANS_NAME.len() {
-            return;
-        }
-        node.name_start = self.names.len() as u32;
+        node.name_start = self.names.len() as u64;
         node.name_len = name.len() as u32;
         self.names.extend_from_slice(name);
         self.nodes.push(node);
@@ -169,14 +201,17 @@ impl TreeBuilder {
     }
 
     /// Sets the parent of every node and returns those whose parent is not a
-    /// known directory.
+    /// known directory. Links are never followed, so only the root, which the
+    /// scan entered, can be one and still hold entries.
     fn resolve_parents(&mut self, by_file_id: &[u32]) -> Vec<u32> {
         let mut orphaned = Vec::new();
         for (i, &parent_id) in self.parent_ids.iter().enumerate().skip(1) {
             let first = by_file_id.partition_point(|&n| self.nodes[n as usize].file_id < parent_id);
             let parent = by_file_id.get(first).copied().filter(|&n| {
                 let node = &self.nodes[n as usize];
-                node.file_id == parent_id && node.flags.contains(Flags::DIRECTORY)
+                node.file_id == parent_id
+                    && node.flags.contains(Flags::DIRECTORY)
+                    && (n == ROOT || !node.flags.contains(Flags::LINK))
             });
             match parent {
                 Some(parent) => self.nodes[i].parent = parent,
@@ -222,7 +257,13 @@ pub struct Tree {
     names: Vec<u8>,
     /// Node indices sorted by file id; the synthetic node is left out.
     by_file_id: Vec<u32>,
+    /// Every directory, sorted by node index.
+    directories: Vec<Directory>,
+    /// Nodes moved under the orphans node and the parent id each one named,
+    /// sorted by node index.
+    adopted: Vec<(u32, u64)>,
     orphans: Option<NodeId>,
+    skipped: u64,
 }
 
 impl Tree {
@@ -261,6 +302,15 @@ impl Tree {
         }
     }
 
+    /// Values of the node alone. A further name of a file weighs nothing.
+    pub fn own(&self, id: NodeId) -> Own {
+        match self.directories.binary_search_by_key(&id.0, |d| d.node) {
+            Ok(found) => self.directories[found].own,
+            // Anything else is a leaf, so its totals are its own values.
+            Err(_) => own_of(self.node(id)),
+        }
+    }
+
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         some_node(self.node(id).parent)
     }
@@ -296,18 +346,37 @@ impl Tree {
         self.orphans
     }
 
+    /// Whether the node is the synthetic one or below it. The [`path`](Self::path)
+    /// of such a node does not exist on the disk and must not be used on it.
+    pub fn is_unplaced(&self, id: NodeId) -> bool {
+        iter::successors(Some(id), |&n| self.parent(n)).any(|n| Some(n) == self.orphans)
+    }
+
+    /// Parent file id named by a node that was moved under the orphans node.
+    pub fn adopted_parent_id(&self, id: NodeId) -> Option<u64> {
+        let found = self.adopted.binary_search_by_key(&id.0, |&(n, _)| n).ok()?;
+        Some(self.adopted[found].1)
+    }
+
+    /// Names that did not fit the tree. The totals miss them.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
     /// Memory reserved by the tree on the heap.
     pub fn heap_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Node>()
             + self.names.capacity()
             + self.by_file_id.capacity() * size_of::<u32>()
+            + self.directories.capacity() * size_of::<Directory>()
+            + self.adopted.capacity() * size_of::<(u32, u64)>()
     }
 
     fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0 as usize]
     }
 
-    fn adopt(&mut self, children: impl Iterator<Item = u32>) {
+    fn adopt(&mut self, adopted: Vec<(u32, u64)>) {
         let orphans = self.nodes.len() as u32;
         self.nodes.reserve_exact(1);
         self.nodes.push(Node {
@@ -320,14 +389,16 @@ impl Tree {
             parent: ROOT,
             first_child: NONE,
             next_sibling: NONE,
-            name_start: self.names.len() as u32,
+            name_start: self.names.len() as u64,
             name_len: ORPHANS_NAME.len() as u32,
             flags: Flags::DIRECTORY | Flags::SYNTHETIC,
         });
         self.names.extend_from_slice(ORPHANS_NAME);
-        for child in children {
+        for &(child, _) in &adopted {
             self.nodes[child as usize].parent = orphans;
         }
+        self.adopted = adopted;
+        self.adopted.shrink_to_fit();
         self.orphans = Some(NodeId(orphans));
     }
 
@@ -337,6 +408,20 @@ impl Tree {
             let parent = self.nodes[i].parent as usize;
             self.nodes[i].next_sibling = self.nodes[parent].first_child;
             self.nodes[parent].first_child = i as u32;
+        }
+    }
+
+    fn keep_directory_values(&mut self) {
+        let is_directory = |node: &Node| node.flags.contains(Flags::DIRECTORY);
+        let count = self.nodes.iter().filter(|n| is_directory(n)).count();
+        self.directories.reserve_exact(count);
+        for (i, node) in self.nodes.iter().enumerate() {
+            if is_directory(node) {
+                self.directories.push(Directory {
+                    node: i as u32,
+                    own: own_of(node),
+                });
+            }
         }
     }
 
@@ -365,6 +450,57 @@ impl Tree {
     }
 }
 
+fn own_of(node: &Node) -> Own {
+    Own {
+        logical: node.logical,
+        allocated: node.allocated,
+        modified: node.newest,
+    }
+}
+
 fn some_node(index: u32) -> Option<NodeId> {
     (index != NONE).then_some(NodeId(index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::Link;
+
+    fn add_lost_file(builder: &mut TreeBuilder, file_id: u64) {
+        builder.add(&Record {
+            file_id,
+            links: &[Link {
+                parent_id: 999,
+                name: b"f",
+            }],
+            logical: 1,
+            allocated: 1,
+            modified: 0,
+            flags: Flags::default(),
+        });
+    }
+
+    #[test]
+    fn entries_over_the_node_limit_are_counted() {
+        let mut builder = TreeBuilder::new(5, b"root");
+        builder.node_limit = 3;
+        for file_id in 10..13 {
+            add_lost_file(&mut builder, file_id);
+        }
+        let tree = builder.finish();
+        // The limit leaves room for the orphans node.
+        assert_eq!((tree.len(), tree.skipped()), (3, 2));
+        assert_eq!(tree.totals(tree.root()).files, 1);
+    }
+
+    #[test]
+    fn the_root_is_created_whatever_the_limit() {
+        let mut builder = TreeBuilder::new(5, b"root");
+        builder.node_limit = 0;
+        add_lost_file(&mut builder, 10);
+        let tree = builder.finish();
+        assert_eq!((tree.len(), tree.skipped()), (1, 1));
+        assert_eq!(tree.name(tree.root()), b"root");
+    }
 }
