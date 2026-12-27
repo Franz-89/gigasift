@@ -68,23 +68,46 @@ impl MftLayout {
         geometry: &Geometry,
         number: u64,
     ) -> Result<Vec<u8>, ScanError> {
-        let record_len = u64::from(geometry.bytes_per_record);
-        if number >= geometry.mft_valid_len / record_len {
-            return Err(refused(format!("the file table has no record {number}")));
-        }
+        self.records(geometry)?
+            .read(source, number)?
+            .ok_or_else(|| refused(format!("the file table has no record {number}")))
+    }
+
+    /// To read many records one by one.
+    pub(super) fn records<'a>(&self, geometry: &'a Geometry) -> Result<Records<'a>, ScanError> {
+        geometry.check_sizes()?;
         let mut stream = Stream::new(u64::from(geometry.bytes_per_cluster));
         for &run in &self.runs {
             stream
                 .push(run)
                 .ok_or_else(|| refused("the file table has an invalid run"))?;
         }
-        let range = number * record_len..(number + 1) * record_len;
-        if range.end > stream.len() {
-            return Err(refused("the file table is shorter than its records"));
+        Ok(Records { stream, geometry })
+    }
+}
+
+/// The records of the index, each to be found by its number.
+pub(super) struct Records<'a> {
+    stream: Stream,
+    geometry: &'a Geometry,
+}
+
+impl Records<'_> {
+    /// `None` if the index has no such record.
+    pub fn read(
+        &self,
+        source: &dyn BlockSource,
+        number: u64,
+    ) -> Result<Option<Vec<u8>>, ScanError> {
+        let record_len = u64::from(self.geometry.bytes_per_record);
+        let end = self.geometry.mft_valid_len.min(self.stream.len());
+        if number >= end / record_len {
+            return Ok(None);
         }
-        let mut bytes = stream.read(source, geometry, range)?;
+        let range = number * record_len..(number + 1) * record_len;
+        let mut bytes = self.stream.read(source, self.geometry, range)?;
         bytes.truncate(record_len as usize);
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 }
 
@@ -147,7 +170,8 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
         ));
     }
     let mut buf = vec![0; len as usize];
-    source.read_at(start, &mut buf)?;
+    // Not converted by kind: here a lack of rights is an error like any other.
+    source.read_at(start, &mut buf).map_err(ScanError::Io)?;
     buf.truncate(record_len as usize);
     let base = parse_record(&mut buf, 0)
         .map_err(|error| invalid(0, error))?
@@ -490,7 +514,7 @@ impl Stream {
             let end = filled + extent.len as usize;
             let pieces = buf[filled..end].chunks_mut(MAX_CHUNK_LEN as usize);
             for (piece, at) in pieces.zip((extent.disk_offset..).step_by(MAX_CHUNK_LEN as usize)) {
-                source.read_at(at, piece)?;
+                source.read_at(at, piece).map_err(ScanError::Io)?;
             }
             filled = end;
         }
@@ -588,7 +612,7 @@ fn check_overlaps<'a>(runs: impl Iterator<Item = &'a Run>) -> Result<(), ScanErr
     Ok(())
 }
 
-fn read_attribute_list(
+pub(super) fn read_attribute_list(
     source: &dyn BlockSource,
     geometry: &Geometry,
     runs: Vec<Run>,

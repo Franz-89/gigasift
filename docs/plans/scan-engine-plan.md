@@ -330,7 +330,7 @@ pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> Vec<ReadChunk>;
 
 Regole del piano di lettura: blocchi di 4 MB al massimo, in ordine di posizione sul disco, allineati al settore fisico; si salta un tratto senza record in uso solo se supera 256 KB. Un record a cavallo di due tratti dell'MFT viene ricomposto.
 
-- [ ] **Passo 1:** scrivere i test con un `BlockSource` in memoria:
+- [x] **Passo 1:** scrivere i test con un `BlockSource` in memoria:
 
 ```rust
 contiguous_mft; fragmented_mft_in_disk_order
@@ -341,10 +341,10 @@ record_larger_than_cluster_split_across_runs // 4 KiB records, 512-byte clusters
 runs_past_the_end_of_volume_are_an_error
 ```
 
-- [ ] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
-- [ ] **Passo 3:** implementare `layout.rs`.
-- [ ] **Passo 4:** rieseguire i test. Atteso: tutti superati.
-- [ ] **Passo 5:** commit `Plan reads of the NTFS file table`, push, CI verde.
+- [x] **Passo 2:** eseguire i test. Atteso: errore di compilazione.
+- [x] **Passo 3:** implementare `layout.rs`.
+- [x] **Passo 4:** rieseguire i test. Atteso: tutti superati.
+- [x] **Passo 5:** commit `Plan reads of the NTFS file table`, push, CI verde.
 
 ### Task 3.3: scansione completa del volume
 

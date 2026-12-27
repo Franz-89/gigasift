@@ -709,3 +709,27 @@ fn large_batches_stay_fast() {
         );
     }
 }
+
+#[test]
+fn ids_of_removed_nodes_are_told_apart() {
+    let mut tree = build(&[
+        file(10, ROOT, "a", 1),
+        dir(20, ROOT, "d"),
+        file(21, 20, "b", 1),
+    ]);
+    let [a, d, b] = [10, 20, 21].map(|id| node(&tree, id));
+    assert_eq!(tree.id_limit(), tree.len());
+
+    tree.apply(&[remove(10)]);
+    assert!(!tree.contains(a));
+    assert!([tree.root(), d, b].iter().all(|&id| tree.contains(id)));
+    assert_eq!((tree.len(), tree.id_limit()), (3, 4));
+    assert!((b.0 as usize) < tree.id_limit());
+    assert!(!tree.contains(NodeId(tree.id_limit() as u32)));
+
+    // The slot is used again, here also by the orphans node.
+    tree.apply(&[set(file(30, 999, "lost", 1))]);
+    let live = (0..tree.id_limit() as u32).filter(|&n| tree.contains(NodeId(n)));
+    assert_eq!(live.count(), tree.len());
+    assert!(tree.orphans().is_some_and(|orphans| tree.contains(orphans)));
+}
