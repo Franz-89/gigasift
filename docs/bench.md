@@ -56,7 +56,7 @@ the program itself is not yet in the file cache; the volume is always read witho
 | Read of the file table, time | `unhoard bench-read`: opening the volume and reading its file table with the plan of a scan (same handle, reads at a time and gap limit), making nothing of the data. The few records that a scan reads a second time are left out |
 | scan | Full scan, from the start until the tree is ready in memory; saving is not in it |
 | save | Writing the saved scan |
-| load | Reading the saved scan |
+| load | Reading the saved scan and, on a disk that does not seek, getting the volume ready for the refresh at the same time |
 | refresh | Applying the change journal to the loaded tree |
 | until ready | From the start of a reopening until the tree is up to date: what the user waits for |
 | whole process | From starting the program to its end, printing and saving included |
@@ -79,12 +79,18 @@ Medians of six rounds on a quiet PC. Goals missed are in the last column.
 |---|---|---|---|---|---|---|---|---|---|---|
 | 2026-12-27, 14:00 | 0a39b41 | A | 9.71 | 10.80 | 0.79 | 0.83 | 404 | 107.4 | 0.83% | Full scan |
 | 2026-12-27, 19:00 | 91e0bcf | A | 8.98 | 9.37 | 1.14 | 1.22 | 405 | 107.1 | 0.76% | Both reopenings |
+| 2026-12-27, 20:45 | f9eedc3 | A | 8.33 | 9.85 | 0.51 | 0.54 | 404 | 107.0 | 0.74% | None |
 
-Machine A: AMD Ryzen 5 3600, 32 GiB, SATA SSD of 1 TB, Windows 10; system volume with 2.4 to 2.5
+Machine A: AMD Ryzen 5 3600, 32 GiB, SATA SSD of 1 TB, Windows 10; system volume with 2.4 to 2.6
 million entries and about 2,700 MiB of file table to read.
 
-The slower reopening of the second run is not in the code: right after it, the build before the
-last fixes and the measured one took the same time in turns (1.13 s and 1.11 s, eight runs each).
+The full scan goes from 9.21 to 11.80 s in the six rounds of the last run: the disk sets the pace,
+and the limit of 10 s is met with little to spare on this volume.
+
+Between the first two runs the reopening became slower without a change in the code: in turns, the
+build before the last fixes and the second one took the same time (1.13 s and 1.11 s, eight runs
+each). Most likely it was the first read after opening the volume, which takes 0.15 to 0.8 s. Since
+f9eedc3 it takes place while the saved scan is loaded, and few changes no longer copy the tree.
 
 ### Compared with other programs
 
