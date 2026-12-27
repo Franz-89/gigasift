@@ -31,6 +31,19 @@ impl Fixture {
         }
     }
 
+    /// Hidden and system, as the root of a Windows volume is.
+    pub fn hidden_root(&mut self) -> &mut Self {
+        self.builder.add(&Record {
+            file_id: ROOT_ID,
+            links: &[],
+            logical: 0,
+            allocated: 0,
+            modified: NOW - 1000 * DAY,
+            flags: Flags::DIRECTORY | Flags::HIDDEN | Flags::SYSTEM,
+        });
+        self
+    }
+
     /// A file of `bytes`, last modified `age` days ago.
     pub fn file(&mut self, path: &str, bytes: u64, age: i64) -> &mut Self {
         self.entry(path, Flags::default(), bytes, NOW - age * DAY)

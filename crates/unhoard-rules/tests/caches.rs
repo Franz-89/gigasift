@@ -308,3 +308,10 @@ fn a_row_applies_only_below_its_own_place() {
     scene.places.clear();
     assert_eq!(scene.suggest(), Default::default());
 }
+
+#[test]
+fn a_folder_named_like_a_thumbnail_cache_is_not_one() {
+    let mut scene = scene(&["Local/Microsoft/Windows/Explorer/thumbcache_1.db/f"], 0);
+    scene.running = None;
+    assert_eq!(scene.suggest(), Default::default());
+}

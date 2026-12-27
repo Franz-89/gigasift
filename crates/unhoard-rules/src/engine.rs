@@ -1,6 +1,8 @@
 //! Decides what may be proposed and collects it. It knows no application.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
@@ -26,8 +28,8 @@ pub(crate) struct Run<'a> {
 /// A node that may be proposed, with the bytes it would add.
 #[derive(Clone, Copy)]
 pub(crate) struct Candidate {
-    pub(crate) node: NodeId,
-    bytes: u64,
+    node: NodeId,
+    pub(crate) bytes: u64,
 }
 
 /// What tells one suggestion from another.
@@ -36,6 +38,21 @@ pub(crate) struct Group {
     pub(crate) rule: RuleId,
     pub(crate) level: Level,
     pub(crate) app: Option<&'static str>,
+    action: Action,
+    /// One suggestion for each node.
+    pub(crate) apart: bool,
+}
+
+impl Group {
+    pub(crate) fn new(rule: RuleId, level: Level, action: Action) -> Self {
+        Self {
+            rule,
+            level,
+            app: None,
+            action,
+            apart: false,
+        }
+    }
 }
 
 impl<'a> Run<'a> {
@@ -77,20 +94,79 @@ impl<'a> Run<'a> {
         self.marks[node.0 as usize].span().start
     }
 
+    /// Every node of the tree.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeId> + use<> {
+        (0..self.tree.len() as u32).map(NodeId)
+    }
+
+    pub(crate) fn zone(&self, node: NodeId) -> Option<PlaceKind> {
+        self.marks[node.0 as usize].zone
+    }
+
+    /// Positions of the node and what it holds.
+    pub(crate) fn span(&self, node: NodeId) -> Range<u32> {
+        self.marks[node.0 as usize].span()
+    }
+
+    /// Whether a file there is for the user to keep or not.
+    pub(crate) fn is_users_own(&self, node: NodeId) -> bool {
+        use PlaceKind::{Desktop, Downloads, Personal, Profile};
+        let zone = self.zone(node);
+        matches!(zone, None | Some(Desktop | Downloads | Personal | Profile))
+            && !self.marks[node.0 as usize].has(index::NOT_OWN)
+    }
+
     /// `None` if a rule for `place` must not propose the node, or it frees nothing.
     pub(crate) fn candidate(&self, node: NodeId, place: PlaceKind) -> Option<Candidate> {
+        if self.zone(node) != Some(place) {
+            return None;
+        }
+        self.any_zone(node)
+    }
+
+    /// For rules that are not tied to a place; another profile stays closed.
+    pub(crate) fn any_zone(&self, node: NodeId) -> Option<Candidate> {
+        self.outside_other_profiles(node, index::PLACE | index::IN_USE)
+    }
+
+    /// For what is only explained, which may well be open.
+    pub(crate) fn explained(&self, node: NodeId) -> Option<Candidate> {
+        self.outside_other_profiles(node, index::PLACE)
+    }
+
+    fn outside_other_profiles(&self, node: NodeId, veto: u16) -> Option<Candidate> {
+        if self.zone(node) == Some(PlaceKind::OtherProfile) {
+            return None;
+        }
+        self.unvetoed(node, veto)
+    }
+
+    /// Keeps every later rule away from the node and what it holds.
+    pub(crate) fn reserve(&mut self, node: NodeId) {
+        let span = self.span(node);
+        if !self.claims.overlaps(&span) {
+            self.claims.take(span);
+        }
+    }
+
+    /// The content of a recycle bin, whose folder is a place and stays.
+    pub(crate) fn emptying(&self, folder: NodeId) -> Option<Candidate> {
+        if self.zone(folder) != Some(PlaceKind::RecycleBin) {
+            return None;
+        }
+        // Emptying is for good: the user must have been shown everything.
+        let Candidate { node, bytes } = self.unvetoed(folder, index::UNREAD | index::IN_USE)?;
+        let bytes = bytes.saturating_sub(self.tree.own(folder).allocated);
+        (bytes > 0).then_some(Candidate { node, bytes })
+    }
+
+    fn unvetoed(&self, node: NodeId, veto: u16) -> Option<Candidate> {
         const NEVER: Flags =
             Flags(Flags::LINK.0 | Flags::CLOUD.0 | Flags::EXTRA_NAME.0 | Flags::SYNTHETIC.0);
-        const VETO: u16 = index::IGNORED
-            | index::UNPLACED
-            | index::BARRIER
-            | index::CLOUD
-            | index::PLACE
-            | index::IN_USE;
+        let veto = veto | index::IGNORED | index::UNPLACED | index::BARRIER | index::CLOUD;
         let mark = &self.marks[node.0 as usize];
-        if mark.zone != Some(place)
-            || self.tree.flags(node).0 & NEVER.0 != 0
-            || mark.has(VETO)
+        if self.tree.flags(node).0 & NEVER.0 != 0
+            || mark.has(veto)
             || self.claims.overlaps(&mark.span())
         {
             return None;
@@ -147,14 +223,17 @@ impl<'a> Run<'a> {
         let synced = mark.has(index::SYNCED);
         self.claims.take(mark.span());
 
-        let found = self.outcome.suggestions.iter().position(|s| {
+        let same = |s: &Suggestion| {
             (s.rule, s.level, s.evidence.app) == (group.rule, group.level, group.app)
-        });
+        };
+        let found = (!group.apart)
+            .then(|| self.outcome.suggestions.iter().position(same))
+            .flatten();
         let at = found.unwrap_or_else(|| {
             self.outcome.suggestions.push(Suggestion {
                 rule: group.rule,
                 level: group.level,
-                action: Action::Delete,
+                action: group.action,
                 nodes: Vec::new(),
                 bytes: 0,
                 evidence: Evidence {
@@ -178,7 +257,14 @@ impl<'a> Run<'a> {
         // Stable: applications stay in table order.
         suggestions.sort_by_key(|s| (s.rule, s.level));
         for suggestion in suggestions {
-            suggestion.nodes.sort_unstable_by_key(|n| n.0);
+            if suggestion.rule == RuleId::LargeFiles {
+                let size = |n: NodeId| self.tree.totals(n).allocated;
+                suggestion
+                    .nodes
+                    .sort_unstable_by_key(|&n| (Reverse(size(n)), n.0));
+            } else {
+                suggestion.nodes.sort_unstable_by_key(|n| n.0);
+            }
         }
         self.outcome
     }

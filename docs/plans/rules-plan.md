@@ -47,6 +47,8 @@ pub fn regenerable_folders(tree: &Tree) -> Vec<NodeId>   // also useful to exclu
 - **Zone protette:** profili di altri utenti, `Windows`, programmi e dati delle app ricevono solo le regole che le nominano.
 - **Condizioni sul contenuto:** una cartella che contiene parti non lette dalla scansione non riceve le regole che dipendono dall'età.
 - **Età di una cartella:** conta anche la data della cartella stessa. I file appena estratti da un archivio conservano date vecchie: la data della cartella li protegge.
+- **Sistema prima di tutto:** file di sistema e dischi virtuali si prendono prima di ogni regola che elimina, così nessuna può proporli.
+- **Programmi fuori da `Program Files`:** una cartella con `.exe` o `.dll`, anche nelle sue sottocartelle tipiche (`bin`, `Win64`…), è un programma: i suoi file grandi non vengono proposti.
 - **Contrassegni:** collegamenti, segnaposto cloud, elementi senza posto e nomi aggiuntivi non sono mai proposti; un file con più nomi non libera spazio e non viene proposto.
 - **Cartelle sincronizzate:** il suggerimento porta `synced`, perché eliminare vale anche nel cloud.
 - **Aggancio per le regole future:** programmi installati e compressione sul posto aggiungeranno righe alla tabella e varianti di `Question` e `Action`.
@@ -64,10 +66,10 @@ pub fn regenerable_folders(tree: &Tree) -> Vec<NodeId>   // also useful to exclu
 
 ### Task 1.2: file dell'utente e file di sistema
 
-- [ ] Programmi di installazione e download vecchi, senza sovrapposizioni
-- [ ] File grandi e fermi fuori dai programmi
-- [ ] Backup di telefoni, Cestino
-- [ ] File di sistema grandi e dischi virtuali: solo informazione
+- [x] Programmi di installazione e download vecchi, senza sovrapposizioni
+- [x] File grandi e fermi fuori dai programmi
+- [x] Backup di telefoni, Cestino
+- [x] File di sistema grandi e dischi virtuali: solo informazione
 
 ## Fase 2: sviluppo, zip e consegna
 

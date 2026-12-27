@@ -180,7 +180,8 @@ fn a_temp_folder_with_another_role_is_not_temporary() {
     ] {
         for path in ["Temp", "Temp/deep/place"] {
             scene.place(path, kind);
-            assert_eq!(scene.suggest(), Default::default(), "{kind:?} at {path}");
+            let found = scene.proposed(RuleId::TempFiles);
+            assert!(found.is_empty(), "{kind:?} at {path}");
             scene.places.pop();
         }
     }

@@ -20,7 +20,7 @@ pub struct Facts<'a> {
     pub unreadable: &'a [NodeId],
 }
 
-/// Ages in days.
+/// Ages in days, sizes in allocated bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Thresholds {
     /// Temporary files older than this are safe to delete.
@@ -29,6 +29,16 @@ pub struct Thresholds {
     pub temp_review_days: u32,
     /// Crash dumps and error reports are kept at least this long.
     pub report_days: u32,
+    /// Downloaded installers older than this are worth a look.
+    pub installer_days: u32,
+    /// Other downloads must be still at least this long and this large.
+    pub old_download_days: u32,
+    pub old_download_bytes: u64,
+    /// A large file is this large and still for longer than this.
+    pub large_file_bytes: u64,
+    pub large_file_days: u32,
+    /// Smaller virtual disks are not mentioned.
+    pub virtual_disk_bytes: u64,
 }
 
 impl Default for Thresholds {
@@ -37,6 +47,12 @@ impl Default for Thresholds {
             temp_safe_days: 7,
             temp_review_days: 1,
             report_days: 30,
+            installer_days: 30,
+            old_download_days: 180,
+            old_download_bytes: 50 << 20,
+            large_file_bytes: 1 << 30,
+            large_file_days: 365,
+            virtual_disk_bytes: 1 << 30,
         }
     }
 }
@@ -79,6 +95,8 @@ pub enum Answer {
     InUse(NodeId, bool),
 }
 
+/// The bytes of [`Level::Info`] suggestions are not space that can be freed
+/// here: never add them to the others.
 #[derive(Default, PartialEq, Eq, Debug)]
 pub struct Outcome {
     pub suggestions: Vec<Suggestion>,
@@ -90,6 +108,8 @@ pub struct Suggestion {
     pub rule: RuleId,
     pub level: Level,
     pub action: Action,
+    /// No node is below another one, here or in another suggestion. In the order
+    /// of the tree; [`RuleId::LargeFiles`] has the largest first.
     pub nodes: Vec<NodeId>,
     /// Allocated bytes freed, not counted by an earlier suggestion.
     pub bytes: u64,
@@ -107,6 +127,20 @@ pub enum RuleId {
     GraphicsCache,
     CrashReports,
     AppCache,
+    Installers,
+    OldDownloads,
+    PhoneBackup,
+    RecycleBin,
+    LargeFiles,
+    /// Page and swap files.
+    VirtualMemory,
+    Hibernation,
+    PreviousWindows,
+    /// The component store, `WinSxS`.
+    WindowsComponents,
+    WindowsUpdates,
+    /// The application is in the evidence when the path tells it.
+    VirtualDisk,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -114,11 +148,19 @@ pub enum Level {
     /// Selected in advance.
     Safe,
     Review,
+    /// Explained only: nothing to delete here.
+    Info,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Delete,
+    /// Empty it through the system; the folder stays. It cannot be undone.
+    EmptyRecycleBin,
+    /// The user decides what to do with each node.
+    Choose,
+    /// Say which tool of the system frees this space.
+    Explain,
 }
 
 /// The facts a reason is written from.

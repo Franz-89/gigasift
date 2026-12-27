@@ -6,6 +6,7 @@ use std::ops::Range;
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 
+use crate::pattern::matches;
 use crate::types::{Answer, Facts, PlaceKind};
 
 /// Inherited from the ancestors.
@@ -26,6 +27,13 @@ pub(crate) const PLACE: u16 = 1 << 6;
 pub(crate) const OTHER_ROLE: u16 = 1 << 7;
 /// The node is or holds something known to be open.
 pub(crate) const IN_USE: u16 = 1 << 8;
+/// The node is a Profile place.
+const PROFILE: u16 = 1 << 9;
+/// Inherited: the node is or is below something hidden, a program or the
+/// private folders of a profile, where no file is the user's to sort out.
+pub(crate) const NOT_OWN: u16 = 1 << 10;
+/// The node is or holds a folder not read completely.
+pub(crate) const UNREAD: u16 = 1 << 11;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Mark {
@@ -66,7 +74,7 @@ pub(crate) fn marks(tree: &Tree, facts: &Facts<'_>) -> Vec<Mark> {
         set(&mut marks, id, IGNORED | BARRIER);
     }
     for &id in facts.unreadable {
-        set(&mut marks, id, UNKNOWN_AGE);
+        set(&mut marks, id, UNKNOWN_AGE | UNREAD);
     }
     for &Answer::InUse(id, used) in facts.answers {
         if used {
@@ -104,6 +112,9 @@ fn apply_places(tree: &Tree, facts: &Facts<'_>, marks: &mut [Mark]) {
             mark.bits |= SYNCED;
             continue;
         }
+        if place.kind == PlaceKind::Profile {
+            mark.bits |= PROFILE;
+        }
         if place.kind != PlaceKind::Temp {
             mark.bits |= OTHER_ROLE;
         }
@@ -125,7 +136,10 @@ fn walk_down(tree: &Tree, marks: &mut [Mark]) -> Vec<NodeId> {
         mark.start = order.len() as u32;
         if let Some(parent) = tree.parent(id) {
             let above = marks[parent.0 as usize];
-            mark.bits |= above.bits & (IGNORED | UNPLACED | SYNCED);
+            mark.bits |= above.bits & (IGNORED | UNPLACED | SYNCED | NOT_OWN);
+            if is_set_apart(tree, id, mark.bits, above.bits, marks) {
+                mark.bits |= NOT_OWN;
+            }
             if above.zone == Some(PlaceKind::OtherProfile) || mark.zone.is_none() {
                 mark.zone = above.zone;
             }
@@ -138,6 +152,40 @@ fn walk_down(tree: &Tree, marks: &mut [Mark]) -> Vec<NodeId> {
         stack.extend(tree.children(id));
     }
     order
+}
+
+/// Whether the node, not the root, starts something that is not the user's.
+fn is_set_apart(tree: &Tree, id: NodeId, bits: u16, above: u16, marks: &[Mark]) -> bool {
+    let flags = tree.flags(id);
+    if flags.contains(Flags::HIDDEN) || flags.contains(Flags::SYSTEM) {
+        return true;
+    }
+    if !flags.contains(Flags::DIRECTORY) {
+        return false;
+    }
+    let private = above & PROFILE != 0 && matches(".*|AppData", tree.name(id));
+    // A folder with a role, like Downloads, may hold a lone installer.
+    private || (bits & PLACE == 0 && holds_program(tree, id, marks))
+}
+
+/// Programs lie in the folder itself, or in a folder for binaries up to two
+/// levels below it. Nothing is looked for beyond a place.
+fn holds_program(tree: &Tree, folder: NodeId, marks: &[Mark]) -> bool {
+    let inside = |folder| {
+        tree.children(folder)
+            .filter(|c| !marks[c.0 as usize].has(PLACE))
+    };
+    let binaries = |folder| {
+        matches("bin|binaries|x64|x86|win64|win32", tree.name(folder))
+            && has_executable(tree, folder)
+    };
+    has_executable(tree, folder)
+        || inside(folder).any(|child| binaries(child) || inside(child).any(binaries))
+}
+
+fn has_executable(tree: &Tree, folder: NodeId) -> bool {
+    tree.children(folder)
+        .any(|c| !tree.flags(c).contains(Flags::DIRECTORY) && matches("*.exe|*.dll", tree.name(c)))
 }
 
 /// Sums what each node holds, the deepest first.
@@ -161,7 +209,7 @@ fn walk_up(tree: &Tree, order: &[NodeId], marks: &mut [Mark]) {
         if let Some(parent) = tree.parent(id) {
             let above = &mut marks[parent.0 as usize];
             above.count = above.count.saturating_add(below.count);
-            let up = SYNCED | BARRIER | CLOUD | UNKNOWN_AGE | OTHER_ROLE | IN_USE;
+            let up = SYNCED | BARRIER | CLOUD | UNKNOWN_AGE | OTHER_ROLE | IN_USE | UNREAD;
             above.bits |= below.bits & up;
             above.shared = above.shared.saturating_add(below.shared);
         }

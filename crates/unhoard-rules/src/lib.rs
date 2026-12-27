@@ -3,8 +3,11 @@
 mod claims;
 mod engine;
 mod index;
+mod pattern;
 mod rules;
+mod system;
 mod types;
+mod user;
 
 pub use types::{
     Action, Answer, Evidence, Facts, Level, Outcome, Place, PlaceKind, Question, RuleId,

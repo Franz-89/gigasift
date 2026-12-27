@@ -2,17 +2,18 @@
 //! new entry here; the engine needs no change.
 //!
 //! A path lies below the folders of a place, one component for each level,
-//! matched without ASCII case. A component may list alternatives with `|`; in
-//! each, one `*` stands for any text or one `#` for a number.
+//! matched as [`crate::pattern`] tells.
 
 use unhoard_core::record::Flags;
 use unhoard_core::tree::NodeId;
 
 use crate::engine::{Group, Run};
+use crate::pattern::matches;
 use crate::types::PlaceKind::{
     self, LocalData, Profile, Programs, RoamingData, SharedData, Temp, Windows,
 };
-use crate::types::{Level, RuleId, Thresholds};
+use crate::types::{Action, Level, RuleId, Thresholds};
+use crate::{system, user};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Entry {
@@ -123,6 +124,10 @@ macro_rules! wer {
 }
 
 pub(crate) const TABLE: &[Entry] = &[
+    // What is only explained goes first: it is claimed, so that no rule deletes
+    // it or a folder holding it.
+    Entry::Custom(system::system_files),
+    Entry::Custom(system::virtual_disks),
     Entry::Custom(temporary_files),
     browser(
         "Google Chrome",
@@ -206,14 +211,17 @@ pub(crate) const TABLE: &[Entry] = &[
         LocalData,
         &[r"Mozilla\Firefox\Profiles\*\cache2"],
     ),
-    Entry::Paths(row(
-        RuleId::Thumbnails,
-        LocalData,
-        &[
-            r"Microsoft\Windows\Explorer\thumbcache_*.db",
-            r"Microsoft\Windows\Explorer\iconcache_*.db",
-        ],
-    )),
+    Entry::Paths(Row {
+        only: Only::Files,
+        ..row(
+            RuleId::Thumbnails,
+            LocalData,
+            &[
+                r"Microsoft\Windows\Explorer\thumbcache_*.db",
+                r"Microsoft\Windows\Explorer\iconcache_*.db",
+            ],
+        )
+    }),
     Entry::Paths(row(
         RuleId::GraphicsCache,
         LocalData,
@@ -297,6 +305,12 @@ pub(crate) const TABLE: &[Entry] = &[
         Programs,
         &[r"Steam\steamapps\shadercache"],
     ),
+    Entry::Custom(user::installers),
+    Entry::Custom(user::old_downloads),
+    Entry::Custom(user::phone_backups),
+    Entry::Custom(user::recycle_bin),
+    // Last: it takes whatever no other rule has a better word for.
+    Entry::Custom(user::large_files),
 ];
 
 pub(crate) fn apply(entry: Entry, run: &mut Run<'_>) {
@@ -310,11 +324,8 @@ fn apply_row(row: &Row, run: &mut Run<'_>) {
     if run.may_be_running(row.processes) {
         return;
     }
-    let group = Group {
-        rule: row.rule,
-        level: row.level,
-        app: row.app,
-    };
+    let mut group = Group::new(row.rule, row.level, Action::Delete);
+    group.app = row.app;
     let places = run.places(row.place);
     for path in row.paths {
         for node in matching(run, &places, path) {
@@ -336,7 +347,7 @@ fn apply_row(row: &Row, run: &mut Run<'_>) {
 }
 
 /// The nodes at `path` below any of the folders.
-fn matching(run: &Run<'_>, folders: &[NodeId], path: &str) -> Vec<NodeId> {
+pub(crate) fn matching(run: &Run<'_>, folders: &[NodeId], path: &str) -> Vec<NodeId> {
     let mut found = folders.to_vec();
     for pattern in path.split('\\') {
         found = found
@@ -346,28 +357,6 @@ fn matching(run: &Run<'_>, folders: &[NodeId], path: &str) -> Vec<NodeId> {
             .collect();
     }
     found
-}
-
-fn matches(pattern: &str, name: &[u8]) -> bool {
-    pattern.split('|').any(|one| {
-        if let Some((prefix, suffix)) = one.split_once('*') {
-            middle(name, prefix, suffix).is_some()
-        } else if let Some((prefix, suffix)) = one.split_once('#') {
-            middle(name, prefix, suffix)
-                .is_some_and(|m| !m.is_empty() && m.iter().all(u8::is_ascii_digit))
-        } else {
-            name.eq_ignore_ascii_case(one.as_bytes())
-        }
-    })
-}
-
-/// What lies between the two ends of the name, if it has both.
-fn middle<'a>(name: &'a [u8], prefix: &str, suffix: &str) -> Option<&'a [u8]> {
-    let (start, rest) = name.split_at_checked(prefix.len())?;
-    let (middle, end) = rest.split_at_checked(rest.len().checked_sub(suffix.len())?)?;
-    let ends = start.eq_ignore_ascii_case(prefix.as_bytes())
-        && end.eq_ignore_ascii_case(suffix.as_bytes());
-    ends.then_some(middle)
 }
 
 /// Every element of the temporary folders, graded by how long it has been still.
@@ -396,11 +385,7 @@ fn temporary_files(run: &mut Run<'_>) {
                 continue;
             };
             if run.unused(node) {
-                let group = Group {
-                    rule: RuleId::TempFiles,
-                    level,
-                    app: None,
-                };
+                let group = Group::new(RuleId::TempFiles, level, Action::Delete);
                 run.propose(group, candidate);
             }
         }
