@@ -31,6 +31,10 @@ pub const CRC: i32 = 23;
 
 pub type Hook = Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
 
+/// Bytes that the first reads fail to get, the error they give, and how many of them. Without a
+/// code the disk gives less than it was asked for.
+type BadAtFirst = (Range<u64>, Option<i32>, usize);
+
 /// A volume in memory that refuses what an unbuffered handle would refuse.
 pub struct Disk {
     pub bytes: Vec<u8>,
@@ -41,6 +45,7 @@ pub struct Disk {
     pub query_hook: Box<dyn Fn(&'static str) + Send + Sync>,
     /// Bytes that cannot be read, and the error they give.
     pub bad: Vec<(Range<u64>, i32)>,
+    pub bad_at_first: Mutex<Vec<BadAtFirst>>,
     /// What the first reads of a place find there instead of `bytes`, and how many of them, as
     /// if it changed during the scan.
     pub before: Mutex<Vec<(u64, Vec<u8>, usize)>>,
@@ -58,8 +63,6 @@ pub struct Disk {
     /// Reads of the journal and of single records.
     pub journal_reads: AtomicU64,
     pub record_reads: Mutex<Vec<u64>>,
-    /// The record whose read fails.
-    pub broken_record: Option<u64>,
     /// What reading the journal fails with.
     pub journal_error: Option<u32>,
     /// The journal that takes over once the first question about it has been answered.
@@ -80,6 +83,8 @@ pub struct Disk {
     pub early_records: Mutex<Vec<(u64, Vec<u8>, usize)>>,
     /// Told the number of every record that is asked for.
     pub record_hook: Hook,
+    /// Asked after that for what is in the record at this moment, if not what `bytes` has.
+    pub record_now: Box<dyn Fn(u64) -> Option<Vec<u8>> + Send + Sync>,
     record_len: usize,
     cluster: u64,
     runs: Vec<(u64, u64)>,
@@ -139,6 +144,15 @@ impl BlockSource for Disk {
             self.failed_reads.fetch_add(1, Ordering::Relaxed);
             return Err(io::Error::from_raw_os_error(*code));
         }
+        for (bad, code, times) in self.bad_at_first.lock().unwrap().iter_mut() {
+            if *times > 0 && bad.start < end && offset < bad.end {
+                *times -= 1;
+                return Err(match code {
+                    Some(code) => io::Error::from_raw_os_error(*code),
+                    None => io::ErrorKind::UnexpectedEof.into(),
+                });
+            }
+        }
         let start = offset as usize;
         buf.copy_from_slice(&self.bytes[start..start + buf.len()]);
         for (at, bytes, times) in self.before.lock().unwrap().iter_mut() {
@@ -167,6 +181,10 @@ impl VolumeReader for Disk {
         self.cancels.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+        Box::new(Only(self))
+    }
+
     fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
         let number = |at: usize| u64::from_le_bytes(input[at..at + 8].try_into().unwrap());
         let windows = |code: u32| io::Error::from_raw_os_error(code as i32);
@@ -179,8 +197,11 @@ impl VolumeReader for Disk {
             if let Some(code) = code.map(|bad| bad.1).or(self.all_records_fail) {
                 return Err(io::Error::from_raw_os_error(code));
             }
-            if self.broken_record == Some(asked) {
-                return Err(io::Error::other("unreadable"));
+            if let Some(bytes) = (self.record_now)(asked) {
+                output[..8].copy_from_slice(&asked.to_le_bytes());
+                output[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                output[12..12 + bytes.len()].copy_from_slice(&restored(&bytes));
+                return Ok(12 + bytes.len());
             }
             let mut written = self.file_record(asked, output);
             for (number, bytes, times) in self.early_records.lock().unwrap().iter_mut() {
@@ -272,6 +293,37 @@ fn restored(on_disk: &[u8]) -> Vec<u8> {
     record
 }
 
+/// A volume that a single scan reads, which so has it for itself.
+pub struct Only<'a>(pub &'a dyn VolumeReader);
+
+impl BlockSource for Only<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+}
+
+impl VolumeReader for Only<'_> {
+    fn volume_id(&self) -> u64 {
+        self.0.volume_id()
+    }
+
+    fn journal_position(&self) -> Option<Cursor> {
+        self.0.journal_position()
+    }
+
+    fn cancel_reads(&self) {
+        self.0.cancel_reads();
+    }
+
+    fn for_one_scan(&self) -> Box<dyn VolumeReader + '_> {
+        Box::new(Only(self.0))
+    }
+
+    fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+        self.0.control(code, input, output)
+    }
+}
+
 pub struct TestVolume {
     pub disk: Disk,
     pub geometry: Geometry,
@@ -312,7 +364,6 @@ impl TestVolume {
                 page: usize::MAX,
                 journal_reads: AtomicU64::new(0),
                 record_reads: Mutex::new(Vec::new()),
-                broken_record: None,
                 journal_error: None,
                 replaced_by: None,
                 journal_queries: AtomicU64::new(0),
@@ -324,9 +375,11 @@ impl TestVolume {
                 early_records: Mutex::default(),
                 query_hook: Box::new(|_| ()),
                 bad: Vec::new(),
+                bad_at_first: Mutex::default(),
                 before: Mutex::default(),
                 failed_reads: AtomicUsize::new(0),
                 record_hook: Box::new(|_| Ok(())),
+                record_now: Box::new(|_| None),
                 record_len: record,
                 cluster,
                 runs: runs.to_vec(),
@@ -405,6 +458,14 @@ impl TestVolume {
         self.disk.bad.push((at..at + 512, CRC));
     }
 
+    /// Has the first `times` reads that touch a record fail.
+    pub fn damage_at_first(&mut self, number: u64, code: Option<i32>, times: usize) {
+        let record = u64::from(self.geometry.bytes_per_record);
+        let at = self.offset(number * record);
+        let bad = self.disk.bad_at_first.get_mut().unwrap();
+        bad.push((at..at + 512, code, times));
+    }
+
     /// Where a byte of the table is on the disk.
     pub fn offset(&self, stream: u64) -> u64 {
         let cluster = u64::from(self.geometry.bytes_per_cluster);
@@ -463,6 +524,7 @@ pub fn put_spread_file(volume: &mut TestVolume, base: u64, extensions: [u64; 2])
     let list = [
         list_entry(STANDARD_INFORMATION, 0, own),
         list_entry(FILE_NAME, 0, own),
+        list_entry(FILE_NAME, 0, reference(names, 2)),
         list_entry(FILE_NAME, 0, reference(names, 2)),
         list_entry(DATA, 0, reference(sizes, 4)),
         named_list_entry(DATA, "extra", reference(names, 2)),
