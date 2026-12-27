@@ -9,7 +9,7 @@ mod scratch;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -26,8 +26,11 @@ use report::{Round, Run, tables};
 use scratch::{Scratch, remove_leftovers};
 
 const USAGE: &str = "Usage: cargo xtask bench <drive> [--rounds N]";
-/// Measured rounds, after the first one that is shown apart.
-const ROUNDS: usize = 5;
+/// Measured rounds, after the first one that is shown apart. Even, so that the read and the full
+/// scan each go first in half of them.
+const ROUNDS: usize = 6;
+/// Between two runs, after the flush, for the disk to come to rest.
+const PAUSE: Duration = Duration::from_secs(2);
 const FILES: usize = 10_000;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -66,17 +69,27 @@ fn asked(args: &[OsString]) -> Result<(Volume, usize), String> {
         );
     }
     let volume = volume_of(Path::new(&drive)).map_err(|error| error.to_string())?;
+    match refusal(&drive, &volume) {
+        Some(reason) => Err(reason.to_string()),
+        None => Ok((volume, rounds)),
+    }
+}
+
+/// Why the volume of what was given cannot be measured.
+fn refusal(drive: &OsStr, volume: &Volume) -> Option<&'static str> {
+    let drive = drive.to_string_lossy();
     if !drive
-        .to_string_lossy()
         .trim_end_matches('\\')
         .eq_ignore_ascii_case(volume.root.trim_end_matches('\\'))
     {
-        return Err("give the root of a drive, such as C:".to_string());
+        Some("give the root of a drive, such as C:")
+    } else if volume.kind == DriveKind::Network {
+        Some("network drives are not measured")
+    } else if volume.file_system != "NTFS" {
+        Some("only NTFS volumes have a file table")
+    } else {
+        None
     }
-    if volume.file_system != "NTFS" {
-        return Err("only NTFS volumes have a file table".to_string());
-    }
-    Ok((volume, rounds))
 }
 
 fn parse(args: &[OsString]) -> Option<(OsString, usize)> {
@@ -97,116 +110,67 @@ fn measure(volume: &Volume, rounds: usize) -> Result<String, String> {
         return Err("cannot watch for Ctrl+C".to_string());
     }
 
-    let temporary = std::env::temp_dir();
+    // Everything the run makes is on the measured drive, at its root: what is made there is in
+    // its journal, and only administrators can change it.
     let root = PathBuf::from(&volume.root);
-    let left = remove_leftovers(&temporary) + remove_leftovers(&root);
-    if left > 0 {
-        eprintln!("removed {left} folders left by earlier runs");
+    let found = remove_leftovers(&root);
+    if found.removed > 0 {
+        eprintln!("removed {} folders left by earlier runs", found.removed);
     }
-
-    let drive = volume.root.trim_end_matches('\\');
-    let found = volume_of(&real_path(&temporary)).ok();
-    let places = places(found.as_ref(), volume);
-    match places {
-        Places::Temporary => {}
-        Places::Apart => eprintln!(
-            "the temporary folder is on another drive: the files are made at the root of {drive}"
-        ),
-        Places::Measured => eprintln!(
-            "the temporary folder cannot keep the saved scans private: they and the files are \
-             made at the root of {drive}"
-        ),
+    for (dir, reason) in found.left {
+        eprintln!("left {} alone: {reason}", dir.display());
     }
-    let create = |parent: &Path| {
-        Scratch::create(parent).map_err(|error| {
-            let at = parent.display();
-            format!("cannot make the folder of the benchmark in {at}: {error}")
-        })
-    };
-    let mut scratch = create(match places {
-        Places::Measured => &root,
-        Places::Temporary | Places::Apart => &temporary,
-    })?;
-    let mut elsewhere = match places {
-        Places::Apart => Some(create(&root)?),
-        Places::Temporary | Places::Measured => None,
-    };
+    let mut scratch = Scratch::create(&root)
+        .map_err(|error| format!("cannot make the folder of the benchmark: {error}"))?;
 
-    let measured = measure_rounds(
-        &unhoard,
-        volume,
-        rounds,
-        &scratch.store(),
-        elsewhere.as_mut().unwrap_or(&mut scratch),
-    );
-    let removed = elsewhere
-        .as_mut()
-        .map_or(Ok(()), Scratch::remove)
-        .and(scratch.remove());
-    if let Err(error) = removed {
+    let measured = measure_rounds(&unhoard, volume, rounds, &mut scratch);
+    let removed = scratch.remove().map_err(|error| {
         let dir = scratch.dir().display();
-        return Err(format!(
-            "could not remove everything, look for {dir}: {error}"
-        ));
-    }
+        format!("could not remove everything, look for {dir}: {error}")
+    });
+    let measured = match (measured, removed) {
+        (Ok(measured), Ok(())) => measured,
+        (Err(one), Err(other)) => return Err(format!("{one}\n{other}")),
+        (Err(complaint), Ok(())) | (Ok(_), Err(complaint)) => return Err(complaint),
+    };
 
     let mut out = machine::describe(volume);
     let _ = write!(out, "\nRounds: 1 first, then {rounds} measured.\n\n");
-    out.push_str(&tables(&measured?));
+    out.push_str(&tables(&measured));
     Ok(out)
 }
 
-/// Where a run makes its folders.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Places {
-    /// Everything in the temporary folder.
-    Temporary,
-    /// The saved scans in the temporary folder, the files on the measured volume.
-    Apart,
-    /// Everything on the measured volume.
-    Measured,
+/// Writes out what is waiting to reach the disk, such as a saved scan, and lets it rest, so
+/// that one run does not slow the next one down.
+fn settle(volume: &Volume) -> Result<(), String> {
+    // Flushing takes the right to write; nothing is written through this handle.
+    let device = format!(r"\\.\{}", volume.root.trim_end_matches('\\'));
+    OpenOptions::new()
+        .write(true)
+        .open(device)
+        .and_then(|device| device.sync_all())
+        .map_err(|error| format!("cannot flush the drive: {error}"))?;
+    thread::sleep(PAUSE);
+    Ok(())
 }
 
-/// `temporary` is the volume of the temporary folder, if it could be found out.
-fn places(temporary: Option<&Volume>, measured: &Volume) -> Places {
-    // The saved scans hold the name of every file: without access lists, or on a server,
-    // others could read them.
-    let private = temporary.filter(|found| {
-        matches!(found.file_system.as_str(), "NTFS" | "ReFS") && found.kind != DriveKind::Network
-    });
-    match private {
-        Some(found) if same_root(found, measured) => Places::Temporary,
-        Some(_) => Places::Apart,
-        None => Places::Measured,
-    }
-}
-
-fn same_root(one: &Volume, other: &Volume) -> bool {
-    one.root.eq_ignore_ascii_case(&other.root)
-}
-
-/// Where `path` really leads, past junctions and links.
-fn real_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// The read goes first in every second round, and the full scan in the others.
+fn read_goes_first(round: usize) -> bool {
+    round.is_multiple_of(2)
 }
 
 fn measure_rounds(
     unhoard: &Path,
     volume: &Volume,
     rounds: usize,
-    store: &Path,
     scratch: &mut Scratch,
 ) -> Result<Vec<Round>, String> {
     let failed = |error: io::Error| format!("cannot work on the files of the benchmark: {error}");
-    let files = scratch.make_dir("files").map_err(failed)?;
-    // Only changes on the measured volume are in its journal.
-    if !volume_of(&real_path(&files)).is_ok_and(|found| same_root(&found, volume)) {
-        let root = &volume.root;
-        return Err(format!("the files of the benchmark would not be on {root}"));
-    }
+    let store = scratch.store();
     let drive = volume.root.trim_end_matches('\\');
 
     let read = || -> Result<(f64, u64, u64), String> {
+        settle(volume)?;
         let (json, _) = run_unhoard(unhoard, &["bench-read".as_ref(), drive.as_ref()])?;
         Ok((
             number(&json, "/read_seconds")?,
@@ -219,6 +183,7 @@ fn measure_rounds(
             .map(OsStr::new)
             .to_vec();
         args.push(store.as_ref());
+        settle(volume)?;
         if kind == Kind::Full {
             args.push("--full".as_ref());
         }
@@ -229,20 +194,20 @@ fn measure_rounds(
     let mut measured = Vec::new();
     for round in 0..=rounds {
         eprintln!("round {} of {}", round + 1, rounds + 1);
-        // The read and the full scan take turns at going first.
-        let (read_figures, full) = if round % 2 == 0 {
+        let (read_figures, full) = if read_goes_first(round) {
             let read_figures = read()?;
             (read_figures, scan(Kind::Full)?)
         } else {
             let full = scan(Kind::Full)?;
             (read()?, full)
         };
-        let saved_bytes = saved_bytes(store).map_err(failed)?;
+        let saved_bytes = saved_bytes(&store).map_err(failed)?;
         let unchanged = scan(Kind::Reopen)?;
         for index in 0..FILES {
             check_interrupted()?;
-            let file = files.join(format!("{index:05}"));
-            scratch.make_file(&file, b"unhoard").map_err(failed)?;
+            scratch
+                .make_file(&format!("{index:05}"), b"unhoard")
+                .map_err(failed)?;
         }
         scratch.delete_files().map_err(failed)?;
         let changed = scan(Kind::Reopen)?;
@@ -309,7 +274,7 @@ fn parse_run(json: &Value, kind: Kind, process_seconds: f64) -> Result<Run, Stri
         peak_memory: whole(json, "/peak_memory")?,
         entries: whole(json, "/entries")?,
         tree_bytes: whole(json, "/tree_bytes")?,
-        unattributed: whole(json, "/unattributed")? as f64 / used.max(1) as f64,
+        unattributed: number(json, "/unattributed")? / used.max(1) as f64,
     })
 }
 
@@ -448,9 +413,10 @@ mod tests {
         assert_eq!((run.load_seconds, run.refresh_seconds), (None, None));
     }
 
-    fn volume(root: &str, file_system: &str, kind: DriveKind) -> Volume {
-        Volume {
-            root: root.to_string(),
+    #[test]
+    fn only_a_whole_local_ntfs_drive_is_measured() {
+        let volume = |file_system: &str, kind| Volume {
+            root: "D:\\".to_string(),
             label: String::new(),
             file_system: file_system.to_string(),
             volume_id: 1,
@@ -458,47 +424,35 @@ mod tests {
             free: 0,
             kind,
             rotational: None,
+        };
+        let ntfs = volume("NTFS", DriveKind::Fixed);
+        for drive in ["D:", "d:\\"] {
+            assert_eq!(refusal(OsStr::new(drive), &ntfs), None, "{drive}");
         }
-    }
-
-    #[test]
-    fn the_files_go_on_the_measured_volume_and_the_scans_where_they_can_be_private() {
-        let measured = volume("C:\\", "NTFS", DriveKind::Fixed);
-        for (temporary, expected) in [
-            (Some(("c:\\", "NTFS", DriveKind::Fixed)), Places::Temporary),
-            (Some(("D:\\", "NTFS", DriveKind::Fixed)), Places::Apart),
-            (Some(("D:\\", "ReFS", DriveKind::Removable)), Places::Apart),
-            // No access lists, or not to be had from this computer.
-            (Some(("G:\\", "FAT32", DriveKind::Fixed)), Places::Measured),
-            (
-                Some(("E:\\", "exFAT", DriveKind::Removable)),
-                Places::Measured,
-            ),
-            (Some(("Z:\\", "NTFS", DriveKind::Network)), Places::Measured),
-            (None, Places::Measured),
+        for (drive, volume) in [
+            ("D:\\folder", &ntfs),
+            ("D:", &volume("FAT32", DriveKind::Fixed)),
+            ("D:", &volume("NTFS", DriveKind::Network)),
         ] {
-            let found = temporary.map(|(root, system, kind)| volume(root, system, kind));
-            assert_eq!(places(found.as_ref(), &measured), expected, "{temporary:?}");
+            assert!(refusal(OsStr::new(drive), volume).is_some(), "{drive}");
         }
     }
 
     #[test]
-    fn a_junction_is_on_the_volume_it_leads_to() {
-        let folder = tempfile::TempDir::new().unwrap();
-        let target = folder.path().join("target");
-        fs::create_dir(&target).unwrap();
-        let link = folder.path().join("link");
-        let made = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .args([&link, &target])
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+    fn the_read_and_the_scan_go_first_equally_often() {
+        let first = (1..=ROUNDS).filter(|&round| read_goes_first(round)).count();
 
-        assert_eq!(real_path(&link), fs::canonicalize(&target).unwrap());
-        // One that is not there is taken as written.
-        let missing = folder.path().join("missing");
-        assert_eq!(real_path(&missing), missing);
+        assert_eq!(2 * first, ROUNDS);
+    }
+
+    #[test]
+    fn an_excess_over_the_volume_is_read_with_its_sign() {
+        let mut over = result(Value::Null);
+        over["unattributed"] = json!(-500);
+
+        let run = parse_run(&over, Kind::Reopen, 3.0).unwrap();
+
+        assert_eq!(run.unattributed, -0.5);
     }
 
     #[test]
@@ -508,7 +462,7 @@ mod tests {
             parse(&args).map(|(drive, rounds)| (drive.into_string().unwrap(), rounds))
         };
 
-        assert_eq!(parsed(&["C:"]), Some(("C:".to_string(), 5)));
+        assert_eq!(parsed(&["C:"]), Some(("C:".to_string(), 6)));
         assert_eq!(
             parsed(&["D:", "--rounds", "2"]),
             Some(("D:".to_string(), 2))

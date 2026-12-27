@@ -269,6 +269,18 @@ fn a_scan_states_the_entries_and_the_memory_of_the_tree() {
 }
 
 #[test]
+fn a_folder_with_other_things_is_not_taken_for_the_saved_scans() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::write(folder.path().join("letter.txt"), b"mine").unwrap();
+    let path = folder.path().to_str().unwrap();
+
+    let output = unhoard(&["scan", path, "--json", "--bench-store", path]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn reading_the_file_table_is_left_out_of_the_help_and_needs_a_drive() {
     let help = unhoard(&["--help"]);
     assert!(!String::from_utf8(help.stdout).unwrap().contains("bench"));

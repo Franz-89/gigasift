@@ -202,7 +202,8 @@ pub fn tables(rounds: &[Round]) -> String {
             "Unattributed share",
             "1%",
             format!("{unattributed:.2}%"),
-            unattributed <= 1.0,
+            // Below zero the tree counts more than there is.
+            (0.0..=1.0).contains(&unattributed),
         ),
     ];
     out.push_str("\n| Goal | Limit | Median | Met |\n|---|---|---|---|\n");
@@ -306,6 +307,21 @@ mod tests {
             "| Reopen after 10,000 files (s) | at most 1 | 1.25 | no |",
             "| Tree bytes per entry | at most 120 | 100.0 | yes |",
             "| Unattributed share | at most 1% | 0.50% | yes |",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_tree_that_counts_more_than_the_volume_uses_misses_the_goal() {
+        let mut round = round(1.0);
+        round.full.unattributed = -0.5;
+
+        let text = tables(&[round.clone(), round]);
+
+        for line in [
+            "| Unattributed share of the volume | -50.00% |",
+            "| Unattributed share | at most 1% | -50.00% | no |",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }

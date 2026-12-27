@@ -59,8 +59,11 @@ struct ScanArgs {
     bench_store: Option<PathBuf>,
 }
 
+#[derive(Debug)]
 enum Failure {
     Output(io::Error),
+    /// Only where the save is part of what was asked.
+    Save(String),
     Scan(PathBuf, ScanError),
     /// What the command was asked cannot be done here.
     Usage(&'static str),
@@ -89,6 +92,11 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         }
         Err(Failure::Output(error)) => {
             let _ = writeln!(io::stderr(), "unhoard: cannot write the output: {error}");
+            ExitCode::FAILURE
+        }
+        Err(Failure::Save(complaint)) => {
+            let complaint = printable(&complaint);
+            let _ = writeln!(io::stderr(), "unhoard: the scan was not saved: {complaint}");
             ExitCode::FAILURE
         }
         Err(Failure::Usage(complaint)) => {
@@ -263,6 +271,12 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
     }
 
     let store = match &args.bench_store {
+        // A save closes the access list of its folder: not one that is in other use.
+        Some(dir) if !holds_only_saved_scans(dir) => {
+            return Err(Failure::Usage(
+                "--bench-store needs a folder that is new, empty or holds only saved scans",
+            ));
+        }
         Some(dir) => Some(Store { dir: dir.clone() }),
         None => Store::for_user(),
     };
@@ -300,10 +314,11 @@ fn show_and_save(
     store: Option<&Store>,
     out: &mut impl Write,
     warnings: &mut impl Write,
-) -> io::Result<()> {
-    let save_first = report.args.bench_store.is_some();
-    if save_first {
-        save(report, store, warnings);
+) -> Result<(), Failure> {
+    let bench = report.args.bench_store.is_some();
+    // A benchmark measures the save: one that fails leaves nothing to report.
+    if bench && let Some(complaint) = save(report, store) {
+        return Err(Failure::Save(complaint));
     }
     let shown = if report.args.json {
         write_report_json(report, out)
@@ -312,17 +327,23 @@ fn show_and_save(
     }
     .and_then(|()| out.flush());
     // Also for a reader that has stopped listening: the next scan gains all the same.
-    if !save_first {
-        save(report, store, warnings);
+    if !bench && let Some(complaint) = save(report, store) {
+        let complaint = printable(&complaint);
+        // The result is out; a warning that cannot be written changes nothing.
+        let _ = writeln!(
+            warnings,
+            "unhoard: warning: the scan was not saved: {complaint}"
+        );
     }
-    shown
+    Ok(shown?)
 }
 
-fn save(report: &mut Report<'_>, store: Option<&Store>, warnings: &mut impl Write) {
+/// Saves the scan if that is wanted and due; why it could not be, if it could not.
+fn save(report: &mut Report<'_>, store: Option<&Store>) -> Option<String> {
     if report.args.no_save {
-        return;
+        return None;
     }
-    let complaint = match store {
+    match store {
         Some(store) => {
             report.opened.save(store);
             report.opened.save_error.as_ref().map(ToString::to_string)
@@ -331,15 +352,26 @@ fn save(report: &mut Report<'_>, store: Option<&Store>, warnings: &mut impl Writ
             .opened
             .save_due
             .then(|| "LOCALAPPDATA does not name a folder".to_string()),
-    };
-    if let Some(complaint) = complaint {
-        let complaint = printable(&complaint);
-        // A warning that cannot be written changes nothing.
-        let _ = writeln!(
-            warnings,
-            "unhoard: warning: the scan was not saved: {complaint}"
-        );
     }
+}
+
+/// Whether the folder is not there, empty, or holds nothing but saved scans.
+fn holds_only_saved_scans(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                let name = entry.file_name();
+                entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && is_saved_scan(&name.to_string_lossy())
+            })
+        }),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// A saved scan, or one that was being written.
+fn is_saved_scan(name: &str) -> bool {
+    name.ends_with(".unhd") || (name.contains(".unhd.") && name.ends_with(".tmp"))
 }
 
 /// Whether `path` is the folder `root`, a root as the list of volumes spells it.
@@ -413,7 +445,10 @@ fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         "logical": totals.logical,
         "allocated": totals.allocated,
         "volume_used": report.volume_used,
-        "unattributed": report.volume_used.map(|used| used.saturating_sub(totals.allocated)),
+        // Signed: a tree that counts more than the volume uses must show.
+        "unattributed": report
+            .volume_used
+            .map(|used| (used as i64).saturating_sub(totals.allocated as i64)),
         "unreadable": report.opened.outcome.unreadable,
         "entries": tree.len(),
         "tree_bytes": tree.heap_bytes(),
@@ -743,6 +778,83 @@ mod tests {
         assert_eq!(out.saved_at_flush, Some(true));
         let written: Value = serde_json::from_slice(&out.text).unwrap();
         assert!(written["stage_seconds"]["save"].as_f64().unwrap() >= 0.0);
+    }
+
+    fn bench_args(store: &Path) -> ScanArgs {
+        ScanArgs {
+            target: PathBuf::from("T:"),
+            json: true,
+            top: 0,
+            full: false,
+            no_save: false,
+            bench_store: Some(store.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn a_benchmark_is_told_of_a_failed_save_and_gets_no_result() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let store = Store {
+            dir: folder.path().join("missing").join("Unhoard").join("scans"),
+        };
+        for store in [Some(&store), None] {
+            let args = bench_args(folder.path());
+            let mut report = Report {
+                opened: opened(None),
+                args: &args,
+                volume_used: None,
+                scan_seconds: 0.75,
+                started: Instant::now(),
+            };
+            let (mut out, mut warnings) = (Vec::new(), Vec::new());
+
+            let result = show_and_save(&mut report, store, &mut out, &mut warnings);
+
+            assert!(matches!(result, Err(Failure::Save(_))), "{result:?}");
+            assert!(out.is_empty() && warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn unattributed_space_keeps_its_sign() {
+        for (used, unattributed) in [(10_000, 5_904), (1_000, -3_096)] {
+            let args = bench_args(Path::new("unused"));
+            // The one file of the tree takes 4096 bytes.
+            let report = Report {
+                opened: opened(None),
+                args: &args,
+                volume_used: Some(used),
+                scan_seconds: 0.75,
+                started: Instant::now(),
+            };
+            let mut out = Vec::new();
+
+            write_report_json(&report, &mut out).unwrap();
+
+            let written: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(written["unattributed"], unattributed);
+        }
+    }
+
+    #[test]
+    fn a_benchmark_store_is_a_folder_of_saved_scans_or_nothing() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let dir = folder.path().join("scans");
+        assert!(holds_only_saved_scans(&dir), "one that is not there");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(holds_only_saved_scans(&dir), "an empty one");
+        std::fs::write(dir.join("0000000000000001.unhd"), b"x").unwrap();
+        assert!(holds_only_saved_scans(&dir), "a saved scan");
+
+        std::fs::write(dir.join("letter.txt"), b"x").unwrap();
+        assert!(!holds_only_saved_scans(&dir), "something else");
+        std::fs::remove_file(dir.join("letter.txt")).unwrap();
+        std::fs::create_dir(dir.join("0000000000000002.unhd")).unwrap();
+        assert!(!holds_only_saved_scans(&dir), "a folder of that name");
+        assert!(
+            !holds_only_saved_scans(&dir.join("0000000000000001.unhd")),
+            "a file"
+        );
     }
 
     #[test]
