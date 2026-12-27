@@ -235,7 +235,8 @@ impl Collector {
         self.lost.sort_unstable();
 
         let mut pieces = mem::take(&mut self.pieces);
-        pieces.sort_unstable_by_key(|piece| (piece.base_id, piece.file_id));
+        let number = |id: u64| id & RECORD_NUMBER_MASK;
+        pieces.sort_unstable_by_key(|p| (number(p.base_id), p.base_id, number(p.file_id)));
         let mut strays = Strays::default();
         let doubtful = self.put_together(&again, &pieces, &mut strays)?;
         self.settle_doubtful(&mut again, &pieces, doubtful, &mut strays)?;
@@ -829,8 +830,9 @@ mod tests {
             (81, extension(80, DATA, 6)),
             (82, extension(80, BITMAP, 1)),
             (83, extension(80, DATA, 9)),
-            // Both claim the data of a file that is not there.
-            (90, extension(95, DATA, 10)),
+            // Both claim the data of a file that is not there. The lower number counts, however
+            // often its record has been used.
+            (90, extension(95, DATA, 10).sequence(2)),
             (91, extension(95, DATA, 11)),
             // The base could not be read at first.
             (110, base("late", 110, &[data(111)])),
@@ -986,6 +988,33 @@ mod tests {
         assert_eq!(clusters, BTreeMap::from(expected));
         // The seven strays and the broken file. What was read in the end is not among them.
         assert_eq!(unreadable, 8);
+    }
+
+    #[test]
+    fn a_root_that_could_not_be_read_at_first_is_not_in_the_tree_yet() {
+        let mut disk = Disk(vec![0; (128 * CLUSTER) as usize]);
+        let entries = [
+            (STANDARD_INFORMATION, root()),
+            (FILE_NAME, root()),
+            (INDEX_ALLOCATION, reference(30, 1)),
+        ];
+        let base = with_list(".", &entries).sequence(5).directory();
+        disk.record(5).copy_from_slice(&base.build());
+        let index = NonResident::plain(3, 3 * CLUSTER);
+        let extension = RecordBuilder::new()
+            .base(root())
+            .non_resident(INDEX_ALLOCATION, "", index);
+        disk.record(30).copy_from_slice(&extension.build());
+
+        let (entries, unreadable) = collect(&disk, &[5], &[5, 30], 1000);
+        assert_eq!((entries.len(), entries["T:"].2), (1, 3 * CLUSTER));
+        assert_eq!(unreadable, 0);
+
+        // Without another look at the root, its extension is all there is.
+        let (entries, unreadable) = collect(&disk, &[5], &[5, 30], 0);
+        assert_eq!(entries["T:"].2, 0);
+        assert_eq!(entries["T:/<orphans>/<record 30>"].2, 3 * CLUSTER);
+        assert_eq!(unreadable, 2);
     }
 
     #[test]

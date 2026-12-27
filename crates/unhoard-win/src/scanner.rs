@@ -173,7 +173,7 @@ impl NtfsScanner {
         let cursor = cancellable(source, progress, || Ok(source.journal_position()))?;
         let (tree, unreadable) =
             read_index(source, geometry, self.root.as_bytes(), self.pace, progress)?;
-        let outcome = ScanOutcome {
+        Ok(ScanOutcome {
             tree,
             meta: SnapshotMeta {
                 volume_id: source.volume_id(),
@@ -182,18 +182,18 @@ impl NtfsScanner {
             },
             method: Method::FileIndex,
             unreadable,
-        };
-        // The last moment: whoever has cancelled does not expect a result.
-        if progress.is_cancelled() {
-            return Err(ScanError::Cancelled);
-        }
-        Ok(outcome)
+        })
     }
 }
 
 impl Scanner for NtfsScanner {
     fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
-        match (self.scan_index(progress), &self.fallback) {
+        let result = self.scan_index(progress);
+        // Whoever has cancelled expects neither a result nor another cause.
+        if progress.is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
+        match (result, &self.fallback) {
             (
                 Err(reason @ (ScanError::Unsupported(_) | ScanError::AccessDenied)),
                 Some(folders),

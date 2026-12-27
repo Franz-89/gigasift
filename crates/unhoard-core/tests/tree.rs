@@ -186,7 +186,8 @@ fn the_builder_knows_what_it_has() {
         1,
         Flags::default(),
     );
-    // The root is there from the start, and what has no name is not.
+    assert_eq!(builder.file_ids().collect::<Vec<_>>(), [11, 11]);
+    // The root is there from the start, but its record is not. What has no name never is.
     add(&mut builder, ROOT, &[], 1, Flags::DIRECTORY);
     add(&mut builder, 12, &[], 1, Flags::default());
     add(&mut builder, 10, &[link(b"c")], 1, Flags::default());
