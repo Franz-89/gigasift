@@ -44,6 +44,7 @@ pub(crate) fn scanned(tree: &Tree, node: NodeId, linked: &mut LinkedSizes) -> St
         kind,
         logical,
         modified: own.modified,
+        cloud: flags.contains(Flags::CLOUD),
     }
 }
 
@@ -68,8 +69,47 @@ pub(crate) fn difference(
     {
         return Some(Difference::Replaced);
     }
+    // What was on this disk and is not any more was changed by someone.
+    let sent_away = found.cloud && !scanned.cloud;
     let written = scanned.logical != found.logical || scanned.modified != found.modified;
-    (scanned.kind == Kind::File && written).then_some(Difference::Changed)
+    // With neither a date nor an id, another file of this size would pass.
+    let nameless = scanned.modified == i64::MIN && !lasting_id(scanned.file_id);
+    let file_changed = scanned.kind == Kind::File && (written || nameless);
+    (sent_away || file_changed).then_some(Difference::Changed)
+}
+
+/// Finds entries that share their name with another in the same folder, as a
+/// damaged or altered saved scan can have: a protected node could then have a
+/// double that is not protected. Each folder is gone through once.
+#[derive(Default)]
+pub(crate) struct Doubles {
+    checked: HashSet<NodeId>,
+    doubled: HashSet<NodeId>,
+}
+
+impl Doubles {
+    /// Whether the node or any folder around it has a double.
+    pub(crate) fn on_path(&mut self, tree: &Tree, node: NodeId) -> bool {
+        let mut at = node;
+        while let Some(parent) = tree.parent(at) {
+            if self.checked.insert(parent) {
+                let mut named = HashMap::new();
+                // The synthetic node is no entry of the disk, and a real one can
+                // have its name.
+                let children = tree.children(parent);
+                for child in children.filter(|&child| Some(child) != tree.orphans()) {
+                    if let Some(first) = named.insert(tree.name(child), child) {
+                        self.doubled.extend([first, child]);
+                    }
+                }
+            }
+            if self.doubled.contains(&at) {
+                return true;
+            }
+            at = parent;
+        }
+        false
+    }
 }
 
 /// Everything the tree has below one folder, each known by a hash of its path.
@@ -136,6 +176,7 @@ impl<'a> Walk<'a> {
                 logical: top.logical,
                 entries: 1,
                 longest: 0,
+                cloud: top.cloud,
             },
         }
     }
@@ -167,6 +208,7 @@ impl<'a> Walk<'a> {
         }
         self.size.logical = self.size.logical.saturating_add(entry.state.logical);
         self.size.entries += 1;
+        self.size.cloud |= entry.state.cloud;
         self.size.longest = self.size.longest.max(length);
         Ok(())
     }

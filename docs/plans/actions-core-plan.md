@@ -8,7 +8,7 @@
 
 - Solo metodi pubblici di `Tree`. Nessuna ricorsione sulla profondità, nessun panic su dati del disco o del registro, nessun errore perso.
 - Nessuna chiamata di sistema, tranne il file del registro. Nessun codice per Windows.
-- Costo lineare (con un logaritmo dove si cerca un file per identificativo) nei nodi scelti e nel loro contenuto, anche con dati costruiti apposta: cartelle profonde un milione di livelli, un file con un milione di nomi.
+- Costo lineare (con un logaritmo dove si cerca un file per identificativo) nei nodi scelti e nel loro contenuto, anche con dati costruiti apposta: cartelle profonde un milione di livelli, un file con un milione di nomi. Unica eccezione: nell'esecuzione ogni elemento costa anche la lunghezza del suo percorso, che i sistemi limitano.
 - I motivi sono dati (`enum`), mai testo da mostrare.
 - In dubbio si rifiuta o si salta: mai si elimina.
 - Un ramo e una PR per passo verso `initial-development`; revisione di un agente diverso da chi ha scritto; merge solo con la CI verde.
@@ -113,10 +113,10 @@ pub trait Platform {
     fn bin_accepts(&self, held: &Self::Held, size: &Size) -> Result<(), NoBin>;
     fn recycle(&self, held: Self::Held) -> Result<Option<Self::Receipt>, RecycleError>;
 }
-pub struct State { pub file_id: u64, pub kind: Kind, pub logical: u64, pub modified: i64 }
+pub struct State { pub file_id: u64, pub kind: Kind, pub logical: u64, pub modified: i64, pub cloud: bool }
 pub enum Kind { File, Directory, Link }
 pub struct Entry<'a> { pub folder: u64, pub name: &'a [u8], pub state: State }  // folder: 0 is the item, n the n-th entry of this walk
-pub struct Size { pub logical: u64, pub entries: u64, pub longest: u64 }        // longest: relative path in bytes, never less than in UTF-16 units
+pub struct Size { pub logical: u64, pub entries: u64, pub longest: u64, pub cloud: bool }       // longest: relative path in bytes, never less than in UTF-16 units
 pub enum NoBin { Disabled, TooLarge, Full, PathTooLong, Unsupported, Unknown }
 pub enum Failure { Missing, InUse, Denied, Other(String) }
 pub enum RecycleError { NoBin(NoBin), Failed(Failure) }
@@ -139,6 +139,15 @@ pub fn run<P: Platform>(plan: &Plan<'_>, platform: &P, before: &mut Before<'_>, 
 - L'annullamento vale tra un elemento e l'altro e durante il controllo del contenuto, mai durante un'azione.
 - Registro: se l'intenzione non si scrive l'elemento non si tocca e l'operazione si ferma; se non si scrive l'esito l'operazione si ferma dopo quell'elemento e lo dice.
 - L'esito tiene separati spazio nel Cestino e byte scritti negli archivi, e contiene le `Change` per l'albero e i nodi da rileggere, quando non si sa che cosa è rimasto.
+- Chiamate sullo stesso `Held`: `open`, `state`, per le cartelle un `contents` completo, `bin_accepts`, `recycle`; il `Held` può essere lasciato in qualsiasi punto.
+- `open` vuole ogni componente sotto la radice uguale al nome sul disco, maiuscole comprese, e la radice deve essere ancora quella scansionata. `state` legge dall'elemento aperto; `contents` può usare gli elenchi delle cartelle, che per file con più nomi o aperti in scrittura possono essere in ritardo.
+- Se il sistema agisce solo per percorso, `recycle` blocca le rinomine, controlla cosa è arrivato nel Cestino e, se non è quello, lo rimette a posto. Un suo errore può lasciare lo stato ignoto. Lo spazio del Cestino si giudica con un margine.
+- Ciò che è solo nel cloud: se era sul disco alla scansione è un cambiamento; per il Cestino serve `NoBin`, a meno che finisca di sicuro nel Cestino locale (`Size::cloud` lo segnala).
+- Un file senza identificativo del disco e senza data nota conta come cambiato.
+- Due voci con lo stesso nome nell'albero, all'elemento o a una cartella che lo contiene: `Ambiguous`, perché un nodo protetto potrebbe avere un doppione.
+- L'annullamento si ricontrolla dopo `before` e subito prima di `recycle`; non sostituisce un arresto per il registro.
+- Ogni elemento raggiunto va nel registro, anche `NotCleared`.
+- `rescan` contiene percorsi (`Tree::apply` non conserva i nodi): si rilegge ciò che c'è lì, o la cartella se non c'è nulla, e la cartella di uno zip con `written` diverso da zero. `in_bin` è una stima dalla scansione.
 
 - [ ] Disco simulato condiviso dai test, con Cestino, elementi scambiati, errori e chiamate annotate
 - [ ] `run`: elemento cambiato, sostituito, sparito, diventato collegamento; contenuto nuovo, cambiato, sparito; identificativi inventati; file in uso; Cestino disattivato, elemento troppo grande, Cestino pieno, percorso troppo lungo; `before` che fallisce; zip con elementi da togliere prima; annullamento ed errore a metà; registro non scrivibile all'inizio e a metà

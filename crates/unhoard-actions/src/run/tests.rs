@@ -50,6 +50,12 @@ impl Ledger for Memory {
     }
 }
 
+/// A path as the outcome gives it.
+fn path(path: &str) -> Vec<Vec<u8>> {
+    let names = std::iter::once("root").chain(path.split('/'));
+    names.map(|name| name.as_bytes().to_vec()).collect()
+}
+
 const BIN: Choice = Choice::Recycle;
 const ZIP: Choice = Choice::Zip { archive: 1 };
 
@@ -299,7 +305,7 @@ fn a_file_written_to_since_the_scan_stays() {
         let outcome = go(&sim, &tree, &[("keep", BIN)]);
 
         assert!(matches!(skip(&outcome.results[0]), Skip::Changed));
-        assert_eq!(outcome.rescan, [node(&tree, "keep")]);
+        assert_eq!(outcome.rescan, [path("keep")]);
         assert!(binned(&sim).is_empty() && outcome.changes.is_empty());
     }
 }
@@ -360,7 +366,7 @@ fn an_item_gone_is_missing_and_to_be_read_again() {
         let outcome = go(&sim, &tree, &[("work/note", BIN)]);
 
         assert!(matches!(skip(&outcome.results[0]), Skip::Missing));
-        assert_eq!(outcome.rescan, [node(&tree, "work/note")]);
+        assert_eq!(outcome.rescan, [path("work/note")]);
     }
 }
 
@@ -379,7 +385,7 @@ fn a_folder_holding_something_new_stays() {
         let outcome = go(&sim, &tree, &[("work/old", BIN)]);
 
         assert!(matches!(skip(&outcome.results[0]), Skip::Unexpected));
-        assert_eq!(outcome.rescan, [node(&tree, "work/old")]);
+        assert_eq!(outcome.rescan, [path("work/old")]);
         assert!(binned(&sim).is_empty());
     }
 }
@@ -480,7 +486,7 @@ fn a_file_in_use_is_reported_and_the_others_go() {
         outcome.results[0].status,
         Status::Failed(Failure::InUse)
     ));
-    assert_eq!(outcome.rescan, [node(&tree, "work/old")]);
+    assert_eq!(outcome.rescan, [path("work/old")]);
     assert_eq!(binned(&sim), ["keep"]);
 }
 
@@ -498,7 +504,7 @@ fn a_failing_call_stops_one_item_only() {
             (Status::Failed(Failure::Denied), Op::Open | Op::State | Op::Recycle) => {}
             other => panic!("{other:?}"),
         }
-        assert_eq!(outcome.rescan, [node(&tree, "work/old")]);
+        assert_eq!(outcome.rescan, [path("work/old")]);
         assert_eq!(binned(&sim), ["keep"]);
     }
 }
@@ -719,7 +725,11 @@ fn a_zip_waits_for_what_is_taken_out_of_it_to_be_gone() {
 
     assert!(matches!(skip(&outcome.results[1]), Skip::NotCleared));
     assert_eq!(made, 0);
-    assert_eq!(ledger.intents.len(), 1);
+    assert_eq!(ledger.intents.len(), 2);
+    assert!(matches!(
+        ledger.endings[1],
+        (1, Ending::Skipped(Skip::NotCleared))
+    ));
     assert!(binned(&sim).is_empty());
 }
 
@@ -1203,4 +1213,327 @@ fn a_name_left_under_a_folder_the_scan_never_saw_stays_there() {
     tree.apply(&outcome.changes);
     // The name under the unseen folder is now the only one.
     assert_eq!(describe(&tree), describe(&sim.scan_with(lost)));
+}
+
+#[test]
+fn a_ledger_failure_is_not_overwritten_by_a_cancellation() {
+    // The cancellation arrives during the item whose ending is lost.
+    let progress = Progress::default();
+    let sim = small();
+    sim.at(Op::Recycle, 0, |_| progress.cancel());
+    let tree = sim.scan();
+    let mut ledger = Memory {
+        broken_from: Some(1),
+        ..Memory::default()
+    };
+
+    let chosen = [("keep", BIN), ("work/note", BIN)];
+    let outcome = run_all(&sim, &tree, &chosen, &mut no_check, &mut ledger, &progress);
+
+    assert!(matches!(
+        outcome.stopped,
+        Some(Stop::Ledger {
+            unrecorded: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn cancelling_during_the_check_of_the_caller_leaves_the_item() {
+    for path_to in ["keep", "work/old/link"] {
+        let sim = small();
+        let tree = sim.scan();
+        let progress = Progress::default();
+        let mut before = |_: &Item| {
+            progress.cancel();
+            Ok(Prepared::default())
+        };
+        let mut ledger = Memory::default();
+
+        let chosen = [(path_to, BIN)];
+        let outcome = run_all(&sim, &tree, &chosen, &mut before, &mut ledger, &progress);
+
+        assert!(matches!(skip(&outcome.results[0]), Skip::Cancelled));
+        assert!(matches!(outcome.stopped, Some(Stop::Cancelled)));
+        // Not even opened.
+        assert!(sim.log.borrow().is_empty());
+        assert!(outcome.rescan.is_empty());
+    }
+}
+
+#[test]
+fn cancelling_during_the_last_check_leaves_the_item() {
+    for path_to in ["keep", "work/old/link"] {
+        let progress = Progress::default();
+        let sim = small();
+        sim.at(Op::BinAccepts, 0, |_| progress.cancel());
+        let tree = sim.scan();
+        let mut ledger = Memory::default();
+
+        let chosen = [(path_to, BIN)];
+        let outcome = run_all(&sim, &tree, &chosen, &mut no_check, &mut ledger, &progress);
+
+        assert!(matches!(skip(&outcome.results[0]), Skip::Cancelled));
+        assert!(binned(&sim).is_empty());
+    }
+}
+
+#[test]
+fn what_is_only_in_the_cloud_now_is_a_change() {
+    for (chosen, changed, content) in [
+        ("keep", "keep", false),
+        ("work/old", "work/old", false),
+        ("work/old", "work/old/deep/b", true),
+    ] {
+        let sim = small();
+        let tree = sim.scan();
+        sim.change(|disk| disk.get(changed).cloud = true);
+
+        let outcome = go(&sim, &tree, &[(chosen, BIN)]);
+
+        match skip(&outcome.results[0]) {
+            Skip::Changed => assert!(!content),
+            Skip::ContentChanged => assert!(content),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn what_came_down_from_the_cloud_is_no_change_and_the_bin_hears_of_what_did_not() {
+    let sim = small();
+    sim.change(|disk| disk.get("work/old/deep/b").cloud = true);
+    sim.change(|disk| disk.get("keep").cloud = true);
+    let tree = sim.scan();
+    sim.change(|disk| disk.get("keep").cloud = false);
+
+    let outcome = go(&sim, &tree, &[("keep", BIN), ("work/old", BIN)]);
+
+    // The simulated Bin takes nothing it would have to download.
+    assert_eq!(letters(&outcome), "BA");
+    let asked = sim.asked.borrow();
+    assert_eq!((asked[0].cloud, asked[1].cloud), (false, true));
+}
+
+#[test]
+fn a_double_of_the_item_or_of_a_folder_around_it_skips_it() {
+    for (double, chosen) in [("old", "work/old/a"), ("a", "work/old/a"), ("work", "keep")] {
+        let sim = small();
+        // A second entry of this name, beside the first.
+        let beside = match double {
+            "old" => "work",
+            "a" => "work/old",
+            _ => "",
+        };
+        let tree = sim.scan_with(|builder| {
+            let folder = sim.disk.borrow().find(beside).unwrap();
+            builder.add(&Record {
+                file_id: 999,
+                links: &[Link {
+                    parent_id: 100 + folder as u64,
+                    name: double.as_bytes(),
+                }],
+                logical: 0,
+                allocated: 0,
+                modified: 1,
+                flags: Flags::DIRECTORY,
+            });
+        });
+
+        let outcome = go(&sim, &tree, &[(chosen, BIN)]);
+
+        // A double elsewhere in the tree does not matter.
+        let wanted = if chosen == "keep" { "B" } else { "S" };
+        assert_eq!(letters(&outcome), wanted, "{double}");
+        if chosen != "keep" {
+            assert!(matches!(skip(&outcome.results[0]), Skip::Ambiguous));
+            assert_eq!(outcome.rescan, [path(chosen)]);
+        }
+    }
+}
+
+#[test]
+fn an_unknown_date_counts_as_changed_where_the_id_does_not_tell() {
+    for lasting in [true, false] {
+        let mut sim = small();
+        sim.no_lasting_ids = !lasting;
+        sim.change(|disk| disk.get("keep").modified = i64::MIN);
+        sim.change(|disk| disk.get("work/old/a").modified = i64::MIN);
+        let tree = sim.scan();
+
+        let outcome = go(&sim, &tree, &[("keep", BIN), ("work/old", BIN)]);
+
+        assert_eq!(letters(&outcome), if lasting { "BB" } else { "SS" });
+        if !lasting {
+            assert!(matches!(skip(&outcome.results[0]), Skip::Changed));
+            assert!(matches!(skip(&outcome.results[1]), Skip::ContentChanged));
+        }
+    }
+}
+
+#[test]
+fn the_bin_is_asked_about_exactly_what_is_on_the_disk() {
+    let sim = Sim::new(|disk| {
+        disk.dir("top");
+        disk.dir("top/one");
+        disk.dir("top/one/two");
+        disk.file("top/one/two/file", 30);
+        disk.file("top/a", 4);
+        disk.file("top/one/bb", 2);
+        disk.name("top/a", "top/one/again");
+        disk.file("lone", 8);
+    });
+    let tree = sim.scan();
+
+    go(&sim, &tree, &[("top", BIN), ("lone", BIN)]);
+
+    let size = |logical, entries, longest| Size {
+        logical,
+        entries,
+        longest,
+        cloud: false,
+    };
+    // "one/two/file" is the longest; each name of a file counts.
+    assert_eq!(*sim.asked.borrow(), [size(40, 7, 12), size(8, 1, 0)]);
+}
+
+#[test]
+fn a_file_split_between_items_counts_only_once_both_moved() {
+    let sim = Sim::new(|disk| {
+        disk.dir("a");
+        disk.dir("b");
+        disk.file("a/one", 40);
+        disk.name("a/one", "b/two");
+    });
+    let tree = sim.scan();
+    let second = node(&tree, "b");
+    let mut before = |item: &Item| match item.node == second {
+        true => Err("no".into()),
+        false => Ok(Prepared::default()),
+    };
+    let mut ledger = Memory::default();
+    let progress = Progress::default();
+
+    let chosen = [("a", BIN), ("b", BIN)];
+    let outcome = run_all(&sim, &tree, &chosen, &mut before, &mut ledger, &progress);
+
+    assert_eq!((letters(&outcome).as_str(), outcome.in_bin), ("BS", 0));
+    assert_like_a_new_scan(&sim, tree, &outcome);
+}
+
+#[test]
+fn nothing_listed_after_a_problem_clears_it() {
+    let mut sim = small();
+    sim.ignores_break = true;
+    let tree = sim.scan();
+    // The first entry listed; those after it are as scanned.
+    sim.change(|disk| disk.get("work/old/a").logical += 1);
+
+    let outcome = go(&sim, &tree, &[("work/old", BIN)]);
+
+    assert!(matches!(skip(&outcome.results[0]), Skip::ContentChanged));
+    assert!(binned(&sim).is_empty());
+}
+
+#[test]
+fn the_ledger_is_told_the_size_of_the_item_not_the_space_it_frees() {
+    let sim = Sim::new(|disk| {
+        disk.dir("a");
+        disk.file("a/one", 40);
+        disk.name("a/one", "outside");
+    });
+    let tree = sim.scan();
+    let mut ledger = Memory::default();
+    let progress = Progress::default();
+
+    let chosen = [("a", BIN)];
+    let outcome = run_all(&sim, &tree, &chosen, &mut no_check, &mut ledger, &progress);
+
+    assert_eq!(outcome.in_bin, 0);
+    assert_eq!(ledger.intents, [("a".to_owned(), Action::Recycle, 40)]);
+}
+
+#[test]
+fn every_item_that_may_differ_from_the_tree_is_to_be_read_again_and_no_other() {
+    let cases: [fn(&mut Disk); 6] = [
+        |disk| disk.remove("work/old"),
+        |disk| disk.link("work/old"),
+        |disk| disk.file("work/old/new", 1),
+        |disk| disk.get("work/old/a").logical += 1,
+        |disk| disk.get("work/old").cloud = true,
+        |disk| disk.get("work/old/a").in_use = true,
+    ];
+    for change in cases {
+        let sim = small();
+        let tree = sim.scan();
+        sim.change(change);
+
+        let outcome = go(&sim, &tree, &[("work/old", BIN)]);
+
+        assert_eq!(outcome.rescan, [path("work/old")], "{:?}", outcome.results);
+    }
+    // Refused, set aside and cancelled items are as the tree says.
+    let sim = small();
+    sim.change(|disk| disk.max_item = 1);
+    let tree = sim.scan();
+    let refused = node(&tree, "work/note");
+    let mut before = |item: &Item| match item.node == refused {
+        true => Err("no".into()),
+        false => Ok(Prepared::default()),
+    };
+    let mut ledger = Memory::default();
+    let progress = Progress::default();
+    let chosen = [("keep", BIN), ("work/note", BIN)];
+    let outcome = run_all(&sim, &tree, &chosen, &mut before, &mut ledger, &progress);
+
+    assert_eq!(letters(&outcome), "AS");
+    assert!(outcome.rescan.is_empty());
+}
+
+#[test]
+fn a_file_keeping_names_is_set_with_what_it_had() {
+    let hidden = Flags::HIDDEN | Flags::COMPRESSED;
+    let sim = Sim::new(|disk| {
+        disk.dir("a");
+        disk.dir("b");
+        disk.file("a/one", 40);
+        disk.name("a/one", "b/two");
+        let file = disk.get("a/one");
+        file.modified = 1234;
+        file.flags = hidden;
+    });
+    let file = sim.disk.borrow().find("a/one").unwrap() as u64 + 100;
+    let folder = sim.disk.borrow().find("b").unwrap() as u64 + 100;
+    // A further name, in a folder the scan never saw.
+    let tree = sim.scan_with(|builder| {
+        builder.add(&Record {
+            file_id: file,
+            links: &[Link {
+                parent_id: 9,
+                name: b"lost",
+            }],
+            logical: 40,
+            allocated: 40,
+            modified: 1234,
+            flags: hidden,
+        });
+    });
+
+    let outcome = go(&sim, &tree, &[("a", BIN)]);
+
+    let link = |parent_id, name: &[u8]| OwnedLink {
+        parent_id,
+        name: name.to_vec(),
+    };
+    let set = Change::Set(OwnedRecord {
+        file_id: file,
+        // "<orphans>" comes before "b".
+        links: vec![link(9, b"lost"), link(folder, b"two")],
+        logical: 40,
+        allocated: 40,
+        modified: 1234,
+        flags: hidden,
+    });
+    assert!(outcome.changes.contains(&set), "{:?}", outcome.changes);
 }

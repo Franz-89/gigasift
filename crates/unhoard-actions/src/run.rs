@@ -12,7 +12,9 @@ use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 
-use crate::contents::{Difference, Expected, LinkedSizes, Mismatch, Walk, difference, scanned};
+use crate::contents::{
+    Difference, Doubles, Expected, LinkedSizes, Mismatch, Walk, difference, scanned,
+};
 use crate::plan::{Action, Item, Plan};
 use crate::platform::{Failure, Kind, NoBin, Platform, RecycleError, Size, State};
 
@@ -47,10 +49,12 @@ pub enum Ending {
     InBin,
     SetAside(NoBin),
     Skipped(Skip),
+    /// As in [`Status::Failed`].
     Failed(Failure),
 }
 
-/// Why nothing was done to an item. The disk was left as it was found.
+/// Why an item was left alone. The disk is as it was, except for an archive
+/// already made: see [`Done::written`].
 #[derive(Clone, Debug)]
 pub enum Skip {
     /// Nothing is at its path.
@@ -63,7 +67,8 @@ pub enum Skip {
     Unexpected,
     /// Something in the folder is not as the scan saw it.
     ContentChanged,
-    /// The tree has two entries with one path, which cannot be told apart.
+    /// The tree has two entries with one path, at the item, around it or in it:
+    /// they cannot be told apart.
     Ambiguous,
     /// The content of the folder could not be listed.
     Unreadable(Failure),
@@ -73,7 +78,7 @@ pub enum Skip {
     Refused(Arc<dyn Error + Send + Sync>),
     /// For a zip: the Bin does not take the original, which stays.
     NoBin(NoBin),
-    /// Cancelled while it was being checked.
+    /// Cancelled before the move.
     Cancelled,
 }
 
@@ -134,7 +139,8 @@ pub enum Status<R> {
     InBin(InBin<R>),
     SetAside(SetAside),
     Skipped(Skip),
-    /// The system gave an error.
+    /// The system gave an error. If it came from the move itself, it is not
+    /// known whether the item moved: see [`Outcome::rescan`].
     Failed(Failure),
     /// The operation stopped before it.
     NotReached,
@@ -165,23 +171,30 @@ pub enum Stop {
 pub struct Outcome<R> {
     /// One for each item of the plan, in the same order.
     pub results: Vec<Done<R>>,
-    /// Disk space of what is now in the Bin: it is not free yet.
+    /// Disk space of what is now in the Bin: it is not free yet. It is an
+    /// estimate from the scan, which counts what had already vanished from the
+    /// items.
     pub in_bin: u64,
     /// Bytes of the archives made.
     pub written: u64,
     /// What [`Tree::apply`] needs to show what was taken away.
     pub changes: Vec<Change>,
-    /// Nodes to read again from the disk: it is not as the tree says, or it is
-    /// not known what is left.
-    pub rescan: Vec<NodeId>,
+    /// Paths, as of [`Tree::path`], where the disk is not as the tree says or it
+    /// is not known what is left. Read what is at each, or its folder if nothing
+    /// is there. Read the folder of a zip whose [`Done::written`] is not zero
+    /// too: the archive is new.
+    pub rescan: Vec<Vec<Vec<u8>>>,
     pub stopped: Option<Stop>,
 }
 
 /// Moves the items of a plan to the Bin, and zips those that ask for it.
 ///
-/// An error on one item does not stop the others. Cancelling `progress` stops
-/// between two items, or while the content of one is being checked; it counts
-/// the items dealt with and their logical size.
+/// An error on one item does not stop the others. Cancelling `progress` stops at
+/// any point before the move of an item, never during it; `progress` counts the
+/// items dealt with and their logical size.
+///
+/// Takes time linear in the items, what they hold and the folders around them,
+/// plus the length of the path of each item, which systems limit.
 pub fn run<P: Platform>(
     plan: &Plan<'_>,
     platform: &P,
@@ -195,9 +208,10 @@ pub fn run<P: Platform>(
     let mut rescan = Vec::new();
     let mut stopped = None;
     let mut linked = LinkedSizes::new();
+    let mut doubles = Doubles::default();
 
     for item in items {
-        if progress.is_cancelled() {
+        if stopped.is_none() && progress.is_cancelled() {
             stopped = Some(Stop::Cancelled);
         }
         if stopped.is_some() {
@@ -209,42 +223,42 @@ pub fn run<P: Platform>(
             let status = results.get(first).map(|done| &done.status);
             matches!(status, Some(Status::InBin(_)))
         });
-        let done = if !cleared {
+        let path = tree.path(item.node);
+        let intent = Intent {
+            path: &path,
+            action: item.action,
+            size: item.logical,
+        };
+        let ticket = match ledger.intend(&intent) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                stopped = Some(Stop::Ledger {
+                    error,
+                    unrecorded: false,
+                });
+                break;
+            }
+        };
+        let done = if cleared {
+            let left_out = item.after.iter().map(|&first| items[first].node).collect();
+            let doubled = doubles.on_path(tree, item.node);
+            let target = Target::new(tree, item.node, &path, doubled, &left_out, &mut linked);
+            act(item, target, platform, before, progress)
+        } else {
             Done {
                 status: Status::Skipped(Skip::NotCleared),
                 written: 0,
             }
-        } else {
-            let path = tree.path(item.node);
-            let intent = Intent {
-                path: &path,
-                action: item.action,
-                size: item.logical,
-            };
-            let ticket = match ledger.intend(&intent) {
-                Ok(ticket) => ticket,
-                Err(error) => {
-                    stopped = Some(Stop::Ledger {
-                        error,
-                        unrecorded: false,
-                    });
-                    break;
-                }
-            };
-            let left_out = item.after.iter().map(|&first| items[first].node).collect();
-            let target = Target::new(tree, item.node, path, &left_out, &mut linked);
-            let done = act(item, target, platform, before, progress);
-            if let Err(error) = ledger.settle(ticket, &done.status.ending()) {
-                stopped = Some(Stop::Ledger {
-                    error,
-                    unrecorded: true,
-                });
-            }
-            done
         };
+        if let Err(error) = ledger.settle(ticket, &done.status.ending()) {
+            stopped = Some(Stop::Ledger {
+                error,
+                unrecorded: true,
+            });
+        }
 
         if done.status.disk_differs() {
-            rescan.push(item.node);
+            rescan.push(owned(&path));
         }
         if matches!(done.status, Status::Skipped(Skip::Cancelled)) && stopped.is_none() {
             stopped = Some(Stop::Cancelled);
@@ -311,19 +325,26 @@ impl<R> Status<R> {
     }
 }
 
+fn owned(path: &[&[u8]]) -> Vec<Vec<u8>> {
+    path.iter().map(|name| name.to_vec()).collect()
+}
+
 /// What an item has to be for it to be acted on.
-struct Target<'t> {
-    path: Vec<&'t [u8]>,
+struct Target<'p> {
+    path: &'p [&'p [u8]],
+    /// The path does not name one entry of the tree.
+    doubled: bool,
     state: State,
     /// For a folder; `None` also if its entries cannot be told apart.
     content: Option<Expected>,
 }
 
-impl<'t> Target<'t> {
+impl<'p> Target<'p> {
     fn new(
         tree: &Tree,
         node: NodeId,
-        path: Vec<&'t [u8]>,
+        path: &'p [&'p [u8]],
+        doubled: bool,
         left_out: &HashSet<NodeId>,
         linked: &mut LinkedSizes,
     ) -> Self {
@@ -334,6 +355,7 @@ impl<'t> Target<'t> {
         };
         Self {
             path,
+            doubled,
             state,
             content,
         }
@@ -341,7 +363,7 @@ impl<'t> Target<'t> {
 
     fn identity(&self) -> Identity {
         Identity {
-            path: self.path.iter().map(|name| name.to_vec()).collect(),
+            path: owned(self.path),
             state: self.state,
         }
     }
@@ -370,8 +392,14 @@ fn act<P: Platform>(
         }
         let prepared = before(item).map_err(|error| Problem::Skip(Skip::Refused(error.into())))?;
         written = prepared.written;
+        let go_on = || match progress.is_cancelled() {
+            true => Err(Problem::Skip(Skip::Cancelled)),
+            false => Ok(()),
+        };
+        go_on()?;
         // The last thing before the move: the check of the caller can be long.
         let held = verify(&target, platform, progress)?;
+        go_on()?;
         platform.recycle(held).map_err(|error| match error {
             RecycleError::NoBin(why) => Problem::NoBin(why),
             RecycleError::Failed(failure) => Problem::Failed(failure),
@@ -406,8 +434,11 @@ fn verify<P: Platform>(
         Failure::Missing => Problem::Skip(Skip::Missing),
         failure => Problem::Failed(failure),
     };
+    if target.doubled {
+        return Err(Problem::Skip(Skip::Ambiguous));
+    }
     let lasting_id = |file_id| platform.lasting_id(file_id);
-    let held = platform.open(&target.path).map_err(problem)?;
+    let held = platform.open(target.path).map_err(problem)?;
     let found = platform.state(&held).map_err(problem)?;
     match difference(&target.state, &found, lasting_id) {
         Some(Difference::Replaced) => return Err(Problem::Skip(Skip::Replaced)),
@@ -443,6 +474,7 @@ fn verify<P: Platform>(
             logical: found.logical,
             entries: 1,
             longest: 0,
+            cloud: found.cloud,
         }
     };
     platform.bin_accepts(&held, &size).map_err(Problem::NoBin)?;

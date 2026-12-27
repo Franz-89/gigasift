@@ -7,6 +7,11 @@
 use std::ops::ControlFlow;
 
 /// The disk and the Bin of one system.
+///
+/// For each item the calls are [`open`](Self::open), [`state`](Self::state), for
+/// a folder one full [`contents`](Self::contents),
+/// [`bin_accepts`](Self::bin_accepts) and [`recycle`](Self::recycle), all on the
+/// same `Held`. A `Held` may be dropped after any of them.
 pub trait Platform {
     /// An opened item. What is checked through it is what is acted on: until it
     /// is dropped or acted on, the item cannot be exchanged for something else.
@@ -25,17 +30,23 @@ pub trait Platform {
     /// component is opened itself, never its target; a link or a file where a
     /// folder should be means nothing is at the path: [`Failure::Missing`].
     ///
-    /// The names are bytes from a scan, maybe a saved and altered one. A
-    /// component below the root that the system would read as more than one
-    /// name, or as another name (such as one with `\` on Windows, or `..`),
-    /// must be refused.
+    /// The names are bytes from a scan, maybe a saved and altered one. Every
+    /// component below the root must equal the name on the disk exactly, case
+    /// included. So whatever the system would read as more than one name or as
+    /// another one must be refused: `..`, and on Windows `\`, short names like
+    /// `NAME~1`, trailing dots or spaces, names of streams.
+    ///
+    /// The root must still be the volume or folder that was scanned: where ids
+    /// are not lasting, nothing else would notice another disk in its place.
     ///
     /// Opening must not download what is only in the cloud.
     ///
     /// [`Tree::path`]: unhoard_core::tree::Tree::path
     fn open(&self, path: &[&[u8]]) -> Result<Self::Held, Failure>;
 
-    /// What the opened item is now, on the disk.
+    /// What the opened item is now. The values are read from the item itself,
+    /// not from the listing of its folder, which some file systems leave out of
+    /// date for files with several names or open for writing.
     fn state(&self, held: &Self::Held) -> Result<State, Failure>;
 
     /// Lists everything below an opened folder, each entry once and a folder
@@ -45,6 +56,10 @@ pub trait Platform {
     /// It fails if anything cannot be listed: a partial list must never look
     /// complete. When `visit` returns [`ControlFlow::Break`], the listing ends
     /// there and the call succeeds.
+    ///
+    /// The states may come from the listings themselves. A write that these do
+    /// not show yet, as to a file with several names or one still open, then goes
+    /// unnoticed, and the file moves to the Bin with its folder.
     fn contents(
         &self,
         held: &Self::Held,
@@ -54,21 +69,30 @@ pub trait Platform {
     /// Whether the Bin would take the item, whose content is `size`.
     ///
     /// It must refuse whenever the system would delete for good instead, or
-    /// would drop older entries of the Bin to make room. If that cannot be told,
-    /// the answer is [`NoBin::Unknown`].
+    /// would drop older entries of the Bin to make room. Room is judged with a
+    /// margin, as something else may be filling the Bin. What is only in the
+    /// cloud, the item or anything in it, is refused unless it surely ends up in
+    /// the Bin of this disk. If any of this cannot be told, the answer is
+    /// [`NoBin::Unknown`].
     fn bin_accepts(&self, held: &Self::Held, size: &Size) -> Result<(), NoBin>;
 
     /// Moves the opened item to the Bin: the whole of it or nothing.
     ///
     /// It never deletes for good, neither the item nor older entries of the
     /// Bin, whatever changed since [`bin_accepts`](Self::bin_accepts): it then
-    /// returns [`RecycleError::NoBin`]. It never forces a file in use.
+    /// returns [`RecycleError::NoBin`], under the same rules, those for what is
+    /// only in the cloud included. It never forces a file in use.
+    ///
+    /// Where the system can only act on a path, the item and the folders around
+    /// it must be kept from being renamed meanwhile; then what arrived in the
+    /// Bin is checked to be the item held, and if it is not it is put back and
+    /// an error returned.
     ///
     /// What is added to a folder after its content was listed goes to the Bin
     /// with it: where the system can hold the content still, it should.
     ///
     /// The receipt is `None` unless that very item can be found in the Bin
-    /// again. An error means the item was not moved, as far as can be told.
+    /// again.
     fn recycle(&self, held: Self::Held) -> Result<Option<Self::Receipt>, RecycleError>;
 }
 
@@ -82,6 +106,9 @@ pub struct State {
     pub logical: u64,
     /// Unix seconds; `i64::MIN` if unknown.
     pub modified: i64,
+    /// The content is only in the cloud: what the scanner reports with
+    /// [`Flags::CLOUD`](unhoard_core::record::Flags::CLOUD).
+    pub cloud: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -114,6 +141,8 @@ pub struct Size {
     /// Longest path below the item, relative to it, in bytes with the separators
     /// counted: never less than in UTF-16 units. Zero if nothing is below.
     pub longest: u64,
+    /// Something in it is only in the cloud.
+    pub cloud: bool,
 }
 
 /// Why the Bin does not take an item.
@@ -139,6 +168,8 @@ pub enum Failure {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RecycleError {
+    /// Nothing was moved.
     NoBin(NoBin),
+    /// The move went wrong. It may not be known where the item is now.
     Failed(Failure),
 }

@@ -27,6 +27,9 @@ pub struct Inode {
     pub modified: i64,
     pub children: BTreeMap<Vec<u8>, usize>,
     pub in_use: bool,
+    pub cloud: bool,
+    /// Further flags the scan reports.
+    pub flags: Flags,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -76,6 +79,8 @@ impl Disk {
             modified: 1,
             children: BTreeMap::new(),
             in_use: false,
+            cloud: false,
+            flags: Flags::default(),
         });
         self.inodes.len() - 1
     }
@@ -170,6 +175,7 @@ impl Disk {
             kind: node.kind,
             logical: node.logical,
             modified: node.modified,
+            cloud: node.cloud,
         }
     }
 
@@ -180,6 +186,8 @@ impl Disk {
         };
         if self.bin_disabled {
             Err(NoBin::Disabled)
+        } else if size.cloud {
+            Err(NoBin::Unsupported)
         } else if size.logical > self.max_item {
             Err(NoBin::TooLarge)
         } else if size.logical > self.quota.saturating_sub(self.used) {
@@ -211,6 +219,7 @@ impl Disk {
             logical: self.inodes[top].logical,
             entries: 1,
             longest: 0,
+            cloud: self.inodes[top].cloud,
         };
         let mut in_use = self.inodes[top].in_use;
         let mut lengths = vec![0];
@@ -222,6 +231,7 @@ impl Disk {
             size.entries += 1;
             size.longest = size.longest.max(length);
             in_use |= self.inodes[inode].in_use;
+            size.cloud |= self.inodes[inode].cloud;
             ControlFlow::Continue(())
         });
         (size, in_use)
@@ -260,6 +270,12 @@ pub struct Sim<'a> {
     /// The scan numbers the folders itself.
     pub invented: bool,
     pub no_receipts: bool,
+    /// No id in the tree is one the disk gave.
+    pub no_lasting_ids: bool,
+    /// Goes on listing after being told to stop.
+    pub ignores_break: bool,
+    /// The sizes the Bin was asked about.
+    pub asked: RefCell<Vec<Size>>,
 }
 
 impl<'a> Sim<'a> {
@@ -276,6 +292,9 @@ impl<'a> Sim<'a> {
             quiet: false,
             invented: false,
             no_receipts: false,
+            no_lasting_ids: false,
+            ignores_break: false,
+            asked: RefCell::default(),
         }
     }
 
@@ -319,11 +338,17 @@ impl<'a> Sim<'a> {
                     logical: state.logical,
                     allocated: state.logical,
                     modified: state.modified,
-                    flags: match state.kind {
-                        Kind::File => Flags::default(),
-                        Kind::Directory => Flags::DIRECTORY,
-                        Kind::Link => Flags::LINK,
-                    },
+                    flags: disk.inodes[inode].flags
+                        | match state.kind {
+                            Kind::File => Flags::default(),
+                            Kind::Directory => Flags::DIRECTORY,
+                            Kind::Link => Flags::LINK,
+                        }
+                        | if state.cloud {
+                            Flags::CLOUD
+                        } else {
+                            Flags::default()
+                        },
                 });
             }
         }
@@ -364,7 +389,7 @@ impl Platform for Sim<'_> {
     type Receipt = u64;
 
     fn lasting_id(&self, file_id: u64) -> bool {
-        file_id < INVENTED
+        !self.no_lasting_ids && file_id < INVENTED
     }
 
     fn open(&self, path: &[&[u8]]) -> Result<Held, Failure> {
@@ -405,11 +430,15 @@ impl Platform for Sim<'_> {
         let disk = self.disk.borrow();
         disk.below(held.inode, |folder, name, inode| {
             let state = disk.state(inode);
-            visit(&Entry {
+            let told = visit(&Entry {
                 folder,
                 name,
                 state,
-            })
+            });
+            match self.ignores_break {
+                true => ControlFlow::Continue(()),
+                false => told,
+            }
         });
         Ok(())
     }
@@ -417,6 +446,7 @@ impl Platform for Sim<'_> {
     fn bin_accepts(&self, held: &Held, size: &Size) -> Result<(), NoBin> {
         self.call(Op::BinAccepts, || format!("bin_accepts {}", held.number))
             .map_err(|_| NoBin::Unknown)?;
+        self.asked.borrow_mut().push(*size);
         self.disk.borrow().accepts(size, held.path.len() as u64)
     }
 
