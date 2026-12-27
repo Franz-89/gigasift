@@ -221,10 +221,10 @@ pub fn is_elevated() -> bool {
 }
 
 /// Keeps a drive without media from opening a system dialog, for this thread.
-struct QuietErrors(Option<u32>);
+pub(crate) struct QuietErrors(Option<u32>);
 
 impl QuietErrors {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut previous = 0;
         // SAFETY: takes no arguments.
         let mode = unsafe { GetThreadErrorMode() } | SEM_FAILCRITICALERRORS;
@@ -457,7 +457,7 @@ fn folder_root(mount_points: Vec<String>) -> Option<String> {
 }
 
 /// Turns the `\\?\` spellings into the usual ones, so that one volume has one root.
-fn plain_root(root: &str) -> String {
+pub fn plain_root(root: &str) -> String {
     let mut root = match root.strip_prefix(r"\\?\") {
         Some(rest)
             if rest
