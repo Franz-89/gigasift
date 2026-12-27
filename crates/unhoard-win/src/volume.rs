@@ -373,7 +373,7 @@ fn rotational(root: &str) -> Option<bool> {
 }
 
 /// The `\\?\Volume{...}\` name of a mount point; network and substituted drives have none.
-fn volume_name(root: &str) -> Option<String> {
+pub(crate) fn volume_name(root: &str) -> Option<String> {
     let root = extended(Path::new(root));
     let mut name = [0u16; 64];
     // SAFETY: `root` is null-terminated and `name` is writable for the length passed.
@@ -572,7 +572,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn scan_error(error: io::Error) -> ScanError {
+pub(crate) fn scan_error(error: io::Error) -> ScanError {
     let gone = [
         ERROR_NOT_READY,
         ERROR_BAD_NETPATH,

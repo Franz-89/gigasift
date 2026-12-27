@@ -13,6 +13,7 @@ use record_builder::*;
 use unhoard_core::scan::ScanError;
 use unhoard_win::ntfs::layout::{
     BlockSource, Extent, Geometry, MftLayout, ReadChunk, SplitRecord, load_layout, plan_reads,
+    plan_reads_with_gap,
 };
 use unhoard_win::ntfs::record::{Run, attribute_runs, parse_record};
 
@@ -528,6 +529,61 @@ fn small_gap_is_read_through() {
         chunks(&layout, &geometry),
         [chunk(10 * CLUSTER + 3 * RECORD, 3, 258)]
     );
+}
+
+#[test]
+fn the_longest_gap_to_read_through_can_be_chosen() {
+    // 16 KiB of free records after record 3, 17 KiB after record 20.
+    let geometry = geometry(CLUSTER, RECORD, 512, 512, TOTAL);
+    let layout = MftLayout {
+        runs: vec![run(10, 128)],
+        in_use: bitmap(512, |record| [3, 20, 38].contains(&record)),
+    };
+    assert_eq!(
+        plan_reads_with_gap(&layout, &geometry, 16 * KIB).chunks,
+        [
+            chunk(10 * CLUSTER + 3 * RECORD, 3, 18),
+            chunk(10 * CLUSTER + 38 * RECORD, 38, 1),
+        ]
+    );
+}
+
+#[test]
+fn every_gap_is_judged_wherever_it_lies() {
+    let geometry = geometry(CLUSTER, RECORD, 512, 512, TOTAL);
+    let mut random = 0x2545_F491_4F6C_DD1D_u64;
+    for round in 0..200 {
+        // From nearly empty to nearly full.
+        let density = round % 10 + 1;
+        let used: Vec<u64> = (0..512)
+            .filter(|_| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                random % 11 < density
+            })
+            .collect();
+        let layout = MftLayout {
+            runs: vec![run(10, 128)],
+            in_use: bitmap(512, |record| used.contains(&record)),
+        };
+        for gap in [0, 1, 4, 16, 63, 64] {
+            let mut expected: Vec<(u64, u64)> = Vec::new();
+            for &record in &used {
+                match expected.last_mut() {
+                    Some((_, end)) if record - *end <= gap => *end = record + 1,
+                    _ => expected.push((record, record + 1)),
+                }
+            }
+            let plan = plan_reads_with_gap(&layout, &geometry, gap * RECORD);
+            let found: Vec<_> = plan
+                .chunks
+                .iter()
+                .map(|c| (c.first_record, c.first_record + u64::from(c.records)))
+                .collect();
+            assert_eq!(found, expected, "gap {gap}, round {round}");
+        }
+    }
 }
 
 #[test]

@@ -7,6 +7,8 @@
 use unhoard_core::change::OwnedLink;
 use unhoard_core::record::Flags;
 
+use crate::reparse::{is_cloud, is_link};
+
 /// The update sequence protects the record in blocks of this size, whatever the
 /// sector and record sizes are.
 const BLOCK: usize = 512;
@@ -32,15 +34,8 @@ const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0800;
 
-const TAG_MOUNT_POINT: u32 = 0xA000_0003;
-const TAG_SYMLINK: u32 = 0xA000_000C;
-/// A symbolic link made by the Linux subsystem.
-const TAG_LINUX_SYMLINK: u32 = 0xA000_001D;
 /// Program compression (CompactOS and `compact /exe`).
 const TAG_WOF: u32 = 0x8000_0017;
-/// Cloud placeholders: one tag per provider variant, which differ only in bits 12 to 15.
-const TAG_CLOUD: u32 = 0x9000_001A;
-const TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
 
 const NAMESPACE_DOS: u8 = 2;
 
@@ -173,13 +168,9 @@ pub fn parse_record(buf: &mut [u8], number: u64) -> Result<Option<ParsedRecord>,
         record.flags = record.flags | Flags::DIRECTORY;
     }
     match parser.resident_tag.or(parser.name_tag) {
-        Some(TAG_MOUNT_POINT | TAG_SYMLINK | TAG_LINUX_SYMLINK) => {
-            record.flags = record.flags | Flags::LINK
-        }
+        Some(tag) if is_link(tag) => record.flags = record.flags | Flags::LINK,
         Some(TAG_WOF) => record.flags = record.flags | Flags::COMPRESSED,
-        Some(tag) if tag & TAG_CLOUD_MASK == TAG_CLOUD => {
-            record.flags = record.flags | Flags::CLOUD;
-        }
+        Some(tag) if is_cloud(tag) => record.flags = record.flags | Flags::CLOUD,
         _ => {}
     }
     if parser.file_attributes & FILE_ATTRIBUTE_COMPRESSED != 0 {

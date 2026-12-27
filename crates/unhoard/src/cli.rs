@@ -10,13 +10,14 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use unhoard_core::record::Flags;
-use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome, Scanner};
+use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
 use unhoard_core::tree::{NodeId, Tree};
+use unhoard_win::scanner::{Target, choose_scanner, method_for};
 use unhoard_win::volume::{
     DriveKind, SkipReason, SkippedVolume, Volume, is_elevated, plain_root, survey_volumes,
     volume_of,
 };
-use unhoard_win::walk::{WalkScanner, absolute, default_threads, peak_memory};
+use unhoard_win::walk::{absolute, peak_memory};
 
 const USAGE: &str = "\
 Usage:
@@ -191,16 +192,25 @@ fn scan(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
     let whole = volume
         .as_ref()
         .filter(|volume| same_folder(&root, &volume.root));
-    if whole.is_some_and(|volume| volume.file_system == "NTFS") && !is_elevated() {
+    let target = match whole {
+        Some(volume) => Target::Volume(volume.clone()),
+        None => Target::Folder(root),
+    };
+    let has_index = method_for(&target, true) == Method::FileIndex;
+    let elevated = is_elevated();
+    if has_index && !elevated {
         let _ = writeln!(io::stderr(), "Not elevated: using the slower folder scan");
     }
 
-    let scanner = WalkScanner {
-        root,
-        threads: volume.as_ref().map_or(4, default_threads),
-    };
+    let scanner = choose_scanner(&target);
     let scanning = Instant::now();
     let outcome = scanner.scan(&Progress::default()).map_err(fail)?;
+    if has_index && elevated && outcome.method == Method::Walk {
+        let _ = writeln!(
+            io::stderr(),
+            "The file index of the volume cannot be used: this is the slower folder scan"
+        );
+    }
     let report = Report {
         outcome,
         args,
@@ -294,6 +304,11 @@ fn write_report_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         report.scan_seconds
     )?;
     let mut line = |label: &str, value: String| writeln!(out, "{label:<14}{value}");
+    let method = match report.outcome.method {
+        Method::FileIndex => "file index",
+        Method::Walk => "folder by folder",
+    };
+    line("Method", method.to_string())?;
     line("Size on disk", size(totals.allocated))?;
     line("File sizes", size(totals.logical))?;
     line("Files", totals.files.to_string())?;

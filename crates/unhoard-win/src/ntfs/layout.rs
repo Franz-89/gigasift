@@ -25,7 +25,7 @@ const BITMAP: u32 = 0xB0;
 const MAX_LIST_LEN: u64 = 256 * 1024;
 const MAX_CHUNK_LEN: u64 = 4 * 1024 * 1024;
 /// Reading through a free stretch up to this long is quicker than seeking over it.
-const MAX_GAP_LEN: u64 = 256 * 1024;
+pub const MAX_GAP_LEN: u64 = 256 * 1024;
 
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -58,6 +58,34 @@ pub struct MftLayout {
     pub runs: Vec<Run>,
     /// `$MFT:$BITMAP`: bit `n % 8` of byte `n / 8` is set if record `n` is in use.
     pub in_use: Vec<u8>,
+}
+
+impl MftLayout {
+    /// The bytes of one record as they are on the disk, whether it is in use or not.
+    pub fn read_record(
+        &self,
+        source: &dyn BlockSource,
+        geometry: &Geometry,
+        number: u64,
+    ) -> Result<Vec<u8>, ScanError> {
+        let record_len = u64::from(geometry.bytes_per_record);
+        if number >= geometry.mft_valid_len / record_len {
+            return Err(refused(format!("the file table has no record {number}")));
+        }
+        let mut stream = Stream::new(u64::from(geometry.bytes_per_cluster));
+        for &run in &self.runs {
+            stream
+                .push(run)
+                .ok_or_else(|| refused("the file table has an invalid run"))?;
+        }
+        let range = number * record_len..(number + 1) * record_len;
+        if range.end > stream.len() {
+            return Err(refused("the file table is shorter than its records"));
+        }
+        let mut bytes = stream.read(source, geometry, range)?;
+        bytes.truncate(record_len as usize);
+        Ok(bytes)
+    }
 }
 
 /// A stretch of the volume.
@@ -241,6 +269,12 @@ pub fn load_layout(source: &dyn BlockSource, geometry: &Geometry) -> Result<MftL
 /// [`load_layout`] accepts. The work grows with the size of the bitmap and the
 /// number of runs, not with their product.
 pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> ReadPlan {
+    plan_reads_with_gap(layout, geometry, MAX_GAP_LEN)
+}
+
+/// [`plan_reads`] for a disk that does better with another limit: free stretches of up to
+/// `max_gap_len` bytes are read through.
+pub fn plan_reads_with_gap(layout: &MftLayout, geometry: &Geometry, max_gap_len: u64) -> ReadPlan {
     if geometry.check_sizes().is_err() {
         return ReadPlan::default();
     }
@@ -252,7 +286,7 @@ pub fn plan_reads(layout: &MftLayout, geometry: &Geometry) -> ReadPlan {
     let records = geometry.mft_valid_len / record_len;
     let units = records.div_ceil(per_unit);
     let max_units = MAX_CHUNK_LEN / unit;
-    let max_gap = MAX_GAP_LEN / unit;
+    let max_gap = max_gap_len / unit;
 
     // Runs that touch on the disk too are read as one.
     let mut stream = Stream::new(cluster);
@@ -348,21 +382,21 @@ fn next_in_use(bitmap: &[u8], from: u64, limit: u64) -> u64 {
 /// Where the stretch worth reading in one go from the record in use `start` ends:
 /// after the last record in use, before `limit`, that no run of more than
 /// `max_gap` free units separates from `start`.
-///
-/// Looks only at the ends of each word of the bitmap: what lies between is at
-/// most 62 records, less than any gap worth skipping.
 fn stretch_end(bitmap: &[u8], start: u64, limit: u64, per_unit: u64, max_gap: u64) -> u64 {
     let mut end = start + 1;
     let mut at = start;
     while at < limit {
-        let word = in_use_word(bitmap, at, limit);
+        let mut word = in_use_word(bitmap, at, limit);
         let base = at / 64 * 64;
-        if word != 0 {
-            let first = base + u64::from(word.trailing_zeros());
-            if first / per_unit > end.div_ceil(per_unit) + max_gap {
-                break;
+        // One turn for each group of neighbours in use.
+        while word != 0 {
+            let first = word.trailing_zeros();
+            if (base + u64::from(first)) / per_unit > end.div_ceil(per_unit) + max_gap {
+                return end;
             }
-            end = base + 64 - u64::from(word.leading_zeros());
+            let past = first + (word >> first).trailing_ones();
+            end = base + u64::from(past);
+            word &= u64::MAX.checked_shl(past).unwrap_or(0);
         }
         at = base + 64;
     }

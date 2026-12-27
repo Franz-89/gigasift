@@ -194,6 +194,7 @@ fn scan_folder_prints_totals_and_largest_folders() {
         let line = text.lines().find(|line| line.starts_with(label));
         line.unwrap_or_else(|| panic!("{label}: {text}"))[label.len()..].trim()
     };
+    assert_eq!(value("Method"), "folder by folder");
     assert_eq!(value("Files"), "1");
     assert_eq!(value("Folders"), "2");
     assert_eq!(value("File sizes"), "1.0 MiB");
