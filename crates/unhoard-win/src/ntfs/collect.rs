@@ -75,15 +75,18 @@ impl Failures {
     /// Gives the error back if the scan cannot go on after it: the device is gone, say, or this
     /// was one failure too many.
     pub fn note(&self, error: io::Error) -> io::Result<()> {
-        let damage = error
-            .raw_os_error()
-            .is_some_and(|code| DAMAGE.contains(&(code as u32)));
-        let before = self.0.fetch_add(1, Ordering::Relaxed);
-        if damage && before < MAX_FAILED_READS {
+        // Anything else is not a place that was lost, and counts as none.
+        if Self::is_damage(&error) && self.0.fetch_add(1, Ordering::Relaxed) < MAX_FAILED_READS {
             Ok(())
         } else {
             Err(error)
         }
+    }
+
+    pub fn is_damage(error: &io::Error) -> bool {
+        error
+            .raw_os_error()
+            .is_some_and(|code| DAMAGE.contains(&(code as u32)))
     }
 }
 

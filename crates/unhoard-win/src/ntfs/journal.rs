@@ -112,7 +112,7 @@ pub trait ChangeSource: Sync {
 pub struct Aftermath {
     /// Files that could not be read as a whole. They are worth another look.
     pub unsettled: Vec<u64>,
-    /// Files that have to be read too, each with the one that led to it.
+    /// Files that have to be read too, each with the extension of it that led there.
     pub also_read: Vec<(u64, u64)>,
 }
 
@@ -221,7 +221,11 @@ pub(crate) fn gather(
         Err(ScanError::Unsupported(_)) => return full(FullScanReason::TooManyChanges),
         Err(error) => return Err(error),
     };
-    let held = read.unsettled.iter().any(|id| named.contains(id));
+    let held = read
+        .unsettled
+        .iter()
+        .chain(&read.held_back)
+        .any(|id| named.contains(id));
     let root = tree.file_id(tree.root());
     let changes = read
         .ids
@@ -229,7 +233,7 @@ pub(crate) fn gather(
         .zip(read.records)
         .filter_map(|(file_id, record)| {
             let known = !tree.nodes_of(file_id).is_empty();
-            if known && read.unsettled.contains(&file_id) {
+            if read.held_back.contains(&file_id) || known && read.unsettled.contains(&file_id) {
                 return None;
             }
             match record {
@@ -277,10 +281,15 @@ struct Read {
     records: Vec<Option<OwnedRecord>>,
     /// Those that stayed in doubt.
     unsettled: HashSet<u64>,
+    /// Those that did not, but belong to one that did.
+    held_back: HashSet<u64>,
 }
 
 /// Reads every file once, then those in doubt again, all of them after each pause. Files found
 /// through a file in `named` are added to it.
+///
+/// A file and its extensions settle together or not at all: a file is read after the
+/// extensions that lead to it, and one of them in doubt holds back them all.
 fn read_until_settled(
     source: &dyn ChangeSource,
     ids: Vec<u64>,
@@ -292,7 +301,14 @@ fn read_until_settled(
         ids: Vec::with_capacity(ids.len()),
         records: Vec::with_capacity(ids.len()),
         unsettled: HashSet::new(),
+        held_back: HashSet::new(),
     };
+    // The file of each extension that was found to be a part of one, or could be.
+    let mut files = HashMap::new();
+    // Files to read again in this round, once their extensions have been.
+    let mut due = HashSet::new();
+    // Settled files that an extension has had read again.
+    let mut rechecked = HashSet::new();
     let mut places = HashMap::with_capacity(ids.len());
     let mut pauses = pauses.into_iter();
     let mut wanted = ids;
@@ -314,12 +330,17 @@ fn read_until_settled(
             read.unsettled.extend(aftermath.unsettled);
             wanted.clear();
             for (id, through) in aftermath.also_read {
+                files.insert(through, id);
                 if named.contains(&through) {
                     named.insert(id);
                 }
-                if !places.contains_key(&id) {
+                let first = !places.contains_key(&id);
+                if due.remove(&id) || first || rechecked.insert(id) {
                     wanted.push(id);
                 }
+            }
+            if wanted.is_empty() {
+                wanted.extend(due.drain());
             }
             by_place(&mut wanted);
         }
@@ -330,8 +351,35 @@ fn read_until_settled(
             break;
         };
         wait(source, pause)?;
-        wanted = read.unsettled.drain().collect();
+        due = files
+            .iter()
+            .filter(|(extension, _)| read.unsettled.contains(extension))
+            .map(|(_, &file)| file)
+            .collect();
+        due.extend(files.values().filter(|file| read.unsettled.contains(file)));
+        wanted = read
+            .unsettled
+            .drain()
+            .filter(|id| !due.contains(id))
+            .collect();
+        if wanted.is_empty() {
+            wanted.extend(due.drain());
+        }
         by_place(&mut wanted);
+    }
+    let in_doubt: HashSet<u64> = files
+        .iter()
+        .filter(|&(extension, file)| {
+            read.unsettled.contains(extension) || read.unsettled.contains(file)
+        })
+        .map(|(_, &file)| file)
+        .collect();
+    for (&extension, &file) in &files {
+        if in_doubt.contains(&file) {
+            let members = [extension, file].into_iter();
+            read.held_back
+                .extend(members.filter(|id| !read.unsettled.contains(id)));
+        }
     }
     Ok(read)
 }
@@ -597,20 +645,20 @@ impl<'a> VolumeChanges<'a> {
         };
         if let Some(base_id) = piece.record.base_id {
             let now = again.file(base_id)?;
-            match &now {
-                Now::Whole { listed, .. } if listed.binary_search(&file_id).is_ok() => {
-                    // The file may be missing, if it could not be read before.
-                    lock(&self.also_read).push((base_id, file_id));
-                }
+            let part = match &now {
                 // Whether it is a part of the file cannot be told.
-                Now::Broken { .. }
-                    if !matches!(again.look(base_id & RECORD_NUMBER_MASK)?, Slot::Damaged) =>
-                {
-                    return Ok(Look::Unsettled(None));
-                }
-                _ => {}
+                Now::Broken { .. } => true,
+                Now::Whole { listed, .. } => listed.binary_search(&file_id).is_ok(),
+                Now::Gone => false,
+            };
+            if part {
+                // The two settle together, and the file may be missing from the tree.
+                lock(&self.also_read).push((base_id, file_id));
             }
-            return Ok(Look::Settled(stray_part(piece, &now).map(owned)));
+            return Ok(match now {
+                Now::Broken { .. } => Look::Unsettled(None),
+                now => Look::Settled(stray_part(piece, &now).map(owned)),
+            });
         }
         if piece.record.attribute_list.is_none() {
             return Ok(Look::Settled(entry(piece.record).map(owned)));
@@ -771,8 +819,10 @@ impl ChangeSource for VolumeChanges<'_> {
                 Ok(record)
             }
             // A volume that gives no record at all is failing, which is an error.
-            Err(ScanError::Io(_))
-                if self.failures.too_many() && self.records_read.load(Ordering::Relaxed) > 0 =>
+            Err(ScanError::Io(error))
+                if Failures::is_damage(&error)
+                    && self.failures.too_many()
+                    && self.records_read.load(Ordering::Relaxed) > 0 =>
             {
                 Err(too_much_to_read())
             }

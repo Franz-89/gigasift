@@ -1619,3 +1619,126 @@ fn a_panic_cancels_the_reads_that_are_stuck() {
     assert!(!waited_out, "never cancelled");
     assert!(matches!(result, Err(ScanError::Io(_))), "{result:?}");
 }
+
+#[test]
+fn a_volume_that_goes_away_after_many_damaged_records_is_an_error() {
+    let gone = || std::io::Error::from_raw_os_error(DEVICE_NOT_READY);
+    let nonsense = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    for then in [gone as fn() -> std::io::Error, nonsense] {
+        let mut old = volume().scan();
+        let before = (everything(&old.tree), old.meta.clone());
+        let mut now = volume();
+        // The 256 largest files, read twice, use up the failures a volume can have.
+        let failed = AtomicUsize::new(0);
+        now.disk.record_hook = Box::new(move |number| {
+            if number < 204 {
+                return Ok(());
+            }
+            if failed.fetch_add(1, Ordering::Relaxed) < 512 {
+                return Err(std::io::Error::from_raw_os_error(CRC));
+            }
+            Err(then())
+        });
+        let result = refresh(&mut old, now, Vec::new());
+
+        let Err(ScanError::Io(error)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(error.kind(), then().kind());
+        assert_eq!((everything(&old.tree), old.meta), before);
+    }
+}
+
+/// A volume with file 24, whose sizes are in record 170.
+fn in_two_records() -> TestVolume {
+    let mut v = volume();
+    let list = list_entry(DATA, 0, reference(170, 1));
+    v.put(
+        24,
+        named(root(), "file").resident(ATTRIBUTE_LIST, "", &list),
+    );
+    v.put(
+        170,
+        RecordBuilder::new().base(reference(24, 1)).non_resident(
+            DATA,
+            "",
+            NonResident::plain(5, 20_000),
+        ),
+    );
+    v
+}
+
+fn grew(number: u64) -> Vec<(i64, Vec<u8>)> {
+    vec![entry(2, 5_000, reference(number, 1), root(), GREW, "file")]
+}
+
+#[test]
+fn an_extension_of_a_file_that_cannot_be_read_is_not_an_entry_of_its_own() {
+    for (old_volume, named_by_the_journal) in [
+        (in_two_records(), 170),
+        (in_two_records(), 24),
+        (volume(), 170),
+    ] {
+        let mut old = old_volume.scan();
+        let before = everything(&old.tree);
+        let mut now = in_two_records();
+        now.disk.bad_records = vec![(24, CRC)];
+        refresh(&mut old, now, grew(named_by_the_journal)).unwrap();
+
+        assert_eq!(everything(&old.tree), before, "{named_by_the_journal}");
+        assert_eq!(cursor(&old.meta), (77, 4_096), "{named_by_the_journal}");
+    }
+}
+
+/// [`in_two_records`] as scanned while record 24 could not be read: its sizes are apart.
+fn scanned_without_the_base() -> ScanOutcome {
+    let mut v = in_two_records();
+    let at = v.offset(24 * 1024) as usize;
+    v.disk.bytes[at + 0x14] = 0xFF;
+    v.scan()
+}
+
+#[test]
+fn a_file_that_can_be_read_again_takes_its_extension_back_once() {
+    let mut old = scanned_without_the_base();
+    assert!(old.tree.orphans().is_some());
+    let mut now = in_two_records();
+    let failed = AtomicUsize::new(0);
+    now.disk.record_hook = Box::new(move |number| {
+        if number == 24 && failed.fetch_add(1, Ordering::Relaxed) < 3 {
+            return Err(std::io::Error::from_raw_os_error(CRC));
+        }
+        Ok(())
+    });
+    refresh(&mut old, now, grew(24)).unwrap();
+
+    let expected = in_two_records().scan();
+    assert_eq!(everything(&old.tree), everything(&expected.tree));
+    assert_eq!(cursor(&old.meta), (77, 10_000));
+}
+
+#[test]
+fn a_file_read_before_it_listed_its_extension_is_read_again() {
+    let mut old = scanned_without_the_base();
+    let mut now = in_two_records();
+    // The first read of record 24, which is its own, finds it without the list.
+    let early = named(root(), "file");
+    now.disk.early_records = Mutex::new(vec![(24, early.build(), 1)]);
+    let asked = AtomicBool::new(false);
+    now.disk.record_hook = Box::new(move |number| {
+        if number == 24 {
+            asked.store(true, Ordering::Relaxed);
+        }
+        if number == 170 {
+            while !asked.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    });
+    refresh(&mut old, now, grew(24)).unwrap();
+
+    let expected = in_two_records().scan();
+    assert_eq!(everything(&old.tree), everything(&expected.tree));
+}
