@@ -16,9 +16,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use unhoard_core::record::Flags;
-use unhoard_core::scan::{Method, Progress, ScanOutcome, Scanner};
+use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::ntfs::layout::{load_layout, plan_reads};
 use unhoard_win::ntfs::reader::open_volume;
@@ -745,7 +749,8 @@ impl Drop for StandardUser {
 /// that is not elevated is `method_for`.
 ///
 /// It scans the system drive, and only reads it: a new virtual disk lets everyone read its
-/// volume, so no standard user would be refused there.
+/// volume, so no standard user would be refused there. Listing that whole drive takes many
+/// minutes, so the scan is cancelled as soon as the folders have given their first entries.
 #[test]
 #[ignore = "needs a virtual disk, made only in CI"]
 fn standard_user_falls_back_to_walk() {
@@ -759,20 +764,40 @@ fn standard_user_falls_back_to_walk() {
         Method::Walk
     );
 
-    let restricted = StandardUser::new();
-    let refused = File::open(format!(r"\\.\{system}"))
-        .map(drop)
-        .map_err(|error| error.kind());
-    let outcome = NtfsScanner::new(&volume).scan(&Progress::default());
-    drop(restricted);
+    let reason = Arc::new(Mutex::new(None));
+    let told = Arc::clone(&reason);
+    let scanner = NtfsScanner::new(&volume).on_fallback(move |error| {
+        *told.lock().unwrap() = Some(error.to_string());
+    });
+    let progress = Progress::default();
+    let ended = AtomicBool::new(false);
+    let (refused, result) = thread::scope(|scope| {
+        scope.spawn(|| {
+            // The index counts nothing before it is open, so what is counted is listed.
+            while progress.items() == 0 && !ended.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            progress.cancel();
+        });
+        let restricted = StandardUser::new();
+        let refused = File::open(format!(r"\\.\{system}"))
+            .map(drop)
+            .map_err(|error| error.kind());
+        let result = scanner.scan(&progress);
+        drop(restricted);
+        ended.store(true, Ordering::Relaxed);
+        (refused, result)
+    });
 
     assert_eq!(refused, Err(io::ErrorKind::PermissionDenied));
-    let outcome = outcome.unwrap();
-    assert_eq!(outcome.method, Method::Walk);
-    let tree = &outcome.tree;
-    assert!(
-        tree.children(tree.root())
-            .any(|id| tree.name(id).eq_ignore_ascii_case(b"Windows")),
-        "the folders of the drive were not listed"
+    assert_eq!(
+        reason.lock().unwrap().as_deref(),
+        Some(ScanError::AccessDenied.to_string().as_str())
     );
+    assert!(progress.items() > 0, "no folder was listed: {result:?}");
+    match result {
+        Err(ScanError::Cancelled) => {}
+        Ok(outcome) => assert_eq!(outcome.method, Method::Walk),
+        Err(error) => panic!("{error}"),
+    }
 }
