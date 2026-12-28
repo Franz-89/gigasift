@@ -47,6 +47,8 @@ struct Stand<'a> {
     /// Items the Bin does not take, and items whose move fails.
     refused: &'a [&'a str],
     failing: &'a [&'a str],
+    /// What their move fails with.
+    failure: Failure,
     /// Done once, after the next deletion.
     then: Hook<'a>,
     /// Done once, right before the next move and the next deletion.
@@ -154,7 +156,7 @@ impl Platform for Stand<'_> {
 
     fn recycle(&self, held: StandHeld) -> Result<Option<PathBuf>, RecycleError> {
         if held.named(self.failing) {
-            return Err(RecycleError::Failed(Failure::InUse));
+            return Err(RecycleError::Failed(self.failure.clone()));
         }
         run_once(&self.moving);
         drop(held.held);
@@ -356,6 +358,7 @@ impl Disk {
             moves: Cell::new(0),
             refused,
             failing,
+            failure: Failure::InUse,
             then: RefCell::new(None),
             moving: RefCell::new(None),
             deleting: RefCell::new(None),

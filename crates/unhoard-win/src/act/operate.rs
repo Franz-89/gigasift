@@ -48,9 +48,10 @@ mod forgood;
 mod kept;
 mod notes;
 
+use forgood::Deleted;
 #[cfg(test)]
 use forgood::delete_checked;
-pub use forgood::{LostCopies, delete_for_good, left_without_copy_for_good};
+pub use forgood::{LostCopies, SecondReview, delete_for_good};
 
 use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
@@ -642,22 +643,34 @@ where
     unsure.extend(taken_again.map(|(_, names)| names));
     outcome.rescan.append(&mut unsure);
     tell_of(&mut outcome, plan, &left);
-    let set_aside: Vec<Item> = plan
-        .items()
-        .iter()
-        .zip(&outcome.results)
-        .filter(|(_, done)| matches!(done.status, Status::SetAside(_)))
-        .map(|(item, _)| item.clone())
-        .collect();
+    let ended = |how: fn(&Status) -> bool| -> Vec<Item> {
+        let done = plan.items().iter().zip(&outcome.results);
+        done.filter(|(_, done)| how(&done.status))
+            .map(|(item, _)| item.clone())
+            .collect()
+    };
+    let set_aside = ended(|status| matches!(status, Status::SetAside(_)));
+    let moved = ended(may_be_moved);
     let tree = plan.tree();
     let lasting = |file_id| parts.platform.lasting_id(file_id);
     let parent_of = |node| tree.parent(node);
-    let noted = Noted::of(tree, &set_aside, kept_copies, lasting, parent_of);
+    let noted = Noted::of(tree, &set_aside, &moved, kept_copies, lasting, parent_of);
     Operated {
         noted,
+        deleted: Mutex::default(),
         origin: parts.platform.origin(),
         outcome,
         kept,
+    }
+}
+
+/// Whether an item that ended so may be in the Bin. A file in use, or one to which access is
+/// denied, is told as such only while it is where it was.
+fn may_be_moved(status: &Status) -> bool {
+    match status {
+        Status::InBin => true,
+        Status::Failed(failure) => !matches!(failure, Failure::InUse | Failure::Denied),
+        _ => false,
     }
 }
 

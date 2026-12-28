@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use unhoard_actions::{
-    Action, Choice, Ending, Guard, Irrevocable, Item, Logged, NoBin, Outcome, Place, PlaceKind,
-    Plan, Reason, Request, Skip, Status, Stop, read_journal, review_set_aside,
+    Action, Choice, Ending, Failure, Guard, Irrevocable, Item, Logged, NoBin, Outcome, Place,
+    PlaceKind, Plan, Reason, Request, Skip, Status, Stop, read_journal,
 };
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
@@ -15,10 +15,11 @@ use unhoard_core::scan::{Progress, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Options, find};
 use unhoard_win::act::{
-    DupeSource, Receipt, Step, WinPlatform, Withheld, at, delete_for_good, free, journal_path,
-    left_without_copy, left_without_copy_for_good, operate, use_the_bin,
+    Change as Asked, DupeSource, Receipt, Step, WinPlatform, Withheld, at, delete_for_good, free,
+    journal_path, left_without_copy, misreport, operate, refuse_with, use_the_bin,
 };
 use unhoard_win::walk::WalkScanner;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
 use super::*;
 use crate::ci_disk::{expected, volume_name, windows_volume};
@@ -654,6 +655,49 @@ fn cancelled_halfway_the_rest_stays() {
     scanned.assert_agrees(outcome, &[]);
 }
 
+/// A file in use and one to which access is denied are told so only while they are where they
+/// were: a second review counts them as copies that stay.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn a_move_that_was_carried_out_is_never_told_as_in_use_or_denied() {
+    let disk = Disk::new();
+    let refusals = [
+        (ERROR_ACCESS_DENIED, Failure::Denied),
+        (ERROR_SHARING_VIOLATION, Failure::InUse),
+    ];
+    for (code, told) in refusals {
+        for carried_out in [false, true] {
+            let folder = disk.folder();
+            selection(&folder);
+            let scanned = Scanned::new(&disk, &folder);
+            let request = Request {
+                node: scanned.node("a1.bin"),
+                choice: Choice::Recycle,
+            };
+            let guard = Guard::new(&scanned.tree, &[]).unwrap();
+            let plan = Plan::new(&guard, &[request]);
+            let refused = match carried_out {
+                true => misreport(Asked::Move, 1, code),
+                false => refuse_with(Asked::Move, 1, code),
+            };
+
+            let progress = Progress::default();
+            let operated = operate(&scanned.platform, &plan, &[], &progress).unwrap();
+            drop(refused);
+
+            let status = &operated.outcome().results[0].status;
+            match carried_out {
+                true => assert!(matches!(status, Status::InBin), "{code}: {status:?}"),
+                false => assert!(
+                    matches!(status, Status::Failed(why) if *why == told),
+                    "{code}: {status:?}"
+                ),
+            }
+            assert_eq!(there(&scanned.at("a1.bin")), !carried_out, "{code}");
+        }
+    }
+}
+
 /// Every file and folder of the raw folder of the Bin, whether or not Windows would show it.
 fn bin_raw(disk: &Disk) -> BTreeMap<PathBuf, Vec<u8>> {
     match disk.bin().is_dir() {
@@ -749,14 +793,11 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
         kind: PlaceKind::Locked,
     };
     let guard = Guard::new(&scanned.tree, &[place]).unwrap();
-    let second = review_set_aside(&guard, &first.outcome().set_aside, &scanned.platform);
-    assert!(second.lost().is_empty() && second.refused().is_empty());
-    assert!(
-        left_without_copy_for_good(&second, &first)
-            .unwrap()
-            .is_empty()
-    );
-    let deleted = paths(&scanned.tree, second.items());
+    let all: Vec<usize> = (0..first.outcome().set_aside.len()).collect();
+    let second = first.review_again(&guard, &scanned.platform, &all).unwrap();
+    assert!(second.plan().lost().is_empty() && second.plan().refused().is_empty());
+    assert!(second.left_without_copy().is_empty());
+    let deleted = paths(&scanned.tree, second.plan().items());
     let mut listed = deleted.clone();
     listed.sort();
     let mut expected = chosen.map(str::to_owned);
@@ -765,7 +806,7 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
 
     let consent = Irrevocable::confirmed_by_user();
     let progress = Progress::default();
-    let done = delete_for_good(&scanned.platform, second, consent, &first, &progress).unwrap();
+    let done = delete_for_good(&scanned.platform, second, consent, &progress).unwrap();
 
     assert!(done.stopped.is_none(), "{:?}", done.stopped);
     for item in &done.results {
@@ -845,11 +886,11 @@ fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
     assert_eq!(moved_in, expected);
 
     let guard = Guard::new(&scanned.tree, &[]).unwrap();
-    let second = review_set_aside(&guard, &outcome.set_aside, &scanned.platform);
-    assert_eq!(paths(&scanned.tree, second.items()), ["big.bin"]);
+    let second = first.review_again(&guard, &scanned.platform, &[0]).unwrap();
+    assert_eq!(paths(&scanned.tree, second.plan().items()), ["big.bin"]);
     let consent = Irrevocable::confirmed_by_user();
     let progress = Progress::default();
-    let done = delete_for_good(&scanned.platform, second, consent, &first, &progress).unwrap();
+    let done = delete_for_good(&scanned.platform, second, consent, &progress).unwrap();
 
     assert!(
         matches!(done.results[0].status, Status::Deleted),

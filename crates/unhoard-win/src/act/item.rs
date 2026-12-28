@@ -109,8 +109,9 @@ pub(super) struct Seen {
     entry: i64,
 }
 
-/// What a handle tells of which file it is of and of its last change. Two handles that tell the
-/// same are of one file, which was not written to between.
+/// What a handle tells of which file it is of and of its last change. Two handles of one file
+/// that was not written to between tell the same. The reverse holds as far as the volume tells:
+/// where it gives no id, journal or time of the last change, two files can tell the same too.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub(super) struct Stamped {
     id: Option<[u8; 16]>,

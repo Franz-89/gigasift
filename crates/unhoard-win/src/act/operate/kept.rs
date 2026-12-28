@@ -10,6 +10,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use unhoard_actions::{
     Action, Ending, Failure, Freeing, InBin, Intent, Irrevocable, Journal, Ledger, Outcome,
@@ -24,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     READ_CONTROL,
 };
 
-use super::{JOURNAL_LIMIT, LOG_NAME, Noted, OnDisk, Origin, disk_path};
+use super::{Deleted, JOURNAL_LIMIT, LOG_NAME, Noted, OnDisk, Origin, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
 };
@@ -366,6 +367,7 @@ pub struct Operated<R> {
     pub(super) origin: Origin,
     /// For a second review of what was set aside.
     pub(super) noted: Noted,
+    pub(super) deleted: Mutex<Deleted>,
 }
 
 impl<R> Operated<R> {
@@ -491,6 +493,7 @@ where
         kept,
         origin,
         noted,
+        deleted,
     } = operated;
     let bin = outcome.bin;
     // An error would take `operated` with it, and what is in the Bin could not be freed any
@@ -536,6 +539,7 @@ where
             kept,
             origin,
             noted,
+            deleted,
         },
     }
 }
