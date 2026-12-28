@@ -459,6 +459,75 @@ mod tests {
         }
     }
 
+    /// It says nothing of the Bin, as nothing was asked to go there. Here the item is elsewhere, as
+    /// if it could not tell where it is.
+    #[test]
+    fn a_card_is_taken_back_wherever_the_item_is_if_it_was_not_moved() {
+        for step in [Step::CardMade, Step::CardWritten] {
+            let place = Place::new();
+            let asking = open_item(&place.path("item.txt"));
+            let item = regrip(&asking, Grip::ALONE).unwrap();
+            drop(asking);
+            let same = item.try_clone().unwrap();
+            let root = open_folder(place.root.path());
+            hooks::at(step, move || {
+                rename_into(&same, &root, "away.txt".as_ref()).unwrap();
+                panic!("as a fault would");
+            });
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                let names = || Names::new("item.txt".as_ref());
+                enter(&item, &place.bin, &bytes(), names).map(drop)
+            }));
+            assert!(ended.is_err());
+            assert_eq!(place.names(), [""; 0]);
+            drop(item);
+            assert_eq!(fs::read(place.path("away.txt")).unwrap(), b"text");
+        }
+    }
+
+    /// What is marked for deletion and still open tells nothing but an error.
+    #[test]
+    fn an_error_for_every_name_is_told() {
+        let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        for (name, marked, expected) in [
+            ("$RAAAAAA.txt", true, denied.to_string()),
+            ("$IAAAAAA.txt", true, denied.to_string()),
+            (
+                "$RAAAAAA.txt",
+                false,
+                "no name was free in the Bin".to_string(),
+            ),
+            (
+                "$IAAAAAA.txt",
+                false,
+                "no name was free in the Bin".to_string(),
+            ),
+        ] {
+            let place = Place::new();
+            let other = place.path("bin").join(name);
+            fs::write(&other, "another").unwrap();
+            let open = marked.then(|| {
+                let open = Grip {
+                    access: Grip::ALONE.access,
+                    share: Grip::ASKING.share,
+                };
+                let open = regrip(&open_item(&other), open).unwrap();
+                let delete = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+                // SAFETY: the information class takes this type.
+                unsafe { set(&open, FileDispositionInfo, &delete) }.unwrap();
+                open
+            });
+            let always = || names_of(["AAAAAA"]).next().unwrap();
+            let Failure::Other(why) = place.enter_as("item.txt", always).unwrap_err() else {
+                panic!("not told");
+            };
+            assert!(why.contains(&expected), "{name} {marked}: {why}");
+            drop(open);
+            assert_eq!(place.names().len(), usize::from(!marked));
+            assert_eq!(fs::read(place.path("item.txt")).unwrap(), b"text");
+        }
+    }
+
     #[test]
     fn who_does_not_let_an_item_move_is_told() {
         let place = Place::new();

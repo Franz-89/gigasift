@@ -33,9 +33,9 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    /// For the volume with this GUID, in its braces. Fails if anything there cannot be read or is
-    /// not a number.
-    pub(super) fn read(guid: &str) -> io::Result<Self> {
+    /// Of this account, for the volume with this GUID, in its braces. Fails if anything there cannot
+    /// be read or is not a number.
+    pub(super) fn read(_account: &str, guid: &str) -> io::Result<Self> {
         let policy = |hive| number(hive, POLICIES, "NoRecycleFiles");
         let volume = |name| number(HKEY_CURRENT_USER, &format!(r"{VOLUMES}\{guid}"), name);
         Ok(Self {
@@ -101,6 +101,7 @@ fn number(hive: HKEY, key: &str, name: &str) -> io::Result<Option<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::current_user;
 
     const GIGABYTE: u64 = 1 << 30;
 
@@ -180,7 +181,15 @@ mod tests {
         // Text.
         assert!(read(windows, "ProductName").is_err());
 
-        let nobody = Settings::read("{00000000-0000-0000-0000-000000000000}").unwrap();
+        let guid = "{00000000-0000-0000-0000-000000000000}";
+        let nobody = Settings::read(&current_user().unwrap(), guid).unwrap();
         assert_eq!((nobody.off, nobody.megabytes), (None, None));
+    }
+
+    /// Those that Windows would use by itself may be other ones.
+    #[test]
+    fn an_account_whose_settings_are_not_there_has_none() {
+        let nobody = Settings::read("S-1-5-21-1-2-3-1002", "{0}");
+        assert_eq!(nobody.unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 }
