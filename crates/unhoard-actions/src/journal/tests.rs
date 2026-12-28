@@ -571,6 +571,22 @@ fn what_an_interrupted_shortening_left_behind_is_overwritten() {
 }
 
 #[test]
+fn a_shortening_writes_into_no_file_that_it_finds() {
+    const DOCUMENT: &[u8] = b"the only copy of something\nof two lines\n";
+    let (folder, log) = folder();
+    let document = folder.path().join("document");
+    fs::write(&document, DOCUMENT).unwrap();
+    fs::hard_link(&document, folder.path().join("log.new")).unwrap();
+    let mut journal = Journal::open(&log, entry_bytes() * 4).unwrap();
+
+    numbered(&mut journal, 10..15);
+
+    assert_eq!(fs::read(&document).unwrap(), DOCUMENT);
+    assert!(!folder.path().join("log.new").exists());
+    assert_eq!(names(&read_journal(&log).unwrap()).last().unwrap(), "14");
+}
+
+#[test]
 fn a_log_that_cannot_be_shortened_still_takes_lines_and_is_tried_again_later() {
     let (folder, log) = folder();
     let new = folder.path().join("log.new");
