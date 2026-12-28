@@ -25,7 +25,6 @@ use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -86,8 +85,8 @@ struct BinVolume {
 /// The Bin that an item would go to.
 struct Bin {
     volume: BinVolume,
-    /// Whose folder it has, on a volume with one for each user.
-    user: Option<String>,
+    /// Whose settings count, and whose folder it has on a volume with one for each user.
+    account: String,
     capacity: u64,
     /// The characters of the path of its entries, up to their name.
     path: usize,
@@ -176,7 +175,10 @@ impl WinPlatform {
         let folders = folders.map_err(RecycleError::NoBin)?;
         let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
         // Another item can have taken long to go.
-        let capacity = bin.volume.capacity().map_err(RecycleError::NoBin)?;
+        let capacity = bin
+            .volume
+            .capacity(&bin.account)
+            .map_err(RecycleError::NoBin)?;
         // The item comes last, as nothing keeps what is in a folder from changing.
         let taken = self.taken(Some(&folders));
         let accepted = self.content(&own, elsewhere.get()).and_then(|content| {
@@ -288,6 +290,11 @@ impl WinPlatform {
             folder,
             &mut |folder, number, entry| {
                 count += 1;
+                // Before it is opened, which it may not let us do.
+                if is_elsewhere(entry.attributes) {
+                    content = cloud;
+                    return Ok(Next::End);
+                }
                 let found = self.entry_state(folder, entry)?;
                 let Listed { state, id, .. } = found;
                 if found.elsewhere {
@@ -351,7 +358,7 @@ impl Bin {
                 let root = self.volume.root.clone();
                 shell.ask(PATIENCE, move || ask_windows_for_a_bin(&root))
             },
-            || hold_folders(&self.volume.root, self.user.as_deref()),
+            || hold_folders(&self.volume.root, self.volume.user(&self.account)),
             |pause| {
                 hooks::reached(Step::BinHalfMade);
                 thread::sleep(pause);
@@ -374,8 +381,8 @@ impl Bin {
             content: same(&names.content)?,
             card: same(&names.card)?,
             mark: Mark::of(root, &volume_facts(root).ok()?).ok()?,
+            user: self.volume.user(&self.account).map(str::to_owned),
             root: self.volume.root.into(),
-            user: self.user,
             names,
         })
     }
@@ -416,8 +423,9 @@ fn complete(
 /// of the Bin.
 #[derive(Default)]
 pub(super) struct Shell {
-    /// It left a question without an answer, and is not asked again.
-    silent: AtomicBool,
+    /// Whether it left a question without an answer: then it is not asked again. Held while it is
+    /// asked, so that whoever waits meanwhile asks nothing after that either.
+    silent: Mutex<bool>,
 }
 
 impl Shell {
@@ -428,7 +436,8 @@ impl Shell {
         patience: Duration,
         question: impl FnOnce() -> bool + Send + 'static,
     ) -> Option<bool> {
-        if self.silent.load(Ordering::Relaxed) {
+        let mut silent = self.silent.lock().unwrap_or_else(PoisonError::into_inner);
+        if *silent {
             return None;
         }
         let (answer, answered) = mpsc::channel();
@@ -441,7 +450,7 @@ impl Shell {
             Ok(made) => Some(made),
             Err(RecvTimeoutError::Disconnected) => Some(false),
             Err(RecvTimeoutError::Timeout) => {
-                self.silent.store(true, Ordering::Relaxed);
+                *silent = true;
                 None
             }
         }
@@ -484,16 +493,16 @@ fn hold_folders(root: &str, user: Option<&str>) -> Result<Found, NoBin> {
 /// The Bin of this volume for an open item, which is at `place` there. It makes nothing.
 fn find(volume: BinVolume, item: &File, place: &[u16]) -> Result<(Bin, Found), NoBin> {
     let real = RealPlace::hold(item).ok_or(NoBin::Unknown)?;
-    let capacity = volume.capacity()?;
-    let user = volume.per_user.then(current_user).transpose();
-    let user = user.map_err(|_| NoBin::Unknown)?;
-    let found = hold_folders(&volume.root, user.as_deref())?;
+    let account = current_user().map_err(|_| NoBin::Unknown)?;
+    let capacity = volume.capacity(&account)?;
+    let user = volume.user(&account);
+    let found = hold_folders(&volume.root, user)?;
     // The letter, or the folder where the volume is mounted.
     let mount = real.path.len().saturating_sub(place.len());
-    let inner = user.as_ref().map_or(0, |user| user.len() + 1);
+    let inner = user.map_or(0, |user| user.len() + 1);
     let bin = Bin {
         volume,
-        user,
+        account,
         capacity,
         path: mount + folders::NAME.len() + 2 + inner,
         place: real,
@@ -553,9 +562,14 @@ impl BinVolume {
         })
     }
 
-    /// Of its Bin for this user, as the settings are now.
-    fn capacity(&self) -> Result<u64, NoBin> {
-        let settings = Settings::read(self.guid()).map_err(|_| NoBin::Unknown)?;
+    /// Whose folder its Bin has for this account, if it has one for each.
+    fn user<'a>(&self, account: &'a str) -> Option<&'a str> {
+        self.per_user.then_some(account)
+    }
+
+    /// Of its Bin for this account, as the settings are now.
+    fn capacity(&self, account: &str) -> Result<u64, NoBin> {
+        let settings = Settings::read(account, self.guid()).map_err(|_| NoBin::Unknown)?;
         settings.capacity(self.total)
     }
 

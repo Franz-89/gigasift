@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tempfile::TempDir;
 use unhoard_actions::{Deletion, Entry, Platform};
@@ -248,6 +248,19 @@ fn what_leaves_the_disk_during_the_count_is_noticed() {
     });
     assert_eq!(content_of(root.path()).map(|told| told.cloud), Ok(true));
     assert!(!hooks::forget(Step::EntryListed));
+}
+
+/// Some of these cannot even be opened.
+#[test]
+fn what_the_folder_tells_to_be_elsewhere_is_not_opened() {
+    let root = TempDir::new().unwrap();
+    let item = root.path().join("item");
+    fs::create_dir(&item).unwrap();
+    fs::write(item.join("a"), "text").unwrap();
+    set_attributes(&item.join("a"), FILE_ATTRIBUTE_OFFLINE);
+    hooks::at(Step::EntryListed, || panic!("it was opened"));
+    assert_eq!(content_of(root.path()).map(|told| told.cloud), Ok(true));
+    assert!(hooks::forget(Step::EntryListed));
 }
 
 /// So that the Bin gives the same answer before the item is held for it.
@@ -585,7 +598,7 @@ fn an_item_without_an_id_has_no_receipt() {
                 total: 0,
                 per_user: true,
             },
-            user: Some(USER.to_string()),
+            account: USER.to_string(),
             capacity: 0,
             path: 0,
             place: RealPlace::hold(&item).unwrap(),
@@ -710,6 +723,26 @@ fn a_shell_that_does_not_answer_is_not_asked_again() {
     assert_eq!(shell.ask(long, || true), Some(true));
     assert_eq!(shell.ask(long, || panic!("as a fault would")), Some(false));
     assert_eq!(shell.ask(long, || false), Some(false));
+}
+
+/// Whoever comes while another waits for the answer waits too, and then asks nothing.
+#[test]
+fn a_shell_that_does_not_answer_one_is_not_asked_by_another() {
+    let shell = Shell::default();
+    let (never, waiting) = mpsc::channel::<()>();
+    let (asked, first_asked) = mpsc::channel();
+    thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            shell.ask(Duration::from_millis(500), move || {
+                asked.send(()).unwrap();
+                waiting.recv().is_ok()
+            })
+        });
+        first_asked.recv().unwrap();
+        assert_eq!(shell.ask(Duration::from_secs(60), || true), None);
+        assert_eq!(first.join().unwrap(), None);
+    });
+    drop(never);
 }
 
 /// Windows would follow it, and make the rest wherever it leads.

@@ -51,13 +51,26 @@ pub(super) fn enter(
     for _ in 0..TRIES {
         let names = names();
         // A card would tell of a content that is not ours.
-        if is_taken(folder, &names.content).map_err(|error| no_card(&error))? {
-            continue;
+        match is_taken(folder, &names.content) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            // This name may be on its way out, and another one free.
+            Err(error) if is_denied(&error) => {
+                last = no_card(&error);
+                continue;
+            }
+            Err(error) => return Err(no_card(&error)),
         }
         let file = match make_card(folder, &names.card) {
             Ok(file) => file,
-            Err(_) if is_taken(folder, &names.card).unwrap_or(false) => continue,
-            Err(error) => return Err(no_card(&error)),
+            Err(error) => match is_taken(folder, &names.card) {
+                Ok(true) => continue,
+                Err(why) if is_denied(&why) => {
+                    last = no_card(&error);
+                    continue;
+                }
+                _ => return Err(no_card(&error)),
+            },
         };
         let mut pending = Pending {
             file: Some(file),
@@ -66,6 +79,7 @@ pub(super) fn enter(
             folder,
             item,
             before: &before,
+            tried: false,
         };
         hooks::reached(Step::CardMade);
         let written = hooks::asked(Change::Write, || {
@@ -78,6 +92,7 @@ pub(super) fn enter(
             return Err(no_card(&error));
         }
         hooks::reached(Step::CardWritten);
+        pending.tried = true;
         let moved = hooks::asked(Change::Move, || rename_into(item, folder, &names.content));
         let file = pending.keep();
         let Err(why) = moved else {
@@ -123,6 +138,8 @@ struct Pending<'a> {
     item: &'a File,
     /// Where the item was.
     before: &'a [u16],
+    /// Whether the item was asked to move.
+    tried: bool,
 }
 
 impl Pending<'_> {
@@ -141,7 +158,7 @@ impl Drop for Pending<'_> {
             return;
         };
         // An item that did move would be lost without its card.
-        if place_of(self.item).is_ok_and(|place| place == self.before) {
+        if !self.tried || place_of(self.item).is_ok_and(|place| place == self.before) {
             _ = take_back(file, self.folder, self.name, self.length);
         }
     }
@@ -163,6 +180,10 @@ fn make_card(folder: &File, name: &OsStr) -> io::Result<File> {
             ptr::null(),
         )
     }
+}
+
+fn is_denied(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 fn no_card(error: &io::Error) -> Failure {
@@ -456,6 +477,75 @@ mod tests {
             let ended = catch_unwind(AssertUnwindSafe(|| place.enter("item.txt").map(drop)));
             assert!(ended.is_err());
             place.assert_untouched();
+        }
+    }
+
+    /// It says nothing of the Bin, as nothing was asked to go there. Here the item is elsewhere, as
+    /// if it could not tell where it is.
+    #[test]
+    fn a_card_is_taken_back_wherever_the_item_is_if_it_was_not_moved() {
+        for step in [Step::CardMade, Step::CardWritten] {
+            let place = Place::new();
+            let asking = open_item(&place.path("item.txt"));
+            let item = regrip(&asking, Grip::ALONE).unwrap();
+            drop(asking);
+            let same = item.try_clone().unwrap();
+            let root = open_folder(place.root.path());
+            hooks::at(step, move || {
+                rename_into(&same, &root, "away.txt".as_ref()).unwrap();
+                panic!("as a fault would");
+            });
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                let names = || Names::new("item.txt".as_ref());
+                enter(&item, &place.bin, &bytes(), names).map(drop)
+            }));
+            assert!(ended.is_err());
+            assert_eq!(place.names(), [""; 0]);
+            drop(item);
+            assert_eq!(fs::read(place.path("away.txt")).unwrap(), b"text");
+        }
+    }
+
+    /// What is marked for deletion and still open tells nothing but an error.
+    #[test]
+    fn an_error_for_every_name_is_told() {
+        let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        for (name, marked, expected) in [
+            ("$RAAAAAA.txt", true, denied.to_string()),
+            ("$IAAAAAA.txt", true, denied.to_string()),
+            (
+                "$RAAAAAA.txt",
+                false,
+                "no name was free in the Bin".to_string(),
+            ),
+            (
+                "$IAAAAAA.txt",
+                false,
+                "no name was free in the Bin".to_string(),
+            ),
+        ] {
+            let place = Place::new();
+            let other = place.path("bin").join(name);
+            fs::write(&other, "another").unwrap();
+            let open = marked.then(|| {
+                let open = Grip {
+                    access: Grip::ALONE.access,
+                    share: Grip::ASKING.share,
+                };
+                let open = regrip(&open_item(&other), open).unwrap();
+                let delete = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+                // SAFETY: the information class takes this type.
+                unsafe { set(&open, FileDispositionInfo, &delete) }.unwrap();
+                open
+            });
+            let always = || names_of(["AAAAAA"]).next().unwrap();
+            let Failure::Other(why) = place.enter_as("item.txt", always).unwrap_err() else {
+                panic!("not told");
+            };
+            assert!(why.contains(&expected), "{name} {marked}: {why}");
+            drop(open);
+            assert_eq!(place.names().len(), usize::from(!marked));
+            assert_eq!(fs::read(place.path("item.txt")).unwrap(), b"text");
         }
     }
 

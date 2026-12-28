@@ -1,5 +1,9 @@
 //! What the Bin does not take stays where it is.
 
+use windows_sys::Win32::System::Registry::{
+    HKEY_USERS, KEY_READ, RegCloseKey, RegOpenKeyExW, RegOverridePredefKey,
+};
+
 use super::*;
 
 #[test]
@@ -143,6 +147,56 @@ fn what_the_bin_does_not_take_stays() {
         drop(writer);
         assert!(there(&real));
     }
+}
+
+/// What this process takes for the settings of its user are those of another one, until this is
+/// dropped. It is so for good if a thread that acted for somebody else was the first to need them.
+struct OtherSettings;
+
+impl OtherSettings {
+    fn new() -> Self {
+        let mut other = ptr::null_mut();
+        let name = wide(".DEFAULT");
+        // SAFETY: the name is null-terminated and `other` is writable.
+        let error = unsafe { RegOpenKeyExW(HKEY_USERS, name.as_ptr(), 0, KEY_READ, &mut other) };
+        assert_eq!(error, 0);
+        // SAFETY: the key is open, and Windows keeps one of its own.
+        let errors = unsafe {
+            [
+                RegOverridePredefKey(HKEY_CURRENT_USER, other),
+                RegCloseKey(other),
+            ]
+        };
+        assert_eq!(errors, [0, 0]);
+        Self
+    }
+}
+
+impl Drop for OtherSettings {
+    fn drop(&mut self) {
+        // SAFETY: without a key it is the one of the user again.
+        unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, ptr::null_mut()) };
+    }
+}
+
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn the_settings_are_of_whoever_owns_the_bin() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let item = file(folder.join("a.txt"), 10);
+    let ours = Ours::new(&disk, &folder);
+    for what in ["policy", "off", "capacity"] {
+        disk.reset();
+        shell(&["query".into()]);
+        turn_off(what);
+        let _other = OtherSettings::new();
+        ours.refused(&disk, &item, 10, NoBin::Disabled);
+    }
+    disk.reset();
+    let _other = OtherSettings::new();
+    ours.put(&item).unwrap();
+    assert!(!there(&item));
 }
 
 #[test]

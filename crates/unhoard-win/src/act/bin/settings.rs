@@ -9,8 +9,8 @@ use std::ptr;
 use unhoard_actions::NoBin;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6464KEY,
-    RegGetValueW,
+    HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6464KEY,
+    RegCloseKey, RegGetValueW, RegOpenKeyExW,
 };
 
 const VOLUMES: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
@@ -33,14 +33,15 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    /// For the volume with this GUID, in its braces. Fails if anything there cannot be read or is
-    /// not a number.
-    pub(super) fn read(guid: &str) -> io::Result<Self> {
+    /// Of the account with this security id, for the volume with this GUID, in its braces. Fails if
+    /// anything there cannot be read or is not a number.
+    pub(super) fn read(account: &str, guid: &str) -> io::Result<Self> {
+        let account = Hive::of(account)?;
         let policy = |hive| number(hive, POLICIES, "NoRecycleFiles");
-        let volume = |name| number(HKEY_CURRENT_USER, &format!(r"{VOLUMES}\{guid}"), name);
+        let volume = |name| number(account.0, &format!(r"{VOLUMES}\{guid}"), name);
         Ok(Self {
             machine_policy: policy(HKEY_LOCAL_MACHINE)?,
-            user_policy: policy(HKEY_CURRENT_USER)?,
+            user_policy: policy(account.0)?,
             off: volume("NukeOnDelete")?,
             megabytes: volume("MaxCapacity")?,
         })
@@ -73,8 +74,36 @@ pub(super) fn has_room(capacity: u64, taken: u64, size: u64) -> bool {
     after <= capacity
 }
 
+/// The settings of one account, open. Not `HKEY_CURRENT_USER`: that stays for the whole process
+/// those of whoever needed it first, maybe a thread that acted for somebody else.
+struct Hive(HKEY);
+
+impl Hive {
+    /// By the security id of the account. Fails if its settings are not loaded.
+    fn of(account: &str) -> io::Result<Self> {
+        let account = wide(account);
+        let mut hive = ptr::null_mut();
+        // SAFETY: the name is null-terminated and `hive` is writable.
+        let code = unsafe { RegOpenKeyExW(HKEY_USERS, account.as_ptr(), 0, KEY_READ, &mut hive) };
+        match code {
+            ERROR_SUCCESS => Ok(Self(hive)),
+            code => Err(io::Error::from_raw_os_error(code as i32)),
+        }
+    }
+}
+
+impl Drop for Hive {
+    fn drop(&mut self) {
+        // SAFETY: opened by `Hive::of`, and nothing else owns it.
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    OsStr::new(text).encode_wide().chain([0]).collect()
+}
+
 fn number(hive: HKEY, key: &str, name: &str) -> io::Result<Option<u32>> {
-    let wide = |text: &str| -> Vec<u16> { OsStr::new(text).encode_wide().chain([0]).collect() };
     let (key, name) = (wide(key), wide(name));
     let mut value = 0u32;
     let mut size = mem::size_of_val(&value) as u32;
@@ -101,6 +130,7 @@ fn number(hive: HKEY, key: &str, name: &str) -> io::Result<Option<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::current_user;
 
     const GIGABYTE: u64 = 1 << 30;
 
@@ -180,7 +210,15 @@ mod tests {
         // Text.
         assert!(read(windows, "ProductName").is_err());
 
-        let nobody = Settings::read("{00000000-0000-0000-0000-000000000000}").unwrap();
+        let guid = "{00000000-0000-0000-0000-000000000000}";
+        let nobody = Settings::read(&current_user().unwrap(), guid).unwrap();
         assert_eq!((nobody.off, nobody.megabytes), (None, None));
+    }
+
+    /// Those that Windows would use by itself may be other ones.
+    #[test]
+    fn an_account_whose_settings_are_not_there_has_none() {
+        let nobody = Settings::read("S-1-5-21-1-2-3-1002", "{0}");
+        assert_eq!(nobody.unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 }
