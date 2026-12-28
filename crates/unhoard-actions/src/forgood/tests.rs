@@ -1525,3 +1525,14 @@ fn cancelling_during_the_check_of_the_caller_opens_nothing_in_the_bin() {
     assert_eq!(freed_letters(&freed), "S");
     assert_eq!(*sim.log.borrow(), Vec::<String>::new());
 }
+
+#[test]
+fn a_final_plan_tells_the_tree_it_was_made_from() {
+    let sim = small();
+    let tree = sim.scan();
+    let aside = set_aside(&sim, &tree, &["work/old"]);
+
+    let plan = review(&sim, &tree, &aside);
+
+    assert!(std::ptr::eq(plan.tree(), &tree));
+}

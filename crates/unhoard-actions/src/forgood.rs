@@ -43,7 +43,12 @@ pub struct FinalPlan<'t> {
     lost: Vec<Lost>,
 }
 
-impl FinalPlan<'_> {
+impl<'t> FinalPlan<'t> {
+    /// The tree the plan was made from.
+    pub fn tree(&self) -> &'t Tree {
+        self.plan.tree()
+    }
+
     /// Each has the action [`Action::DeleteForGood`].
     pub fn items(&self) -> &[Item] {
         self.plan.items()
