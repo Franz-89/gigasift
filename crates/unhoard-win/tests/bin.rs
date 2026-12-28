@@ -2640,6 +2640,9 @@ fn a_bin_of_our_own() {
         ("order 2 0 1", true),
         ("order 2 1 0", true),
     ] {
+        if what.starts_with("order") && !has_access {
+            continue;
+        }
         remove(&disk.bin());
         for (folder, rights) in folders.iter().zip(&rights) {
             fs::create_dir(folder).unwrap();
@@ -2656,7 +2659,7 @@ fn a_bin_of_our_own() {
         if has_access && what.starts_with("only") {
             everyone(&disk.bin());
         }
-        if let Some(order) = what.strip_prefix("order ").filter(|_| has_access) {
+        if let Some(order) = what.strip_prefix("order ") {
             let list = list_of(&rights[1]);
             let entries: Vec<&str> = list["D:P(".len()..list.len() - 1].split(")(").collect();
             assert_eq!(entries.len(), 3, "{list}");

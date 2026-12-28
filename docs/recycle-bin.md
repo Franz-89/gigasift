@@ -333,8 +333,9 @@ above.** `IFileOperation` is not used, not even as a fallback.
   check of the size cannot close it, because the process may use a capacity it read earlier.
 - With the move by handle no way was found to lose anything, and the item moved is the one that was
   opened and checked.
-- An item that does not fit is refused, never moved beyond the capacity: Windows may drop such an
-  entry, and older ones with it, whenever it likes.
+- An item that does not fit when it is counted is refused, not moved beyond the capacity: Windows
+  may drop such an entry, and older ones with it, whenever it likes. Only a folder that grows by
+  more than the margin between the count and the move can still end there.
 - The price is a format that Microsoft does not document. Whatever differs from what is described
   here (version of the card, access of the folder, kind of volume) is refused with `NoBin::Unknown`,
   and the tests are repeated on new versions of Windows.
