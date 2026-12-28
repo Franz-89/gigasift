@@ -208,7 +208,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
 
 /// The time of the last change, if it is one. FAT and exFAT keep none, whatever is answered for
 /// them, and nobody can set the zero that stands for none.
-fn recorded_change(value: i64, file_system: &str) -> Option<i64> {
+pub(super) fn recorded_change(value: i64, file_system: &str) -> Option<i64> {
     let kept = !["FAT", "FAT32", "exFAT"]
         .iter()
         .any(|without| file_system.eq_ignore_ascii_case(without));
@@ -319,12 +319,12 @@ fn keeps_streams(file: &File) -> io::Result<bool> {
 }
 
 /// What the volume of an open file says of itself.
-struct FileSystem {
-    name: String,
+pub(super) struct FileSystem {
+    pub(super) name: String,
     features: u32,
 }
 
-fn volume_of_file(file: &File) -> io::Result<FileSystem> {
+pub(super) fn volume_of_file(file: &File) -> io::Result<FileSystem> {
     let mut features = 0;
     let mut name = [0u16; 64];
     // SAFETY: the handle is open, `features` and `name` are writable for the length passed and

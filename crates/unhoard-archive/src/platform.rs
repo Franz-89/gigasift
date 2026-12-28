@@ -18,6 +18,11 @@ pub trait Platform: Sync {
     /// Seconds to add to UTC to get the local time at that moment: zip dates are local.
     fn utc_offset(&self, unix_seconds: i64) -> i32;
 
+    /// The archive is written under its temporary name and is about to be checked: from
+    /// here on a caller that has to know it stays as checked can keep it from being written
+    /// to. It must stay free to be renamed and removed.
+    fn written(&self, _temporary: &Path) {}
+
     /// Renames a file to a name that must be free, in one atomic system call that
     /// fails with [`io::ErrorKind::AlreadyExists`] if `to` exists: `MoveFileExW`
     /// without `MOVEFILE_REPLACE_EXISTING` on Windows, `renamex_np` with

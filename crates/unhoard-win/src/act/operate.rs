@@ -7,9 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, Metadata};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read};
 use std::iter;
+use std::os::windows::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,10 +25,11 @@ use unhoard_archive::{ErrorKind, Facts, Options, check_unchanged, create, estima
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::{Group, Mismatch, Source, Stamp, VerifyError, verify};
+use unhoard_dupes::{Group, Mismatch, Source, VerifyError, verify};
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 
 use crate::store::{Store, hold_private};
-use crate::walk::{join, os_name, verbatim};
+use crate::walk::{identity_of, join, os_name, verbatim};
 
 #[cfg(test)]
 mod tests;
@@ -42,8 +44,53 @@ mod kept;
     )
 )]
 pub(crate) use kept::free_with;
-pub use kept::{Altered, Kept, Unkept};
-use kept::{Standing, Stood, shown, sight};
+pub use kept::{Altered, Operated, Released, Unkept};
+use kept::{Hold, Kept, Seen, Sight, Standing, Stood, hold_file, shown, sight_of};
+
+/// The groups, by their place in the list, of which the plan leaves no copy, folders chosen
+/// whole included. A copy that is zipped stays in the archive; a folder out of which something
+/// is chosen is no whole copy.
+pub fn left_without_copy(plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
+    let tree = plan.tree();
+    // The action of the nearest item at or above a node, as far as known.
+    let mut nearest: HashMap<NodeId, Option<Action>> = plan
+        .items()
+        .iter()
+        .map(|item| (item.node, Some(item.action)))
+        .collect();
+    let mut around: HashSet<NodeId> = HashSet::new();
+    for item in plan.items() {
+        let mut node = item.node;
+        while let Some(parent) = tree.parent(node) {
+            if !around.insert(parent) {
+                break;
+            }
+            node = parent;
+        }
+    }
+    let mut stays = |member: NodeId| {
+        let mut way = Vec::new();
+        let mut at = Some(member);
+        let found = loop {
+            let Some(node) = at else { break None };
+            if let Some(&known) = nearest.get(&node) {
+                break known;
+            }
+            way.push(node);
+            at = tree.parent(node);
+        };
+        nearest.extend(way.into_iter().map(|node| (node, found)));
+        !around.contains(&member) && matches!(found, None | Some(Action::Zip { .. }))
+    };
+    let mut lost = |group: &Group| {
+        let members = group.members.iter().copied();
+        !members.filter(|&node| tree.contains(node)).any(&mut stays)
+    };
+    let groups = groups.iter().enumerate();
+    groups
+        .filter_map(|(index, group)| lost(group).then_some(index))
+        .collect()
+}
 
 /// The log is kept around this many bytes.
 const JOURNAL_LIMIT: u64 = 8 << 20;
@@ -72,6 +119,10 @@ pub enum Withheld {
     Zip(unhoard_archive::Error),
     /// The check stopped on an error of the program.
     Panicked(String),
+    /// The archive could not be kept from being changed while the folder is moved.
+    NotHeld(String),
+    /// A check that panicked left an unfinished archive.
+    Partial { file: PathBuf, why: Box<Withheld> },
     /// The archive was made and stays, and so does the original.
     ArchiveStays {
         archive: PathBuf,
@@ -98,6 +149,12 @@ impl fmt::Display for Withheld {
             Self::Unverifiable(why) => f.write_str(why),
             Self::Zip(error) => write!(f, "{error}"),
             Self::Panicked(text) => write!(f, "the check failed: {text}"),
+            Self::NotHeld(why) => {
+                write!(f, "the archive cannot be kept from being changed: {why}")
+            }
+            Self::Partial { file, why } => {
+                write!(f, "an unfinished archive {} is left: {why}", file.display())
+            }
             Self::ArchiveStays { archive, why } => write!(
                 f,
                 "the archive {} was made and stays, and the original was not moved: {why}",
@@ -124,13 +181,6 @@ fn told(why: &Mismatch) -> String {
 pub fn journal_path() -> Option<PathBuf> {
     let scans = Store::for_user()?.dir;
     Some(scans.parent()?.join("operations.log"))
-}
-
-/// What an operation did, and what stands for what it moved.
-#[derive(Debug)]
-pub struct Operated<R> {
-    pub outcome: Outcome<R>,
-    pub kept: Kept,
 }
 
 /// What a plan is carried out with.
@@ -170,30 +220,53 @@ fn carry<P: Platform, S: Source>(
     let mut kept = Kept::default();
     // The files that the archive of each folder left on the disk.
     let mut left: HashMap<NodeId, Left> = HashMap::new();
+    // What was refused for not being as scanned.
+    let mut unsure: Vec<Vec<Vec<u8>>> = Vec::new();
+    // What stands for the item being moved, until the next one or the end.
+    let mut holding: Option<Hold<P::Held>> = None;
     let mut before = |item: &Item| {
+        holding = None;
         let archives = Recorder {
             inner: parts.archive,
-            made: Mutex::new(None),
+            temporary: Mutex::new(None),
+            named: Mutex::new(None),
         };
-        let mut partial = None;
         let tree = plan.tree();
+        let names = owned(&tree.path(item.node));
+        let mut partial = None;
+        // The entry that is not as scanned, if that is why the check fails.
+        let mut differs = None;
         let checked = catch_unwind(AssertUnwindSafe(|| match item.action {
             Action::Zip { .. } => zip(tree, item.node, parts, &archives, progress)
                 .inspect_err(|why| {
                     if let Withheld::Zip(error) = why {
                         partial = error.leftover.clone();
+                        let differed = matches!(
+                            error.kind,
+                            ErrorKind::Changed(_) | ErrorKind::Refused(_) | ErrorKind::Io { .. }
+                        );
+                        differs = differed.then(|| names.clone());
+                    }
+                    if let Withheld::Folder(_) = why {
+                        differs = Some(names.clone());
                     }
                 })
                 .map(|()| None),
             _ => copies
-                .check(tree, item.node, parts.source, progress)
-                .map(Some),
+                .check(tree, item.node, parts, progress)
+                .map(Some)
+                .map_err(|(why, keeper)| {
+                    differs = match why {
+                        Withheld::Copy(_) => Some(names.clone()),
+                        _ => keeper,
+                    };
+                    why
+                }),
         }))
         .unwrap_or_else(|panic| Err(Withheld::Panicked(message(&*panic))));
+        unsure.extend(differs.filter(|_| !progress.is_cancelled()));
 
-        let names = owned(&tree.path(item.node));
-        let made = archives.made.into_inner();
-        let made = made.unwrap_or_else(PoisonError::into_inner);
+        let (made, temporary) = archives.finish();
         // Beside the folder, as is anything left of it.
         let beside = |file: &Path| {
             let mut path = names[..names.len().saturating_sub(1)].to_vec();
@@ -201,25 +274,50 @@ fn carry<P: Platform, S: Source>(
             path.push(name.unwrap_or_default().to_vec());
             path
         };
-        let archive = made.as_ref().map(|(file, _)| beside(file));
-        let written = made.as_ref().map_or(0, |(file, _)| {
-            fs::metadata(file).map_or(0, |metadata| metadata.len())
+        let archive = made.as_ref().map(|made| beside(&made.path));
+        let written = made.as_ref().map_or(0, |made| {
+            fs::metadata(&made.path).map_or(0, |metadata| metadata.len())
         });
+        let unfinished = temporary.filter(|_| made.is_none());
+        let partial = partial.or_else(|| unfinished.clone());
         let partial = partial.as_deref().map(beside);
         let found = Left {
             written,
             files: archive.iter().chain(&partial).cloned().collect(),
         };
         left.insert(item.node, found);
-        let (checked, mut standing) = match checked {
-            Ok(Some(copies)) if copies.is_empty() => (Ok(()), Some(Standing::Plain)),
-            Ok(Some(copies)) => (Ok(()), Some(Standing::Copy(copies))),
-            other => (other.map(drop), None),
-        };
+
+        let mut standing = None;
+        let mut checked = checked.map(|copies| {
+            if let Some((stood, hold)) = copies {
+                standing = Some(match stood.is_empty() {
+                    true => Standing::Plain,
+                    false => Standing::Copy(stood),
+                });
+                holding = hold;
+            }
+        });
         // Kept also if the original then stays.
-        if let (Some((_, sight)), Some(names)) = (made, &archive) {
-            let names = names.clone();
-            standing = Some(Standing::Archive(Stood { names, sight }));
+        if let (Some(made), Some(names)) = (made, &archive) {
+            let seen = match made.held {
+                Ok((file, sight)) => {
+                    holding = Some(Hold {
+                        around: None,
+                        open: vec![file],
+                    });
+                    Ok(sight)
+                }
+                Err(why) => {
+                    if checked.is_ok() {
+                        checked = Err(Withheld::NotHeld(why.clone()));
+                    }
+                    Err(why)
+                }
+            };
+            standing = Some(Standing::Archive(Stood {
+                names: names.clone(),
+                seen: Seen::File(seen),
+            }));
         }
         if let Some(standing) = standing {
             kept.items.insert(names.clone(), standing);
@@ -228,17 +326,23 @@ fn carry<P: Platform, S: Source>(
             Ok(()) => Ok(Prepared { written }),
             // `run` then tells it as cancelled, whatever the check made of it.
             Err(_) if progress.is_cancelled() => Ok(Prepared { written }),
-            Err(why) => Err(match archive {
-                Some(archive) => Withheld::ArchiveStays {
+            Err(why) => Err(match (archive, unfinished) {
+                (Some(archive), _) => Withheld::ArchiveStays {
                     archive: shown(&archive),
                     why: Box::new(why),
                 },
-                None => why,
+                (None, Some(file)) if matches!(why, Withheld::Panicked(_)) => Withheld::Partial {
+                    file,
+                    why: Box::new(why),
+                },
+                _ => why,
             }
             .into()),
         }
     };
     let mut outcome = run(plan, parts.platform, &mut before, ledger, progress);
+    drop(holding);
+    outcome.rescan.append(&mut unsure);
     tell_of(&mut outcome, plan, &left);
     Operated { outcome, kept }
 }
@@ -357,21 +461,23 @@ impl<'a> Copies<'a> {
         Self { groups, of, keep }
     }
 
-    /// Reads a chosen duplicate and the copy of it that stays, and says what the files of that
-    /// copy were then. Nothing for what is not a chosen duplicate.
-    fn check<S: Source>(
+    /// Reads a chosen duplicate and the copy of it that stays, which is held from before it
+    /// is read. Says what the entries of that copy are, none for what is not a chosen
+    /// duplicate. An error comes with the copy it is about.
+    fn check<P: Platform, S: Source>(
         &self,
         tree: &Tree,
         node: NodeId,
-        source: &S,
+        parts: &Parts<'_, P, S>,
         progress: &Progress,
-    ) -> Result<Vec<Stood>, Withheld> {
+    ) -> Result<Checked<P::Held>, (Withheld, Option<Names>)> {
         let mut stood = Vec::new();
+        let mut holding: Option<Hold<P::Held>> = None;
         for &index in self.of.get(&node).into_iter().flatten() {
             let group = &self.groups[index];
             let keep = self.keep.get(&index).copied().flatten();
-            let keep = keep.ok_or(Withheld::NoCopyStays)?;
-            // Only the two: `verify` goes through all the members it is given.
+            let keep = keep.ok_or((Withheld::NoCopyStays, None))?;
+            // `verify` reads nothing of the other members, but would go through all of them.
             let pair = Group {
                 kind: group.kind,
                 members: vec![keep, node],
@@ -380,101 +486,76 @@ impl<'a> Copies<'a> {
                 recoverable: group.recoverable,
                 digest: group.digest,
             };
-            let reading = Recording {
-                inner: source,
-                stamps: Mutex::new(HashMap::new()),
-            };
+            let entries = entries(tree, keep);
+            let keeper = entries.first().map(|(names, _)| names.clone());
+            let kinds = entries
+                .iter()
+                .map(|(names, listing)| (names.as_slice(), listing.is_some()));
+            let held = Hold::of(parts.platform, kinds)
+                .map_err(|(_, why)| (Withheld::Kept(mismatch(why)), keeper.clone()))?;
             let checked = cancellable(progress, |progress| {
-                verify(tree, &reading, &pair, keep, &[node], progress)
+                verify(tree, parts.source, &pair, keep, &[node], progress)
             });
             let checked = checked.map_err(|error| match error {
-                VerifyError::Keep(why) => Withheld::Kept(why),
-                other => Withheld::Group(other),
+                VerifyError::Keep(why) => (Withheld::Kept(why), keeper.clone()),
+                other => (Withheld::Group(other), None),
             })?;
             for copy in checked {
-                copy.outcome.map_err(Withheld::Copy)?;
+                copy.outcome.map_err(|why| (Withheld::Copy(why), None))?;
             }
-            let stamps = reading.stamps.into_inner();
-            let stamps = stamps.unwrap_or_else(PoisonError::into_inner);
-            note(tree, keep, &stamps, &mut stood)?;
+            for ((names, listing), file) in entries.into_iter().zip(&held.open) {
+                let seen = match listing {
+                    Some(listing) => Seen::Folder {
+                        identity: identity_of(file),
+                        listing,
+                    },
+                    None => Seen::File(sight_of(file).map_err(|error| error.to_string())),
+                };
+                stood.push(Stood { names, seen });
+            }
+            match &mut holding {
+                Some(holding) => holding.open.extend(held.open),
+                None => holding = Some(held),
+            }
         }
-        Ok(stood)
+        Ok((stood, holding))
     }
 }
 
-/// Adds every file of the copy at `keep`, which must still be as `stamps` say it was read.
-fn note(
-    tree: &Tree,
-    keep: NodeId,
-    stamps: &HashMap<NodeId, Stamp>,
-    stood: &mut Vec<Stood>,
-) -> Result<(), Withheld> {
-    let mut to_visit = vec![keep];
-    while let Some(node) = to_visit.pop() {
-        if tree.flags(node).contains(Flags::DIRECTORY) {
-            to_visit.extend(tree.children(node));
-            continue;
-        }
-        let names = owned(&tree.path(node));
-        let sight = sight(&disk_path(&names)).map_err(|why| Withheld::Kept(Mismatch::Io(why)))?;
-        let read = stamps.get(&node);
-        if read.is_none_or(|read| {
-            (read.size, read.modified, read.changed) != (sight.size, sight.modified, sight.changed)
-        }) {
-            return Err(Withheld::Kept(Mismatch::Changed));
-        }
-        stood.push(Stood {
-            names,
-            sight: Ok(sight),
+/// The names of an entry, the root first.
+type Names = Vec<Vec<u8>>;
+
+/// The entries of the copy that stays, and what holds them.
+type Checked<H> = (Vec<Stood>, Option<Hold<H>>);
+
+/// The names of every entry of the copy at `keep`, each folder before what it holds, with the
+/// sorted names in it for a folder.
+fn entries(tree: &Tree, keep: NodeId) -> Vec<(Names, Option<Vec<Vec<u8>>>)> {
+    let mut nodes = vec![keep];
+    let mut found = Vec::new();
+    let mut next = 0;
+    while let Some(&node) = nodes.get(next) {
+        let listing = tree.flags(node).contains(Flags::DIRECTORY).then(|| {
+            let mut names = Vec::new();
+            for child in tree.children(node) {
+                nodes.push(child);
+                names.push(tree.name(child).to_vec());
+            }
+            names.sort_unstable();
+            names
         });
+        found.push((owned(&tree.path(node)), listing));
+        next += 1;
     }
-    Ok(())
+    found
 }
 
-/// The source of the duplicates, noting the last stamp it gave of each file.
-struct Recording<'a, S> {
-    inner: &'a S,
-    stamps: Mutex<HashMap<NodeId, Stamp>>,
-}
-
-struct Noted<F> {
-    node: NodeId,
-    file: F,
-}
-
-impl<F: Read> Read for Noted<F> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.file.read(buffer)
-    }
-}
-
-impl<F: Seek> Seek for Noted<F> {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.file.seek(to)
-    }
-}
-
-impl<S: Source> Source for Recording<'_, S> {
-    type File = Noted<S::File>;
-
-    fn open(&self, node: NodeId) -> io::Result<Self::File> {
-        let file = self.inner.open(node)?;
-        Ok(Noted { node, file })
-    }
-
-    fn stamp(&self, noted: &Self::File) -> io::Result<Stamp> {
-        let stamp = self.inner.stamp(&noted.file)?;
-        let mut stamps = self.stamps.lock().unwrap_or_else(PoisonError::into_inner);
-        stamps.insert(noted.node, stamp);
-        Ok(stamp)
-    }
-
-    fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
-        self.inner.list(node)
-    }
-
-    fn has_extra_data(&self, node: NodeId) -> io::Result<bool> {
-        self.inner.has_extra_data(node)
+fn mismatch(why: kept::Altered) -> Mismatch {
+    match why {
+        kept::Altered::Missing => Mismatch::Missing,
+        kept::Altered::InUse => Mismatch::Io(io::ErrorKind::ResourceBusy.into()),
+        kept::Altered::Unreadable(why) => Mismatch::Io(io::Error::other(why)),
+        kept::Altered::Changed | kept::Altered::Untellable => Mismatch::Changed,
     }
 }
 
@@ -510,11 +591,93 @@ impl Drop for End<'_> {
     }
 }
 
-/// Notes the name an archive is given, whatever happens next.
+/// Holds an archive from before it is checked until the folder is moved, and notes its names
+/// before anything is done with them, whatever happens next.
 struct Recorder<'a> {
     inner: &'a dyn unhoard_archive::Platform,
-    /// The archive, and what it was when it got its name.
-    made: Mutex<Option<(PathBuf, Result<kept::Sight, String>)>>,
+    /// The name it is written under, and the file, which may still be renamed and removed.
+    temporary: Mutex<Option<(PathBuf, io::Result<File>)>>,
+    named: Mutex<Option<(PathBuf, Named)>>,
+}
+
+enum Named {
+    /// The rename was asked for and has not answered.
+    Asked,
+    /// The archive under its name, or why it could not be held there.
+    Done(Result<(File, Sight), String>),
+}
+
+/// The archive that has its name.
+struct Made {
+    path: PathBuf,
+    held: Result<(File, Sight), String>,
+}
+
+impl Recorder<'_> {
+    /// The archive that got its name, and the unfinished one if it is still there.
+    fn finish(self) -> (Option<Made>, Option<PathBuf>) {
+        let temporary = self.temporary.into_inner();
+        let temporary = temporary.unwrap_or_else(PoisonError::into_inner);
+        // Dropped here, so that a removal that waits for it happens.
+        let temporary = temporary.map(|(path, _)| path);
+        let there = |path: &PathBuf| fs::symlink_metadata(path).is_ok();
+        let unfinished = temporary.filter(there);
+        let named = self.named.into_inner();
+        let named = named.unwrap_or_else(PoisonError::into_inner);
+        let made = named.and_then(|(path, named)| {
+            let held = match named {
+                Named::Done(held) => held,
+                // It panicked: the rename had happened if the temporary name is gone.
+                Named::Asked if unfinished.is_none() && there(&path) => {
+                    Err("the rename did not finish".to_owned())
+                }
+                Named::Asked => return None,
+            };
+            Some(Made { path, held })
+        });
+        (made, unfinished)
+    }
+
+    /// The file at `to`, held, if it is the one held before the rename.
+    fn hold_published(&self, to: &Path) -> Result<(File, Sight), String> {
+        let text = |error: io::Error| error.to_string();
+        let held = hold_file(to).map_err(text)?;
+        let temporary = self
+            .temporary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some((_, written)) = temporary.as_ref() else {
+            return Err("it was not held while it was checked".to_owned());
+        };
+        let written = written.as_ref().map_err(ToString::to_string)?;
+        // A disk may give no id, or another one after a rename: then what is in them tells.
+        let id = identity_of(written);
+        if (id.is_none() || id != identity_of(&held))
+            && !same_content(written, &held).map_err(text)?
+        {
+            return Err("another file took its name".to_owned());
+        }
+        let sight = sight_of(&held).map_err(text)?;
+        Ok((held, sight))
+    }
+}
+
+fn same_content(mut first: &File, mut second: &File) -> io::Result<bool> {
+    let length = first.metadata()?.len();
+    if second.metadata()?.len() != length {
+        return Ok(false);
+    }
+    let (mut one, mut other) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let read = first.read(&mut one)?;
+        if read == 0 {
+            return Ok(true);
+        }
+        second.read_exact(&mut other[..read])?;
+        if one[..read] != other[..read] {
+            return Ok(false);
+        }
+    }
 }
 
 impl unhoard_archive::Platform for Recorder<'_> {
@@ -530,11 +693,29 @@ impl unhoard_archive::Platform for Recorder<'_> {
         self.inner.utc_offset(unix_seconds)
     }
 
+    fn written(&self, temporary: &Path) {
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(temporary);
+        let mut slot = self
+            .temporary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some((temporary.to_owned(), held));
+        drop(slot);
+        self.inner.written(temporary);
+    }
+
     fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.inner.rename_new(from, to)?;
-        let seen = sight(to).map_err(|error| error.to_string());
-        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-        *made = Some((to.to_owned(), seen));
+        let note = |named| {
+            let mut slot = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+            *slot = named;
+        };
+        note(Some((to.to_owned(), Named::Asked)));
+        let renamed = self.inner.rename_new(from, to);
+        renamed.inspect_err(|_| note(None))?;
+        note(Some((to.to_owned(), Named::Done(self.hold_published(to)))));
         Ok(())
     }
 }

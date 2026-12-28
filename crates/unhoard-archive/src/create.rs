@@ -155,6 +155,7 @@ fn create_with(
 /// Returns the size of the archive.
 fn build(job: &Job, file: File, temporary: &mut Temporary) -> Result<u64, Error> {
     let records = job.write(file)?;
+    job.platform.written(temporary.path());
     job.hooks.reached(Stage::Written, temporary.path());
     let stamp = |path: &Path| {
         let failure = |e| io_failure(job.archive, e);

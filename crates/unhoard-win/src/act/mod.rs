@@ -24,7 +24,7 @@ pub mod places;
 
 pub use archive::ArchivePlatform;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
-pub use operate::{Altered, Kept, Operated, Unkept, Withheld, journal_path};
+pub use operate::{Altered, Operated, Released, Unkept, Withheld, journal_path, left_without_copy};
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

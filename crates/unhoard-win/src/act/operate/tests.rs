@@ -1,20 +1,20 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use tempfile::TempDir;
 use unhoard_actions::{
-    Action, Binned, Choice, Deletion, Ending, Entry, Failure, Freed, Guard, Intent, Irrevocable,
-    NoBin, RecycleError, Request, Size, Skip, State, Status, Stop, Ticket, read_journal,
+    Action, Choice, Deletion, Ending, Entry, Failure, Guard, Intent, Irrevocable, NoBin,
+    RecycleError, Request, Size, Skip, State, Status, Stop, Ticket, read_journal,
 };
 use unhoard_archive::{Facts, Platform as _};
 use unhoard_core::record::Flags;
@@ -36,7 +36,22 @@ struct Stand<'a> {
     refused: &'a [&'a str],
     failing: &'a [&'a str],
     /// Done once, after the next deletion.
-    then: RefCell<Option<Box<dyn FnOnce() + 'a>>>,
+    then: Hook<'a>,
+    /// Done once, right before the next move and the next deletion.
+    moving: Hook<'a>,
+    deleting: Hook<'a>,
+    /// Done once, when something is opened for the second time.
+    reopening: Hook<'a>,
+    opened: Cell<u32>,
+}
+
+type Hook<'a> = RefCell<Option<Box<dyn FnOnce() + 'a>>>;
+
+fn run_once(hook: &Hook<'_>) {
+    let hook = hook.borrow_mut().take();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 struct StandHeld {
@@ -67,6 +82,9 @@ impl Platform for Stand<'_> {
     }
 
     fn open(&self, path: &[&[u8]]) -> Result<StandHeld, Failure> {
+        if self.opened.replace(self.opened.get() + 1) == 1 {
+            run_once(&self.reopening);
+        }
         let held = self.win.open(path)?;
         let path = path
             .iter()
@@ -102,6 +120,7 @@ impl Platform for Stand<'_> {
         if held.named(self.failing) {
             return Err(RecycleError::Failed(Failure::InUse));
         }
+        run_once(&self.moving);
         drop(held.held);
         let number = self.moves.replace(self.moves.get() + 1);
         let there = self.bin.join(number.to_string());
@@ -129,11 +148,10 @@ impl Platform for Stand<'_> {
         held: StandHeld,
         approve: &mut dyn FnMut(&Entry<'_>) -> bool,
     ) -> Result<Deletion, Failure> {
+        run_once(&self.deleting);
         let win = held.bin.as_deref().unwrap_or(self.win);
         let done = win.delete(held.held, approve);
-        if let Some(then) = self.then.borrow_mut().take() {
-            then();
-        }
+        run_once(&self.then);
         done
     }
 }
@@ -280,6 +298,10 @@ impl Disk {
             refused,
             failing,
             then: RefCell::new(None),
+            moving: RefCell::new(None),
+            deleting: RefCell::new(None),
+            reopening: RefCell::new(None),
+            opened: Cell::new(0),
         }
     }
 
@@ -313,14 +335,14 @@ impl Disk {
         operate_with(plan, &parts, groups, &self.journal(), &Progress::default()).unwrap()
     }
 
-    fn free_on(&self, bin: Binned<PathBuf>, kept: &Kept, stand: &Stand<'_>) -> Freed<PathBuf> {
+    fn free_on(&self, operated: Operated<PathBuf>, stand: &Stand<'_>) -> Released<PathBuf> {
         let consent = Irrevocable::confirmed_by_user();
         let progress = Progress::default();
-        free_with(bin, kept, consent, stand, &self.journal(), &progress)
+        free_with(operated, consent, stand, &self.journal(), &progress)
     }
 
-    fn free(&self, bin: Binned<PathBuf>, kept: &Kept) -> Freed<PathBuf> {
-        self.free_on(bin, kept, &self.stand(&[], &[]))
+    fn free(&self, operated: Operated<PathBuf>) -> Released<PathBuf> {
+        self.free_on(operated, &self.stand(&[], &[]))
     }
 
     fn operate(&self, plan: &Plan<'_>, groups: &[Group]) -> Outcome<PathBuf> {
@@ -825,7 +847,7 @@ fn a_partial_archive_left_by_a_late_refusal_is_told_too() {
     let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
     assert_eq!(
         left,
-        ["p/dir.zip.0.unhoard-partial"],
+        ["p/dir", "p/dir.zip.0.unhoard-partial"],
         "{:?}",
         outcome.results
     );
@@ -944,7 +966,7 @@ fn an_archive_whose_original_changed_stays_and_is_reported() {
         (length, length)
     );
     let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
-    assert_eq!(left, ["p/dir.zip"]);
+    assert_eq!(left, ["p/dir", "p/dir.zip"]);
 }
 
 #[test]
@@ -1205,7 +1227,7 @@ fn unkept(status: &Status) -> &Unkept {
     }
 }
 
-fn deleted<R>(freed: &Freed<R>) -> usize {
+fn deleted<R>(freed: &Released<R>) -> usize {
     let results = freed.results.iter();
     results
         .filter(|done| matches!(done.status, Status::Deleted))
@@ -1294,10 +1316,10 @@ fn what_was_moved_is_freed_while_what_stands_for_it_is_there() {
     let done = disk.operated(&plan, &groups);
     assert_eq!(in_bin(&done.outcome), 3, "{:?}", done.outcome.results);
 
-    let freed = disk.free(done.outcome.bin, &done.kept);
+    let freed = disk.free(done);
 
     assert_eq!(deleted(&freed), 3, "{:?}", freed.results);
-    assert!(freed.bin.items().is_empty());
+    assert!(freed.left.outcome().bin.items().is_empty());
     assert_eq!(
         fs::read_dir(disk.temp.path().join("bin")).unwrap().count(),
         0
@@ -1314,14 +1336,14 @@ fn nothing_is_freed_once_its_archive_is_not_as_it_was_made() {
         let Moved { disk, done, stands } = zipped();
         harm(&stands);
 
-        let freed = disk.free(done.outcome.bin, &done.kept);
+        let freed = disk.free(done);
 
         let why = unkept(&freed.results[0].status);
         assert!(
             matches!(why, Unkept::Archive { why, .. } if expected(why)),
             "{name}: {why:?}"
         );
-        assert_eq!(freed.bin.items().len(), 1, "{name}");
+        assert_eq!(freed.left.outcome().bin.items().len(), 1, "{name}");
         assert!(disk.temp.path().join("bin/0/a").exists(), "{name}");
     }
 }
@@ -1332,14 +1354,14 @@ fn nothing_is_freed_once_the_copy_that_stayed_is_not_as_it_was_read() {
         let Moved { disk, done, stands } = deduplicated();
         harm(&stands);
 
-        let freed = disk.free(done.outcome.bin, &done.kept);
+        let freed = disk.free(done);
 
         let why = unkept(&freed.results[0].status);
         assert!(
             matches!(why, Unkept::Copy { why, .. } if expected(why)),
             "{name}: {why:?}"
         );
-        assert_eq!(freed.bin.items().len(), 1, "{name}");
+        assert_eq!(freed.left.outcome().bin.items().len(), 1, "{name}");
         assert!(disk.temp.path().join("bin/0").exists(), "{name}");
     }
 }
@@ -1347,9 +1369,8 @@ fn nothing_is_freed_once_the_copy_that_stayed_is_not_as_it_was_read() {
 #[test]
 fn an_item_stays_in_the_bin_while_what_stands_for_it_is_being_written() {
     for Moved { disk, done, stands } in [zipped(), deduplicated()] {
-        let kept = done.kept;
         let writer = OpenOptions::new().append(true).open(&stands).unwrap();
-        let freed = disk.free(done.outcome.bin, &kept);
+        let freed = disk.free(done);
         let why = unkept(&freed.results[0].status);
         assert!(
             matches!(
@@ -1367,7 +1388,7 @@ fn an_item_stays_in_the_bin_while_what_stands_for_it_is_being_written() {
         drop(writer);
 
         // Nothing about it has changed, so it can be tried again.
-        let freed = disk.free(freed.bin, &kept);
+        let freed = disk.free(freed.left);
         assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
     }
 }
@@ -1377,7 +1398,7 @@ fn an_item_stays_in_the_bin_without_a_clear_answer() {
     for Moved { disk, done, stands } in [zipped(), deduplicated()] {
         let closed = Closed::to(stands, "(RD)");
 
-        let freed = disk.free(done.outcome.bin, &done.kept);
+        let freed = disk.free(done);
 
         let why = unkept(&freed.results[0].status);
         assert!(
@@ -1393,7 +1414,7 @@ fn an_item_stays_in_the_bin_without_a_clear_answer() {
             ),
             "{why:?}"
         );
-        assert_eq!(freed.bin.items().len(), 1);
+        assert_eq!(freed.left.outcome().bin.items().len(), 1);
         drop(closed);
     }
 }
@@ -1420,8 +1441,9 @@ fn a_copy_that_stands_for_two_items_is_looked_at_before_each() {
 
     let stand = disk.stand(&[], &[]);
     let kept_file = disk.at(keep);
-    *stand.then.borrow_mut() = Some(Box::new(move || delete_it(&kept_file)));
-    let freed = disk.free_on(done.outcome.bin, &done.kept, &stand);
+    // What holds the copy for the first has been let go by then.
+    *stand.reopening.borrow_mut() = Some(Box::new(move || delete_it(&kept_file)));
+    let freed = disk.free_on(done, &stand);
 
     assert!(matches!(freed.results[0].status, Status::Deleted));
     let why = unkept(&freed.results[1].status);
@@ -1462,9 +1484,9 @@ fn a_copy_that_went_in_a_later_operation_no_longer_stands() {
     let second = disk.operated(&plan, &groups);
     assert_eq!(in_bin(&first.outcome) + in_bin(&second.outcome), 2);
 
-    let freed = disk.free(second.outcome.bin, &second.kept);
+    let freed = disk.free(second);
     assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
-    let freed = disk.free(first.outcome.bin, &first.kept);
+    let freed = disk.free(first);
 
     let why = unkept(&freed.results[0].status);
     assert!(
@@ -1492,7 +1514,7 @@ fn every_file_of_a_folder_that_stayed_is_looked_at() {
     let done = disk.operated(&plan, &groups);
     rewrite(&disk.at("a/sub/y"));
 
-    let freed = disk.free(done.outcome.bin, &done.kept);
+    let freed = disk.free(done);
 
     let why = unkept(&freed.results[0].status);
     assert!(
@@ -1502,25 +1524,12 @@ fn every_file_of_a_folder_that_stayed_is_looked_at() {
 }
 
 #[test]
-fn what_another_operation_kept_frees_nothing() {
-    let earlier = Disk::new(&[("file", "f")]);
-    let plan = earlier.plan(&["file"], &[]);
-    let other = earlier.operated(&plan, &[]);
-    let Moved { disk, done, .. } = zipped();
-
-    let freed = disk.free(done.outcome.bin, &other.kept);
-
-    let why = unkept(&freed.results[0].status);
-    assert!(matches!(why, Unkept::Unknown), "{why:?}");
-}
-
-#[test]
 fn the_archive_of_an_item_can_be_asked_of_what_is_kept() {
     let Moved { disk, done, stands } = zipped();
     let item = disk.tree.path(disk.node("p/dir"));
-    assert_eq!(done.kept.archive(&item), Some(stands.clone()));
+    assert_eq!(done.archive(&item), Some(stands.clone()));
     let moved = done.outcome.bin.items()[0].path();
-    assert_eq!(done.kept.archive(moved), Some(stands));
+    assert_eq!(done.archive(moved), Some(stands));
 
     // Also when the original stayed.
     let disk = folder();
@@ -1534,7 +1543,7 @@ fn the_archive_of_an_item_can_be_asked_of_what_is_kept() {
     };
     let done = operate_with(&plan, &parts, &[], &disk.journal(), &Progress::default()).unwrap();
     let item = disk.tree.path(disk.node("p/dir"));
-    assert_eq!(done.kept.archive(&item), Some(disk.at("p/dir.zip")));
+    assert_eq!(done.archive(&item), Some(disk.at("p/dir.zip")));
 
     // Also when the check that followed the archive refused.
     let disk = folder();
@@ -1556,10 +1565,10 @@ fn the_archive_of_an_item_can_be_asked_of_what_is_kept() {
     };
     let done = operate_with(&plan, &parts, &[], &disk.journal(), &Progress::default()).unwrap();
     let item = disk.tree.path(disk.node("p/dir"));
-    assert_eq!(done.kept.archive(&item), Some(disk.at("p/dir.zip")));
+    assert_eq!(done.archive(&item), Some(disk.at("p/dir.zip")));
 
     let Moved { disk, done, .. } = deduplicated();
-    assert_eq!(done.kept.archive(&disk.tree.path(disk.node("b/two"))), None);
+    assert_eq!(done.archive(&disk.tree.path(disk.node("b/two"))), None);
 }
 
 #[test]
@@ -1610,7 +1619,7 @@ fn the_copy_of_each_group_is_kept_for_a_duplicate_in_two() {
         let done = disk.operated(&plan, &groups);
         delete_it(&disk.at(gone));
 
-        let freed = disk.free(done.outcome.bin, &done.kept);
+        let freed = disk.free(done);
 
         let why = unkept(&freed.results[0].status);
         assert!(
@@ -1746,94 +1755,455 @@ fn what_is_in_the_bin_can_be_freed_later_when_the_journal_fails() {
     fs::remove_file(disk.journal()).unwrap();
     fs::create_dir(disk.journal()).unwrap();
 
-    let freed = disk.free(done.outcome.bin, &done.kept);
+    let freed = disk.free(done);
 
     assert!(matches!(freed.results[0].status, Status::NotReached));
     assert!(matches!(freed.stopped, Some(Stop::Ledger { .. })));
     fs::remove_dir(disk.journal()).unwrap();
-    let freed = disk.free(freed.bin, &done.kept);
+    let freed = disk.free(freed.left);
     assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
 }
 
-/// A source that rewrites a file once it has given its last stamp of it.
-struct Late<'a> {
-    inner: DupeSource<'a>,
-    node: NodeId,
-    path: PathBuf,
-    stamps: Mutex<u32>,
+/// What of writing to a file, and of moving it or removing it, can be done now. It is undone.
+fn open_to_change(path: &Path) -> Vec<&'static str> {
+    let mut open = Vec::new();
+    if OpenOptions::new().append(true).open(path).is_ok() {
+        open.push("writing");
+    }
+    let aside = path.with_extension("aside");
+    if fs::rename(path, &aside).is_ok() {
+        fs::rename(&aside, path).unwrap();
+        open.push("removing");
+    }
+    open
 }
 
-impl Source for Late<'_> {
-    type File = Read1;
+/// The same scenarios as `zipped` and `deduplicated`, with `during` run right before the move.
+fn moved_while(during: impl Fn(&Path) + Copy) {
+    let disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let stands = disk.at("p/dir.zip");
+    let stand = disk.stand(&[], &[]);
+    *stand.moving.borrow_mut() = Some(Box::new(|| during(&stands)));
+    let outcome = disk.operate_on(
+        &plan,
+        &stand,
+        &Archives::default(),
+        &[],
+        &Progress::default(),
+    );
+    assert!(stand.moving.borrow().is_none(), "{:?}", outcome.results);
 
-    fn open(&self, node: NodeId) -> io::Result<Self::File> {
-        Ok(Read1(node, self.inner.open(node)?))
-    }
-
-    fn stamp(&self, Read1(node, file): &Self::File) -> io::Result<Stamp> {
-        let stamp = self.inner.stamp(file)?;
-        if *node == self.node {
-            let mut stamps = self.stamps.lock().unwrap();
-            *stamps += 1;
-            // Before and after reading it, after its own check, and after all.
-            if *stamps == 4 {
-                rewrite(&self.path);
-            }
-        }
-        Ok(stamp)
-    }
-
-    fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
-        self.inner.list(node)
-    }
-
-    fn has_extra_data(&self, node: NodeId) -> io::Result<bool> {
-        self.inner.has_extra_data(node)
-    }
+    let disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT), ("b/more", "more")]);
+    let groups = disk.groups();
+    let plan = disk.plan(&["b/two"], &[]);
+    let stands = disk.at("a/one");
+    let stand = disk.stand(&[], &[]);
+    *stand.moving.borrow_mut() = Some(Box::new(|| during(&stands)));
+    let outcome = disk.operate_on(
+        &plan,
+        &stand,
+        &Archives::default(),
+        &groups,
+        &Progress::default(),
+    );
+    assert!(stand.moving.borrow().is_none(), "{:?}", outcome.results);
 }
 
-struct Read1(NodeId, DupeFile);
-
-impl Read for Read1 {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.1.read(buffer)
-    }
+#[test]
+fn what_stands_for_an_item_cannot_be_changed_while_the_item_is_moved() {
+    moved_while(|stands| assert_eq!(open_to_change(stands), [""; 0], "{stands:?}"));
 }
 
-impl Seek for Read1 {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.1.seek(to)
+#[test]
+fn what_stands_for_an_item_cannot_be_changed_while_the_item_is_deleted() {
+    for Moved { disk, done, stands } in [zipped(), deduplicated()] {
+        let seen = RefCell::new(None);
+        let stand = disk.stand(&[], &[]);
+        *stand.deleting.borrow_mut() = Some(Box::new(|| {
+            *seen.borrow_mut() = Some(open_to_change(&stands));
+        }));
+
+        let freed = disk.free_on(done, &stand);
+
+        assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
+        assert_eq!(seen.take(), Some(Vec::new()), "{stands:?}");
     }
 }
 
 #[test]
-fn a_copy_that_changes_right_after_it_was_read_is_not_taken_as_standing() {
-    let disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT), ("b/more", "more")]);
-    let mut groups = disk.groups();
-    groups[0].keep = disk.node("a/one");
-    let plan = disk.plan(&["b/two"], &[]);
-    let stand = disk.stand(&[], &[]);
-    let source = Late {
-        inner: DupeSource::new(&disk.win, &disk.tree),
-        node: disk.node("a/one"),
-        path: disk.at("a/one"),
-        stamps: Mutex::new(0),
+fn the_archive_cannot_be_changed_from_the_moment_it_is_checked() {
+    let disk = folder();
+    let seen = Mutex::new(BTreeMap::new());
+    let archive = Archives {
+        facts: Box::new(|_| {
+            for name in ["p/dir.zip.0.unhoard-partial", "p/dir.zip"] {
+                let path = disk.at(name);
+                if path.exists() {
+                    seen.lock().unwrap().insert(name, open_to_change(&path));
+                }
+            }
+            Ok(())
+        }),
+        ..Archives::default()
     };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
+    drop(archive);
+    let seen = seen.into_inner().unwrap();
+    // Under its temporary name it has to stay free to be renamed, and so could be swapped
+    // for another file: see below.
+    let expected = [
+        ("p/dir.zip", vec![]),
+        ("p/dir.zip.0.unhoard-partial", vec!["removing"]),
+    ];
+    assert_eq!(seen, BTreeMap::from(expected));
+}
+
+#[test]
+fn an_archive_swapped_for_another_while_it_is_checked_is_not_taken() {
+    let disk = folder();
+    let swapped = AtomicBool::new(false);
+    let archive = Archives {
+        facts: Box::new(|_| {
+            let partial = disk.at("p/dir.zip.0.unhoard-partial");
+            if partial.exists() && !swapped.swap(true, Ordering::Relaxed) {
+                let metadata = fs::metadata(&partial)?;
+                fs::rename(&partial, disk.at("p/aside"))?;
+                fs::write(&partial, "z".repeat(metadata.len() as usize))?;
+                let other = OpenOptions::new().write(true).open(&partial)?;
+                other.set_modified(metadata.modified()?)?;
+            }
+            Ok(())
+        }),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0).to_string();
+    assert!(why.contains("another file took its name"), "{why}");
+    assert!(disk.at("p/dir/a").exists(), "{why}");
+}
+
+#[test]
+fn a_file_that_came_in_after_the_last_listing_stays_in_the_bin() {
+    let disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let stand = disk.stand(&[], &[]);
+    let late = disk.at("p/dir/late");
+    *stand.moving.borrow_mut() = Some(Box::new(|| fs::write(late, "late").unwrap()));
+    let source = DupeSource::new(&disk.win, &disk.tree);
     let parts = Parts {
         platform: &stand,
         source: &source,
         archive: &ArchivePlatform,
     };
-    let done = operate_with(
+    let done = operate_with(&plan, &parts, &[], &disk.journal(), &Progress::default()).unwrap();
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+
+    let freed = disk.free(done);
+
+    assert!(
+        matches!(
+            freed.results[0].status,
+            Status::Skipped(Skip::ContentChanged)
+        ),
+        "{:?}",
+        freed.results
+    );
+    assert!(disk.temp.path().join("bin/0/late").exists());
+}
+
+#[test]
+fn each_operation_frees_only_what_it_moved() {
+    let disk = Disk::new(&[("a", TEXT), ("b", TEXT)]);
+    let mut groups = disk.groups();
+    groups[0].keep = disk.node("b");
+    let first = disk.operated(&disk.plan(&["a"], &[]), &groups);
+    fs::write(disk.at("a"), "something else").unwrap();
+    let again = scan(&disk.temp.path().join("scan"));
+    let win = WinPlatform::new(
+        &disk.temp.path().join("scan"),
+        &again.tree,
+        again.meta.volume_id,
+        again.method,
+    )
+    .unwrap();
+    let later = Disk {
+        temp: disk.temp,
+        tree: again.tree,
+        win,
+    };
+    let stand = later.stand(&[], &[]);
+    // Its numbers go on after those of the first.
+    stand.moves.set(1);
+    let source = DupeSource::new(&later.win, &later.tree);
+    let parts = Parts {
+        platform: &stand,
+        source: &source,
+        archive: &ArchivePlatform,
+    };
+    let plan = later.plan(&["a"], &[]);
+    let second = operate_with(&plan, &parts, &[], &later.journal(), &Progress::default()).unwrap();
+    assert_eq!(in_bin(&second.outcome), 1, "{:?}", second.outcome.results);
+    fs::remove_file(later.at("b")).unwrap();
+
+    // The first needs `b`; the second needs nothing, and takes only its own.
+    let freed = later.free(first);
+    assert_eq!(deleted(&freed), 0, "{:?}", freed.results);
+    let freed = later.free(second);
+    assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
+    assert!(later.temp.path().join("bin/0").exists());
+}
+
+/// `a` and `b` are folders with a file and an empty folder; `a` stays.
+fn folder_and_its_twin() -> (Disk, Vec<Group>) {
+    let disk = Disk::new(&[("a/data", TEXT), ("b/data", TEXT)]);
+    // Made before the scan, which is done again.
+    fs::create_dir(disk.at("a/empty")).unwrap();
+    fs::create_dir(disk.at("b/empty")).unwrap();
+    let root = disk.temp.path().join("scan");
+    let again = scan(&root);
+    let win = WinPlatform::new(&root, &again.tree, again.meta.volume_id, again.method).unwrap();
+    let disk = Disk {
+        temp: disk.temp,
+        tree: again.tree,
+        win,
+    };
+    let mut groups = disk.groups();
+    let twins = [disk.node("a"), disk.node("b")];
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert!(twins.iter().all(|node| groups[0].members.contains(node)));
+    groups[0].keep = twins[0];
+    (disk, groups)
+}
+
+type FolderHarm = (&'static str, fn(&Path));
+
+const FOLDER_HARMS: [FolderHarm; 4] = [
+    ("an empty folder removed", |kept| {
+        fs::remove_dir(kept.join("empty")).unwrap();
+    }),
+    ("a file in an empty folder", |kept| {
+        fs::write(kept.join("empty/new"), "new").unwrap();
+    }),
+    ("a folder added", |kept| {
+        fs::create_dir(kept.join("more")).unwrap();
+    }),
+    ("an empty folder made a file", |kept| {
+        fs::remove_dir(kept.join("empty")).unwrap();
+        fs::write(kept.join("empty"), "").unwrap();
+    }),
+];
+
+#[test]
+fn a_folder_that_stays_must_have_its_folders_when_it_is_compared() {
+    for (name, harm) in FOLDER_HARMS {
+        let (disk, groups) = folder_and_its_twin();
+        let plan = disk.plan(&["b"], &[]);
+        harm(&disk.at("a"));
+
+        let outcome = disk.operate(&plan, &groups);
+
+        assert_eq!(in_bin(&outcome), 0, "{name}");
+        assert!(disk.at("b/data").exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_folder_that_stayed_must_have_its_folders_when_its_twin_is_freed() {
+    for (name, harm) in FOLDER_HARMS {
+        let (disk, groups) = folder_and_its_twin();
+        let done = disk.operated(&disk.plan(&["b"], &[]), &groups);
+        assert_eq!(
+            in_bin(&done.outcome),
+            1,
+            "{name}: {:?}",
+            done.outcome.results
+        );
+        harm(&disk.at("a"));
+
+        let freed = disk.free(done);
+
+        assert_eq!(deleted(&freed), 0, "{name}");
+        assert!(disk.temp.path().join("bin/0/data").exists(), "{name}");
+    }
+}
+
+#[test]
+fn nothing_that_needs_standing_for_is_freed_where_no_change_can_be_ruled_out() {
+    for Moved { disk, done, .. } in [zipped(), deduplicated()] {
+        let without = kept::fault::no_change_time();
+
+        let freed = disk.free(done);
+
+        drop(without);
+        let why = unkept(&freed.results[0].status);
+        assert!(
+            why.to_string().contains("keeps no time of the last change"),
+            "{why}"
+        );
+        assert_eq!(freed.left.outcome().bin.items().len(), 1);
+    }
+}
+
+#[test]
+fn the_groups_that_a_plan_leaves_without_a_copy_can_be_asked() {
+    let disk = Disk::new(&[
+        ("a/x", TEXT),
+        ("a/only-a", "a"),
+        ("b/x", TEXT),
+        ("b/only-b", "bb"),
+        ("c/y", "another text"),
+        ("c/only-c", "ccc"),
+        ("d/y", "another text"),
+        ("d/only-d", "dddd"),
+        ("e/z", "a third"),
+        ("e/only-e", "eeeee"),
+        ("f/z", "a third"),
+        ("f/only-f", "ffffff"),
+        ("t/w", "a folder twice"),
+        ("u/w", "a folder twice"),
+    ]);
+    let groups = disk.groups();
+    let group_of = |path| {
+        let node = disk.node(path);
+        groups
+            .iter()
+            .position(|group| group.members.contains(&node))
+            .unwrap()
+    };
+    let lost = |recycle: &[&str], zip: &[&str]| {
+        let mut lost = left_without_copy(&disk.plan(recycle, zip), &groups);
+        lost.sort_unstable();
+        lost
+    };
+
+    // Folders chosen whole, also with what was chosen in them.
+    assert_eq!(lost(&["a/x", "a", "b"], &[]), [group_of("a/x")]);
+    assert_eq!(lost(&["c/y", "d"], &[]), [group_of("c/y")]);
+    assert_eq!(lost(&["a", "c/y"], &[]), [0; 0]);
+    // A folder that something is taken out of is no whole copy.
+    assert_eq!(lost(&["t/w", "u"], &[]), [group_of("t")]);
+    // What is zipped is still in the archive, unless it is taken out of it.
+    assert_eq!(lost(&["f"], &["e"]), [0; 0]);
+    assert_eq!(lost(&["f", "e/z"], &["e"]), [group_of("e/z")]);
+}
+
+/// The tree with the changes of the operation is that of a new scan, but for what is to be
+/// read again.
+fn assert_agrees(disk: &mut Disk, outcome: &Outcome<PathBuf>, unsure: &[&str]) {
+    let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
+    for path in unsure {
+        assert!(
+            left.iter().any(|left| left == path),
+            "{path} not in {left:?}"
+        );
+    }
+    disk.tree.apply(&outcome.changes);
+    let fresh = scan(&disk.temp.path().join("scan")).tree;
+    assert_eq!(
+        listing(&disk.tree, &outcome.rescan),
+        listing(&fresh, &outcome.rescan)
+    );
+}
+
+#[test]
+fn what_is_refused_for_not_being_as_scanned_is_to_be_read_again() {
+    for (harmed, unsure) in [("a/one", "a/one"), ("b/two", "b/two")] {
+        let mut disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT), ("b/more", "more")]);
+        let mut groups = disk.groups();
+        groups[0].keep = disk.node("a/one");
+        let plan = disk.plan(&["b/two"], &[]);
+        fs::write(disk.at(harmed), "longer than it was, and by far").unwrap();
+        let outcome = disk.operate(&plan, &groups);
+        drop(plan);
+
+        assert_eq!(in_bin(&outcome), 0);
+        assert_agrees(&mut disk, &outcome, &[unsure]);
+    }
+
+    let (mut disk, groups) = folder_and_its_twin();
+    let plan = disk.plan(&["b"], &[]);
+    fs::write(disk.at("a/empty/new"), "new").unwrap();
+    let outcome = disk.operate(&plan, &groups);
+    drop(plan);
+    assert_agrees(&mut disk, &outcome, &["a"]);
+
+    let mut disk = folder();
+    let late = disk.at("p/dir/late");
+    let archive = Archives {
+        rename: Box::new(|from, to| {
+            ArchivePlatform.rename_new(from, to)?;
+            fs::write(&late, "late")
+        }),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+    assert_agrees(&mut disk, &outcome, &["p/dir", "p/dir.zip"]);
+}
+
+#[test]
+fn a_rename_that_panics_after_it_still_tells_of_the_archive() {
+    let disk = folder();
+    let archive = Archives {
+        rename: Box::new(|from, to| {
+            ArchivePlatform.rename_new(from, to)?;
+            panic!("after the rename");
+        }),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0);
+    assert!(
+        matches!(why, Withheld::ArchiveStays { archive, .. } if archive.ends_with("dir.zip")),
+        "{why}"
+    );
+    let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
+    assert_eq!(left, ["p/dir.zip"]);
+    assert!(outcome.written > 0);
+}
+
+#[test]
+fn a_rename_that_panics_before_it_tells_of_what_is_left() {
+    let disk = folder();
+    let held = Mutex::new(None);
+    let archive = Archives {
+        rename: Box::new(|from, _| {
+            // As a program that reads it would, which keeps it from being removed.
+            let open = OpenOptions::new().read(true).share_mode(1).open(from)?;
+            *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(open);
+            panic!("before the rename");
+        }),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0).to_string();
+    assert!(why.contains("dir.zip.0.unhoard-partial"), "{why}");
+    let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
+    assert_eq!(left, ["p/dir.zip.0.unhoard-partial"]);
+}
+
+#[test]
+fn the_folders_of_a_copy_that_stays_are_held_while_the_other_is_moved() {
+    let (disk, groups) = folder_and_its_twin();
+    let removed = Cell::new(None);
+    let empty = disk.at("a/empty");
+    let stand = disk.stand(&[], &[]);
+    *stand.moving.borrow_mut() = Some(Box::new(|| {
+        removed.set(Some(fs::remove_dir(&empty).is_ok()));
+    }));
+    let plan = disk.plan(&["b"], &[]);
+    disk.operate_on(
         &plan,
-        &parts,
+        &stand,
+        &Archives::default(),
         &groups,
-        &disk.journal(),
         &Progress::default(),
     );
 
-    let outcome = done.unwrap().outcome;
-    let why = withheld(&outcome, 0);
-    assert!(matches!(why, Withheld::Kept(Mismatch::Changed)), "{why}");
-    assert!(disk.at("b/two").exists());
+    assert_eq!(removed.get(), Some(false));
 }
