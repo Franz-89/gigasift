@@ -751,7 +751,11 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
     let guard = Guard::new(&scanned.tree, &[place]).unwrap();
     let second = review_set_aside(&guard, &first.outcome().set_aside, &scanned.platform);
     assert!(second.lost().is_empty() && second.refused().is_empty());
-    assert!(left_without_copy_for_good(&second, &groups, &first).is_empty());
+    assert!(
+        left_without_copy_for_good(&second, &first)
+            .unwrap()
+            .is_empty()
+    );
     let deleted = paths(&scanned.tree, second.items());
     let mut listed = deleted.clone();
     listed.sort();
@@ -761,15 +765,7 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
 
     let consent = Irrevocable::confirmed_by_user();
     let progress = Progress::default();
-    let done = delete_for_good(
-        &scanned.platform,
-        second,
-        consent,
-        &groups,
-        &first,
-        &progress,
-    )
-    .unwrap();
+    let done = delete_for_good(&scanned.platform, second, consent, &first, &progress).unwrap();
 
     assert!(done.stopped.is_none(), "{:?}", done.stopped);
     for item in &done.results {
@@ -853,7 +849,7 @@ fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
     assert_eq!(paths(&scanned.tree, second.items()), ["big.bin"]);
     let consent = Irrevocable::confirmed_by_user();
     let progress = Progress::default();
-    let done = delete_for_good(&scanned.platform, second, consent, &[], &first, &progress).unwrap();
+    let done = delete_for_good(&scanned.platform, second, consent, &first, &progress).unwrap();
 
     assert!(
         matches!(done.results[0].status, Status::Deleted),

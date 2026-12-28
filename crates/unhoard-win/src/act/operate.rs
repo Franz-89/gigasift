@@ -46,16 +46,18 @@ mod tests;
 
 mod forgood;
 mod kept;
+mod notes;
 
 #[cfg(test)]
 use forgood::delete_checked;
-pub use forgood::{delete_for_good, left_without_copy_for_good};
+pub use forgood::{LostCopies, delete_for_good, left_without_copy_for_good};
 
 use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
 use kept::{
     Hold, Kept, Seen, Sight, Standing, Stood, hold_file, open_journal, plain, shown, sight_of,
 };
+use notes::Noted;
 
 /// The groups, by their place in the list, of which the plan leaves no copy, folders chosen
 /// whole included. A copy that is zipped stays in the archive; a folder out of which something
@@ -63,75 +65,95 @@ use kept::{
 pub fn left_without_copy(plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
     let tree = plan.tree();
     let parent_of = |node| tree.parent(node);
-    lost_groups(tree, plan.items(), groups, |_| true, parent_of, false)
+    lost_groups(tree, plan.items(), groups, parent_of)
 }
 
-/// The groups of which no copy stays once `items` are gone, and with `only_taken` those of them
-/// of which something is taken. A member that is not the `same` entry as when the group was
-/// found does not count. The parents of folders are asked about once each.
+/// The groups of which no copy stays once `items` are gone. The parents of folders are asked
+/// about once each.
 fn lost_groups(
     tree: &Tree,
     items: &[Item],
     groups: &[Group],
-    same: impl Fn(NodeId) -> bool,
     parent_of: impl Fn(NodeId) -> Option<NodeId>,
-    only_taken: bool,
 ) -> Vec<usize> {
-    // The action of the nearest item at or above a node, as far as known. Of files that are no
-    // item nothing is noted: nothing else is looked up through them.
-    let mut nearest: HashMap<NodeId, Option<Action>> = items
-        .iter()
-        .map(|item| (item.node, Some(item.action)))
-        .collect();
-    let mut around: HashSet<NodeId> = HashSet::new();
-    for item in items {
-        let mut node = item.node;
-        while let Some(parent) = parent_of(node) {
-            if !around.insert(parent) {
-                break;
-            }
-            node = parent;
-        }
-    }
-    let mut action_over = |member: NodeId| {
-        let mut way = Vec::new();
-        let mut at = Some(member);
-        let found = loop {
-            let Some(node) = at else { break None };
-            if let Some(&known) = nearest.get(&node) {
-                break known;
-            }
-            if node != member || tree.flags(node).contains(Flags::DIRECTORY) {
-                way.push(node);
-            }
-            at = parent_of(node);
-        };
-        nearest.extend(way.into_iter().map(|node| (node, found)));
-        found
-    };
+    let mut over = Over::new(tree, items, parent_of);
     let mut lost = |group: &Group| {
-        let mut taken = false;
         for &member in &group.members {
-            if !tree.contains(member) || !same(member) {
+            if !tree.contains(member) || over.around.contains(&member) {
                 continue;
             }
-            if around.contains(&member) {
-                taken = true;
-                continue;
-            }
-            match action_over(member) {
-                None => return false,
-                // The copy is in the archive.
-                Some(Action::Zip { .. }) => return false,
-                Some(_) => taken = true,
+            match over.action(member) {
+                // The copy of a zipped folder is in the archive.
+                None | Some(Action::Zip { .. }) => return false,
+                Some(_) => {}
             }
         }
-        taken || !only_taken
+        true
     };
     let groups = groups.iter().enumerate();
     groups
         .filter_map(|(index, group)| lost(group).then_some(index))
         .collect()
+}
+
+/// What items take of a tree.
+struct Over<'a, F> {
+    tree: &'a Tree,
+    parent_of: F,
+    /// The action of the nearest item at or above a node, as far as known. Of files that are no
+    /// item nothing is noted: nothing else is looked up through them.
+    nearest: HashMap<NodeId, Option<Action>>,
+    /// The folders that hold an item.
+    around: HashSet<NodeId>,
+}
+
+impl<'a, F: Fn(NodeId) -> Option<NodeId>> Over<'a, F> {
+    fn new(tree: &'a Tree, items: &[Item], parent_of: F) -> Self {
+        let nearest = items
+            .iter()
+            .map(|item| (item.node, Some(item.action)))
+            .collect();
+        let mut around = HashSet::new();
+        for item in items {
+            let mut node = item.node;
+            while let Some(parent) = parent_of(node) {
+                if !around.insert(parent) {
+                    break;
+                }
+                node = parent;
+            }
+        }
+        Self {
+            tree,
+            parent_of,
+            nearest,
+            around,
+        }
+    }
+
+    /// The action of the item at or above `member`.
+    fn action(&mut self, member: NodeId) -> Option<Action> {
+        let mut way = Vec::new();
+        let mut at = Some(member);
+        let found = loop {
+            let Some(node) = at else { break None };
+            if let Some(&known) = self.nearest.get(&node) {
+                break known;
+            }
+            if node != member || self.tree.flags(node).contains(Flags::DIRECTORY) {
+                way.push(node);
+            }
+            at = (self.parent_of)(node);
+        };
+        self.nearest
+            .extend(way.into_iter().map(|node| (node, found)));
+        found
+    }
+
+    /// Whether an item is at, below or above `member`.
+    fn touches(&mut self, member: NodeId) -> bool {
+        self.around.contains(&member) || self.action(member).is_some()
+    }
 }
 
 /// The log is kept around this many bytes.
@@ -476,7 +498,7 @@ fn carry<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    let copies = Copies::new(plan.tree(), plan.items(), kept_copies, |_| true);
+    let copies = Copies::new(plan.tree(), plan.items(), kept_copies);
     let mut kept = Kept::default();
     // The files that the archive of each folder left on the disk.
     let mut left: HashMap<NodeId, Left> = HashMap::new();
@@ -620,9 +642,19 @@ where
     unsure.extend(taken_again.map(|(_, names)| names));
     outcome.rescan.append(&mut unsure);
     tell_of(&mut outcome, plan, &left);
+    let set_aside: Vec<Item> = plan
+        .items()
+        .iter()
+        .zip(&outcome.results)
+        .filter(|(_, done)| matches!(done.status, Status::SetAside(_)))
+        .map(|(item, _)| item.clone())
+        .collect();
+    let tree = plan.tree();
+    let lasting = |file_id| parts.platform.lasting_id(file_id);
+    let parent_of = |node| tree.parent(node);
+    let noted = Noted::of(tree, &set_aside, kept_copies, lasting, parent_of);
     Operated {
-        tree: plan.tree().number(),
-        since: plan.tree().updates(),
+        noted,
         origin: parts.platform.origin(),
         outcome,
         kept,
@@ -711,14 +743,7 @@ struct Copies<'a> {
 }
 
 impl<'a> Copies<'a> {
-    /// A member that is not the `same` entry as when its group was found is none: neither an
-    /// item to check nor a copy that stays.
-    fn new(
-        tree: &Tree,
-        items: &[Item],
-        groups: &'a [Group],
-        same: impl Fn(NodeId) -> bool,
-    ) -> Self {
+    fn new(tree: &Tree, items: &[Item], groups: &'a [Group]) -> Self {
         let taken: HashSet<NodeId> = items.iter().map(|item| item.node).collect();
         let mut around = HashSet::new();
         for &node in &taken {
@@ -733,7 +758,6 @@ impl<'a> Copies<'a> {
         // Whether the whole of a node is where it was once the plan is carried out.
         let stays = |node: NodeId| {
             tree.contains(node)
-                && same(node)
                 && !around.contains(&node)
                 && !iter::successors(Some(node), |&n| tree.parent(n)).any(|n| taken.contains(&n))
         };
@@ -742,7 +766,7 @@ impl<'a> Copies<'a> {
         let mut keep = HashMap::new();
         for (index, group) in groups.iter().enumerate() {
             let chosen = group.members.iter();
-            let chosen = chosen.filter(|&&member| taken.contains(&member) && same(member));
+            let chosen = chosen.filter(|&&member| taken.contains(&member));
             for &member in chosen {
                 of.entry(member).or_default().push(index);
                 keep.entry(index).or_insert_with(|| {

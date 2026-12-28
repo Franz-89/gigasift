@@ -24,7 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     READ_CONTROL,
 };
 
-use super::{JOURNAL_LIMIT, LOG_NAME, OnDisk, Origin, disk_path};
+use super::{JOURNAL_LIMIT, LOG_NAME, Noted, OnDisk, Origin, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
 };
@@ -364,9 +364,8 @@ pub struct Operated<R> {
     pub(super) outcome: Outcome<R>,
     pub(super) kept: Kept,
     pub(super) origin: Origin,
-    /// The number of the tree of the plan, and how often it had been updated.
-    pub(super) tree: u64,
-    pub(super) since: u64,
+    /// For a second review of what was set aside.
+    pub(super) noted: Noted,
 }
 
 impl<R> Operated<R> {
@@ -491,8 +490,7 @@ where
         mut outcome,
         kept,
         origin,
-        tree,
-        since,
+        noted,
     } = operated;
     let bin = outcome.bin;
     // An error would take `operated` with it, and what is in the Bin could not be freed any
@@ -537,8 +535,7 @@ where
             outcome,
             kept,
             origin,
-            tree,
-            since,
+            noted,
         },
     }
 }

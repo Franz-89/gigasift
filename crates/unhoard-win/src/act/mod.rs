@@ -32,7 +32,7 @@ pub use archive::ArchivePlatform;
 pub use bin::Receipt;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 pub use operate::{
-    Altered, Operated, Released, Unkept, Withheld, delete_for_good, free, journal_path,
+    Altered, LostCopies, Operated, Released, Unkept, Withheld, delete_for_good, free, journal_path,
     left_without_copy, left_without_copy_for_good, operate,
 };
 
