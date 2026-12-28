@@ -8,21 +8,23 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
+use std::hash::RandomState;
 use std::io::{self, Read, Seek};
-use std::iter;
 use std::os::windows::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use unhoard_actions::{
-    Action, Failure, Guard, Irrevocable, Item, Ledger, Outcome, Place, Plan, Platform, Prepared,
-    Status, Verdict, run,
+    Action, Failure, FinalPlan, Guard, Irrevocable, Item, Ledger, Outcome, Place, Plan, Platform,
+    Prepared, Status, Verdict, run,
 };
-use unhoard_archive::{ErrorKind, Facts, Options, check_unchanged, create, estimate, survey};
+use unhoard_archive::{
+    ErrorKind, Facts, Options, Survey, check_unchanged, create, estimate, survey,
+};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
@@ -44,57 +46,150 @@ use crate::walk::{identity_of, join, os_name, verbatim};
 #[cfg(test)]
 mod tests;
 
+mod forgood;
 mod kept;
+mod notes;
+mod stays;
+
+#[cfg(test)]
+use forgood::delete_checked;
+pub use forgood::{LostCopies, SecondReview, delete_for_good};
 
 use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
 use kept::{
     Hold, Kept, Seen, Sight, Standing, Stood, hold_file, open_journal, plain, shown, sight_of,
 };
+use notes::{Again, Entries, Noted};
+use stays::{Archived, Stays};
 
 /// The groups, by their place in the list, of which the plan leaves no copy, folders chosen
 /// whole included. A copy that is zipped stays in the archive; a folder out of which something
-/// is chosen is no whole copy.
-pub fn left_without_copy(plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
+/// is chosen is no whole copy. Where something is taken that is no duplicate itself, but holds
+/// one or lies in one, a copy that [`operate`] could never find on the disk does not stay either:
+/// one that the tree has as in the cloud, or, where ids do not stay with their files, one of no
+/// known date or with several names.
+///
+/// `platform` must be the one made for the tree of the plan.
+///
+/// The groups must be of a search made after the last time that something was read again into the
+/// tree, as [`Outcome::rescan`] asks for: a group does not say what its files were when they were
+/// compared, so one that has other content by now still counts as a copy that stays.
+pub fn left_without_copy(platform: &WinPlatform, plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
     let tree = plan.tree();
-    // The action of the nearest item at or above a node, as far as known.
-    let mut nearest: HashMap<NodeId, Option<Action>> = plan
-        .items()
-        .iter()
-        .map(|item| (item.node, Some(item.action)))
-        .collect();
-    let mut around: HashSet<NodeId> = HashSet::new();
-    for item in plan.items() {
-        let mut node = item.node;
-        while let Some(parent) = tree.parent(node) {
-            if !around.insert(parent) {
-                break;
-            }
-            node = parent;
-        }
-    }
-    let mut stays = |member: NodeId| {
-        let mut way = Vec::new();
-        let mut at = Some(member);
-        let found = loop {
-            let Some(node) = at else { break None };
-            if let Some(&known) = nearest.get(&node) {
-                break known;
-            }
-            way.push(node);
-            at = tree.parent(node);
-        };
-        nearest.extend(way.into_iter().map(|node| (node, found)));
-        !around.contains(&member) && matches!(found, None | Some(Action::Zip { .. }))
-    };
+    let parent_of = |node| tree.parent(node);
+    let hasher = RandomState::new();
+    let lasting = |file_id| platform.lasting_id(file_id);
+    let mut entries = Entries::new(tree, lasting, &hasher);
+    lost_groups(tree, plan.items(), groups, parent_of, &mut entries)
+}
+
+/// The groups of which no copy stays once `items` are gone. The parents of folders are asked
+/// about once each.
+fn lost_groups<L: Fn(u64) -> bool>(
+    tree: &Tree,
+    items: &[Item],
+    groups: &[Group],
+    parent_of: impl Fn(NodeId) -> Option<NodeId>,
+    entries: &mut Entries<'_, L>,
+) -> Vec<usize> {
+    let mut over = Over::new(tree, items, parent_of);
     let mut lost = |group: &Group| {
-        let members = group.members.iter().copied();
-        !members.filter(|&node| tree.contains(node)).any(&mut stays)
+        let mut members = group.members.iter().copied();
+        if !members.clone().any(|node| over.leaves(group, node)) {
+            return true;
+        }
+        // What is a duplicate itself is read against its copy, whatever the tree tells of that.
+        if !members.clone().any(|node| over.needs_look(node)) {
+            return false;
+        }
+        !members.any(|node| over.leaves(group, node) && entries.can_be_found(node))
     };
     let groups = groups.iter().enumerate();
     groups
         .filter_map(|(index, group)| lost(group).then_some(index))
         .collect()
+}
+
+/// Whether the tree still has the member of a group where the search found it. This alone says so,
+/// for all who ask which copies stay.
+fn still_there(tree: &Tree, _group: &Group, member: NodeId) -> bool {
+    tree.contains(member)
+}
+
+/// What items take of a tree.
+struct Over<'a, F> {
+    tree: &'a Tree,
+    parent_of: F,
+    /// The action of the nearest item at or above a node, as far as known. Of files that are no
+    /// item nothing is noted: nothing else is looked up through them.
+    nearest: HashMap<NodeId, Option<Action>>,
+    /// The folders that hold an item.
+    around: HashSet<NodeId>,
+    items: HashSet<NodeId>,
+}
+
+impl<'a, F: Fn(NodeId) -> Option<NodeId>> Over<'a, F> {
+    fn new(tree: &'a Tree, items: &[Item], parent_of: F) -> Self {
+        let nearest = items
+            .iter()
+            .map(|item| (item.node, Some(item.action)))
+            .collect();
+        let mut around = HashSet::new();
+        for item in items {
+            let mut node = item.node;
+            while let Some(parent) = parent_of(node) {
+                if !around.insert(parent) {
+                    break;
+                }
+                node = parent;
+            }
+        }
+        Self {
+            tree,
+            parent_of,
+            nearest,
+            around,
+            items: items.iter().map(|item| item.node).collect(),
+        }
+    }
+
+    /// Whether `member` stays as a whole. The copy of a zipped folder is in the archive.
+    fn leaves(&mut self, group: &Group, member: NodeId) -> bool {
+        let whole = still_there(self.tree, group, member) && !self.around.contains(&member);
+        whole && matches!(self.action(member), None | Some(Action::Zip { .. }))
+    }
+
+    /// Whether an item takes of `member` without being it, and so without being read against a
+    /// copy: one has to be found on the disk by what the tree tells of it.
+    fn needs_look(&mut self, member: NodeId) -> bool {
+        let taken = !matches!(self.action(member), None | Some(Action::Zip { .. }));
+        self.around.contains(&member) || (taken && !self.items.contains(&member))
+    }
+
+    /// The action of the item at or above `member`.
+    fn action(&mut self, member: NodeId) -> Option<Action> {
+        let mut way = Vec::new();
+        let mut at = Some(member);
+        let found = loop {
+            let Some(node) = at else { break None };
+            if let Some(&known) = self.nearest.get(&node) {
+                break known;
+            }
+            if node != member || self.tree.flags(node).contains(Flags::DIRECTORY) {
+                way.push(node);
+            }
+            at = (self.parent_of)(node);
+        };
+        self.nearest
+            .extend(way.into_iter().map(|node| (node, found)));
+        found
+    }
+
+    /// Whether an item is at, below or above `member`.
+    fn touches(&mut self, member: NodeId) -> bool {
+        self.around.contains(&member) || self.action(member).is_some()
+    }
 }
 
 /// The log is kept around this many bytes.
@@ -114,6 +209,12 @@ pub enum Withheld {
     /// A duplicate of which no other copy stays: each of them is chosen, or holds or lies in
     /// something that is.
     NoCopyStays,
+    /// It holds a duplicate, or lies in one, and none of the copies that were to stay is still
+    /// there as the tree has it. What takes them is to be reviewed again.
+    CopyGone,
+    /// As [`CopyGone`](Self::CopyGone), but this copy could not be looked at now and may still be
+    /// as it was: it can be tried again.
+    CopyUnread { path: PathBuf, why: Altered },
     /// The duplicate could not be found to be the same as the others.
     Copy(Mismatch),
     /// The copy that was to stay could not be found to be the same as before.
@@ -144,6 +245,15 @@ impl fmt::Display for Withheld {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoCopyStays => f.write_str("no other copy of it would stay"),
+            Self::CopyGone => f.write_str(
+                "the copy that was to stay of what it takes is no longer there as it was: \
+                 review it again",
+            ),
+            Self::CopyUnread { path, why } => write!(
+                f,
+                "the copy that was to stay of what it takes, {}, {why}: try it again",
+                path.display()
+            ),
             Self::Copy(why) => write!(f, "this copy {}", told(why)),
             Self::Kept(why) => write!(f, "the copy that would stay {}", told(why)),
             Self::Group(why) => write!(f, "its group of duplicates does not fit: {why:?}"),
@@ -186,8 +296,8 @@ fn told(why: &Mismatch) -> String {
     }
 }
 
-/// `%LOCALAPPDATA%\Unhoard\journal\operations.log`, beside the saved scans, where [`operate`]
-/// and [`free`] write; `None` if Windows does not say where that is. Read it with
+/// `%LOCALAPPDATA%\Unhoard\journal\operations.log`, beside the saved scans, where [`operate`],
+/// [`free`] and [`delete_for_good`] write; `None` if Windows does not say where that is. Read it with
 /// [`read_journal`](unhoard_actions::read_journal).
 pub fn journal_path() -> Option<PathBuf> {
     Some(log_folder().ok()?.join(LOG_NAME))
@@ -216,11 +326,19 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// Carries out a reviewed plan on the disk it was made for. Each item is checked against the
 /// scan right before it is moved to the Bin; the folder of a zip is archived beside it first. Of
 /// the chosen items that are in one of `kept_copies`, the groups of duplicates, each is moved
-/// only if a copy that stays is still the same. What fails a check stays where it is.
+/// only if a copy that stays is still the same. A chosen item that is in none but holds one of
+/// their members, or lies in one, is moved only if a copy that stays is on the disk right before,
+/// as the tree has it; its content is not read. Neither is asked for in the groups that
+/// [`left_without_copy`] tells of. What fails a check stays where it is.
+///
+/// A copy that is not read is not held either: another program can still change it between the look
+/// and the move, and one that was rewritten with its size, date and id kept is not told apart.
 ///
 /// `platform` must be the one made for the tree of the plan. `kept_copies` must be the groups that
 /// were shown at the review, the ones [`left_without_copy`] was asked about: the plan does not
-/// know them, and without them a duplicate is moved like any other item.
+/// know them, and without them a duplicate is moved like any other item. Search again after
+/// something was read again into the tree: the copies are compared with the tree, and nothing says
+/// whether they are still what the search compared.
 ///
 /// On a PC whose data folder for the program is on a disk that keeps no owner of a file (exFAT,
 /// FAT32) no log opens, so nothing is moved.
@@ -263,7 +381,7 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// let plan = Plan::new(&guard, &requests);
 /// let groups = Vec::new();
 /// // Shown with the plan, before anything is done.
-/// let _lost = left_without_copy(&plan, &groups);
+/// let _lost = left_without_copy(&platform, &plan, &groups);
 ///
 /// let operated = operate(&platform, &plan, &groups, &progress)?;
 /// drop((plan, guard));
@@ -295,18 +413,22 @@ pub fn operate(
         source: &source,
         archive: &ArchivePlatform,
     };
-    let places = |tree: &Tree, root: &Path| {
-        let found = protected_places(tree, root).map_err(io::Error::other)?;
-        Ok(found.places)
-    };
-    operate_checked(plan, &parts, kept_copies, places, &folder, progress)
+    operate_checked(plan, &parts, kept_copies, places_now, &folder, progress)
 }
 
 /// Deletes for good what `operated` has just put in the Bin, and nothing else there, only while
 /// the archive or the copy that stands for each item is as it was. What is refused stays in the
 /// Bin, with the reason: an [`Unkept`] for what stands for it, and
 /// [`Skip::NoReceipt`](unhoard_actions::Skip::NoReceipt) on a disk where an item cannot be found
-/// there again, which the user empties by hand.
+/// there again, which the user empties by hand. So does a zipped folder that does not hold the same
+/// as its archive, as when a file was away while the archive was made and back before the move.
+///
+/// A copy that [`operate`] looked at without reading it is looked at again. It may have gone to the
+/// Bin itself, in a folder that was zipped after: then the archive stands for it, if it has that
+/// copy as it was. In every other case the copy is looked for on the disk, also if there is an
+/// archive. Such a copy is not held: another program can still change it after the look, while the
+/// item is found and listed in the Bin and deleted, and one that was rewritten with its size, date
+/// and id kept is not told apart.
 ///
 /// `platform` must be of the same volume and folder as the one given to [`operate`], also one
 /// made for a later scan.
@@ -365,23 +487,45 @@ pub(crate) fn operate_checked<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    let refused = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
-    let tree = plan.tree();
-    if !parts.platform.made_for(tree) {
-        return refused("the plan is not of the scan that this platform was made for".to_owned());
+    allowed(parts.platform, plan.tree(), plan.items(), places)?;
+    operate_with(plan, parts, kept_copies, folder, progress)
+}
+
+/// Refuses, before anything is done, a tree that the platform was not made for, and items of
+/// which one is no longer allowed by the places as `places` reads them now.
+fn allowed<P: OnDisk>(
+    platform: &P,
+    tree: &Tree,
+    items: &[Item],
+    places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
+) -> io::Result<()> {
+    if !platform.made_for(tree) {
+        return Err(refused(
+            "the plan is not of the scan that this platform was made for".to_owned(),
+        ));
     }
     let root = PathBuf::from(os_name(tree.name(tree.root())));
     let places = places(tree, &root)?;
     let guard = Guard::new(tree, &places).map_err(io::Error::other)?;
     let now_refused = |item: &&Item| matches!(guard.verdict(item.node), Verdict::Refused(_));
-    if let Some(item) = plan.items().iter().find(now_refused) {
+    if let Some(item) = items.iter().find(now_refused) {
         let path = shown(&owned(&tree.path(item.node)));
-        return refused(format!(
+        return Err(refused(format!(
             "{} is protected now, so the plan must be made again",
             path.display()
-        ));
+        )));
     }
-    operate_with(plan, parts, kept_copies, folder, progress)
+    Ok(())
+}
+
+fn refused(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+/// The protected places as they are now.
+fn places_now(tree: &Tree, root: &Path) -> io::Result<Vec<Place>> {
+    let found = protected_places(tree, root).map_err(io::Error::other)?;
+    Ok(found.places)
 }
 
 /// What a plan is carried out with.
@@ -405,7 +549,8 @@ pub(crate) fn operate_with<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    let (_held, mut journal) = open_journal(folder, |log| check_outside(plan, log))?;
+    let (_held, mut journal) =
+        open_journal(folder, |log| check_outside(plan.tree(), plan.items(), log))?;
     Ok(carry(plan, parts, kept_copies, &mut journal, progress))
 }
 
@@ -420,8 +565,31 @@ fn carry<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    let copies = Copies::new(plan, kept_copies);
+    let tree = plan.tree();
+    let items = plan.items();
+    let copies = Copies::new(tree, items, kept_copies);
     let mut kept = Kept::default();
+    let lasting = |file_id| parts.platform.lasting_id(file_id);
+    let parent_of = |node| tree.parent(node);
+    let hasher = kept.hasher.clone();
+    // Shared, so that each folder is summed up once, and only if something asks about it.
+    let mut entries = Entries::new(tree, lasting, &hasher);
+    let told = lost_groups(tree, items, kept_copies, parent_of, &mut entries);
+    let told: HashSet<usize> = told.into_iter().collect();
+    let groups = kept_copies.iter().enumerate();
+    let untold = groups.filter_map(|(index, group)| (!told.contains(&index)).then_some(group));
+    let untold = Noted::of(items, untold, parent_of, &mut entries);
+    let taken = untold.find(items, &mut entries).taken;
+    let mut stays = Stays::new(tree, items, taken, &mut entries);
+    // By the names of each folder to be zipped, the copies looked at in it: the item each was
+    // looked at for, and its places in the list of that item.
+    let mut in_zips: HashMap<Names, Vec<(Names, Vec<usize>)>> = items
+        .iter()
+        .filter(|item| matches!(item.action, Action::Zip { .. }))
+        .map(|item| (owned(&tree.path(item.node)), Vec::new()))
+        .collect();
+    // Of these, the ones that the archive of the folder has.
+    let mut archived: Vec<(NodeId, Archived)> = Vec::new();
     // The files that the archive of each folder left on the disk.
     let mut left: HashMap<NodeId, Left> = HashMap::new();
     // What was refused for not being as scanned.
@@ -438,14 +606,20 @@ where
             temporary: Mutex::new(None),
             named: Mutex::new(None),
         };
-        let tree = plan.tree();
         let names = owned(&tree.path(item.node));
         let mut partial = None;
         // The entry that is not as scanned, if that is why the check fails.
         let mut differs = None;
-        let checked = catch_unwind(AssertUnwindSafe(|| match item.action {
-            Action::Zip { .. } => zip(tree, item.node, parts, &archives, progress)
-                .inspect_err(|why| {
+        let mut holds = None;
+        let checked = caught(|| match item.action {
+            Action::Zip { .. } => {
+                let copies = in_zips.remove(&names).unwrap_or_default();
+                let has = |survey: &Survey| {
+                    let looked = |item: &Names, place| kept.looked.get(item)?.get(place);
+                    Archived::new(survey, &names, copies, looked, &hasher)
+                };
+                let made = zip(tree, item.node, parts, &archives, progress, has);
+                let made = made.inspect_err(|why| {
                     if let Withheld::Zip(error) = why {
                         partial = error.leftover.clone();
                         differs = match &error.kind {
@@ -470,20 +644,36 @@ where
                     if let Withheld::Folder(_) = why {
                         differs = Some(names.clone());
                     }
-                })
-                .map(|()| None),
-            _ => copies
-                .check(tree, item.node, parts, progress)
-                .map(Some)
-                .map_err(|(why, keeper)| {
-                    differs = match why {
-                        Withheld::Copy(_) => Some(names.clone()),
-                        _ => keeper,
-                    };
+                })?;
+                holds = Some(made.all);
+                archived.push((item.node, made));
+                Ok(None)
+            }
+            _ => {
+                let copy = copies.check(tree, item.node, parts, progress);
+                let copy = copy.map_err(|(why, entry)| {
+                    differs = entry;
                     why
-                }),
-        }))
-        .unwrap_or_else(|panic| Err(Withheld::Panicked(message(&*panic))));
+                })?;
+                // Last, and so right before the item goes.
+                let looked = stays.check(item.node, parts.platform, progress, &mut unsure)?;
+                for (place, copy) in looked.iter().enumerate() {
+                    let above = (1..=copy.names.len()).map(|length| &copy.names[..length]);
+                    let zip = above.into_iter().find(|&names| in_zips.contains_key(names));
+                    let Some(copies) = zip.and_then(|names| in_zips.get_mut(names)) else {
+                        continue;
+                    };
+                    match copies.last_mut().filter(|(item, _)| *item == names) {
+                        Some((_, places)) => places.push(place),
+                        None => copies.push((names.clone(), vec![place])),
+                    }
+                }
+                if !looked.is_empty() {
+                    kept.looked.insert(names.clone(), looked);
+                }
+                Ok(Some(copy))
+            }
+        });
         unsure.extend(differs);
 
         let (made, temporary) = archives.finish();
@@ -527,10 +717,13 @@ where
                     Err(why)
                 }
             };
-            standing = Some(Standing::Archive(Stood {
-                names: names.clone(),
-                seen: Seen::File(seen),
-            }));
+            standing = Some(Standing::Archive {
+                file: Stood {
+                    names: names.clone(),
+                    seen: Seen::File(seen),
+                },
+                holds,
+            });
         }
         if let Some(standing) = standing {
             kept.items.insert(names.clone(), standing);
@@ -562,13 +755,35 @@ where
         .filter(|(_, done)| matches!(done.status, Status::InBin))
         .map(|(item, _)| item.node)
         .collect();
+    // Only now is it known which folders went to the Bin as their archives have them. A copy in
+    // any other is looked for on the disk again.
+    for (node, made) in archived.iter().filter(|(node, _)| moved.contains(node)) {
+        let folder = Arc::new(owned(&tree.path(*node)));
+        for (item, places) in &made.copies {
+            for &place in places {
+                let looked = kept.looked.get_mut(item);
+                if let Some(copy) = looked.and_then(|looked| looked.get_mut(place)) {
+                    copy.archived = Some(Arc::clone(&folder));
+                }
+            }
+        }
+    }
     let taken_again = taken_by
         .into_iter()
         .filter(|(node, _)| moved.contains(node));
     unsure.extend(taken_again.map(|(_, names)| names));
     outcome.rescan.append(&mut unsure);
     tell_of(&mut outcome, plan, &left);
+    let set_aside: Vec<Item> = items
+        .iter()
+        .zip(&outcome.results)
+        .filter(|(_, done)| matches!(done.status, Status::SetAside(_)))
+        .map(|(item, _)| item.clone())
+        .collect();
+    // The tree is still the one of before.
+    let noted = Noted::of(&set_aside, kept_copies, parent_of, &mut entries);
     Operated {
+        noted,
         origin: parts.platform.origin(),
         outcome,
         kept,
@@ -581,6 +796,12 @@ struct Left {
     written: u64,
     /// The names of each, the root first.
     files: Vec<Vec<Vec<u8>>>,
+}
+
+/// Runs a check, telling what it panics with as the reason.
+fn caught<T>(check: impl FnOnce() -> Result<T, Withheld>) -> Result<T, Withheld> {
+    catch_unwind(AssertUnwindSafe(check))
+        .unwrap_or_else(|panic| Err(Withheld::Panicked(message(&*panic))))
 }
 
 fn owned(path: &[&[u8]]) -> Vec<Vec<u8>> {
@@ -608,13 +829,15 @@ fn disk_path<N: AsRef<[u8]>>(names: &[N]) -> PathBuf {
 }
 
 /// Makes the archive of a folder, and looks once more that the folder is still what is in it.
-fn zip<P: Platform, S>(
+/// `has` is then told what that is.
+fn zip<P: Platform, S, T>(
     tree: &Tree,
     node: NodeId,
     parts: &Parts<'_, P, S>,
     archives: &Recorder<'_>,
     progress: &Progress,
-) -> Result<(), Withheld> {
+    has: impl FnOnce(&Survey) -> T,
+) -> Result<T, Withheld> {
     // While it is held, the folders on the way cannot be exchanged for others.
     let _held = parts
         .platform
@@ -628,9 +851,10 @@ fn zip<P: Platform, S>(
         cancellable(progress, |progress| {
             create(&survey, &estimate, &Options::default(), archives, progress)
         })?;
-        check_unchanged(&survey, archives, progress)
+        check_unchanged(&survey, archives, progress)?;
+        Ok(has(&survey))
     });
-    made.map_err(|error| match &error.kind {
+    made.map_err(|error: unhoard_archive::Error| match &error.kind {
         // One with a partial file left behind stays as it is, to name it.
         ErrorKind::Io { source, .. }
             if source.kind() == io::ErrorKind::Unsupported && error.leftover.is_none() =>
@@ -651,34 +875,21 @@ struct Copies<'a> {
 }
 
 impl<'a> Copies<'a> {
-    fn new(plan: &Plan<'_>, groups: &'a [Group]) -> Self {
-        let tree = plan.tree();
-        let taken: HashSet<NodeId> = plan.items().iter().map(|item| item.node).collect();
-        let mut around = HashSet::new();
-        for &node in &taken {
-            let mut at = node;
-            while let Some(parent) = tree.parent(at) {
-                if !around.insert(parent) {
-                    break;
-                }
-                at = parent;
-            }
-        }
-        // Whether the whole of a node is where it was once the plan is carried out.
-        let stays = |node: NodeId| {
-            tree.contains(node)
-                && !around.contains(&node)
-                && !iter::successors(Some(node), |&n| tree.parent(n)).any(|n| taken.contains(&n))
-        };
-
+    fn new(tree: &Tree, items: &[Item], groups: &'a [Group]) -> Self {
+        let taken: HashSet<NodeId> = items.iter().map(|item| item.node).collect();
+        let mut over = Over::new(tree, items, |node| tree.parent(node));
         let mut of: HashMap<NodeId, Vec<usize>> = HashMap::new();
         let mut keep = HashMap::new();
         for (index, group) in groups.iter().enumerate() {
-            let chosen = group.members.iter().filter(|member| taken.contains(member));
+            let chosen = group.members.iter();
+            let chosen = chosen.filter(|&&member| taken.contains(&member));
             for &member in chosen {
                 of.entry(member).or_default().push(index);
                 keep.entry(index).or_insert_with(|| {
-                    let mut staying = group.members.iter().copied().filter(|&n| stays(n));
+                    // Whether the whole of it is where it was once the plan is carried out.
+                    let stays =
+                        |&node: &NodeId| still_there(tree, group, node) && !over.touches(node);
+                    let mut staying = group.members.iter().copied().filter(stays);
                     // The one suggested, if it stays.
                     let first = staying.next()?;
                     let suggested = first == group.keep || staying.any(|n| n == group.keep);
@@ -689,9 +900,14 @@ impl<'a> Copies<'a> {
         Self { groups, of, keep }
     }
 
+    /// Whether the node is an item that is checked as a duplicate.
+    fn chosen(&self, node: NodeId) -> bool {
+        self.of.contains_key(&node)
+    }
+
     /// Reads a chosen duplicate and the copy of it that stays, which is held from before it
     /// is read. Says what the entries of that copy are, none for what is not a chosen
-    /// duplicate. An error comes with the copy it is about.
+    /// duplicate. An error comes with the entry that is not as scanned, if that is why.
     fn check<P: Platform, S: Source>(
         &self,
         tree: &Tree,
@@ -732,7 +948,8 @@ impl<'a> Copies<'a> {
                 other => (Withheld::Group(other), None),
             })?;
             for copy in checked {
-                copy.outcome.map_err(|why| (Withheld::Copy(why), None))?;
+                let item = || Some(owned(&tree.path(node)));
+                copy.outcome.map_err(|why| (Withheld::Copy(why), item()))?;
             }
             for ((names, listing), file) in entries.into_iter().zip(&held.open) {
                 let seen = match listing {
@@ -1014,8 +1231,7 @@ fn message(panic: &(dyn Any + Send)) -> String {
 }
 
 /// Refuses a log that is inside something the plan takes away.
-fn check_outside(plan: &Plan<'_>, journal: &Path) -> io::Result<()> {
-    let tree = plan.tree();
+fn check_outside(tree: &Tree, items: &[Item], journal: &Path) -> io::Result<()> {
     let root = real(&PathBuf::from(os_name(tree.name(tree.root()))))?;
     let journal = real(&std::path::absolute(journal)?)?;
     let Ok(below) = journal.strip_prefix(&root) else {
@@ -1027,8 +1243,7 @@ fn check_outside(plan: &Plan<'_>, journal: &Path) -> io::Result<()> {
         .components()
         .map(|part| fold(part.as_os_str().as_encoded_bytes()))
         .collect();
-    let taken: HashSet<Vec<String>> = plan
-        .items()
+    let taken: HashSet<Vec<String>> = items
         .iter()
         // A link is moved itself: what it leads to stays.
         .filter(|item| !tree.flags(item.node).contains(Flags::LINK))

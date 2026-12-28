@@ -1,0 +1,366 @@
+//! The copies that stay, looked at on the disk right before something that takes another one
+//! goes: a tree tells what was there, and nobody knows what was done since.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::ops::ControlFlow;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use unhoard_actions::{Entry, Item, Kind, Platform, State};
+use unhoard_archive::Survey;
+use unhoard_core::scan::Progress;
+use unhoard_core::tree::{NodeId, Tree};
+
+use super::kept::{Altered, shown};
+use super::notes::{Entries, Folders, TakenGroup};
+use super::{Names, Withheld, owned};
+use crate::walk::unix_time;
+
+/// What was at a path of the disk at one moment.
+#[derive(Debug)]
+pub(super) struct Looked {
+    pub(super) names: Names,
+    /// The id where it lasts.
+    id: Option<u64>,
+    itself: Told,
+    /// Over what it held, with the ids.
+    ids: Sum,
+    holds: Sum,
+    /// The names of the folder with which it went to the Bin, if the archive that was made of that
+    /// folder first has it as it was here: the archive stands for it now.
+    pub(super) archived: Option<Arc<Names>>,
+}
+
+impl Looked {
+    /// Whether the other was the same, at the same path.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        (self.id, self.itself, self.ids) == (other.id, other.itself, other.ids)
+    }
+}
+
+/// The kind, and the size and date of a file.
+type Told = (Kind, Option<(u64, i64)>);
+
+fn told(state: &State) -> Told {
+    let file = (state.kind == Kind::File).then_some((state.logical, state.modified));
+    (state.kind, file)
+}
+
+/// How many entries a folder holds, and one sum over all of them, whatever their order.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(super) struct Sum(u64, u64);
+
+impl Sum {
+    fn add(&mut self, entry: u64) {
+        *self = Self(self.0 + 1, self.1.wrapping_add(entry));
+    }
+}
+
+/// Sums up a folder as a platform lists it.
+pub(super) struct Summing<'h> {
+    hasher: &'h RandomState,
+    /// The path of each entry by its number, as one number.
+    paths: Vec<u64>,
+    pub(super) sum: Sum,
+}
+
+impl<'h> Summing<'h> {
+    pub(super) fn new(hasher: &'h RandomState) -> Self {
+        Self {
+            hasher,
+            paths: vec![TOP],
+            sum: Sum::default(),
+        }
+    }
+
+    /// Returns the path of the entry, `None` if its folder was not listed.
+    pub(super) fn add(&mut self, entry: &Entry<'_>) -> Option<u64> {
+        let folder = usize::try_from(entry.folder).unwrap_or(usize::MAX);
+        let above = self.paths.get(folder).copied();
+        let path = above.map(|above| step(self.hasher, above, entry.name));
+        self.paths.push(path.unwrap_or_default());
+        let told = (path, told(&entry.state));
+        self.sum.add(self.hasher.hash_one(told));
+        path
+    }
+}
+
+/// The path of a folder below itself, as [`step`] tells the others.
+const TOP: u64 = 0;
+
+fn step(hasher: &RandomState, above: u64, name: &[u8]) -> u64 {
+    hasher.hash_one((above, name))
+}
+
+/// What the archive made of `survey` has at `names` below the folder, in the terms of
+/// [`Summing`], the same whichever of the two tells it.
+fn archived(survey: &Survey, names: &[Vec<u8>], hasher: &RandomState) -> Option<(Told, Sum)> {
+    let entries = survey.entries();
+    // In the order of these names, that of a folder with a `/` at its end.
+    let top = entries.first()?.archive_name().as_bytes();
+    let mut name = [top, &names.join(&b'/')].concat();
+    let find = |name: &[u8]| {
+        let found = entries.binary_search_by(|entry| entry.archive_name().as_bytes().cmp(name));
+        found.ok()
+    };
+    if !names.is_empty() {
+        if let Some(file) = find(&name) {
+            return Some((told_of(&entries[file]), Sum::default()));
+        }
+        name.push(b'/');
+    }
+    let folder = find(&name)?;
+    let inside = entries[folder + 1..].iter().map_while(|entry| {
+        let below = entry.archive_name().as_bytes().strip_prefix(&*name)?;
+        Some((entry, below.strip_suffix(b"/").unwrap_or(below)))
+    });
+    let mut sum = Sum::default();
+    for (entry, below) in inside {
+        let names = below.split(|&byte| byte == b'/');
+        let path = names.fold(TOP, |above, name| step(hasher, above, name));
+        sum.add(hasher.hash_one((Some(path), told_of(entry))));
+    }
+    Some((told_of(&entries[folder]), sum))
+}
+
+/// As [`told`], of what is in an archive.
+fn told_of(entry: &unhoard_archive::Entry) -> Told {
+    match entry.is_dir() {
+        true => (Kind::Directory, None),
+        false => (Kind::File, Some((entry.size(), seconds(entry.modified())))),
+    }
+}
+
+/// A date as a scan and a platform tell it.
+fn seconds(time: SystemTime) -> i64 {
+    // Where the dates of files start, in 1601.
+    let start = SystemTime::UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+    let since = time.duration_since(start).unwrap_or_default();
+    unix_time(i64::try_from(since.as_nanos() / 100).unwrap_or_default())
+}
+
+/// What the archive of a folder made in the operation has, kept until it is known whether the
+/// folder went to the Bin.
+#[derive(Debug)]
+pub(super) struct Archived {
+    /// Over all that is in it.
+    pub(super) all: Sum,
+    /// Of the copies looked at in that folder, which the archive has: the item each was looked at
+    /// for, and its places in the list of that item.
+    pub(super) copies: Vec<(Names, Vec<usize>)>,
+}
+
+impl Archived {
+    /// `survey` is what the archive was made of, `folder` the names of its folder. `copies` were
+    /// looked at in it before, and `looked` gives each of them.
+    pub(super) fn new<'l>(
+        survey: &Survey,
+        folder: &[Vec<u8>],
+        mut copies: Vec<(Names, Vec<usize>)>,
+        looked: impl Fn(&Names, usize) -> Option<&'l Looked>,
+        hasher: &RandomState,
+    ) -> Self {
+        for (item, places) in &mut copies {
+            places.retain(|&place| {
+                looked(item, place).is_some_and(|copy| {
+                    let below = copy.names.get(folder.len()..);
+                    let has = below.and_then(|below| archived(survey, below, hasher));
+                    has == Some((copy.itself, copy.holds))
+                })
+            });
+        }
+        Self {
+            all: archived(survey, &[], hasher).map_or(Sum::default(), |(_, all)| all),
+            copies,
+        }
+    }
+}
+
+/// What is at `names` now, with all it holds. `known` is asked about each entry, with the number
+/// of its folder and its name for all but the first: what it does not know has changed.
+pub(super) fn look<P: Platform>(
+    platform: &P,
+    names: &[Vec<u8>],
+    hasher: &RandomState,
+    progress: &Progress,
+    mut known: impl FnMut(Option<(usize, &[u8])>, &State) -> bool,
+) -> Result<Looked, Altered> {
+    let path: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+    let held = platform.open(&path)?;
+    let state = platform.state(&held)?;
+    if state.cloud || !known(None, &state) {
+        return Err(Altered::Changed);
+    }
+    let id = |state: &State| platform.lasting_id(state.file_id).then_some(state.file_id);
+    let mut ids = Sum::default();
+    let mut holds = Summing::new(hasher);
+    if state.kind == Kind::Directory {
+        let mut altered = false;
+        platform.contents(&held, &mut |entry| {
+            let folder = usize::try_from(entry.folder).unwrap_or(usize::MAX);
+            let path = holds.add(entry);
+            ids.add(hasher.hash_one((path, told(&entry.state), id(&entry.state))));
+            altered = progress.is_cancelled()
+                || path.is_none()
+                || entry.state.cloud
+                || !known(Some((folder, entry.name)), &entry.state);
+            match altered {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        })?;
+        if altered {
+            return Err(Altered::Changed);
+        }
+    }
+    Ok(Looked {
+        names: names.to_vec(),
+        id: id(&state),
+        itself: told(&state),
+        ids,
+        holds: holds.sum,
+        archived: None,
+    })
+}
+
+/// A copy that some items need to stay.
+struct Wanted {
+    /// Where the copies that may stand for them are, the best first: one list for the whole group.
+    copies: Rc<Vec<NodeId>>,
+    /// Where in each of them it is what the items take: nowhere for the whole.
+    below: Names,
+    /// Those before were not as the tree has them, and are not looked at again.
+    next: usize,
+    /// The last of those that may still be as the tree has it, as it could not be looked at.
+    unread: Option<(Names, Altered)>,
+}
+
+/// What has to be found on the disk before each item goes.
+pub(super) struct Stays<'e, 'a, L> {
+    tree: &'a Tree,
+    wanted: Vec<Wanted>,
+    of: HashMap<NodeId, Vec<usize>>,
+    entries: &'e mut Entries<'a, L>,
+    folders: Folders<'a>,
+}
+
+impl<'e, 'a, L: Fn(u64) -> bool> Stays<'e, 'a, L> {
+    /// For what `items` take of `groups`, of which the user was not told that nothing stays.
+    pub(super) fn new(
+        tree: &'a Tree,
+        items: &[Item],
+        groups: impl IntoIterator<Item = TakenGroup>,
+        entries: &'e mut Entries<'a, L>,
+    ) -> Self {
+        let mut wanted: Vec<Wanted> = Vec::new();
+        let mut of: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for group in groups {
+            let copies = Rc::new(group.stays);
+            let mut places: HashMap<Names, usize> = HashMap::new();
+            for (item, below) in group.needs {
+                let place = *places.entry(below).or_insert_with_key(|below| {
+                    wanted.push(Wanted {
+                        copies: Rc::clone(&copies),
+                        below: below.clone(),
+                        next: 0,
+                        unread: None,
+                    });
+                    wanted.len() - 1
+                });
+                of.entry(items[item].node).or_default().push(place);
+            }
+        }
+        Self {
+            tree,
+            wanted,
+            of,
+            entries,
+            folders: Folders::new(tree),
+        }
+    }
+
+    /// Looks for a copy of all that the item takes. `differs` gets the paths of what is not as the
+    /// tree has it, the item too if a copy is missing.
+    pub(super) fn check<P: Platform>(
+        &mut self,
+        item: NodeId,
+        platform: &P,
+        progress: &Progress,
+        differs: &mut Vec<Names>,
+    ) -> Result<Vec<Looked>, Withheld> {
+        let places = self.of.remove(&item).unwrap_or_default().into_iter();
+        let found: Result<_, _> = places
+            .map(|place| self.copy(place, platform, progress, differs))
+            .collect();
+        found.inspect_err(|_| {
+            if !progress.is_cancelled() {
+                differs.push(owned(&self.tree.path(item)));
+            }
+        })
+    }
+
+    fn copy<P: Platform>(
+        &mut self,
+        place: usize,
+        platform: &P,
+        progress: &Progress,
+        differs: &mut Vec<Names>,
+    ) -> Result<Looked, Withheld> {
+        loop {
+            let wanted = &self.wanted[place];
+            let Some(&copy) = wanted.copies.get(wanted.next) else {
+                return Err(match &wanted.unread {
+                    Some((names, why)) => Withheld::CopyUnread {
+                        path: shown(names),
+                        why: why.clone(),
+                    },
+                    None => Withheld::CopyGone,
+                });
+            };
+            if let Some(node) = self.folders.below(copy, &wanted.below) {
+                match self.as_known(node, platform, progress) {
+                    Ok(looked) => return Ok(looked),
+                    Err(_) if progress.is_cancelled() => return Err(Withheld::CopyGone),
+                    Err(why) => {
+                        let names = owned(&self.tree.path(node));
+                        if matches!(why, Altered::InUse | Altered::Unreadable(_)) {
+                            self.wanted[place].unread = Some((names.clone(), why));
+                        }
+                        differs.push(names);
+                    }
+                }
+            }
+            self.wanted[place].next += 1;
+        }
+    }
+
+    /// What is at the place of the node, if it is all that the tree has there and no more.
+    fn as_known<P: Platform>(
+        &mut self,
+        top: NodeId,
+        platform: &P,
+        progress: &Progress,
+    ) -> Result<Looked, Altered> {
+        let whole = self.entries.of(top).ok_or(Altered::Untellable)?;
+        // By the number of the entry.
+        let mut nodes = Vec::new();
+        let names = owned(&self.tree.path(top));
+        let hasher = self.entries.hasher;
+        let looked = look(platform, &names, hasher, progress, |place, state| {
+            let node = match place {
+                None => Some(top),
+                Some((folder, name)) => {
+                    let folder = nodes.get(folder).copied().flatten();
+                    folder.and_then(|folder| self.folders.child(folder, name))
+                }
+            };
+            nodes.push(node);
+            let known = node.and_then(|node| self.entries.own(node));
+            known.is_some_and(|known| known.is(state))
+        })?;
+        let all = looked.holds.0 == whole.holds.0;
+        all.then_some(looked).ok_or(Altered::Changed)
+    }
+}

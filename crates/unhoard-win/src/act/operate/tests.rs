@@ -19,6 +19,7 @@ use unhoard_actions::{
     RecycleError, Request, Size, Skip, State, Status, Stop, Ticket, read_journal,
 };
 use unhoard_archive::{Facts, Platform as _};
+use unhoard_core::change::Change;
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Scanner;
 use unhoard_core::tree::{NodeId, Tree};
@@ -31,9 +32,11 @@ use crate::walk::WalkScanner;
 
 mod archives;
 mod duplicates;
+mod forgood;
 mod freeing;
 mod guards;
 mod held;
+mod holders;
 mod journal;
 mod rescan;
 
@@ -45,6 +48,8 @@ struct Stand<'a> {
     /// Items the Bin does not take, and items whose move fails.
     refused: &'a [&'a str],
     failing: &'a [&'a str],
+    /// What their move fails with.
+    failure: Failure,
     /// Done once, after the next deletion.
     then: Hook<'a>,
     /// Done once, right before the next move and the next deletion.
@@ -53,7 +58,13 @@ struct Stand<'a> {
     /// Done once, when something is opened for the second time.
     reopening: Hook<'a>,
     opened: Cell<u32>,
+    /// Told of each path that is opened, before it is.
+    opening: RefCell<Option<Told<'a>>>,
+    /// What opening the paths that end so fails with.
+    closed: Option<(&'a str, Failure)>,
 }
+
+type Told<'a> = Box<dyn FnMut(&Path) + 'a>;
 
 type Hook<'a> = RefCell<Option<Box<dyn FnOnce() + 'a>>>;
 
@@ -111,11 +122,18 @@ impl Platform for Stand<'_> {
         if self.opened.replace(self.opened.get() + 1) == 1 {
             run_once(&self.reopening);
         }
-        let held = self.win.open(path)?;
-        let path = path
+        let names: PathBuf = path
             .iter()
             .map(|name| str::from_utf8(name).unwrap())
             .collect();
+        if let Some(told) = self.opening.borrow_mut().as_mut() {
+            told(&names);
+        }
+        if let Some((_, why)) = self.closed.as_ref().filter(|(end, _)| names.ends_with(end)) {
+            return Err(why.clone());
+        }
+        let held = self.win.open(path)?;
+        let path = names;
         Ok(StandHeld {
             held,
             path,
@@ -144,7 +162,7 @@ impl Platform for Stand<'_> {
 
     fn recycle(&self, held: StandHeld) -> Result<Option<PathBuf>, RecycleError> {
         if held.named(self.failing) {
-            return Err(RecycleError::Failed(Failure::InUse));
+            return Err(RecycleError::Failed(self.failure.clone()));
         }
         run_once(&self.moving);
         drop(held.held);
@@ -346,11 +364,14 @@ impl Disk {
             moves: Cell::new(0),
             refused,
             failing,
+            failure: Failure::InUse,
             then: RefCell::new(None),
             moving: RefCell::new(None),
             deleting: RefCell::new(None),
             reopening: RefCell::new(None),
             opened: Cell::new(0),
+            opening: RefCell::new(None),
+            closed: None,
         }
     }
 
@@ -374,12 +395,21 @@ impl Disk {
 
     /// With what is kept, to free what was moved.
     fn operated(&self, plan: &Plan<'_>, groups: &[Group]) -> Operated<PathBuf> {
-        let stand = self.stand(&[], &[]);
+        self.operated_on(plan, groups, &self.stand(&[], &[]), &ArchivePlatform)
+    }
+
+    fn operated_on(
+        &self,
+        plan: &Plan<'_>,
+        groups: &[Group],
+        stand: &Stand<'_>,
+        archive: &dyn unhoard_archive::Platform,
+    ) -> Operated<PathBuf> {
         let source = DupeSource::new(&self.win, &self.tree);
         let parts = Parts {
-            platform: &stand,
+            platform: stand,
             source: &source,
-            archive: &ArchivePlatform,
+            archive,
         };
         operate_with(plan, &parts, groups, &self.data(), &Progress::default()).unwrap()
     }
@@ -573,9 +603,9 @@ fn folder_and_its_twin() -> (Disk, Vec<Group>) {
     (disk, groups)
 }
 
-type FolderHarm = (&'static str, fn(&Path));
+type Harm = (&'static str, fn(&Path));
 
-const FOLDER_HARMS: [FolderHarm; 4] = [
+const FOLDER_HARMS: [Harm; 4] = [
     ("an empty folder removed", |kept| {
         fs::remove_dir(kept.join("empty")).unwrap();
     }),

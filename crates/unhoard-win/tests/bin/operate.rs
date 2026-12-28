@@ -1,12 +1,13 @@
-//! `operate` and `free`, as the program calls them, on the Bin of the virtual disk. Their log is
-//! where `LOCALAPPDATA` says, which the script that makes the disks sets to one of them.
+//! `operate`, `free` and `delete_for_good`, as the program calls them, on the Bin of the virtual
+//! disk. Their log is where `LOCALAPPDATA` says, which the script that makes the disks sets to
+//! one of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use unhoard_actions::{
-    Action, Choice, Ending, Guard, Irrevocable, Logged, Outcome, Place, PlaceKind, Plan, Reason,
-    Request, Skip, Status, Stop, read_journal,
+    Action, Choice, Ending, Failure, Guard, Irrevocable, Item, Logged, NoBin, Outcome, Place,
+    PlaceKind, Plan, Reason, Request, Skip, Status, Stop, read_journal,
 };
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
@@ -14,10 +15,11 @@ use unhoard_core::scan::{Progress, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Options, find};
 use unhoard_win::act::{
-    DupeSource, Receipt, Step, WinPlatform, Withheld, at, free, journal_path, left_without_copy,
-    operate, use_the_bin,
+    Change as Asked, DupeSource, Receipt, Step, WinPlatform, Withheld, at, delete_for_good, free,
+    journal_path, left_without_copy, misreport, operate, refuse_with, use_the_bin,
 };
 use unhoard_win::walk::WalkScanner;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
 use super::*;
 use crate::ci_disk::{expected, volume_name, windows_volume};
@@ -305,6 +307,7 @@ fn recorded(ending: &Ending) -> &'static str {
         Ending::Skipped(Skip::Changed) => "changed",
         Ending::Skipped(Skip::Refused(_)) => "refused",
         Ending::Skipped(Skip::NoReceipt) => "no receipt",
+        Ending::SetAside(_) => "set aside",
         _ => panic!("{ending:?}"),
     }
 }
@@ -387,7 +390,7 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
     assert_eq!(refused, [scanned.node("locked")]);
     assert!(matches!(plan.refused()[0].reason, Reason::Guard(_)));
     assert_eq!(plan.items().len(), 6);
-    assert!(left_without_copy(&plan, &groups).is_empty());
+    assert!(left_without_copy(&scanned.platform, &plan, &groups).is_empty());
 
     let before: BTreeMap<_, _> = chosen
         .map(|path| (path, snapshot(&scanned.at(path))))
@@ -650,4 +653,339 @@ fn cancelled_halfway_the_rest_stays() {
     assert_eq!(entries_of(&scanned.logged()), [entry]);
     drop((plan, guard));
     scanned.assert_agrees(outcome, &[]);
+}
+
+/// A file in use and one to which access is denied are told so only while they are where they
+/// were.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn a_move_that_was_carried_out_is_never_told_as_in_use_or_denied() {
+    let disk = Disk::new();
+    let refusals = [
+        (ERROR_ACCESS_DENIED, Failure::Denied),
+        (ERROR_SHARING_VIOLATION, Failure::InUse),
+    ];
+    for (code, told) in refusals {
+        for carried_out in [false, true] {
+            let folder = disk.folder();
+            selection(&folder);
+            let scanned = Scanned::new(&disk, &folder);
+            let request = Request {
+                node: scanned.node("a1.bin"),
+                choice: Choice::Recycle,
+            };
+            let guard = Guard::new(&scanned.tree, &[]).unwrap();
+            let plan = Plan::new(&guard, &[request]);
+            let refused = match carried_out {
+                true => misreport(Asked::Move, 1, code),
+                false => refuse_with(Asked::Move, 1, code),
+            };
+
+            let progress = Progress::default();
+            let operated = operate(&scanned.platform, &plan, &[], &progress).unwrap();
+            drop(refused);
+
+            let status = &operated.outcome().results[0].status;
+            match carried_out {
+                true => assert!(matches!(status, Status::InBin), "{code}: {status:?}"),
+                false => assert!(
+                    matches!(status, Status::Failed(why) if *why == told),
+                    "{code}: {status:?}"
+                ),
+            }
+            assert_eq!(there(&scanned.at("a1.bin")), !carried_out, "{code}");
+        }
+    }
+}
+
+/// Every file and folder of the raw folder of the Bin, whether or not Windows would show it.
+fn bin_raw(disk: &Disk) -> BTreeMap<PathBuf, Vec<u8>> {
+    match disk.bin().is_dir() {
+        true => bin_now(disk),
+        false => BTreeMap::new(),
+    }
+}
+
+/// The path of each item below the root, in the order of the items.
+fn paths(tree: &Tree, items: &[Item]) -> Vec<String> {
+    let path = |item: &Item| {
+        let names = tree.path(item.node);
+        let names: Vec<_> = names.iter().map(|name| name.to_vec()).collect();
+        below(&names).join("/")
+    };
+    items.iter().map(path).collect()
+}
+
+/// What the log is to say of each path, one way and the other.
+fn entries(
+    paths: &[String],
+    action: Action,
+    ending: &'static str,
+) -> Vec<(String, Action, &'static str)> {
+    let entry = |path: &String| (path.clone(), action, ending);
+    paths.iter().map(entry).collect()
+}
+
+/// With the Bin of the volume off, a file, a folder and a duplicate are set aside whole,
+/// reviewed again and deleted for good, beside what is protected and what was not chosen.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    selection(&folder);
+    let locked = directory(folder.join("locked"));
+    written(locked.join("kept.txt"), 10);
+    written(folder.join("neighbour.txt"), 25);
+    set_volume("NukeOnDelete", 1);
+    let mut scanned = Scanned::new(&disk, &folder);
+    let groups = scanned.groups();
+    let (a_kept, a) = scanned.kept_and_other(&groups, ["a1.bin", "a2.bin"]);
+
+    let chosen = ["single.txt", "folder", a];
+    let requests: Vec<_> = chosen
+        .iter()
+        .chain(&["locked"])
+        .map(|&path| Request {
+            node: scanned.node(path),
+            choice: Choice::Recycle,
+        })
+        .collect();
+    let place = Place {
+        node: scanned.node("locked"),
+        kind: PlaceKind::Locked,
+    };
+    let guard = Guard::new(&scanned.tree, &[place]).unwrap();
+    let plan = Plan::new(&guard, &requests);
+    assert_eq!(plan.refused().len(), 1);
+    let untouched: Vec<_> = [a_kept, "locked", "neighbour.txt"]
+        .map(|path| (snapshot(&scanned.at(path)), scanned.at(path)))
+        .into();
+    let assert_untouched = || {
+        for (before, path) in &untouched {
+            assert!(snapshot(path) == *before, "{}", path.display());
+        }
+    };
+    let before: BTreeMap<_, _> = chosen
+        .map(|path| (path, snapshot(&scanned.at(path))))
+        .into();
+
+    let bin = bin_raw(&disk);
+
+    let first = operate(&scanned.platform, &plan, &groups, &Progress::default()).unwrap();
+
+    for done in &first.outcome().results {
+        assert!(
+            matches!(done.status, Status::SetAside(NoBin::Disabled)),
+            "{done:?}"
+        );
+    }
+    for path in chosen {
+        assert!(snapshot(&scanned.at(path)) == before[path], "{path}");
+    }
+    assert!(disk.entries().is_empty());
+    assert!(first.outcome().changes.is_empty() && first.outcome().rescan.is_empty());
+    let moved = paths(&scanned.tree, plan.items());
+    drop((plan, guard));
+
+    let place = Place {
+        node: scanned.node("locked"),
+        kind: PlaceKind::Locked,
+    };
+    let guard = Guard::new(&scanned.tree, &[place]).unwrap();
+    let all: Vec<usize> = (0..first.outcome().set_aside.len()).collect();
+    let second = first.review_again(&guard, &scanned.platform, &all).unwrap();
+    assert!(second.plan().lost().is_empty() && second.plan().refused().is_empty());
+    assert!(second.left_without_copy().is_empty());
+    let deleted = paths(&scanned.tree, second.plan().items());
+    let mut listed = deleted.clone();
+    listed.sort();
+    let mut expected = chosen.map(str::to_owned);
+    expected.sort();
+    assert_eq!(listed, expected);
+
+    let consent = Irrevocable::confirmed_by_user();
+    let progress = Progress::default();
+    let done = delete_for_good(&scanned.platform, second, consent, &progress).unwrap();
+
+    assert!(done.stopped.is_none(), "{:?}", done.stopped);
+    for item in &done.results {
+        assert!(matches!(item.status, Status::Deleted), "{item:?}");
+    }
+    for path in chosen {
+        assert!(!there(&scanned.at(path)), "{path}");
+    }
+    assert_untouched();
+    assert!(disk.entries().is_empty());
+    assert_eq!(
+        bin_raw(&disk).keys().collect::<Vec<_>>(),
+        bin.keys().collect::<Vec<_>>()
+    );
+    assert!(bin_raw(&disk) == bin, "the Bin was written to");
+    assert!(done.freed >= 270_000, "{}", done.freed);
+    let mut logged = entries(&moved, Action::Recycle, "set aside");
+    logged.extend(entries(&deleted, Action::DeleteForGood, "deleted"));
+    assert_eq!(entries_of(&scanned.logged()), logged);
+    drop(guard);
+    scanned.assert_agrees(&done, &[]);
+}
+
+/// Two folders with the only two copies of a file, each set aside by an operation of its own and
+/// reviewed before either is deleted: the second to go stays.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn of_two_operations_the_second_does_not_delete_the_last_copy() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    for name in ["p", "q"] {
+        let inside = directory(folder.join(name));
+        written(inside.join("copy.bin"), 5_000);
+        fs::write(inside.join("own.txt"), format!("only in {name}")).unwrap();
+    }
+    set_volume("NukeOnDelete", 1);
+    let scanned = Scanned::new(&disk, &folder);
+    let groups = scanned.groups();
+    let copies = ["p/copy.bin", "q/copy.bin"].map(|path| scanned.node(path));
+    assert!(
+        groups
+            .iter()
+            .any(|group| copies.iter().all(|copy| group.members.contains(copy)))
+    );
+    let guard = Guard::new(&scanned.tree, &[]).unwrap();
+    let progress = Progress::default();
+    let bin = bin_raw(&disk);
+    let operations = ["p", "q"].map(|name| {
+        let request = Request {
+            node: scanned.node(name),
+            choice: Choice::Recycle,
+        };
+        let plan = Plan::new(&guard, &[request]);
+        assert!(left_without_copy(&scanned.platform, &plan, &groups).is_empty());
+        let operated = operate(&scanned.platform, &plan, &groups, &progress).unwrap();
+        let status = &operated.outcome().results[0].status;
+        assert!(
+            matches!(status, Status::SetAside(NoBin::Disabled)),
+            "{status:?}"
+        );
+        operated
+    });
+    let before = snapshot(&scanned.at("q"));
+
+    let reviews = operations.each_ref().map(|operated| {
+        let review = operated.review_again(&guard, &scanned.platform, &[0]);
+        let review = review.unwrap();
+        assert!(review.left_without_copy().is_empty());
+        review
+    });
+    let [first, second] = reviews.map(|review| {
+        let consent = Irrevocable::confirmed_by_user();
+        delete_for_good(&scanned.platform, review, consent, &progress).unwrap()
+    });
+
+    let status = &first.results[0].status;
+    assert!(matches!(status, Status::Deleted), "{status:?}");
+    let why = withheld(&second.results[0].status);
+    assert!(matches!(why, Withheld::CopyGone), "{why:?}");
+    assert!(!there(&scanned.at("p")));
+    assert!(snapshot(&scanned.at("q")) == before, "q was touched");
+    let rescan: BTreeSet<_> = second
+        .rescan
+        .iter()
+        .map(|path| below(path).join("/"))
+        .collect();
+    assert!(rescan.contains("p/copy.bin") && rescan.contains("q"));
+    assert!(bin_raw(&disk) == bin, "the Bin was written to");
+}
+
+/// The item the Bin is too small for is deleted for good, and the one it took stays in it.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let small = written(folder.join("small.txt"), 1_000);
+    let big = file(folder.join("big.bin"), 30 * MB);
+    make_old(&big);
+    // In megabytes: with the margin that is left free, the small file fits and the big one is
+    // larger than the Bin takes even when empty.
+    set_volume("MaxCapacity", 80);
+    set_volume("NukeOnDelete", 0);
+    let mut scanned = Scanned::new(&disk, &folder);
+    let requests = ["small.txt", "big.bin"].map(|path| Request {
+        node: scanned.node(path),
+        choice: Choice::Recycle,
+    });
+    let guard = Guard::new(&scanned.tree, &[]).unwrap();
+    let plan = Plan::new(&guard, &requests);
+
+    let empty = bin_raw(&disk);
+
+    let first = operate(&scanned.platform, &plan, &[], &Progress::default()).unwrap();
+
+    let outcome = first.outcome();
+    let small_done = status(&plan, outcome, scanned.node("small.txt"));
+    assert!(matches!(small_done, Status::InBin), "{small_done:?}");
+    let big_done = status(&plan, outcome, scanned.node("big.bin"));
+    assert!(
+        matches!(big_done, Status::SetAside(NoBin::TooLarge)),
+        "{big_done:?}"
+    );
+    assert!(outcome.rescan.is_empty(), "{:?}", outcome.rescan);
+    let moved = paths(&scanned.tree, plan.items());
+    drop((plan, guard));
+    scanned.tree.apply(&outcome.changes);
+    let in_the_bin = disk.entries();
+    assert_eq!(in_the_bin.len(), 1);
+    assert_eq!(in_the_bin[0].original, small.to_str().unwrap());
+    let stays = [&in_the_bin[0].card, &in_the_bin[0].content].map(|path| (snapshot(path), path));
+    let bin = bin_raw(&disk);
+    let moved_in: Vec<_> = bin
+        .keys()
+        .filter(|path| !empty.contains_key(*path))
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            // The folder of the Bin itself can be new too.
+            name != "$RECYCLE.BIN" && (name.starts_with("$I") || name.starts_with("$R"))
+        })
+        .collect();
+    let mut expected = [&in_the_bin[0].card, &in_the_bin[0].content];
+    expected.sort();
+    assert_eq!(moved_in, expected);
+
+    let guard = Guard::new(&scanned.tree, &[]).unwrap();
+    let second = first.review_again(&guard, &scanned.platform, &[0]).unwrap();
+    assert_eq!(paths(&scanned.tree, second.plan().items()), ["big.bin"]);
+    let consent = Irrevocable::confirmed_by_user();
+    let progress = Progress::default();
+    let done = delete_for_good(&scanned.platform, second, consent, &progress).unwrap();
+
+    assert!(
+        matches!(done.results[0].status, Status::Deleted),
+        "{done:?}"
+    );
+    assert!(!there(&big));
+    assert!(done.freed >= 30 * MB, "{}", done.freed);
+    assert_eq!(disk.entries().len(), 1);
+    assert_eq!(
+        bin_raw(&disk).keys().collect::<Vec<_>>(),
+        bin.keys().collect::<Vec<_>>()
+    );
+    assert!(bin_raw(&disk) == bin, "the Bin was written to");
+    for (before, path) in &stays {
+        assert!(snapshot(path) == *before, "{}", path.display());
+    }
+    let mut logged: Vec<_> = moved
+        .iter()
+        .map(|path| {
+            let ending = match path.as_str() {
+                "small.txt" => "in the Bin",
+                _ => "set aside",
+            };
+            (path.clone(), Action::Recycle, ending)
+        })
+        .collect();
+    logged.push(("big.bin".to_owned(), Action::DeleteForGood, "deleted"));
+    assert_eq!(entries_of(&scanned.logged()), logged);
+    drop(guard);
+    scanned.assert_agrees(&done, &[]);
 }

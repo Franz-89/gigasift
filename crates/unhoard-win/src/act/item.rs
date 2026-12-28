@@ -109,7 +109,36 @@ pub(super) struct Seen {
     entry: i64,
 }
 
+/// What a handle tells of which file it is of and of its last change. Two handles of one file
+/// that was not written to between tell the same. The reverse holds as far as the volume tells:
+/// where it gives no id, journal or time of the last change, two files can tell the same too.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub(super) struct Stamped {
+    id: Option<[u8; 16]>,
+    changed: i64,
+    entry: i64,
+}
+
+impl Stamped {
+    pub(super) fn of(file: &File) -> io::Result<Self> {
+        let entry = journal_entry(file);
+        Ok(Self {
+            changed: basic_info(file)?.ChangeTime,
+            id: ask(file)?.identity.map(|identity| identity.id),
+            entry,
+        })
+    }
+}
+
 impl Seen {
+    pub(super) fn stamped(&self) -> Stamped {
+        Stamped {
+            id: self.id,
+            changed: self.changed,
+            entry: self.entry,
+        }
+    }
+
     /// Whether a file that was looked at twice, at `first` and before `last`, and was the same
     /// can have been written to between: nothing but the date tells it, and one written then can
     /// have this one too.
@@ -677,6 +706,12 @@ impl WinPlatform {
     /// one put in its place on purpose, with all of them equal, goes unnoticed.
     pub fn lasting_id(&self, file_id: u64) -> bool {
         self.lasting && file_id < INVENTED_MIN
+    }
+
+    /// As on a volume whose ids do not stay with their files.
+    #[cfg(test)]
+    pub(super) fn forget_lasting(&mut self) {
+        self.lasting = false;
     }
 
     /// Names that end in a dot or a space, or have one of `*?<>"`, are always refused, even where

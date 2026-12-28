@@ -1,10 +1,10 @@
 //! Acting on what was scanned: apart from the scan, which only ever reads.
 //!
-//! A program acts only through [`operate`] and [`free`], and through what will delete for good
-//! what the Bin does not take: they keep the journal, read the protected places anew and check
-//! the copies and archives that stand for what goes. [`WinPlatform`], its functions and its
-//! `Platform` implementation are public for the contract of `unhoard-actions` and for its tests,
-//! and do none of that: calling them acts on the disk as calling Windows would.
+//! A program acts only through [`operate`], [`free`] and [`delete_for_good`]: they keep the
+//! journal, read the protected places anew and check the copies and archives that stand for what
+//! goes. [`WinPlatform`], its functions and its `Platform` implementation are public for the
+//! contract of `unhoard-actions` and for its tests, and do none of that: calling them acts on the
+//! disk as calling Windows would.
 
 use std::ffi::OsString;
 use std::io;
@@ -32,7 +32,8 @@ pub use archive::ArchivePlatform;
 pub use bin::Receipt;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 pub use operate::{
-    Altered, Operated, Released, Unkept, Withheld, free, journal_path, left_without_copy, operate,
+    Altered, LostCopies, Operated, Released, SecondReview, Unkept, Withheld, delete_for_good, free,
+    journal_path, left_without_copy, operate,
 };
 
 use bin::{Cards, Shell};

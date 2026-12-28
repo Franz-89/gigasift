@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use unhoard_actions::{Kind, PlaceKind};
 use unhoard_core::record::Flags;
@@ -14,7 +15,7 @@ use super::archive::{
     check_no_writer, compressed_in_place, named_streams, reparse_tag, standard_info,
 };
 use super::hooks::{self, Step};
-use super::item::{basic_info, io_error};
+use super::item::{Stamped, basic_info, io_error};
 use super::places::Protected;
 use super::{Held, WinPlatform};
 
@@ -54,6 +55,7 @@ struct Found {
 /// fails once it has another: what has been read through it may not be its content.
 #[derive(Debug)]
 pub struct DupeFile {
+    node: NodeId,
     file: File,
     form: Form,
 }
@@ -84,11 +86,69 @@ impl Seek for DupeFile {
 pub struct DupeSource<'t> {
     platform: &'t WinPlatform,
     tree: &'t Tree,
+    watched: Mutex<Option<Watched>>,
+}
+
+/// The one file of which is noted what it is while it is read.
+struct Watched {
+    node: NodeId,
+    read: Sighting,
+}
+
+/// What the handle a file is read through told of it.
+#[derive(Clone, Copy)]
+enum Sighting {
+    Not,
+    As(Stamped),
+    /// Two answers differed.
+    Changed,
 }
 
 impl<'t> DupeSource<'t> {
     pub fn new(platform: &'t WinPlatform, tree: &'t Tree) -> Self {
-        Self { platform, tree }
+        Self {
+            platform,
+            tree,
+            watched: Mutex::default(),
+        }
+    }
+
+    fn watched(&self) -> MutexGuard<'_, Option<Watched>> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// From here on notes what the file of `node` is while it is read, and forgets any before.
+    pub(super) fn watch(&self, node: NodeId) {
+        *self.watched() = Some(Watched {
+            node,
+            read: Sighting::Not,
+        });
+    }
+
+    /// What the file of `node`, which is watched, was while it was read, from before its first
+    /// byte to after its last, if it was read and was the same all along.
+    pub(super) fn read_as(&self, node: NodeId) -> Option<Stamped> {
+        match self.watched().as_ref()? {
+            Watched {
+                node: watched,
+                read: Sighting::As(read),
+            } if *watched == node => Some(*read),
+            _ => None,
+        }
+    }
+
+    fn note(&self, file: &DupeFile) -> io::Result<()> {
+        let mut watched = self.watched();
+        let Some(watched) = watched.as_mut().filter(|watched| watched.node == file.node) else {
+            return Ok(());
+        };
+        let now = Stamped::of(&file.file)?;
+        watched.read = match watched.read {
+            Sighting::Not => Sighting::As(now),
+            Sighting::As(before) if before == now => watched.read,
+            _ => Sighting::Changed,
+        };
+        Ok(())
     }
 
     /// The item of a node, if what is at its path is still what was scanned: by its id where
@@ -149,6 +209,7 @@ impl Source for DupeSource<'_> {
         hooks::reached(Step::ReadingChosen);
         let file = WinPlatform::reading(&found.held, found.filtered).map_err(io_error)?;
         let file = DupeFile {
+            node,
             file,
             form: found.form,
         };
@@ -161,6 +222,7 @@ impl Source for DupeSource<'_> {
     /// of the last change, `changed` is zero and the size and date are all there is.
     fn stamp(&self, file: &DupeFile) -> io::Result<Stamp> {
         file.check_form()?;
+        self.note(file)?;
         let file = &file.file;
         check_no_writer(file)?;
         let basic = basic_info(file)?;

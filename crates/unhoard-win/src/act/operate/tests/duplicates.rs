@@ -331,7 +331,7 @@ fn the_groups_that_a_plan_leaves_without_a_copy_can_be_asked() {
             .unwrap()
     };
     let lost = |recycle: &[&str], zip: &[&str]| {
-        let mut lost = left_without_copy(&disk.plan(recycle, zip), &groups);
+        let mut lost = left_without_copy(&disk.win, &disk.plan(recycle, zip), &groups);
         lost.sort_unstable();
         lost
     };
