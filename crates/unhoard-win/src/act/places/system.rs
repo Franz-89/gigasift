@@ -585,6 +585,7 @@ impl Source for Windows {
             local,
             program_files,
             folders,
+            app_data,
         } = known_folders(&known_folder)?;
 
         let mut data = vec![local.join("Unhoard")];
@@ -611,6 +612,7 @@ impl Source for Windows {
             volumes,
             program_files,
             folders,
+            app_data,
             profile,
             profiles: profile_folders()?,
             installs: install_locations()?,
@@ -627,6 +629,7 @@ pub(super) struct KnownFolders {
     pub local: PathBuf,
     pub program_files: Vec<PathBuf>,
     pub folders: Vec<PathBuf>,
+    pub app_data: Vec<PathBuf>,
 }
 
 /// The folders Windows is asked for, through `find`.
@@ -646,6 +649,13 @@ pub(super) fn known_folders(
     ];
     // Not told to a 32-bit process.
     program_files.extend(find(&FOLDERID_ProgramFilesX64)?);
+    let mut app_data = vec![local.clone()];
+    // The AppData around the three, unless Local was moved out of it.
+    let around = local.parent().filter(|folder| {
+        let name = folder.file_name();
+        name.is_some_and(|name| name.eq_ignore_ascii_case("AppData"))
+    });
+    app_data.extend(around.map(Path::to_path_buf));
     let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone()];
     folders.extend(local.parent().map(Path::to_path_buf));
     for id in [
@@ -653,7 +663,9 @@ pub(super) fn known_folders(
         &FOLDERID_RoamingAppData,
         &FOLDERID_LocalAppDataLow,
     ] {
-        folders.push(required(id)?);
+        let folder = required(id)?;
+        app_data.push(folder.clone());
+        folders.push(folder);
     }
     for (id, name) in [
         (&FOLDERID_Desktop, "Desktop"),
@@ -671,6 +683,7 @@ pub(super) fn known_folders(
         local,
         program_files,
         folders,
+        app_data,
     })
 }
 

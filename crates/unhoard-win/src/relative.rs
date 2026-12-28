@@ -60,6 +60,17 @@ pub(crate) fn open_at(
 /// Opens the same file, folder or link once more, wherever it is by now: a name that is empty
 /// stands for what the handle leads to.
 pub(crate) fn reopen(file: &File, access: u32, share: u32, options: u32) -> io::Result<File> {
+    reopen_through(file, access, share, options | FILE_OPEN_REPARSE_POINT)
+}
+
+/// [`reopen`], which unless the options say otherwise goes through the reparse point of a file,
+/// so that the filter behind it gives the content. Without that filter it fails.
+pub(crate) fn reopen_through(
+    file: &File,
+    access: u32,
+    share: u32,
+    options: u32,
+) -> io::Result<File> {
     // SAFETY: there is no descriptor.
     unsafe {
         create_file(
@@ -97,7 +108,7 @@ pub(crate) unsafe fn open_or_make(
             access,
             share,
             disposition,
-            options,
+            options | FILE_OPEN_REPARSE_POINT,
             descriptor,
         )
     }
@@ -138,7 +149,7 @@ unsafe fn create_file(
             FILE_ATTRIBUTE_NORMAL,
             share,
             disposition,
-            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
             ptr::null(),
             0,
         )

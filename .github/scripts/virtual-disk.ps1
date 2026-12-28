@@ -1,7 +1,7 @@
 # Creates a virtual disk, runs ignored tests on it and throws it away.
 # Only for runners hosted by GitHub: it refuses to run anywhere else.
 param(
-    [Parameter(Mandatory)][ValidateSet('NTFS', 'exFAT', 'ReFS')][string]$FileSystem,
+    [Parameter(Mandatory)][ValidateSet('NTFS', 'exFAT', 'FAT32', 'ReFS')][string]$FileSystem,
     [Parameter(Mandatory)][int]$Cluster,
     [Parameter(Mandatory)][string]$Tests,
     [ValidateSet('virtual_disk', 'bin')][string]$Binary = 'virtual_disk',

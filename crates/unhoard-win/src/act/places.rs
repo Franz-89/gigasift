@@ -36,6 +36,10 @@ pub struct Protected {
     /// not asked because the scan is of a local disk, and data of Unhoard that
     /// the tree does not have yet.
     pub missing: Vec<PathBuf>,
+    /// Folders of Windows, of programs and of their data, or the root where the
+    /// scan is inside one. They say nothing about what may be deleted: copies
+    /// in them belong there.
+    pub applications: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -113,6 +117,8 @@ struct Pc {
     program_files: Vec<PathBuf>,
     /// Folders that stay while their content is free.
     folders: Vec<PathBuf>,
+    /// Those of them that hold what programs keep.
+    app_data: Vec<PathBuf>,
     /// The profile of the user this process runs as.
     profile: PathBuf,
     profiles: Vec<Written>,
@@ -172,6 +178,7 @@ struct Finder {
     found: Vec<Location>,
     hidden: Vec<Hidden>,
     missing: Vec<PathBuf>,
+    applications: Vec<PathBuf>,
 }
 
 impl Finder {
@@ -236,6 +243,15 @@ impl Finder {
                 let above = hidden.above.as_ref();
                 above.is_some_and(|above| above.starts_with(windows))
             });
+        }
+    }
+
+    /// Where a folder of Windows, of programs or of their data leads.
+    fn application(&mut self, path: &Path) {
+        let Walked { looked, links } = resolve(path, self.local_only);
+        self.applications.extend(links);
+        if let Looked::Found { real, .. } = looked {
+            self.applications.push(real);
         }
     }
 
@@ -314,6 +330,7 @@ fn protect(tree: &Tree, root: &Path, source: &dyn Source) -> Result<Protected, P
         found: Vec::new(),
         hidden: Vec::new(),
         missing: Vec::new(),
+        applications: Vec::new(),
     };
 
     fixed_places(&mut finder, &pc);
@@ -359,6 +376,10 @@ fn fixed_places(finder: &mut Finder, pc: &Pc) {
     }
     for folder in &pc.folders {
         finder.place(folder, PlaceKind::RootOnly);
+    }
+    let folders = pc.program_files.iter().chain(&pc.app_data);
+    for folder in folders.chain([&pc.windows]) {
+        finder.application(folder);
     }
 }
 
@@ -473,6 +494,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
         found: Vec::new(),
         hidden: Vec::new(),
         missing: Vec::new(),
+        applications: Vec::new(),
     };
     let mut seen = HashSet::new();
     let installs = pc.installs.iter();
@@ -488,6 +510,13 @@ fn programs(finder: &mut Finder, pc: &Pc) {
 
     let folders = finder.found.iter().filter(|at| at.folder);
     let others: Vec<&Path> = folders.map(|at| at.path.as_path()).collect();
+    // A program installed elsewhere is not locked, but its copies are still its own. An
+    // entry that names a whole volume, or a folder around other places, says nothing.
+    let installed = own.found.iter().filter(|program| {
+        program.path.parent().is_some()
+            && !others.iter().any(|other| other.starts_with(&program.path))
+    });
+    let installed: Vec<PathBuf> = installed.map(|program| program.path.clone()).collect();
     let programs: Vec<Location> = own
         .found
         .into_iter()
@@ -499,6 +528,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
         })
         .collect();
     finder.found.extend(programs);
+    finder.applications.extend(installed);
     // One that cannot be seen matters only if it may be a program folder, and
     // then only to a scan that has to do with `Program Files`.
     if roots.iter().any(|root| finder.concerns(root)) {
@@ -564,10 +594,26 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         }
     }
 
+    // What the tree lacks has no copies in it.
+    let mut applications: Vec<NodeId> = finder
+        .applications
+        .iter()
+        .filter_map(|path| match path.strip_prefix(&finder.root) {
+            Ok(below) => descend(tree, below).ok(),
+            Err(_) => finder.root.starts_with(path).then(|| tree.root()),
+        })
+        .collect();
+    applications.sort_unstable_by_key(|node| node.0);
+    applications.dedup();
+
     missing.extend(finder.missing);
     missing.sort_unstable();
     missing.dedup();
-    Ok(Protected { places, missing })
+    Ok(Protected {
+        places,
+        missing,
+        applications,
+    })
 }
 
 /// Whether a place around the root of the tree holds for what is in it.

@@ -16,6 +16,8 @@ pub enum Step {
     FolderHeld,
     /// An entry was listed, and is not opened yet.
     EntryListed,
+    /// How a file is to be read has been chosen, and it is not opened to be read yet.
+    ReadingChosen,
 }
 
 #[cfg(not(any(test, feature = "test-hooks")))]

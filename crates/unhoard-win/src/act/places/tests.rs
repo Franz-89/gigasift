@@ -14,6 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::{Mount, Pc, PlacesError, Protected, Source, Written, protect, protected_places};
+use crate::act::excluded_from_duplicates;
 use crate::walk::WalkScanner;
 
 /// A PC simulated in a temporary folder, which stands for the system volume.
@@ -100,6 +101,15 @@ impl Sim {
                 r"Users\me\Pictures",
                 r"Users\me\Music",
                 r"Users\me\Videos",
+            ]
+            .map(at)
+            .to_vec(),
+            app_data: [
+                "ProgramData",
+                r"Users\me\AppData",
+                r"Users\me\AppData\Local",
+                r"Users\me\AppData\LocalLow",
+                r"Users\me\AppData\Roaming",
             ]
             .map(at)
             .to_vec(),
@@ -273,6 +283,93 @@ fn every_kind_of_place_is_found() {
         verdict(&tree, &protected, r"Users\me\OneDrive\notes"),
         Verdict::Warned(Warning::InSynced(synced))
     );
+}
+
+/// The paths of the folders the duplicate search would leave out, sorted.
+fn left_out(tree: &Tree, protected: &Protected) -> Vec<String> {
+    let mut paths: Vec<String> = excluded_from_duplicates(tree, protected)
+        .into_iter()
+        .map(|node| {
+            let below = tree.path(node).split_off(1);
+            let names: Vec<_> = below
+                .iter()
+                .map(|name| String::from_utf8_lossy(name))
+                .collect();
+            names.join("\\")
+        })
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+#[test]
+fn duplicates_are_not_searched_in_windows_programs_app_data_and_other_profiles() {
+    let sim = Sim::new();
+    fs::create_dir_all(sim.at(r"Elsewhere\Game")).unwrap();
+    let (tree, result) = sim.with(|pc| pc.installs.push(sim.at(r"Elsewhere\Game").into()));
+    assert_eq!(
+        left_out(&tree, &result.unwrap()),
+        [
+            "$Recycle.Bin",
+            r"Elsewhere\Game",
+            "Program Files",
+            "Program Files (x86)",
+            r"Program Files\App",
+            r"Program Files\WindowsApps",
+            "ProgramData",
+            "System Volume Information",
+            r"Tools\unhoard\unhoard.exe",
+            r"Users\me\AppData",
+            r"Users\me\AppData\Local",
+            r"Users\me\AppData\LocalLow",
+            r"Users\me\AppData\Local\Unhoard",
+            r"Users\me\AppData\Roaming",
+            r"Users\other",
+            "Windows",
+            "WindowsApps",
+            "pagefile.sys",
+        ]
+    );
+}
+
+#[test]
+fn an_install_entry_around_the_files_of_the_user_leaves_nothing_out() {
+    let sim = Sim::new();
+    let without = |installs: Vec<OsString>| -> Vec<String> {
+        let (tree, result) = sim.with(|pc| pc.installs = installs.clone());
+        left_out(&tree, &result.unwrap())
+    };
+    let nothing = without(Vec::new());
+    let installs: [OsString; 4] = [
+        sim.root.clone().into(),
+        sim.at("Users").into(),
+        sim.at(r"Users\me").into(),
+        sim.at(r"Users\me\Documents").into(),
+    ];
+    for install in installs {
+        assert_eq!(without(vec![install.clone()]), nothing, "{install:?}");
+    }
+}
+
+#[test]
+fn a_scan_inside_app_data_windows_or_a_program_leaves_all_of_it_out() {
+    let sim = Sim::new();
+    fs::create_dir_all(sim.at(r"Windows\Temp\old")).unwrap();
+    fs::create_dir_all(sim.at(r"Users\me\AppData\Local\Some")).unwrap();
+    let excluded = |folder: &str| {
+        let tree = sim.scan(folder);
+        let protected = protect(&tree, &sim.at(folder), &once(sim.pc_value())).unwrap();
+        (excluded_from_duplicates(&tree, &protected), tree.root())
+    };
+    for folder in [
+        r"Windows\Temp\old",
+        r"Users\me\AppData\Local\Some",
+        r"Program Files\App",
+    ] {
+        let (found, root) = excluded(folder);
+        assert_eq!(found, [root], "{folder}");
+    }
+    assert!(excluded(r"Users\me\Documents").0.is_empty());
 }
 
 #[test]
@@ -930,6 +1027,7 @@ fn a_blocked_place_of_unknown_position_is_never_dropped() {
             excusable: false,
         }],
         missing: Vec::new(),
+        applications: Vec::new(),
     };
     let result = super::map(&tree, finder, false);
     assert!(
@@ -1688,4 +1786,24 @@ fn listed_tree(volume: &Path, paths: &[PathBuf]) -> Tree {
         }
     }
     builder.finish()
+}
+
+#[test]
+fn the_appdata_around_local_counts_as_app_data_only_under_that_name() {
+    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
+
+    let app_data = |local: &str| {
+        super::system::known_folders(&|id| {
+            let named =
+                (id.data1, id.data4) == (FOLDERID_LocalAppData.data1, FOLDERID_LocalAppData.data4);
+            Ok(Some(PathBuf::from(if named { local } else { r"C:\known" })))
+        })
+        .unwrap()
+        .app_data
+    };
+    let usual = app_data(r"C:\Users\me\AppData\Local");
+    assert!(usual.contains(&PathBuf::from(r"C:\Users\me\AppData\Local")));
+    assert!(usual.contains(&PathBuf::from(r"C:\Users\me\AppData")));
+    // Moved out of it, what is around is not of programs.
+    assert!(!app_data(r"D:\Local").contains(&PathBuf::from(r"D:\")));
 }
