@@ -99,10 +99,12 @@ pub(super) fn enter(
             return Ok(Entered { names, card: file });
         };
 
+        // The disk did nothing then, whatever the item says of its place.
+        let refused_name = why.kind() == io::ErrorKind::AlreadyExists;
         // A driver on the way can report an error for what the disk has done, and without its card
         // the item would be lost in the Bin.
         let now = place_of(item).ok();
-        if now.as_ref() != Some(&before) {
+        if !refused_name && now.as_ref() != Some(&before) {
             let there = place_of(folder).ok().map(|mut place| {
                 descend(&mut place, &names.content);
                 place
@@ -117,7 +119,7 @@ pub(super) fn enter(
         }
 
         let why = move_failure(item, why);
-        let taken = !is_free(folder, &names.content);
+        let taken = refused_name || !is_free(folder, &names.content);
         take_back(file, folder, &names.card, card.len())?;
         if !taken {
             return Err(why);
@@ -270,11 +272,10 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::{Path, PathBuf};
 
-    use tempfile::TempDir;
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_GEN_FAILURE};
 
     use super::super::card::tests::card;
-    use super::super::folders::tests::open_folder;
+    use super::super::folders::tests::{TempDir, open_folder};
     use super::*;
     use crate::act::item::{Grip, regrip};
     use crate::junction::turn_into_junction;
@@ -282,8 +283,9 @@ mod tests {
 
     /// `item.txt`, and `bin`, a folder that stands for the one of the Bin.
     struct Place {
-        root: TempDir,
+        /// Before the folder around it, which is removed only once this is closed.
         bin: File,
+        root: TempDir,
     }
 
     impl Place {
@@ -292,7 +294,7 @@ mod tests {
             fs::create_dir(root.path().join("bin")).unwrap();
             fs::write(root.path().join("item.txt"), "text").unwrap();
             let bin = open_folder(&root.path().join("bin"));
-            Self { root, bin }
+            Self { bin, root }
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -499,11 +501,36 @@ mod tests {
                 let names = || Names::new("item.txt".as_ref());
                 enter(&item, &place.bin, &bytes(), names).map(drop)
             }));
+            // What it holds would outlive the folder.
+            assert!(!hooks::forget(step));
             assert!(ended.is_err());
             assert_eq!(place.names(), [""; 0]);
             drop(item);
             assert_eq!(fs::read(place.path("away.txt")).unwrap(), b"text");
         }
+    }
+
+    /// The item is elsewhere, as if it could not tell where it is.
+    #[test]
+    fn a_name_that_was_taken_at_the_move_says_that_there_was_none() {
+        let place = Place::new();
+        let asking = open_item(&place.path("item.txt"));
+        let item = regrip(&asking, Grip::ALONE).unwrap();
+        drop(asking);
+        let same = item.try_clone().unwrap();
+        let root = open_folder(place.root.path());
+        let other = place.path("bin").join("$RAAAAAA.txt");
+        hooks::at(Step::CardWritten, move || {
+            rename_into(&same, &root, "away.txt".as_ref()).unwrap();
+            fs::write(other, "another").unwrap();
+        });
+        let mut given = names_of(["AAAAAA", "BBBBBB"]);
+        let entered = enter(&item, &place.bin, &bytes(), || given.next().unwrap());
+        // What it holds would outlive the folder.
+        assert!(!hooks::forget(Step::CardWritten));
+        assert_eq!(entered.unwrap().names.content, "$RBBBBBB.txt");
+        let expected = ["$IBBBBBB.txt", "$RAAAAAA.txt", "$RBBBBBB.txt"];
+        assert_eq!(place.names(), expected);
     }
 
     /// What is marked for deletion and still open tells nothing but an error.

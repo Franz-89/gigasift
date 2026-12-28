@@ -4,12 +4,12 @@
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use set::{
-    Listed, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, misreport, no_journal,
-    old_disk, refuse, refuse_with, reopen_as, use_the_bin,
+    Listed, Muted, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, misreport,
+    mute_shell, no_journal, old_disk, refuse, refuse_with, reopen_as, use_the_bin,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub(super) use set::{
-    asked, identified, journaled, knows_flags, listed, may_use_the_bin, reached, reopened,
+    asked, identified, journaled, knows_flags, listed, may_use_the_bin, muted, reached, reopened,
 };
 
 /// What has just been done, and nothing after it.
@@ -70,6 +70,7 @@ pub enum Change {
 mod unset {
     use std::fs::File;
     use std::io;
+    use std::time::Duration;
 
     use super::{Change, Step};
     use crate::walk::{Entry, Identity};
@@ -93,6 +94,11 @@ mod unset {
     }
 
     #[inline]
+    pub fn muted() -> Option<Duration> {
+        None
+    }
+
+    #[inline]
     pub fn journaled(entry: i64) -> i64 {
         entry
     }
@@ -112,7 +118,7 @@ mod unset {
 }
 #[cfg(not(any(test, feature = "test-hooks")))]
 pub(super) use unset::{
-    asked, identified, journaled, knows_flags, listed, may_use_the_bin, reached, reopened,
+    asked, identified, journaled, knows_flags, listed, may_use_the_bin, muted, reached, reopened,
 };
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -121,6 +127,7 @@ mod set {
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io;
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
 
@@ -144,6 +151,7 @@ mod set {
         static LISTED: RefCell<Vec<(OsString, u32)>> = const { RefCell::new(Vec::new()) };
         static REAL_BIN: Cell<bool> = const { Cell::new(false) };
         static OLD_DISK: Cell<bool> = const { Cell::new(false) };
+        static MUTED: Cell<Option<Duration>> = const { Cell::new(None) };
         static NO_JOURNAL: Cell<bool> = const { Cell::new(false) };
         static REFUSED: RefCell<Vec<Refusal>> = const { RefCell::new(Vec::new()) };
         static FORGOTTEN: Cell<u32> = const { Cell::new(0) };
@@ -188,6 +196,26 @@ mod set {
 
     pub fn may_use_the_bin() -> bool {
         REAL_BIN.get()
+    }
+
+    /// The Shell gives this thread no answer and is not even asked, and `patience` is how long the
+    /// thread waits for one, until what is returned is dropped.
+    #[must_use]
+    pub fn mute_shell(patience: Duration) -> Muted {
+        MUTED.set(Some(patience));
+        Muted(())
+    }
+
+    pub struct Muted(());
+
+    impl Drop for Muted {
+        fn drop(&mut self) {
+            MUTED.set(None);
+        }
+    }
+
+    pub fn muted() -> Option<Duration> {
+        MUTED.get()
     }
 
     /// To this thread every disk is one that cannot delete with flags, as FAT is, until what is

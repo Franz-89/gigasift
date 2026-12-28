@@ -1,5 +1,7 @@
 //! The Bin of a volume that has none yet, which Windows has to make.
 
+use std::sync::Arc;
+
 use super::*;
 
 #[test]
@@ -50,8 +52,8 @@ fn the_bin_is_made_every_time() {
     let name = real.file_name().unwrap();
     let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
     let list = format!("D:P{}", only_for_the_user("OICI"));
-    // How many times it took a second call, and a third.
-    let calls = Rc::new(Cell::new([0, 0]));
+    // How many times it took a second call, a third and a fourth.
+    let calls = Rc::new(Cell::new([0; 3]));
     for mounted_only in [true, false] {
         for round in 0..20 {
             let mounted = directory(temporary.path().join(format!("{mounted_only}{round}")));
@@ -66,7 +68,7 @@ fn the_bin_is_made_every_time() {
             let item = folder.join("a.txt");
             let ours = Ours::new(&disk, &folder);
             remove(&root.join("$RECYCLE.BIN"));
-            for call in 0..2 {
+            for call in 0..3 {
                 let calls = calls.clone();
                 at(Step::BinHalfMade, move || {
                     let mut counted = calls.get();
@@ -94,11 +96,71 @@ fn the_bin_is_made_every_time() {
             }
             drop(changed);
         }
-        let [second, third] = calls.replace([0, 0]);
+        let [second, third, fourth] = calls.replace([0; 3]);
         disk.fact(format!(
-            "ours: mounted only {mounted_only}, in 20 a second call {second}, a third {third}"
+            "ours: mounted only {mounted_only}, in 20 a second call {second}, a third {third}, a \
+             fourth {fourth}"
         ));
     }
+}
+
+/// What it knew before it had to wait may no longer be so.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn who_waited_for_the_bin_looks_afresh() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let first = file(folder.join("first.txt"), 10);
+    let second = file(folder.join("second.txt"), 10);
+    let elsewhere = directory(folder.join("elsewhere"));
+    // The first gets no answer, or ends by a fault and leaves a junction.
+    for link in [false, true] {
+        if link && !has_users(&disk) {
+            continue;
+        }
+        remove_if_there(&disk.bin());
+        let ours = Arc::new(Ours::new(&disk, &folder));
+        let other = Rc::new(RefCell::new(None));
+        let (kept, platform, item) = (other.clone(), ours.clone(), second.clone());
+        let (bin, target) = (disk.bin(), elsewhere.clone());
+        at(Step::BinMissing, move || {
+            let (done, wait) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                use_the_bin();
+                at(Step::BinMissing, || panic!("the Shell was asked"));
+                let result = platform.put(&item).map(drop);
+                _ = done.send(());
+                result
+            });
+            let ended = wait.recv_timeout(Duration::from_secs(3));
+            *kept.borrow_mut() = Some((thread, ended));
+            if link {
+                junction(&bin, &target);
+                panic!("as a fault would");
+            }
+        });
+        let muted = mute_shell(Duration::from_millis(500));
+        let result = catch_unwind(AssertUnwindSafe(|| ours.put(&first).map(drop)));
+        drop(muted);
+        let unknown = Err(RecycleError::NoBin(NoBin::Unknown));
+        assert_eq!(result.ok(), (!link).then_some(unknown.clone()));
+        let (thread, ended) = other.borrow_mut().take().unwrap();
+        let result = thread.join();
+        assert_eq!(ended, Err(RecvTimeoutError::Timeout), "it did not wait");
+        assert_eq!(result.unwrap(), unknown);
+        assert!(there(&first) && there(&second));
+        assert_eq!(there(&disk.bin()), link, "nobody made it");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        if link {
+            fs::remove_dir(disk.bin()).unwrap();
+        }
+    }
+
+    // Making it can take long too.
+    at(Step::BinMissing, || turn_off("off"));
+    let refused = Ours::new(&disk, &folder).put(&first).unwrap_err();
+    assert_eq!(refused, RecycleError::NoBin(NoBin::Disabled));
+    assert!(there(&first) && !forget(Step::BinMissing));
 }
 
 /// It comes there right before Windows is asked, which on exFAT may then never answer.

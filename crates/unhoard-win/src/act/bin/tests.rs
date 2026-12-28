@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use tempfile::TempDir;
 use unhoard_actions::{Deletion, Entry, Platform};
 use unhoard_core::scan::{Progress, Scanner};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -14,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::card::tests::card;
-use super::folders::tests::{open_folder, set_access, with_folders};
+use super::folders::tests::{TempDir, open_folder, set_access, with_folders};
 use super::*;
 use crate::act::hooks;
 use crate::junction::turn_into_junction;
@@ -667,7 +666,8 @@ fn windows_is_asked_again_for_the_rest_of_a_bin() {
         (1, 1, &[][..]),
         (2, 2, &[100]),
         (3, 3, &[100, 300]),
-        (4, 3, &[100, 300]),
+        (4, 4, &[100, 300, 1_000]),
+        (5, 4, &[100, 300, 1_000]),
     ] {
         let root = TempDir::new().unwrap();
         let (result, asked, waited) = completed(&root, &user, |call, outer| {
@@ -681,13 +681,13 @@ fn windows_is_asked_again_for_the_rest_of_a_bin() {
         });
         assert_eq!((asked, &waited[..]), (calls, waits), "whole at {whole_at}");
         let inner = root.path().join(folders::NAME).join(&user);
-        assert_eq!(inner.exists(), whole_at < 4, "nobody else makes it");
+        assert_eq!(inner.exists(), whole_at < 5, "nobody else makes it");
         match result {
             Ok(_folders) => {
-                assert!(whole_at < 4);
+                assert!(whole_at < 5);
                 assert!(fs::rename(&inner, root.path().join("away")).is_err());
             }
-            Err(why) => assert_eq!((whole_at, why), (4, NoBin::Unknown)),
+            Err(why) => assert_eq!((whole_at, why), (5, NoBin::Unknown)),
         }
     }
 }
@@ -723,26 +723,6 @@ fn a_shell_that_does_not_answer_is_not_asked_again() {
     assert_eq!(shell.ask(long, || true), Some(true));
     assert_eq!(shell.ask(long, || panic!("as a fault would")), Some(false));
     assert_eq!(shell.ask(long, || false), Some(false));
-}
-
-/// Whoever comes while another waits for the answer waits too, and then asks nothing.
-#[test]
-fn a_shell_that_does_not_answer_one_is_not_asked_by_another() {
-    let shell = Shell::default();
-    let (never, waiting) = mpsc::channel::<()>();
-    let (asked, first_asked) = mpsc::channel();
-    thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            shell.ask(Duration::from_millis(500), move || {
-                asked.send(()).unwrap();
-                waiting.recv().is_ok()
-            })
-        });
-        first_asked.recv().unwrap();
-        assert_eq!(shell.ask(Duration::from_secs(60), || true), None);
-        assert_eq!(first.join().unwrap(), None);
-    });
-    drop(never);
 }
 
 /// Windows would follow it, and make the rest wherever it leads.

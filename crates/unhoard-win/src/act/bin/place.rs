@@ -118,8 +118,7 @@ mod tests {
     use std::fs;
     use std::rc::Rc;
 
-    use tempfile::TempDir;
-
+    use super::super::folders::tests::TempDir;
     use super::*;
     use crate::setup::{mklink, verbatim};
 
