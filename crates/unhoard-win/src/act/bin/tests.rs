@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use tempfile::TempDir;
 use unhoard_actions::{Deletion, Entry, Platform};
 use unhoard_core::scan::{Progress, Scanner};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -14,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::card::tests::card;
-use super::folders::tests::{open_folder, set_access, with_folders};
+use super::folders::tests::{TempDir, open_folder, set_access, with_folders};
 use super::*;
 use crate::act::hooks;
 use crate::junction::turn_into_junction;

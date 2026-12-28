@@ -381,7 +381,6 @@ pub(super) mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant, SystemTime};
 
-    use tempfile::TempDir;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -396,6 +395,35 @@ pub(super) mod tests {
     use crate::store::current_user;
 
     const USER: &str = "S-1-5-21-1-2-3-1001";
+
+    /// That of `tempfile`, but a test that leaves its folder behind fails. Whatever holds something
+    /// in it must be dropped first.
+    pub struct TempDir(Option<tempfile::TempDir>);
+
+    impl TempDir {
+        pub fn new() -> io::Result<Self> {
+            tempfile::TempDir::new().map(|folder| Self(Some(folder)))
+        }
+
+        pub fn path(&self) -> &Path {
+            self.0.as_ref().unwrap().path()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let path = self.path().to_path_buf();
+            let Err(error) = self.0.take().unwrap().close() else {
+                return;
+            };
+            let told = format!("{} was not removed: {error}", path.display());
+            // A second panic would end all the tests.
+            match std::thread::panicking() {
+                true => eprintln!("{told}"),
+                false => panic!("{told}"),
+            }
+        }
+    }
 
     /// As a volume has them, but in a temporary folder.
     pub fn with_folders(user: &str) -> TempDir {
@@ -500,7 +528,10 @@ pub(super) mod tests {
         let folder = open_folder(&path);
         let sound = |rights: &str| {
             set_access(&path, rights);
-            is_as_windows_makes_it(&folder, &user).unwrap()
+            let told = is_as_windows_makes_it(&folder, &user);
+            // So that it can be removed, wherever the test ends.
+            set_access(&path, &format!("D:(A;OICI;FA;;;{user})"));
+            told.unwrap()
         };
         let entry = |who: &str| format!("(A;OICI;FA;;;{who})");
         let [admins, system, own] = ["BA", "SY", &user].map(entry);
@@ -539,7 +570,8 @@ pub(super) mod tests {
             .map(|n| format!("(A;OICI;FA;;;S-1-5-21-1-2-3-{n})"))
             .collect();
         assert!(!sound(&format!("D:P{right}{many}")));
-        assert!(sound(&format!("D:P{right}")));
+        set_access(&path, &format!("D:P{right}"));
+        assert!(is_as_windows_makes_it(&folder, &user).unwrap());
         assert!(!is_as_windows_makes_it(&folder, USER).unwrap());
     }
 

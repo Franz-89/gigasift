@@ -270,11 +270,10 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::{Path, PathBuf};
 
-    use tempfile::TempDir;
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_GEN_FAILURE};
 
     use super::super::card::tests::card;
-    use super::super::folders::tests::open_folder;
+    use super::super::folders::tests::{TempDir, open_folder};
     use super::*;
     use crate::act::item::{Grip, regrip};
     use crate::junction::turn_into_junction;
@@ -282,8 +281,9 @@ mod tests {
 
     /// `item.txt`, and `bin`, a folder that stands for the one of the Bin.
     struct Place {
-        root: TempDir,
+        /// Before the folder around it, which is removed only once this is closed.
         bin: File,
+        root: TempDir,
     }
 
     impl Place {
@@ -292,7 +292,7 @@ mod tests {
             fs::create_dir(root.path().join("bin")).unwrap();
             fs::write(root.path().join("item.txt"), "text").unwrap();
             let bin = open_folder(&root.path().join("bin"));
-            Self { root, bin }
+            Self { bin, root }
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -499,6 +499,8 @@ mod tests {
                 let names = || Names::new("item.txt".as_ref());
                 enter(&item, &place.bin, &bytes(), names).map(drop)
             }));
+            // What it holds would outlive the folder.
+            assert!(!hooks::forget(step));
             assert!(ended.is_err());
             assert_eq!(place.names(), [""; 0]);
             drop(item);
