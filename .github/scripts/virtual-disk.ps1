@@ -1,9 +1,10 @@
-# Creates a virtual disk, runs ignored tests of virtual_disk.rs on it and throws it away.
+# Creates a virtual disk, runs ignored tests on it and throws it away.
 # Only for runners hosted by GitHub: it refuses to run anywhere else.
 param(
     [Parameter(Mandatory)][ValidateSet('NTFS', 'exFAT', 'FAT32', 'ReFS')][string]$FileSystem,
     [Parameter(Mandatory)][int]$Cluster,
     [Parameter(Mandatory)][string]$Tests,
+    [ValidateSet('virtual_disk', 'bin')][string]$Binary = 'virtual_disk',
     [int]$SizeMB = 2048
 )
 
@@ -16,7 +17,7 @@ if (-not $env:RUNNER_TEMP -or -not (Test-Path -LiteralPath $env:RUNNER_TEMP)) {
 }
 
 # Built first, so that the disk is attached only while the tests run.
-cargo test -p unhoard-win --test virtual_disk --no-run
+cargo test -p unhoard-win --test $Binary --no-run
 if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
 
 # A folder of this run alone, for the image and the commands of diskpart. Fails if it exists.
@@ -65,7 +66,7 @@ try {
     $volume = @($partition.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' })
     if ($volume.Count -ne 1) { throw "no single volume name for ${letter}:" }
 
-    if ($FileSystem -eq 'NTFS') {
+    if ($FileSystem -eq 'NTFS' -and $Binary -eq 'virtual_disk') {
         # The filter behind files compressed for programs does not attach to the new disk by
         # itself on the server image, and `compact /exe` needs it.
         fltmc attach wof "${letter}:" | Out-Host
@@ -77,15 +78,17 @@ try {
     $env:UNHOARD_TEST_FILE_SYSTEM = $FileSystem
     $env:UNHOARD_TEST_CLUSTER = "$Cluster"
     # One run for each name, so that a test that is not there cannot pass unnoticed.
-    foreach ($name in $Tests -split ',') {
-        cargo test -p unhoard-win --test virtual_disk -- --ignored --exact --nocapture $name |
+    $failed = foreach ($name in $Tests -split ',') {
+        cargo test -p unhoard-win --test $Binary -- --ignored --exact --nocapture $name |
             Tee-Object -Variable output | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "$name failed" }
-        if (@($output -match '^test result: ok\. 1 passed; 0 failed').Count -ne 1) {
-            throw "$name did not run"
+        if ($LASTEXITCODE -ne 0 -or
+            @($output -match '^test result: ok\. 1 passed; 0 failed').Count -ne 1) {
+            $name
+            continue
         }
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Passed on $FileSystem ($Cluster): $name"
     }
+    if ($failed) { throw "failed or did not run: $failed" }
 } finally {
     if (Test-Path -LiteralPath $image) {
         if ((Get-DiskImage -ImagePath $image).Attached) {

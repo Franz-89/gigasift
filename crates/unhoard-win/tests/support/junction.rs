@@ -1,6 +1,6 @@
 //! Turns a folder into a link where it is, as no command does.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -24,6 +24,11 @@ pub fn turn_into_junction(path: &Path, target: &Path) {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .unwrap();
+    set_junction(&folder, target).unwrap();
+}
+
+/// The same with a folder that is open, for writing or only for writing its attributes.
+pub fn set_junction(folder: &File, target: &Path) -> io::Result<()> {
     let name: Vec<u16> = r"\??\"
         .encode_utf16()
         .chain(target.as_os_str().encode_wide())
@@ -37,7 +42,7 @@ pub fn turn_into_junction(path: &Path, target: &Path) {
     let units = name.iter().chain(&[0, 0]);
     data.extend(units.flat_map(|unit| unit.to_le_bytes()));
     let mut written = 0;
-    // SAFETY: the handle is open for writing and `data` is readable for its length.
+    // SAFETY: the handle is open and `data` is readable for its length.
     let set = unsafe {
         DeviceIoControl(
             folder.as_raw_handle(),
@@ -50,5 +55,8 @@ pub fn turn_into_junction(path: &Path, target: &Path) {
             ptr::null_mut(),
         )
     };
-    assert_ne!(set, 0, "{}", io::Error::last_os_error());
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

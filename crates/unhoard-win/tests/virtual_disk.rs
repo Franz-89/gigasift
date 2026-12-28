@@ -8,6 +8,11 @@
 
 #![cfg(windows)]
 
+#[path = "support/ci_disk.rs"]
+mod ci_disk;
+#[path = "support/standard_user.rs"]
+mod standard_user;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -15,9 +20,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::mem::{self, offset_of};
 use std::ops::ControlFlow;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
@@ -44,18 +49,13 @@ use unhoard_win::store::{Opened, Store, open};
 use unhoard_win::volume::{Volume, is_elevated, list_volumes, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Foundation::{
-    ERROR_GEN_FAILURE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY, WAIT_OBJECT_0,
-};
-use windows_sys::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, LUA_TOKEN,
-    SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, WinBuiltinAdministratorsSid,
+    ERROR_GEN_FAILURE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileStandardInfo, GetDiskFreeSpaceW,
-    GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    QueryDosDeviceW, SetVolumeMountPointW, WofIsExternalFile,
+    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileStandardInfo,
+    GetFileInformationByHandleEx, SetVolumeMountPointW, WofIsExternalFile,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -70,17 +70,9 @@ use windows_sys::Win32::System::Ioctl::{
     STREAM_LAYOUT_ENTRY_NO_CLUSTERS_ALLOCATED, STREAM_LAYOUT_ENTRY_RESIDENT,
     USN_DELETE_FLAG_DELETE, USN_DELETE_FLAG_NOTIFY, USN_JOURNAL_DATA_V0,
 };
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
-};
-use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess,
-    OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
-};
+
+use crate::ci_disk::{done, drive, expected, only_on_hosted_runners, text, wide};
+use crate::standard_user::{restricted_token, run_with_token};
 
 #[path = "support/junction.rs"]
 mod junction;
@@ -111,121 +103,6 @@ const SIZE_GROWN: u64 = 1 << 20;
 
 /// A path below the root, one name per component.
 type Key = Vec<Vec<u8>>;
-
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
-    text.as_ref().encode_wide().chain([0]).collect()
-}
-
-fn text(units: &[u16]) -> String {
-    let end = units.iter().position(|&unit| unit == 0);
-    String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
-}
-
-fn done(success: i32) {
-    assert_ne!(success, 0, "{}", io::Error::last_os_error());
-}
-
-fn expected(variable: &str) -> String {
-    env::var(variable).unwrap_or_else(|_| {
-        panic!(
-            "{variable} is not set: these tests run only on the virtual disks of CI \
-             (.github/scripts/virtual-disk.ps1)"
-        )
-    })
-}
-
-/// The volume mounted at `mount`, by the name that stays its own whatever letter it has.
-fn volume_name(mount: &str) -> io::Result<String> {
-    let mount = wide(mount);
-    let mut name = [0u16; 64];
-    // SAFETY: `mount` is null-terminated and `name` is writable for the length passed.
-    let read = unsafe {
-        GetVolumeNameForVolumeMountPointW(mount.as_ptr(), name.as_mut_ptr(), name.len() as u32)
-    };
-    if read == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(text(&name))
-}
-
-fn windows_volume() -> String {
-    let mut folder = [0u16; 260];
-    // SAFETY: `folder` is writable for the length passed.
-    let length = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), folder.len() as u32) };
-    assert!(length > 0 && (length as usize) < folder.len());
-    let mut mount = [0u16; 260];
-    // SAFETY: `folder` is null-terminated and `mount` is writable for the length passed.
-    done(unsafe { GetVolumePathNameW(folder.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) });
-    volume_name(&text(&mount)).unwrap()
-}
-
-/// Nothing here is meant for anyone's own PC, nor for a runner that someone looks after.
-fn only_on_hosted_runners() {
-    assert_eq!(expected("GITHUB_ACTIONS"), "true", "only in CI");
-    assert_eq!(
-        expected("RUNNER_ENVIRONMENT"),
-        "github-hosted",
-        "only on runners hosted by GitHub"
-    );
-}
-
-/// The test drive, refused unless it is the volume the script made.
-fn drive() -> (PathBuf, Volume) {
-    only_on_hosted_runners();
-    let drive = expected("UNHOARD_TEST_DRIVE");
-    let made = expected("UNHOARD_TEST_VOLUME");
-    let bytes = drive.as_bytes();
-    assert!(
-        bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':',
-        "UNHOARD_TEST_DRIVE must be a drive such as T:, not {drive}"
-    );
-    let mut target = [0u16; 512];
-    // SAFETY: the name is null-terminated and `target` is writable for the length passed.
-    let read = unsafe {
-        QueryDosDeviceW(
-            wide(&drive).as_ptr(),
-            target.as_mut_ptr(),
-            target.len() as u32,
-        )
-    };
-    done(read as i32);
-    assert!(
-        !text(&target).starts_with(r"\??\"),
-        "{drive} stands for a folder"
-    );
-    let root = format!("{}\\", drive.to_ascii_uppercase());
-    let actual = volume_name(&root).unwrap();
-    assert!(
-        actual.eq_ignore_ascii_case(&made),
-        "{drive} is {actual}, not the volume made for the test"
-    );
-    assert!(
-        !actual.eq_ignore_ascii_case(&windows_volume()),
-        "the volume of Windows is never written to"
-    );
-    let root = PathBuf::from(root);
-    let volume = volume_of(&root).unwrap();
-
-    // The job must get the disk it was meant to test.
-    assert_eq!(volume.file_system, expected("UNHOARD_TEST_FILE_SYSTEM"));
-    let (mut sectors, mut bytes, mut free, mut total) = (0, 0, 0, 0);
-    // SAFETY: the root is null-terminated and the four numbers are writable.
-    done(unsafe {
-        GetDiskFreeSpaceW(
-            wide(&root).as_ptr(),
-            &mut sectors,
-            &mut bytes,
-            &mut free,
-            &mut total,
-        )
-    });
-    assert_eq!(
-        u64::from(sectors) * u64::from(bytes),
-        expected("UNHOARD_TEST_CLUSTER").parse::<u64>().unwrap(),
-        "cluster size"
-    );
-    (root, volume)
-}
 
 fn write_data(path: impl AsRef<Path>, size: u64) {
     let path = path.as_ref();
@@ -1271,128 +1148,6 @@ fn a_volume_is_walked_however_it_is_reached_but_not_once_gone() {
     let scan = choose_scanner(&Target::Volume(listed)).scan(&Progress::default());
     let scan = scan.map(|outcome| outcome.tree.len());
     assert!(matches!(scan, Err(ScanError::NotFound)), "{scan:?}");
-}
-
-/// The token of this process as an administrator who has not asked for elevation has it.
-fn restricted_token() -> OwnedHandle {
-    let mut process = ptr::null_mut();
-    // SAFETY: the pseudo handle of this process is valid and `process` is writable.
-    done(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut process) });
-    // SAFETY: the call succeeded, so the handle is owned by nothing else.
-    let process = unsafe { OwnedHandle::from_raw_handle(process) };
-
-    // Room for the longest identifier, aligned as one must be.
-    let mut administrators = [0u32; 17];
-    let mut length = mem::size_of_val(&administrators) as u32;
-    // SAFETY: `administrators` is writable for `length` bytes.
-    done(unsafe {
-        CreateWellKnownSid(
-            WinBuiltinAdministratorsSid,
-            ptr::null_mut(),
-            administrators.as_mut_ptr().cast(),
-            &mut length,
-        )
-    });
-    let disabled = SID_AND_ATTRIBUTES {
-        Sid: administrators.as_mut_ptr().cast(),
-        Attributes: 0,
-    };
-    let mut restricted = ptr::null_mut();
-    // SAFETY: one identifier is passed, the other lists are empty, `restricted` is writable.
-    done(unsafe {
-        CreateRestrictedToken(
-            process.as_raw_handle(),
-            DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
-            1,
-            &disabled,
-            0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            &mut restricted,
-        )
-    });
-    // SAFETY: the call succeeded, so the handle is owned by nothing else.
-    unsafe { OwnedHandle::from_raw_handle(restricted) }
-}
-
-/// Runs this test program once more with `token` and returns its exit code. The process is
-/// ended if it takes longer than `limit`, and with this one if this one is ended first.
-fn run_with_token(token: &OwnedHandle, arguments: &str, limit: Duration) -> u32 {
-    // SAFETY: default security and no name.
-    let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-    assert!(!job.is_null(), "{}", io::Error::last_os_error());
-    // SAFETY: the call succeeded, so the handle is owned by nothing else.
-    let job = unsafe { OwnedHandle::from_raw_handle(job) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: the handle is open and `limits` is readable for the size passed.
-    done(unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            mem::size_of_val(&limits) as u32,
-        )
-    });
-
-    let program = env::current_exe().unwrap();
-    let mut line = wide(format!("\"{}\" {arguments}", program.display()));
-    let startup = STARTUPINFOW {
-        cb: mem::size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut started = PROCESS_INFORMATION::default();
-    // SAFETY: the token is open with all access, `line` is null-terminated and writable,
-    // `startup` and `started` outlive the call, and null stands for the defaults.
-    done(unsafe {
-        CreateProcessAsUserW(
-            token.as_raw_handle(),
-            ptr::null(),
-            line.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            1,
-            CREATE_SUSPENDED,
-            ptr::null(),
-            ptr::null(),
-            &startup,
-            &mut started,
-        )
-    });
-    // SAFETY: the call succeeded, so both handles are owned by nothing else.
-    let (process, first_thread) = unsafe {
-        (
-            OwnedHandle::from_raw_handle(started.hProcess),
-            OwnedHandle::from_raw_handle(started.hThread),
-        )
-    };
-    // SAFETY: both handles are open.
-    let assigned =
-        unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) };
-    if assigned == 0 {
-        let error = io::Error::last_os_error();
-        // SAFETY: the handle is open; the process has not run yet.
-        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-        panic!("{error}");
-    }
-    let mut code = 0;
-    // SAFETY: the handles are open and `code` is writable.
-    unsafe {
-        if ResumeThread(first_thread.as_raw_handle()) == u32::MAX {
-            let error = io::Error::last_os_error();
-            TerminateProcess(process.as_raw_handle(), 1);
-            panic!("the process does not start: {error}");
-        }
-        let waited = WaitForSingleObject(process.as_raw_handle(), limit.as_millis() as u32);
-        if waited != WAIT_OBJECT_0 {
-            TerminateProcess(process.as_raw_handle(), 1);
-            WaitForSingleObject(process.as_raw_handle(), 30_000);
-            panic!("the process did not end in {limit:?} ({waited})");
-        }
-        done(GetExitCodeProcess(process.as_raw_handle(), &mut code));
-    }
-    code
 }
 
 /// Says that the scan has ended when dropped, also if it ended in a panic.
