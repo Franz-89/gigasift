@@ -1122,7 +1122,8 @@ fn listed_on(root: &str) -> Option<Vec<[String; 4]>> {
     let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
         foreach ($i in (New-Object -ComObject Shell.Application).NameSpace(10).Items()) { \
         \"$($i.Path)`t$($i.ExtendedProperty('System.Recycle.DeletedFrom'))`t$($i.Name)`t$($i.ExtendedProperty('System.Size'))\" }";
-    let text = answer(script, "", 30)?;
+    // The first time on a new machine can take half a minute.
+    let text = answer(script, "", 120)?;
     let on_disk = text.lines().filter(|line| line.starts_with(root));
     let entries = on_disk.map(|line| {
         let mut fields = line.split('\t').map(str::to_owned);
@@ -1149,7 +1150,7 @@ const ASK: &str = "Add-Type 'using System; using System.Runtime.InteropServices;
 
 /// Restores an entry with the command of Explorer.
 fn restore(content: &Path) -> bool {
-    match answer(RESTORE, content.to_str().unwrap(), 20).as_deref() {
+    match answer(RESTORE, content.to_str().unwrap(), 60).as_deref() {
         None => println!("FACT restoring {} asks something", content.display()),
         Some("asked") => {}
         Some(_) => println!("FACT {} is not listed", content.display()),

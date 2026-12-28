@@ -11,9 +11,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::card::tests::card;
-use super::folders::tests::{open_folder, with_folders};
+use super::folders::tests::{open_folder, set_access, with_folders};
 use super::*;
 use crate::act::hooks;
+use crate::junction::turn_into_junction;
 use crate::setup::{Closed, make_old, mklink, verbatim};
 use crate::walk::WalkScanner;
 
@@ -503,6 +504,116 @@ fn the_room_taken_is_that_of_the_folder_of_the_bin() {
     }
     fs::remove_file(moved.path("R")).unwrap();
     assert_eq!(moved.disk.taken(hold().whole()), Ok(4));
+}
+
+/// A volume without a Bin, where `make` stands for the Shell: it does what Windows does at the call
+/// of this number, and answers. Gives back the result, the number of calls and the waits.
+fn completed(
+    root: &TempDir,
+    user: &str,
+    mut make: impl FnMut(u32, &Path) -> bool,
+) -> (Result<Folders, NoBin>, u32, Vec<u64>) {
+    let path = root.path().to_str().unwrap();
+    let outer = root.path().join(folders::NAME);
+    let hold = || hold_folders(path, Some(user));
+    let mut calls = 0;
+    let mut waits = Vec::new();
+    let ask = || {
+        calls += 1;
+        make(calls, &outer)
+    };
+    let result = complete(hold().unwrap(), ask, hold, |pause| {
+        // What is there is held all along.
+        assert!(fs::rename(&outer, outer.with_extension("away")).is_err());
+        waits.push(pause.as_millis() as u64);
+    });
+    (result, calls, waits)
+}
+
+fn make_as_windows_does(folder: &Path, user: &str) {
+    fs::create_dir(folder).unwrap();
+    let list = ["BA", "SY", user].map(|who| format!("(A;OICI;FA;;;{who})"));
+    set_access(folder, &format!("D:P{}", list.concat()));
+}
+
+#[test]
+fn windows_is_asked_again_for_the_rest_of_a_bin() {
+    let user = current_user().unwrap();
+    for (whole_at, calls, waits) in [
+        (1, 1, &[][..]),
+        (2, 2, &[100]),
+        (3, 3, &[100, 300]),
+        (4, 3, &[100, 300]),
+    ] {
+        let root = TempDir::new().unwrap();
+        let (result, asked, waited) = completed(&root, &user, |call, outer| {
+            if call == 1 {
+                fs::create_dir(outer).unwrap();
+            }
+            if call == whole_at {
+                make_as_windows_does(&outer.join(&user), &user);
+            }
+            true
+        });
+        assert_eq!((asked, &waited[..]), (calls, waits), "whole at {whole_at}");
+        let inner = root.path().join(folders::NAME).join(&user);
+        assert_eq!(inner.exists(), whole_at < 4, "nobody else makes it");
+        match result {
+            Ok(_folders) => {
+                assert!(whole_at < 4);
+                assert!(fs::rename(&inner, root.path().join("away")).is_err());
+            }
+            Err(why) => assert_eq!((whole_at, why), (4, NoBin::Unknown)),
+        }
+    }
+}
+
+#[test]
+fn windows_is_not_asked_again_for_anything_else() {
+    let user = current_user().unwrap();
+    // It fails, or makes nothing at all.
+    for (half, answer) in [(true, false), (false, false), (false, true)] {
+        let root = TempDir::new().unwrap();
+        let (result, calls, waits) = completed(&root, &user, |_, outer| {
+            if half {
+                fs::create_dir(outer).unwrap();
+            }
+            answer
+        });
+        assert_eq!(result.unwrap_err(), NoBin::Unknown);
+        assert_eq!((calls, waits.len()), (1, 0), "{half} {answer}");
+    }
+    // What is there counts, not the answer.
+    let root = TempDir::new().unwrap();
+    let (result, calls, _) = completed(&root, &user, |_, outer| {
+        fs::create_dir(outer).unwrap();
+        make_as_windows_does(&outer.join(&user), &user);
+        false
+    });
+    assert!(result.is_ok() && calls == 1);
+
+    // Each time all is looked at as the first.
+    let elsewhere = TempDir::new().unwrap();
+    let others: [&dyn Fn(&Path); 3] = [
+        &|inner| fs::create_dir(inner).unwrap(),
+        &|inner| fs::write(inner, "").unwrap(),
+        &|inner| {
+            make_as_windows_does(inner, &user);
+            turn_into_junction(inner, elsewhere.path());
+        },
+    ];
+    for (number, other) in others.into_iter().enumerate() {
+        let root = TempDir::new().unwrap();
+        let (result, calls, waits) = completed(&root, &user, |call, outer| {
+            match call {
+                1 => fs::create_dir(outer).unwrap(),
+                _ => other(&outer.join(&user)),
+            }
+            true
+        });
+        assert_eq!(result.unwrap_err(), NoBin::Unknown, "{number}");
+        assert_eq!((calls, &waits[..]), (2, &[100][..]), "{number}");
+    }
 }
 
 #[test]

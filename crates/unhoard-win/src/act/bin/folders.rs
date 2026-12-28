@@ -47,7 +47,7 @@ pub(super) enum Found {
     Whole(Folders),
     /// Something is missing. What is there, held like the rest.
     Part {
-        _around: Vec<File>,
+        around: Vec<File>,
     },
 }
 
@@ -57,6 +57,11 @@ impl Found {
             Self::Whole(folders) => Some(folders),
             Self::Part { .. } => None,
         }
+    }
+
+    /// Whether only the folder of the user is missing.
+    pub(super) fn is_half(&self) -> bool {
+        matches!(self, Self::Part { around } if around.len() == 2)
     }
 }
 
@@ -79,7 +84,7 @@ impl Folders {
             );
             let folder = match opened {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Found::Part { _around: around });
+                    return Ok(Found::Part { around });
                 }
                 opened => opened.map_err(failure)?,
             };
@@ -376,7 +381,7 @@ pub(super) mod tests {
     }
 
     /// Gives a folder this access list as it is.
-    fn set_access(folder: &Path, rights: &str) {
+    pub fn set_access(folder: &Path, rights: &str) {
         let wide = |text: &OsStr| text.encode_wide().chain([0]).collect::<Vec<u16>>();
         let mut descriptor = ptr::null_mut();
         // SAFETY: the names are null-terminated; the descriptor that Windows allocates is freed

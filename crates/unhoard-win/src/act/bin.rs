@@ -26,9 +26,11 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
 use std::sync::PoisonError;
 use std::thread;
+use std::time::Duration;
 
 use unhoard_actions::{Failure, Kind, NoBin, RecycleError, Size};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
+use windows_sys::Win32::Foundation::S_OK;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
     FILE_FLAG_OPEN_REPARSE_POINT, VOLUME_NAME_GUID,
@@ -91,6 +93,9 @@ struct Bin {
     /// Where the item is, held.
     place: RealPlace,
 }
+
+/// Before Windows is asked again for a Bin that it has made only half.
+const WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
 
 /// What of an item decides whether the Bin takes it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -318,16 +323,15 @@ fn usable_volume(item: &File, place: &[u16]) -> Result<BinVolume, NoBin> {
 impl Bin {
     /// With all its folders: if any is missing Windows is asked to make it.
     fn complete(&self, found: Found) -> Result<Folders, NoBin> {
-        let _part = match found {
-            Found::Whole(folders) => return Ok(folders),
-            // Held until the others are too.
-            part => part,
-        };
-        ask_windows_for_a_bin(&self.root);
-        match hold_folders(&self.root, self.user.as_deref())? {
-            Found::Whole(folders) => Ok(folders),
-            Found::Part { .. } => Err(NoBin::Unknown),
-        }
+        complete(
+            found,
+            || ask_windows_for_a_bin(&self.root),
+            || hold_folders(&self.root, self.user.as_deref()),
+            |pause| {
+                hooks::reached(Step::BinHalfMade);
+                thread::sleep(pause);
+            },
+        )
     }
 
     /// To be called while the item is still held as its card is, so that what has their names now is
@@ -352,9 +356,37 @@ impl Bin {
     }
 }
 
+/// `ask` has Windows make what is missing and tells whether it says that it did, `hold` looks at
+/// all of it again.
+///
+/// Windows 11 at times says so and has made only the outer folder. The one of the user does not
+/// come by itself then, but it does when Windows is asked again.
+fn complete(
+    mut found: Found,
+    mut ask: impl FnMut() -> bool,
+    mut hold: impl FnMut() -> Result<Found, NoBin>,
+    mut wait: impl FnMut(Duration),
+) -> Result<Folders, NoBin> {
+    let mut waits = WAITS.into_iter();
+    loop {
+        let _part = match found {
+            Found::Whole(folders) => return Ok(folders),
+            // Held until the others are too.
+            part => part,
+        };
+        let made = ask();
+        found = hold()?;
+        if made && found.is_half() {
+            wait(waits.next().ok_or(NoBin::Unknown)?);
+        } else if found.whole().is_none() {
+            return Err(NoBin::Unknown);
+        }
+    }
+}
+
 /// Asking how much is in the Bin of a volume is what makes Windows make it. Whether it did, only
-/// looking for it tells.
-fn ask_windows_for_a_bin(root: &str) {
+/// looking for it tells, whatever it answers here.
+fn ask_windows_for_a_bin(root: &str) -> bool {
     let root: Vec<u16> = root.encode_utf16().chain([0]).collect();
     let ask = move || {
         let _quiet = QuietErrors::new();
@@ -365,16 +397,16 @@ fn ask_windows_for_a_bin(root: &str) {
             ..Default::default()
         };
         // SAFETY: the name is null-terminated, and `info` is writable and says its size.
-        _ = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+        let answer = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
         if started >= 0 {
             // SAFETY: goes with the call above, which succeeded.
             unsafe { CoUninitialize() };
         }
+        answer == S_OK
     };
     // The thread of the caller may use COM in a way of its own.
-    if let Ok(asking) = thread::Builder::new().spawn(ask) {
-        _ = asking.join();
-    }
+    let asking = thread::Builder::new().spawn(ask);
+    asking.is_ok_and(|asking| asking.join().unwrap_or(false))
 }
 
 /// The folders of the Bin, held if they are as Windows makes them.

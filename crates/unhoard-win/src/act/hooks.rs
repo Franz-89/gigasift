@@ -29,6 +29,8 @@ pub enum Step {
     ReadingChosen,
     /// An item told its path, and the folders in it are not held yet.
     PathTold,
+    /// Windows says that it made the Bin, but the folder of the user is not there.
+    BinHalfMade,
     /// An item was found fit for the Bin, and nothing was written for it yet.
     ItemCounted,
     /// The card of an item is in the Bin, and the item is not yet.

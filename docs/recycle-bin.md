@@ -293,6 +293,17 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    grip of the item and of the folders does not stop Windows from making it. Otherwise
    `NoBin::Unknown`.
 
+   **One call is not always enough.** At times it answers success and has made `$RECYCLE.BIN`, but
+   not the folder of the user in it. On Windows 11, with the volume mounted only in a folder and its
+   Bin just removed, this was seen in 5 of 30 moves on ReFS, and in none of 30 on NTFS and on exFAT.
+   300 ms later the folder was still missing, and the second call made it, 5 times of 5. Why is not
+   known. Before, a test of such a volume had failed at the same place on NTFS and on ReFS: that
+   this was the cause is likely, not proven. So, only while the call answers success and only the
+   folder of the user is missing, wait 100 ms and ask again, then 300 ms and once more. After each
+   call look at everything again as after the first, with what is there still held. If it is still
+   missing: `NoBin::Unknown`. **Never make a folder of the Bin ourselves.**
+   `ours::the_bin_is_made_every_time` makes it 40 times and says how often Windows was asked again.
+
    **Share writing** (`the_folders_of_the_bin_stay`). Moving something into a folder is writing to
    it: held sharing only reading, our own move fails with `ERROR_SHARING_VIOLATION`, by whatever
    name, and until the end nothing else goes to the Bin, by Explorer or by others. Nor would it
@@ -359,7 +370,15 @@ folder with something inside, with the Bin missing, half there and whole. It lea
     NTFS, ReFS and exFAT. Nothing inside a folder may be open, not even by us, or it does not move
     (`with_things_held`).
 
-    **If the move fails, take the card back through its own handle**, never by its path
+    **If the move answers with an error, ask the item where it is before anything else.** A driver
+    on the way can report an error for what the disk has done, and without its card the item would
+    be lost in the Bin. If it is in the held folder under our name, the move is done: the card
+    stays, and the answer is success. If it does not say, or is in a third place, the card stays
+    too, and the answer is `RecycleError::Failed` with `Failure::Other`, which says that it is not
+    known where the item is, and the name it may have in the Bin. Never seen: the test makes the
+    move answer with an error (`ours::a_failed_move_leaves_all_as_it_was`).
+
+    **If the item is where it was, take the card back through its own handle**, never by its path
     (`a_card_is_taken_back`). Another content may have come under the name since step 9, and the
     card must not tell of it:
     - Write zeros over the whole card and flush it: Windows does not see such a card. No way of

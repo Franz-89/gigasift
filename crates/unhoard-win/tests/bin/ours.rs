@@ -762,6 +762,63 @@ fn mounted_only_in_a_folder() {
     assert!(there(&real.join("a.txt")));
 }
 
+/// Windows 11 at times makes only the outer folder, and says that it made the Bin.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn the_bin_is_made_every_time() {
+    let disk = Disk::new();
+    shell(&["query".into()]);
+    let user = disk.user_folder();
+    let user = user.strip_prefix(&disk.root).unwrap();
+    let real = disk.folder();
+    file(real.join("a.txt"), 10);
+    let name = real.file_name().unwrap();
+    let volume = expected("UNHOARD_TEST_VOLUME");
+    let letter = disk.root.to_str().unwrap();
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let list = format!("D:P{}", only_for_the_user("OICI"));
+    let halves = Rc::new(Cell::new(0));
+    for mounted_only in [true, false] {
+        for round in 0..20 {
+            let mounted = directory(temporary.path().join(format!("{mounted_only}{round}")));
+            let mount = mounted.to_str().unwrap().to_owned();
+            // As new to the Shell each time.
+            let changed = mounted_only.then(|| {
+                let mounting = until_dropped("mountvol", [&mount, &volume], [&mount, "/D"]);
+                let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
+                (hidden, mounting)
+            });
+            let root = if mounted_only { &mounted } else { &disk.root };
+            let folder = root.join(name);
+            let item = folder.join("a.txt");
+            let ours = Ours::new(&disk, &folder);
+            remove(&root.join("$RECYCLE.BIN"));
+            for _ in 0..2 {
+                let halves = halves.clone();
+                at(Step::BinHalfMade, move || halves.set(halves.get() + 1));
+            }
+            ours.put(&item).unwrap();
+            forget(Step::BinHalfMade);
+            let made = root.join(user);
+            if has_users(&disk) {
+                assert_eq!(list_of(&access(&made)), list, "{mounted_only} {round}");
+            }
+            let entry = entry_of(entries_in(&made), &item);
+            assert!(!there(&item) && fs::metadata(&entry.content).unwrap().len() == 10);
+            if round == 19 {
+                assert!(restore(&entry.content) && there(&item));
+            } else {
+                fs::rename(&entry.content, &item).unwrap();
+            }
+            drop(changed);
+        }
+        let times = halves.replace(0);
+        disk.fact(format!(
+            "ours: mounted only {mounted_only}, asked again {times} times in 20"
+        ));
+    }
+}
+
 struct NoLedger;
 
 impl Ledger for NoLedger {
