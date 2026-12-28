@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use unhoard_actions::{Item, Kind, Platform, State};
 use unhoard_core::scan::Progress;
@@ -87,8 +88,8 @@ pub(super) fn look<P: Platform>(
 
 /// A copy that some items need to stay.
 struct Wanted {
-    /// Where the copies that may stand for them are, the best first.
-    copies: Vec<NodeId>,
+    /// Where the copies that may stand for them are, the best first: one list for the whole group.
+    copies: Rc<Vec<NodeId>>,
     /// Where in each of them it is what the items take: nowhere for the whole.
     below: Names,
     /// Those before were not as the tree has them, and are not looked at again.
@@ -117,11 +118,12 @@ impl<'a, L: Fn(u64) -> bool> Stays<'a, L> {
         let mut wanted: Vec<Wanted> = Vec::new();
         let mut of: HashMap<NodeId, Vec<usize>> = HashMap::new();
         for group in groups {
+            let copies = Rc::new(group.stays);
             let mut places: HashMap<Names, usize> = HashMap::new();
             for (item, below) in group.needs {
                 let place = *places.entry(below).or_insert_with_key(|below| {
                     wanted.push(Wanted {
-                        copies: group.stays.clone(),
+                        copies: Rc::clone(&copies),
                         below: below.clone(),
                         next: 0,
                     });
