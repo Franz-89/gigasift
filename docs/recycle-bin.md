@@ -266,15 +266,16 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    - **Ask the grip again, and open the place by its path**: it must be the same place, and the path
      must lead to the item, by volume and file number. The volume is compared by its name
      (`\\?\Volume{guid}\`): a copy of a disk has the same serial number, and on exFAT files of two
-     volumes can have the same number and dates (`ours::the_same_file_of_another_volume_is_not_it`).
+     volumes can have the same number and dates (`ours::mounted::the_same_file_of_another_volume_is_not_it`).
      Otherwise let go of the folders and start this step over, a few times, then `NoBin::Unknown`.
 
    Both checks are needed. Asking again notices a volume that got its letter back. It does not
    always notice that a folder around the one where the volume is mounted was exchanged for another:
-   Windows may go on telling the old place for a while, and then only opening it shows that
-   something else is there. Later, or at once, it told the new place, or for a moment none. When
-   differs between machines, so such an item is either refused or moved with the new place in its
-   card. On the volume of the item itself no folder around it can be renamed once the item is held.
+   Windows may go on telling the old place for a while, seen for more than 10 s after a folder was
+   renamed, and then only opening it shows that something else is there. Later, or at once, it
+   told the new place, or for a moment none. When differs between machines, so such an item is
+   either refused or moved with the new place in its card. On the volume of the item itself no
+   folder around it can be renamed once the item is held.
 
    The path that led to the item may stop working: reached through a `subst` letter, the item comes
    back to where it was also when the letter is gone (`other_ways_to_the_disk`). On a volume mounted
@@ -317,8 +318,8 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    and ask again, then 300 ms and once more. After each call look at everything again as after the
    first, with what is there still held. If it is still missing: `NoBin::Unknown`. This can happen
    right after mounting: the item stays, and a second try works
-   (`ours::right_after_mounting_it_is_whole_or_refused`). At any other time it would be new
-   (`ours::the_bin_is_made_every_time`). **Never make a folder of the Bin ourselves.** Look at the
+   (`ours::mounted::right_after_mounting_it_is_whole_or_refused`). At any other time it would be new
+   (`ours::made::the_bin_is_made_every_time`). **Never make a folder of the Bin ourselves.** Look at the
    folders again also after each wait: Windows would follow one that became a junction.
 
    **The call may never return**: on exFAT it did not with a file in the place of the Bin, when it
@@ -326,7 +327,7 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    `NoBin::Unknown`, the thread is left to itself, as nothing can end it, and that volume is not
    asked again. Asked as here, with the name of the volume and with the error windows of the thread
    turned off (`SetThreadErrorMode`), it returned at once also when a file came there right before
-   the call (`ours::a_file_in_place_of_the_bin_is_seen`). Which of the two makes the difference was
+   the call (`ours::made::a_file_in_place_of_the_bin_is_seen`). Which of the two makes the difference was
    not tried.
 
    **Share writing** (`the_folders_of_the_bin_stay`). Moving something into a folder is writing to
@@ -376,7 +377,7 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      attribute. Ask both the listing and the entry once it is open, as either may know first. Close
      all that was opened for the pass, or a folder does not move.
    - **Only one item at a time** in the whole process, from this count to the move, or two that each
-     fit would take the same room (`ours::two_at_once_do_not_share_the_same_room`). Whoever had to
+     fit would take the same room (`ours::meanwhile::two_at_once_do_not_share_the_same_room`). Whoever had to
      wait reads the settings of step 5 again. Between
      processes of the same user the lock of the journal does it, which every operation holds.
    - If both together, with a margin, are more than the capacity, `NoBin::Full`.
@@ -414,7 +415,7 @@ folder with something inside, with the Bin missing, half there and whole. It lea
     stays, and the answer is success. If it does not say, or is in a third place, the card stays
     too, and the answer is `RecycleError::Failed` with `Failure::Other`, which says that it is not
     known where the item is, and the name it may have in the Bin. Never seen: the test makes the
-    move answer with an error (`ours::a_failed_move_leaves_all_as_it_was`).
+    move answer with an error (`ours::meanwhile::a_failed_move_leaves_all_as_it_was`).
 
     **If the item is where it was, take the card back through its own handle**, never by its path
     (`a_card_is_taken_back`). Another content may have come under the name since step 9, and the

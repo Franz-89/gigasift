@@ -1,0 +1,244 @@
+//! A volume in a folder instead of at a letter.
+
+use super::*;
+
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn mounted_only_in_a_folder() {
+    let disk = Disk::new();
+    shell(&["query".into()]);
+    let user = disk.user_folder();
+    let user = user.strip_prefix(&disk.root).unwrap();
+    let real = disk.folder();
+    file(real.join("a.txt"), 10);
+    let name = real.file_name().unwrap();
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let outer = directory(temporary.path().join("outer"));
+    let mounted = directory(outer.join("mounted"));
+    let mount = mounted.to_str().unwrap().to_owned();
+    let volume = expected("UNHOARD_TEST_VOLUME");
+    let letter = disk.root.to_str().unwrap();
+    let mounting = until_dropped("mountvol", [&mount, &volume], [&mount, "/D"]);
+    let hide = || until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
+
+    let hidden = hide();
+    let folder = mounted.join(name);
+    let item = folder.join("a.txt");
+    let ours = Ours::new(&disk, &folder);
+    until_mounted_for_a_while();
+    until_windows_tells(&item);
+    // Windows makes it, with no letter to ask with.
+    remove(&mounted.join("$RECYCLE.BIN"));
+    let (path, around) = (mount.clone(), outer.clone());
+    at(Step::CardWritten, move || {
+        assert!(fs::rename(&around, around.with_extension("away")).is_err());
+        let unmounted = Command::new("mountvol").args([&path, "/D"]).output();
+        assert!(!unmounted.unwrap().status.success());
+    });
+    let receipt = ours.put(&item).unwrap();
+    assert!(!there(&item) && !forget(Step::CardWritten));
+    let entry = entry_of(entries_in(&mounted.join(user)), &item);
+    assert_eq!(listed_on(&mount).unwrap().len(), 1);
+    assert!(restore(&entry.content) && there(&item));
+    if let Some(receipt) = &receipt {
+        let missing = ours.platform.open_recycled(receipt).unwrap_err();
+        assert_eq!(missing, Failure::Missing);
+    }
+
+    // Found again whatever way leads to the volume by then.
+    make_old(&item);
+    let receipt = ours.put(&item).unwrap();
+    let entry = entry_of(entries_in(&mounted.join(user)), &item);
+    drop(mounting);
+    if let Some(receipt) = &receipt {
+        let held = ours.platform.open_recycled(receipt).unwrap();
+        assert_eq!(ours.platform.state(&held).unwrap().logical, 10);
+        let deleted = ours.platform.delete(held, &mut |_| true);
+        assert_eq!(deleted, Ok(Deletion::Whole));
+    }
+    drop(hidden);
+    for path in [entry.card, entry.content] {
+        let path = disk.root.join(path.strip_prefix(&mounted).unwrap());
+        assert_eq!(there(&path), receipt.is_none());
+        remove_if_there(&path);
+    }
+
+    // The volume gets its letter back once the item has told its path.
+    let mounting = until_dropped("mountvol", [&mount, &volume], [&mount, "/D"]);
+    let hidden = hide();
+    file(&item, 20);
+    at(Step::PathTold, move || drop(hidden));
+    ours.put(&item).unwrap();
+    let entry = entry_of(disk.entries(), &real.join("a.txt"));
+    assert!(restore(&entry.content) && there(&real.join("a.txt")));
+
+    // Below a folder whose name is no text, as NTFS allows.
+    let hidden = hide();
+    let strange = OsString::from_wide(&[0xd800, u16::from(b'o')]);
+    let strange = temporary.path().join(strange);
+    fs::rename(&outer, &strange).unwrap();
+    let below = strange.join("mounted").join(name);
+    let item_there = below.join("a.txt");
+    let took = until_windows_tells(&item_there);
+    disk.fact(format!(
+        "ours: the new name of a folder around it, told after {took} ms"
+    ));
+    let moved = Ours::new(&disk, &below).put(&item_there).map(drop);
+    fs::rename(&strange, &outer).unwrap();
+    drop(hidden);
+    assert_eq!(moved, Ok(()));
+    file(&item, 20);
+
+    // Nowhere: no path leads to the item, and it could not come back.
+    drop(mounting);
+    let hidden = hide();
+    let folder = Path::new(&volume).join(name);
+    let ours = Ours::new(&disk, &folder);
+    let item = folder.join("a.txt");
+    assert_eq!(ours.asks(&ours.open(&item), 20), Err(NoBin::Unknown));
+    let refused = ours.put(&item).unwrap_err();
+    assert_eq!(refused, RecycleError::NoBin(NoBin::Unknown));
+    drop(hidden);
+    assert!(there(&real.join("a.txt")));
+}
+
+/// All or nothing, and nothing only for as long as the volume is new there.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn right_after_mounting_it_is_whole_or_refused() {
+    let disk = Disk::new();
+    shell(&["query".into()]);
+    let user = disk.user_folder();
+    let user = user.strip_prefix(&disk.root).unwrap();
+    let real = disk.folder();
+    file(real.join("a.txt"), 10);
+    let name = real.file_name().unwrap();
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let mut refused = 0;
+    for round in 0..10 {
+        let mounted = directory(temporary.path().join(round.to_string()));
+        let _changed = mounted_only_in(&disk, &mounted);
+        let folder = mounted.join(name);
+        let item = folder.join("a.txt");
+        let bin = mounted.join("$RECYCLE.BIN");
+        let ours = Ours::new(&disk, &folder);
+        remove(&bin);
+        let (root, around) = (names_in(&mounted, ""), tree_of(&folder));
+        match ours.put(&item) {
+            Ok(_) => {}
+            Err(RecycleError::NoBin(NoBin::Unknown)) => {
+                refused += 1;
+                assert!(tree_of(&folder) == around, "{round}");
+                let mut now = names_in(&mounted, "");
+                now.retain(|name| name != "$RECYCLE.BIN");
+                assert_eq!(now, root, "{round}");
+                // Of Windows alone: folders, and what makes Explorer show one as the Bin.
+                if there(&bin) {
+                    for (path, (attributes, ..)) in tree_of(&bin) {
+                        let folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+                        assert!(
+                            folder || path.ends_with("desktop.ini"),
+                            "{}",
+                            path.display()
+                        );
+                    }
+                }
+                until_mounted_for_a_while();
+                ours.put(&item).unwrap();
+            }
+            Err(other) => panic!("{round}: {other:?}"),
+        }
+        let entry = entry_of(entries_in(&mounted.join(user)), &item);
+        assert!(!there(&item) && fs::metadata(&entry.content).unwrap().len() == 10);
+        assert!(restore(&entry.content), "{round}");
+        assert!(tree_of(&folder) == around, "{round}");
+    }
+    disk.fact(format!(
+        "ours: right after mounting, refused {refused} times in 10"
+    ));
+}
+
+/// On exFAT nothing in a file tells its volume. To be run first: on two volumes of the same size
+/// that were just formatted, folders made one after the other get the same places.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn the_same_file_of_another_volume_is_not_it() {
+    let disk = Disk::new();
+    if has_users(&disk) {
+        return;
+    }
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let place = |name: &str| temporary.path().join(name);
+    let volumes = ["UNHOARD_TEST_VOLUME", "UNHOARD_TEST_TWIN"].map(expected);
+    let mounts = ["outer", "twin"].map(|name| directory(directory(place(name)).join("mounted")));
+    let mounting = [0, 1].map(|at| {
+        let mount = mounts[at].to_str().unwrap();
+        until_dropped("mountvol", [mount, &volumes[at]], [mount, "/D"])
+    });
+    let letter = disk.root.to_str().unwrap();
+    let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volumes[0]]);
+    until_mounted_for_a_while();
+
+    // A file in a folder of its own, by its number.
+    let made = SystemTime::now() - Duration::from_secs(3_600);
+    let numbered = |mount: &Path| -> BTreeMap<u64, PathBuf> {
+        let numbers = directory(mount.join("numbers"));
+        let folders = (0..200).map(|name| directory(numbers.join(name.to_string())));
+        folders
+            .map(|folder| {
+                let path = file(folder.join("a.txt"), 0);
+                let writer = OpenOptions::new().write(true).open(&path).unwrap();
+                let times = fs::FileTimes::new();
+                let times = times.set_created(made).set_modified(made);
+                writer.set_times(times).unwrap();
+                drop(writer);
+                (id(&path), folder)
+            })
+            .collect()
+    };
+    let [ours_by_number, theirs] = [0, 1].map(|at| numbered(&mounts[at]));
+    let same = ours_by_number
+        .iter()
+        .find_map(|(number, folder)| Some((folder, theirs.get(number)?)));
+    let (folder, twin) = same.expect("no number twice: run it first");
+    let below = Path::new("same").join("a.txt");
+    fs::rename(folder, mounts[0].join("same")).unwrap();
+    fs::rename(twin, mounts[1].join("same")).unwrap();
+    let [item, other] = [0, 1].map(|at| mounts[at].join(&below));
+    assert_eq!(id(&item), id(&other));
+
+    let ours = Ours::new(&disk, &mounts[0].join("same"));
+    let names = ["outer", "twin", "exchanged"].map(place);
+    let [outer, standing_in, exchanged] = names.clone();
+    at(Step::PathTold, move || {
+        fs::rename(&outer, &exchanged).unwrap();
+        fs::rename(&standing_in, &outer).unwrap();
+    });
+    let result = ours.put(&item).map(drop);
+    assert!(!forget(Step::PathTold));
+    let [outer, standing_in, exchanged] = &names;
+    let real = exchanged.join("mounted");
+    let told: Vec<_> = there(&real.join("$RECYCLE.BIN"))
+        .then(|| entries_in(&real.join("$RECYCLE.BIN")))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.original)
+        .collect();
+    disk.fact(format!(
+        "ours: exchanged for its twin, {result:?}, card {told:?}"
+    ));
+    let twin_stays = there(&item);
+    let stays = there(&real.join(&below));
+    fs::rename(outer, standing_in).unwrap();
+    fs::rename(exchanged, outer).unwrap();
+    drop((hidden, mounting));
+    assert!(twin_stays);
+    match result {
+        // It tells where the item was, not the twin.
+        Ok(()) => assert_eq!(told, [real.join(&below).to_str().unwrap()]),
+        Err(refused) => {
+            assert_eq!(refused, RecycleError::NoBin(NoBin::Unknown));
+            assert!(stays && told.is_empty(), "{told:?}");
+        }
+    }
+}
