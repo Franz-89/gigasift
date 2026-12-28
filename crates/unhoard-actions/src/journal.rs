@@ -81,7 +81,7 @@ const RETRY: u64 = 4096;
 /// still to be checked there.
 #[derive(Debug)]
 pub struct Journal {
-    /// Canonical.
+    /// Canonical, or as given to [`Journal::open_exact`].
     path: PathBuf,
     limit: u64,
     /// `None` if it could not be opened again.
@@ -120,7 +120,31 @@ impl Journal {
         // the renaming on the file a link leads to, whatever the current folder
         // becomes.
         appending(path)?;
-        let path = fs::canonicalize(path)?;
+        Self::at(fs::canonicalize(path)?, limit)
+    }
+
+    /// As [`open`](Self::open), but `path` is used as given, for the log, its
+    /// lock, the shortened file and every later look: it is not resolved.
+    ///
+    /// For a caller that has resolved the folder of the log itself and holds it,
+    /// so that the path cannot come to name another. A link on the way is
+    /// followed each time, to wherever it then leads.
+    ///
+    /// Fails as `open` does, and with [`io::ErrorKind::InvalidInput`] if the path
+    /// is relative.
+    pub fn open_exact(path: &Path, limit: u64) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the exact path of the log has to be absolute",
+            ));
+        }
+        appending(path)?;
+        Self::at(path.to_owned(), limit)
+    }
+
+    /// Opens the log, which exists, at `path`.
+    fn at(path: PathBuf, limit: u64) -> io::Result<Self> {
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
