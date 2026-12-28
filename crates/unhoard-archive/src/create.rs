@@ -154,27 +154,27 @@ fn create_with(
 
 /// Returns the size of the archive.
 fn build(job: &Job, file: File, temporary: &mut Temporary) -> Result<u64, Error> {
+    let failure = |e| io_failure(job.archive, e);
+    let same = file.try_clone().map_err(failure)?;
     let records = job.write(file)?;
+    let held = job.platform.written(temporary.path(), same);
     job.hooks.reached(Stage::Written, temporary.path());
-    let stamp = |path: &Path| {
-        let failure = |e| io_failure(job.archive, e);
-        let metadata = fs::symlink_metadata(path).map_err(failure)?;
+    let checked = match held {
+        Some(file) => file,
+        None => File::open(temporary.path()).map_err(failure)?,
+    };
+    let stamp = |metadata: io::Result<fs::Metadata>| {
+        let metadata = metadata.map_err(failure)?;
         Ok::<_, Error>((metadata.len(), metadata.modified().map_err(failure)?))
     };
-    let verified = stamp(temporary.path())?;
-    verify(
-        temporary.path(),
-        job.archive,
-        job.survey,
-        &records,
-        job.progress,
-    )?;
+    let verified = stamp(checked.metadata())?;
+    verify(&checked, job.archive, job.survey, &records, job.progress)?;
     job.hooks.reached(Stage::Verified, temporary.path());
     check_unchanged(job.survey, job.platform, job.progress)?;
     job.hooks.reached(Stage::Rechecked, temporary.path());
     check_cancelled(job.progress)?;
     // What gets the name must still be what was verified.
-    if stamp(temporary.path())? != verified {
+    if stamp(fs::symlink_metadata(temporary.path()))? != verified {
         return Err(ErrorKind::Corrupt(job.archive.to_owned()).into());
     }
     temporary.publish(job.archive, job.platform)?;
