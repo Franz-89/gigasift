@@ -359,8 +359,8 @@ impl Bin {
 /// `ask` has Windows make what is missing and tells whether it says that it did, `hold` looks at
 /// all of it again.
 ///
-/// Windows 11 at times says so and has made only the outer folder. The one of the user does not
-/// come by itself then, but it does when Windows is asked again.
+/// Of a volume mounted only in a folder Windows often says so and has made only the outer folder.
+/// The one of the user does not come by itself then, but it does when Windows is asked again.
 fn complete(
     mut found: Found,
     mut ask: impl FnMut() -> bool,

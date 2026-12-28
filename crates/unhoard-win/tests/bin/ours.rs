@@ -762,7 +762,8 @@ fn mounted_only_in_a_folder() {
     assert!(there(&real.join("a.txt")));
 }
 
-/// Windows 11 at times makes only the outer folder, and says that it made the Bin.
+/// Of a volume mounted only in a folder Windows often makes only the outer folder, and says that it
+/// made the Bin.
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn the_bin_is_made_every_time() {
@@ -777,7 +778,8 @@ fn the_bin_is_made_every_time() {
     let letter = disk.root.to_str().unwrap();
     let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
     let list = format!("D:P{}", only_for_the_user("OICI"));
-    let halves = Rc::new(Cell::new(0));
+    // How many times it took a second call, and a third.
+    let calls = Rc::new(Cell::new([0, 0]));
     for mounted_only in [true, false] {
         for round in 0..20 {
             let mounted = directory(temporary.path().join(format!("{mounted_only}{round}")));
@@ -793,9 +795,13 @@ fn the_bin_is_made_every_time() {
             let item = folder.join("a.txt");
             let ours = Ours::new(&disk, &folder);
             remove(&root.join("$RECYCLE.BIN"));
-            for _ in 0..2 {
-                let halves = halves.clone();
-                at(Step::BinHalfMade, move || halves.set(halves.get() + 1));
+            for call in 0..2 {
+                let calls = calls.clone();
+                at(Step::BinHalfMade, move || {
+                    let mut counted = calls.get();
+                    counted[call] += 1;
+                    calls.set(counted);
+                });
             }
             ours.put(&item).unwrap();
             forget(Step::BinHalfMade);
@@ -812,7 +818,7 @@ fn the_bin_is_made_every_time() {
             }
             drop(changed);
         }
-        let times = halves.replace(0);
+        let [second, third] = calls.replace([0, 0]);
         disk.fact(format!(
             "ours: mounted only {mounted_only}, asked again {times} times in 20"
         ));
