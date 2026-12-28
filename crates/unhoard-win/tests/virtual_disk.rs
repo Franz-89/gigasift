@@ -29,9 +29,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use unhoard_actions::{Failure, Kind, State};
+use unhoard_actions::{Deletion, Failure, Kind, State};
 use unhoard_archive::{Platform, survey};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{
@@ -39,14 +39,18 @@ use unhoard_core::scan::{
 };
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
 use unhoard_dupes::{Options, Source, find, verify};
-use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, forget_ids};
+use unhoard_win::act::{
+    ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, misreport,
+};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
 use unhoard_win::store::{Opened, Store, open};
 use unhoard_win::volume::{Volume, is_elevated, list_volumes, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
-use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY};
+use windows_sys::Win32::Foundation::{
+    ERROR_GEN_FAILURE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
@@ -59,10 +63,10 @@ use windows_sys::Win32::System::Ioctl::{
     FILE_LAYOUT_ENTRY, FSCTL_CREATE_USN_JOURNAL, FSCTL_DELETE_USN_JOURNAL, FSCTL_DISMOUNT_VOLUME,
     FSCTL_GET_COMPRESSION, FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA,
     FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_QUERY_FILE_LAYOUT,
-    FSCTL_QUERY_USN_JOURNAL, NTFS_VOLUME_DATA_BUFFER, QUERY_FILE_LAYOUT_FILTER_TYPE_NONE,
-    QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
+    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_FILE_USN_DATA, NTFS_VOLUME_DATA_BUFFER,
+    QUERY_FILE_LAYOUT_FILTER_TYPE_NONE, QUERY_FILE_LAYOUT_INCLUDE_STREAMS,
     QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED, QUERY_FILE_LAYOUT_INPUT,
-    QUERY_FILE_LAYOUT_OUTPUT, QUERY_FILE_LAYOUT_RESTART, STREAM_LAYOUT_ENTRY,
+    QUERY_FILE_LAYOUT_OUTPUT, QUERY_FILE_LAYOUT_RESTART, READ_FILE_USN_DATA, STREAM_LAYOUT_ENTRY,
     STREAM_LAYOUT_ENTRY_NO_CLUSTERS_ALLOCATED, STREAM_LAYOUT_ENTRY_RESIDENT,
     USN_DELETE_FLAG_DELETE, USN_DELETE_FLAG_NOTIFY, USN_JOURNAL_DATA_V0,
 };
@@ -74,9 +78,15 @@ use crate::standard_user::{restricted_token, run_with_token};
 mod junction;
 #[path = "support/scanned.rs"]
 mod scanned;
+#[path = "support/setup.rs"]
+mod setup;
+#[path = "support/view.rs"]
+mod view;
 
 use junction::turn_into_junction;
 use scanned::scanned_state;
+use setup::{make_old, new_folder};
+use view::View;
 
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// NTFS keeps its own files in the records below this one.
@@ -1039,17 +1049,17 @@ fn exfat_and_refs_use_walk() {
 /// A drive letter or a share that stands for a folder of the test disk, until this is dropped.
 struct Alias {
     program: &'static str,
-    remove: [String; 3],
+    remove: Vec<String>,
 }
 
 impl Alias {
-    fn new(program: &'static str, add: &[&str], remove: [&str; 3]) -> Self {
+    fn new<const N: usize>(program: &'static str, add: &[&str], remove: [&str; N]) -> Self {
         drive();
         let status = Command::new(program).args(add).status().unwrap();
         assert!(status.success(), "{program} {add:?}: {status}");
         Self {
             program,
-            remove: remove.map(String::from),
+            remove: remove.map(String::from).to_vec(),
         }
     }
 }
@@ -2474,4 +2484,277 @@ fn no_zip_without_a_time_of_last_change() {
     assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy, "{busy}");
     drop(writer);
     source.stamp(&reading).unwrap();
+}
+
+fn set_read_only(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+fn is_read_only(path: &Path) -> bool {
+    fs::metadata(path).unwrap().permissions().readonly()
+}
+
+/// Whether its folder lists it, even if it can no longer be opened.
+fn is_listed(path: &Path) -> bool {
+    let mut entries = fs::read_dir(path.parent().unwrap()).unwrap();
+    entries.any(|entry| entry.unwrap().path() == path)
+}
+
+/// More files than one answer to a listing holds, some of them read-only and in a folder that is,
+/// and what deletes them if `approve` says so for each name.
+struct Doomed {
+    root: PathBuf,
+    platform: WinPlatform,
+    root_name: Vec<u8>,
+}
+
+impl Doomed {
+    /// `made` and `seen` are the same folder, just made and still empty.
+    fn new(made: &Path, seen: &Path) -> Self {
+        new_folder(&made.join("item"));
+        new_folder(&made.join(r"item\sub"));
+        for number in 0..2_000 {
+            fs::write(made.join(format!(r"item\sub\{number}")), "text").unwrap();
+        }
+        for name in ["read-only", "mapped", "used", "kept", "plain"] {
+            fs::write(made.join("item").join(name), name).unwrap();
+            fs::write(made.join(name), name).unwrap();
+            make_old(&made.join(name));
+        }
+        for name in ["read-only", "mapped", "used", "kept", r"sub\7", "sub", ""] {
+            set_read_only(&made.join("item").join(name));
+        }
+        set_read_only(&made.join("read-only"));
+        let scanner = WalkScanner {
+            root: seen.to_path_buf(),
+            threads: 1,
+        };
+        let scan = scanner.scan(&Progress::default()).unwrap();
+        let platform = WinPlatform::new(seen, &scan.tree, scan.meta.volume_id, scan.method);
+        Self {
+            root: made.to_path_buf(),
+            platform: platform.unwrap(),
+            root_name: scan.tree.name(scan.tree.root()).to_vec(),
+        }
+    }
+
+    fn checked(&self, name: &str) -> unhoard_win::act::Held {
+        let path = [self.root_name.as_slice(), name.as_bytes()];
+        let held = self.platform.open(&path).unwrap();
+        if self.platform.state(&held).unwrap().kind == Kind::Directory {
+            let mut ignore = |_: &unhoard_actions::Entry<'_>| ControlFlow::Continue(());
+            self.platform.contents(&held, &mut ignore).unwrap();
+        }
+        held
+    }
+
+    fn delete(&self, name: &str, approve: impl Fn(&[u8]) -> bool) -> Result<Deletion, Failure> {
+        let held = self.checked(name);
+        self.platform.delete(held, &mut |entry| approve(entry.name))
+    }
+
+    /// Goes through all that depends on the file system. Tells whether read-only had to be lifted.
+    /// `local` is false through a share.
+    fn check(&self, local: bool) -> bool {
+        at(Step::ReadOnlyLifted, || {});
+        let path = |name: &str| self.root.join(name);
+
+        // One by one.
+        for name in ["read-only", "plain"] {
+            assert_eq!(self.delete(name, |_| false), Ok(Deletion::Whole), "{name}");
+            assert!(!is_listed(&path(name)), "{name}");
+        }
+        let reader = File::open(path("used")).unwrap();
+        let view = View::of(&path("mapped"));
+        for name in ["used", "mapped"] {
+            let deletion = self.delete(name, |_| true);
+            assert_eq!(deletion, Err(Failure::InUse), "{name}");
+            assert_eq!(fs::read(path(name)).unwrap(), name.as_bytes());
+        }
+        drop((reader, view));
+        let held = self.checked("kept");
+        fs::write(path("kept"), "KEPT").unwrap();
+        let deletion = self.platform.delete(held, &mut |_| true);
+        assert!(matches!(deletion, Err(Failure::Other(_))), "{deletion:?}");
+        assert_eq!(fs::read(path("kept")).unwrap(), b"KEPT");
+        let same = self.write_twice();
+        println!("two writes with the same date: {same}");
+        assert!(same || !local);
+
+        // Marked by the disk, and yet a driver on the way reports an error.
+        let marked = path("marked");
+        fs::write(&marked, "text").unwrap();
+        make_old(&marked);
+        set_read_only(&marked);
+        let failing = misreport(Change::Mark, u32::MAX, ERROR_GEN_FAILURE);
+        let deletion = self.delete("marked", |_| true);
+        assert!(matches!(deletion, Err(Failure::Other(_))), "{deletion:?}");
+        assert_eq!(fs::read(&marked).unwrap(), b"text");
+        assert!(is_read_only(&marked));
+        drop(failing);
+        assert_eq!(self.delete("marked", |_| true), Ok(Deletion::Whole));
+
+        // All together, but for what is refused, in use or new.
+        let reader = File::open(path(r"item\used")).unwrap();
+        let view = View::of(&path(r"item\mapped"));
+        let new = path(r"item\sub\new");
+        at(Step::FolderEmptied, move || fs::write(new, "new").unwrap());
+        let deletion = self.delete("item", |name| name != b"kept");
+        assert_eq!(deletion, Ok(Deletion::Partial { left: 6 }));
+        drop((reader, view));
+        for name in ["used", "mapped", "kept"] {
+            let path = path("item").join(name);
+            assert_eq!(fs::read(&path).unwrap(), name.as_bytes());
+            assert!(is_read_only(&path), "{name}");
+        }
+        assert!(is_read_only(&path(r"item\sub")));
+        assert_eq!(fs::read(path(r"item\sub\new")).unwrap(), b"new");
+        assert_eq!(fs::read_dir(path("item")).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(path(r"item\sub")).unwrap().count(), 1);
+
+        assert_eq!(self.delete("item", |_| true), Ok(Deletion::Whole));
+        assert!(!is_listed(&path("item")));
+        !forget(Step::ReadOnlyLifted)
+    }
+
+    /// Two writes to a file with a look at it between them, until both had the same date. Tells
+    /// whether they ever had: through a share they may take too long.
+    fn write_twice(&self) -> bool {
+        let path = self.root.join("twice");
+        let date = || fs::metadata(&path).unwrap().modified().unwrap();
+        (0..200).any(|_| {
+            fs::write(&path, "1").unwrap();
+            let held = self.checked("twice");
+            let before = date();
+            fs::write(&path, "2").unwrap();
+            let same = before == date();
+            let deletion = self.platform.delete(held, &mut |_| true);
+            assert!(
+                matches!(deletion, Err(Failure::Other(_))),
+                "{deletion:?}, with the same date: {same}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"2");
+            same
+        })
+    }
+}
+
+/// Windows refuses the question if this is not on a multiple of 4 bytes, which its own type does
+/// not say.
+#[repr(C, align(4))]
+struct Versions(READ_FILE_USN_DATA);
+
+/// What the disk answers for the last entry of a file in its journal: the version of the entry
+/// and its number.
+fn last_entry(path: &Path, versions: Option<&Versions>) -> io::Result<(u16, u64)> {
+    let mut entry = [0u64; 128];
+    let file = open_to_ask(path);
+    control(&file, FSCTL_READ_FILE_USN_DATA, versions, &mut entry)?;
+    let version = (entry[0] >> 32) as u16;
+    // After the length and version, and two ids of 8 or 16 bytes.
+    Ok((version, entry[if version == 2 { 3 } else { 5 }]))
+}
+
+/// Nothing is deleted but what the test has just made on the disk made for it, in a folder that
+/// was not there.
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn deletes_for_good_on_every_file_system() {
+    let (root, volume) = drive();
+    let system = volume.file_system.as_str();
+    let base = root.join("doomed");
+    new_folder(&base);
+    let folder = base.join("here");
+    new_folder(&folder);
+    let doomed = Doomed::new(&folder, &folder);
+    let has_links = ["NTFS", "ReFS"].contains(&system);
+    if has_links {
+        create_journal();
+        let written = base.join("written");
+        fs::write(&written, "text").unwrap();
+        let versions = Versions(READ_FILE_USN_DATA {
+            MinMajorVersion: 2,
+            MaxMajorVersion: 3,
+        });
+        let (plain, asked) = (
+            last_entry(&written, None),
+            last_entry(&written, Some(&versions)),
+        );
+        println!("{system}: entry in the journal: {plain:?}, version 3 allowed: {asked:?}");
+        let number = plain.unwrap().1;
+        assert!(number > 0 && asked.unwrap().1 == number);
+        fs::hard_link(folder.join(r"item\read-only"), base.join("other name")).unwrap();
+        new_folder(&base.join("target"));
+        fs::write(base.join(r"target\file"), "kept").unwrap();
+        mklink(
+            &["/J"],
+            &folder.join(r"item\sub\link"),
+            &base.join("target"),
+        );
+    }
+    let lifted = doomed.check(true);
+    println!("{system}: read-only was lifted: {lifted}");
+    match system {
+        "NTFS" => assert!(!lifted),
+        "FAT32" | "exFAT" => assert!(lifted),
+        _ => {}
+    }
+    if has_links {
+        assert!(is_read_only(&base.join("other name")));
+        assert_eq!(fs::read(base.join("other name")).unwrap(), b"read-only");
+        assert_eq!(fs::read(base.join(r"target\file")).unwrap(), b"kept");
+    }
+
+    // One just written goes only if the journal could tell that it was written once more.
+    let fresh = folder.join("fresh");
+    fs::write(&fresh, "text").unwrap();
+    if !has_links {
+        let date = fs::metadata(&fresh).unwrap().modified().unwrap();
+        let ahead = date.duration_since(SystemTime::now());
+        println!("{system}: the date of a new file is ahead: {ahead:?}");
+        let deletion = doomed.delete("fresh", |_| true);
+        assert!(matches!(deletion, Err(Failure::Other(_))), "{deletion:?}");
+        assert_eq!(fs::read(&fresh).unwrap(), b"text");
+        // The four seconds count from its date.
+        thread::sleep(Duration::from_millis(4_100) + ahead.unwrap_or_default());
+    }
+    assert_eq!(doomed.delete("fresh", |_| true), Ok(Deletion::Whole));
+    assert!(!is_listed(&fresh));
+
+    // Somebody who only asks about a file can keep its name there for a while.
+    fs::write(folder.join("asked"), "text").unwrap();
+    make_old(&folder.join("asked"));
+    let asking = open_to_ask(folder.join("asked"));
+    let deletion = doomed.delete("asked", |_| true).unwrap();
+    let listed = is_listed(&folder.join("asked"));
+    println!("{system}: {deletion:?} while a program asks about the file, listed: {listed}");
+    assert_eq!(deletion == Deletion::Whole, !listed);
+    drop(asking);
+    assert!(!is_listed(&folder.join("asked")));
+
+    // The same through a share, where Windows may not know all it does on a disk of its own.
+    if !has_links {
+        return;
+    }
+    let shared = base.join("shared");
+    new_folder(&shared);
+    let name = "unhoard-doomed";
+    let _share = Alias::new(
+        "net",
+        &[
+            "share",
+            &format!("{name}={}", shared.display()),
+            "/grant:everyone,full",
+        ],
+        ["share", name, "/delete", "/y"],
+    );
+    let doomed = Doomed::new(&shared, Path::new(&format!(r"\\localhost\{name}")));
+    let other = base.join("other name of a shared file");
+    fs::hard_link(shared.join(r"item\read-only"), &other).unwrap();
+    let lifted = doomed.check(false);
+    assert!(is_read_only(&other));
+    assert_eq!(fs::read(&other).unwrap(), b"read-only");
+    println!("{system}, shared: read-only was lifted: {lifted}");
 }

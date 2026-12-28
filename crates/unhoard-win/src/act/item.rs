@@ -4,14 +4,17 @@
 //! the folder opened before it. Every folder on the way stays open, so none can be renamed or
 //! exchanged, and what is asked about an item is asked of its handle.
 
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem;
 use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::ptr;
 
 use unhoard_actions::{Entry, Failure, Kind, State};
 use unhoard_core::record::Flags;
@@ -19,7 +22,7 @@ use unhoard_core::scan::Method;
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND,
-    ERROR_SHARING_VIOLATION,
+    ERROR_SHARING_VIOLATION, FILETIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -27,9 +30,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO,
-    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    VOLUME_NAME_NONE,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_READ_FILE_USN_DATA};
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
 use super::WinPlatform;
 use super::hooks::{self, Step};
@@ -60,12 +67,69 @@ const ONE_ENTRY_WORDS: usize = 128;
 /// must take it from the handles.
 #[derive(Debug)]
 pub struct Held {
-    item: File,
+    pub(super) item: File,
     /// Whether the folder of the item told, when this was opened, that its content is elsewhere.
     /// Some of that shows only there.
-    away: bool,
-    /// From the root to the folder of the item. Held, and not used.
-    _around: Vec<File>,
+    pub(super) away: bool,
+    /// Where the item was opened.
+    pub(super) place: Vec<u16>,
+    /// What the caller was last told of the item, and so what it agreed to act on, and when it
+    /// asked.
+    pub(super) seen: RefCell<Option<(Seen, i64)>>,
+    /// What the Bin keeps beside the item, opened with [`Grip::SOLE`], to be deleted after it.
+    /// `None` for what is not in the Bin.
+    pub(super) record: Option<File>,
+    /// From the root to the folder of the item.
+    pub(super) around: Vec<File>,
+}
+
+/// What an item was at one moment, finer than the caller can tell.
+#[derive(PartialEq, Eq, Debug)]
+pub(super) struct Seen {
+    pub(super) state: State,
+    /// The whole of it, where the state has only what fits the tree.
+    pub(super) id: Option<[u8; 16]>,
+    /// See [`link_data`]. `None` also for a link that does not tell.
+    pub(super) link: Option<Vec<u8>>,
+    /// As Windows counts: a second is long enough to write twice.
+    written: i64,
+    /// Tells a write also from a program that puts the date back. Zero on FAT and exFAT.
+    changed: i64,
+    /// Two writes in the same instant of the clock of Windows, which can last 15 ms, have the
+    /// same dates, but each its place in the journal of the volume. Zero without a journal.
+    entry: i64,
+}
+
+impl Seen {
+    /// Whether a file that was looked at twice, at `first` and before `last`, and was the same
+    /// can have been written to between: nothing but the date tells it, and one written then can
+    /// have this one too.
+    ///
+    /// On a server the date is by another clock, and this is only as good as they agree.
+    pub(super) fn may_hide_a_write(&self, first: i64, last: i64) -> bool {
+        // As far as two dates can be from each other and look the same, and more: FAT counts in
+        // steps of two seconds, and the clock of Windows moves on every 15 ms.
+        let step = if self.changed == 0 {
+            4 * SECOND
+        } else {
+            SECOND / 10
+        };
+        self.state.kind == Kind::File
+            && self.entry == 0
+            && self.written > first.saturating_sub(step)
+            && self.written < last.saturating_add(step)
+    }
+}
+
+/// As Windows counts.
+const SECOND: i64 = 10_000_000;
+
+/// The clock by which this computer dates what is written, counted as Windows does.
+pub(super) fn now() -> i64 {
+    let mut now = FILETIME::default();
+    // SAFETY: the output is writable.
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    (i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime)
 }
 
 impl Held {
@@ -78,9 +142,9 @@ impl Held {
 /// How the handle of an item itself is opened, which decides what it can do and what others can
 /// do meanwhile. [`regrip`] changes it on the very same item, whatever its path is by then.
 #[derive(Clone, Copy, Debug)]
-struct Grip {
-    access: u32,
-    share: u32,
+pub(super) struct Grip {
+    pub(super) access: u32,
+    pub(super) share: u32,
 }
 
 impl Grip {
@@ -88,7 +152,7 @@ impl Grip {
     /// it and delete it: Windows does not even look at how such a handle is shared. The handle
     /// stays with the item wherever it goes, and opens also what another program keeps to
     /// itself.
-    const ASKING: Self = Self {
+    pub(super) const ASKING: Self = Self {
         access: FILE_READ_ATTRIBUTES,
         share: SHARE_ALL,
     };
@@ -117,10 +181,36 @@ impl Grip {
     /// Can delete and rename through the handle, and nobody else can, nor open the item for
     /// writing: a file stays as its state was read. A move by path fails. It cannot be had while
     /// another program can write to the item. What is in a folder is not kept from changing.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for whoever acts on the item"))]
     const ALONE: Self = Self {
         access: DELETE | FILE_READ_ATTRIBUTES,
         share: FILE_SHARE_READ,
+    };
+
+    /// [`ALONE`](Self::ALONE) for a folder that is also listed. A program that only watches the
+    /// folder, as Explorer does, does not stand in the way; one that works in it does.
+    /// Files can still be made in it, but nothing can be renamed there or moved there.
+    pub(super) const EMPTYING: Self = Self {
+        access: Self::ALONE.access | FOLDER_ACCESS,
+        share: Self::ALONE.share,
+    };
+
+    /// [`ALONE`](Self::ALONE), and nobody else even reads: it cannot be had while any program has
+    /// the content open, however it shares it.
+    pub(super) const SOLE: Self = Self {
+        access: Self::ALONE.access,
+        share: 0,
+    };
+
+    /// Lists a folder, and hinders nobody.
+    pub(super) const LISTING: Self = Self {
+        access: FOLDER_ACCESS,
+        share: SHARE_ALL,
+    };
+
+    /// Changes the attributes, which no way of sharing keeps anyone from.
+    pub(super) const MARKING: Self = Self {
+        access: FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        share: SHARE_ALL,
     };
 }
 
@@ -240,18 +330,18 @@ pub(super) fn open_root(path: &OsStr) -> io::Result<(File, VolumeFacts)> {
 
 /// What an open file, folder or link says of itself. Nothing of its content is read, and so
 /// nothing is downloaded.
-struct Told {
-    identity: Option<Identity>,
-    kind: Kind,
+pub(super) struct Told {
+    pub(super) identity: Option<Identity>,
+    pub(super) kind: Kind,
     logical: u64,
     /// As Windows counts: hundreds of nanoseconds since 1601.
     written: i64,
     /// Counted in the same way.
     created: i64,
-    cloud: bool,
+    pub(super) cloud: bool,
 }
 
-fn ask(file: &File) -> io::Result<Told> {
+pub(super) fn ask(file: &File) -> io::Result<Told> {
     let basic = basic_info(file)?;
     let attributes = basic.FileAttributes;
     // Not asked for otherwise: a file system without links, such as exFAT, refuses the question.
@@ -262,9 +352,7 @@ fn ask(file: &File) -> io::Result<Told> {
         let info: Option<FILE_ATTRIBUTE_TAG_INFO> = unsafe { query(file, FileAttributeTagInfo) };
         info.ok_or_else(io::Error::last_os_error)?.ReparseTag
     };
-    // SAFETY: as above.
-    let sizes: Option<FILE_STANDARD_INFO> = unsafe { query(file, FileStandardInfo) };
-    let sizes = sizes.ok_or_else(io::Error::last_os_error)?;
+    let sizes = standard_info(file)?;
     let size = u64::try_from(sizes.EndOfFile).map_err(|_| io::ErrorKind::InvalidData)?;
     Ok(Told {
         identity: hooks::identified(identity_of(file)),
@@ -282,7 +370,80 @@ pub(super) fn basic_info(file: &File) -> io::Result<FILE_BASIC_INFO> {
     info.ok_or_else(io::Error::last_os_error)
 }
 
-fn kind_of(attributes: u32, tag: u32) -> Kind {
+/// The number of the last entry for a file in the journal of its volume: zero if there is none, or
+/// if that cannot be told.
+fn journal_entry(file: &File) -> i64 {
+    // The number comes after two ids, of 8 bytes each in version 2 and of 16 in version 3.
+    const IDS: usize = 8;
+    let mut record = [0u64; 128];
+    let mut read = 0;
+    // SAFETY: the handle is open and synchronous, there is no input, and both outputs are
+    // writable, the first for the size passed.
+    let told = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_READ_FILE_USN_DATA,
+            ptr::null(),
+            0,
+            record.as_mut_ptr().cast(),
+            mem::size_of_val(&record) as u32,
+            &mut read,
+            ptr::null_mut(),
+        )
+    };
+    let version = (record[0] >> 32) as u16;
+    let at = match version {
+        2 => IDS + 2 * 8,
+        3 => IDS + 2 * 16,
+        _ => return 0,
+    };
+    if told == 0 || (read as usize) < at + 8 {
+        return 0;
+    }
+    hooks::journaled(record[at / 8] as i64)
+}
+
+/// The tag of an open link and all that says where it leads, as the disk has it. `None` for what
+/// is not a link.
+pub(super) fn link_data(file: &File, kind: Kind) -> io::Result<Option<Vec<u8>>> {
+    if kind != Kind::Link {
+        return Ok(None);
+    }
+    let mut data = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize];
+    let mut read = 0;
+    // SAFETY: the handle is open and synchronous, there is no input, and both outputs are
+    // writable, the first for the size passed.
+    let told = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut read,
+            ptr::null_mut(),
+        )
+    };
+    if told == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    data.truncate(read as usize);
+    Ok(Some(data))
+}
+
+fn standard_info(file: &File) -> io::Result<FILE_STANDARD_INFO> {
+    // SAFETY: the information class fills this type, which is made of integers only.
+    let info: Option<FILE_STANDARD_INFO> = unsafe { query(file, FileStandardInfo) };
+    info.ok_or_else(io::Error::last_os_error)
+}
+
+/// Whether somebody has deleted what is still open here.
+pub(super) fn is_deleted(file: &File) -> bool {
+    standard_info(file).is_ok_and(|info| info.DeletePending != 0)
+}
+
+pub(super) fn kind_of(attributes: u32, tag: u32) -> Kind {
     let flags = flags(attributes, tag);
     if flags.contains(Flags::LINK) {
         Kind::Link
@@ -310,7 +471,7 @@ pub(super) fn is_away(attributes: u32) -> bool {
 
 /// The same file, folder or link through a handle of its own, wherever it is by now. On a server
 /// opening again can go by the path and find another one, so it is asked who it is.
-fn regrip(file: &File, grip: Grip) -> Result<File, Failure> {
+pub(super) fn regrip(file: &File, grip: Grip) -> Result<File, Failure> {
     regrip_by(reopen, file, grip)
 }
 
@@ -361,7 +522,7 @@ fn place_of(file: &File) -> io::Result<Vec<u16>> {
 }
 
 /// Makes the place of a folder that of its entry `name`.
-fn descend(place: &mut Vec<u16>, name: &OsStr) {
+pub(super) fn descend(place: &mut Vec<u16>, name: &OsStr) {
     let separator = u16::from(b'\\');
     if place.last() != Some(&separator) {
         place.push(separator);
@@ -371,7 +532,7 @@ fn descend(place: &mut Vec<u16>, name: &OsStr) {
 
 /// Refuses what was opened by a name that is not its own, but another way to write it. The
 /// volume need not be compared: from an open folder Windows follows no link to another one.
-fn check_place(file: &File, place: &[u16]) -> Result<(), Failure> {
+pub(super) fn check_place(file: &File, place: &[u16]) -> Result<(), Failure> {
     if place_of(file).map_err(failure)? == place {
         Ok(())
     } else {
@@ -407,18 +568,18 @@ fn exact_name(bytes: &[u8]) -> Result<OsString, Failure> {
     Ok(name)
 }
 
-const CLOUD_ONLY: &str = "only the cloud can tell what is in the folder";
+pub(super) const CLOUD_ONLY: &str = "only the cloud can tell what is in the folder";
 
-fn refused(why: &str) -> Failure {
+pub(super) fn refused(why: &str) -> Failure {
     Failure::Other(why.to_string())
 }
 
 /// The folder is not as its listing said a moment before.
-fn changed() -> Failure {
+pub(super) fn changed() -> Failure {
     refused("the folder was changed while it was being listed")
 }
 
-fn failure(error: io::Error) -> Failure {
+pub(super) fn failure(error: io::Error) -> Failure {
     match error.raw_os_error().map(|code| code as u32) {
         Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Failure::Missing,
         Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Failure::InUse,
@@ -439,7 +600,7 @@ pub(super) fn io_error(failure: Failure) -> io::Error {
 
 /// [`failure`] where an entry that has just been listed is asked about: that it is gone does not
 /// mean that the item is.
-fn entry_failure(error: io::Error) -> Failure {
+pub(super) fn entry_failure(error: io::Error) -> Failure {
     match failure(error) {
         Failure::Missing => changed(),
         other => other,
@@ -452,6 +613,14 @@ struct Level {
     /// How much of the current place is that of this folder.
     place: usize,
     pending: Vec<Pending>,
+}
+
+/// What to do after an entry of a listing.
+enum Next {
+    End,
+    Pass,
+    /// Go through the folder too, which must have this id.
+    Enter(Option<[u8; 16]>),
 }
 
 struct Pending {
@@ -510,7 +679,10 @@ impl WinPlatform {
         Ok(Held {
             item,
             away: told.cloud,
-            _around: around,
+            place,
+            seen: RefCell::new(None),
+            record: None,
+            around,
         })
     }
 
@@ -571,7 +743,7 @@ impl WinPlatform {
 
     /// Whether what was opened is what a folder listed. Unlike a scan, which must not lose what
     /// is healthy, this takes a missing id for a difference.
-    fn is_listed(&self, told: &Told, kind: Kind, id: Option<[u8; 16]>) -> bool {
+    pub(super) fn is_listed(&self, told: &Told, kind: Kind, id: Option<[u8; 16]>) -> bool {
         told.kind == kind
             && self.is_here(told)
             && (self.checked.is_none() || id == told.identity.map(|found| found.id))
@@ -604,12 +776,32 @@ impl WinPlatform {
     /// Whether the content is in the cloud is what the folder of the item said when it was
     /// opened, or the item says now.
     pub fn state(&self, held: &Held) -> Result<State, Failure> {
-        let mut told = ask(&held.item).map_err(failure)?;
+        // First: what is written after this may not show.
+        let asked = now();
+        let seen = self.look(&held.item, held.away)?;
+        let state = seen.state;
+        held.seen.replace(Some((seen, asked)));
+        Ok(state)
+    }
+
+    /// What an item is now. `away` is what its folder said of the cloud.
+    pub(super) fn look(&self, item: &File, away: bool) -> Result<Seen, Failure> {
+        // First, so that a write between the questions counts as one after all of them.
+        let entry = journal_entry(item);
+        let dates = basic_info(item).map_err(failure)?;
+        let mut told = ask(item).map_err(failure)?;
         if !self.is_here(&told) {
             return Err(refused("it does not say which file of the volume it is"));
         }
-        told.cloud |= held.away;
-        Ok(self.state_of(&told))
+        told.cloud |= away;
+        Ok(Seen {
+            state: self.state_of(&told),
+            id: told.identity.map(|identity| identity.id),
+            link: link_data(item, told.kind).unwrap_or_default(),
+            written: dates.LastWriteTime,
+            changed: dates.ChangeTime,
+            entry,
+        })
     }
 
     /// A handle that reads the content of a held file and holds nothing else. `filtered` is for
@@ -635,18 +827,14 @@ impl WinPlatform {
 
     /// A handle of its own on a held folder, to start a listing at the beginning.
     fn listable(&self, held: &Held) -> Result<File, Failure> {
-        let state = self.state(held)?;
+        let state = self.look(&held.item, held.away)?.state;
         if state.kind != Kind::Directory {
             return Err(refused("only a folder can be listed"));
         }
         if state.cloud {
             return Err(refused(CLOUD_ONLY));
         }
-        let listing = Grip {
-            access: FOLDER_ACCESS,
-            share: SHARE_ALL,
-        };
-        regrip(&held.item, listing)
+        regrip(&held.item, Grip::LISTING)
     }
 
     /// Each entry is opened and asked, so that its state is the same that [`state`](Self::state)
@@ -666,36 +854,78 @@ impl WinPlatform {
         visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
         let _quiet = QuietErrors::new();
-        let mut folder = self.listable(held)?;
-        let mut place = place_of(&folder).map_err(failure)?;
+        let folder = self.listable(held)?;
+        let mut take = |folder: &File, number, entry: &walk::Entry| {
+            let (state, id) = self.entry_state(folder, entry)?;
+            let flow = visit(&Entry {
+                folder: number,
+                name: entry.name.as_encoded_bytes(),
+                state,
+            });
+            Ok(match state.kind {
+                _ if flow.is_break() => Next::End,
+                Kind::Directory if state.cloud => return Err(refused(CLOUD_ONLY)),
+                Kind::Directory => Next::Enter(id),
+                _ => Next::Pass,
+            })
+        };
+        self.go_through(folder, &mut take, &mut Err)
+    }
+
+    /// How many entries are in a folder and below it, as far as that can be told: at least so many.
+    /// The folder is one that may be listed, and may have been before.
+    pub(super) fn count(&self, folder: File) -> u64 {
+        let mut count = 0;
+        let mut take = |_: &File, _, entry: &walk::Entry| {
+            count += 1;
+            let folder = kind_of(entry.attributes, entry.tag) == Kind::Directory;
+            Ok(if folder && !is_away(entry.attributes) {
+                Next::Enter(entry.file_id)
+            } else {
+                Next::Pass
+            })
+        };
+        let counted = self.go_through(folder, &mut take, &mut |_| Ok(()));
+        debug_assert!(counted.is_ok(), "every error is passed over: {counted:?}");
+        count
+    }
+
+    /// Gives `take` everything below an open folder, with the folder that holds it and the number
+    /// of that folder: 0 for the first, n for the n-th entry given. What cannot be listed or
+    /// entered goes to `failed`, which says whether to go on without it.
+    fn go_through(
+        &self,
+        mut folder: File,
+        take: &mut dyn FnMut(&File, u64, &walk::Entry) -> Result<Next, Failure>,
+        failed: &mut dyn FnMut(Failure) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let mut place = match place_of(&folder) {
+            Ok(place) => place,
+            Err(error) => return failed(failure(error)),
+        };
         let mut number = 0;
         let mut count = 0;
         let mut buffer = vec![0u64; BUFFER_WORDS];
         let mut levels: Vec<Level> = Vec::new();
         loop {
             let mut pending = Vec::new();
-            let mut take = |entry: walk::Entry| {
+            let listing = list(&folder, &mut buffer, &mut |entry| {
                 count += 1;
-                let (state, id) = self.entry_state(&folder, &entry)?;
-                let flow = visit(&Entry {
-                    folder: number,
-                    name: entry.name.as_encoded_bytes(),
-                    state,
-                });
-                if state.kind == Kind::Directory && flow.is_continue() {
-                    if state.cloud {
-                        return Err(refused(CLOUD_ONLY));
-                    }
-                    pending.push(Pending {
+                match take(&folder, number, &entry)? {
+                    Next::End => return Ok(ControlFlow::Break(())),
+                    Next::Pass => {}
+                    Next::Enter(id) => pending.push(Pending {
                         name: entry.name,
                         id,
                         number: count,
-                    });
+                    }),
                 }
-                Ok(flow)
-            };
-            if list(&folder, &mut buffer, &mut take)?.is_break() {
-                return Ok(());
+                Ok(ControlFlow::Continue(()))
+            });
+            match listing {
+                Ok(ControlFlow::Break(())) => return Ok(()),
+                Ok(ControlFlow::Continue(())) => {}
+                Err(why) => failed(why)?,
             }
             levels.push(Level {
                 folder,
@@ -707,13 +937,16 @@ impl WinPlatform {
                 let Some(level) = levels.last_mut() else {
                     return Ok(());
                 };
-                if let Some(next) = level.pending.pop() {
-                    place.truncate(level.place);
-                    descend(&mut place, &next.name);
-                    let opened = self.enter(&level.folder, &next, &place)?;
-                    break (opened, next.number);
+                let Some(next) = level.pending.pop() else {
+                    levels.pop();
+                    continue;
+                };
+                place.truncate(level.place);
+                descend(&mut place, &next.name);
+                match self.enter(&level.folder, &next, &place) {
+                    Ok(opened) => break (opened, next.number),
+                    Err(why) => failed(why)?,
                 }
-                levels.pop();
             };
             (folder, number) = next;
         }
@@ -777,7 +1010,7 @@ impl WinPlatform {
         Ok((self.state_of(&told), id))
     }
 
-    fn state_of(&self, told: &Told) -> State {
+    pub(super) fn state_of(&self, told: &Told) -> State {
         State {
             file_id: tree_id(told.identity.map(|identity| identity.id)),
             kind: told.kind,
@@ -804,7 +1037,7 @@ fn tree_id(id: Option<[u8; 16]>) -> u64 {
 
 /// What a held folder that has not been listed yet lists as exactly `name`. Asked before the
 /// entry is opened, as only this tells all about the cloud.
-fn listed(folder: &File, name: &OsStr) -> Result<walk::Entry, Failure> {
+pub(super) fn listed(folder: &File, name: &OsStr) -> Result<walk::Entry, Failure> {
     let mut buffer = [0u64; ONE_ENTRY_WORDS];
     let mut listing = Listing::new(true);
     let mut other = false;
@@ -827,33 +1060,43 @@ fn listed(folder: &File, name: &OsStr) -> Result<walk::Entry, Failure> {
     }
 }
 
-/// Gives every entry of an open folder to `take`, until that breaks.
-fn list(
+/// Gives every entry of an open folder to `take`, from the first one on, until that breaks.
+pub(super) fn list(
     folder: &File,
     buffer: &mut [u64],
     take: &mut dyn FnMut(walk::Entry) -> Result<ControlFlow<()>, Failure>,
 ) -> Result<ControlFlow<()>, Failure> {
-    let mut listing = Listing::new(true);
-    loop {
-        let entries = match listing.read(folder, buffer).map_err(entry_failure)? {
-            Read::Entries(entries, 0) => entries,
-            Read::Entries(..) => return Err(damaged()),
-            Read::IdsRefused => continue,
-            Read::End => return Ok(ControlFlow::Continue(())),
-        };
-        for mut entry in entries {
-            hooks::listed(&mut entry);
+    let mut listing = Listing::over_again();
+    while let Some(entries) = next_entries(folder, &mut listing, buffer)? {
+        for entry in entries {
             if take(entry)?.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
         }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// Some more entries of an open folder, maybe none; `None` at the end.
+pub(super) fn next_entries(
+    folder: &File,
+    listing: &mut Listing,
+    buffer: &mut [u64],
+) -> Result<Option<Vec<walk::Entry>>, Failure> {
+    match listing.read(folder, buffer).map_err(entry_failure)? {
+        Read::Entries(mut entries, 0) => {
+            entries.iter_mut().for_each(hooks::listed);
+            Ok(Some(entries))
+        }
+        Read::Entries(..) => Err(damaged()),
+        Read::IdsRefused => Ok(Some(Vec::new())),
+        Read::End => Ok(None),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::mem;
 
     use tempfile::TempDir;
     use unhoard_core::scan::{Progress, Scanner};
@@ -1136,6 +1379,42 @@ mod tests {
         assert_eq!(disk.state_of(&told(0)).modified, -11_644_473_600);
         disk.method = Method::Walk;
         assert_eq!(disk.state_of(&told(0)).modified, i64::MIN);
+    }
+
+    #[test]
+    fn a_date_hides_a_write_only_within_its_step() {
+        let (folder, disk) = some_items();
+        let held = open_item(folder.path(), &disk, "file", Grip::ASKING).unwrap();
+        let mut seen = disk.look(&held.item, false).unwrap();
+        let (first, last) = (1_000 * SECOND, 1_010 * SECOND);
+        // Of a disk that tells when a file was last changed, and of FAT.
+        for (changed, step) in [(1, SECOND / 10), (0, 4 * SECOND)] {
+            seen.changed = changed;
+            for (written, hides) in [
+                (first - step, false),
+                (first - step + 1, true),
+                // One dated ahead, whose time comes before the file goes.
+                (first + 5 * SECOND, true),
+                (last + step - 1, true),
+                (last + step, false),
+                (i64::MIN, false),
+                (i64::MAX, false),
+            ] {
+                seen.written = written;
+                seen.entry = 0;
+                let told = seen.may_hide_a_write(first, last);
+                assert_eq!(told, hides, "{changed}: {written}");
+                seen.entry = 7;
+                assert!(!seen.may_hide_a_write(first, last));
+            }
+        }
+        // Where a link leads is compared itself, and what is in a folder is looked at again.
+        seen.written = first;
+        seen.entry = 0;
+        for kind in [Kind::Link, Kind::Directory] {
+            seen.state.kind = kind;
+            assert!(!seen.may_hide_a_write(first, last));
+        }
     }
 
     #[test]

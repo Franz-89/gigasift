@@ -11,6 +11,7 @@ use crate::volume::QuietErrors;
 use crate::walk::{absolute, narrow_id, verbatim};
 
 mod archive;
+mod delete;
 mod dupes;
 mod hooks;
 mod item;
@@ -21,7 +22,10 @@ pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use hooks::{Listed, Step, at, forget_ids, list_as, reopen_as};
+pub use hooks::{
+    Change, Listed, NoJournal, OldDisk, Refused, Step, at, forget, forget_ids, list_as, misreport,
+    no_journal, old_disk, refuse, reopen_as,
+};
 pub use item::Held;
 use item::Mark;
 

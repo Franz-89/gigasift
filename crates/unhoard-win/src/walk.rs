@@ -38,7 +38,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileAttributeTagInfo,
     FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdExtdDirectoryInfo,
-    FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    FileIdExtdDirectoryRestartInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -517,6 +518,8 @@ impl Class {
 pub(crate) struct Listing {
     class: Class,
     first: bool,
+    /// Whether the handle may have been listed before.
+    again: bool,
 }
 
 impl Listing {
@@ -525,12 +528,25 @@ impl Listing {
         Self {
             class: if ids { Class::Extended } else { Class::Full },
             first: true,
+            again: false,
+        }
+    }
+
+    /// With ids and from the beginning, through a handle that may have been listed before.
+    pub(crate) fn over_again() -> Self {
+        Self {
+            again: true,
+            ..Self::new(true)
         }
     }
 
     /// Asks for more once.
     pub(crate) fn read(&mut self, directory: &File, buffer: &mut [u64]) -> io::Result<Read> {
-        let answer = read_entries(directory, self.class.of(self.first), buffer);
+        let class = match self.class {
+            Class::Extended if self.first && self.again => FileIdExtdDirectoryRestartInfo,
+            class => class.of(self.first),
+        };
+        let answer = read_entries(directory, class, buffer);
         self.answered(answer, buffer)
     }
 

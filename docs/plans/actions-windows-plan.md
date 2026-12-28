@@ -134,12 +134,13 @@ pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesErr
 - `bin_accepts` rifiuta quando Windows eliminerebbe per sempre o farebbe posto togliendo voci vecchie, con un margine del 5% della capienza e almeno 64 MiB. Impostazione non leggibile: `Unknown`. File solo nel cloud: `CloudOnly`.
 - `recycle` sposta l'elemento per handle nella cartella del Cestino dell'utente, con una scheda `$I` scritta da noi, e rispetta tutte le condizioni di [recycle-bin.md](../recycle-bin.md). `IFileOperation` non si usa: elimina per sempre un file oltre la capienza e risponde che è andato tutto bene.
 - Ciò che non corrisponde a quel documento (versione della scheda, accessi della cartella, tipo di volume, utente diverso da quello della sessione) è `NoBin::Unknown`.
-- `Receipt` contiene volume, identificativo e nome nel Cestino.
+- `Receipt` contiene volume, identificativo e nome nel Cestino. `open_recycled` accetta solo la voce della ricevuta e consegna a `delete` anche la scheda `$I`. Qui si aggiunge `impl Platform`.
 
 - [ ] **Passo 1:** test su disco virtuale, ciascuno verificando che nessun file sia sparito: file, cartella, collegamento e giunzione (la destinazione resta); Cestino disattivato, anche dopo `bin_accepts`; elemento oltre la capienza; Cestino quasi pieno con voci vecchie ancora presenti dopo; percorso troppo lungo; elemento scambiato subito prima dello spostamento; file in uso; ripristino da Windows riuscito.
-- [ ] **Passo 2:** test in memoria di capienza, margine, criteri e account diverso.
-- [ ] **Passo 3:** implementazione.
-- [ ] **Passo 4:** due revisioni (Codex e Gemini), dischi virtuali verdi, merge.
+- [ ] **Passo 2:** test su disco virtuale dell'eliminazione dal Cestino: `free_now` toglie solo ciò che ha spostato, non le voci precedenti né un elemento ripristinato; voci `$R` e `$I` sparite insieme.
+- [ ] **Passo 3:** test in memoria di capienza, margine, criteri e account diverso.
+- [ ] **Passo 4:** implementazione.
+- [ ] **Passo 5:** due revisioni (Codex e Gemini), dischi virtuali verdi, merge.
 
 ### Task 2.2: eliminazione definitiva
 
@@ -147,12 +148,12 @@ pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesErr
 
 - Eliminazione per handle con `FileDispositionInfoEx`, che ignora la sola lettura senza cambiarla; dove il file system non la conosce, si toglie l'attributo sull'elemento aperto e si rimette se l'eliminazione fallisce.
 - Stato letto dall'elemento aperto senza condividere la scrittura, poi `approve`, poi eliminazione sullo stesso handle. Nessuna ricorsione. Una cartella si toglie solo se è vuota.
-- `open_recycled` accetta solo la voce della ricevuta; la scheda `$I` si toglie per ultima.
+- La scheda `$I`, se l'elemento aperto ne porta una, si toglie per ultima. `open_recycled` e le prove con il Cestino vero sono nel task 2.1.
 
-- [ ] **Passo 1:** test su cartelle temporanee: file comparso, cambiato o rifiutato da `approve` che resta con le sue cartelle; file in uso; sola lettura, anche con un altro nome altrove; giunzione e collegamento, la destinazione resta; errore a metà e conteggio `left`; numerazione delle chiamate; 100.000 file e 1.000 livelli.
-- [ ] **Passo 2:** test su disco virtuale: `free_now` toglie solo ciò che ha spostato, non le voci precedenti né un elemento ripristinato; voci `$R` e `$I` sparite insieme.
-- [ ] **Passo 3:** implementazione.
-- [ ] **Passo 4:** due revisioni (Codex e Gemini), CI e dischi virtuali verdi, merge.
+- [x] **Passo 1:** test su cartelle temporanee: file comparso, cambiato o rifiutato da `approve` che resta con le sue cartelle; file in uso; sola lettura, anche con un altro nome altrove; giunzione e collegamento, la destinazione resta; errore a metà e conteggio `left`; numerazione delle chiamate; 100.000 file e 1.000 livelli.
+- [x] **Passo 2:** test su tutti i dischi virtuali: NTFS, ReFS, FAT32, exFAT e condivisione.
+- [x] **Passo 3:** implementazione.
+- [x] **Passo 4:** due revisioni (Codex e Gemini), CI e dischi virtuali verdi, merge.
 
 ### Task 2.3: contratti di zip e duplicati
 
