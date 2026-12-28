@@ -1,10 +1,11 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -12,8 +13,8 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use unhoard_actions::{
-    Choice, Deletion, Ending, Entry, Failure, Guard, Intent, NoBin, RecycleError, Request, Size,
-    Skip, State, Status, Stop, Ticket, read_journal,
+    Action, Binned, Choice, Deletion, Ending, Entry, Failure, Freed, Guard, Intent, Irrevocable,
+    NoBin, RecycleError, Request, Size, Skip, State, Status, Stop, Ticket, read_journal,
 };
 use unhoard_archive::{Facts, Platform as _};
 use unhoard_core::record::Flags;
@@ -23,6 +24,7 @@ use unhoard_dupes::{Mismatch, Options, Stamp, find};
 
 use super::*;
 use crate::act::{ArchivePlatform, DupeFile, DupeSource, Held, WinPlatform};
+use crate::setup::Closed;
 use crate::walk::WalkScanner;
 
 /// The disk as Windows has it, with a folder of the test in place of the Bin.
@@ -33,11 +35,21 @@ struct Stand<'a> {
     /// Items the Bin does not take, and items whose move fails.
     refused: &'a [&'a str],
     failing: &'a [&'a str],
+    /// Done once, after the next deletion.
+    then: RefCell<Option<Box<dyn FnOnce() + 'a>>>,
 }
 
 struct StandHeld {
     held: Held,
     path: PathBuf,
+    /// For what is in the Bin, which is another tree.
+    bin: Option<Rc<WinPlatform>>,
+}
+
+impl Stand<'_> {
+    fn of<'h>(&'h self, held: &'h StandHeld) -> &'h WinPlatform {
+        held.bin.as_deref().unwrap_or(self.win)
+    }
 }
 
 impl StandHeld {
@@ -60,11 +72,15 @@ impl Platform for Stand<'_> {
             .iter()
             .map(|name| str::from_utf8(name).unwrap())
             .collect();
-        Ok(StandHeld { held, path })
+        Ok(StandHeld {
+            held,
+            path,
+            bin: None,
+        })
     }
 
     fn state(&self, held: &StandHeld) -> Result<State, Failure> {
-        self.win.state(&held.held)
+        self.of(held).state(&held.held)
     }
 
     fn contents(
@@ -72,7 +88,7 @@ impl Platform for Stand<'_> {
         held: &StandHeld,
         visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
-        self.win.contents(&held.held, visit)
+        self.of(held).contents(&held.held, visit)
     }
 
     fn bin_accepts(&self, held: &StandHeld, _: &Size) -> Result<(), NoBin> {
@@ -94,8 +110,18 @@ impl Platform for Stand<'_> {
         Ok(Some(there))
     }
 
-    fn open_recycled(&self, _: &PathBuf) -> Result<StandHeld, Failure> {
-        Err(Failure::Missing)
+    fn open_recycled(&self, receipt: &PathBuf) -> Result<StandHeld, Failure> {
+        let scanned = scan(&self.bin);
+        let (id, method) = (scanned.meta.volume_id, scanned.method);
+        let win = WinPlatform::new(&self.bin, &scanned.tree, id, method)
+            .map_err(|error| Failure::Other(error.to_string()))?;
+        let name = receipt.file_name().unwrap().as_encoded_bytes();
+        let held = win.open(&[scanned.tree.name(scanned.tree.root()), name])?;
+        Ok(StandHeld {
+            held,
+            path: receipt.clone(),
+            bin: Some(Rc::new(win)),
+        })
     }
 
     fn delete(
@@ -103,7 +129,12 @@ impl Platform for Stand<'_> {
         held: StandHeld,
         approve: &mut dyn FnMut(&Entry<'_>) -> bool,
     ) -> Result<Deletion, Failure> {
-        self.win.delete(held.held, approve)
+        let win = held.bin.as_deref().unwrap_or(self.win);
+        let done = win.delete(held.held, approve);
+        if let Some(then) = self.then.borrow_mut().take() {
+            then();
+        }
+        done
     }
 }
 
@@ -248,6 +279,7 @@ impl Disk {
             moves: Cell::new(0),
             refused,
             failing,
+            then: RefCell::new(None),
         }
     }
 
@@ -265,7 +297,30 @@ impl Disk {
             source: &source,
             archive,
         };
-        operate_with(plan, &parts, groups, &self.journal(), progress).unwrap()
+        let done = operate_with(plan, &parts, groups, &self.journal(), progress);
+        done.unwrap().outcome
+    }
+
+    /// With what is kept, to free what was moved.
+    fn operated(&self, plan: &Plan<'_>, groups: &[Group]) -> Operated<PathBuf> {
+        let stand = self.stand(&[], &[]);
+        let source = DupeSource::new(&self.win, &self.tree);
+        let parts = Parts {
+            platform: &stand,
+            source: &source,
+            archive: &ArchivePlatform,
+        };
+        operate_with(plan, &parts, groups, &self.journal(), &Progress::default()).unwrap()
+    }
+
+    fn free_on(&self, bin: Binned<PathBuf>, kept: &Kept, stand: &Stand<'_>) -> Freed<PathBuf> {
+        let consent = Irrevocable::confirmed_by_user();
+        let progress = Progress::default();
+        free_with(bin, kept, consent, stand, &self.journal(), &progress)
+    }
+
+    fn free(&self, bin: Binned<PathBuf>, kept: &Kept) -> Freed<PathBuf> {
+        self.free_on(bin, kept, &self.stand(&[], &[]))
     }
 
     fn operate(&self, plan: &Plan<'_>, groups: &[Group]) -> Outcome<PathBuf> {
@@ -552,7 +607,8 @@ fn a_panic_of_the_check_leaves_the_item_and_the_rest_goes_on() {
         &disk.journal(),
         &Progress::default(),
     )
-    .unwrap();
+    .unwrap()
+    .outcome;
 
     let why = withheld(&outcome, 0);
     assert!(
@@ -661,7 +717,8 @@ fn cancelling_while_a_duplicate_is_read_leaves_it() {
         source: &source,
         archive: &ArchivePlatform,
     };
-    let outcome = operate_with(&plan, &parts, &groups, &disk.journal(), &progress).unwrap();
+    let done = operate_with(&plan, &parts, &groups, &disk.journal(), &progress);
+    let outcome = done.unwrap().outcome;
 
     assert!(
         matches!(outcome.results[0].status, Status::Skipped(Skip::Cancelled)),
@@ -1054,7 +1111,8 @@ fn nothing_more_is_touched_once_the_journal_cannot_be_written() {
             &[],
             &mut Failing(lines),
             &Progress::default(),
-        );
+        )
+        .outcome;
 
         assert!(matches!(outcome.results[0].status, Status::InBin));
         assert!(matches!(outcome.results[1].status, Status::NotReached));
@@ -1137,4 +1195,645 @@ fn the_journal_of_the_user_is_beside_the_saved_scans() {
 
     assert_eq!(journal.parent(), scans.parent());
     assert_eq!(journal.file_name().unwrap(), "operations.log");
+}
+
+/// Why an item of the Bin was not deleted.
+fn unkept(status: &Status) -> &Unkept {
+    match status {
+        Status::Skipped(Skip::Refused(error)) => error.downcast_ref().unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn deleted<R>(freed: &Freed<R>) -> usize {
+    let results = freed.results.iter();
+    results
+        .filter(|done| matches!(done.status, Status::Deleted))
+        .count()
+}
+
+/// What stands for the item, and the Bin that the operation left.
+struct Moved {
+    disk: Disk,
+    done: Operated<PathBuf>,
+    stands: PathBuf,
+}
+
+/// `p/dir` zipped: the archive stands for it.
+fn zipped() -> Moved {
+    let disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let done = disk.operated(&plan, &[]);
+    drop(plan);
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+    let stands = disk.at("p/dir.zip");
+    Moved { disk, done, stands }
+}
+
+/// `b/two` moved as a duplicate: `a/one` stands for it.
+fn deduplicated() -> Moved {
+    let disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT), ("b/more", "more")]);
+    let groups = disk.groups();
+    let plan = disk.plan(&["b/two"], &[]);
+    let done = disk.operated(&plan, &groups);
+    drop(plan);
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+    let stands = disk.at("a/one");
+    Moved { disk, done, stands }
+}
+
+fn delete_it(path: &Path) {
+    fs::remove_file(path).unwrap();
+}
+
+/// Another file of the same size, with the same date, takes its place.
+fn replace_it(path: &Path) {
+    let metadata = fs::metadata(path).unwrap();
+    let other = path.with_extension("other");
+    fs::write(&other, "y".repeat(metadata.len() as usize)).unwrap();
+    let file = OpenOptions::new().write(true).open(&other).unwrap();
+    file.set_modified(metadata.modified().unwrap()).unwrap();
+    drop(file);
+    fs::rename(&other, path).unwrap();
+}
+
+fn move_it(path: &Path) {
+    fs::rename(path, path.with_extension("moved")).unwrap();
+}
+
+fn make_it_a_folder(path: &Path) {
+    fs::remove_file(path).unwrap();
+    fs::create_dir(path).unwrap();
+}
+
+type Harm = (&'static str, fn(&Path), fn(&Altered) -> bool);
+
+const HARMS: [Harm; 5] = [
+    ("turned into a folder", make_it_a_folder, |why| {
+        matches!(why, Altered::Changed)
+    }),
+    ("deleted", delete_it, |why| matches!(why, Altered::Missing)),
+    ("replaced", replace_it, |why| {
+        matches!(why, Altered::Changed)
+    }),
+    ("rewritten", rewrite, |why| matches!(why, Altered::Changed)),
+    ("moved", move_it, |why| matches!(why, Altered::Missing)),
+];
+
+#[test]
+fn what_was_moved_is_freed_while_what_stands_for_it_is_there() {
+    let disk = Disk::new(&[
+        ("old", "old"),
+        ("p/dir/a", "aaaa"),
+        ("copies/one", TEXT),
+        ("copies/two", TEXT),
+        ("copies/more", "more"),
+    ]);
+    let groups = disk.groups();
+    let plan = disk.plan(&["old", "copies/two"], &["p/dir"]);
+    let done = disk.operated(&plan, &groups);
+    assert_eq!(in_bin(&done.outcome), 3, "{:?}", done.outcome.results);
+
+    let freed = disk.free(done.outcome.bin, &done.kept);
+
+    assert_eq!(deleted(&freed), 3, "{:?}", freed.results);
+    assert!(freed.bin.items().is_empty());
+    assert_eq!(
+        fs::read_dir(disk.temp.path().join("bin")).unwrap().count(),
+        0
+    );
+    let history = read_journal(&disk.journal()).unwrap();
+    let from_bin = history.operations.iter();
+    let from_bin = from_bin.filter(|logged| matches!(logged.action, Action::DeleteFromBin));
+    assert_eq!(from_bin.count(), 3);
+}
+
+#[test]
+fn nothing_is_freed_once_its_archive_is_not_as_it_was_made() {
+    for (name, harm, expected) in HARMS {
+        let Moved { disk, done, stands } = zipped();
+        harm(&stands);
+
+        let freed = disk.free(done.outcome.bin, &done.kept);
+
+        let why = unkept(&freed.results[0].status);
+        assert!(
+            matches!(why, Unkept::Archive { why, .. } if expected(why)),
+            "{name}: {why:?}"
+        );
+        assert_eq!(freed.bin.items().len(), 1, "{name}");
+        assert!(disk.temp.path().join("bin/0/a").exists(), "{name}");
+    }
+}
+
+#[test]
+fn nothing_is_freed_once_the_copy_that_stayed_is_not_as_it_was_read() {
+    for (name, harm, expected) in HARMS {
+        let Moved { disk, done, stands } = deduplicated();
+        harm(&stands);
+
+        let freed = disk.free(done.outcome.bin, &done.kept);
+
+        let why = unkept(&freed.results[0].status);
+        assert!(
+            matches!(why, Unkept::Copy { why, .. } if expected(why)),
+            "{name}: {why:?}"
+        );
+        assert_eq!(freed.bin.items().len(), 1, "{name}");
+        assert!(disk.temp.path().join("bin/0").exists(), "{name}");
+    }
+}
+
+#[test]
+fn an_item_stays_in_the_bin_while_what_stands_for_it_is_being_written() {
+    for Moved { disk, done, stands } in [zipped(), deduplicated()] {
+        let kept = done.kept;
+        let writer = OpenOptions::new().append(true).open(&stands).unwrap();
+        let freed = disk.free(done.outcome.bin, &kept);
+        let why = unkept(&freed.results[0].status);
+        assert!(
+            matches!(
+                why,
+                Unkept::Archive {
+                    why: Altered::InUse,
+                    ..
+                } | Unkept::Copy {
+                    why: Altered::InUse,
+                    ..
+                }
+            ),
+            "{why:?}"
+        );
+        drop(writer);
+
+        // Nothing about it has changed, so it can be tried again.
+        let freed = disk.free(freed.bin, &kept);
+        assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
+    }
+}
+
+#[test]
+fn an_item_stays_in_the_bin_without_a_clear_answer() {
+    for Moved { disk, done, stands } in [zipped(), deduplicated()] {
+        let closed = Closed::to(stands, "(RD)");
+
+        let freed = disk.free(done.outcome.bin, &done.kept);
+
+        let why = unkept(&freed.results[0].status);
+        assert!(
+            matches!(
+                why,
+                Unkept::Archive {
+                    why: Altered::Unreadable(_),
+                    ..
+                } | Unkept::Copy {
+                    why: Altered::Unreadable(_),
+                    ..
+                }
+            ),
+            "{why:?}"
+        );
+        assert_eq!(freed.bin.items().len(), 1);
+        drop(closed);
+    }
+}
+
+#[test]
+fn a_copy_that_stands_for_two_items_is_looked_at_before_each() {
+    let disk = Disk::new(&[
+        ("a/one", TEXT),
+        ("b/two", TEXT),
+        ("b/more", "more"),
+        ("c/three", TEXT),
+        ("c/other", "other"),
+    ]);
+    let groups = disk.groups();
+    let names = ["a/one", "b/two", "c/three"];
+    let keep = names
+        .iter()
+        .find(|path| disk.node(path) == groups[0].keep)
+        .unwrap();
+    let chosen: Vec<&str> = names.iter().copied().filter(|path| path != keep).collect();
+    let plan = disk.plan(&chosen, &[]);
+    let done = disk.operated(&plan, &groups);
+    assert_eq!(in_bin(&done.outcome), 2, "{:?}", done.outcome.results);
+
+    let stand = disk.stand(&[], &[]);
+    let kept_file = disk.at(keep);
+    *stand.then.borrow_mut() = Some(Box::new(move || delete_it(&kept_file)));
+    let freed = disk.free_on(done.outcome.bin, &done.kept, &stand);
+
+    assert!(matches!(freed.results[0].status, Status::Deleted));
+    let why = unkept(&freed.results[1].status);
+    assert!(
+        matches!(
+            why,
+            Unkept::Copy {
+                why: Altered::Missing,
+                ..
+            }
+        ),
+        "{why:?}"
+    );
+}
+
+#[test]
+fn a_copy_that_went_in_a_later_operation_no_longer_stands() {
+    let disk = Disk::new(&[
+        ("a/one", TEXT),
+        ("b/two", TEXT),
+        ("b/more", "more"),
+        ("c/three", TEXT),
+        ("c/other", "other"),
+    ]);
+    let mut groups = disk.groups();
+    groups[0].keep = disk.node("a/one");
+    let plan = disk.plan(&["b/two"], &[]);
+    let first = disk.operated(&plan, &groups);
+    // The same stand-in would number what it moves from zero again.
+    fs::rename(
+        disk.temp.path().join("bin"),
+        disk.temp.path().join("first-bin"),
+    )
+    .unwrap();
+    fs::create_dir(disk.temp.path().join("bin")).unwrap();
+    groups[0].keep = disk.node("c/three");
+    let plan = disk.plan(&["a/one"], &[]);
+    let second = disk.operated(&plan, &groups);
+    assert_eq!(in_bin(&first.outcome) + in_bin(&second.outcome), 2);
+
+    let freed = disk.free(second.outcome.bin, &second.kept);
+    assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
+    let freed = disk.free(first.outcome.bin, &first.kept);
+
+    let why = unkept(&freed.results[0].status);
+    assert!(
+        matches!(
+            why,
+            Unkept::Copy {
+                why: Altered::Missing,
+                ..
+            }
+        ),
+        "{why:?}"
+    );
+}
+
+#[test]
+fn every_file_of_a_folder_that_stayed_is_looked_at() {
+    let disk = Disk::new(&[
+        ("a/x", TEXT),
+        ("a/sub/y", "second file"),
+        ("b/x", TEXT),
+        ("b/sub/y", "second file"),
+    ]);
+    let groups = disk.groups();
+    let plan = disk.plan(&["b"], &[]);
+    let done = disk.operated(&plan, &groups);
+    rewrite(&disk.at("a/sub/y"));
+
+    let freed = disk.free(done.outcome.bin, &done.kept);
+
+    let why = unkept(&freed.results[0].status);
+    assert!(
+        matches!(why, Unkept::Copy { path, why: Altered::Changed } if path.ends_with("y")),
+        "{why:?}"
+    );
+}
+
+#[test]
+fn what_another_operation_kept_frees_nothing() {
+    let earlier = Disk::new(&[("file", "f")]);
+    let plan = earlier.plan(&["file"], &[]);
+    let other = earlier.operated(&plan, &[]);
+    let Moved { disk, done, .. } = zipped();
+
+    let freed = disk.free(done.outcome.bin, &other.kept);
+
+    let why = unkept(&freed.results[0].status);
+    assert!(matches!(why, Unkept::Unknown), "{why:?}");
+}
+
+#[test]
+fn the_archive_of_an_item_can_be_asked_of_what_is_kept() {
+    let Moved { disk, done, stands } = zipped();
+    let item = disk.tree.path(disk.node("p/dir"));
+    assert_eq!(done.kept.archive(&item), Some(stands.clone()));
+    let moved = done.outcome.bin.items()[0].path();
+    assert_eq!(done.kept.archive(moved), Some(stands));
+
+    // Also when the original stayed.
+    let disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let stand = disk.stand(&[], &["dir"]);
+    let source = DupeSource::new(&disk.win, &disk.tree);
+    let parts = Parts {
+        platform: &stand,
+        source: &source,
+        archive: &ArchivePlatform,
+    };
+    let done = operate_with(&plan, &parts, &[], &disk.journal(), &Progress::default()).unwrap();
+    let item = disk.tree.path(disk.node("p/dir"));
+    assert_eq!(done.kept.archive(&item), Some(disk.at("p/dir.zip")));
+
+    // Also when the check that followed the archive refused.
+    let disk = folder();
+    let late = disk.at("p/dir/late");
+    let archive = Archives {
+        rename: Box::new(|from, to| {
+            ArchivePlatform.rename_new(from, to)?;
+            fs::write(&late, "late")
+        }),
+        ..Archives::default()
+    };
+    let plan = disk.plan(&[], &["p/dir"]);
+    let stand = disk.stand(&[], &[]);
+    let source = DupeSource::new(&disk.win, &disk.tree);
+    let parts = Parts {
+        platform: &stand,
+        source: &source,
+        archive: &archive,
+    };
+    let done = operate_with(&plan, &parts, &[], &disk.journal(), &Progress::default()).unwrap();
+    let item = disk.tree.path(disk.node("p/dir"));
+    assert_eq!(done.kept.archive(&item), Some(disk.at("p/dir.zip")));
+
+    let Moved { disk, done, .. } = deduplicated();
+    assert_eq!(done.kept.archive(&disk.tree.path(disk.node("b/two"))), None);
+}
+
+#[test]
+fn a_duplicate_in_two_groups_needs_the_copy_of_each() {
+    for spoiled in ["a/one", "c/three"] {
+        let disk = Disk::new(&[
+            ("a/one", TEXT),
+            ("b/two", TEXT),
+            ("b/more", "more"),
+            ("c/three", TEXT),
+            ("c/other", "other"),
+        ]);
+        let found = disk.groups().remove(0);
+        let [one, two, three] = ["a/one", "b/two", "c/three"].map(|path| disk.node(path));
+        let groups = [(one, two), (three, two)].map(|(keep, chosen)| Group {
+            members: vec![keep, chosen],
+            keep,
+            ..found.clone()
+        });
+        let plan = disk.plan(&["b/two"], &[]);
+        rewrite(&disk.at(spoiled));
+
+        let outcome = disk.operate(&plan, &groups);
+
+        let why = withheld(&outcome, 0);
+        assert!(matches!(why, Withheld::Kept(Mismatch::Changed)), "{why}");
+    }
+}
+
+#[test]
+fn the_copy_of_each_group_is_kept_for_a_duplicate_in_two() {
+    for gone in ["a/one", "c/three"] {
+        let disk = Disk::new(&[
+            ("a/one", TEXT),
+            ("b/two", TEXT),
+            ("b/more", "more"),
+            ("c/three", TEXT),
+            ("c/other", "other"),
+        ]);
+        let found = disk.groups().remove(0);
+        let [one, two, three] = ["a/one", "b/two", "c/three"].map(|path| disk.node(path));
+        let groups = [(one, two), (three, two)].map(|(keep, chosen)| Group {
+            members: vec![keep, chosen],
+            keep,
+            ..found.clone()
+        });
+        let plan = disk.plan(&["b/two"], &[]);
+        let done = disk.operated(&plan, &groups);
+        delete_it(&disk.at(gone));
+
+        let freed = disk.free(done.outcome.bin, &done.kept);
+
+        let why = unkept(&freed.results[0].status);
+        assert!(
+            matches!(why, Unkept::Copy { path, .. } if path == &disk.at(gone)),
+            "{why:?}"
+        );
+    }
+}
+
+#[test]
+fn no_archive_is_made_when_one_of_what_is_taken_out_stays() {
+    let disk = Disk::new(&[("p/dir/x", "x"), ("p/dir/y", "y"), ("p/dir/z", "z")]);
+    let plan = disk.plan(&["p/dir/x", "p/dir/y"], &["p/dir"]);
+    let stand = disk.stand(&[], &["y"]);
+
+    let outcome = disk.operate_on(
+        &plan,
+        &stand,
+        &Archives::default(),
+        &[],
+        &Progress::default(),
+    );
+
+    assert!(matches!(outcome.results[0].status, Status::InBin));
+    assert!(matches!(outcome.results[1].status, Status::Failed(_)));
+    assert!(matches!(
+        outcome.results[2].status,
+        Status::Skipped(Skip::NotCleared)
+    ));
+    assert_eq!(disk.names("p"), ["dir"]);
+    assert_eq!(disk.names("p/dir"), ["y", "z"]);
+}
+
+#[test]
+fn every_reason_can_be_told() {
+    let io = || io::Error::other("no");
+    let zip = unhoard_archive::Error {
+        kind: unhoard_archive::ErrorKind::DiskFull,
+        leftover: None,
+    };
+    let told = [
+        (Withheld::NoCopyStays, "no other copy of it would stay"),
+        (
+            Withheld::Copy(Mismatch::Changed),
+            "this copy is not the same as when the duplicates were found",
+        ),
+        (
+            Withheld::Kept(Mismatch::Missing),
+            "the copy that would stay is missing",
+        ),
+        (
+            Withheld::Copy(Mismatch::Io(io())),
+            "this copy cannot be read: no",
+        ),
+        (
+            Withheld::Copy(Mismatch::ExtraData),
+            "this copy holds data that the comparison does not cover",
+        ),
+        (
+            Withheld::Kept(Mismatch::Listing),
+            "the copy that would stay does not hold the same names as when it was scanned",
+        ),
+        (
+            Withheld::Group(unhoard_dupes::VerifyError::KeepNotMember),
+            "its group of duplicates does not fit: KeepNotMember",
+        ),
+        (
+            Withheld::Folder(Failure::Other("gone".to_owned())),
+            "the folder cannot be opened: gone",
+        ),
+        (
+            Withheld::Folder(Failure::InUse),
+            "the folder cannot be opened: another program uses it",
+        ),
+        (
+            Withheld::Unverifiable("on a share".to_owned()),
+            "on a share",
+        ),
+        (Withheld::Zip(zip), "the disk is full"),
+        (Withheld::Panicked("oh".to_owned()), "the check failed: oh"),
+        (
+            Withheld::ArchiveStays {
+                archive: PathBuf::from("a.zip"),
+                why: Box::new(Withheld::NoCopyStays),
+            },
+            "the archive a.zip was made and stays, and the original was not moved: \
+             no other copy of it would stay",
+        ),
+    ];
+    for (why, text) in told {
+        assert_eq!(why.to_string(), text);
+    }
+    let path = PathBuf::from("a.zip");
+    let told = [
+        (Unkept::Unknown, "nothing is known to stand for it"),
+        (
+            Unkept::Archive {
+                path: path.clone(),
+                why: Altered::Missing,
+            },
+            "the archive a.zip is missing",
+        ),
+        (
+            Unkept::Archive {
+                path: path.clone(),
+                why: Altered::Changed,
+            },
+            "the archive a.zip is not as it was",
+        ),
+        (
+            Unkept::Copy {
+                path: path.clone(),
+                why: Altered::InUse,
+            },
+            "the copy that stayed a.zip is in use",
+        ),
+        (
+            Unkept::Copy {
+                path,
+                why: Altered::Unreadable("denied".to_owned()),
+            },
+            "the copy that stayed a.zip cannot be checked: denied",
+        ),
+    ];
+    for (why, text) in told {
+        assert_eq!(why.to_string(), text);
+    }
+}
+
+#[test]
+fn what_is_in_the_bin_can_be_freed_later_when_the_journal_fails() {
+    let Moved { disk, done, .. } = zipped();
+    fs::remove_file(disk.journal()).unwrap();
+    fs::create_dir(disk.journal()).unwrap();
+
+    let freed = disk.free(done.outcome.bin, &done.kept);
+
+    assert!(matches!(freed.results[0].status, Status::NotReached));
+    assert!(matches!(freed.stopped, Some(Stop::Ledger { .. })));
+    fs::remove_dir(disk.journal()).unwrap();
+    let freed = disk.free(freed.bin, &done.kept);
+    assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
+}
+
+/// A source that rewrites a file once it has given its last stamp of it.
+struct Late<'a> {
+    inner: DupeSource<'a>,
+    node: NodeId,
+    path: PathBuf,
+    stamps: Mutex<u32>,
+}
+
+impl Source for Late<'_> {
+    type File = Read1;
+
+    fn open(&self, node: NodeId) -> io::Result<Self::File> {
+        Ok(Read1(node, self.inner.open(node)?))
+    }
+
+    fn stamp(&self, Read1(node, file): &Self::File) -> io::Result<Stamp> {
+        let stamp = self.inner.stamp(file)?;
+        if *node == self.node {
+            let mut stamps = self.stamps.lock().unwrap();
+            *stamps += 1;
+            // Before and after reading it, after its own check, and after all.
+            if *stamps == 4 {
+                rewrite(&self.path);
+            }
+        }
+        Ok(stamp)
+    }
+
+    fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
+        self.inner.list(node)
+    }
+
+    fn has_extra_data(&self, node: NodeId) -> io::Result<bool> {
+        self.inner.has_extra_data(node)
+    }
+}
+
+struct Read1(NodeId, DupeFile);
+
+impl Read for Read1 {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.1.read(buffer)
+    }
+}
+
+impl Seek for Read1 {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.1.seek(to)
+    }
+}
+
+#[test]
+fn a_copy_that_changes_right_after_it_was_read_is_not_taken_as_standing() {
+    let disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT), ("b/more", "more")]);
+    let mut groups = disk.groups();
+    groups[0].keep = disk.node("a/one");
+    let plan = disk.plan(&["b/two"], &[]);
+    let stand = disk.stand(&[], &[]);
+    let source = Late {
+        inner: DupeSource::new(&disk.win, &disk.tree),
+        node: disk.node("a/one"),
+        path: disk.at("a/one"),
+        stamps: Mutex::new(0),
+    };
+    let parts = Parts {
+        platform: &stand,
+        source: &source,
+        archive: &ArchivePlatform,
+    };
+    let done = operate_with(
+        &plan,
+        &parts,
+        &groups,
+        &disk.journal(),
+        &Progress::default(),
+    );
+
+    let outcome = done.unwrap().outcome;
+    let why = withheld(&outcome, 0);
+    assert!(matches!(why, Withheld::Kept(Mismatch::Changed)), "{why}");
+    assert!(disk.at("b/two").exists());
 }
