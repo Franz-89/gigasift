@@ -163,9 +163,10 @@ pub trait Platform {
     /// error. If only the record cannot be removed, the answer is
     /// [`Deletion::Whole`].
     ///
-    /// [`Deletion::Whole`] only if nothing is left. An error means that nothing
-    /// was deleted, as far as can be told; if anything was, the answer is
-    /// [`Deletion::Partial`].
+    /// [`Deletion::Whole`] only if nothing is left: never when something could
+    /// not be listed or counted, as what it holds is then unknown. An error
+    /// means that nothing was deleted, as far as can be told; if anything was,
+    /// the answer is [`Deletion::Partial`].
     fn delete(
         &self,
         held: Self::Held,
@@ -178,7 +179,8 @@ pub trait Platform {
 pub enum Deletion {
     Whole,
     Partial {
-        /// Files, folders and links left, the item included.
+        /// Files, folders and links left, the item included. A minimum when
+        /// something cannot be listed or counted.
         left: u64,
     },
 }
