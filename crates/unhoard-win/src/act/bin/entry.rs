@@ -1,0 +1,473 @@
+//! Putting an item in the Bin: first its card, then the item itself, both by handle into the held
+//! folder of the Bin.
+//!
+//! A card without its content does no harm, while a content without its card is shown to nobody. So
+//! the card is there before the item, and is taken back only if the item is known to be elsewhere.
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Seek, Write};
+use std::ptr;
+
+use unhoard_actions::{Failure, Kind};
+use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_NON_DIRECTORY_FILE};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileBasicInfo, FileDispositionInfo,
+    FileDispositionInfoEx, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+};
+
+use super::card::Names;
+use super::folders::is_free;
+use crate::act::delete::set;
+use crate::act::hooks::{self, Change, Step};
+use crate::act::item::{ask, descend, failure, path_of, place_of, refused};
+use crate::relative::{open_or_make, rename_into};
+
+/// How many names are tried. That a random one is taken is already strange.
+const TRIES: u32 = 10;
+
+/// What was put in the Bin.
+#[derive(Debug)]
+pub(super) struct Entered {
+    pub(super) names: Names,
+    /// Nobody else can write to it or remove it while this is open.
+    pub(super) card: File,
+}
+
+/// Moves the item, held with the right to delete, into `folder`. `card` is what is written of
+/// it, and `names` gives other names each time. If this fails the item is where it was, unless the
+/// answer says that this is not known.
+pub(super) fn enter(
+    item: &File,
+    folder: &File,
+    card: &[u8],
+    mut names: impl FnMut() -> Names,
+) -> Result<Entered, Failure> {
+    let before = place_of(item).map_err(|error| refused(&error.to_string()))?;
+    let mut last = refused("no name was free in the Bin");
+    for _ in 0..TRIES {
+        let names = names();
+        // A card would tell of a content that is not ours.
+        if !is_free(folder, &names.content) {
+            continue;
+        }
+        let mut file = match make_card(folder, &names.card) {
+            Ok(file) => file,
+            Err(_) if !is_free(folder, &names.card) => continue,
+            Err(error) => return Err(no_card(&error)),
+        };
+        let written = file.write_all(card).and_then(|()| file.sync_all());
+        let moved = written.map_err(|error| no_card(&error)).and_then(|()| {
+            hooks::reached(Step::CardWritten);
+            let moved = hooks::asked(Change::Move, || rename_into(item, folder, &names.content));
+            moved.map_err(|error| move_failure(item, error))
+        });
+        let Err(why) = moved else {
+            return Ok(Entered { names, card: file });
+        };
+
+        // A driver on the way can report an error for what the disk has done, and without its card
+        // the item would be lost in the Bin.
+        let now = place_of(item).ok();
+        if now.as_ref() != Some(&before) {
+            let there = place_of(folder).ok().map(|mut place| {
+                descend(&mut place, &names.content);
+                place
+            });
+            if now.is_some() && now == there {
+                return Ok(Entered { names, card: file });
+            }
+            return Err(refused(&format!(
+                "it is not known where the item is now, maybe in the Bin as {}",
+                shown(folder, &names.content)
+            )));
+        }
+
+        let taken = !is_free(folder, &names.content);
+        take_back(file, folder, &names.card, card.len())?;
+        if !taken {
+            return Err(why);
+        }
+        last = why;
+    }
+    Err(last)
+}
+
+/// A new file, which nobody else can write to or remove while it is open. As long as it is there the
+/// folder cannot become a link, and if it is one already this fails.
+fn make_card(folder: &File, name: &OsStr) -> io::Result<File> {
+    let access = FILE_WRITE_DATA | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    // SAFETY: there is no descriptor.
+    unsafe {
+        open_or_make(
+            folder,
+            name,
+            access,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            ptr::null(),
+        )
+    }
+}
+
+fn no_card(error: &io::Error) -> Failure {
+    refused(&format!("the Bin takes no record of the item: {error}"))
+}
+
+fn move_failure(item: &File, error: io::Error) -> Failure {
+    match failure(error) {
+        // The rights came with the handles, so this is something open in the folder.
+        Failure::Denied if ask(item).is_ok_and(|told| told.kind == Kind::Directory) => {
+            Failure::InUse
+        }
+        // The item is held: whatever is missing, it is not that.
+        Failure::Missing => refused("the Bin is no longer there"),
+        other => other,
+    }
+}
+
+/// Removes the card of an item that was not moved. Another content may have come under its name,
+/// so first it is made to tell nothing: Windows does not see a card of zeros.
+fn take_back(mut card: File, folder: &File, name: &OsStr, length: usize) -> Result<(), Failure> {
+    let blank = hooks::asked(Change::Blank, || {
+        card.rewind()?;
+        card.write_all(&vec![0; length])?;
+        card.sync_all()
+    });
+    let removed = remove(&card);
+    drop(card);
+    match removed {
+        Err(error) if !is_free(folder, name) => Err(refused(&format!(
+            "the item was not moved, but a record of it stays in the Bin, {}: {} ({error})",
+            if blank.is_ok() { "empty" } else { "not empty" },
+            shown(folder, name)
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Marks a card for deletion, though others may have made it read-only: sharing does not keep them
+/// from it.
+fn remove(card: &File) -> io::Result<()> {
+    let flags = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: the information class takes this type.
+    let with_flags = || unsafe { set(card, FileDispositionInfoEx, &flags) };
+    if hooks::knows_flags() && hooks::asked(Change::Mark, with_flags).is_ok() {
+        return Ok(());
+    }
+    let plain = FILE_BASIC_INFO {
+        // Zero, as for the dates, stands for no change.
+        FileAttributes: FILE_ATTRIBUTE_NORMAL,
+        ..Default::default()
+    };
+    // Whether it had to be lifted, the next call tells.
+    // SAFETY: the information class takes this type.
+    _ = unsafe { set(card, FileBasicInfo, &plain) };
+    let delete = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: the information class takes this type.
+    hooks::asked(Change::Mark, || unsafe {
+        set(card, FileDispositionInfo, &delete)
+    })
+}
+
+/// The path of an entry, for people.
+fn shown(folder: &File, name: &OsStr) -> String {
+    let named = [VOLUME_NAME_DOS, VOLUME_NAME_GUID].map(|form| path_of(folder, form));
+    let mut path = named.into_iter().find_map(Result::ok).unwrap_or_default();
+    descend(&mut path, name);
+    let path = String::from_utf16_lossy(&path);
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("Volume") => rest.to_string(),
+        _ => path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    use tempfile::TempDir;
+    use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
+
+    use super::super::card::tests::card;
+    use super::super::folders::tests::open_folder;
+    use super::*;
+    use crate::act::item::{Grip, regrip};
+    use crate::junction::turn_into_junction;
+    use crate::setup::mklink;
+
+    /// `item.txt`, and `bin`, a folder that stands for the one of the Bin.
+    struct Place {
+        root: TempDir,
+        bin: File,
+    }
+
+    impl Place {
+        fn new() -> Self {
+            let root = TempDir::new().unwrap();
+            fs::create_dir(root.path().join("bin")).unwrap();
+            fs::write(root.path().join("item.txt"), "text").unwrap();
+            let bin = open_folder(&root.path().join("bin"));
+            Self { root, bin }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.path().join(name)
+        }
+
+        fn enter(&self, name: &str) -> Result<Entered, Failure> {
+            self.enter_as(name, || Names::new(name.as_ref()))
+        }
+
+        fn enter_as(&self, name: &str, names: impl FnMut() -> Names) -> Result<Entered, Failure> {
+            let asking = open_item(&self.path(name));
+            let item = regrip(&asking, Grip::ALONE).unwrap();
+            drop(asking);
+            enter(&item, &self.bin, &bytes(), names)
+        }
+
+        /// What is in the folder of the Bin.
+        fn names(&self) -> Vec<String> {
+            names(&self.path("bin"))
+        }
+
+        #[track_caller]
+        fn assert_untouched(&self) {
+            assert_eq!(fs::read(self.path("item.txt")).unwrap(), b"text");
+            assert_eq!(self.names(), [""; 0]);
+        }
+    }
+
+    fn bytes() -> Vec<u8> {
+        card(r"C:\item.txt", 4).to_bytes().unwrap()
+    }
+
+    fn open_item(path: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        OpenOptions::new()
+            .access_mode(Grip::ASKING.access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap()
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let entries = fs::read_dir(folder).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        names
+    }
+
+    /// The rest of the name of the only card there.
+    fn only_card(bin: &Path) -> String {
+        let names = names(bin);
+        let mut cards = names.iter().filter_map(|name| name.strip_prefix("$I"));
+        let rest = cards.next().unwrap().to_string();
+        assert_eq!(cards.next(), None);
+        rest
+    }
+
+    #[test]
+    fn an_item_goes_to_the_bin_with_its_card() {
+        let place = Place::new();
+        fs::create_dir_all(place.path(r"folder.d\inner")).unwrap();
+        fs::write(place.path(r"folder.d\inner\a"), "text").unwrap();
+        mklink("/J", &place.path("link"), &place.path("folder.d"));
+        for (name, extension) in [("item.txt", ".txt"), ("link", ""), ("folder.d", ".d")] {
+            let Entered { names, card } = place.enter(name).unwrap();
+            let [info, content] = [&names.card, &names.content].map(|name| {
+                let name = name.to_str().unwrap();
+                assert!(name.len() == 8 + extension.len() && name.ends_with(extension));
+                place.path("bin").join(name)
+            });
+            assert_eq!(fs::read(&info).unwrap(), bytes());
+            assert!(fs::remove_file(&info).is_err(), "held");
+            drop(card);
+            assert!(fs::symlink_metadata(&content).is_ok());
+            assert!(fs::symlink_metadata(place.path(name)).is_err());
+            match name {
+                "item.txt" => assert_eq!(fs::read(&content).unwrap(), b"text"),
+                "folder.d" => assert_eq!(fs::read(content.join(r"inner\a")).unwrap(), b"text"),
+                _ => assert!(place.path(r"folder.d\inner\a").exists()),
+            }
+        }
+        assert_eq!(place.names().len(), 6);
+    }
+
+    #[test]
+    fn nothing_goes_through_a_folder_that_became_a_link() {
+        let place = Place::new();
+        fs::create_dir(place.path("elsewhere")).unwrap();
+        turn_into_junction(&place.path("bin"), &place.path("elsewhere"));
+        let refused = place.enter("item.txt").unwrap_err();
+        assert!(matches!(refused, Failure::Other(_)), "{refused:?}");
+        assert_eq!(names(&place.path("elsewhere")), [""; 0]);
+        assert_eq!(fs::read(place.path("item.txt")).unwrap(), b"text");
+    }
+
+    /// Another content comes under the name while the card is already there.
+    #[test]
+    fn a_name_that_is_taken_is_left_to_whoever_has_it() {
+        for old in [false, true] {
+            let _old = old.then(hooks::old_disk);
+            let place = Place::new();
+            let bin = place.path("bin");
+            hooks::at(Step::CardWritten, move || {
+                let rest = only_card(&bin);
+                fs::write(bin.join(format!("$R{rest}")), "another").unwrap();
+                // Which no way of sharing keeps anyone from.
+                let info = bin.join(format!("$I{rest}"));
+                let mut rights = fs::metadata(&info).unwrap().permissions();
+                rights.set_readonly(true);
+                fs::set_permissions(info, rights).unwrap();
+            });
+            let Entered { names, .. } = place.enter("item.txt").unwrap();
+            let all = place.names();
+            // The card of the other name is gone.
+            assert_eq!(all.len(), 3, "{all:?}");
+            let bin = place.path("bin");
+            assert_eq!(fs::read(bin.join(&names.content)).unwrap(), b"text");
+            assert_eq!(fs::read(bin.join(&names.card)).unwrap(), bytes());
+            let other = all
+                .iter()
+                .find(|name| names.card != name.as_str() && names.content != name.as_str());
+            assert_eq!(fs::read(bin.join(other.unwrap())).unwrap(), b"another");
+        }
+    }
+
+    #[test]
+    fn a_move_that_fails_takes_the_card_back() {
+        for old in [false, true] {
+            let _old = old.then(hooks::old_disk);
+            let place = Place::new();
+            let refused = hooks::refuse(Change::Move, 1);
+            let bin = place.path("bin");
+            hooks::at(Step::CardWritten, move || {
+                let info = bin.join(format!("$I{}", only_card(&bin)));
+                assert_eq!(fs::read(info).unwrap(), bytes());
+            });
+            let error = place.enter("item.txt").unwrap_err();
+            assert!(matches!(error, Failure::Other(_)), "{error:?}");
+            drop(refused);
+            assert!(!hooks::forget(Step::CardWritten));
+            place.assert_untouched();
+        }
+    }
+
+    #[test]
+    fn a_folder_with_something_open_in_it_stays_whole() {
+        let place = Place::new();
+        fs::create_dir(place.path("folder")).unwrap();
+        fs::write(place.path(r"folder\a"), "text").unwrap();
+        let open = File::open(place.path(r"folder\a")).unwrap();
+        assert_eq!(place.enter("folder").unwrap_err(), Failure::InUse);
+        assert_eq!(fs::read(place.path(r"folder\a")).unwrap(), b"text");
+        place.assert_untouched();
+        drop(open);
+        assert!(place.enter("folder").is_ok());
+    }
+
+    /// A driver on the way can report an error for what the disk has done.
+    #[test]
+    fn an_item_that_moved_all_the_same_keeps_its_card() {
+        let place = Place::new();
+        let _refused = hooks::misreport(Change::Move, 1, ERROR_GEN_FAILURE);
+        let mut given = names_of(["AAAAAA", "BBBBBB"]);
+        let first = given.clone().next().unwrap();
+        let entered = place.enter_as("item.txt", || given.next().unwrap());
+        let names = entered.unwrap().names;
+        // Not only the second time.
+        assert_eq!(names, first);
+        let bin = place.path("bin");
+        assert_eq!(fs::read(bin.join(&names.content)).unwrap(), b"text");
+        assert_eq!(fs::read(bin.join(&names.card)).unwrap(), bytes());
+        assert!(!place.path("item.txt").exists());
+    }
+
+    #[test]
+    fn a_card_that_stays_is_blank_and_told() {
+        for (blank, word) in [(true, "empty"), (false, "not empty")] {
+            let place = Place::new();
+            let _moved = hooks::refuse(Change::Move, 1);
+            let _marked = hooks::refuse(Change::Mark, 2);
+            let _blanked = (!blank).then(|| hooks::refuse(Change::Blank, 1));
+            let Failure::Other(why) = place.enter("item.txt").unwrap_err() else {
+                panic!("not told");
+            };
+            let [name] = &place.names()[..] else {
+                panic!("{:?}", place.names());
+            };
+            assert!(why.contains(name) && why.contains(word), "{why}");
+            assert_eq!(why.contains("not empty"), !blank, "{why}");
+            let info = place.path("bin").join(name);
+            let all_zero = fs::read(&info).unwrap().iter().all(|&byte| byte == 0);
+            assert_eq!(all_zero, blank);
+            assert_eq!(
+                fs::metadata(info).unwrap().file_size(),
+                bytes().len() as u64
+            );
+            assert_eq!(fs::read(place.path("item.txt")).unwrap(), b"text");
+        }
+    }
+
+    fn names_of<const N: usize>(rests: [&str; N]) -> impl Iterator<Item = Names> + Clone {
+        let names = rests.map(|rest| Names {
+            card: format!("$I{rest}.txt").into(),
+            content: format!("$R{rest}.txt").into(),
+        });
+        names.into_iter()
+    }
+
+    /// Neither gets a card for a moment, nor loses its own.
+    #[test]
+    fn a_name_that_was_taken_before_is_left_alone() {
+        let place = Place::new();
+        let bin = place.path("bin");
+        fs::write(bin.join("$RAAAAAA.TXT"), "another").unwrap();
+        fs::write(bin.join("$IBBBBBB.TXT"), "a card").unwrap();
+        let folder = bin.clone();
+        hooks::at(Step::CardWritten, move || {
+            let expected = ["$IBBBBBB.TXT", "$ICCCCCC.txt", "$RAAAAAA.TXT"];
+            assert_eq!(names(&folder), expected);
+        });
+        let mut given = names_of(["AAAAAA", "BBBBBB", "CCCCCC"]);
+        let entered = place.enter_as("item.txt", || given.next().unwrap());
+        assert_eq!(entered.unwrap().names.content, "$RCCCCCC.txt");
+        assert_eq!(fs::read(bin.join("$RAAAAAA.TXT")).unwrap(), b"another");
+        assert_eq!(fs::read(bin.join("$IBBBBBB.TXT")).unwrap(), b"a card");
+
+        // Always, and it does not go on for ever.
+        fs::write(place.path("item.txt"), "text").unwrap();
+        let taken = || names_of(["AAAAAA"]).next().unwrap();
+        let refused = place.enter_as("item.txt", taken).unwrap_err();
+        assert!(matches!(refused, Failure::Other(_)));
+        assert_eq!(fs::read(place.path("item.txt")).unwrap(), b"text");
+        assert_eq!(place.names().len(), 4);
+    }
+
+    #[test]
+    fn a_name_is_taken_in_whatever_case() {
+        let place = Place::new();
+        for name in ["$RABCDEF.TXT", "$RHHHHHH.\u{c9}"] {
+            fs::write(place.path("bin").join(name), "another").unwrap();
+        }
+        assert!(!is_free(&place.bin, "$RABCDEF.txt".as_ref()));
+        assert!(!is_free(&place.bin, "$rhhhhhh.\u{e9}".as_ref()));
+        assert!(is_free(&place.bin, "$RABCDEG.txt".as_ref()));
+    }
+}

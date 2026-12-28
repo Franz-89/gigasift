@@ -499,10 +499,10 @@ fn the_room_taken_is_that_of_the_folder_of_the_bin() {
     let hold = || Folders::hold(open_folder(moved.root.path()), Some(USER)).unwrap();
     assert_eq!(moved.disk.taken(None), Ok(0));
     for _ in 0..2 {
-        assert_eq!(moved.disk.taken(hold().as_ref()), Ok(8));
+        assert_eq!(moved.disk.taken(hold().whole()), Ok(8));
     }
     fs::remove_file(moved.path("R")).unwrap();
-    assert_eq!(moved.disk.taken(hold().as_ref()), Ok(4));
+    assert_eq!(moved.disk.taken(hold().whole()), Ok(4));
 }
 
 #[test]

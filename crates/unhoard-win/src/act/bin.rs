@@ -1,7 +1,7 @@
 //! The Recycle Bin.
 //!
 //! The Shell can delete for good what it was asked to move to the Bin, without a word. So the item
-//! is to be moved there by its own handle, beside a card that says what it was, as Windows itself
+//! is moved there by its own handle, beside a card that says what it was, as Windows itself
 //! does. Microsoft does not document how: whatever is not exactly as expected is refused, and what
 //! is refused stays where it is.
 //!
@@ -10,6 +10,7 @@
 //! a folder from changing. Only the sizes in cards are remembered, see [`Cards`].
 
 mod card;
+mod entry;
 mod folders;
 mod place;
 mod settings;
@@ -19,9 +20,12 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
+use std::ptr;
 use std::sync::PoisonError;
+use std::thread;
 
 use unhoard_actions::{Failure, Kind, NoBin, RecycleError, Size};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
@@ -29,16 +33,20 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
     FILE_FLAG_OPEN_REPARSE_POINT, VOLUME_NAME_GUID,
 };
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
 
-use self::card::{LONGEST_NAME, LONGEST_PATH, Names};
+use self::card::{Card, LONGEST_NAME, LONGEST_PATH, Names};
+use self::entry::{Entered, enter};
 pub(super) use self::folders::Cards;
-use self::folders::{Folders, is_as_windows_makes_it};
+use self::folders::{Folders, Found, is_as_windows_makes_it};
 use self::place::RealPlace;
 use self::settings::{Settings, has_room};
 use super::WinPlatform;
+use super::hooks::{self, Step};
 use super::item::{
     FOLDER_ACCESS, Grip, Held, Mark, Next, Same, ask, basic_info, check_place, descend, failure,
-    is_away, is_deleted, kind_of, path_of, place_of, refused, regrip,
+    is_away, is_deleted, kind_of, now, path_of, place_of, refused, regrip,
 };
 use crate::relative::{SHARE_FOLDER, open_at};
 use crate::store::current_user;
@@ -73,13 +81,15 @@ struct BinVolume {
 
 /// The Bin that an item would go to.
 struct Bin {
+    /// The root of the volume, by its guid.
+    root: String,
+    /// Whose folder it has, on a volume with one for each user.
+    user: Option<String>,
     capacity: u64,
-    /// `None` if Windows has not made it yet. Then nothing is in it.
-    folders: Option<Folders>,
     /// The characters of the path of its entries, up to their name.
     path: usize,
     /// Where the item is, held.
-    _place: RealPlace,
+    place: RealPlace,
 }
 
 /// What of an item decides whether the Bin takes it.
@@ -105,8 +115,8 @@ impl WinPlatform {
     pub fn bin_accepts(&self, held: &Held, size: &Size) -> Result<(), NoBin> {
         let _quiet = QuietErrors::new();
         let volume = usable_volume(&held.item, &held.place)?;
-        let bin = find(volume, &held.item, &held.place)?;
-        let taken = self.taken(bin.folders.as_ref());
+        let (bin, found) = find(volume, &held.item, &held.place)?;
+        let taken = self.taken(found.whole());
         let attributes = basic_info(&held.item).map_err(|_| NoBin::Unknown)?;
         let content = Content {
             size: size.logical,
@@ -116,7 +126,11 @@ impl WinPlatform {
         judge(bin.capacity, taken, bin.path, &content)
     }
 
-    /// Not finished: after all the checks the answer is [`NoBin::Unknown`], and nothing is moved.
+    /// If Windows has not made the Bin of the volume yet, it is asked to. A failure can leave a
+    /// record of the item in the Bin, which then the answer tells: it is not shown there.
+    ///
+    /// Nothing keeps what is in a folder from changing: what is added to it while this runs goes to
+    /// the Bin with it. While a program has something in a folder open, the folder stays.
     pub fn recycle(&self, held: Held) -> Result<Option<Receipt>, RecycleError> {
         let _quiet = QuietErrors::new();
         let Held {
@@ -138,14 +152,34 @@ impl WinPlatform {
         let own = own.map_err(RecycleError::Failed)?;
         drop(item);
         check_place(&own, &place).map_err(RecycleError::Failed)?;
-        let bin = find(volume, &own, &place).map_err(RecycleError::NoBin)?;
+        let (bin, found) = find(volume, &own, &place).map_err(RecycleError::NoBin)?;
+        if !hooks::may_use_the_bin() {
+            return Err(RecycleError::NoBin(NoBin::Unknown));
+        }
+        let folders = bin.complete(found).map_err(RecycleError::NoBin)?;
         // The item comes last, as nothing keeps what is in a folder from changing.
-        let taken = self.taken(bin.folders.as_ref());
-        let accepted = self
-            .content(&own, away)
-            .and_then(|content| judge(bin.capacity, taken, bin.path, &content));
-        accepted.map_err(RecycleError::NoBin)?;
-        Err(RecycleError::NoBin(NoBin::Unknown))
+        let taken = self.taken(Some(&folders));
+        let accepted = self.content(&own, away).and_then(|content| {
+            judge(bin.capacity, taken, bin.path, &content)?;
+            Ok(content)
+        });
+        let size = accepted.map_err(RecycleError::NoBin)?.size;
+        hooks::reached(Step::ItemCounted);
+
+        let real = bin.place.path.clone();
+        let name = real.rsplit(|&unit| unit == u16::from(b'\\')).next();
+        let name = OsString::from_wide(name.unwrap_or_default());
+        let card = Card {
+            size,
+            deleted: now(),
+            place: real,
+        };
+        let card = card.to_bytes();
+        let card = card.ok_or(RecycleError::NoBin(NoBin::PathTooLong))?;
+        let entered = enter(&own, folders.entries(), &card, || Names::new(&name));
+        let entered = entered.map_err(RecycleError::Failed)?;
+        // The item is in the Bin, whatever cannot be told of it.
+        Ok(bin.receipt(&folders, entered))
     }
 
     /// If the card cannot be opened as the only one who has it open, it stays in the Bin when the
@@ -164,7 +198,9 @@ impl WinPlatform {
             return Err(refused("another volume is in the place of that of the Bin"));
         }
         let folders = Folders::hold(root, receipt.user.as_deref()).map_err(unreachable)?;
-        let folders = folders.ok_or_else(|| unreachable(Failure::Missing))?;
+        let Found::Whole(folders) = folders else {
+            return Err(unreachable(Failure::Missing));
+        };
 
         let folder = folders.entries();
         let mut place = place_of(folder).map_err(failure).map_err(unreachable)?;
@@ -190,7 +226,7 @@ impl WinPlatform {
         })
     }
 
-    /// The bytes that are in the Bin.
+    /// The bytes that are in the Bin. Nothing is in one that Windows has not made yet.
     fn taken(&self, folders: Option<&Folders>) -> Result<u64, NoBin> {
         let Some(folders) = folders else {
             return Ok(0);
@@ -279,30 +315,100 @@ fn usable_volume(item: &File, place: &[u16]) -> Result<BinVolume, NoBin> {
     Ok(volume)
 }
 
-/// The Bin of this volume for an open item, which is at `place` there. It makes nothing.
-fn find(volume: BinVolume, item: &File, place: &[u16]) -> Result<Bin, NoBin> {
-    let real = RealPlace::hold(item).ok_or(NoBin::Unknown)?;
-    let settings = Settings::read(volume.guid()).map_err(|_| NoBin::Unknown)?;
-    let capacity = settings.capacity(volume.total)?;
-    let user = volume.per_user.then(current_user).transpose();
-    let user = user.map_err(|_| NoBin::Unknown)?;
-    let root = open_volume(volume.root.as_ref()).map_err(|_| NoBin::Unknown)?;
-    let folders = Folders::hold(root, user.as_deref()).map_err(|_| NoBin::Unknown)?;
-    if let (Some(folders), Some(user)) = (&folders, &user) {
+impl Bin {
+    /// With all its folders: if any is missing Windows is asked to make it.
+    fn complete(&self, found: Found) -> Result<Folders, NoBin> {
+        let _part = match found {
+            Found::Whole(folders) => return Ok(folders),
+            // Held until the others are too.
+            part => part,
+        };
+        ask_windows_for_a_bin(&self.root);
+        match hold_folders(&self.root, self.user.as_deref())? {
+            Found::Whole(folders) => Ok(folders),
+            Found::Part { .. } => Err(NoBin::Unknown),
+        }
+    }
+
+    /// To be called while the item is still held as its card is, so that what has their names now is
+    /// them. `None` if anything of it cannot be told.
+    fn receipt(self, folders: &Folders, entered: Entered) -> Option<Receipt> {
+        let Entered { names, card: _card } = entered;
+        let Grip { access, share } = Grip::ASKING;
+        // Opened again, as whoever looks for them will.
+        let same = |name: &OsStr| {
+            let file = open_at(folders.entries(), name, access, share, FILE_OPEN_NO_RECALL);
+            Same::of(&file.ok()?).ok()
+        };
+        let root = folders.root();
+        Some(Receipt {
+            mark: Mark::of(root, &volume_facts(root).ok()?).ok()?,
+            root: self.root.into(),
+            user: self.user,
+            content: same(&names.content)?,
+            card: same(&names.card)?,
+            names,
+        })
+    }
+}
+
+/// Asking how much is in the Bin of a volume is what makes Windows make it. Whether it did, only
+/// looking for it tells.
+fn ask_windows_for_a_bin(root: &str) {
+    let root: Vec<u16> = root.encode_utf16().chain([0]).collect();
+    let ask = move || {
+        let _quiet = QuietErrors::new();
+        // SAFETY: the thread is used for nothing else.
+        let started = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        let mut info = SHQUERYRBINFO {
+            cbSize: mem::size_of::<SHQUERYRBINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the name is null-terminated, and `info` is writable and says its size.
+        _ = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+        if started >= 0 {
+            // SAFETY: goes with the call above, which succeeded.
+            unsafe { CoUninitialize() };
+        }
+    };
+    // The thread of the caller may use COM in a way of its own.
+    if let Ok(asking) = thread::Builder::new().spawn(ask) {
+        _ = asking.join();
+    }
+}
+
+/// The folders of the Bin, held if they are as Windows makes them.
+fn hold_folders(root: &str, user: Option<&str>) -> Result<Found, NoBin> {
+    let root = open_volume(root.as_ref()).map_err(|_| NoBin::Unknown)?;
+    let found = Folders::hold(root, user).map_err(|_| NoBin::Unknown)?;
+    if let (Found::Whole(folders), Some(user)) = (&found, user) {
         let sound = is_as_windows_makes_it(folders.entries(), user);
         if !sound.unwrap_or(false) {
             return Err(NoBin::Unknown);
         }
     }
+    Ok(found)
+}
+
+/// The Bin of this volume for an open item, which is at `place` there. It makes nothing.
+fn find(volume: BinVolume, item: &File, place: &[u16]) -> Result<(Bin, Found), NoBin> {
+    let real = RealPlace::hold(item).ok_or(NoBin::Unknown)?;
+    let settings = Settings::read(volume.guid()).map_err(|_| NoBin::Unknown)?;
+    let capacity = settings.capacity(volume.total)?;
+    let user = volume.per_user.then(current_user).transpose();
+    let user = user.map_err(|_| NoBin::Unknown)?;
+    let found = hold_folders(&volume.root, user.as_deref())?;
     // The letter, or the folder where the volume is mounted.
     let mount = real.path.len().saturating_sub(place.len());
-    let inner = user.map_or(0, |user| user.len() + 1);
-    Ok(Bin {
+    let inner = user.as_ref().map_or(0, |user| user.len() + 1);
+    let bin = Bin {
+        root: volume.root,
+        user,
         capacity,
-        folders,
         path: mount + folders::NAME.len() + 2 + inner,
-        _place: real,
-    })
+        place: real,
+    };
+    Ok((bin, found))
 }
 
 /// Whether a place on a volume is the Bin of that volume, or in it.

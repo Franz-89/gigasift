@@ -37,7 +37,6 @@ pub(super) struct Card {
 
 impl Card {
     /// In version 2, the one of Windows 10 and 11. `None` for a place that no card can say.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the move itself"))]
     pub(super) fn to_bytes(&self) -> Option<Vec<u8>> {
         let length = self.place.len() + 1;
         if self.place.is_empty() || self.place.contains(&0) || length > LONGEST_PATH {
@@ -97,7 +96,6 @@ pub(super) struct Names {
 
 impl Names {
     /// For an item with this name. Whether they are free only making the entry tells.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the move itself"))]
     pub(super) fn new(item: &OsStr) -> Self {
         // Each hasher starts from another random number.
         Self::numbered(item, RandomState::new().hash_one(0))
@@ -128,15 +126,16 @@ impl Names {
     }
 }
 
-/// What the name of an entry of the Bin says of it. The two of a pair have the same rest.
+/// What the name of an entry of the Bin says of it, with the rest that the two of a pair share.
+/// Which letters are the same in it only the disk knows.
 #[derive(PartialEq, Eq, Debug)]
 pub(super) enum Part {
-    Card(Vec<u16>),
-    Content(Vec<u16>),
+    Card(OsString),
+    Content(OsString),
 }
 
 impl Part {
-    /// `None` for what is neither. Windows finds one by the other in whatever case they are.
+    /// `None` for what is neither.
     pub(super) fn of(name: &OsStr) -> Option<Self> {
         let units: Vec<u16> = name.encode_wide().collect();
         let (sign, rest) = units.split_at_checked(CARD.len())?;
@@ -146,20 +145,15 @@ impl Part {
             () if is(CONTENT) => Self::Content,
             () => return None,
         };
-        Some(part(rest.iter().map(|&unit| upper(unit)).collect()))
+        Some(part(OsString::from_wide(rest)))
     }
 }
 
-/// The capital of a character, if it is one unit too.
-fn upper(unit: u16) -> u16 {
-    let Some(whole) = char::from_u32(unit.into()) else {
-        return unit;
-    };
-    let mut capitals = whole.to_uppercase();
-    match (capitals.next(), capitals.next()) {
-        (Some(capital), None) => u16::try_from(u32::from(capital)).unwrap_or(unit),
-        _ => unit,
-    }
+/// The name of the content whose card has this rest.
+pub(super) fn content_name(rest: &OsStr) -> OsString {
+    let mut name = OsString::from(CONTENT);
+    name.push(rest);
+    name
 }
 
 #[cfg(test)]
@@ -306,14 +300,13 @@ pub(super) mod tests {
     #[test]
     fn a_card_and_its_content_are_known_by_their_names() {
         let part = |name: &str| Part::of(name.as_ref());
-        let rest = |text: &str| text.encode_utf16().collect::<Vec<_>>();
-        assert_eq!(part("$IABC123.txt"), Some(Part::Card(rest("ABC123.TXT"))));
+        assert_eq!(part("$IABC123.txt"), Some(Part::Card("ABC123.txt".into())));
+        assert_eq!(part("$iè"), Some(Part::Card("è".into())));
         assert_eq!(
             part("$rabc123.TXT"),
-            Some(Part::Content(rest("ABC123.TXT")))
+            Some(Part::Content("abc123.TXT".into()))
         );
-        // One capital of two letters stays as it is, in both.
-        assert_eq!(part("$Ièß"), Some(Part::Card(rest("Èß"))));
+        assert_eq!(content_name("abc123.TXT".as_ref()), "$Rabc123.TXT");
         for name in ["desktop.ini", "$", "I", "", "$X123456", "a$I", "R$123456"] {
             assert_eq!(part(name), None, "{name}");
         }

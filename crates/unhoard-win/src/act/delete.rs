@@ -564,7 +564,11 @@ fn mark_without_flags(file: &File) -> Result<(), Failure> {
 /// # Safety
 ///
 /// `T` must be what Windows takes for `class`.
-unsafe fn set<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, information: &T) -> io::Result<()> {
+pub(super) unsafe fn set<T>(
+    file: &File,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+    information: &T,
+) -> io::Result<()> {
     // SAFETY: the handle is open and `information` is readable for the size passed.
     let set = unsafe {
         SetFileInformationByHandle(

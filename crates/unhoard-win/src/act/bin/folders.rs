@@ -23,8 +23,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
-use super::card::{Card, MOST_BYTES, Part};
-use crate::act::item::{FOLDER_ACCESS, SECOND, basic_info, list, now, refused};
+use super::card::{Card, MOST_BYTES, Part, content_name};
+use crate::act::item::{FOLDER_ACCESS, Grip, SECOND, basic_info, failure, list, now, refused};
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
 use crate::store::sid_text;
 use crate::walk::{self, BUFFER_WORDS};
@@ -41,11 +41,30 @@ pub(super) struct Folders {
     around: Vec<File>,
 }
 
+/// What there is of the Bin of a volume.
+#[derive(Debug)]
+pub(super) enum Found {
+    Whole(Folders),
+    /// Something is missing. What is there, held like the rest.
+    Part {
+        _around: Vec<File>,
+    },
+}
+
+impl Found {
+    pub(super) fn whole(&self) -> Option<&Folders> {
+        match self {
+            Self::Whole(folders) => Some(folders),
+            Self::Part { .. } => None,
+        }
+    }
+}
+
 impl Folders {
     /// Below the root of a volume. `user` is whose folder it is, on a volume that has one for
-    /// each. `None` if any of them is missing; an error if something else is in its place, where
-    /// nobody would find an item again.
-    pub(super) fn hold(root: File, user: Option<&str>) -> Result<Option<Self>, Failure> {
+    /// each. An error if something else is in the place of any of them, where nobody would find an
+    /// item again.
+    pub(super) fn hold(root: File, user: Option<&str>) -> Result<Found, Failure> {
         let names = [Some(NAME), user];
         let mut around = vec![root];
         for name in names.into_iter().flatten() {
@@ -59,17 +78,26 @@ impl Folders {
                 FILE_OPEN_NO_RECALL,
             );
             let folder = match opened {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                opened => opened.map_err(crate::act::item::failure)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Found::Part { _around: around });
+                }
+                opened => opened.map_err(failure)?,
             };
-            let attributes = basic_info(&folder).map_err(crate::act::item::failure)?;
+            let attributes = basic_info(&folder).map_err(failure)?;
             let kind = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
             if attributes.FileAttributes & kind != FILE_ATTRIBUTE_DIRECTORY {
                 return Err(refused("something else is in the place of the Bin"));
             }
             around.push(folder);
         }
-        Ok(Some(Self { around }))
+        Ok(Found::Whole(Self { around }))
+    }
+
+    /// The root of the volume.
+    pub(super) fn root(&self) -> &File {
+        self.around
+            .first()
+            .unwrap_or_else(|| unreachable!("the root"))
     }
 
     /// The folder with the entries.
@@ -82,6 +110,14 @@ impl Folders {
     pub(super) fn into_around(self) -> Vec<File> {
         self.around
     }
+}
+
+/// Whether nothing in the open folder has this name, in whatever case: the disk itself is asked,
+/// and with any other answer something has it.
+pub(super) fn is_free(folder: &File, name: &OsStr) -> bool {
+    let Grip { access, share } = Grip::ASKING;
+    let found = open_at(folder, name, access, share, FILE_OPEN_NO_RECALL);
+    found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 /// An access list, if it only lets somebody in.
@@ -244,7 +280,8 @@ impl Cards {
             Ok(ControlFlow::Continue(()))
         });
         _ = listed.map_err(|_| NoBin::Unknown)?;
-        cards.retain(|(rest, _)| contents.contains(rest));
+        // Most have one by the very same name. The others are asked about one by one.
+        cards.retain(|(rest, _)| contents.contains(rest) || !is_free(folder, &content_name(rest)));
 
         // Only what is still there is kept.
         let mut known = HashMap::with_capacity(cards.len());
@@ -359,8 +396,13 @@ pub(super) mod tests {
         }
     }
 
-    fn hold(root: &TempDir, user: Option<&str>) -> Result<Option<Folders>, Failure> {
-        Folders::hold(open_folder(root.path()), user)
+    /// `None` if not all of it is there.
+    pub fn hold(root: &TempDir, user: Option<&str>) -> Result<Option<Folders>, Failure> {
+        let found = Folders::hold(open_folder(root.path()), user)?;
+        Ok(match found {
+            Found::Whole(folders) => Some(folders),
+            Found::Part { .. } => None,
+        })
     }
 
     #[test]
@@ -531,9 +573,17 @@ pub(super) mod tests {
         // What no card tells of is not counted: Windows does not see it either.
         entries.write("$RFFFFFF.txt", "content");
         assert_eq!(entries.sum(), Ok(1_320));
-        // In whatever case the two are.
+        // In whatever case the two are, also of letters that English does not have.
         entries.write("$rdddddd.TXT", "content");
         assert_eq!(entries.sum(), Ok(6_320));
+        entries.write("$iHHHHHH.\u{e9}", card(r"C:\b", 200).to_bytes().unwrap());
+        assert_eq!(entries.sum(), Ok(6_320));
+        entries.write("$RHHHHHH.\u{c9}", "content");
+        assert_eq!(entries.sum(), Ok(6_520));
+        // This disk takes these for two letters, though a text in capitals has one for both.
+        entries.write("$IJJJJJJ.\u{131}", card(r"C:\b", 1).to_bytes().unwrap());
+        entries.write("$RJJJJJJ.I", "content");
+        assert_eq!(entries.sum(), Ok(6_520));
         entries.add("GGGGGG", u64::MAX);
         assert_eq!(entries.sum(), Ok(u64::MAX));
     }
@@ -649,5 +699,12 @@ pub(super) mod tests {
             assert_eq!(entries.sum_where(false), Ok(10_000));
             println!("without remembering: {:?}", start.elapsed());
         }
+        for number in 0..10_000 {
+            let content = format!("$R{number:06}.txt");
+            fs::remove_file(entries.folder.path().join(content)).unwrap();
+        }
+        let start = Instant::now();
+        assert_eq!(entries.sum(), Ok(0));
+        println!("all restored: {:?}", start.elapsed());
     }
 }

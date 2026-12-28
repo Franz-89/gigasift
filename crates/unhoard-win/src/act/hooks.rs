@@ -8,7 +8,9 @@ pub use set::{
     old_disk, refuse, reopen_as, use_the_bin,
 };
 #[cfg(any(test, feature = "test-hooks"))]
-pub(super) use set::{asked, identified, journaled, knows_flags, listed, reached, reopened};
+pub(super) use set::{
+    asked, identified, journaled, knows_flags, listed, may_use_the_bin, reached, reopened,
+};
 
 /// What has just been done, and nothing after it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +72,11 @@ mod unset {
     }
 
     #[inline]
+    pub fn may_use_the_bin() -> bool {
+        true
+    }
+
+    #[inline]
     pub fn journaled(entry: i64) -> i64 {
         entry
     }
@@ -88,7 +95,9 @@ mod unset {
     }
 }
 #[cfg(not(any(test, feature = "test-hooks")))]
-pub(super) use unset::{asked, identified, journaled, knows_flags, listed, reached, reopened};
+pub(super) use unset::{
+    asked, identified, journaled, knows_flags, listed, may_use_the_bin, reached, reopened,
+};
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod set {
@@ -159,6 +168,10 @@ mod set {
     /// even one that expects a refusal and does not get it.
     pub fn use_the_bin() {
         REAL_BIN.set(true);
+    }
+
+    pub fn may_use_the_bin() -> bool {
+        REAL_BIN.get()
     }
 
     /// To this thread every disk is one that cannot delete with flags, as FAT is, until what is
