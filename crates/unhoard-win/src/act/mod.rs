@@ -10,9 +10,14 @@ use unhoard_core::tree::Tree;
 use crate::volume::QuietErrors;
 use crate::walk::{absolute, narrow_id, verbatim};
 
+mod archive;
+mod dupes;
 mod hooks;
 mod item;
 pub mod places;
+
+pub use archive::ArchivePlatform;
+pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

@@ -414,7 +414,9 @@ version = "0.1.0"
 dependencies = [
  "tempfile",
  "unhoard-actions",
+ "unhoard-archive",
  "unhoard-core",
+ "unhoard-dupes",
  "unhoard-win",
  "windows-sys 0.101.0",
 ]

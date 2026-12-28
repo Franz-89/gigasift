@@ -25,16 +25,17 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO,
+    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
 };
 
 use super::WinPlatform;
 use super::hooks::{self, Step};
 use crate::local::{resolve_local, starts_on_server};
 use crate::ntfs::record;
-use crate::relative::{SHARE_ALL, SHARE_FOLDER, child_name, open_at, reopen};
+use crate::relative::{SHARE_ALL, SHARE_FOLDER, child_name, open_at, reopen, reopen_through};
 use crate::volume::QuietErrors;
 use crate::walk::{
     self, BUFFER_WORDS, INVENTED_MIN, Identity, Listing, Read, VolumeFacts, flags, identity_of,
@@ -67,6 +68,13 @@ pub struct Held {
     _around: Vec<File>,
 }
 
+impl Held {
+    /// The handle of the item, which only asks.
+    pub(super) fn item(&self) -> &File {
+        &self.item
+    }
+}
+
 /// How the handle of an item itself is opened, which decides what it can do and what others can
 /// do meanwhile. [`regrip`] changes it on the very same item, whatever its path is by then.
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +100,18 @@ impl Grip {
     const ACTING: Self = Self {
         access: DELETE | FILE_READ_ATTRIBUTES,
         share: SHARE_ALL,
+    };
+
+    /// Reads the content, and hinders nobody: others can write to it, rename and delete it.
+    const READING: Self = Self {
+        access: FILE_GENERIC_READ,
+        share: SHARE_ALL,
+    };
+
+    /// Reads, and is opened only while nothing else has the item open for writing.
+    const PROBING: Self = Self {
+        access: FILE_GENERIC_READ,
+        share: FILE_SHARE_READ | FILE_SHARE_DELETE,
     };
 
     /// Can delete and rename through the handle, and nobody else can, nor open the item for
@@ -256,7 +276,7 @@ fn ask(file: &File) -> io::Result<Told> {
     })
 }
 
-fn basic_info(file: &File) -> io::Result<FILE_BASIC_INFO> {
+pub(super) fn basic_info(file: &File) -> io::Result<FILE_BASIC_INFO> {
     // SAFETY: the information class fills this type, which is made of integers only.
     let info: Option<FILE_BASIC_INFO> = unsafe { query(file, FileBasicInfo) };
     info.ok_or_else(io::Error::last_os_error)
@@ -284,15 +304,29 @@ fn content(attributes: u32, size: u64) -> u64 {
 
 /// Whether some of the content would have to be fetched from elsewhere. The tag of a file kept in
 /// the cloud does not say: it stays once the file has been downloaded.
-fn is_away(attributes: u32) -> bool {
+pub(super) fn is_away(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
 }
 
 /// The same file, folder or link through a handle of its own, wherever it is by now. On a server
 /// opening again can go by the path and find another one, so it is asked who it is.
 fn regrip(file: &File, grip: Grip) -> Result<File, Failure> {
+    regrip_by(reopen, file, grip)
+}
+
+/// Fails with [`Failure::InUse`] while another program has the file open for writing.
+pub(super) fn probe_writer(file: &File) -> Result<(), Failure> {
+    regrip(file, Grip::PROBING).map(drop)
+}
+
+/// [`regrip`], with `open` to say what becomes of a reparse point.
+fn regrip_by(
+    open: fn(&File, u32, u32, u32) -> io::Result<File>,
+    file: &File,
+    grip: Grip,
+) -> Result<File, Failure> {
     let same = Same::of(file).map_err(failure)?;
-    let again = reopen(file, grip.access, grip.share, FILE_OPEN_NO_RECALL).map(hooks::reopened);
+    let again = open(file, grip.access, grip.share, FILE_OPEN_NO_RECALL).map(hooks::reopened);
     let again = again.map_err(failure)?;
     if Same::of(&again).map_err(failure)? != same {
         return Err(refused("something else is in its place by now"));
@@ -390,6 +424,16 @@ fn failure(error: io::Error) -> Failure {
         Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Failure::InUse,
         Some(ERROR_ACCESS_DENIED) => Failure::Denied,
         _ => Failure::Other(error.to_string()),
+    }
+}
+
+/// For what answers in errors of `io`. The kind tells a file that is gone or in use.
+pub(super) fn io_error(failure: Failure) -> io::Error {
+    match failure {
+        Failure::Missing => io::ErrorKind::NotFound.into(),
+        Failure::Denied => io::ErrorKind::PermissionDenied.into(),
+        Failure::InUse => io::Error::new(io::ErrorKind::ResourceBusy, "another program uses it"),
+        Failure::Other(why) => io::Error::other(why),
     }
 }
 
@@ -568,6 +612,43 @@ impl WinPlatform {
         Ok(self.state_of(&told))
     }
 
+    /// A handle that reads the content of a held file and holds nothing else. `filtered` is for
+    /// a file whose content only the filter behind its reparse point can give.
+    pub(super) fn reading(held: &Held, filtered: bool) -> Result<File, Failure> {
+        let _quiet = QuietErrors::new();
+        let open = if filtered { reopen_through } else { reopen };
+        regrip_by(open, &held.item, Grip::READING)
+    }
+
+    /// The names in a held folder, without opening anything in it.
+    pub(super) fn names(&self, held: &Held) -> Result<Vec<Vec<u8>>, Failure> {
+        let _quiet = QuietErrors::new();
+        let folder = self.listable(held)?;
+        let mut names = Vec::new();
+        let mut buffer = vec![0u64; BUFFER_WORDS];
+        _ = list(&folder, &mut buffer, &mut |entry| {
+            names.push(entry.name.as_encoded_bytes().to_vec());
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(names)
+    }
+
+    /// A handle of its own on a held folder, to start a listing at the beginning.
+    fn listable(&self, held: &Held) -> Result<File, Failure> {
+        let state = self.state(held)?;
+        if state.kind != Kind::Directory {
+            return Err(refused("only a folder can be listed"));
+        }
+        if state.cloud {
+            return Err(refused(CLOUD_ONLY));
+        }
+        let listing = Grip {
+            access: FOLDER_ACCESS,
+            share: SHARE_ALL,
+        };
+        regrip(&held.item, listing)
+    }
+
     /// Each entry is opened and asked, so that its state is the same that [`state`](Self::state)
     /// would give, and not what its folder was last told. A listing is out of date for a file
     /// that is open for writing, or was written to by another name, for as long as nobody opens
@@ -585,19 +666,7 @@ impl WinPlatform {
         visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
         let _quiet = QuietErrors::new();
-        let state = self.state(held)?;
-        if state.kind != Kind::Directory {
-            return Err(refused("only a folder can be listed"));
-        }
-        if state.cloud {
-            return Err(refused(CLOUD_ONLY));
-        }
-        // Each listing needs a handle of its own, to start at the beginning.
-        let listing = Grip {
-            access: FOLDER_ACCESS,
-            share: SHARE_ALL,
-        };
-        let mut folder = regrip(&held.item, listing)?;
+        let mut folder = self.listable(held)?;
         let mut place = place_of(&folder).map_err(failure)?;
         let mut number = 0;
         let mut count = 0;
