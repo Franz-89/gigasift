@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
 use std::panic::resume_unwind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -121,6 +121,13 @@ impl Store {
             provisional.rename(name)
         })
     }
+}
+
+/// Makes `folder` if it is missing, closed to other users as that of the saved scans is, and
+/// keeps it and the folders above it in their place until what is returned is dropped. The folder
+/// above it is taken to be the program's too, as `Unhoard` is above `scans`.
+pub(crate) fn hold_private(folder: &Path) -> io::Result<impl Sized + use<>> {
+    private::open_folder(folder, &private::current_user()?, true)
 }
 
 type Loaded = Result<(Tree, SnapshotMeta), FullScanReason>;

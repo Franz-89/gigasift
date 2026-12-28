@@ -1130,7 +1130,7 @@ pub(crate) fn verbatim(absolute: &Path) -> OsString {
 }
 
 /// By hand: `PathBuf::push` would let a name such as `C:` replace the path.
-fn join(directory: &OsStr, name: &OsStr) -> OsString {
+pub(crate) fn join(directory: &OsStr, name: &OsStr) -> OsString {
     let mut path = OsString::with_capacity(directory.len() + 1 + name.len());
     path.push(directory);
     if !directory.as_encoded_bytes().ends_with(b"\\") {
