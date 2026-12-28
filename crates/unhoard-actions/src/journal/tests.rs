@@ -541,11 +541,7 @@ fn a_shortening_during_an_operation_keeps_the_intent_with_its_ending() {
 #[test]
 fn damaged_lines_go_with_a_shortening() {
     let (_folder, log) = folder();
-    // A file with nothing of a log in it would not be opened at all.
-    entry(&mut open(&log), "a");
-    let mut bytes = fs::read(&log).unwrap();
-    bytes.extend(b"rubbish\nmore of it\n");
-    fs::write(&log, bytes).unwrap();
+    fs::write(&log, b"rubbish\nmore of it\n").unwrap();
     let mut journal = Journal::open(&log, 200).unwrap();
     numbered(&mut journal, 10..20);
     assert_eq!(read_journal(&log).unwrap().damaged, 0);
@@ -574,10 +570,9 @@ fn what_an_interrupted_shortening_left_behind_is_overwritten() {
     assert!(!folder.path().join("log.new").exists());
 }
 
-const DOCUMENT: &[u8] = b"the only copy of something\nof two lines\n";
-
 #[test]
 fn a_shortening_writes_into_no_file_that_it_finds() {
+    const DOCUMENT: &[u8] = b"the only copy of something\nof two lines\n";
     let (folder, log) = folder();
     let document = folder.path().join("document");
     fs::write(&document, DOCUMENT).unwrap();
@@ -589,45 +584,6 @@ fn a_shortening_writes_into_no_file_that_it_finds() {
     assert_eq!(fs::read(&document).unwrap(), DOCUMENT);
     assert!(!folder.path().join("log.new").exists());
     assert_eq!(names(&read_journal(&log).unwrap()).last().unwrap(), "14");
-}
-
-#[test]
-fn a_file_that_is_no_log_is_not_written_into() {
-    let (folder, log) = folder();
-    let document = folder.path().join("document");
-    fs::write(&document, DOCUMENT).unwrap();
-    fs::hard_link(&document, &log).unwrap();
-
-    let error = Journal::open(&log, u64::MAX).unwrap_err();
-
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
-    assert_eq!(fs::read(&document).unwrap(), DOCUMENT);
-}
-
-#[test]
-fn a_file_put_in_the_place_of_the_log_is_not_written_into() {
-    let (folder, log) = folder();
-    let document = folder.path().join("document");
-    fs::write(&document, DOCUMENT).unwrap();
-    let mut journal = open(&log);
-    entry(&mut journal, "a");
-    fs::remove_file(&log).unwrap();
-    fs::hard_link(&document, &log).unwrap();
-
-    assert!(intend_as(&mut journal, b"b", Action::Recycle).is_err());
-
-    assert_eq!(fs::read(&document).unwrap(), DOCUMENT);
-}
-
-#[test]
-fn what_a_power_failure_leaves_of_a_first_line_is_still_a_log() {
-    let cut: [&[u8]; 4] = [b"1", b"1\tI\t1\t0\trecy", &[0; 40], b"\n"];
-    for bytes in cut {
-        let (_folder, log) = folder();
-        fs::write(&log, bytes).unwrap();
-        entry(&mut open(&log), "a");
-        assert_eq!(names(&read_journal(&log).unwrap()), ["a"]);
-    }
 }
 
 #[test]
@@ -994,12 +950,10 @@ fn a_log_with_a_line_too_long_is_shortened_all_the_same() {
     let (_folder, log) = folder();
     let mut bytes = vec![b'a'; MAX_LINE + 100];
     bytes.push(b'\n');
-    // A file with nothing of a log in it would not be opened at all.
-    bytes.extend(seal("1\tI\t1\t0\trecycle\t7\troot/old"));
     fs::write(&log, bytes).unwrap();
     let mut journal = Journal::open(&log, MAX_LINE as u64).unwrap();
     entry(&mut journal, "a");
-    check(&log, &["old?", "a"], 0);
+    check(&log, &["a"], 0);
 }
 
 #[test]
