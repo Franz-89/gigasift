@@ -2451,16 +2451,17 @@ fn the_place_is_asked_twice() {
     assert!(again.unwrap().success());
 
     // A folder around it is exchanged for another with the same names in it. Windows goes on
-    // telling the old place, so that only opening it shows that it is another.
+    // telling the old place, so that only opening it shows that it is another. After a while, not
+    // always the same, it may tell none: how often the item is asked says nothing.
     let elsewhere = place("exchanged");
     let times = Cell::new(0);
     let exchange = || {
         if times.replace(times.get() + 1) == 0 {
             let grip = hold(&item, FILE_READ_ATTRIBUTES, ALL).unwrap();
             fs::rename(&outer, &elsewhere).unwrap();
+            assert_eq!(real_place(&grip).unwrap(), item);
             fs::create_dir_all(item.parent().unwrap()).unwrap();
             file(&item, 20);
-            assert_eq!(real_place(&grip).unwrap(), item);
         }
     };
     let meanwhile = Meanwhile {
@@ -2468,7 +2469,8 @@ fn the_place_is_asked_twice() {
         ..NOTHING
     };
     let refused = step_by_step(&item, "UNH002", &meanwhile);
-    assert_eq!((refused, times.get()), (Err(No::Unknown), 3));
+    assert_eq!(refused, Err(No::Unknown));
+    disk.fact(format!("exchanged: asked {} times", times.get()));
     assert_eq!(fs::metadata(&item).unwrap().len(), 20);
     let real = elsewhere.join("mounted").join(&below);
     assert_eq!(fs::metadata(real).unwrap().len(), 10);
