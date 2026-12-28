@@ -16,6 +16,10 @@ fn main() -> std::process::ExitCode {
             eprintln!("Usage: cargo xtask bench <drive> [--rounds N]");
             eprintln!("       cargo xtask try-actions <new folder>");
             eprintln!("       cargo xtask look-at <existing folder>");
+            eprintln!(
+                "For try-actions a folder outside OneDrive is better: a sync program may touch \
+                 the files meanwhile."
+            );
             std::process::ExitCode::from(2)
         }
     }

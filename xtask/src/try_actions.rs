@@ -6,14 +6,14 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::ExitCode;
 
 use unhoard_actions::{
     Action, Choice, Done, Failure, Freeing, Guard, Irrevocable, Item, Kind, NoBin, Place, Plan,
     Request, Size, Skip, Status, Stop,
 };
-use unhoard_archive::{estimate, survey};
+use unhoard_archive::{ErrorKind, estimate, survey};
 use unhoard_core::scan::{Method, Progress, Scanner};
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 use unhoard_dupes::{Group, Options, find};
@@ -22,7 +22,7 @@ use unhoard_win::act::{
     ArchivePlatform, DupeSource, Held, Operated, Receipt, WinPlatform, free, journal_path,
     left_without_copy, operate,
 };
-use unhoard_win::volume::{is_elevated, volume_of};
+use unhoard_win::volume::{is_elevated, is_substituted, volume_of};
 use unhoard_win::walk::{self, WalkScanner};
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -74,6 +74,9 @@ trait Actions {
     -> Emptied;
 
     fn log(&self) -> Option<PathBuf>;
+
+    /// The bytes an archive of `folder` would take, as far as can be told before making it.
+    fn archive_size(&self, folder: &Path) -> Result<u64, unhoard_archive::Error>;
 
     /// Whether the Bin would take what `held` has open.
     fn bin_accepts(&self, platform: &WinPlatform, held: &Held, size: &Size) -> Result<(), NoBin>;
@@ -158,6 +161,10 @@ impl Actions for Windows {
         journal_path()
     }
 
+    fn archive_size(&self, folder: &Path) -> Result<u64, unhoard_archive::Error> {
+        archive_size(folder)
+    }
+
     fn bin_accepts(&self, platform: &WinPlatform, held: &Held, size: &Size) -> Result<(), NoBin> {
         platform.bin_accepts(held, size)
     }
@@ -228,6 +235,11 @@ fn windows_version() -> Option<String> {
         ..
     } = info;
     (status == 0).then(|| format!("{major}.{minor}.{build}"))
+}
+
+fn archive_size(folder: &Path) -> Result<u64, unhoard_archive::Error> {
+    let survey = survey(folder, &ArchivePlatform, &Progress::default())?;
+    Ok(estimate(&survey, &Progress::default())?.archive_bytes)
 }
 
 const PLAIN: &str = "plain.txt";
@@ -385,6 +397,8 @@ fn scanned(folder: &Path, talk: &mut impl Talk) -> Result<Scanned, String> {
 /// What will be done, and what has to stay.
 struct Planned<'t> {
     plan: Plan<'t>,
+    /// The folder to be zipped is not in the plan.
+    without_zip: bool,
     /// Files that must not change, with their content.
     stay: [(&'static str, Vec<u8>); 2],
     plain: Vec<u8>,
@@ -394,6 +408,7 @@ fn planned<'t>(
     trial: &'t Scanned,
     guard: &Guard<'t>,
     talk: &mut impl Talk,
+    actions: &impl Actions,
 ) -> Result<Planned<'t>, String> {
     let tree = &trial.tree;
     let node = |name: &str| {
@@ -413,15 +428,15 @@ fn planned<'t>(
         false => (EQUAL[0], equal[1]),
     };
 
-    let survey = survey(
-        &trial.folder.join(ZIPPED),
-        &ArchivePlatform,
-        &Progress::default(),
-    );
-    let archive = survey
-        .and_then(|survey| estimate(&survey, &Progress::default()))
-        .map_err(|error| format!("{ZIPPED} cannot be archived: {error}"))?
-        .archive_bytes;
+    let archive = match actions.archive_size(&trial.folder.join(ZIPPED)) {
+        Ok(bytes) => Some(bytes),
+        // Unhoard does not zip where a change to a file could not be ruled out.
+        Err(unhoard_archive::Error {
+            kind: ErrorKind::Io { source, .. },
+            ..
+        }) if source.kind() == io::ErrorKind::Unsupported => None,
+        Err(error) => return Err(format!("{ZIPPED} cannot be archived: {error}")),
+    };
     let recycled = [node(PLAIN)?, node(FOLDER)?, other];
     let mut requests: Vec<_> = recycled
         .into_iter()
@@ -430,10 +445,12 @@ fn planned<'t>(
             choice: Choice::Recycle,
         })
         .collect();
-    requests.push(Request {
-        node: node(ZIPPED)?,
-        choice: Choice::Zip { archive },
-    });
+    if let Some(archive) = archive {
+        requests.push(Request {
+            node: node(ZIPPED)?,
+            choice: Choice::Zip { archive },
+        });
+    }
     let plan = Plan::new(guard, &requests);
 
     talk.say("\nThe plan:");
@@ -455,6 +472,12 @@ fn planned<'t>(
         let why = refused(item.reason);
         talk.say(&format!("  {} is refused: {why}", name(tree, item.node)));
     }
+    if archive.is_none() {
+        talk.say(&format!(
+            "  {ZIPPED} is left out: this disk keeps no time of the last change, as FAT and \
+             exFAT, and Unhoard does not zip there."
+        ));
+    }
     talk.say(&format!(
         "What stays: {NEIGHBOUR}, and {kept} as the copy of its duplicate."
     ));
@@ -470,6 +493,7 @@ fn planned<'t>(
     };
     Ok(Planned {
         plan,
+        without_zip: archive.is_none(),
         stay: [(NEIGHBOUR, read(NEIGHBOUR)?), (kept, read(kept)?)],
         plain: read(PLAIN)?,
     })
@@ -537,7 +561,10 @@ fn move_phase<T: Talk, A: Actions>(
                 checks.check(talk, archive.is_some(), &shown);
             }
         }
-        if let Some(archive) = archive {
+        if !matches!(item.action, Action::Zip { .. }) {
+            let shown = format!("{name} has no archive, as it was not to be zipped");
+            checks.check(talk, archive.is_none(), &shown);
+        } else if let Some(archive) = archive {
             let found = content(archive).unwrap_or_default();
             let shown = format!("the archive {} is there and not empty", archive.display());
             checks.check(talk, !found.is_empty(), &shown);
@@ -671,7 +698,7 @@ fn course<T: Talk, A: Actions>(
     let trial = scanned(folder, talk).map_err(nothing)?;
     let guard = Guard::new(&trial.tree, &trial.places)
         .map_err(|_| nothing("A protected place is not in the scan.".to_owned()))?;
-    let planned = planned(&trial, &guard, talk).map_err(nothing)?;
+    let planned = planned(&trial, &guard, talk, actions).map_err(nothing)?;
     let moved = move_phase(&trial, &planned, talk, actions).map_err(nothing)?;
 
     let (restore, restored) = restore_phase(&trial, &planned.plain, &moved.in_bin, talk);
@@ -714,7 +741,10 @@ fn course<T: Talk, A: Actions>(
     if phases.contains(&Phase::Declined) {
         talk.say("Stopped here: not a complete trial.");
     }
-    Ok(phases.iter().all(|&phase| phase == Phase::Done))
+    if planned.without_zip {
+        talk.say(&format!("{ZIPPED} was left out: not a complete trial."));
+    }
+    Ok(!planned.without_zip && phases.iter().all(|&phase| phase == Phase::Done))
 }
 
 /// Changes nothing. Whether the folder was accepted and all that was asked could be.
@@ -746,18 +776,84 @@ fn platform_of(folder: &Path) -> Result<WinPlatform, String> {
     };
     // The volume of the drive or share is asked for first, as that follows no link.
     let first = volume(folder.ancestors().last().unwrap_or(folder))?;
-    match WinPlatform::new(folder, &tree, first.volume_id, Method::Walk) {
-        // The route was accepted, and the folder is on a volume mounted on the way.
-        Err(error)
-            if error
-                .to_string()
-                .ends_with("is not the volume that was scanned") =>
-        {
-            let own = volume(folder)?;
-            WinPlatform::new(folder, &tree, own.volume_id, Method::Walk).map_err(not_accepted)
-        }
-        made => made.map_err(not_accepted),
+    on_its_volume(
+        folder,
+        first.volume_id,
+        || volume_of(folder).ok().map(|volume| volume.volume_id),
+        |id| WinPlatform::new(folder, &tree, id, Method::Walk),
+    )
+    .map_err(not_accepted)
+}
+
+/// What `make` makes for the folder with the id of its volume: that of its drive or share,
+/// `first`, or else `own`, for a volume mounted on the way.
+fn on_its_volume<P>(
+    folder: &Path,
+    first: u64,
+    own: impl FnOnce() -> Option<u64>,
+    make: impl Fn(u64) -> io::Result<P>,
+) -> io::Result<P> {
+    let made = make(first);
+    // Asking for the volume of a folder follows the links on the way to it.
+    let drive = folder.ancestors().last().and_then(Path::to_str);
+    if made.is_ok() || drive.is_some_and(is_substituted) || leads_to_server(folder) {
+        return made;
     }
+    match own() {
+        Some(own) if own != first => make(own),
+        _ => made,
+    }
+}
+
+/// Whether a link on the way to `folder` leads to a server, or to what cannot be told to be
+/// on this computer. Each link is read, not followed.
+fn leads_to_server(folder: &Path) -> bool {
+    let mut path = folder.to_owned();
+    // As many links in a row as Windows itself follows, and more.
+    for _ in 0..64 {
+        let Some(link) = first_link(&path) else {
+            return false;
+        };
+        let (Ok(target), Some(parent), Ok(rest)) = (
+            fs::read_link(&link),
+            link.parent(),
+            path.strip_prefix(&link),
+        ) else {
+            return true;
+        };
+        let target = parent.join(target);
+        let on_a_drive = matches!(
+            target.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        );
+        if !on_a_drive {
+            return true;
+        }
+        path = target.join(rest);
+    }
+    true
+}
+
+/// The first link from the top of `path`. A mounted volume is none: it leads to a volume of
+/// this computer.
+fn first_link(path: &Path) -> Option<PathBuf> {
+    let mut above: Vec<&Path> = path.ancestors().collect();
+    above.reverse();
+    for folder in above {
+        // Nothing below what cannot be looked at is looked at.
+        let found = fs::symlink_metadata(folder).ok()?;
+        let mounted = || {
+            fs::read_link(folder).is_ok_and(|target| {
+                let target = target.to_string_lossy().into_owned();
+                target.starts_with(r"\\?\Volume{")
+            })
+        };
+        if found.file_type().is_symlink() && !mounted() {
+            return Some(folder.to_owned());
+        }
+    }
+    None
 }
 
 fn accepted<T: Talk, A: Actions>(

@@ -535,7 +535,7 @@ mod tests {
 
     fn junction(link: &Path, target: &Path) {
         let made = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
+            .args(["/d", "/C", "mklink", "/J"])
             .args([link, target])
             .output()
             .unwrap();

@@ -1,11 +1,18 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::rc::Rc;
 
 use tempfile::TempDir;
 use unhoard_actions::{Action, Failure, NoBin, Skip, Status};
 use unhoard_win::act::Held;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 
 use super::*;
 
@@ -82,6 +89,8 @@ struct Stand {
     asked: RefCell<Vec<u64>>,
     odd: Odd,
     archives: Vec<PathBuf>,
+    /// The disk keeps no time of the last change, as FAT and exFAT.
+    no_change_time: bool,
 }
 
 /// What the stand-in does wrong.
@@ -91,6 +100,8 @@ enum Odd {
     Nothing,
     NoArchive,
     EmptyArchive,
+    /// An archive for an item that was not to be zipped.
+    ArchiveTooMany,
     ResultMissing,
     FreeingMissing,
     ArchiveLostInFree,
@@ -112,6 +123,7 @@ impl Stand {
             asked: RefCell::default(),
             odd: Odd::Nothing,
             archives: Vec::new(),
+            no_change_time: false,
         }
     }
 
@@ -174,6 +186,11 @@ impl Actions for Stand {
             });
             archives.push(archive.filter(|_| self.odd != Odd::NoArchive));
         }
+        if self.odd == Odd::ArchiveTooMany {
+            let other = self.bin.path().join("other.zip");
+            fs::write(&other, b"archive").unwrap();
+            archives[0] = Some(other);
+        }
         if self.odd == Odd::ResultMissing {
             results.pop();
         }
@@ -230,6 +247,17 @@ impl Actions for Stand {
 
     fn log(&self) -> Option<PathBuf> {
         Some(self.bin.path().join("operations.log"))
+    }
+
+    fn archive_size(&self, folder: &Path) -> Result<u64, unhoard_archive::Error> {
+        match self.no_change_time {
+            true => Err(unhoard_archive::ErrorKind::Io {
+                path: folder.to_owned(),
+                source: io::ErrorKind::Unsupported.into(),
+            }
+            .into()),
+            false => archive_size(folder),
+        }
     }
 
     fn bin_accepts(&self, _: &WinPlatform, _: &Held, size: &Size) -> Result<(), NoBin> {
@@ -350,7 +378,7 @@ fn a_path_that_cannot_be_made_is_refused_before_anything_is_made() {
 /// A junction, which needs no rights. Removing the temporary folder does not follow it.
 fn junction(link: &Path, target: &Path) {
     let made = std::process::Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
+        .args(["/d", "/c", "mklink", "/J"])
         .args([link, target])
         .output()
         .unwrap();
@@ -416,6 +444,141 @@ fn what_the_scan_saw_is_held_to_what_was_made() {
     fs::write(folder.join("a"), "your").unwrap();
     let back = || fs::rename(&aside, folder.join("a")).unwrap();
     assert!(seen_by_a_scan(&made, &folder, back).is_err());
+}
+
+#[test]
+fn an_identity_that_cannot_be_had_ends_the_trial() {
+    let (_temp, folder) = place();
+    let mut blind = Made::identified_by(|_| None);
+    assert!(blind.folder(&folder).is_err());
+    assert!(blind.file(&folder.join("a"), b"a").is_err());
+
+    // Had at the creation, and not at the check: nothing is taken for the same.
+    fs::remove_dir_all(&folder).unwrap();
+    let mut made = Made::default();
+    made.folder(&folder).unwrap();
+    made.file(&folder.join("a"), b"a").unwrap();
+    made.on_disk(&folder).unwrap();
+    made.identify_by(|_| None);
+    assert!(made.on_disk(&folder).is_err());
+}
+
+#[test]
+fn a_disk_without_the_time_of_the_last_change_leaves_the_zip_out() {
+    let (_temp, folder) = place();
+    let mut stand = Stand::new();
+    stand.no_change_time = true;
+    let script = Script::default()
+        .answer("yes")
+        .then(stand.restore(&folder, "plain.txt"))
+        .answer("yes");
+
+    let (fine, said) = tried(&folder, script, &mut stand);
+
+    assert!(!fine);
+    assert_eq!(stand.operated.get(), 1, "{said}");
+    assert_eq!(stand.freed.get(), 1, "{said}");
+    assert!(folder.join("to-zip").join("text-1.txt").exists());
+    for expected in [
+        "to-zip is left out: this disk keeps no time of the last change",
+        "not a complete trial",
+    ] {
+        assert!(said.contains(expected), "{expected}: {said}");
+    }
+    assert!(!said.contains("The trial failed"), "{said}");
+}
+
+/// What a sync program keeps in the cloud is a reparse point too, and leads nowhere else.
+#[test]
+fn a_reparse_point_that_leads_nowhere_else_may_be_above_the_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let synced = temp.path().join("synced");
+    fs::create_dir(&synced).unwrap();
+    // A tag of no one, for a folder that may have content, which stands for no other name.
+    set_reparse(&synced, 0x1000_0055);
+
+    let given = synced.join("new");
+    let folder = new_folder(&args([&given]), temp.path());
+
+    let made = folder.and_then(|folder| {
+        let mut made = Made::default();
+        made.folder(&folder).map_err(|error| error.to_string())?;
+        made.file(&folder.join("a"), b"a")
+            .map_err(|error| error.to_string())?;
+        made.on_disk(&folder)
+    });
+    assert_eq!(made, Ok(()));
+}
+
+fn set_reparse(path: &Path, tag: u32) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .unwrap();
+    // The tag, the length of the data, the name of its owner and the data.
+    let mut data = Vec::new();
+    data.extend(tag.to_le_bytes());
+    data.extend(4u16.to_le_bytes());
+    data.extend(0u16.to_le_bytes());
+    data.extend([7u8; 16]);
+    data.extend([0u8; 4]);
+    let mut written = 0;
+    // SAFETY: the handle is open for writing and `data` is readable for its length.
+    let set = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            data.as_ptr().cast(),
+            data.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(set, 0, "{}", io::Error::last_os_error());
+}
+
+#[test]
+fn the_volume_of_a_folder_is_not_told_by_the_words_of_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let make = |id: u64| match id {
+        2 => Ok(id),
+        _ => Err(io::Error::other("said otherwise")),
+    };
+
+    let made = on_its_volume(temp.path(), 1, || Some(2), make);
+
+    assert!(matches!(made, Ok(2)));
+}
+
+/// The volume of what a link to a server leads to is not asked for.
+#[test]
+fn a_link_to_a_server_on_the_way_is_told_without_following_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let local = temp.path().join("local");
+    junction(&local, &plain);
+    assert!(!leads_to_server(&plain));
+    assert!(!leads_to_server(&local));
+
+    let link = plain.join("link");
+    if std::os::windows::fs::symlink_dir(r"\\localhost\no-such-share", &link).is_err() {
+        eprintln!("skipped: no right to make a symbolic link");
+        return;
+    }
+    for given in [link.clone(), link.join("below"), local.join("link")] {
+        assert!(leads_to_server(&given), "{}", given.display());
+    }
+    let made = on_its_volume(
+        &link,
+        1,
+        || panic!("the volume was asked for"),
+        |_| Err::<(), _>(io::Error::other("leads to a server")),
+    );
+    assert!(made.is_err());
 }
 
 /// What another program does to the folder of the trial.
@@ -652,6 +815,10 @@ fn what_an_operation_or_a_freeing_leaves_out_or_gets_wrong_fails_the_trial() {
         (Odd::NoArchive, "CHECK FAILED: to-zip has an archive"),
         (Odd::EmptyArchive, "CHECK FAILED: the archive"),
         (Odd::ArchiveLostInFree, "CHECK FAILED: the archive"),
+        (
+            Odd::ArchiveTooMany,
+            "CHECK FAILED: plain.txt has no archive",
+        ),
         (Odd::ResultMissing, "CHECK FAILED: one result for each item"),
         (
             Odd::FreeingMissing,

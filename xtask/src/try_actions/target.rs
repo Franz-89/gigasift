@@ -4,11 +4,10 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix, absolute};
 
 use unhoard_win::volume::is_substituted;
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
+use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE};
 
 /// The only argument.
@@ -64,9 +63,10 @@ pub(super) fn new_folder(args: &[OsString], cwd: &Path) -> Result<PathBuf, Strin
     above.reverse();
     for folder in above {
         let found = fs::symlink_metadata(folder).map_err(|_| no_parent())?;
-        if found.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // What leads elsewhere, and not what a sync program keeps in the cloud.
+        if found.file_type().is_symlink() {
             let folder = folder.display();
-            return Err(format!("{folder} is a link or another reparse point"));
+            return Err(format!("{folder} is a link"));
         }
         if !found.is_dir() {
             return Err(no_parent());
