@@ -136,11 +136,11 @@ pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesErr
 - Ciò che non corrisponde a quel documento (versione della scheda, accessi della cartella, tipo di volume, utente diverso da quello della sessione) è `NoBin::Unknown`.
 - `Receipt` contiene volume, identificativo e nome nel Cestino. `open_recycled` accetta solo la voce della ricevuta e consegna a `delete` anche la scheda `$I`. Qui si aggiunge `impl Platform`.
 
-- [ ] **Passo 1:** test su disco virtuale, ciascuno verificando che nessun file sia sparito: file, cartella, collegamento e giunzione (la destinazione resta); Cestino disattivato, anche dopo `bin_accepts`; elemento oltre la capienza; Cestino quasi pieno con voci vecchie ancora presenti dopo; percorso troppo lungo; elemento scambiato subito prima dello spostamento; file in uso; ripristino da Windows riuscito.
-- [ ] **Passo 2:** test su disco virtuale dell'eliminazione dal Cestino: `free_now` toglie solo ciò che ha spostato, non le voci precedenti né un elemento ripristinato; voci `$R` e `$I` sparite insieme.
-- [ ] **Passo 3:** test in memoria di capienza, margine, criteri e account diverso.
-- [ ] **Passo 4:** implementazione.
-- [ ] **Passo 5:** due revisioni (Codex e Gemini), dischi virtuali verdi, merge.
+- [x] **Passo 1:** test su disco virtuale, ciascuno verificando che nessun file sia sparito: file, cartella, collegamento e giunzione (la destinazione resta); Cestino disattivato, anche dopo `bin_accepts`; elemento oltre la capienza; Cestino quasi pieno con voci vecchie ancora presenti dopo; percorso troppo lungo; elemento scambiato subito prima dello spostamento; file in uso; ripristino da Windows riuscito.
+- [x] **Passo 2:** test su disco virtuale dell'eliminazione dal Cestino: `free_now` toglie solo ciò che ha spostato, non le voci precedenti né un elemento ripristinato; voci `$R` e `$I` sparite insieme.
+- [x] **Passo 3:** test in memoria di capienza, margine, criteri e account diverso.
+- [x] **Passo 4:** implementazione.
+- [x] **Passo 5:** due revisioni (Codex e Gemini), dischi virtuali verdi, merge.
 
 ### Task 2.2: eliminazione definitiva
 
