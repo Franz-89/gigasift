@@ -19,17 +19,15 @@ mod delete;
 mod dupes;
 mod hooks;
 mod item;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing public runs it until the Bin is there")
-)]
 mod operate;
 pub mod places;
 
 pub use archive::ArchivePlatform;
 pub use bin::Receipt;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
-pub use operate::{Altered, Operated, Released, Unkept, Withheld, journal_path, left_without_copy};
+pub use operate::{
+    Altered, Operated, Released, Unkept, Withheld, free, journal_path, left_without_copy, operate,
+};
 
 use bin::Cards;
 #[cfg(feature = "test-hooks")]

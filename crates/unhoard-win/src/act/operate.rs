@@ -18,7 +18,9 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use unhoard_actions::{Action, Failure, Item, Ledger, Outcome, Plan, Platform, Prepared, run};
+use unhoard_actions::{
+    Action, Failure, Irrevocable, Item, Ledger, Outcome, Plan, Platform, Prepared, Status, run,
+};
 use unhoard_archive::{ErrorKind, Facts, Options, check_unchanged, create, estimate, survey};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
@@ -31,6 +33,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::item::{Grip, Held, Same, regrip};
+use super::{ArchivePlatform, DupeSource, Receipt, WinPlatform};
 use crate::relative::{SHARE_ALL, reopen};
 use crate::store::Store;
 use crate::volume::QuietErrors;
@@ -41,14 +44,7 @@ mod tests;
 
 mod kept;
 
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "nothing public runs it until the Bin is there"
-    )
-)]
-pub(crate) use kept::free_with;
+use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
 use kept::{
     Hold, Kept, Seen, Sight, Standing, Stood, hold_file, open_journal, plain, shown, sight_of,
@@ -103,6 +99,9 @@ pub fn left_without_copy(plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
 const JOURNAL_LIMIT: u64 = 8 << 20;
 /// The only name the log has, in whatever folder.
 const LOG_NAME: &str = "operations.log";
+/// The folder of the log in that of the program's data: one of its own, so that the folder above
+/// the data may be a link or the root of a volume, as for the saved scans.
+const LOG_FOLDER: &str = "journal";
 /// How long a cancellation may take to reach a check that is going on.
 const NOTICE: Duration = Duration::from_millis(20);
 
@@ -185,11 +184,120 @@ fn told(why: &Mismatch) -> String {
     }
 }
 
-/// `%LOCALAPPDATA%\Unhoard\operations.log`, in the folder of the saved scans; `None` if Windows
-/// does not say where that is.
+/// `%LOCALAPPDATA%\Unhoard\journal\operations.log`, beside the saved scans, where [`operate`]
+/// and [`free`] write; `None` if Windows does not say where that is. Read it with
+/// [`read_journal`](unhoard_actions::read_journal).
 pub fn journal_path() -> Option<PathBuf> {
+    Some(log_folder()?.join(LOG_NAME))
+}
+
+fn log_folder() -> Option<PathBuf> {
     let scans = Store::for_user()?.dir;
-    Some(scans.parent()?.join(LOG_NAME))
+    Some(log_folder_in(scans.parent()?))
+}
+
+/// The folder of the log in `data`, the folder of the program's data.
+fn log_folder_in(data: &Path) -> PathBuf {
+    data.join(LOG_FOLDER)
+}
+
+/// Carries out a reviewed plan on the disk it was made for. Each item is checked against the
+/// scan right before it is moved to the Bin; the folder of a zip is archived beside it first. Of
+/// the chosen items that are in one of `kept_copies`, the groups of duplicates, each is moved
+/// only if a copy that stays is still the same. What fails a check stays where it is.
+///
+/// `platform` must have been made for the tree of the plan. What happened is in
+/// [`Operated::outcome`]: the reason of [`Skip::Refused`](unhoard_actions::Skip::Refused) is a
+/// [`Withheld`]. The tree is brought up to date with
+/// [`Tree::apply`](unhoard_core::tree::Tree::apply) and by reading again what
+/// [`Outcome::rescan`] names.
+///
+/// Fails, with nothing done, if the log cannot be written or lies in what the plan moves. The log
+/// is locked while it runs: another operation of the user, in this process or another, fails with
+/// [`io::ErrorKind::WouldBlock`].
+///
+/// ```no_run
+/// use std::path::Path;
+///
+/// use unhoard_actions::{Choice, Guard, Irrevocable, Plan, Request, Status};
+/// use unhoard_core::scan::{Progress, Scanner};
+/// use unhoard_win::act::places::protected_places;
+/// use unhoard_win::act::{WinPlatform, free, left_without_copy, operate};
+/// use unhoard_win::walk::WalkScanner;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let root = Path::new(r"C:\Users\me\Downloads");
+/// let progress = Progress::default();
+/// let scan = WalkScanner { root: root.to_path_buf(), threads: 4 }.scan(&progress)?;
+/// let mut tree = scan.tree;
+/// let platform = WinPlatform::new(root, &tree, scan.meta.volume_id, scan.method)?;
+///
+/// let protected = protected_places(&tree, root)?;
+/// let guard = Guard::new(&tree, &protected.places)?;
+/// // What the user chose, and the groups of duplicates it was chosen in, if any.
+/// let requests: Vec<_> = tree
+///     .children(tree.root())
+///     .map(|node| Request { node, choice: Choice::Recycle })
+///     .collect();
+/// let plan = Plan::new(&guard, &requests);
+/// let groups = Vec::new();
+/// // Shown with the plan, before anything is done.
+/// let _lost = left_without_copy(&plan, &groups);
+///
+/// let operated = operate(&platform, &plan, &groups, &progress)?;
+/// drop((plan, guard));
+/// for done in &operated.outcome().results {
+///     println!("{:?}", done.status);
+/// }
+/// tree.apply(&operated.outcome().changes);
+///
+/// // Only after the user confirmed that there is no way back.
+/// let released = free(&platform, operated, Irrevocable::confirmed_by_user(), &progress);
+/// let deleted = released
+///     .results
+///     .iter()
+///     .filter(|done| matches!(done.status, Status::Deleted));
+/// println!("{} deleted, {} bytes freed", deleted.count(), released.freed);
+/// # Ok(())
+/// # }
+/// ```
+pub fn operate(
+    platform: &WinPlatform,
+    plan: &Plan<'_>,
+    kept_copies: &[Group],
+    progress: &Progress,
+) -> io::Result<Operated<Receipt>> {
+    let folder = log_folder().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Windows does not say where the data of the program go",
+        )
+    })?;
+    let source = DupeSource::new(platform, plan.tree());
+    let parts = Parts {
+        platform,
+        source: &source,
+        archive: &ArchivePlatform,
+    };
+    operate_with(plan, &parts, kept_copies, &folder, progress)
+}
+
+/// Deletes for good what `operated` has just put in the Bin, and nothing else there, only while
+/// the archive or the copy that stands for each item is as it was. What is refused stays in the
+/// Bin, with the reason: an [`Unkept`] for what stands for it, and
+/// [`Skip::NoReceipt`](unhoard_actions::Skip::NoReceipt) on a disk where an item cannot be found
+/// there again, which the user empties by hand.
+///
+/// If the log cannot be written nothing is deleted, which [`Released::stopped`] tells.
+pub fn free(
+    platform: &WinPlatform,
+    operated: Operated<Receipt>,
+    consent: Irrevocable,
+    progress: &Progress,
+) -> Released<Receipt> {
+    // Without a folder no log opens, which is then what is told.
+    let folder = log_folder().unwrap_or_default();
+    free_with(operated, consent, platform, &folder, progress)
 }
 
 /// What a plan is carried out with.
@@ -236,6 +344,9 @@ where
     let mut left: HashMap<NodeId, Left> = HashMap::new();
     // What was refused for not being as scanned.
     let mut unsure: Vec<Vec<Vec<u8>>> = Vec::new();
+    // Names that were taken, by something the scan saw: a difference only if the plan has moved
+    // that.
+    let mut taken_by: Vec<(NodeId, Vec<Vec<u8>>)> = Vec::new();
     // What stands for the item being moved, until the next one or the end.
     let mut holding: Option<Hold<P::Held>> = None;
     let mut before = |item: &Item| {
@@ -259,7 +370,13 @@ where
                             // The name was free when the folder was scanned.
                             ErrorKind::Exists(there) => {
                                 let there = beside(&names, there);
-                                (!scanned(tree, item.node, &there)).then_some(there)
+                                match scanned(tree, item.node, &there) {
+                                    Some(node) => {
+                                        taken_by.push((node, there));
+                                        None
+                                    }
+                                    None => Some(there),
+                                }
                             }
                             ErrorKind::Changed(_)
                             | ErrorKind::Refused(_)
@@ -356,6 +473,17 @@ where
     };
     let mut outcome = run(plan, parts.platform, &mut before, ledger, progress);
     drop(holding);
+    let moved: HashSet<NodeId> = plan
+        .items()
+        .iter()
+        .zip(&outcome.results)
+        .filter(|(_, done)| matches!(done.status, Status::InBin))
+        .map(|(item, _)| item.node)
+        .collect();
+    let taken_again = taken_by
+        .into_iter()
+        .filter(|(node, _)| moved.contains(node));
+    unsure.extend(taken_again.map(|(_, names)| names));
     outcome.rescan.append(&mut unsure);
     tell_of(&mut outcome, plan, &left);
     Operated { outcome, kept }
@@ -785,13 +913,12 @@ fn beside(names: &[Vec<u8>], file: &Path) -> Vec<Vec<u8>> {
     path
 }
 
-/// Whether the scan had something beside `node` with the last of `names`.
-fn scanned(tree: &Tree, node: NodeId, names: &[Vec<u8>]) -> bool {
+/// What the scan had beside `node` with the last of `names`.
+fn scanned(tree: &Tree, node: NodeId, names: &[Vec<u8>]) -> Option<NodeId> {
     let siblings = tree.parent(node).into_iter();
     let mut siblings = siblings.flat_map(|folder| tree.children(folder));
-    names
-        .last()
-        .is_some_and(|name| siblings.any(|sibling| tree.name(sibling) == name))
+    let name = names.last()?;
+    siblings.find(|&sibling| tree.name(sibling) == name)
 }
 
 fn message(panic: &(dyn Any + Send)) -> String {

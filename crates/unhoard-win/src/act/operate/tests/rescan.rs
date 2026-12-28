@@ -148,3 +148,27 @@ fn a_difference_found_is_not_forgotten_when_the_operation_is_cancelled() {
 
     assert_eq!(left, ["p/dir"]);
 }
+
+#[test]
+fn an_archive_made_again_after_the_plan_moved_it_is_to_be_read() {
+    let mut disk = Disk::new(&[("p/dir/a", "aaaa"), ("p/dir.zip", "from before")]);
+    let plan = disk.plan(&["p/dir.zip"], &["p/dir"]);
+    let there = disk.at("p/dir.zip");
+    let archive = Archives {
+        // Asked while the folder is surveyed, after the move of the old archive.
+        facts: Box::new(|_| match there.exists() {
+            true => Ok(()),
+            false => fs::write(&there, "of somebody else"),
+        }),
+        ..Archives::default()
+    };
+    let stand = disk.stand(&[], &[]);
+
+    let outcome = disk.operate_on(&plan, &stand, &archive, &[], &Progress::default());
+    drop(plan);
+    drop(stand);
+
+    assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
+    assert_eq!(fs::read_to_string(&there).unwrap(), "of somebody else");
+    assert_agrees(&mut disk, &outcome, &["p/dir.zip"]);
+}

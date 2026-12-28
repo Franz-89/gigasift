@@ -11,6 +11,8 @@ mod ci_disk;
 #[allow(dead_code, reason = "other tests use the rest")]
 #[path = "support/junction.rs"]
 mod junction;
+#[path = "bin/operate.rs"]
+mod operate;
 #[path = "bin/ours.rs"]
 mod ours;
 #[path = "support/setup.rs"]

@@ -124,7 +124,8 @@ fn the_journal_of_the_user_is_beside_the_saved_scans() {
 
     let journal = journal_path().unwrap();
 
-    assert_eq!(journal.parent(), scans.parent());
+    let data = scans.parent().unwrap();
+    assert_eq!(journal.parent(), Some(data.join("journal").as_path()));
     assert_eq!(journal.file_name().unwrap(), "operations.log");
 }
 
@@ -236,4 +237,29 @@ fn the_log_is_that_of_the_folder_that_was_held() {
     assert_eq!(fs::read_to_string(&own).unwrap(), "a file of the user\n");
     let written = temp.join("real1/data/Unhoard/operations.log");
     assert!(!fs::read(written).unwrap().is_empty());
+}
+
+#[test]
+fn the_log_can_be_under_a_local_that_is_a_junction() {
+    let disk = folder();
+    let temp = disk.temp.path();
+    // As a profile whose data were moved to another disk has it.
+    let (real, local) = (temp.join("real"), temp.join("Local"));
+    fs::create_dir(&real).unwrap();
+    fs::create_dir(&local).unwrap();
+    turn_into_junction(&local, &real);
+    let plan = disk.plan(&["p/dir"], &[]);
+    let stand = disk.stand(&[], &[]);
+    let source = DupeSource::new(&disk.win, &disk.tree);
+    let parts = Parts {
+        platform: &stand,
+        source: &source,
+        archive: &ArchivePlatform,
+    };
+
+    let log = log_folder_in(&local.join("Unhoard"));
+    let done = operate_with(&plan, &parts, &[], &log, &Progress::default()).unwrap();
+
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+    assert!(real.join(r"Unhoard\journal\operations.log").is_file());
 }
