@@ -2995,6 +2995,27 @@ fn a_card_is_taken_back() {
     assert_eq!(refused, Err(No::Failed(ERROR_ALREADY_EXISTS)));
     assert!(there(&item) && !there(&info) && !carded.get());
 
+    // Whoever may only write the attributes of a card makes it one that stays, for the plain way.
+    let folder = hold(&user, BIN_ACCESS, NO_DELETE).unwrap();
+    let mut card = new_card(&folder, "$IUNH005.txt").unwrap();
+    let [info, _] = names("UNH005");
+    attributes(&info, "+R");
+    let plain = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let refused = set_info(&card, FileDispositionInfo, &plain).unwrap_err();
+    assert_eq!(code(&refused), ERROR_ACCESS_DENIED);
+    // Nothing is asked for, only whether it is known.
+    let nothing = FILE_DISPOSITION_INFO_EX { Flags: 0 };
+    let known = set_info(&card, FileDispositionInfoEx, &nothing);
+    let known = known.map_err(|error| code(&error));
+    let expected = match &*disk.file_system {
+        "exFAT" => Err(ERROR_INVALID_PARAMETER),
+        _ => Ok(()),
+    };
+    assert_eq!(known, expected);
+    take_back(&mut card).unwrap();
+    drop((card, folder));
+    assert!(!there(&info));
+
     // One comes after the card, which somebody makes read-only or keeps mapped as well.
     for (name, is_mapped) in [("UNH002", false), ("UNH003", true)] {
         let [info, content] = names(name);
