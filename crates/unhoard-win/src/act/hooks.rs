@@ -46,8 +46,8 @@ pub enum Step {
     CardMade,
     /// The card of an item is in the Bin, and the item is not yet.
     CardWritten,
-    /// Windows moved no item, and not because of a name that is taken, and the item is about to be
-    /// asked where it is.
+    /// A move to the Bin was answered with an error, not that the name is taken, and the item is
+    /// about to be asked where it is.
     MoveRefused,
     /// What stands for an original was asked what it is, and is not held yet.
     KindAsked,

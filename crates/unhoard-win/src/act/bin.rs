@@ -155,6 +155,10 @@ impl WinPlatform {
             ..
         } = held;
         for_itself().map_err(RecycleError::NoBin)?;
+        // All the rest is asked after the wait for another item, which can have taken long. The item
+        // is not held against others meanwhile.
+        hooks::reached(Step::TurnAwaited);
+        let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
         let missing = || match is_deleted(&item) {
             true => Err(RecycleError::Failed(Failure::Missing)),
             false => Ok(()),
@@ -176,9 +180,6 @@ impl WinPlatform {
         if !hooks::may_use_the_bin() {
             return Err(RecycleError::NoBin(NoBin::Unknown));
         }
-        // Too late, on purpose.
-        hooks::reached(Step::TurnAwaited);
-        let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
         let folders = bin.complete(found, &self.shell);
         let folders = folders.map_err(RecycleError::NoBin)?;
         // Windows can have taken long to make them.
@@ -198,12 +199,10 @@ impl WinPlatform {
         let real = bin.place.path.clone();
         let name = real.rsplit(|&unit| unit == u16::from(b'\\')).next();
         let name = OsString::from_wide(name.unwrap_or_default());
-        // The path before the rename in the test, on purpose.
-        let old = String::from_utf16_lossy(&real).replace("\u{fffd}o", "outer");
         let card = Card {
             size,
             deleted: now(),
-            place: old.encode_utf16().collect(),
+            place: real,
         };
         let card = card.to_bytes();
         let card = card.ok_or(RecycleError::NoBin(NoBin::PathTooLong))?;
@@ -334,9 +333,9 @@ impl WinPlatform {
 }
 
 /// Held from the first look at the volume to the move, whichever platform of this process it is: two
-/// items that both fit can be too much together, and while Windows makes a Bin nobody else asks it
-/// for one or goes by what was there before. Other processes of this program are kept away by the
-/// lock of the journal, which every operation holds.
+/// items that both fit can be too much together, and while one waits for Windows to make a Bin
+/// nobody else asks for one or goes by what was there before. Other processes of this program are
+/// kept away by the lock of the journal, which every operation holds.
 static MOVING: Mutex<()> = Mutex::new(());
 
 /// Refuses a thread that acts for another user than that of the process.
@@ -436,7 +435,8 @@ fn complete(
 }
 
 /// Asks the Shell, which may never answer: on exFAT it was seen waiting when a file was in the place
-/// of the Bin. To be asked only by whoever holds [`MOVING`].
+/// of the Bin. To be asked only by whoever holds [`MOVING`], so that one at a time waits for an
+/// answer. A question that never got one may still be with Windows when another platform asks.
 #[derive(Default)]
 pub(super) struct Shell {
     /// It left a question without an answer, and is not asked again.

@@ -99,13 +99,18 @@ pub(super) fn enter(
             return Ok(Entered { names, card: file });
         };
 
-        // The disk did nothing then, whatever the item says of its place.
-        let refused_name = why.kind() == io::ErrorKind::AlreadyExists;
+        // The disk did nothing then, and the card tells of the content of somebody else: it goes
+        // before anything is asked, which could take long.
+        if why.kind() == io::ErrorKind::AlreadyExists {
+            take_back(file, folder, &names.card, card.len())?;
+            last = failure(why);
+            continue;
+        }
         // A driver on the way can report an error for what the disk has done, and without its card
         // the item would be lost in the Bin.
         hooks::reached(Step::MoveRefused);
         let now = place_of(item).ok();
-        if !refused_name && now.as_ref() != Some(&before) {
+        if now.as_ref() != Some(&before) {
             let there = place_of(folder).ok().map(|mut place| {
                 descend(&mut place, &names.content);
                 place
@@ -120,7 +125,7 @@ pub(super) fn enter(
         }
 
         let why = move_failure(item, why);
-        let taken = refused_name || !is_free(folder, &names.content);
+        let taken = !is_free(folder, &names.content);
         take_back(file, folder, &names.card, card.len())?;
         if !taken {
             return Err(why);
