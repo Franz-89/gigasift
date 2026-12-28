@@ -496,7 +496,7 @@ where
         true => folder,
         false => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "what is in the Bin was put there from another scan, disk or folder",
+            "what is in the Bin was put there from another disk or folder",
         )),
     };
     let opened = folder.and_then(|folder| open_journal(&folder, |_| Ok(())));

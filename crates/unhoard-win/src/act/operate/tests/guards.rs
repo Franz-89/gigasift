@@ -179,18 +179,20 @@ fn the_same_tree_brought_up_to_date_is_still_acted_on() {
 }
 
 #[test]
-fn what_an_earlier_scan_put_in_the_bin_is_freed_only_by_its_platform() {
-    let (disk, _) = two();
+fn what_was_put_in_the_bin_is_freed_after_the_folder_is_scanned_again() {
+    let (disk, other) = two();
     let operated = disk.operated(&disk.plan(&["p/dir"], &[]), &[]);
     let (_tree, win) = disk.scanned_again();
+
+    let refused = disk.free_on(operated, &other.stand(&[], &[]));
+    assert!(matches!(refused.stopped, Some(Stop::Ledger { .. })));
+    assert_eq!(in_the_bin(&disk), 1);
+
     let mut stand = disk.stand(&[], &[]);
     stand.win = &win;
+    let released = disk.free_on(refused.left, &stand);
 
-    let released = disk.free_on(operated, &stand);
-
-    let Some(Stop::Ledger { error, .. }) = &released.stopped else {
-        panic!("{:?}", released.stopped);
-    };
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
-    assert_eq!(in_the_bin(&disk), 1);
+    assert!(released.stopped.is_none(), "{:?}", released.stopped);
+    assert!(matches!(released.results[0].status, Status::Deleted));
+    assert_eq!(in_the_bin(&disk), 0);
 }

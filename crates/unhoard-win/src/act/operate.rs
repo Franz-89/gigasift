@@ -232,11 +232,10 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// [`Tree::apply`](unhoard_core::tree::Tree::apply) and by reading again what
 /// [`Outcome::rescan`] names.
 ///
-/// Fails, with nothing done, if `platform` was made for another tree, also one of the same folder, if an item is now
-/// protected or the protected places cannot be read, or if the log cannot be written or lies in
-/// what the plan moves. The log
-/// is locked while it runs: another operation of the user, in this process or another, fails with
-/// [`io::ErrorKind::WouldBlock`].
+/// Fails, with nothing done, if `platform` was made for another tree, also one of the same
+/// folder, if an item is now protected or the protected places cannot be read, or if the log
+/// cannot be written or lies in what the plan moves. The log is locked while it runs: another
+/// operation of the user, in this process or another, fails with [`io::ErrorKind::WouldBlock`].
 ///
 /// ```no_run
 /// use std::path::Path;
@@ -309,7 +308,8 @@ pub fn operate(
 /// [`Skip::NoReceipt`](unhoard_actions::Skip::NoReceipt) on a disk where an item cannot be found
 /// there again, which the user empties by hand.
 ///
-/// `platform` must be the one given to [`operate`], or another made for the same tree.
+/// `platform` must be of the same volume and folder as the one given to [`operate`], also one
+/// made for a later scan.
 ///
 /// If it is not, or the log cannot be written, nothing is deleted and everything stays in
 /// [`Released::left`], which [`Released::stopped`] tells. The log is locked while it runs, and
@@ -324,10 +324,9 @@ pub fn free(
     free_with(operated, consent, platform, log_folder(), progress)
 }
 
-/// Which scan, and of which folder of which disk, a platform was made for.
+/// Which disk, and from which folder of it, a platform was made for.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Origin {
-    tree_number: u64,
     root_name: Vec<u8>,
     mark: Mark,
 }
@@ -343,7 +342,6 @@ pub(crate) trait OnDisk: Platform {
 impl OnDisk for WinPlatform {
     fn origin(&self) -> Origin {
         Origin {
-            tree_number: self.tree_number,
             root_name: self.root_name.clone(),
             mark: self.mark,
         }

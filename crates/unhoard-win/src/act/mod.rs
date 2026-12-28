@@ -67,8 +67,9 @@ pub struct WinPlatform {
 
 impl WinPlatform {
     /// `root` is what was scanned. Fails if it is no longer the volume or folder of the scan.
-    /// [`operate`] and [`free`] act only through the platform made for the tree of the plan,
-    /// which [`Tree::apply`] keeps the same: another scan needs another platform.
+    /// [`operate`] acts only through the platform made for the tree of the plan, which
+    /// [`Tree::apply`] keeps the same: another scan needs another platform. [`free`] takes any
+    /// of the same volume and folder.
     ///
     /// `method` is that of the [`ScanOutcome`](unhoard_core::scan::ScanOutcome), not the one
     /// that was asked for.
