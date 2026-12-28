@@ -508,6 +508,29 @@ mod tests {
         }
     }
 
+    /// The item is elsewhere, as if it could not tell where it is.
+    #[test]
+    fn a_name_that_was_taken_at_the_move_says_that_there_was_none() {
+        let place = Place::new();
+        let asking = open_item(&place.path("item.txt"));
+        let item = regrip(&asking, Grip::ALONE).unwrap();
+        drop(asking);
+        let same = item.try_clone().unwrap();
+        let root = open_folder(place.root.path());
+        let other = place.path("bin").join("$RAAAAAA.txt");
+        hooks::at(Step::CardWritten, move || {
+            rename_into(&same, &root, "away.txt".as_ref()).unwrap();
+            fs::write(other, "another").unwrap();
+        });
+        let mut given = names_of(["AAAAAA", "BBBBBB"]);
+        let entered = enter(&item, &place.bin, &bytes(), || given.next().unwrap());
+        // What it holds would outlive the folder.
+        assert!(!hooks::forget(Step::CardWritten));
+        assert_eq!(entered.unwrap().names.content, "$RBBBBBB.txt");
+        let expected = ["$IBBBBBB.txt", "$RAAAAAA.txt", "$RBBBBBB.txt"];
+        assert_eq!(place.names(), expected);
+    }
+
     /// What is marked for deletion and still open tells nothing but an error.
     #[test]
     fn an_error_for_every_name_is_told() {

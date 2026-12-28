@@ -356,7 +356,14 @@ impl Bin {
             || {
                 hooks::reached(Step::BinMissing);
                 let root = self.volume.root.clone();
-                shell.ask(PATIENCE, move || ask_windows_for_a_bin(&root))
+                match hooks::muted() {
+                    Some(patience) => shell.ask(patience, || {
+                        loop {
+                            thread::park();
+                        }
+                    }),
+                    None => shell.ask(PATIENCE, move || ask_windows_for_a_bin(&root)),
+                }
             },
             || hold_folders(&self.volume.root, self.volume.user(&self.account)),
             |pause| {
