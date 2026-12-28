@@ -51,6 +51,9 @@ const RETRY: u64 = 4096;
 /// the Bin can be found there. Dropping the journal forces what is left, but
 /// cannot report an error in doing so.
 ///
+/// A file at that place that holds something else is left as it is, and the
+/// journal does not open: it may be a document under one more name.
+///
 /// The log is the file `path` leads to when it is opened, links followed. If
 /// it is deleted or replaced meanwhile, which shows when it is gone or its
 /// length changed, the next line goes to the file then at that place, created
@@ -243,7 +246,12 @@ impl Journal {
         let kept = newest(&self.path, start, in_progress, self.limit / 2)?;
 
         let new = beside(&self.path, ".new")?;
-        let file = File::create(&new)?;
+        // Made anew: what has the name may be another file under one more name.
+        match fs::remove_file(&new) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let file = OpenOptions::new().write(true).create_new(true).open(&new)?;
         // Before anything is in it: the log may be private.
         file.set_permissions(self.file()?.metadata()?.permissions())?;
         let mut out = BufWriter::new(file);
@@ -511,8 +519,49 @@ fn numbers_ran_out() -> io::Error {
     )
 }
 
+/// Opens the log to add lines to it. Fails for a file that is no log: something else may have
+/// been put in its place, or be it under one more name.
 fn appending(path: &Path) -> io::Result<File> {
-    OpenOptions::new().append(true).create(true).open(path)
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)?;
+    if !is_a_log(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the file at the place of the log is not one",
+        ));
+    }
+    Ok(file)
+}
+
+/// Whether there is a whole line of a log in the file, or else nothing but what a write that
+/// was cut short can leave: the starts of lines, and zeros.
+fn is_a_log(file: &File) -> io::Result<bool> {
+    let (mut whole, mut other) = (false, false);
+    let read = each_line(BufReader::new(file), 0, |_, line| {
+        if line.and_then(parse).is_some() {
+            whole = true;
+            // No need to read on.
+            return Err(io::ErrorKind::Other.into());
+        }
+        other |= !line.is_some_and(cut_short);
+        Ok(())
+    });
+    match read {
+        Err(error) if !whole => Err(error),
+        _ => Ok(whole || !other),
+    }
+}
+
+fn cut_short(line: &[u8]) -> bool {
+    let zeros = line.iter().take_while(|&&byte| byte == 0).count();
+    let line = &line[zeros..];
+    let starts: [&[u8]; 2] = [b"1\tI\t", b"1\tE\t"];
+    starts
+        .iter()
+        .any(|start| line.starts_with(start) || start.starts_with(line))
 }
 
 /// On Unix the name of a file is safe on the disk only once its folder is.
