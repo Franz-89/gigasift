@@ -237,7 +237,8 @@ fn whatever_it_is_it_goes_and_comes_back() {
         let state = ours.platform.state(&held).unwrap();
         assert_eq!(ours.asks(&held, size), Ok(()), "{what}");
         assert_eq!(in_bin(&disk), bin, "{what}");
-        let start = now();
+        // The clock that dates what is written goes in steps.
+        let start = now() - 1_000_000;
         let receipt = ours.platform.recycle(held).unwrap().expect("a receipt");
         assert!(!there(&item), "{what}");
         assert_kept(&disk, &bin);
@@ -331,6 +332,7 @@ fn what_the_bin_does_not_take_stays() {
 
     disk.reset();
     set_volume("MaxCapacity", ROOM);
+    shell(&["query".into()]);
     ours.refused(&disk, &large, 137 * MB, NoBin::TooLarge);
     let before = older(&disk, &folder, 100 * MB);
     ours.refused(&disk, &more, 37 * MB, NoBin::Full);
@@ -368,14 +370,14 @@ fn what_the_bin_does_not_take_stays() {
     // One that can be opened where it is, but not in the Bin.
     let deep = directory(folder.join("deep"));
     let mut path = deep.clone();
-    for _ in 0..129 {
+    for _ in 0..130 {
         path = directory(path.join("d".repeat(250)));
     }
-    let longest = 129 * 251 + 250;
-    file(path.join("f".repeat(250)), 1);
+    let longest = 130 * 251 + 70;
+    let deepest = file(path.join("f".repeat(70)), 1);
     let size = Size {
         logical: 1,
-        entries: 131,
+        entries: 132,
         longest,
         cloud: false,
     };
@@ -384,7 +386,7 @@ fn what_the_bin_does_not_take_stays() {
     assert_eq!(asked, Err(NoBin::PathTooLong));
     let refused = ours.put(&deep).unwrap_err();
     assert_eq!(refused, RecycleError::NoBin(NoBin::PathTooLong));
-    assert!(there(&path.join("f".repeat(250))) && in_bin(&disk) == bin);
+    assert!(there(&deepest) && in_bin(&disk) == bin);
 
     // exFAT does not keep the mark.
     if has_users(&disk) {
@@ -400,10 +402,12 @@ fn what_the_bin_does_not_take_stays() {
 
     let letter = &disk.root.to_str().unwrap()[..1];
     let share = PathBuf::from(format!(r"\\localhost\{letter}$"));
+    let folder = disk.folder();
+    let real = file(folder.join("shared.bin"), MB);
     let shared = share.join(folder.strip_prefix(&disk.root).unwrap());
     let ours = Ours::new(&disk, &shared);
-    ours.refused(&disk, &shared.join("another.bin"), MB, NoBin::Unsupported);
-    assert!(there(&small));
+    ours.refused(&disk, &shared.join("shared.bin"), MB, NoBin::Unsupported);
+    assert!(there(&real));
 }
 
 fn turn_off(what: &str) {
@@ -997,12 +1001,16 @@ fn a_standard_user_inside() {
         .iter()
         .chain([&single])
         .for_each(|file| make_old(file));
-    let ours = Ours::new(&disk, &folder);
+    // Windows does not tell a token made from that of an administrator what a letter stands for,
+    // as it does whoever has signed in.
+    let volume = PathBuf::from(expected("UNHOARD_TEST_VOLUME"));
+    let by_name = |path: &Path| volume.join(path.strip_prefix(&disk.root).unwrap());
+    let ours = Ours::new(&disk, &by_name(&folder));
     for item in [&single, &full] {
-        ours.put(item).unwrap();
+        ours.put(&by_name(item)).unwrap();
         let entry = entry_of(disk.entries(), item);
         assert!(!there(item) && restore(&entry.content) && there(item));
-        let receipt = ours.put(item).unwrap();
+        let receipt = ours.put(&by_name(item)).unwrap();
         let entry = entry_of(disk.entries(), item);
         let held = ours.platform.open_recycled(&receipt).unwrap();
         ours.platform.state(&held).unwrap();
@@ -1015,8 +1023,8 @@ fn a_standard_user_inside() {
         let theirs = disk.root.join("theirs of ours");
         let item = theirs.join("theirs.txt");
         let bin = in_bin(&disk);
-        let ours = Ours::new(&disk, &theirs);
-        let refused = ours.put(&item).unwrap_err();
+        let ours = Ours::new(&disk, &by_name(&theirs));
+        let refused = ours.put(&by_name(&item)).unwrap_err();
         assert_eq!(refused, RecycleError::Failed(Failure::Denied));
         assert!(there(&item) && in_bin(&disk) == bin);
     }
