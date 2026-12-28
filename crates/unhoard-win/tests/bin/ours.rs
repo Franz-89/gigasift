@@ -710,6 +710,7 @@ fn mounted_only_in_a_folder() {
     let folder = mounted.join(name);
     let item = folder.join("a.txt");
     let ours = Ours::new(&disk, &folder);
+    until_mounted_for_a_while();
     // Windows makes it, with no letter to ask with.
     remove(&mounted.join("$RECYCLE.BIN"));
     let (path, around) = (mount.clone(), outer.clone());
@@ -762,8 +763,81 @@ fn mounted_only_in_a_folder() {
     assert!(there(&real.join("a.txt")));
 }
 
-/// Right after a volume was mounted in a folder Windows often makes only the outer folder, and says
-/// that it made the Bin.
+/// In the first half second after a volume was mounted in a folder and lost its letter, Windows
+/// often says that it made the Bin and has made only its outer folder: it took up to 433 ms until
+/// all was there. From 2 s after mounting the first call made all of it, 90 times of 90.
+fn until_mounted_for_a_while() {
+    thread::sleep(Duration::from_secs(2));
+}
+
+/// Mounts the disk in this folder and takes its letter away, until what is returned is dropped.
+fn mounted_only_in(disk: &Disk, folder: &Path) -> (Undo, Undo) {
+    let mount = folder.to_str().unwrap();
+    let volume = expected("UNHOARD_TEST_VOLUME");
+    let letter = disk.root.to_str().unwrap();
+    let mounting = until_dropped("mountvol", [mount, &volume], [mount, "/D"]);
+    let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
+    // The letter comes back first.
+    (hidden, mounting)
+}
+
+/// All or nothing, and nothing only for as long as the volume is new there.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn right_after_mounting_it_is_whole_or_refused() {
+    let disk = Disk::new();
+    shell(&["query".into()]);
+    let user = disk.user_folder();
+    let user = user.strip_prefix(&disk.root).unwrap();
+    let real = disk.folder();
+    file(real.join("a.txt"), 10);
+    let name = real.file_name().unwrap();
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let mut refused = 0;
+    for round in 0..10 {
+        let mounted = directory(temporary.path().join(round.to_string()));
+        let _changed = mounted_only_in(&disk, &mounted);
+        let folder = mounted.join(name);
+        let item = folder.join("a.txt");
+        let bin = mounted.join("$RECYCLE.BIN");
+        let ours = Ours::new(&disk, &folder);
+        remove(&bin);
+        let (root, around) = (names_in(&mounted, ""), tree_of(&folder));
+        match ours.put(&item) {
+            Ok(_) => {}
+            Err(RecycleError::NoBin(NoBin::Unknown)) => {
+                refused += 1;
+                assert!(tree_of(&folder) == around, "{round}");
+                let mut now = names_in(&mounted, "");
+                now.retain(|name| name != "$RECYCLE.BIN");
+                assert_eq!(now, root, "{round}");
+                // Of Windows alone: folders, and what makes Explorer show one as the Bin.
+                if there(&bin) {
+                    for (path, (attributes, ..)) in tree_of(&bin) {
+                        let folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+                        assert!(
+                            folder || path.ends_with("desktop.ini"),
+                            "{}",
+                            path.display()
+                        );
+                    }
+                }
+                until_mounted_for_a_while();
+                ours.put(&item).unwrap();
+            }
+            Err(other) => panic!("{round}: {other:?}"),
+        }
+        let entry = entry_of(entries_in(&mounted.join(user)), &item);
+        assert!(!there(&item) && fs::metadata(&entry.content).unwrap().len() == 10);
+        assert!(restore(&entry.content), "{round}");
+        assert!(tree_of(&folder) == around, "{round}");
+    }
+    disk.fact(format!(
+        "ours: right after mounting, refused {refused} times in 10"
+    ));
+}
+
+/// So that it is seen if Windows leaves half a Bin at other times too.
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn the_bin_is_made_every_time() {
@@ -774,8 +848,6 @@ fn the_bin_is_made_every_time() {
     let real = disk.folder();
     file(real.join("a.txt"), 10);
     let name = real.file_name().unwrap();
-    let volume = expected("UNHOARD_TEST_VOLUME");
-    let letter = disk.root.to_str().unwrap();
     let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
     let list = format!("D:P{}", only_for_the_user("OICI"));
     // How many times it took a second call, and a third.
@@ -783,13 +855,12 @@ fn the_bin_is_made_every_time() {
     for mounted_only in [true, false] {
         for round in 0..20 {
             let mounted = directory(temporary.path().join(format!("{mounted_only}{round}")));
-            let mount = mounted.to_str().unwrap().to_owned();
             // As new to the Shell each time.
-            let changed = mounted_only.then(|| {
-                let mounting = until_dropped("mountvol", [&mount, &volume], [&mount, "/D"]);
-                let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
-                (hidden, mounting)
-            });
+            let changed = mounted_only.then(|| mounted_only_in(&disk, &mounted));
+            // The letter comes back before the first round with it.
+            if mounted_only || round == 0 {
+                until_mounted_for_a_while();
+            }
             let root = if mounted_only { &mounted } else { &disk.root };
             let folder = root.join(name);
             let item = folder.join("a.txt");

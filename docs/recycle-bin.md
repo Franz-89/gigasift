@@ -293,27 +293,29 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    grip of the item and of the folders does not stop Windows from making it. Otherwise
    `NoBin::Unknown`.
 
-   **One call is not always enough.** At times it answers success and has made `$RECYCLE.BIN`, but
-   not the folder of the user in it. First seen on Windows 11, with the volume mounted only in a
-   folder and its Bin just removed: in 5 of 30 moves on ReFS, and in none of 30 on NTFS and on
-   exFAT. 300 ms later the folder was still missing, and the second call made it, 5 times of 5.
-   Before, a test of such a volume had failed at the same place on NTFS and on ReFS: that this was
-   the cause is likely, not proven. On Windows Server 2022 and 2025 it is much more frequent, on
-   NTFS too: up to 14 further calls in 20 moves. Never with a letter, nor on exFAT.
+   **One call is not always enough**, on Windows Server 2022 and 2025 as on Windows 11. In the first
+   half second after a volume was mounted in a folder and lost its letter, the call often answers
+   success and has made `$RECYCLE.BIN`, but not the folder of the user in it. It counts how long the
+   volume has been mounted there, not how many calls are made. Measured on NTFS and ReFS, 15 rounds
+   on each disk:
 
-   What counts is how long ago the volume was mounted there and lost its letter, not how many calls
-   are made. Measured on NTFS and ReFS, on the three versions of Windows, with calls of our own:
-   right after it, 25 calls in 130 ms often all left the folder missing; with 100 ms between them it
-   took up to 430 ms; with 1 s between them the second call always made it. 2 s after mounting, and
-   on a volume that stays mounted, the first call made it, each 90 times of 90. Holding the folders
-   made no difference.
+   | Calls | The folder of the user is there |
+   |---|---|
+   | right after mounting, without a pause | often not after 25 calls, in about 130 ms |
+   | right after mounting, 100 ms between them | after 433 ms at most |
+   | right after mounting, 1 s between them | at the second call at the latest |
+   | 2 s after mounting | at the first, 90 times of 90 |
+   | on a volume that stays mounted | at the first, 90 times of 90 |
+
+   It was never seen on a volume with a letter, nor on exFAT. Mounting and losing the letter were not
+   tried apart.
 
    So, only while the call answers success and only the folder of the user is missing, wait 100 ms
    and ask again, then 300 ms and once more. After each call look at everything again as after the
-   first, with what is there still held. If it is still missing: `NoBin::Unknown`. **Never make a
-   folder of the Bin ourselves.** `ours::the_bin_is_made_every_time` makes it 40 times and says how
-   often Windows was asked again. The three calls end after about 400 ms: once, on ReFS with Windows
-   Server 2022, that was too early, the answer was `NoBin::Unknown`, and the item stayed.
+   first, with what is there still held. If it is still missing: `NoBin::Unknown`. This can happen
+   right after mounting: the item stays, and a second try works
+   (`ours::right_after_mounting_it_is_whole_or_refused`). At any other time it would be new
+   (`ours::the_bin_is_made_every_time`). **Never make a folder of the Bin ourselves.**
 
    **Share writing** (`the_folders_of_the_bin_stay`). Moving something into a folder is writing to
    it: held sharing only reading, our own move fails with `ERROR_SHARING_VIOLATION`, by whatever
