@@ -11,8 +11,8 @@ use std::ptr;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-    NtQueryDirectoryFile,
+    FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileRenameInformation, NtCreateFile, NtQueryDirectoryFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
@@ -157,6 +157,38 @@ unsafe fn create_file(
     nt_result(result)?;
     // SAFETY: the call succeeded, so this is a handle that nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) }.into())
+}
+
+/// Moves what `file` has open into the open folder `to`, as `name`, which must be free. `file` must
+/// have been opened with the right to delete. Win32 cannot start from an open folder.
+pub(crate) fn rename_into(file: &File, to: &File, name: &OsStr) -> io::Result<()> {
+    const NAME: usize = mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let name = child_name(name)?;
+    let bytes = mem::size_of_val(&name[..]);
+    // Never less than the structure, whose name has one character. Aligned for it.
+    let size = (NAME + bytes).max(mem::size_of::<FILE_RENAME_INFORMATION>());
+    let too_long = |_| io::Error::from(io::ErrorKind::InvalidInput);
+    let length = u32::try_from(bytes).map_err(too_long)?;
+    let whole = u32::try_from(size).map_err(too_long)?;
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    let information: *mut FILE_RENAME_INFORMATION = buffer.as_mut_ptr().cast();
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the buffer is aligned and large enough for the structure and the name, and zeros are
+    // a valid one, which replaces nothing. Both handles are open, and outlive the call.
+    let result = unsafe {
+        (*information).RootDirectory = to.as_raw_handle();
+        (*information).FileNameLength = length;
+        let start = (&raw mut (*information).FileName).cast();
+        ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            information.cast_const().cast(),
+            whole,
+            FileRenameInformation,
+        )
+    };
+    nt_result(result)
 }
 
 /// Borrows `units`, though its type does not say so. A pointer to no units must be null, as some

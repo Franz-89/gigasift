@@ -4,11 +4,13 @@
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use set::{
-    Listed, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, misreport, no_journal,
-    old_disk, refuse, reopen_as,
+    Listed, Muted, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, misreport,
+    mute_shell, no_journal, old_disk, refuse, refuse_with, reopen_as, use_the_bin,
 };
 #[cfg(any(test, feature = "test-hooks"))]
-pub(super) use set::{asked, identified, journaled, knows_flags, listed, reached, reopened};
+pub(super) use set::{
+    asked, identified, journaled, knows_flags, listed, may_use_the_bin, muted, reached, reopened,
+};
 
 /// What has just been done, and nothing after it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,6 +27,30 @@ pub enum Step {
     ReadOnlyLifted,
     /// How a file is to be read has been chosen, and it is not opened to be read yet.
     ReadingChosen,
+    /// An item told its path, and the folders in it are not held yet.
+    PathTold,
+    /// The path that an item told does not lead to it, or did not stay, and is not gone by.
+    PlaceRefused,
+    /// What is in the Bin was listed, and no card is read yet.
+    BinListed,
+    /// The Bin of the volume is not all there, and Windows is about to be asked for it.
+    BinMissing,
+    /// Windows says that it made the Bin, but the folder of the user is not there.
+    BinHalfMade,
+    /// Somebody else was found to be moving an item to the Bin, and is about to be waited for.
+    /// Nothing of the own item was asked yet.
+    TurnAwaited,
+    /// An item that is to go to the Bin is held, and nobody else can write to it.
+    ItemHeld,
+    /// An item was found fit for the Bin, and nothing was written for it yet.
+    ItemCounted,
+    /// The card of an item was made, and nothing is written in it yet.
+    CardMade,
+    /// The card of an item is in the Bin, and the item is not yet.
+    CardWritten,
+    /// A move to the Bin was answered with an error, not that the name is taken, and the item is
+    /// about to be asked where it is.
+    MoveRefused,
     /// What stands for an original was asked what it is, and is not held yet.
     KindAsked,
     /// The folder of the log is held, and nothing in it has been looked at.
@@ -40,12 +66,19 @@ pub enum Change {
     ReadOnlyAgain,
     /// Taking the mark for deletion back.
     Unmark,
+    /// Writing the card of an item.
+    Write,
+    /// Moving an item to the Bin.
+    Move,
+    /// Writing over the card of an item that was not moved.
+    Blank,
 }
 
 #[cfg(not(any(test, feature = "test-hooks")))]
 mod unset {
     use std::fs::File;
     use std::io;
+    use std::time::Duration;
 
     use super::{Change, Step};
     use crate::walk::{Entry, Identity};
@@ -61,6 +94,16 @@ mod unset {
     #[inline]
     pub fn knows_flags() -> bool {
         true
+    }
+
+    #[inline]
+    pub fn may_use_the_bin() -> bool {
+        true
+    }
+
+    #[inline]
+    pub fn muted() -> Option<Duration> {
+        None
     }
 
     #[inline]
@@ -82,7 +125,9 @@ mod unset {
     }
 }
 #[cfg(not(any(test, feature = "test-hooks")))]
-pub(super) use unset::{asked, identified, journaled, knows_flags, listed, reached, reopened};
+pub(super) use unset::{
+    asked, identified, journaled, knows_flags, listed, may_use_the_bin, muted, reached, reopened,
+};
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod set {
@@ -90,6 +135,7 @@ mod set {
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io;
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
 
@@ -111,7 +157,9 @@ mod set {
     thread_local! {
         static ACTS: RefCell<Vec<Act>> = const { RefCell::new(Vec::new()) };
         static LISTED: RefCell<Vec<(OsString, u32)>> = const { RefCell::new(Vec::new()) };
+        static REAL_BIN: Cell<bool> = const { Cell::new(false) };
         static OLD_DISK: Cell<bool> = const { Cell::new(false) };
+        static MUTED: Cell<Option<Duration>> = const { Cell::new(None) };
         static NO_JOURNAL: Cell<bool> = const { Cell::new(false) };
         static REFUSED: RefCell<Vec<Refusal>> = const { RefCell::new(Vec::new()) };
         static FORGOTTEN: Cell<u32> = const { Cell::new(0) };
@@ -146,6 +194,36 @@ mod set {
         fn drop(&mut self) {
             LISTED.with_borrow_mut(Vec::clear);
         }
+    }
+
+    /// Lets this thread put items in the Bin of the disk they are on. Without this no test does, not
+    /// even one that expects a refusal and does not get it.
+    pub fn use_the_bin() {
+        REAL_BIN.set(true);
+    }
+
+    pub fn may_use_the_bin() -> bool {
+        REAL_BIN.get()
+    }
+
+    /// The Shell gives this thread no answer and is not even asked, and `patience` is how long the
+    /// thread waits for one, until what is returned is dropped.
+    #[must_use]
+    pub fn mute_shell(patience: Duration) -> Muted {
+        MUTED.set(Some(patience));
+        Muted(())
+    }
+
+    pub struct Muted(());
+
+    impl Drop for Muted {
+        fn drop(&mut self) {
+            MUTED.set(None);
+        }
+    }
+
+    pub fn muted() -> Option<Duration> {
+        MUTED.get()
     }
 
     /// To this thread every disk is one that cannot delete with flags, as FAT is, until what is
@@ -192,6 +270,12 @@ mod set {
     #[must_use]
     pub fn refuse(change: Change, times: u32) -> Refused {
         refusal(change, times, ERROR_GEN_FAILURE, false)
+    }
+
+    /// [`refuse`], with an error of Windows of one's choice.
+    #[must_use]
+    pub fn refuse_with(change: Change, times: u32, error: u32) -> Refused {
+        refusal(change, times, error, false)
     }
 
     /// The next `times` that this thread asks Windows for `change`, that is done and yet answered

@@ -615,6 +615,9 @@ pub(crate) struct Entry {
     pub(crate) modified: i64,
     /// The same, as Windows counts it.
     pub(crate) written: i64,
+    /// When anything of it was last changed, the content or not, in the same count. Zero where
+    /// the file system does not tell.
+    pub(crate) changed: i64,
 }
 
 impl Entry {
@@ -731,6 +734,7 @@ fn parse(buffer: &[u8], class: Class) -> (Vec<Entry>, u64) {
                 allocated: size(offset_of!(FILE_FULL_DIR_INFO, AllocationSize)),
                 modified: unix_time(written),
                 written,
+                changed: i64_at(rest, offset_of!(FILE_FULL_DIR_INFO, ChangeTime)),
             });
         }
         if next == 0 {
@@ -1022,8 +1026,14 @@ pub(crate) struct VolumeFacts {
     pub(crate) hard_links: bool,
 }
 
-/// Whether the open directory is on another computer, however its path is spelled.
+/// Whether the open directory is on another computer, however its path is spelled. What cannot say
+/// is not relied on, and counts as if it were.
 pub(crate) fn is_remote(directory: &File) -> bool {
+    tells_remote(directory).unwrap_or(true)
+}
+
+/// [`is_remote`] for any open file or directory, `None` if it cannot be told.
+pub(crate) fn tells_remote(file: &File) -> Option<bool> {
     /// `FILE_REMOTE_DEVICE` among the characteristics of a device.
     const REMOTE: u32 = 0x10;
     // The type of the device and its characteristics.
@@ -1033,15 +1043,14 @@ pub(crate) fn is_remote(directory: &File) -> bool {
     // of this information class.
     let asked = unsafe {
         NtQueryVolumeInformationFile(
-            directory.as_raw_handle(),
+            file.as_raw_handle(),
             &mut status,
             device.as_mut_ptr().cast(),
             mem::size_of_val(&device) as u32,
             FileFsDeviceInformation,
         )
     };
-    // What cannot say is not relied on.
-    asked < 0 || device[1] & REMOTE != 0
+    (asked >= 0).then_some(device[1] & REMOTE != 0)
 }
 
 /// About the volume that holds an open directory.
@@ -1352,6 +1361,7 @@ mod tests {
             allocated,
             modified: 0,
             written: 0,
+            changed: 0,
         }
     }
 

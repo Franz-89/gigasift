@@ -28,6 +28,8 @@ use crate::scanner::{NtfsScanner, Target, choose_scanner_telling, method_for};
 use crate::volume::{Volume, is_elevated};
 use crate::walk::unix_now;
 
+pub(crate) use private::{current_user, sid_text};
+
 /// A refresh that found less than this share of the entries changed, in percent, leaves the
 /// saved scan as it is: it and its place in the journal stay good.
 const SAVE_AGAIN_PERCENT: u64 = 1;

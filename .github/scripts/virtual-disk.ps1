@@ -24,6 +24,11 @@ if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
 $work = Join-Path $env:RUNNER_TEMP "unhoard-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $work | Out-Null
 $image = Join-Path $work 'disk.vhd'
+# exFAT tells its volumes apart by nothing but their name: a second one of the same size, on which
+# the same numbers stand for other files.
+$twin = $FileSystem -eq 'exFAT' -and $Binary -eq 'bin'
+$partitions = $twin ? @("create partition primary size=$SizeMB") * 2 : @('create partition primary')
+$room = $twin ? 2 * $SizeMB + 16 : $SizeMB
 $letter = 'TUVWXYZ'.ToCharArray() | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
 if (-not $letter) { throw 'no free drive letter' }
 
@@ -35,20 +40,21 @@ function Invoke-DiskPart([string[]]$Commands) {
 }
 
 try {
-    $code = Invoke-DiskPart @(
-        "create vdisk file=`"$image`" maximum=$SizeMB type=expandable",
+    $code = Invoke-DiskPart (@(
+        "create vdisk file=`"$image`" maximum=$room type=expandable",
         "select vdisk file=`"$image`"",
-        'attach vdisk',
-        'create partition primary'
-    )
+        'attach vdisk'
+    ) + $partitions)
     if ($code -ne 0) { throw "diskpart could not create the disk ($code)" }
 
-    $code = Invoke-DiskPart @(
-        "select vdisk file=`"$image`"",
-        'select partition 1',
-        "format fs=$($FileSystem.ToLower()) unit=$Cluster label=UNHOARDTEST quick"
-    )
-    if ($code -ne 0) { throw "diskpart could not format the disk ($code)" }
+    foreach ($number in 1..$partitions.Count) {
+        $code = Invoke-DiskPart @(
+            "select vdisk file=`"$image`"",
+            "select partition $number",
+            "format fs=$($FileSystem.ToLower()) unit=$Cluster label=UNHOARDTEST quick"
+        )
+        if ($code -ne 0) { throw "diskpart could not format the disk ($code)" }
+    }
 
     $code = Invoke-DiskPart @(
         "select vdisk file=`"$image`"",
@@ -77,6 +83,13 @@ try {
     $env:UNHOARD_TEST_VOLUME = $volume[0]
     $env:UNHOARD_TEST_FILE_SYSTEM = $FileSystem
     $env:UNHOARD_TEST_CLUSTER = "$Cluster"
+    if ($twin) {
+        $other = Get-Partition -DiskNumber $disk.Number |
+            Where-Object { $_.AccessPaths -notcontains $volume[0] }
+        $name = @($other.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' })
+        if ($name.Count -ne 1) { throw 'no single name for the second volume' }
+        $env:UNHOARD_TEST_TWIN = $name[0]
+    }
     # One run for each name, so that a test that is not there cannot pass unnoticed.
     $failed = foreach ($name in $Tests -split ',') {
         cargo test -p unhoard-win --test $Binary -- --ignored --exact --nocapture $name |

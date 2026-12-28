@@ -244,7 +244,7 @@ impl Drop for QuietErrors {
     }
 }
 
-fn query(root: String) -> io::Result<Volume> {
+pub(crate) fn query(root: String) -> io::Result<Volume> {
     let _quiet = QuietErrors::new();
     let wide_root = extended(Path::new(&root));
 
@@ -402,8 +402,8 @@ fn rotational(root: &str) -> Option<bool> {
 }
 
 /// The `\\?\Volume{...}\` name of a mount point; network and substituted drives have none.
-pub(crate) fn volume_name(root: &str) -> io::Result<String> {
-    let root = extended(Path::new(root));
+pub(crate) fn volume_name(root: impl AsRef<Path>) -> io::Result<String> {
+    let root = extended(root.as_ref());
     let mut name = [0u16; 64];
     // SAFETY: `root` is null-terminated and `name` is writable for the length passed.
     let read = unsafe {
