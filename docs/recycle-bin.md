@@ -330,11 +330,15 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    **The call may never return**: on exFAT it did not with a file in the place of the Bin, when it
    was asked with the letter. So it runs in a thread of its own and has 60 s. Then the answer is
    `NoBin::Unknown`, the thread is left to itself, as nothing can end it, and that volume is not
-   asked again: only one asks at a time, and whoever waited for that looks first whether there was
-   an answer. Asked as here, with the name of the volume and with the error windows of the thread
-   turned off (`SetThreadErrorMode`), it returned at once also when a file came there right before
-   the call (`ours::made::a_file_in_place_of_the_bin_is_seen`). Which of the two makes the difference was
-   not tried.
+   asked again by the platform that asked. Whoever scans it anew has another platform, which asks
+   once more: at worst 60 s for each scan, which is accepted. Only one asks at a time in the whole
+   process, by the lock of step 8, and whoever waited looks at the folders afresh
+   (`ours::made::who_waited_for_the_bin_looks_afresh`).
+
+   Asked as here, with the name of the volume and with the error windows of the thread turned off
+   (`SetThreadErrorMode`), it returned at once also when a file came there right before the call
+   (`ours::made::a_file_in_place_of_the_bin_is_seen`). Which of the two makes the difference was not
+   tried.
 
    The thread that was left alone may still make the folders of the Bin later, when nobody holds
    what is there any more, and also through a junction that was put there meanwhile. That is
@@ -389,10 +393,14 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      attribute. Ask the listing before the entry is opened, which may not be allowed, and then the
      open entry too, as either may know first. Close
      all that was opened for the pass, or a folder does not move.
-   - **Only one item at a time** in the whole process, from this count to the move, or two that each
-     fit would take the same room (`ours::meanwhile::two_at_once_do_not_share_the_same_room`). Whoever had to
-     wait reads the settings of step 5 again. This holds across volumes too, so a disk that hangs
-     while a card is written stops the moves on all the others until it answers. That is accepted:
+   - **Only one item at a time** in the whole process, by one lock from before step 1 to the end of
+     the move. Otherwise two that each fit would take the same room
+     (`ours::meanwhile::two_at_once_do_not_share_the_same_room`), and whoever waits while Windows makes
+     the Bin would go by what was there before. So whoever has to wait has only asked whether its
+     thread acts for another user, and does not hold the item yet. If Windows was asked for the Bin,
+     the settings of step 5 are read again after that. This holds across volumes too, so a disk that hangs while a card is written stops the moves on all the others until it
+     answers, and a Shell that does not answer stops them for its 60 s. That is accepted, and so is
+     that nothing limits how long one waits in all:
      an operation holds the lock of the journal from its start to its end, so a second one would
      wait or be refused anyway. Between processes of the same user that lock does it.
    - If both together, with a margin, are more than the capacity, `NoBin::Full`.
@@ -425,7 +433,11 @@ folder with something inside, with the Bin missing, half there and whole. It lea
     NTFS, ReFS and exFAT. Nothing inside a folder may be open, not even by us, or it does not move
     (`with_things_held`).
 
-    **If the move answers with an error, ask the item where it is before anything else.** A driver
+    **If the move answers that the name is taken, nothing was moved**: take the card back, whatever
+    the item says of its place, and start again from 9 with another name. Left there, it would tell
+    of the content of somebody else.
+
+    **With any other error, ask the item where it is before anything else.** A driver
     on the way can report an error for what the disk has done, and without its card the item would
     be lost in the Bin. If it is in the held folder under our name, the move is done: the card
     stays, and the answer is success. If it does not say, or is in a third place, the card stays

@@ -25,6 +25,7 @@ use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -150,6 +151,9 @@ impl WinPlatform {
             ..
         } = held;
         for_itself().map_err(RecycleError::NoBin)?;
+        // All the rest is asked after the wait for another item, which can have taken long. The item
+        // is not held against others meanwhile.
+        let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
         let missing = || match is_deleted(&item) {
             true => Err(RecycleError::Failed(Failure::Missing)),
             false => Ok(()),
@@ -173,8 +177,7 @@ impl WinPlatform {
         }
         let folders = bin.complete(found, &self.shell);
         let folders = folders.map_err(RecycleError::NoBin)?;
-        let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
-        // Another item can have taken long to go.
+        // Windows can have taken long to make them.
         let capacity = bin
             .volume
             .capacity(&bin.account)
@@ -324,8 +327,9 @@ impl WinPlatform {
     }
 }
 
-/// Held from the count of the room to the move, whichever platform of this process it is: two items
-/// that both fit can be too much together. Other processes of this program are kept away by the
+/// Held from the first look at the volume to the move, whichever platform of this process it is: two
+/// items that both fit can be too much together, and while Windows makes a Bin nobody else asks it
+/// for one or goes by what was there before. Other processes of this program are kept away by the
 /// lock of the journal, which every operation holds.
 static MOVING: Mutex<()> = Mutex::new(());
 
@@ -354,7 +358,6 @@ impl Bin {
         complete(
             found,
             || {
-                hooks::reached(Step::BinMissing);
                 let root = self.volume.root.clone();
                 match hooks::muted() {
                     Some(patience) => shell.ask(patience, || {
@@ -427,12 +430,11 @@ fn complete(
 }
 
 /// Asks the Shell, which may never answer: on exFAT it was seen waiting when a file was in the place
-/// of the Bin.
+/// of the Bin. To be asked only by whoever holds [`MOVING`].
 #[derive(Default)]
 pub(super) struct Shell {
-    /// Whether it left a question without an answer: then it is not asked again. Held while it is
-    /// asked, so that whoever waits meanwhile asks nothing after that either.
-    silent: Mutex<bool>,
+    /// It left a question without an answer, and is not asked again.
+    silent: AtomicBool,
 }
 
 impl Shell {
@@ -443,10 +445,10 @@ impl Shell {
         patience: Duration,
         question: impl FnOnce() -> bool + Send + 'static,
     ) -> Option<bool> {
-        let mut silent = self.silent.lock().unwrap_or_else(PoisonError::into_inner);
-        if *silent {
+        if self.silent.load(Ordering::Relaxed) {
             return None;
         }
+        hooks::reached(Step::BinMissing);
         let (answer, answered) = mpsc::channel();
         // The thread of the caller may use COM in a way of its own.
         let asking = thread::Builder::new().spawn(move || _ = answer.send(question()));
@@ -457,7 +459,7 @@ impl Shell {
             Ok(made) => Some(made),
             Err(RecvTimeoutError::Disconnected) => Some(false),
             Err(RecvTimeoutError::Timeout) => {
-                *silent = true;
+                self.silent.store(true, Ordering::Relaxed);
                 None
             }
         }

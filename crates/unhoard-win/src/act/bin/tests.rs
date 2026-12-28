@@ -724,26 +724,6 @@ fn a_shell_that_does_not_answer_is_not_asked_again() {
     assert_eq!(shell.ask(long, || false), Some(false));
 }
 
-/// Whoever comes while another waits for the answer waits too, and then asks nothing.
-#[test]
-fn a_shell_that_does_not_answer_one_is_not_asked_by_another() {
-    let shell = Shell::default();
-    let (never, waiting) = mpsc::channel::<()>();
-    let (asked, first_asked) = mpsc::channel();
-    thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            shell.ask(Duration::from_millis(500), move || {
-                asked.send(()).unwrap();
-                waiting.recv().is_ok()
-            })
-        });
-        first_asked.recv().unwrap();
-        assert_eq!(shell.ask(Duration::from_secs(60), || true), None);
-        assert_eq!(first.join().unwrap(), None);
-    });
-    drop(never);
-}
-
 /// Windows would follow it, and make the rest wherever it leads.
 #[test]
 fn what_is_there_is_looked_at_again_after_a_pause() {
