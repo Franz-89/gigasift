@@ -32,7 +32,7 @@ mod target;
 mod words;
 
 use made::Made;
-use target::{new_folder, one};
+use target::{is_local, new_folder, one};
 use words::{drive_kind, failure, no_bin, refused, told, why_stopped};
 
 /// The person at the terminal.
@@ -428,13 +428,17 @@ fn planned<'t>(
         false => (EQUAL[0], equal[1]),
     };
 
+    let mut left_out = None;
     let archive = match actions.archive_size(&trial.folder.join(ZIPPED)) {
         Ok(bytes) => Some(bytes),
         // Unhoard does not zip where a change to a file could not be ruled out.
         Err(unhoard_archive::Error {
             kind: ErrorKind::Io { source, .. },
             ..
-        }) if source.kind() == io::ErrorKind::Unsupported => None,
+        }) if source.kind() == io::ErrorKind::Unsupported => {
+            left_out = Some(source.to_string());
+            None
+        }
         Err(error) => return Err(format!("{ZIPPED} cannot be archived: {error}")),
     };
     let recycled = [node(PLAIN)?, node(FOLDER)?, other];
@@ -472,10 +476,9 @@ fn planned<'t>(
         let why = refused(item.reason);
         talk.say(&format!("  {} is refused: {why}", name(tree, item.node)));
     }
-    if archive.is_none() {
+    if let Some(why) = &left_out {
         talk.say(&format!(
-            "  {ZIPPED} is left out: this disk keeps no time of the last change, as FAT and \
-             exFAT, and Unhoard does not zip there."
+            "  {ZIPPED} is left out, as Unhoard does not zip it: {why}."
         ));
     }
     talk.say(&format!(
@@ -781,6 +784,7 @@ fn platform_of(folder: &Path) -> Result<WinPlatform, String> {
         first.volume_id,
         || volume_of(folder).ok().map(|volume| volume.volume_id),
         |id| WinPlatform::new(folder, &tree, id, Method::Walk),
+        is_local,
     )
     .map_err(not_accepted)
 }
@@ -792,11 +796,12 @@ fn on_its_volume<P>(
     first: u64,
     own: impl FnOnce() -> Option<u64>,
     make: impl Fn(u64) -> io::Result<P>,
+    local: impl Fn(char) -> bool,
 ) -> io::Result<P> {
     let made = make(first);
     // Asking for the volume of a folder follows the links on the way to it.
     let drive = folder.ancestors().last().and_then(Path::to_str);
-    if made.is_ok() || drive.is_some_and(is_substituted) || leads_to_server(folder) {
+    if made.is_ok() || drive.is_some_and(is_substituted) || leads_to_server(folder, &local) {
         return made;
     }
     match own() {
@@ -806,8 +811,18 @@ fn on_its_volume<P>(
 }
 
 /// Whether a link on the way to `folder` leads to a server, or to what cannot be told to be
-/// on this computer. Each link is read, not followed.
-fn leads_to_server(folder: &Path) -> bool {
+/// on this computer. Each link is read, not followed, and a drive that one leads to is touched
+/// only if `local` says it is of this computer. The drive of `folder` itself was named by the
+/// user.
+fn leads_to_server(folder: &Path, local: &dyn Fn(char) -> bool) -> bool {
+    let letter = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(char::from(letter)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let named = letter(folder);
     let mut path = folder.to_owned();
     // As many links in a row as Windows itself follows, and more.
     for _ in 0..64 {
@@ -822,12 +837,10 @@ fn leads_to_server(folder: &Path) -> bool {
             return true;
         };
         let target = parent.join(target);
-        let on_a_drive = matches!(
-            target.components().next(),
-            Some(Component::Prefix(prefix))
-                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-        );
-        if !on_a_drive {
+        let Some(drive) = letter(&target) else {
+            return true;
+        };
+        if named != Some(drive) && !local(drive) {
             return true;
         }
         path = target.join(rest);

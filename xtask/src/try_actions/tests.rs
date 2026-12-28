@@ -89,8 +89,8 @@ struct Stand {
     asked: RefCell<Vec<u64>>,
     odd: Odd,
     archives: Vec<PathBuf>,
-    /// The disk keeps no time of the last change, as FAT and exFAT.
-    no_change_time: bool,
+    /// Why the archive platform refuses the folder to be zipped, as unsupported.
+    no_zip: Option<&'static str>,
 }
 
 /// What the stand-in does wrong.
@@ -123,7 +123,7 @@ impl Stand {
             asked: RefCell::default(),
             odd: Odd::Nothing,
             archives: Vec::new(),
-            no_change_time: false,
+            no_zip: None,
         }
     }
 
@@ -250,13 +250,13 @@ impl Actions for Stand {
     }
 
     fn archive_size(&self, folder: &Path) -> Result<u64, unhoard_archive::Error> {
-        match self.no_change_time {
-            true => Err(unhoard_archive::ErrorKind::Io {
+        match self.no_zip {
+            Some(reason) => Err(unhoard_archive::ErrorKind::Io {
                 path: folder.to_owned(),
-                source: io::ErrorKind::Unsupported.into(),
+                source: io::Error::new(io::ErrorKind::Unsupported, reason),
             }
             .into()),
-            false => archive_size(folder),
+            None => archive_size(folder),
         }
     }
 
@@ -464,28 +464,35 @@ fn an_identity_that_cannot_be_had_ends_the_trial() {
 }
 
 #[test]
-fn a_disk_without_the_time_of_the_last_change_leaves_the_zip_out() {
-    let (_temp, folder) = place();
-    let mut stand = Stand::new();
-    stand.no_change_time = true;
-    let script = Script::default()
-        .answer("yes")
-        .then(stand.restore(&folder, "plain.txt"))
-        .answer("yes");
-
-    let (fine, said) = tried(&folder, script, &mut stand);
-
-    assert!(!fine);
-    assert_eq!(stand.operated.get(), 1, "{said}");
-    assert_eq!(stand.freed.get(), 1, "{said}");
-    assert!(folder.join("to-zip").join("text-1.txt").exists());
-    for expected in [
-        "to-zip is left out: this disk keeps no time of the last change",
-        "not a complete trial",
+fn a_zip_that_is_left_out_says_the_reason_that_was_given() {
+    for reason in [
+        "the disk keeps no time of the last change, so no change could be ruled out",
+        "it is, or may be, on a network volume, where no change could be ruled out",
     ] {
-        assert!(said.contains(expected), "{expected}: {said}");
+        let (_temp, folder) = place();
+        let mut stand = Stand::new();
+        stand.no_zip = Some(reason);
+        let script = Script::default()
+            .answer("yes")
+            .then(stand.restore(&folder, "plain.txt"))
+            .answer("yes");
+
+        let (fine, said) = tried(&folder, script, &mut stand);
+
+        assert!(!fine);
+        assert_eq!(stand.operated.get(), 1, "{said}");
+        assert_eq!(stand.freed.get(), 1, "{said}");
+        assert!(folder.join("to-zip").join("text-1.txt").exists());
+        let expected = format!("to-zip is left out, as Unhoard does not zip it: {reason}.");
+        assert!(said.contains(&expected), "{said}");
+        assert_eq!(
+            said.contains("time of the last change"),
+            reason.contains("time of the last change"),
+            "{said}"
+        );
+        assert!(said.contains("not a complete trial"), "{said}");
+        assert!(!said.contains("The trial failed"), "{said}");
     }
-    assert!(!said.contains("The trial failed"), "{said}");
 }
 
 /// What a sync program keeps in the cloud is a reparse point too, and leads nowhere else.
@@ -548,7 +555,7 @@ fn the_volume_of_a_folder_is_not_told_by_the_words_of_an_error() {
         _ => Err(io::Error::other("said otherwise")),
     };
 
-    let made = on_its_volume(temp.path(), 1, || Some(2), make);
+    let made = on_its_volume(temp.path(), 1, || Some(2), make, |_| true);
 
     assert!(matches!(made, Ok(2)));
 }
@@ -561,8 +568,8 @@ fn a_link_to_a_server_on_the_way_is_told_without_following_it() {
     fs::create_dir(&plain).unwrap();
     let local = temp.path().join("local");
     junction(&local, &plain);
-    assert!(!leads_to_server(&plain));
-    assert!(!leads_to_server(&local));
+    assert!(!leads_to_server(&plain, &|_| true));
+    assert!(!leads_to_server(&local, &|_| true));
 
     let link = plain.join("link");
     if std::os::windows::fs::symlink_dir(r"\\localhost\no-such-share", &link).is_err() {
@@ -570,15 +577,65 @@ fn a_link_to_a_server_on_the_way_is_told_without_following_it() {
         return;
     }
     for given in [link.clone(), link.join("below"), local.join("link")] {
-        assert!(leads_to_server(&given), "{}", given.display());
+        assert!(leads_to_server(&given, &|_| true), "{}", given.display());
     }
     let made = on_its_volume(
         &link,
         1,
         || panic!("the volume was asked for"),
         |_| Err::<(), _>(io::Error::other("leads to a server")),
+        |_| true,
     );
     assert!(made.is_err());
+}
+
+/// Nothing is asked of a drive that a link leads to before the kind of the drive is known. The
+/// stand-in answers for a letter that no drive has, so nothing can be asked of one.
+#[test]
+fn a_drive_that_a_link_leads_to_is_asked_about_before_it_is_touched() {
+    let temp = tempfile::tempdir().unwrap();
+    let named = temp.path().to_str().unwrap().chars().next().unwrap();
+    let other = ('D'..='Z')
+        .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
+        .unwrap();
+    let link = temp.path().join("link");
+    if std::os::windows::fs::symlink_dir(format!(r"{other}:\photos"), &link).is_err() {
+        eprintln!("skipped: no right to make a symbolic link");
+        return;
+    }
+    let asked = RefCell::new(Vec::new());
+    let answer = |kind: bool| {
+        let asked = &asked;
+        move |letter: char| {
+            asked.borrow_mut().push(letter);
+            kind
+        }
+    };
+
+    assert!(leads_to_server(&link, &answer(false)));
+    assert_eq!(*asked.borrow(), [other]);
+    assert!(!leads_to_server(&link, &answer(true)));
+    let made = on_its_volume(
+        &link,
+        1,
+        || panic!("the volume was asked for"),
+        |_| Err::<(), _>(io::Error::other("leads to a server")),
+        answer(false),
+    );
+    assert!(made.is_err());
+
+    // The drive that was named is the user's own choice, through a link or not.
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let local = temp.path().join("local");
+    junction(&local, &plain);
+    asked.borrow_mut().clear();
+    assert!(!leads_to_server(&local, &answer(false)));
+    assert!(!leads_to_server(
+        Path::new(&format!(r"{named}:\")),
+        &answer(false)
+    ));
+    assert!(asked.borrow().is_empty());
 }
 
 /// What another program does to the folder of the trial.

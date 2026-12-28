@@ -113,10 +113,15 @@ fn is_device(name: &str) -> bool {
 }
 
 /// Whether the letter is that of a drive of this computer, and no other name for a folder.
-fn is_local(letter: char) -> bool {
+/// Nothing is asked of the drive itself.
+pub(super) fn is_local(letter: char) -> bool {
     let root = format!(r"{letter}:\");
+    // First, as what a substituted drive stands for can be on a server.
+    if is_substituted(&root) {
+        return false;
+    }
     let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
     // SAFETY: `wide` is null-terminated.
     let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
-    matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK) && !is_substituted(&root)
+    matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK)
 }
