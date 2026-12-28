@@ -17,6 +17,11 @@
 //! share deletion makes Windows refuse; who shares it has agreed that the file may go, does not
 //! show, and is not looked for: it loses what it writes there.
 //!
+//! On FAT and exFAT, which know neither a journal nor the date of the last change, a program that
+//! writes a file again with the same size and puts its date back, between the last look at the item
+//! and its deletion, does not show either, and that content is lost. Only never deleting there
+//! would prevent it, on disks that have no Recycle Bin.
+//!
 //! The same handle makes the end certain: the mark could be taken back only through another one
 //! with the right to delete, which nobody can have. Closing it reports nothing, so what is said
 //! to be gone was looked for: a folder goes only if Windows finds nothing in it, and the item
@@ -27,6 +32,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::mem;
+use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::vec;
@@ -49,7 +55,8 @@ use super::WinPlatform;
 use super::hooks::{self, Change, Step};
 use super::item::{
     CLOUD_ONLY, Grip, Held, Told, ask, basic_info, changed, check_place, descend, entry_failure,
-    failure, is_away, is_deleted, kind_of, link_data, listed, next_entries, now, refused, regrip,
+    failure, is_away, is_deleted, kind_of, link_data, list, listed, next_entries, now, refused,
+    regrip,
 };
 use crate::relative::open_at;
 use crate::volume::QuietErrors;
@@ -89,7 +96,12 @@ impl WinPlatform {
         let (seen, asked) = seen.ok_or_else(|| refused("nobody has looked at what it is"))?;
         let is_folder = seen.state.kind == Kind::Directory;
         if is_folder && seen.state.cloud {
-            return Err(refused(CLOUD_ONLY));
+            // Not opened again: there is nothing to delete by.
+            return Err(if is_deleted(&item) {
+                Failure::Missing
+            } else {
+                refused(CLOUD_ONLY)
+            });
         }
         let grip = if is_folder {
             Grip::EMPTYING
@@ -319,6 +331,10 @@ impl Emptying<'_> {
             if told.cloud {
                 return self.keep(refused(CLOUD_ONLY));
             }
+            // It may have left this disk meanwhile, and listing it would bring it back.
+            if let Err(why) = check_local(&file, Some(&level.folder), place) {
+                return self.keep(why);
+            }
             return Fate::Entered(Level::new(file, hindered, place, self.calls));
         }
         // No way of sharing a link keeps anyone from changing where it leads.
@@ -360,7 +376,8 @@ impl Emptying<'_> {
             hooks::reached(Step::FolderEmptied);
             let deletion = level.hindered.map_or_else(
                 || {
-                    check_emptied(&level.folder, above, place)?;
+                    // What is only in the cloud would go with it, and nobody was asked.
+                    check_local(&level.folder, above, place)?;
                     // Windows refuses if anything is in it, and lets nothing in from then on.
                     mark(&level.folder)
                 },
@@ -387,9 +404,8 @@ impl Emptying<'_> {
     }
 }
 
-/// Whether what was gone through is still a folder that has all its content here: what is only in
-/// the cloud would go with it, and nobody was asked.
-fn check_emptied(folder: &File, above: Option<&File>, place: &[u16]) -> Result<(), Failure> {
+/// Whether what is open is still a folder that has all its content on this disk.
+fn check_local(folder: &File, above: Option<&File>, place: &[u16]) -> Result<(), Failure> {
     let told = ask(folder).map_err(entry_failure)?;
     if told.kind != Kind::Directory {
         return Err(refused("a folder has become a link"));
@@ -437,6 +453,22 @@ fn open(folder: &File, entry: &walk::Entry) -> Result<Option<Opened>, Failure> {
 /// nothing is marked. Where Windows leaves it in doubt this is no failure: only the listing tells,
 /// after the handle is closed.
 fn mark(file: &File) -> Result<(), Failure> {
+    match try_mark(file) {
+        // A driver on the way can report an error for what the disk has done.
+        Err(why) if set_mark(file, false).is_ok() || holds_something(file) => Err(why),
+        _ => Ok(()),
+    }
+}
+
+/// Whether what is open is a folder that lists an entry: no disk marks such a one.
+fn holds_something(file: &File) -> bool {
+    let mut buffer = vec![0u64; BUFFER_WORDS];
+    let listed = list(file, &mut buffer, &mut |_| Ok(ControlFlow::Break(())));
+    listed.is_ok_and(|listed| listed.is_break())
+}
+
+/// [`mark`], but if it fails there may be a mark all the same.
+fn try_mark(file: &File) -> Result<(), Failure> {
     let flags = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
@@ -445,7 +477,9 @@ fn mark(file: &File) -> Result<(), Failure> {
     };
     let marked = if hooks::knows_flags() {
         // SAFETY: the information class takes this type.
-        unsafe { set(file, FileDispositionInfoEx, &flags) }
+        hooks::asked(Change::Mark, || unsafe {
+            set(file, FileDispositionInfoEx, &flags)
+        })
     } else {
         Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32))
     };
@@ -476,18 +510,23 @@ fn mark_failure(error: io::Error) -> Failure {
     }
 }
 
-/// [`mark`] on FAT, exFAT and some shares, which do not delete what is read-only.
-fn mark_without_flags(file: &File) -> Result<(), Failure> {
-    let delete = |delete: bool| {
-        let information = FILE_DISPOSITION_INFO {
-            DeleteFile: delete.into(),
-        };
-        // SAFETY: the information class takes this type.
-        unsafe { set(file, FileDispositionInfo, &information) }
+/// Marks for deletion or takes any mark back, in the way that every file system knows.
+fn set_mark(file: &File, delete: bool) -> io::Result<()> {
+    let information = FILE_DISPOSITION_INFO {
+        DeleteFile: delete.into(),
     };
+    let change = if delete { Change::Mark } else { Change::Unmark };
+    // SAFETY: the information class takes this type.
+    hooks::asked(change, || unsafe {
+        set(file, FileDispositionInfo, &information)
+    })
+}
+
+/// [`try_mark`] on FAT, exFAT and some shares, which do not delete what is read-only.
+fn mark_without_flags(file: &File) -> Result<(), Failure> {
     let attributes = basic_info(file).map_err(failure)?.FileAttributes;
     if attributes & FILE_ATTRIBUTE_READONLY == 0 {
-        return delete(true).map_err(mark_failure);
+        return set_mark(file, true).map_err(mark_failure);
     }
 
     let marking = regrip(file, Grip::MARKING)?;
@@ -503,24 +542,17 @@ fn mark_without_flags(file: &File) -> Result<(), Failure> {
         // SAFETY: the information class takes this type.
         unsafe { set(&marking, FileBasicInfo, &information) }
     };
-    let put_back =
-        || hooks::allowed(Change::ReadOnlyAgain).and_then(|()| set_attributes(attributes));
+    let put_back = || hooks::asked(Change::ReadOnlyAgain, || set_attributes(attributes));
     set_attributes(attributes & !FILE_ATTRIBUTE_READONLY).map_err(failure)?;
     hooks::reached(Step::ReadOnlyLifted);
-    let marked = delete(true).map_err(mark_failure);
+    let marked = set_mark(file, true).map_err(mark_failure);
     // Whatever came of it, and before the file goes: another name of it can be given at any time,
     // and once this one is gone nothing here leads to the others.
     let Err(error) = put_back() else {
         return marked;
     };
-    if marked.is_ok() {
-        let unmarked = hooks::allowed(Change::Unmark).and_then(|()| delete(false));
-        if unmarked.is_err() {
-            // The mark may still be carried out.
-            _ = put_back();
-            return Ok(());
-        }
-    }
+    // It may be the mark that keeps Windows from it. Whether one is left, `mark` finds out.
+    _ = set_mark(file, false);
     match put_back() {
         Ok(()) => Err(marked.err().unwrap_or_else(|| failure(error))),
         Err(error) => Err(refused(&format!(
@@ -551,7 +583,6 @@ unsafe fn set<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, information: &T)
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::ops::ControlFlow;
     use std::panic::{self, AssertUnwindSafe};
     use std::path::Path;
 
@@ -560,16 +591,19 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_OPEN;
 
     use super::*;
+    use crate::setup::make_old;
     use crate::view::View;
     use crate::walk::WalkScanner;
 
-    /// `folder` with `inner`, `file`, and `record` for either.
+    /// `folder` with `inner`, `file`, and `record` for either. Without a journal, what was just
+    /// written is not deleted.
     fn some_items() -> (TempDir, WinPlatform) {
         let folder = TempDir::new().unwrap();
         let root = folder.path();
         fs::create_dir(root.join("folder")).unwrap();
         for name in [r"folder\inner", "file", "record"] {
             fs::write(root.join(name), name).unwrap();
+            make_old(&root.join(name));
         }
         let scanner = WalkScanner {
             root: root.to_path_buf(),
@@ -651,6 +685,7 @@ mod tests {
             assert_eq!(there(root), ["folder", "file", "record"]);
 
             // Gone as far as Windows was asked, but its name is still there.
+            make_old(&root.join("file"));
             let held = with_record(&disk, root, "file");
             let _asking = open_item(&disk, root, "file");
             let expected = match old {

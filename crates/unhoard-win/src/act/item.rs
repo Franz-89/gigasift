@@ -1061,7 +1061,7 @@ pub(super) fn listed(folder: &File, name: &OsStr) -> Result<walk::Entry, Failure
 }
 
 /// Gives every entry of an open folder to `take`, from the first one on, until that breaks.
-fn list(
+pub(super) fn list(
     folder: &File,
     buffer: &mut [u64],
     take: &mut dyn FnMut(walk::Entry) -> Result<ControlFlow<()>, Failure>,

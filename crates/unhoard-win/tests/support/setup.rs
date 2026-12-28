@@ -8,14 +8,25 @@ use std::time::{Duration, SystemTime};
 
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 
-/// The name of an entry, before any path is made with it: one that would lead out of its folder
-/// ends the test.
+/// The name of an entry, before any path is made with it: one that Windows could take for
+/// something else, a device or another entry, ends the test.
 #[allow(dead_code, reason = "not every test does")]
 pub fn plain_name(name: &[u8]) -> &str {
     let name = str::from_utf8(name).unwrap();
-    let leads = name.is_empty() || name == "." || name == "..";
-    assert!(!leads && !name.contains(['\\', '/', ':', '\0']), "{name:?}");
+    let special = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
+    let plain = !name.is_empty() && !name.ends_with(['.', ' ']) && !name.contains(special);
+    assert!(plain && !is_device(name), "{name:?}");
     name
+}
+
+/// Whether Windows may take this name for a device, in whatever folder and with any extension.
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let port = ["COM", "LPT"].iter().find_map(|at| stem.strip_prefix(at));
+    let numbers = "0123456789¹²³";
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"].contains(&stem.as_str())
+        || port.is_some_and(|port| port.chars().count() == 1 && numbers.contains(port))
 }
 
 /// Makes a folder that was not there: through a link already there, what is then written into it

@@ -34,7 +34,9 @@ use unhoard_core::scan::{
 };
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
 use unhoard_dupes::{Options, Source, find, verify};
-use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, forget, forget_ids};
+use unhoard_win::act::{
+    ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, misreport,
+};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
@@ -42,7 +44,7 @@ use unhoard_win::store::{Opened, Store, open};
 use unhoard_win::volume::{Volume, is_elevated, list_volumes, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY, WAIT_OBJECT_0,
+    ERROR_GEN_FAILURE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, LUA_TOKEN,
@@ -2825,6 +2827,19 @@ impl Doomed {
         let same = self.write_twice();
         println!("two writes with the same date: {same}");
         assert!(same || !local);
+
+        // Marked by the disk, and yet a driver on the way reports an error.
+        let marked = path("marked");
+        fs::write(&marked, "text").unwrap();
+        make_old(&marked);
+        set_read_only(&marked);
+        let failing = misreport(Change::Mark, u32::MAX, ERROR_GEN_FAILURE);
+        let deletion = self.delete("marked", |_| true);
+        assert!(matches!(deletion, Err(Failure::Other(_))), "{deletion:?}");
+        assert_eq!(fs::read(&marked).unwrap(), b"text");
+        assert!(is_read_only(&marked));
+        drop(failing);
+        assert_eq!(self.delete("marked", |_| true), Ok(Deletion::Whole));
 
         // All together, but for what is refused, in use or new.
         let reader = File::open(path(r"item\used")).unwrap();

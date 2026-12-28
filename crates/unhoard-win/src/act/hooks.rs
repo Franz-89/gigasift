@@ -4,11 +4,11 @@
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use set::{
-    Listed, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, no_journal, old_disk,
-    refuse, reopen_as,
+    Listed, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, misreport, no_journal,
+    old_disk, refuse, reopen_as,
 };
 #[cfg(any(test, feature = "test-hooks"))]
-pub(super) use set::{allowed, identified, journaled, knows_flags, listed, reached, reopened};
+pub(super) use set::{asked, identified, journaled, knows_flags, listed, reached, reopened};
 
 /// What has just been done, and nothing after it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,6 +30,8 @@ pub enum Step {
 /// What Windows can be made to refuse, as a server that is gone or a filter would.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Change {
+    /// Marking for deletion, in whatever way.
+    Mark,
     /// Making a file read-only again.
     ReadOnlyAgain,
     /// Taking the mark for deletion back.
@@ -63,8 +65,8 @@ mod unset {
     }
 
     #[inline]
-    pub fn allowed(_: Change) -> io::Result<()> {
-        Ok(())
+    pub fn asked(_: Change, ask: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        ask()
     }
 
     #[inline]
@@ -76,7 +78,7 @@ mod unset {
     }
 }
 #[cfg(not(any(test, feature = "test-hooks")))]
-pub(super) use unset::{allowed, identified, journaled, knows_flags, listed, reached, reopened};
+pub(super) use unset::{asked, identified, journaled, knows_flags, listed, reached, reopened};
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod set {
@@ -93,12 +95,21 @@ mod set {
     /// Something to do once, at the next such step.
     type Act = (Step, Box<dyn FnOnce()>);
 
+    struct Refusal {
+        change: Change,
+        /// How many times are left.
+        times: u32,
+        error: u32,
+        /// Windows is asked all the same.
+        carried_out: bool,
+    }
+
     thread_local! {
         static ACTS: RefCell<Vec<Act>> = const { RefCell::new(Vec::new()) };
         static LISTED: RefCell<Vec<(OsString, u32)>> = const { RefCell::new(Vec::new()) };
         static OLD_DISK: Cell<bool> = const { Cell::new(false) };
         static NO_JOURNAL: Cell<bool> = const { Cell::new(false) };
-        static REFUSED: RefCell<Vec<(Change, u32)>> = const { RefCell::new(Vec::new()) };
+        static REFUSED: RefCell<Vec<Refusal>> = const { RefCell::new(Vec::new()) };
         static FORGOTTEN: Cell<u32> = const { Cell::new(0) };
         static REOPENED: RefCell<Option<File>> = const { RefCell::new(None) };
     }
@@ -176,7 +187,25 @@ mod set {
     /// asked, until what is returned is dropped.
     #[must_use]
     pub fn refuse(change: Change, times: u32) -> Refused {
-        REFUSED.with_borrow_mut(|all| all.push((change, times)));
+        refusal(change, times, ERROR_GEN_FAILURE, false)
+    }
+
+    /// The next `times` that this thread asks Windows for `change`, that is done and yet answered
+    /// with `error`, until what is returned is dropped.
+    #[must_use]
+    pub fn misreport(change: Change, times: u32, error: u32) -> Refused {
+        refusal(change, times, error, true)
+    }
+
+    fn refusal(change: Change, times: u32, error: u32, carried_out: bool) -> Refused {
+        REFUSED.with_borrow_mut(|all| {
+            all.push(Refusal {
+                change,
+                times,
+                error,
+                carried_out,
+            });
+        });
         Refused(change)
     }
 
@@ -184,19 +213,24 @@ mod set {
 
     impl Drop for Refused {
         fn drop(&mut self) {
-            REFUSED.with_borrow_mut(|all| all.retain(|(change, _)| *change != self.0));
+            REFUSED.with_borrow_mut(|all| all.retain(|refusal| refusal.change != self.0));
         }
     }
 
-    pub fn allowed(change: Change) -> io::Result<()> {
+    pub fn asked(change: Change, ask: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let refused = REFUSED.with_borrow_mut(|all| {
-            let left = all.iter_mut().find(|(of, left)| *of == change && *left > 0);
-            left.map(|(_, left)| *left -= 1).is_some()
+            let mut left = all.iter_mut().filter(|refusal| refusal.times > 0);
+            let refusal = left.find(|refusal| refusal.change == change)?;
+            refusal.times -= 1;
+            Some((refusal.error, refusal.carried_out))
         });
-        if refused {
-            return Err(io::Error::from_raw_os_error(ERROR_GEN_FAILURE as i32));
+        let Some((error, carried_out)) = refused else {
+            return ask();
+        };
+        if carried_out {
+            ask()?;
         }
-        Ok(())
+        Err(io::Error::from_raw_os_error(error as i32))
     }
 
     /// The next handle that is opened again is this one, as a server may answer that opens

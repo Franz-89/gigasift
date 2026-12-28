@@ -20,11 +20,13 @@ use tempfile::TempDir;
 use unhoard_actions::{Deletion, Entry, Failure, Kind, State};
 use unhoard_core::scan::{Progress, Scanner};
 use unhoard_win::act::{
-    Change, Held, OldDisk, Step, WinPlatform, at, forget, forget_ids, list_as, no_journal,
-    old_disk, refuse,
+    Change, Held, OldDisk, Step, WinPlatform, at, forget, forget_ids, list_as, misreport,
+    no_journal, old_disk, refuse,
 };
 use unhoard_win::walk::WalkScanner;
-use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -972,23 +974,13 @@ fn an_item_that_changed_since_it_was_looked_at_is_not_deleted() {
     });
 }
 
-/// Dates do not tell two writes of the same instant: only the journal of the volume does, which
-/// the volumes of Windows usually have.
+/// Dates do not tell two writes of the same instant: only the journal of the volume does, where
+/// there is one.
 #[test]
 fn an_item_written_twice_in_an_instant_is_not_deleted() {
     let disk = Disk::new(some_items);
-    let path = disk.path(r"item\a");
-    let journal = Command::new("fsutil")
-        .args(["usn", "readdata"])
-        .arg(&path)
-        .output();
-    if !journal.is_ok_and(|output| output.status.success()) {
-        let _ = writeln!(std::io::stderr(), "skipped: no journal on this volume");
-        return;
-    }
     write_twice(&disk);
-    // There it need not be old.
-    fs::write(&path, "3").unwrap();
+    make_old(&disk.path(r"item\a"));
     let held = disk.checked(r"item\a");
     assert_eq!(disk.platform.delete(held, &mut |_| true), WHOLE);
 }
@@ -1323,14 +1315,70 @@ fn a_file_that_stays_and_is_no_longer_read_only_is_told() {
     assert!(!is_read_only(&file));
     assert!(told("item"));
 
-    // Nor is it hidden by what stopped the deletion. Nothing was marked then, so that nothing
-    // need be taken back.
-    let _no_unmark = refuse(Change::Unmark, u32::MAX);
+    // Nor is it hidden by what stopped the deletion.
     set_read_only(&file);
     let view = View::of(&file);
     assert!(told("file"));
     drop(view);
     assert_eq!(disk.left("."), set(&["file", "item", r"item\only"]));
+}
+
+/// A filter can fail after the disk has done what it was asked.
+#[test]
+fn a_mark_that_was_made_and_reported_as_an_error_is_taken_back() {
+    both_ways(|way| {
+        for error in [
+            ERROR_GEN_FAILURE,
+            ERROR_ACCESS_DENIED,
+            ERROR_INVALID_PARAMETER,
+        ] {
+            for once_writable in [false, true] {
+                let way = format!("{way}, {error}, {once_writable}");
+                let disk = Disk::new(read_only_items);
+                let _marked = misreport(Change::Mark, u32::MAX, error);
+                for (name, item) in [("file", "file"), (r"item\only", "item")] {
+                    let _again = once_writable.then(|| refuse(Change::ReadOnlyAgain, 1));
+                    let deletion = disk.delete(item);
+                    assert!(deletion.is_err(), "{way}: {deletion:?}");
+                    let path = disk.path(name);
+                    assert_eq!(fs::read(&path).unwrap(), b"text", "{way}");
+                    assert!(is_read_only(&path), "{way}");
+                }
+            }
+        }
+
+        // As a disk that does not know the flags would answer, which is then asked without.
+        let disk = Disk::new(read_only_items);
+        let once = misreport(Change::Mark, 1, ERROR_INVALID_PARAMETER);
+        let deletion = disk.delete("file");
+        assert_eq!(deletion.is_ok(), way == "with flags", "{deletion:?}");
+        assert_eq!(disk.is_there("file"), deletion.is_err());
+        drop(once);
+    });
+}
+
+/// Neither error tells whether the file goes.
+#[test]
+fn where_a_mark_may_be_left_the_folder_tells_what_became_of_it() {
+    both_ways(|way| {
+        let _no_unmark = refuse(Change::Unmark, u32::MAX);
+        for error in [ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER] {
+            let _marked = misreport(Change::Mark, u32::MAX, error);
+            let disk = Disk::new(read_only_items);
+            assert_eq!(disk.delete("file"), WHOLE, "{way}, {error}");
+            assert_eq!(disk.delete("item"), WHOLE, "{way}, {error}");
+            assert_eq!(disk.left("."), set(&[]), "{way}, {error}");
+        }
+
+        let _never = refuse(Change::Mark, u32::MAX);
+        let disk = Disk::new(read_only_items);
+        assert_eq!(disk.delete("file"), partial(1), "{way}");
+        assert_eq!(disk.delete("item"), partial(2), "{way}");
+        assert_eq!(disk.left("."), set(&["file", "item", r"item\only"]));
+        for name in ["file", r"item\only"] {
+            assert!(is_read_only(&disk.path(name)), "{way}: {name}");
+        }
+    });
 }
 
 /// What is in it by then was never shown to anybody.
@@ -1355,6 +1403,41 @@ fn a_folder_that_only_the_cloud_can_list_by_now_stays() {
             assert_eq!(disk.left("item"), set(stays), "{way}: {name}");
         }
     });
+}
+
+/// Nothing in it is asked for: listing it would bring it here.
+#[test]
+fn a_folder_that_only_the_cloud_can_list_once_approved_is_not_entered() {
+    both_ways(|way| {
+        for name in ["sub", "deep"] {
+            let disk = Disk::new(some_items);
+            let (deletion, log) = disk.delete_if("item", |path| {
+                if path.ends_with(name) {
+                    mem::forget(list_as(name, FILE_ATTRIBUTE_RECALL_ON_OPEN));
+                }
+                true
+            });
+            drop(list_as(name, 0));
+            let (stays, left): (&[_], _) = match name {
+                "sub" => (&ALL[2..7], 2),
+                _ => (&["sub", r"sub\deep", r"sub\deep\d", r"sub\deep\e"], 3),
+            };
+            assert_eq!(deletion, partial(left), "{way}: {name}");
+            assert_eq!(disk.left("item"), set(stays), "{way}: {name}");
+            let inside = format!(r"{name}\");
+            assert!(!log.paths().iter().any(|path| path.contains(&inside)));
+        }
+    });
+}
+
+#[test]
+fn a_folder_only_in_the_cloud_that_somebody_deleted_is_missing() {
+    let disk = Disk::new(some_items);
+    let _listed = list_as("item", FILE_ATTRIBUTE_RECALL_ON_OPEN);
+    let held = disk.checked("item");
+    fs::remove_dir_all(disk.path("item")).unwrap();
+    let deletion = disk.platform.delete(held, &mut |_| true);
+    assert_eq!(deletion, Err(Failure::Missing));
 }
 
 #[test]
@@ -1405,11 +1488,15 @@ fn no_path_is_made_from_what_is_not_a_plain_name() {
         catch_unwind(AssertUnwindSafe(|| Log::default().take(&entry)))
     };
     for name in [
-        "", ".", "..", r"..\a", r"a\b", r"\a", "/a", "C:", r"C:\a", "a:b", "a\0",
+        "", ".", "..", r"..\a", r"a\b", r"\a", "/a", "C:", r"C:\a", "a:b", "a\0", "a.", "a ",
+        "a. .", "...", " ", "a\n", "a?", "NUL", "nul", "NUL.txt", "nul .a.b", "CON", "con.a",
+        "PRN", "Aux.h", "COM1", "com1.txt", "COM0", "LPT9", "COM¹", "lpt³.a", "CONIN$", "conout$",
     ] {
         assert!(take(name).is_err(), "{name:?}");
     }
-    assert_eq!(take("...a b").unwrap(), "...a b");
+    for name in ["...a b", "a.NUL", "nul1", "COM", "COM10", "console", "COMa"] {
+        assert_eq!(take(name).unwrap(), name);
+    }
 }
 
 #[test]
