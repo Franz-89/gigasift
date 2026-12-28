@@ -60,6 +60,8 @@ struct Stand<'a> {
     opened: Cell<u32>,
     /// Told of each path that is opened, before it is.
     opening: RefCell<Option<Told<'a>>>,
+    /// What opening the paths that end so fails with.
+    closed: Option<(&'a str, Failure)>,
 }
 
 type Told<'a> = Box<dyn FnMut(&Path) + 'a>;
@@ -126,6 +128,9 @@ impl Platform for Stand<'_> {
             .collect();
         if let Some(told) = self.opening.borrow_mut().as_mut() {
             told(&names);
+        }
+        if let Some((_, why)) = self.closed.as_ref().filter(|(end, _)| names.ends_with(end)) {
+            return Err(why.clone());
         }
         let held = self.win.open(path)?;
         let path = names;
@@ -366,6 +371,7 @@ impl Disk {
             reopening: RefCell::new(None),
             opened: Cell::new(0),
             opening: RefCell::new(None),
+            closed: None,
         }
     }
 
@@ -389,12 +395,21 @@ impl Disk {
 
     /// With what is kept, to free what was moved.
     fn operated(&self, plan: &Plan<'_>, groups: &[Group]) -> Operated<PathBuf> {
-        let stand = self.stand(&[], &[]);
+        self.operated_on(plan, groups, &self.stand(&[], &[]), &ArchivePlatform)
+    }
+
+    fn operated_on(
+        &self,
+        plan: &Plan<'_>,
+        groups: &[Group],
+        stand: &Stand<'_>,
+        archive: &dyn unhoard_archive::Platform,
+    ) -> Operated<PathBuf> {
         let source = DupeSource::new(&self.win, &self.tree);
         let parts = Parts {
-            platform: &stand,
+            platform: stand,
             source: &source,
-            archive: &ArchivePlatform,
+            archive,
         };
         operate_with(plan, &parts, groups, &self.data(), &Progress::default()).unwrap()
     }

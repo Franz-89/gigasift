@@ -25,7 +25,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     READ_CONTROL,
 };
 
-use super::stays::{Looked, look};
+use super::forgood::Unchanged;
+use super::stays::{Looked, Sum, look};
 use super::{JOURNAL_LIMIT, LOG_NAME, Noted, OnDisk, Origin, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
@@ -290,7 +291,11 @@ pub(super) fn unchanged(seen: &Seen, held: &File) -> Result<(), Altered> {
 pub(super) enum Standing {
     /// Nothing is needed to stand for it.
     Plain,
-    Archive(Stood),
+    Archive {
+        file: Stood,
+        /// Over what is in it, `None` if the check of the folder then failed.
+        holds: Option<Sum>,
+    },
     /// Every entry of the copies that stayed.
     Copy(Vec<Stood>),
 }
@@ -325,7 +330,10 @@ impl Kept {
         let mut holding = Vec::new();
         match self.items.get(item.path()) {
             Some(Standing::Plain) if !zip => {}
-            Some(Standing::Archive(stood)) if zip => holding.push(held_archive(platform, stood)?),
+            Some(Standing::Archive {
+                file,
+                holds: Some(_),
+            }) if zip => holding.push(held_archive(platform, file)?),
             Some(Standing::Copy(stood)) if !zip => {
                 let copy = |path, why| Unkept::Copy { path, why };
                 holding.push(held_as_it_was(platform, stood, copy)?);
@@ -334,8 +342,11 @@ impl Kept {
         }
         // Last, and so right before the item goes.
         for then in self.looked.get(item.path()).into_iter().flatten() {
-            if let Some(stood) = self.archive_with(&then.names) {
-                holding.push(held_archive(platform, stood)?);
+            if let Some(folder) = &then.archived {
+                let Some(Standing::Archive { file, .. }) = self.items.get(&**folder) else {
+                    return Err((Unkept::Unknown, None));
+                };
+                holding.push(held_archive(platform, file)?);
                 continue;
             }
             let now = look(platform, &then.names, &self.hasher, progress, |_, _| true);
@@ -353,12 +364,12 @@ impl Kept {
         Ok(holding)
     }
 
-    /// The archive that was made, after the look, of a folder that holds what is at `names`.
-    fn archive_with(&self, names: &[Vec<u8>]) -> Option<&Stood> {
-        (1..=names.len()).find_map(|length| match self.items.get(&names[..length])? {
-            Standing::Archive(stood) => Some(stood),
+    /// What the archive of the item holds, if it has one.
+    fn in_archive(&self, item: &[Vec<u8>]) -> Option<Sum> {
+        match self.items.get(item)? {
+            Standing::Archive { holds, .. } => *holds,
             Standing::Plain | Standing::Copy(_) => None,
-        })
+        }
     }
 }
 
@@ -429,7 +440,7 @@ impl<R> Operated<R> {
     pub fn archive<N: AsRef<[u8]>>(&self, item: &[N]) -> Option<PathBuf> {
         let names: Vec<Vec<u8>> = item.iter().map(|name| name.as_ref().to_vec()).collect();
         match self.kept.items.get(&names)? {
-            Standing::Archive(archive) => Some(shown(&archive.names)),
+            Standing::Archive { file, .. } => Some(shown(&file.names)),
             Standing::Plain | Standing::Copy(_) => None,
         }
     }
@@ -462,7 +473,7 @@ pub enum Unkept {
 }
 
 /// How what was to stand for an item fails to.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Altered {
     Missing,
     /// Written to, or another file is there.
@@ -506,15 +517,21 @@ impl fmt::Display for Unkept {
             Self::Archive { path, why } => ("the archive", path, why),
             Self::Copy { path, why } => ("the copy that stayed", path, why),
         };
-        write!(f, "{what} {} ", path.display())?;
-        match why {
-            Altered::Missing => f.write_str("is missing"),
-            Altered::Changed => f.write_str("is not as it was"),
-            Altered::InUse => f.write_str("is in use"),
-            Altered::Untellable => f.write_str(
+        write!(f, "{what} {} {why}", path.display())
+    }
+}
+
+/// Said of what it is about.
+impl fmt::Display for Altered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("is missing"),
+            Self::Changed => f.write_str("is not as it was"),
+            Self::InUse => f.write_str("is in use"),
+            Self::Untellable => f.write_str(
                 "is on a disk that keeps no time of the last change, so it cannot be told",
             ),
-            Altered::Unreadable(why) => write!(f, "cannot be checked: {why}"),
+            Self::Unreadable(why) => write!(f, "cannot be checked: {why}"),
         }
     }
 }
@@ -556,9 +573,11 @@ where
     let opened = folder.and_then(|folder| open_journal(&folder, |_| Ok(())));
     let mut holding = Vec::new();
     let mut rescan = Vec::new();
+    let checked = Unchanged::new(platform, &kept.hasher);
     let mut check = |item: &InBin<P::Receipt>| {
         // What was held for the last item is let go.
         holding.clear();
+        checked.expect(kept.in_archive(item.path()));
         match kept.check(item, platform, progress) {
             Ok(hold) => {
                 holding = hold;
@@ -571,7 +590,7 @@ where
         }
     };
     let free =
-        |ledger: &mut dyn Ledger| free_now(bin, consent, platform, &mut check, ledger, progress);
+        |ledger: &mut dyn Ledger| free_now(bin, consent, &checked, &mut check, ledger, progress);
     let freed = match opened {
         Ok((_held, mut journal)) => free(&mut journal),
         Err(error) => free(&mut Unwritten(Some(error))),

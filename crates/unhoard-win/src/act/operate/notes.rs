@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
+use std::ops::Deref;
 
 use unhoard_actions::{Action, Item, Kind, State};
 use unhoard_core::record::Flags;
@@ -11,6 +12,32 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Group;
 
 use super::{Names, Over, owned, still_there};
+
+/// A tree that is asked for the way up from a node here alone, so that the tests can count it.
+#[derive(Clone, Copy)]
+struct Counted<'a>(&'a Tree);
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked for a way up.
+    pub(super) static WAYS_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Counted<'_> {
+    fn is_unplaced(self, node: NodeId) -> bool {
+        #[cfg(test)]
+        WAYS_UP.set(WAYS_UP.get() + 1);
+        self.0.is_unplaced(node)
+    }
+}
+
+impl Deref for Counted<'_> {
+    type Target = Tree;
+
+    fn deref(&self) -> &Tree {
+        self.0
+    }
+}
 
 /// The groups that some items take from.
 #[derive(Debug)]
@@ -22,8 +49,6 @@ pub(super) struct Noted {
 
 #[derive(Debug)]
 struct NotedGroup {
-    /// The place of the group among those given.
-    index: usize,
     /// As it was found, without its members: they were told by ids of the tree of that moment.
     group: Group,
     /// The place in `members` of the one to keep.
@@ -64,11 +89,13 @@ impl Entry {
 
 /// Tells entries of a tree, each folder and the names of each file gone through once.
 pub(super) struct Entries<'a, L> {
-    tree: &'a Tree,
+    tree: Counted<'a>,
     lasting: L,
-    hasher: &'a RandomState,
+    pub(super) hasher: &'a RandomState,
     /// `None` for a folder that holds an entry that cannot be known again.
     folders: HashMap<NodeId, Option<(u64, u64)>>,
+    /// Of those, the ones that hold something only in the cloud.
+    away: HashSet<NodeId>,
     /// The sizes of the files with several names, by their ids.
     linked: HashMap<u64, u64>,
 }
@@ -76,12 +103,26 @@ pub(super) struct Entries<'a, L> {
 impl<'a, L: Fn(u64) -> bool> Entries<'a, L> {
     pub(super) fn new(tree: &'a Tree, lasting: L, hasher: &'a RandomState) -> Self {
         Self {
-            tree,
+            tree: Counted(tree),
             lasting,
             hasher,
             folders: HashMap::new(),
+            away: HashSet::new(),
             linked: HashMap::new(),
         }
+    }
+
+    /// Whether the look at the disk before an item goes can find `node` at all. What the tree says
+    /// is only in the cloud, or cannot be known again, or has no place, is never found, so it does
+    /// not count as a copy that stays for what needs that look: the user is told, and decides.
+    pub(super) fn can_be_found(&mut self, node: NodeId) -> bool {
+        let known = !self.tree.is_unplaced(node) && self.of(node).is_some();
+        known && !self.is_away(node)
+    }
+
+    /// Whether `node`, whose folder was gone through, is or holds something only in the cloud.
+    fn is_away(&self, node: NodeId) -> bool {
+        self.tree.flags(node).contains(Flags::CLOUD) || self.away.contains(&node)
     }
 
     pub(super) fn of(&mut self, node: NodeId) -> Option<Entry> {
@@ -160,6 +201,9 @@ impl<'a, L: Fn(u64) -> bool> Entries<'a, L> {
         for &node in order.iter().rev() {
             let mut sum = Some((0u64, 0u64));
             for child in tree.children(node).filter(placed) {
+                if self.is_away(child) {
+                    self.away.insert(node);
+                }
                 let entry = self.own(child);
                 let below = match tree.flags(child).contains(Flags::DIRECTORY) {
                     true => self.folders.get(&child).copied().flatten(),
@@ -192,36 +236,35 @@ pub(super) struct Again {
 }
 
 pub(super) struct TakenGroup {
-    /// The place of the group among those given when they were noted.
-    pub(super) index: usize,
     /// The places in the plan of the items that take from it.
     pub(super) items: Vec<usize>,
     /// Of these the ones that hold a member or lie in one, but for folders to be zipped, whose
     /// archive is a copy. Each with where in the member it lies: nowhere if it holds the whole.
     pub(super) needs: Vec<(usize, Names)>,
-    /// The members that stay as far as the tree tells, the suggested one first. Those in a folder
-    /// to be zipped come last: that is done after all the rest.
+    /// The members that stay as far as the tree tells, and if there are any `needs` can be found on
+    /// the disk, the suggested one first. Those in a folder to be zipped come last: that is done
+    /// after all the rest.
     pub(super) stays: Vec<NodeId>,
     /// Nothing stays, or what is taken is no longer as noted.
     pub(super) lost: bool,
 }
 
 impl Noted {
-    /// Of `groups`, those with a member at, below or above one of `items`. `lasting` tells whether
-    /// an id stays with its file, and `parent_of` is asked about each folder once or twice.
-    pub(super) fn of(
-        tree: &Tree,
+    /// Of `groups`, those with a member at, below or above one of `items`. `parent_of` is asked
+    /// about each folder once or twice.
+    pub(super) fn of<'g, L: Fn(u64) -> bool>(
         items: &[Item],
-        groups: &[Group],
-        lasting: impl Fn(u64) -> bool,
+        groups: impl IntoIterator<Item = &'g Group>,
         parent_of: impl Fn(NodeId) -> Option<NodeId>,
+        entries: &mut Entries<'_, L>,
     ) -> Self {
-        let hasher = RandomState::new();
+        let tree = entries.tree;
         let mut noted = Vec::new();
-        let mut over = Over::new(tree, items, &parent_of);
-        let mut entries = Entries::new(tree, lasting, &hasher);
-        for (index, group) in groups.iter().enumerate() {
-            let there = |&node: &NodeId| still_there(tree, group, node);
+        let mut over = Over::new(tree.0, items, &parent_of);
+        // Nothing takes from any group.
+        let groups = groups.into_iter().take_while(|_| !items.is_empty());
+        for group in groups {
+            let there = |&node: &NodeId| still_there(&tree, group, node);
             let mut members = group.members.iter().copied().filter(there);
             if !members.any(|member| over.touches(member)) {
                 continue;
@@ -239,7 +282,6 @@ impl Noted {
                 });
             }
             noted.push(NotedGroup {
-                index,
                 group: Group {
                     members: Vec::new(),
                     ..group.clone()
@@ -250,17 +292,17 @@ impl Noted {
         }
         Self {
             groups: noted,
-            hasher,
+            hasher: entries.hasher.clone(),
         }
     }
 
-    /// Forgets the groups that none of `items`, which are of `tree`, takes from.
-    pub(super) fn keep_for(&mut self, tree: &Tree, items: &[Item]) {
-        let taken = Paths::of(tree, items);
-        self.groups.retain(|group| {
-            let mut members = group.members.iter();
-            members.any(|member| !taken.over(&member.path).is_nothing())
-        });
+    /// What finds the noted entries in `tree`. `lasting` tells whether an id stays with its file.
+    pub(super) fn entries<'a, L: Fn(u64) -> bool>(
+        &'a self,
+        tree: &'a Tree,
+        lasting: L,
+    ) -> Entries<'a, L> {
+        Entries::new(tree, lasting, &self.hasher)
     }
 
     /// How many groups are noted, and how many members.
@@ -270,13 +312,18 @@ impl Noted {
         (self.groups.len(), members.sum())
     }
 
-    /// The noted members as `tree` has them now, and what `items` take of the groups. What is
-    /// taken goes by path alone; what stays is only what is found as noted.
-    pub(super) fn find(&self, tree: &Tree, items: &[Item], lasting: impl Fn(u64) -> bool) -> Again {
+    /// The noted members as the tree of `entries` has them now, and what `items` take of the
+    /// groups. What is taken goes by path alone; what stays is only what is found as noted.
+    /// `entries` has to be of the same hasher.
+    pub(super) fn find<L: Fn(u64) -> bool>(
+        &self,
+        items: &[Item],
+        entries: &mut Entries<'_, L>,
+    ) -> Again {
+        let tree = entries.tree.0;
         let taken = Paths::of(tree, items);
         let zipped = |item: usize| matches!(items[item].action, Action::Zip { .. });
-        let mut entries = Entries::new(tree, lasting, &self.hasher);
-        let mut folders = Folders::default();
+        let mut folders = Folders::new(tree);
         let mut again = Again {
             groups: Vec::new(),
             changed: HashSet::new(),
@@ -308,7 +355,7 @@ impl Noted {
                     // Out of which something is taken: it is no whole copy.
                     continue;
                 }
-                let found = folders.find(tree, &member.path);
+                let found = folders.find(&member.path);
                 let found =
                     found.filter(|&node| member.seen.is_some() && entries.of(node) == member.seen);
                 match (found, over.nearest) {
@@ -338,8 +385,10 @@ impl Noted {
                 needs.retain(|&(item, _)| !zipped(item));
                 needs.sort_unstable();
                 needs.dedup();
+                if !needs.is_empty() {
+                    stays.retain(|&node| entries.can_be_found(node));
+                }
                 again.taken.push(TakenGroup {
-                    index: noted.index,
                     items: takes,
                     needs,
                     lost: changed || stays.is_empty(),
@@ -384,12 +433,6 @@ struct Taken<'a> {
     itself: bool,
     /// The items below the path.
     below: &'a [usize],
-}
-
-impl Taken<'_> {
-    fn is_nothing(&self) -> bool {
-        self.nearest.is_none() && self.below.is_empty()
-    }
 }
 
 impl Paths {
@@ -437,38 +480,42 @@ impl Paths {
 }
 
 /// Entries found by their names, each folder listed once.
-#[derive(Default)]
 pub(super) struct Folders<'a> {
+    tree: Counted<'a>,
     listed: HashMap<NodeId, HashMap<&'a [u8], Option<NodeId>>>,
 }
 
 impl<'a> Folders<'a> {
-    fn find(&mut self, tree: &'a Tree, path: &[Vec<u8>]) -> Option<NodeId> {
+    pub(super) fn new(tree: &'a Tree) -> Self {
+        Self {
+            tree: Counted(tree),
+            listed: HashMap::new(),
+        }
+    }
+
+    fn find(&mut self, path: &[Vec<u8>]) -> Option<NodeId> {
         let (root, names) = path.split_first()?;
-        let at_root = tree.name(tree.root()) == root;
-        at_root.then(|| self.below(tree, tree.root(), names))?
+        let top = self.tree.root();
+        let at_root = self.tree.name(top) == root;
+        at_root.then(|| self.below(top, names))?
     }
 
     /// What lies at `names` below `folder`.
-    pub(super) fn below(
-        &mut self,
-        tree: &'a Tree,
-        folder: NodeId,
-        names: &[Vec<u8>],
-    ) -> Option<NodeId> {
+    pub(super) fn below(&mut self, folder: NodeId, names: &[Vec<u8>]) -> Option<NodeId> {
         let mut names = names.iter();
-        names.try_fold(folder, |folder, name| self.child(tree, folder, name))
+        names.try_fold(folder, |folder, name| self.child(folder, name))
     }
 
     /// `None` also where two entries have one name.
-    pub(super) fn child(&mut self, tree: &'a Tree, folder: NodeId, name: &[u8]) -> Option<NodeId> {
+    pub(super) fn child(&mut self, folder: NodeId, name: &[u8]) -> Option<NodeId> {
+        let tree = self.tree;
         let listed = self.listed.entry(folder).or_insert_with(|| {
             let mut listed = HashMap::new();
             // What has no place is all below one child of the root.
             let children = tree.children(folder);
             for child in children.filter(|&child| Some(child) != tree.orphans()) {
                 listed
-                    .entry(tree.name(child))
+                    .entry(tree.0.name(child))
                     .and_modify(|found| *found = None)
                     .or_insert(Some(child));
             }

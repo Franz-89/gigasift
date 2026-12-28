@@ -2,6 +2,9 @@
 //! be on the disk right before each goes, whatever the tree says.
 
 use std::os::windows::fs::OpenOptionsExt;
+use std::time::SystemTime;
+
+use unhoard_core::change::{OwnedLink, OwnedRecord};
 
 use super::forgood::{carry_out, delete, lost, place_of, review, review_of, set_aside, with};
 use super::*;
@@ -123,7 +126,7 @@ fn what_was_told_as_lost_goes_without_a_look() {
 
     let (disk, groups) = holders(&["p", "q"]);
     let plan = disk.plan(&["p/dir", "q/dir"], &[]);
-    assert_eq!(left_without_copy(&plan, &groups), [0]);
+    assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0]);
     let done = disk.operated(&plan, &groups);
     assert_eq!(in_bin(done.outcome()), 2, "{:?}", done.outcome().results);
     assert_eq!(deleted(&disk.free(done)), 2);
@@ -421,7 +424,7 @@ fn a_copy_that_failed_once_is_not_looked_at_again() {
 fn a_copy_in_a_folder_that_is_zipped_after_stands_for_the_item() {
     let (disk, groups) = holders(&["p", "q"]);
     let plan = disk.plan(&["p/dir"], &["q/dir"]);
-    assert!(left_without_copy(&plan, &groups).is_empty());
+    assert!(left_without_copy(&disk.win, &plan, &groups).is_empty());
 
     let done = disk.operated(&plan, &groups);
 
@@ -451,6 +454,316 @@ fn nothing_is_freed_once_the_archive_with_the_last_copy_is_gone() {
     assert_eq!(rescanned(&freed.rescan), ["q/dir.zip", "q/dir.zip"]);
 }
 
+/// Has something done right before the folder whose path ends so is opened for the time given: a
+/// folder to be zipped is opened for the first check, for the archive, and for the check right
+/// before the move.
+fn at_opening<'a>(stand: &Stand<'a>, end: &'static str, time: usize, harm: impl Fn() + 'a) {
+    let mut opened = 0;
+    *stand.opening.borrow_mut() = Some(Box::new(move |path| {
+        opened += usize::from(path.ends_with(end));
+        if opened == time && path.ends_with(end) {
+            harm();
+        }
+    }));
+}
+
+/// Carries out the plan with something done to the folder `end` once it was checked, before it is
+/// listed for its archive.
+fn harmed_before_the_archive<'a>(
+    disk: &'a Disk,
+    plan: &Plan<'_>,
+    groups: &[Group],
+    end: &'static str,
+    harm: impl Fn() + 'a,
+) -> Operated<PathBuf> {
+    let stand = disk.stand(&[], &[]);
+    at_opening(&stand, end, 2, harm);
+    disk.operated_on(plan, groups, &stand, &ArchivePlatform)
+}
+
+/// That the item, the first of the plan, is still in the Bin for want of the copy at `path`.
+#[track_caller]
+fn kept_for_want_of(freed: &Released<PathBuf>, path: &Path) {
+    let status = &freed.results[0].status;
+    assert!(!matches!(status, Status::Deleted), "{:?}", freed.results);
+    match unkept(status) {
+        Unkept::Copy { path: found, .. } => assert_eq!(found, path),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The archive has what was written since the copy was looked at, and nothing has what it was.
+#[test]
+fn an_archive_does_not_stand_for_a_copy_that_was_rewritten_before_it_was_made() {
+    let (disk, groups) = holders(&["p", "q"]);
+    let plan = disk.plan(&["p/dir"], &["q/dir"]);
+    let harm = || write_later(&disk.at("q/dir/x"));
+    let done = harmed_before_the_archive(&disk, &plan, &groups, r"q\dir", harm);
+    assert_eq!(in_bin(done.outcome()), 1, "{:?}", done.outcome().results);
+    assert!(disk.at("q/dir.zip").exists() && disk.at("q/dir").exists());
+
+    let freed = disk.free(done);
+
+    kept_for_want_of(&freed, &disk.at("q/dir/x"));
+}
+
+/// A folder that has lost an entry since the scan is still zipped, and its archive lacks it.
+#[test]
+fn an_archive_does_not_stand_for_a_copy_that_was_removed_before_it_was_made() {
+    let (disk, groups) = holders(&["p", "q"]);
+    let plan = disk.plan(&["p/dir"], &["q/dir"]);
+    let harm = || fs::remove_file(disk.at("q/dir/x")).unwrap();
+    let done = harmed_before_the_archive(&disk, &plan, &groups, r"q\dir", harm);
+    assert_eq!(in_bin(done.outcome()), 2, "{:?}", done.outcome().results);
+
+    let freed = disk.free(done);
+
+    kept_for_want_of(&freed, &disk.at("q/dir/x"));
+    assert_eq!(deleted(&freed), 1, "the archive has all of the other");
+}
+
+#[test]
+fn an_archive_stands_for_a_folder_only_with_every_entry_of_it() {
+    for harmed in [None, Some("q/two/data"), Some("q/two/empty")] {
+        let (disk, groups) = holder_of_a_folder();
+        let plan = disk.plan(&["p"], &["q"]);
+        let harm = || match harmed.map(|path| disk.at(path)) {
+            Some(path) if path.is_dir() => fs::remove_dir(path).unwrap(),
+            Some(path) => fs::remove_file(path).unwrap(),
+            None => {}
+        };
+        let done = harmed_before_the_archive(&disk, &plan, &groups, r"scan\q", harm);
+        assert_eq!(in_bin(done.outcome()), 2, "{:?}", done.outcome().results);
+
+        let freed = disk.free(done);
+
+        let expected = if harmed.is_some() { 1 } else { 2 };
+        assert_eq!(deleted(&freed), expected, "{harmed:?}: {:?}", freed.results);
+        assert!(matches!(freed.results[1].status, Status::Deleted));
+    }
+}
+
+/// The archive tells dates finer than a scan does, and counts them from elsewhere.
+#[test]
+fn an_archive_stands_for_a_copy_of_any_date() {
+    let day = Duration::from_secs(24 * 60 * 60);
+    let dates = [
+        SystemTime::UNIX_EPOCH - Duration::from_millis(1_500),
+        SystemTime::UNIX_EPOCH - 130_000 * day,
+        SystemTime::UNIX_EPOCH + 20_000 * day + Duration::from_millis(999),
+    ];
+    for date in dates {
+        let (mut disk, mut groups) = holders(&["p", "q"]);
+        let file = OpenOptions::new().write(true).open(disk.at("q/dir/x"));
+        file.unwrap().set_modified(date).unwrap();
+        (disk.tree, disk.win) = disk.scanned_again();
+        groups[0].members = vec![disk.node("p/dir/x"), disk.node("q/dir/x")];
+        groups[0].keep = groups[0].members[1];
+        let plan = disk.plan(&["p/dir"], &["q/dir"]);
+        let done = disk.operated(&plan, &groups);
+        assert_eq!(in_bin(done.outcome()), 2, "{:?}", done.outcome().results);
+
+        let freed = disk.free(done);
+
+        assert_eq!(deleted(&freed), 2, "{date:?}: {:?}", freed.results);
+    }
+}
+
+/// The folder stays because of what is new in it: its copy is on the disk, whatever becomes of
+/// the archive.
+#[test]
+fn a_copy_in_a_folder_that_was_archived_and_stays_is_looked_for_on_the_disk() {
+    let (disk, groups) = holders(&["p", "q"]);
+    let plan = disk.plan(&["p/dir"], &["q/dir"]);
+    let harm = || fs::write(disk.at("q/dir/new"), "new").unwrap();
+    let done = harmed_before_the_archive(&disk, &plan, &groups, r"q\dir", harm);
+    assert_eq!(in_bin(done.outcome()), 1, "{:?}", done.outcome().results);
+    fs::remove_file(disk.at("q/dir.zip")).unwrap();
+
+    let freed = disk.free(done);
+
+    assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
+    assert!(disk.at("q/dir/x").exists());
+}
+
+/// A file that is away while the folder is archived, or another in its place, and that is back
+/// before the folder is moved, is in the Bin alone: neither the folder nor the other copy goes.
+#[test]
+fn what_was_away_while_its_folder_was_archived_is_only_in_the_bin() {
+    for (replaced, comes_back) in [(false, false), (false, true), (true, true)] {
+        let (disk, groups) = holders(&["p", "q"]);
+        let plan = disk.plan(&["p/dir"], &["q/dir"]);
+        let (there, away) = (disk.at("q/dir/x"), disk.at("away"));
+        let mut opened = 0;
+        let stand = disk.stand(&[], &[]);
+        *stand.opening.borrow_mut() = Some(Box::new(|path| {
+            if !path.ends_with(r"q\dir") {
+                return;
+            }
+            opened += 1;
+            // For the first check, for the archive, and for the check right before the move.
+            match opened {
+                2 => {
+                    fs::rename(&there, &away).unwrap();
+                    if replaced {
+                        fs::write(&there, "other").unwrap();
+                    }
+                }
+                3 if comes_back => fs::rename(&away, &there).unwrap(),
+                _ => {}
+            }
+        }));
+        let done = disk.operated_on(&plan, &groups, &stand, &ArchivePlatform);
+        assert_eq!(in_bin(done.outcome()), 2, "{:?}", done.outcome().results);
+        let in_the_bin = disk.temp.path().join("bin/1/x");
+        assert_eq!(in_the_bin.exists(), comes_back);
+
+        let freed = disk.free(done);
+
+        kept_for_want_of(&freed, &there);
+        assert_eq!(in_the_bin.exists(), comes_back);
+        match &freed.results[1].status {
+            Status::Deleted => assert!(!comes_back),
+            Status::Failed(Failure::Other(why)) => assert!(comes_back && why.contains("archive")),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Changes what the tree says of the file at `path`, and nothing on the disk.
+fn retold(disk: &mut Disk, path: &str, change: impl FnOnce(&mut OwnedRecord)) {
+    let node = disk.node(path);
+    let (own, tree) = (disk.tree.own(node), &disk.tree);
+    let mut record = OwnedRecord {
+        file_id: tree.file_id(node),
+        links: vec![OwnedLink {
+            parent_id: tree.file_id(tree.parent(node).unwrap()),
+            name: tree.name(node).to_vec(),
+        }],
+        logical: own.logical,
+        allocated: own.allocated,
+        modified: own.modified,
+        flags: tree.flags(node),
+    };
+    change(&mut record);
+    disk.tree.apply(&[Change::Set(record)]);
+}
+
+type Retold = (&'static str, fn(&mut Disk, &str));
+
+/// Why the look before an item goes can never find a copy, whatever is on the disk.
+const NEVER_FOUND: [Retold; 3] = [
+    ("only in the cloud", |disk, path| {
+        retold(disk, path, |record| {
+            record.flags = record.flags | Flags::CLOUD
+        });
+    }),
+    ("of no known date", |disk, path| {
+        disk.win.forget_lasting();
+        retold(disk, path, |record| record.modified = i64::MIN);
+    }),
+    ("with several names", |disk, path| {
+        fs::hard_link(disk.at(path), disk.at("another-name")).unwrap();
+        (disk.tree, disk.win) = disk.scanned_again();
+        disk.win.forget_lasting();
+    }),
+];
+
+/// There is no way to have such a copy found, so the user is told, and decides.
+#[test]
+fn a_copy_that_can_never_be_found_is_told_as_lost_and_the_item_goes() {
+    for (name, change) in NEVER_FOUND {
+        let (mut disk, mut groups) = holders(&["p", "q"]);
+        change(&mut disk, "q/dir/x");
+        groups[0].members = vec![disk.node("p/dir/x"), disk.node("q/dir/x")];
+        groups[0].keep = groups[0].members[1];
+        let plan = disk.plan(&["p/dir"], &[]);
+        assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0], "{name}");
+        let done = disk.operate(&plan, &groups);
+        assert_eq!(in_bin(&done), 1, "{name}: {:?}", done.results);
+
+        let (mut disk, groups) = holders(&["p", "q"]);
+        disk.win.forget_lasting();
+        let first = set_aside(&mut disk, &groups, &["p/dir"], &["dir"]);
+        change(&mut disk, "q/dir/x");
+        let plan = review(&disk, &first);
+        assert_eq!(lost(&plan), [["p/dir"]], "{name}");
+        let progress = Progress::default();
+        let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
+        let status = &done.results[0].status;
+        assert!(matches!(status, Status::Deleted), "{name}: {status:?}");
+    }
+}
+
+/// One entry of it that can never be found is enough for a folder.
+#[test]
+fn a_folder_with_something_only_in_the_cloud_does_not_stay_as_a_copy() {
+    let (mut disk, groups) = holder_of_a_folder();
+    let first = set_aside(&mut disk, &groups, &["p"], &["p"]);
+    let cloud = |record: &mut OwnedRecord| record.flags = record.flags | Flags::CLOUD;
+    retold(&mut disk, "q/two/data", cloud);
+
+    let plan = disk.plan(&["p"], &[]);
+    assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0]);
+    assert_eq!(lost(&review(&disk, &first)), [["p"]]);
+}
+
+/// A duplicate that is chosen itself is read against its copy, which needs none of that.
+#[test]
+fn a_copy_of_no_known_date_still_stands_for_a_duplicate_that_is_read() {
+    let mut disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT)]);
+    let mut groups = disk.groups();
+    groups[0].keep = disk.node("a/one");
+    disk.win.forget_lasting();
+    retold(&mut disk, "a/one", |record| record.modified = i64::MIN);
+
+    let plan = disk.plan(&["b/two"], &[]);
+
+    assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0; 0]);
+}
+
+/// Trying again helps only if the copy could not be looked at.
+#[test]
+fn a_copy_that_cannot_be_read_now_is_told_apart_from_one_that_is_gone() {
+    let failures = [
+        (Failure::InUse, "in use"),
+        (Failure::Denied, "access is denied"),
+        (Failure::Missing, "no longer there"),
+    ];
+    for (failure, expected) in failures {
+        let (disk, groups) = holders(&["a", "b", "c"]);
+        let plan = disk.plan(&["a/dir", "b/dir"], &[]);
+        let mut stand = disk.stand(&[], &[]);
+        stand.closed = Some((r"c\dir\x", failure));
+
+        let done = disk.operated_on(&plan, &groups, &stand, &ArchivePlatform);
+
+        // Also for the second one, for which nothing is looked at any more.
+        for index in 0..2 {
+            let why = withheld(done.outcome(), index).to_string();
+            assert!(why.contains(expected), "{why}");
+            assert_eq!(
+                why.contains("review it again"),
+                expected == "no longer there"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_copy_that_cannot_be_read_now_is_told_before_one_that_is_gone() {
+    let (disk, groups) = holders(&["p", "q", "r"]);
+    fs::remove_file(disk.at("r/dir/x")).unwrap();
+    let mut stand = disk.stand(&[], &[]);
+    stand.closed = Some((r"q\dir\x", Failure::InUse));
+    let plan = disk.plan(&["p/dir"], &[]);
+
+    let done = disk.operated_on(&plan, &groups, &stand, &ArchivePlatform);
+
+    let why = withheld(done.outcome(), 0).to_string();
+    assert!(why.contains("in use"), "{why}");
+}
+
 fn unkept(status: &Status) -> &Unkept {
     match status {
         Status::Skipped(Skip::Refused(error)) => error.downcast_ref().unwrap(),
@@ -475,7 +788,8 @@ fn a_folder_stays_in_the_bin_once_the_copy_of_what_it_holds_is_not_as_it_was() {
         assert_eq!(rescanned(&freed.rescan), ["q/dir/x"], "{name}");
         assert!(disk.temp.path().join("bin/0/x").exists(), "{name}");
     }
-    for (name, harm) in FOLDER_HARMS {
+    let replaced: Harm = ("a file replaced", |kept| replace(&kept.join("data")));
+    for (name, harm) in FOLDER_HARMS.into_iter().chain([replaced]) {
         let (disk, groups) = holder_of_a_folder();
         let plan = disk.plan(&["p"], &[]);
         let done = disk.operated(&plan, &groups);
@@ -503,7 +817,10 @@ fn after_two_operations_only_one_of_the_two_copies_is_freed() {
             let groups = if told { groups } else { disk.groups() };
             assert_eq!(groups.len(), usize::from(told));
             let plan = disk.plan(&["q/dir"], &[]);
-            assert_eq!(left_without_copy(&plan, &groups).len(), groups.len());
+            assert_eq!(
+                left_without_copy(&disk.win, &plan, &groups).len(),
+                groups.len()
+            );
             let second = disk.operated(&plan, &groups);
             assert_eq!(in_bin(first.outcome()) + in_bin(second.outcome()), 2);
 

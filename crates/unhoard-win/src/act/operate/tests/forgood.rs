@@ -3,6 +3,7 @@
 use unhoard_actions::{Logged, Place, PlaceKind};
 use unhoard_core::change::{OwnedLink, OwnedRecord};
 
+use std::hash::RandomState;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -11,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use unhoard_dupes::Stamp;
 
 use super::super::forgood::{Reading, SecondReview};
-use super::super::notes::Noted;
+use super::super::notes::{Entries, Noted, WAYS_UP};
 use crate::act::DupeFile;
 use crate::act::item::Stamped;
 
@@ -701,8 +702,8 @@ fn what_was_skipped_does_not_count_as_deleted() {
     assert!(lost(&q).is_empty());
 }
 
-/// What a deletion could not finish counts as gone for the others, and is still checked as the
-/// duplicate that it is when it is taken again.
+/// What a deletion could not finish is still checked as the duplicate that it is when it is taken
+/// again.
 #[test]
 fn an_item_that_a_deletion_left_is_still_checked_against_its_copies() {
     let mut disk = Disk::new(&[("a/dir/f", TEXT), ("b/dir/f", TEXT), ("b/x", "x")]);
@@ -1076,19 +1077,24 @@ fn only_the_groups_that_are_touched_are_noted_and_each_folder_is_asked_for_once(
     groups[0].members.push(orphan);
     let plan = disk.plan(&[paths[0].as_str()], &[]);
     let asked = Cell::new(0);
+    WAYS_UP.set(0);
 
     let parent_of = |node| {
         asked.set(asked.get() + 1);
         disk.tree.parent(node)
     };
-    let noted = Noted::of(&disk.tree, plan.items(), &groups, |_| true, parent_of);
+    let hasher = RandomState::new();
+    let mut entries = Entries::new(&disk.tree, |_| true, &hasher);
+    let noted = Noted::of(plan.items(), &groups, parent_of, &mut entries);
 
     assert_eq!(noted.len(), (1, 2));
     // Each file once, and each folder once or twice.
     assert!(asked.get() <= 2 * GROUPS + 3 * DEPTH, "{}", asked.get());
     // Each folder on the way to the members is listed once, and no other.
-    let again = noted.find(&disk.tree, plan.items(), |_| true);
+    let again = noted.find(plan.items(), &mut entries);
     assert_eq!(again.listed, DEPTH + 2);
+    // The way up from each member of the group, when it was noted and as one that stays.
+    assert!(WAYS_UP.get() <= 4, "{}", WAYS_UP.get());
 }
 
 #[test]

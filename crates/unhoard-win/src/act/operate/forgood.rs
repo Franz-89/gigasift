@@ -1,7 +1,7 @@
 //! Deleting for good what the Bin did not take, after the user has reviewed it again: the same
 //! start and the same checks of the copies as for the Bin.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::hash::RandomState;
 use std::ops::ControlFlow;
@@ -9,6 +9,8 @@ use std::ops::ControlFlow;
 use unhoard_actions::{Deletion, Entry, NoBin, RecycleError, Size, State, review_set_aside};
 
 use super::super::item::Stamped;
+use super::notes::Entries;
+use super::stays::{Sum, Summing};
 use super::*;
 
 /// A [`Source`] that tells what each file was while it was read through it.
@@ -75,6 +77,12 @@ impl<R> Operated<R> {
     /// with what its `rescan` names read again, or that of a new scan of the same folder made
     /// after it, and `platform` is the one made for it.
     ///
+    /// The new scan, or what is read again, has to be of the same kind of scanner:
+    /// [`WalkScanner`](crate::walk::WalkScanner) makes up the ids of folders, and
+    /// [`NtfsScanner`](crate::scanner::NtfsScanner) has those of the disk. After one of the other
+    /// kind nothing is deleted that should stay, but a folder with folders in it is not known
+    /// again: as an item it has to be chosen anew, and as a copy it is told as if it were gone.
+    ///
     /// The duplicates are those given to [`operate`]. Groups found after it are not known here: an
     /// item that takes from one of them is to be chosen anew, in a new plan with those groups.
     ///
@@ -116,7 +124,8 @@ impl<R> Operated<R> {
             ));
         }
         let lasting = |file_id| platform.lasting_id(file_id);
-        let again = self.noted.find(plan.tree(), plan.items(), lasting);
+        let mut entries = self.noted.entries(plan.tree(), lasting);
+        let again = self.noted.find(plan.items(), &mut entries);
         Ok(SecondReview {
             plan,
             again,
@@ -148,9 +157,13 @@ pub struct LostCopies {
 /// same only if they are as they were at the operation. A chosen item that has changed since is
 /// refused. As for [`operate`], of what an item takes without being a duplicate itself a copy that
 /// stays has to be on the disk right before, as the tree has it, unless
-/// [`SecondReview::left_without_copy`] told that there is none.
+/// [`SecondReview::left_without_copy`] told that there is none. That copy is neither read nor held:
+/// another program can still change it between the look and the deletion, and one that was rewritten
+/// with its size, date and id kept is not told apart.
 ///
-/// `platform` must be the one the review was made with.
+/// `platform` must be the one the review was made with. If the disk was scanned again for the
+/// review, that has to be with the same kind of scanner as for the operation, for the reason that
+/// [`Operated::review_again`] gives.
 ///
 /// The protected places are read anew, and the log is that of [`operate`]. Nothing at all is
 /// done in the cases in which [`operate`] does nothing, nor if `platform` is another one. What
@@ -193,7 +206,7 @@ pub struct LostCopies {
 /// for item in plan.items() {
 ///     println!("{:?}", tree.path(item.node));
 /// }
-/// for group in left_without_copy(&plan, &groups) {
+/// for group in left_without_copy(&platform, &plan, &groups) {
 ///     println!("No copy of the duplicates {group} would stay.");
 /// }
 /// if !yes("Move these to the Bin?")? {
@@ -244,14 +257,39 @@ pub fn delete_for_good(
     delete_checked(review, consent, &parts, places_now, &folder, progress)
 }
 
-/// What a plan is carried out on, refusing to show the state of an item that was read as a
-/// duplicate and whose handle does not tell what the one it was read through told. The handle that
-/// deletes compares what it sees with what was seen for that state, so what was read is what is
-/// deleted.
-struct Unchanged<'a, P> {
+/// What something is deleted for good on, refusing to show an item that is not what the check
+/// right before found to have something that stands for it. The handle that deletes compares what
+/// it sees with what was shown, so that is what is deleted.
+pub(super) struct Unchanged<'a, P> {
     platform: &'a P,
-    /// Of the item at hand, if it was read as a duplicate.
+    /// Of the item at hand, if it was read as a duplicate: its handle has to tell what the one it
+    /// was read through told.
     read: RefCell<Option<Stamped>>,
+    /// What the archive of the item at hand holds, if it has one, and what the folder was last
+    /// listed to hold: something can have been away while the archive was made, and back before the
+    /// move.
+    archived: Cell<Option<Sum>>,
+    listed: Cell<Option<Sum>>,
+    hasher: &'a RandomState,
+}
+
+impl<'a, P> Unchanged<'a, P> {
+    /// `hasher` is that of the sums.
+    pub(super) fn new(platform: &'a P, hasher: &'a RandomState) -> Self {
+        Self {
+            platform,
+            read: RefCell::new(None),
+            archived: Cell::new(None),
+            listed: Cell::new(None),
+            hasher,
+        }
+    }
+
+    /// From here on what is deleted has to hold the same as its archive, if it has one.
+    pub(super) fn expect(&self, archived: Option<Sum>) {
+        self.archived.set(archived);
+        self.listed.set(None);
+    }
 }
 
 impl<P: Platform> Platform for Unchanged<'_, P>
@@ -287,7 +325,16 @@ where
         held: &P::Held,
         visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
-        self.platform.contents(held, visit)
+        if self.archived.get().is_none() {
+            return self.platform.contents(held, visit);
+        }
+        let mut found = Summing::new(self.hasher);
+        self.platform.contents(held, &mut |entry| {
+            found.add(entry);
+            visit(entry)
+        })?;
+        self.listed.set(Some(found.sum));
+        Ok(())
     }
 
     fn bin_accepts(&self, held: &P::Held, size: &Size) -> Result<(), NoBin> {
@@ -307,6 +354,12 @@ where
         held: P::Held,
         approve: &mut dyn FnMut(&Entry<'_>) -> bool,
     ) -> Result<Deletion, Failure> {
+        // Not in the listing, where what has changed in the Bin has yet to be told as that.
+        if self.archived.get().is_some() && self.listed.get() != self.archived.get() {
+            return Err(Failure::Other(
+                "it does not hold the same as its archive".to_owned(),
+            ));
+        }
         self.platform.delete(held, approve)
     }
 }
@@ -349,11 +402,9 @@ where
     let untold = taken.into_iter().filter(|group| !group.lost);
     let lasting = |file_id| parts.platform.lasting_id(file_id);
     let hasher = RandomState::new();
-    let mut stays = Stays::new(tree, &items, untold, lasting, &hasher);
-    let platform = Unchanged {
-        platform: parts.platform,
-        read: RefCell::new(None),
-    };
+    let mut entries = Entries::new(tree, lasting, &hasher);
+    let mut stays = Stays::new(tree, &items, untold, &mut entries);
+    let platform = Unchanged::new(parts.platform, &hasher);
     let mut unsure = Vec::new();
     // The copy that stands for the item being deleted, until the next one or the end.
     let mut holding: Option<Hold<P::Held>> = None;
