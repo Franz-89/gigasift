@@ -11,19 +11,21 @@ mod ci_disk;
 #[path = "support/standard_user.rs"]
 mod standard_user;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::{self, offset_of};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{env, ptr};
+use std::{env, ptr, slice};
 
 use unhoard_win::volume::{is_elevated, volume_of};
 use windows::Win32::System::Com::{
@@ -36,8 +38,14 @@ use windows::Win32::UI::Shell::{
     SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    NtCreateFile,
+};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION,
+    LocalFree, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -48,12 +56,14 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_DATA, FileRenameInfo, FileRenameInfoEx, GetDriveTypeW,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, FileFullDirectoryInfo, FileRenameInfo,
+    FileRenameInfoEx, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeNameForVolumeMountPointW,
     GetVolumePathNameW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW,
     RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
@@ -920,14 +930,16 @@ fn recycle(path: &Path, flags: u32, rules: &str) -> Report {
 /// Moves what the handle has open, and nothing else, to a name that must be free.
 fn rename(item: &File, target: &Path) -> io::Result<()> {
     // The class every file system takes: exFAT knows no other.
-    rename_as(item, FileRenameInfo, &long(target))
+    rename_as(item, FileRenameInfo, 0, &long(target))
 }
 
-fn rename_as(item: &File, class: i32, target: &Path) -> io::Result<()> {
+fn rename_as(item: &File, class: i32, flags: u64, target: &Path) -> io::Result<()> {
     let name: Vec<u16> = wide(target);
     let length = (name.len() - 1) * 2;
     let size = offset_of!(FILE_RENAME_INFO, FileName) + name.len() * 2;
     let mut buffer = vec![0u64; size.div_ceil(8)];
+    // They come first in the header.
+    buffer[0] = flags;
     let info: *mut FILE_RENAME_INFO = buffer.as_mut_ptr().cast();
     // SAFETY: the buffer is aligned and large enough for the header and the name.
     let renamed = unsafe {
@@ -958,6 +970,31 @@ fn card(original: &Path, size: u64) -> Vec<u8> {
     bytes
 }
 
+fn card_of_version(number: u64, original: &Path, size: u64) -> Vec<u8> {
+    let mut bytes = card(original, size);
+    bytes[..8].copy_from_slice(&number.to_le_bytes());
+    bytes
+}
+
+/// As before Windows 10: no length, and always room for 260 characters.
+fn old_card(original: &Path, size: u64) -> Vec<u8> {
+    let mut bytes = card_of_version(1, original, size);
+    bytes.drain(24..28);
+    bytes.resize(24 + 520, 0);
+    bytes
+}
+
+/// The size that a card tells, if it is of a version that is known and as long as that asks.
+fn size_told(card: &[u8]) -> Option<u64> {
+    let number = |at: usize| Some(u64::from_le_bytes(card.get(at..at + 8)?.try_into().ok()?));
+    let length = match number(0)? {
+        1 => 24 + 520,
+        2 => 28 + 2 * u32::from_le_bytes(card.get(24..28)?.try_into().ok()?) as usize,
+        _ => return None,
+    };
+    (card.len() == length).then(|| number(8))?
+}
+
 /// What Explorer shows in the Bin: path of the content, original folder, name, size. `None` if
 /// it asks something first.
 fn listed() -> Option<Vec<[String; 4]>> {
@@ -984,6 +1021,14 @@ const RESTORE: &str = "foreach ($i in \
     if ($i.Path -eq $env:UNHOARD_ARGUMENT) { $i.InvokeVerb('undelete'); 'asked' } }; \
     for ($n = 0; $n -lt 30 -and (Test-Path -LiteralPath $env:UNHOARD_ARGUMENT); $n++) \
     { Start-Sleep -Milliseconds 100 }";
+
+/// Asks the Shell about the Bin of a volume, also of one without a letter: `0` if it has one now.
+const ASK: &str = "Add-Type 'using System; using System.Runtime.InteropServices; \
+    public struct Info { public int Size; public long Bytes; public long Items; } \
+    public class Bin { [DllImport(\"shell32.dll\", CharSet = CharSet.Unicode)] \
+    public static extern int SHQueryRecycleBinW(string root, ref Info info); }'; \
+    $i = New-Object Info; $i.Size = 24; \
+    [Bin]::SHQueryRecycleBinW($env:UNHOARD_ARGUMENT, [ref]$i).ToString('x')";
 
 /// Restores an entry with the command of Explorer.
 fn restore(content: &Path) -> bool {
@@ -1875,39 +1920,182 @@ fn names_that_are_taken() {
 enum No {
     Unknown,
     Disabled,
+    CloudOnly,
     Full,
 }
 
 /// What is not on this disk: offline, or to be fetched when it is opened or read.
 const IN_THE_CLOUD: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+/// Set in the tag of what stands for another name, as links and junctions do.
+const NAME_SURROGATE: u32 = 0x2000_0000;
+/// What the item is held with.
+const GRIP: u32 = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
-/// The size of all that a folder holds, and whether any of it is only in the cloud. Nothing in it
-/// stays open.
-fn count(folder: &Path) -> (u64, bool) {
-    let (mut size, mut cloud) = (0, false);
-    for entry in fs::read_dir(long(folder)).unwrap() {
-        let entry = entry.unwrap();
-        let found = entry.metadata().unwrap();
-        cloud |= found.file_attributes() & IN_THE_CLOUD != 0;
-        if found.is_dir() {
-            let (more, there) = count(&folder.join(entry.file_name()));
-            size += more;
-            cloud |= there;
+/// Opens what has this name in the open folder, or with no name the folder once more: nothing that
+/// changes on the way there has any effect. A link is opened itself.
+fn list_at(folder: &File, name: &OsStr) -> File {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    let length = size_of_val(&name[..]) as u16;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: if name.is_empty() {
+            ptr::null_mut()
         } else {
-            size += found.len();
+            name.as_mut_ptr()
+        },
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: folder.as_raw_handle(),
+        ObjectName: &name,
+        ..Default::default()
+    };
+    let mut handle = ptr::null_mut();
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the outputs are writable, and the folder and the name outlive the call.
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            ptr::null(),
+            0,
+            ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    assert!(result >= 0, "{result:x}");
+    // SAFETY: the call succeeded, so this is a handle that nothing else owns.
+    unsafe { File::from_raw_handle(handle) }
+}
+
+/// What the open folder holds: name, attributes, tag of the reparse point and size.
+fn inside(folder: &File) -> Vec<(OsString, u32, u32, u64)> {
+    let mut found = Vec::new();
+    let mut buffer = vec![0u64; 8192];
+    loop {
+        // SAFETY: the buffer is aligned and writable for the size passed.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                folder.as_raw_handle(),
+                FileFullDirectoryInfo,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer[..]) as u32,
+            )
+        };
+        if read == 0 {
+            assert_eq!(code(&io::Error::last_os_error()), ERROR_NO_MORE_FILES);
+            return found;
+        }
+        let mut at = 0;
+        loop {
+            // SAFETY: Windows wrote an entry here, aligned and with its name after it.
+            let (entry, name) = unsafe {
+                let entry: *const FILE_FULL_DIR_INFO = buffer.as_ptr().byte_add(at).cast();
+                let name = (&raw const (*entry).FileName).cast::<u16>();
+                let length = (*entry).FileNameLength as usize / 2;
+                (
+                    *entry,
+                    OsString::from_wide(slice::from_raw_parts(name, length)),
+                )
+            };
+            if name != "." && name != ".." {
+                // With a reparse point, the field for the extended attributes holds its tag.
+                let (attributes, tag) = (entry.FileAttributes, entry.EaSize);
+                found.push((name, attributes, tag, entry.EndOfFile as u64));
+            }
+            if entry.NextEntryOffset == 0 {
+                break;
+            }
+            at += entry.NextEntryOffset as usize;
         }
     }
-    (size, cloud)
+}
+
+/// The size of all that is in the open folder, or `None` once something is only in the cloud.
+/// Nothing in it stays open.
+fn count(folder: &File) -> Option<u64> {
+    let mut size = 0;
+    for (name, attributes, tag, length) in inside(folder) {
+        if attributes & IN_THE_CLOUD != 0 {
+            return None;
+        }
+        let is_link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0;
+        if is_link {
+            continue;
+        }
+        size += if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            count(&list_at(folder, &name))?
+        } else {
+            length
+        };
+    }
+    Some(size)
+}
+
+/// Every folder of this place up to the root of the letter, held. `None` if one is something else
+/// than a folder or the place where a volume is mounted.
+fn hold_around(place: &Path) -> Option<Vec<File>> {
+    let held = place.ancestors().skip(1).map(|folder| {
+        let held = hold(folder, FILE_LIST_DIRECTORY, NO_DELETE).ok()?;
+        let attributes = held.metadata().ok()?.file_attributes();
+        let is_link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        let sound = attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && (!is_link || is_mount(folder));
+        sound.then_some(held)
+    });
+    held.collect()
+}
+
+fn is_mount(folder: &Path) -> bool {
+    let mut volume = [0u16; 64];
+    let folder = wide(folder.join(""));
+    // SAFETY: the path is null-terminated and `volume` is writable for the length passed.
+    let mounted = unsafe {
+        GetVolumeNameForVolumeMountPointW(folder.as_ptr(), volume.as_mut_ptr(), volume.len() as u32)
+    };
+    mounted != 0
+}
+
+/// What other programs do while an item is on its way to the Bin.
+struct Meanwhile<'a> {
+    /// Each time the item has told its place, before the folders around it are held.
+    asked: &'a dyn Fn(),
+    /// Once these are held too.
+    held: &'a dyn Fn(),
+    /// Right before the card.
+    counted: &'a dyn Fn(),
+}
+
+const NOTHING: Meanwhile = Meanwhile {
+    asked: &|| {},
+    held: &|| {},
+    counted: &|| {},
+};
+
+/// Where the held item is, with all the folders around it held as well.
+fn place_held(grip: &File, asked: &dyn Fn()) -> Result<(PathBuf, Vec<File>), No> {
+    for _ in 0..3 {
+        let place = real_place(grip).map_err(|_| No::Unknown)?;
+        asked();
+        let around = hold_around(&place);
+        let same = real_place(grip).is_ok_and(|now| now == place);
+        let leads = hold(&place, FILE_READ_ATTRIBUTES, ALL);
+        let leads = leads.is_ok_and(|found| identity(&found) == identity(grip));
+        if let (Some(around), true, true) = (around, same, leads) {
+            return Ok((place, around));
+        }
+    }
+    Err(No::Unknown)
 }
 
 /// All that `docs/recycle-bin.md` asks of a move by handle, in its order, but for the owner of the
-/// session. `held` is called once the item is held, `counted` right before the card.
-fn step_by_step(
-    item: &Path,
-    name: &str,
-    held: &dyn Fn(),
-    counted: &dyn Fn(),
-) -> Result<(PathBuf, PathBuf), No> {
+/// session.
+fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathBuf, PathBuf), No> {
     // As the item was opened when it was chosen: nobody is kept from anything yet.
     let opened = hold(item, FILE_READ_ATTRIBUTES, ALL).unwrap();
     let volume = final_path(&opened, VOLUME_NAME_GUID).unwrap();
@@ -1936,19 +2124,11 @@ fn step_by_step(
     }
 
     // From here on what is asked of the item is asked of this grip.
-    let grip = DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
-    let grip = hold(item, grip, FILE_SHARE_READ).unwrap();
+    let grip = hold(item, GRIP, FILE_SHARE_READ).unwrap();
     assert_eq!(identity(&grip), identity(&opened));
-    let place = real_place(&grip).map_err(|_| No::Unknown)?;
+    let (place, _around) = place_held(&grip, meanwhile.asked)?;
     let root = root_of(&place);
-    let mut around = Vec::new();
-    for folder in place.ancestors().skip(1) {
-        around.push(real_folder(folder).ok_or(No::Unknown)?);
-        if folder == root || folder == root.join("") {
-            break;
-        }
-    }
-    held();
+    (meanwhile.held)();
 
     let policy = |hive| get(hive, POLICIES, "NoRecycleFiles");
     let forbidden = policy(HKEY_LOCAL_MACHINE).or_else(|| policy(HKEY_CURRENT_USER));
@@ -1963,17 +2143,18 @@ fn step_by_step(
     } else {
         bin.join(user_id())
     };
+    let mut bins = Vec::new();
     for path in [&bin, &folder] {
         if there(path) {
-            around.push(real_folder(path).ok_or(No::Unknown)?);
+            bins.push(real_folder(path).ok_or(No::Unknown)?);
         }
     }
     if !there(&folder) {
         // Asked while the item, the folders around it and what there is of the Bin are held.
-        let asked = shell(&[format!("query\t{}", root.display())]);
-        assert_eq!(asked.query, [(0, 0, 0)]);
+        let asked = answer(ASK, root.to_str().unwrap(), 30);
+        assert_eq!(asked.as_deref(), Some("0"));
         for path in [&bin, &folder] {
-            around.push(real_folder(path).ok_or(No::Unknown)?);
+            bins.push(real_folder(path).ok_or(No::Unknown)?);
         }
     }
     if system != "exFAT" {
@@ -1981,33 +2162,34 @@ fn step_by_step(
         assert_eq!(list_of(&list), format!("D:P{}", only_for_the_user("OICI")));
     }
 
-    let mut taken = 0;
+    let mut taken = 0u64;
     for file in fs::read_dir(&folder).unwrap() {
         let card = file.unwrap().path();
-        let name = card.file_name().unwrap().to_str().unwrap().to_owned();
+        let name = card.file_name().unwrap().to_str().unwrap();
         let Some(rest) = name.strip_prefix("$I") else {
             continue;
         };
-        let content = card.with_file_name(format!("$R{rest}"));
-        if there(&content) {
-            let entry = Entry::read(card, content).ok_or(No::Unknown)?;
-            taken += entry.size;
+        if there(&card.with_file_name(format!("$R{rest}"))) {
+            let size = fs::read(&card).ok().and_then(|bytes| size_told(&bytes));
+            taken = taken.saturating_add(size.ok_or(No::Unknown)?);
         }
     }
-    // Last, as what is inside a folder can still change.
-    let itself = grip.metadata().unwrap();
-    let (size, cloud) = if itself.is_dir() {
-        count(&place)
-    } else {
-        (itself.len(), false)
-    };
-    assert!(!cloud && itself.file_attributes() & IN_THE_CLOUD == 0);
     let total = volume_of(&root).unwrap().total;
     let most = u64::from(most.unwrap_or(default_capacity(total))) * MB;
-    if taken + size + MB > most {
+    // Last, as what is inside a folder can still change.
+    let itself = grip.metadata().unwrap();
+    let size = if itself.file_attributes() & IN_THE_CLOUD != 0 {
+        None
+    } else if itself.is_dir() {
+        count(&list_at(&grip, OsStr::new("")))
+    } else {
+        Some(if itself.is_symlink() { 0 } else { itself.len() })
+    };
+    let size = size.ok_or(No::CloudOnly)?;
+    if taken.saturating_add(size + MB) > most {
         return Err(No::Full);
     }
-    counted();
+    (meanwhile.counted)();
     Ok(enter(&grip, &place, &folder, name, size).unwrap())
 }
 
@@ -2017,8 +2199,9 @@ fn step_by_step(
 fn all_the_steps_in_order() {
     let disk = Disk::new();
     let at = disk.folder();
-    let nothing: &dyn Fn() = &|| {};
+    // With links and with folders of the users.
     let has_users = disk.file_system != "exFAT";
+    let (outside, _) = small_folder(at.join("outside"));
     let mut number = 0;
     for start in ["no Bin", "no folder of the user", "a whole Bin"] {
         for is_folder in [false, true] {
@@ -2036,6 +2219,11 @@ fn all_the_steps_in_order() {
                 let (item, mut files) = small_folder(at.join(format!("item {number}")));
                 let inner = directory(item.join("inner"));
                 files.push(file(inner.join("three.txt"), 30));
+                if has_users {
+                    // They count as themselves, not as what they lead to.
+                    junction(&inner.join("junction"), &outside);
+                    link(&inner.join("link"), &outside.join("one.txt"));
+                }
                 (item, files)
             } else {
                 let path = file(at.join(format!("item {number}.txt")), 50);
@@ -2063,8 +2251,13 @@ fn all_the_steps_in_order() {
                     one.set_len(11).unwrap();
                 }
             };
+            let meanwhile = Meanwhile {
+                held: &held,
+                counted: &counted,
+                ..NOTHING
+            };
             let name = format!("UNH{number:03}");
-            let (info, content) = step_by_step(&item, &name, &held, &counted).unwrap();
+            let (info, content) = step_by_step(&item, &name, &meanwhile).unwrap();
             let entry = Entry::read(info, content.clone()).unwrap();
             assert_eq!(entry.original, item.to_str().unwrap(), "{what}");
             // The size that was counted, also when something was added after that.
@@ -2096,7 +2289,7 @@ fn all_the_steps_in_order() {
         remove_if_there(&disk.bin());
         change();
         let settings = volume_settings();
-        let refused = step_by_step(&item, "UNH100", nothing, nothing);
+        let refused = step_by_step(&item, "UNH100", &NOTHING);
         assert_eq!(refused, Err(No::Disabled), "{what}");
         assert!(there(&item) && !there(&disk.bin()), "{what}");
         assert_eq!(volume_settings(), settings, "{what}");
@@ -2114,11 +2307,195 @@ fn all_the_steps_in_order() {
     set_volume("MaxCapacity", QUOTA);
     let big = file(at.join("big.bin"), 15 * MB);
     let other = file(at.join("other.bin"), 5 * MB);
-    let (_, content) = step_by_step(&big, "UNH101", nothing, nothing).unwrap();
-    let refused = step_by_step(&other, "UNH102", nothing, nothing);
+    let (_, content) = step_by_step(&big, "UNH101", &NOTHING).unwrap();
+    let refused = step_by_step(&other, "UNH102", &NOTHING);
     assert_eq!(refused, Err(No::Full));
     let made = there(&content.with_file_name("$IUNH102.bin"));
     assert!(there(&other) && there(&content) && !made);
+
+    // Of the cards, those of the two known versions tell how much room is taken. One of another
+    // kind tells nothing, unless it has no content.
+    let user = content.parent().unwrap();
+    let longer = [card(&big, 5), vec![7; 10]].concat();
+    let mut shorter = old_card(&big, 5);
+    shorter.truncate(300);
+    let (full, unknown) = (Err(No::Full), Err(No::Unknown));
+    let cards = [
+        ("version 1", old_card(&big, 15 * MB), true, full),
+        ("version 1, small", old_card(&big, 5), true, Ok(())),
+        ("version 2, small", card(&big, 5), true, Ok(())),
+        ("version 0", card_of_version(0, &big, 5), true, unknown),
+        ("version 3", card_of_version(3, &big, 5), true, unknown),
+        ("version 2, longer", longer, true, unknown),
+        ("version 1, shorter", shorter, true, unknown),
+        ("empty", Vec::new(), true, unknown),
+        (
+            "version 3, alone",
+            card_of_version(3, &big, 5),
+            false,
+            Ok(()),
+        ),
+    ];
+    for (what, bytes, has_content, expected) in cards {
+        disk.wipe();
+        fs::write(user.join("$IUNH103.bin"), bytes).unwrap();
+        if has_content {
+            file(user.join("$RUNH103.bin"), 5);
+        }
+        let moved = step_by_step(&other, "UNH104", &NOTHING).map(drop);
+        assert_eq!(moved, expected, "{what}");
+        assert_eq!(there(&other), moved.is_err(), "{what}");
+        if moved.is_ok() {
+            file(&other, 5 * MB);
+        }
+    }
+
+    // Marked as offline, as what is only in the cloud was before it had marks of its own.
+    disk.wipe();
+    let (item, _) = small_folder(at.join("cloud"));
+    let inner = file(directory(item.join("inner")).join("three.txt"), 30);
+    for (item, away) in [(&other, &other), (&item, &inner)] {
+        attributes(away, "+O");
+        let marks = fs::metadata(away).unwrap().file_attributes();
+        disk.fact(format!("offline: {marks:x}"));
+        let refused = step_by_step(item, "UNH105", &NOTHING);
+        assert_eq!(refused, Err(No::CloudOnly));
+        assert!(there(away) && disk.entries().is_empty());
+    }
+}
+
+/// What can still change the place of an item that is held, and that a move by handle notices.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn the_place_is_asked_twice() {
+    let disk = Disk::new();
+    let at = disk.folder();
+    let outer = directory(at.join("outer"));
+    let item = file(outer.join("a.txt"), 10);
+    let grip = hold(&item, GRIP, FILE_SHARE_READ).unwrap();
+    for (class, flags) in [
+        (FileRenameInfo, 0),
+        (FileRenameInfoEx, 0),
+        (FileRenameInfoEx, 2),
+        (FileRenameInfoEx, 3),
+        (FileRenameInfoEx, 0x43),
+    ] {
+        let folder = hold(&outer, DELETE | SYNCHRONIZE, ALL).unwrap();
+        let target = at.join("elsewhere");
+        let moved = rename_as(&folder, class, flags, &long(&target));
+        disk.fact(format!(
+            "folder around a held item, {class} {flags}: {moved:?}, item at {:?}",
+            real_place(&grip)
+        ));
+        if moved.is_ok() {
+            rename(&folder, &outer).unwrap();
+        }
+    }
+    drop(grip);
+
+    // Mounted only in a folder, whose own folders are on another volume.
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let place = |name: &str| temporary.path().join(name);
+    let outer = directory(place("outer"));
+    let mounted = directory(outer.join("mounted"));
+    let mount = mounted.to_str().unwrap();
+    let volume = expected("UNHOARD_TEST_VOLUME");
+    let letter = disk.root.to_str().unwrap();
+    let _mounting = until_dropped("mountvol", [mount, &volume], [mount, "/D"]);
+    let _hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
+    let inside = Path::new("mounted")
+        .join(at.file_name().unwrap())
+        .join("b.txt");
+    let item = file(outer.join(&inside), 10);
+    remove_if_there(&mounted.join("$RECYCLE.BIN"));
+    let held = || {
+        for folder in [&outer, &mounted] {
+            let error = fs::rename(folder, place("elsewhere")).unwrap_err();
+            disk.fact(format!("mounted, held: {error}"));
+        }
+    };
+    let meanwhile = Meanwhile {
+        held: &held,
+        ..NOTHING
+    };
+    let (info, content) = step_by_step(&item, "UNH001", &meanwhile).unwrap();
+    let entry = Entry::read(info, content.clone()).unwrap();
+    assert_eq!(entry.original, item.to_str().unwrap());
+    assert!(content.starts_with(&mounted) && there(&content) && !there(&item));
+    assert!(restore(&content) && there(&item));
+
+    // The folder around it is exchanged for another with the same things in it.
+    let before = id(&item);
+    let times = Cell::new(0);
+    let elsewhere = place("exchanged");
+    let exchange = || {
+        if times.replace(times.get() + 1) == 0 {
+            fs::rename(&outer, &elsewhere).unwrap();
+            fs::create_dir_all(item.parent().unwrap()).unwrap();
+            file(&item, 20);
+        }
+    };
+    let meanwhile = Meanwhile {
+        asked: &exchange,
+        ..NOTHING
+    };
+    let moved = step_by_step(&item, "UNH002", &meanwhile);
+    disk.fact(format!("exchanged: {moved:?}, asked {} times", times.get()));
+    if let Ok((info, content)) = moved {
+        let entry = Entry::read(info, content.clone()).unwrap();
+        disk.fact(format!("card {}", entry.original));
+        assert_eq!(entry.original, elsewhere.join(&inside).to_str().unwrap());
+        assert_eq!(id(&content) == before, disk.file_system != "exFAT");
+        assert!(restore(&content) && there(&elsewhere.join(&inside)));
+    }
+    assert_eq!(fs::metadata(&item).unwrap().len(), 20);
+    fs::remove_dir_all(&outer).unwrap();
+    fs::rename(&elsewhere, &outer).unwrap();
+
+    // Exchanged every time.
+    let now = RefCell::new(outer.clone());
+    let exchange = || {
+        times.set(times.get() + 1);
+        let next = place(&format!("exchanged {}", times.get()));
+        fs::rename(&*now.borrow(), &next).unwrap();
+        now.replace(next);
+    };
+    let meanwhile = Meanwhile {
+        asked: &exchange,
+        ..NOTHING
+    };
+    let moved = step_by_step(&item, "UNH003", &meanwhile);
+    fs::rename(&*now.borrow(), &outer).unwrap();
+    assert_eq!(moved, Err(No::Unknown));
+    assert!(there(&item));
+
+    // Holding the place where the volume is mounted, does it stay mounted?
+    for share in [NO_DELETE, FILE_SHARE_READ] {
+        let grip = hold(&item, GRIP, FILE_SHARE_READ).unwrap();
+        let held = hold(&mounted, FILE_LIST_DIRECTORY, share).unwrap();
+        let output = Command::new("mountvol")
+            .args([mount, "/D"])
+            .output()
+            .unwrap();
+        disk.fact(format!(
+            "mountvol /D, shared {share}: {:?} {}, still mounted {}, item at {:?}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).trim(),
+            is_mount(&mounted),
+            real_place(&grip)
+        ));
+        drop((grip, held));
+        if !is_mount(&mounted) {
+            let again = Command::new("mountvol").args([mount, &volume]).status();
+            assert!(again.unwrap().success());
+        }
+    }
+}
+
+fn link(link: &Path, target: &Path) {
+    let mut command = Command::new("cmd");
+    command.args(["/c", "mklink"]).arg(link).arg(target);
+    assert!(command.output().unwrap().status.success());
 }
 
 fn remove_if_there(path: &Path) {
@@ -2135,18 +2512,8 @@ fn cards_of_other_kinds() {
     shell(&["query".into()]);
     let user = disk.user_folder();
     let at = disk.folder();
-    let version = |number: u64, path: &Path| {
-        let mut bytes = card(path, 5);
-        bytes[..8].copy_from_slice(&number.to_le_bytes());
-        bytes
-    };
-    // Before Windows 10: no length, and always room for 260 characters.
-    let first = |path: &Path| {
-        let mut bytes = version(1, path);
-        bytes.drain(24..28);
-        bytes.resize(24 + 520, 0);
-        bytes
-    };
+    let version = |number: u64, path: &Path| card_of_version(number, path, 5);
+    let first = |path: &Path| old_card(path, 5);
     let longer = |path: &Path| [version(2, path), vec![7; 10]].concat();
     /// What Windows does with an entry that has such a card.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2433,7 +2800,7 @@ fn moved_by_handle() {
         };
         let (item, held) = make();
         let target = user.join(format!("$RWAY{class:03}.txt"));
-        let moved = rename_as(&held, class, &long(&target));
+        let moved = rename_as(&held, class, 0, &long(&target));
         let error = moved.err().map(|error| code(&error));
         let expected = (!works).then_some(ERROR_INVALID_PARAMETER);
         assert_eq!(error, expected, "{class}");
@@ -2442,7 +2809,7 @@ fn moved_by_handle() {
         file(user.join(format!("$RTAKEN{class}")), 3);
         let (item, held) = make();
         let taken = user.join(format!("$RTAKEN{class}"));
-        let error = rename_as(&held, class, &long(&taken)).unwrap_err();
+        let error = rename_as(&held, class, 0, &long(&taken)).unwrap_err();
         if works {
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         }
@@ -2752,16 +3119,10 @@ fn other_ways_to_the_disk() {
     assert!(restore(&content) && there(&path));
     // The Bin is made for the folder where the volume is mounted, with no letter to ask with.
     remove(&mounted.join("$RECYCLE.BIN"));
-    let ask = "Add-Type 'using System; using System.Runtime.InteropServices; \
-        public struct Info { public int Size; public long Bytes; public long Items; } \
-        public class Bin { [DllImport(\"shell32.dll\", CharSet = CharSet.Unicode)] \
-        public static extern int SHQueryRecycleBinW(string root, ref Info info); }'; \
-        $i = New-Object Info; $i.Size = 24; \
-        [Bin]::SHQueryRecycleBinW($env:UNHOARD_ARGUMENT, [ref]$i).ToString('x')";
     let root = root_of(&path);
     assert_eq!(root, mounted.join(""));
     assert_eq!(
-        answer(ask, root.to_str().unwrap(), 30).as_deref(),
+        answer(ASK, root.to_str().unwrap(), 30).as_deref(),
         Some("0")
     );
     assert!(there(&user));
