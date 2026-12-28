@@ -1,13 +1,14 @@
-//! `operate` and `free`, as the program calls them, on the Bin of the virtual disk. The log is
-//! the one of the user of the runner.
+//! `operate` and `free`, as the program calls them, on the Bin of the virtual disk. Their log is
+//! where `LOCALAPPDATA` says, which the script that makes the disks sets to one of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use unhoard_actions::{
     Action, Choice, Ending, Guard, Irrevocable, Logged, Outcome, Place, PlaceKind, Plan, Reason,
-    Request, Skip, Status, read_journal,
+    Request, Skip, Status, Stop, read_journal,
 };
+use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{Progress, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
@@ -20,6 +21,18 @@ use unhoard_win::walk::WalkScanner;
 
 use super::*;
 use crate::setup::make_old;
+
+/// Refuses to go on if the log would be that of the person or of the runner.
+fn log_on_a_virtual_disk(disk: &Disk) {
+    let data = PathBuf::from(crate::ci_disk::expected("UNHOARD_TEST_DATA"));
+    assert!(
+        disk.file_system == "exFAT" || data.starts_with(&disk.root),
+        "{}",
+        data.display()
+    );
+    let log = journal_path().expect("a folder for the log");
+    assert!(log.starts_with(&data), "{}", log.display());
+}
 
 fn scan(folder: &Path) -> ScanOutcome {
     let scanner = WalkScanner {
@@ -38,7 +51,8 @@ struct Scanned {
 
 impl Scanned {
     /// Whoever has a [`Disk`] knows that it is the virtual one.
-    fn new(_: &Disk, folder: &Path) -> Self {
+    fn new(disk: &Disk, folder: &Path) -> Self {
+        log_on_a_virtual_disk(disk);
         use_the_bin();
         let scan = scan(folder);
         let volume = scan.meta.volume_id;
@@ -91,21 +105,21 @@ impl Scanned {
         }
     }
 
-    /// That the tree, brought up to date, is what a new scan finds, leaving out what lies at
-    /// `unsure`, of which the outcome says that it is to be read again.
+    /// That the tree is what a new scan finds, once the changes are applied and then what the
+    /// outcome says is to be read again, which is `unsure` and no other, has been read.
     #[track_caller]
     fn assert_agrees(&mut self, outcome: &Outcome<Receipt>, unsure: &[&str]) {
-        let left: BTreeSet<Vec<String>> = outcome.rescan.iter().map(|path| below(path)).collect();
-        let unsure: Vec<Vec<String>> = unsure
+        let left: BTreeSet<String> = outcome
+            .rescan
             .iter()
-            .map(|path| path.split('/').map(str::to_owned).collect())
+            .map(|path| below(path).join("/"))
             .collect();
-        for path in &unsure {
-            assert!(left.contains(path), "{path:?} not in {left:?}");
-        }
+        assert_eq!(left, unsure.iter().map(|path| path.to_string()).collect());
         self.tree.apply(&outcome.changes);
         let fresh = scan(&self.folder).tree;
-        assert_eq!(listing(&self.tree, &unsure), listing(&fresh, &unsure));
+        let read = read_again(&self.tree, &fresh, &outcome.rescan);
+        self.tree.apply(&read);
+        assert_eq!(listing(&self.tree), listing(&fresh));
     }
 
     /// What the log says of the operations on this folder, by the path below it.
@@ -129,20 +143,79 @@ fn below(path: &[Vec<u8>]) -> Vec<String> {
         .collect()
 }
 
-/// Kind and size of every entry below the root.
-fn listing(tree: &Tree, unsure: &[Vec<String>]) -> BTreeMap<Vec<String>, (bool, u64)> {
+/// The node at these names below the root.
+fn find_node(tree: &Tree, names: &[Vec<u8>]) -> Option<NodeId> {
+    names.iter().try_fold(tree.root(), |parent, name| {
+        let mut children = tree.children(parent);
+        children.find(|&child| tree.name(child) == name)
+    })
+}
+
+/// What `tree` must be told after reading again each of `paths`, as `fresh` has them.
+fn read_again(tree: &Tree, fresh: &Tree, paths: &[Vec<Vec<u8>>]) -> Vec<Change> {
+    let mut changes = Vec::new();
+    // Ids for what the tree did not have.
+    let mut unused = 1 << 62;
+    for path in paths {
+        let names = &path[1..];
+        let (_, above) = names.split_last().expect("a path below the root");
+        let parent = find_node(tree, above).expect("the folder of what is read again");
+        let old = find_node(tree, names);
+        let mut gone: Vec<NodeId> = old.into_iter().collect();
+        while let Some(node) = gone.pop() {
+            gone.extend(tree.children(node));
+            changes.push(Change::Remove {
+                file_id: tree.file_id(node),
+            });
+        }
+        let new = find_node(fresh, names);
+        let mut found: Vec<_> = new
+            .into_iter()
+            .map(|node| (node, tree.file_id(parent), old))
+            .collect();
+        while let Some((node, parent_id, old)) = found.pop() {
+            let file_id = old.map_or_else(
+                || {
+                    unused += 1;
+                    unused
+                },
+                |old| tree.file_id(old),
+            );
+            let own = fresh.own(node);
+            changes.push(Change::Set(OwnedRecord {
+                file_id,
+                links: vec![OwnedLink {
+                    parent_id,
+                    name: fresh.name(node).to_vec(),
+                }],
+                logical: own.logical,
+                allocated: own.allocated,
+                modified: own.modified,
+                flags: fresh.flags(node),
+            }));
+            found.extend(fresh.children(node).map(|child| (child, file_id, None)));
+        }
+    }
+    changes
+}
+
+/// Of every entry below the root its flags, and of a file its size and date.
+fn listing(tree: &Tree) -> BTreeMap<Vec<String>, (u16, u64, i64)> {
     let mut found = BTreeMap::new();
     let mut to_visit = vec![tree.root()];
     while let Some(node) = to_visit.pop() {
         to_visit.extend(tree.children(node));
         let path: Vec<Vec<u8>> = tree.path(node).iter().map(|name| name.to_vec()).collect();
-        let path = below(&path);
-        if node == tree.root() || unsure.iter().any(|left| path.starts_with(left)) {
+        if node == tree.root() {
             continue;
         }
-        let folder = tree.flags(node).contains(Flags::DIRECTORY);
-        let logical = if folder { 0 } else { tree.own(node).logical };
-        found.insert(path, (folder, logical));
+        let flags = tree.flags(node);
+        let own = tree.own(node);
+        let file = match flags.contains(Flags::DIRECTORY) {
+            true => (0, 0),
+            false => (own.logical, own.modified),
+        };
+        found.insert(below(&path), (flags.0, file.0, file.1));
     }
     found
 }
@@ -221,23 +294,26 @@ fn status<'o>(plan: &Plan<'_>, outcome: &'o Outcome<Receipt>, node: NodeId) -> &
     &outcome.results[index.expect("not in the plan")].status
 }
 
-/// How an item ended, as the operation tells it and as the log does.
-fn said(status: &Status) -> &'static str {
-    match status {
-        Status::InBin => "in the Bin",
-        Status::Deleted => "deleted",
-        Status::Skipped(_) => "skipped",
-        _ => panic!("{status:?}"),
-    }
-}
-
+/// How the log says an item ended.
 fn recorded(ending: &Ending) -> &'static str {
     match ending {
         Ending::InBin => "in the Bin",
         Ending::Deleted => "deleted",
-        Ending::Skipped(_) => "skipped",
+        Ending::Skipped(Skip::Changed) => "changed",
+        Ending::Skipped(Skip::Refused(_)) => "refused",
+        Ending::Skipped(Skip::NoReceipt) => "no receipt",
         _ => panic!("{ending:?}"),
     }
+}
+
+/// Of each entry of the log, the path, what was to be done and how it ended.
+fn entries_of(logged: &[(String, Logged)]) -> Vec<(String, Action, &'static str)> {
+    let entries = logged.iter().map(|(path, logged)| {
+        assert!(logged.ended.is_some(), "{path}");
+        let ending = logged.ending.as_ref().expect("an ending");
+        (path.clone(), logged.action, recorded(ending))
+    });
+    entries.collect()
 }
 
 #[track_caller]
@@ -260,6 +336,7 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
     let locked = directory(folder.join("locked"));
     written(locked.join("kept.txt"), 10);
     written(folder.join("changed.txt"), 30);
+    written(folder.join("neighbour.txt"), 25);
     // One of the Bin that is not of this operation.
     let older = written(folder.join("older.txt"), 50);
     recycle(&older, USUAL, "refuse");
@@ -312,16 +389,36 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
     let before: BTreeMap<_, _> = chosen
         .map(|path| (path, snapshot(&scanned.at(path))))
         .into();
+    // What is not to be touched: the copies that stay, a neighbour, and the older entry of the
+    // Bin.
+    let entry = disk.entries().into_iter();
+    let mut entry = entry.filter(|entry| entry.original == older.to_str().unwrap());
+    let entry = entry.next().expect("the older entry");
+    let untouched: Vec<_> = [
+        scanned.at(a_kept),
+        scanned.at(b_kept),
+        scanned.at("neighbour.txt"),
+        entry.card,
+        entry.content,
+    ]
+    .map(|path| (snapshot(&path), path))
+    .into();
+    let assert_untouched = || {
+        for (before, path) in &untouched {
+            assert!(snapshot(path) == *before, "{}", path.display());
+        }
+    };
+
     let operated = operate(&scanned.platform, &plan, &groups, &Progress::default()).unwrap();
     let outcome = operated.outcome();
 
     let exfat = disk.file_system == "exFAT";
+    assert!(outcome.stopped.is_none());
     let moved = |path| matches!(status(&plan, outcome, scanned.node(path)), Status::InBin);
     for path in ["single.txt", "folder", a] {
         assert!(moved(path), "{path}: {:?}", outcome.results);
         assert!(!there(&scanned.at(path)), "{path}");
     }
-    assert!(there(&scanned.at(a_kept)));
     let changed = status(&plan, outcome, scanned.node("changed.txt"));
     assert!(
         matches!(changed, Status::Skipped(Skip::Changed)),
@@ -333,40 +430,45 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
         "{copy_differs:?}"
     );
     let archive = operated.archive(&scanned.tree.path(scanned.node("zipped")));
+    let zipped = scanned.at("zipped.zip");
     if exfat {
         let why = withheld(status(&plan, outcome, scanned.node("zipped")));
         assert!(matches!(why, Withheld::Unverifiable(_)), "{why:?}");
         assert!(snapshot(&scanned.at("zipped")) == before["zipped"]);
-        assert_eq!((archive, there(&scanned.at("zipped.zip"))), (None, false));
+        assert_eq!((archive, there(&zipped)), (None, false));
     } else {
         assert!(moved("zipped"), "{:?}", outcome.results);
-        assert_eq!(archive, Some(scanned.at("zipped.zip")));
-        assert!(there(&scanned.at("zipped.zip")) && !there(&scanned.at("zipped")));
+        assert_eq!(archive.as_ref(), Some(&zipped));
+        assert!(there(&zipped) && !there(&scanned.at("zipped")));
     }
-    for path in [b, "locked", "changed.txt"] {
-        assert!(snapshot(&scanned.at(path)) == before[path], "{path}");
-    }
+    let archived = (!exfat).then(|| snapshot(&zipped));
+    let assert_left = || {
+        for path in [b, "locked", "changed.txt"] {
+            assert!(snapshot(&scanned.at(path)) == before[path], "{path}");
+        }
+        assert!((!exfat).then(|| snapshot(&zipped)) == archived);
+        assert_untouched();
+    };
+    assert_left();
 
     // Every item of the plan, and how it ended.
     let ran: Vec<_> = plan
         .items()
         .iter()
-        .zip(&outcome.results)
-        .map(|(item, done)| {
+        .map(|item| {
             let names = scanned.tree.path(item.node);
             let names: Vec<_> = names.iter().map(|name| name.to_vec()).collect();
-            (below(&names).join("/"), item.action, said(&done.status))
+            let path = below(&names).join("/");
+            let ending = match path.as_str() {
+                "changed.txt" => "changed",
+                "zipped" if exfat => "refused",
+                other if other == b => "refused",
+                _ => "in the Bin",
+            };
+            (path, item.action, ending)
         })
         .collect();
-    let log = |logged: &[(String, Logged)]| -> Vec<_> {
-        let entries = logged.iter().map(|(path, logged)| {
-            assert!(logged.ended.is_some(), "{path}");
-            let ending = logged.ending.as_ref().expect("an ending");
-            (path.clone(), logged.action, recorded(ending))
-        });
-        entries.collect()
-    };
-    assert_eq!(log(&scanned.logged()), ran);
+    assert_eq!(entries_of(&scanned.logged()), ran);
 
     let receipts = outcome.bin.items().iter();
     let found_again: Vec<_> = receipts.map(|item| item.receipt().is_some()).collect();
@@ -374,10 +476,25 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
     assert_eq!(found_again, vec![!exfat; in_bin]);
     let after = bin_now(&disk);
 
+    // By a platform of another folder nothing is freed.
+    let other = disk.folder();
+    written(other.join("other.txt"), 10);
+    let other = Scanned::new(&disk, &other);
+    let consent = Irrevocable::confirmed_by_user();
+    let refused = free(&other.platform, operated, consent, &Progress::default());
+    let Some(Stop::Ledger { error, .. }) = &refused.stopped else {
+        panic!("{:?}", refused.stopped);
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    assert_eq!(refused.freed, 0);
+    assert!(bin_now(&disk) == after);
+    assert_eq!(scanned.logged().len(), ran.len());
+
+    let consent = Irrevocable::confirmed_by_user();
     let released = free(
         &scanned.platform,
-        operated,
-        Irrevocable::confirmed_by_user(),
+        refused.left,
+        consent,
         &Progress::default(),
     );
 
@@ -407,19 +524,25 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
             .map(|entry| entry.original)
             .collect();
         assert_eq!(originals, [older.to_str().unwrap()]);
-        assert!(there(&disk.entries()[0].content));
     }
-    let freed = scanned.logged().split_off(ran.len());
-    assert_eq!(freed.len(), in_bin);
-    for (path, logged) in &freed {
-        assert_eq!(logged.action, Action::DeleteFromBin, "{path}");
-        assert!(logged.ending.is_some(), "{path}");
+    assert_left();
+    for path in ["single.txt", "folder", a] {
+        assert!(!there(&scanned.at(path)), "{path}");
     }
+    // One entry for each item that was in the Bin, after those of the operation.
+    let ending = if exfat { "no receipt" } else { "deleted" };
+    let freed: Vec<_> = ran
+        .iter()
+        .filter(|(_, _, ran)| *ran == "in the Bin")
+        .map(|(path, _, _)| (path.clone(), Action::DeleteFromBin, ending))
+        .collect();
+    let logged = scanned.logged();
+    assert_eq!(entries_of(&logged[..ran.len()]), ran);
+    assert_eq!(entries_of(&logged[ran.len()..]), freed);
     drop((plan, guard));
-    // The archive is new: it is read again, as what had changed.
     let unsure: &[&str] = match exfat {
-        true => &["changed.txt"],
-        false => &["changed.txt", "zipped.zip"],
+        true => &[b_kept, "changed.txt"],
+        false => &[b_kept, "changed.txt", "zipped.zip"],
     };
     scanned.assert_agrees(outcome, unsure);
 }
@@ -507,13 +630,21 @@ fn cancelled_halfway_the_rest_stays() {
         }
     }
     assert_eq!(moved, 1, "{:?}", outcome.results);
-    assert_eq!(disk.entries().len(), 1);
-    let logged = scanned.logged();
-    let ended: Vec<_> = logged.iter().map(|(_, logged)| &logged.ending).collect();
     assert!(
-        matches!(ended.first(), Some(Some(Ending::InBin))),
-        "{ended:?}"
+        matches!(outcome.stopped, Some(Stop::Cancelled)),
+        "{:?}",
+        outcome.stopped
     );
+    assert!(matches!(outcome.results[0].status, Status::InBin));
+    for done in &outcome.results[1..] {
+        assert!(matches!(done.status, Status::NotReached), "{done:?}");
+    }
+    assert_eq!(disk.entries().len(), 1);
+    // Only the item that was begun is written down.
+    let first = scanned.tree.path(plan.items()[0].node);
+    let first: Vec<_> = first.iter().map(|name| name.to_vec()).collect();
+    let entry = (below(&first).join("/"), Action::Recycle, "in the Bin");
+    assert_eq!(entries_of(&scanned.logged()), [entry]);
     drop((plan, guard));
     scanned.assert_agrees(outcome, &[]);
 }

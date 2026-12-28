@@ -19,11 +19,12 @@ use std::thread;
 use std::time::Duration;
 
 use unhoard_actions::{
-    Action, Failure, Irrevocable, Item, Ledger, Outcome, Plan, Platform, Prepared, Status, run,
+    Action, Failure, Guard, Irrevocable, Item, Ledger, Outcome, Place, Plan, Platform, Prepared,
+    Status, Verdict, run,
 };
 use unhoard_archive::{ErrorKind, Facts, Options, check_unchanged, create, estimate, survey};
 use unhoard_core::record::Flags;
-use unhoard_core::scan::Progress;
+use unhoard_core::scan::{Method, Progress};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Mismatch, Source, VerifyError, verify};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
@@ -32,12 +33,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ,
 };
 
-use super::item::{Grip, Held, Same, regrip};
+use super::item::{Grip, Held, Mark, Same, regrip};
+use super::places::protected_places;
 use super::{ArchivePlatform, DupeSource, Receipt, WinPlatform};
 use crate::relative::{SHARE_ALL, reopen};
 use crate::store::Store;
 use crate::volume::QuietErrors;
-use crate::walk::{identity_of, join, os_name, verbatim};
+use crate::walk::{identity_of, join, narrow_id, os_name, verbatim};
 
 #[cfg(test)]
 mod tests;
@@ -188,12 +190,22 @@ fn told(why: &Mismatch) -> String {
 /// and [`free`] write; `None` if Windows does not say where that is. Read it with
 /// [`read_journal`](unhoard_actions::read_journal).
 pub fn journal_path() -> Option<PathBuf> {
-    Some(log_folder()?.join(LOG_NAME))
+    Some(log_folder().ok()?.join(LOG_NAME))
 }
 
-fn log_folder() -> Option<PathBuf> {
-    let scans = Store::for_user()?.dir;
-    Some(log_folder_in(scans.parent()?))
+fn log_folder() -> io::Result<PathBuf> {
+    log_folder_of(Store::for_user())
+}
+
+/// The folder of the log beside the saved scans of `store`.
+fn log_folder_of(store: Option<Store>) -> io::Result<PathBuf> {
+    let data = store.as_ref().and_then(|store| store.dir.parent());
+    data.map(log_folder_in).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Windows does not say where the data of the program go",
+        )
+    })
 }
 
 /// The folder of the log in `data`, the folder of the program's data.
@@ -206,13 +218,20 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// the chosen items that are in one of `kept_copies`, the groups of duplicates, each is moved
 /// only if a copy that stays is still the same. What fails a check stays where it is.
 ///
-/// `platform` must have been made for the tree of the plan. What happened is in
+/// `platform` must have been made for the tree of the plan. `kept_copies` must be the groups that
+/// were shown at the review, the ones [`left_without_copy`] was asked about: the plan does not
+/// know them, and without them a duplicate is moved like any other item.
+///
+/// The protected places are read anew, and nothing at all is done if one of them no longer
+/// allows an item of the plan. What happened is in
 /// [`Operated::outcome`]: the reason of [`Skip::Refused`](unhoard_actions::Skip::Refused) is a
 /// [`Withheld`]. The tree is brought up to date with
 /// [`Tree::apply`](unhoard_core::tree::Tree::apply) and by reading again what
 /// [`Outcome::rescan`] names.
 ///
-/// Fails, with nothing done, if the log cannot be written or lies in what the plan moves. The log
+/// Fails, with nothing done, if `platform` is not of the disk of the plan, if an item is now
+/// protected or the protected places cannot be read, or if the log cannot be written or lies in
+/// what the plan moves. The log
 /// is locked while it runs: another operation of the user, in this process or another, fails with
 /// [`io::ErrorKind::WouldBlock`].
 ///
@@ -267,19 +286,18 @@ pub fn operate(
     kept_copies: &[Group],
     progress: &Progress,
 ) -> io::Result<Operated<Receipt>> {
-    let folder = log_folder().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "Windows does not say where the data of the program go",
-        )
-    })?;
+    let folder = log_folder()?;
     let source = DupeSource::new(platform, plan.tree());
     let parts = Parts {
         platform,
         source: &source,
         archive: &ArchivePlatform,
     };
-    operate_with(plan, &parts, kept_copies, &folder, progress)
+    let places = |tree: &Tree, root: &Path| {
+        let found = protected_places(tree, root).map_err(io::Error::other)?;
+        Ok(found.places)
+    };
+    operate_checked(plan, &parts, kept_copies, places, &folder, progress)
 }
 
 /// Deletes for good what `operated` has just put in the Bin, and nothing else there, only while
@@ -288,16 +306,86 @@ pub fn operate(
 /// [`Skip::NoReceipt`](unhoard_actions::Skip::NoReceipt) on a disk where an item cannot be found
 /// there again, which the user empties by hand.
 ///
-/// If the log cannot be written nothing is deleted, which [`Released::stopped`] tells.
+/// `platform` must be of the same volume and folder as the one given to [`operate`].
+///
+/// If it is not, or the log cannot be written, nothing is deleted and everything stays in
+/// [`Released::left`], which [`Released::stopped`] tells. The log is locked while it runs, and
+/// while another operation of the user holds it that error is of the kind
+/// [`io::ErrorKind::WouldBlock`].
 pub fn free(
     platform: &WinPlatform,
     operated: Operated<Receipt>,
     consent: Irrevocable,
     progress: &Progress,
 ) -> Released<Receipt> {
-    // Without a folder no log opens, which is then what is told.
-    let folder = log_folder().unwrap_or_default();
-    free_with(operated, consent, platform, &folder, progress)
+    free_with(operated, consent, platform, log_folder(), progress)
+}
+
+/// Which disk, and from which folder of it, a platform was made for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Origin {
+    root_name: Vec<u8>,
+    mark: Mark,
+}
+
+/// A platform that can tell which disk it is.
+pub(crate) trait OnDisk: Platform {
+    fn origin(&self) -> Origin;
+
+    /// Whether `tree` can be that of this disk, as far as the two can be compared.
+    fn made_for(&self, tree: &Tree) -> bool;
+}
+
+impl OnDisk for WinPlatform {
+    fn origin(&self) -> Origin {
+        Origin {
+            root_name: self.root_name.clone(),
+            mark: self.mark,
+        }
+    }
+
+    fn made_for(&self, tree: &Tree) -> bool {
+        // The tree of a folder scan does not have the id of its root: see `WinPlatform::new`.
+        let root = match self.method {
+            Method::FileIndex => {
+                self.mark.id().and_then(narrow_id) == Some(tree.file_id(tree.root()))
+            }
+            Method::Walk => true,
+        };
+        root && tree.name(tree.root()) == self.root_name
+    }
+}
+
+/// [`operate_with`], for a plan that is of this disk and still allowed by the places as
+/// `places` reads them now.
+pub(crate) fn operate_checked<P: OnDisk, S: Source>(
+    plan: &Plan<'_>,
+    parts: &Parts<'_, P, S>,
+    kept_copies: &[Group],
+    places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
+    folder: &Path,
+    progress: &Progress,
+) -> io::Result<Operated<P::Receipt>>
+where
+    P::Held: AsRef<Held>,
+{
+    let refused = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    let tree = plan.tree();
+    if !parts.platform.made_for(tree) {
+        return refused("the plan was not made for this disk".to_owned());
+    }
+    let root = PathBuf::from(os_name(tree.name(tree.root())));
+    let places = places(tree, &root)?;
+    let guard = Guard::new(tree, &places).map_err(io::Error::other)?;
+    let now_refused = |item: &&Item| matches!(guard.verdict(item.node), Verdict::Refused(_));
+    if let Some(item) = plan.items().iter().find(now_refused) {
+        let path = shown(&owned(&tree.path(item.node)));
+        return refused(format!(
+            "{} is protected now, so the plan must be made again",
+            path.display()
+        ));
+    }
+    operate_with(plan, parts, kept_copies, folder, progress)
 }
 
 /// What a plan is carried out with.
@@ -311,7 +399,7 @@ pub(crate) struct Parts<'a, P, S> {
 /// one of `kept_copies`, each is moved only if a copy that stays is still the same.
 ///
 /// Fails, with nothing done, if the log cannot be written or lies in what the plan moves.
-pub(crate) fn operate_with<P: Platform, S: Source>(
+pub(crate) fn operate_with<P: OnDisk, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
@@ -321,14 +409,12 @@ pub(crate) fn operate_with<P: Platform, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    // Before anything is made for it, and again where the folder turns out to be.
-    check_outside(plan, &folder.join(LOG_NAME))?;
     let (_held, mut journal) = open_journal(folder, |log| check_outside(plan, log))?;
     Ok(carry(plan, parts, kept_copies, &mut journal, progress))
 }
 
 /// [`operate_with`], with any ledger.
-fn carry<P: Platform, S: Source>(
+fn carry<P: OnDisk, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
@@ -486,7 +572,11 @@ where
     unsure.extend(taken_again.map(|(_, names)| names));
     outcome.rescan.append(&mut unsure);
     tell_of(&mut outcome, plan, &left);
-    Operated { outcome, kept }
+    Operated {
+        origin: parts.platform.origin(),
+        outcome,
+        kept,
+    }
 }
 
 #[derive(Default)]

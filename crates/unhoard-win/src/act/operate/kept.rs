@@ -21,9 +21,10 @@ use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATI
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    READ_CONTROL,
 };
 
-use super::{JOURNAL_LIMIT, LOG_NAME, disk_path};
+use super::{JOURNAL_LIMIT, LOG_NAME, OnDisk, Origin, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
 };
@@ -32,7 +33,7 @@ use crate::act::item::{
     FOLDER_ACCESS, Grip, Held, Same, basic_info, is_away, list, listed, regrip,
 };
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
-use crate::store::hold_private;
+use crate::store::{find_private, hold_private, owned_by_user};
 use crate::volume::QuietErrors;
 use crate::walk::{BUFFER_WORDS, os_name};
 
@@ -362,6 +363,7 @@ pub(super) fn plain(path: &Path) -> PathBuf {
 pub struct Operated<R> {
     pub(super) outcome: Outcome<R>,
     pub(super) kept: Kept,
+    pub(super) origin: Origin,
 }
 
 impl<R> Operated<R> {
@@ -470,22 +472,34 @@ impl Error for Unkept {}
 /// while what stands for each item is as it was. It is held and looked at for each item,
 /// right before it, until the item is gone. What is refused stays in the Bin.
 ///
-/// If the log cannot be written nothing is deleted, which [`Released::stopped`] tells.
-pub(crate) fn free_with<P: Platform>(
+/// If the log cannot be written, or `platform` is not the one the operation was made with,
+/// nothing is deleted, which [`Released::stopped`] tells.
+pub(crate) fn free_with<P: OnDisk>(
     operated: Operated<P::Receipt>,
     consent: Irrevocable,
     platform: &P,
-    folder: &Path,
+    folder: io::Result<PathBuf>,
     progress: &Progress,
 ) -> Released<P::Receipt>
 where
     P::Held: AsRef<Held>,
 {
-    let Operated { mut outcome, kept } = operated;
+    let Operated {
+        mut outcome,
+        kept,
+        origin,
+    } = operated;
     let bin = outcome.bin;
     // An error would take `operated` with it, and what is in the Bin could not be freed any
     // more.
-    let opened = open_journal(folder, |_| Ok(()));
+    let folder = match origin == platform.origin() {
+        true => folder,
+        false => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "what is in the Bin was put there from another disk or folder",
+        )),
+    };
+    let opened = folder.and_then(|folder| open_journal(&folder, |_| Ok(())));
     let mut holding = None;
     let mut rescan = Vec::new();
     let mut check = |item: &InBin<P::Receipt>| {
@@ -514,32 +528,51 @@ where
         freed: freed.freed,
         stopped: freed.stopped,
         rescan,
-        left: Operated { outcome, kept },
+        left: Operated {
+            outcome,
+            kept,
+            origin,
+        },
     }
 }
 
 /// The log in `folder`, a folder of the program's own, which is held with it. `accept` is asked
-/// about the path by which the log is then reached, before anything in the folder is.
+/// about the path of the log before anything is made, and again about where the folder that is
+/// held turns out to be. The log is opened by the name of its volume: a letter can be given to
+/// another one meanwhile.
 pub(super) fn open_journal<A>(
     folder: &Path,
     accept: A,
 ) -> io::Result<(impl Sized + use<A>, Journal)>
 where
-    A: FnOnce(&Path) -> io::Result<()>,
+    A: Fn(&Path) -> io::Result<()>,
 {
-    let (held, real) = hold_private(folder)?;
+    // Told without following anything that can lead to a server, which whatever asks about a
+    // path would.
+    let found = find_private(folder)?;
+    check_log(&found)?;
+    accept(&found.join(LOG_NAME))?;
+    let (held, real, by_volume) = hold_private(folder)?;
     hooks::reached(Step::LogFolderHeld);
-    let log = real.join(LOG_NAME);
-    accept(&log)?;
-    check_own(&log)?;
-    check_own(&real.join(format!("{LOG_NAME}.lock")))?;
-    Ok((held, Journal::open(&log, JOURNAL_LIMIT)?))
+    accept(&real.join(LOG_NAME))?;
+    check_log(&by_volume)?;
+    let journal = Journal::open(&by_volume.join(LOG_NAME), JOURNAL_LIMIT)?;
+    Ok((held, journal))
+}
+
+/// [`check_own`], of each file of the journal in `folder`.
+fn check_log(folder: &Path) -> io::Result<()> {
+    check_own(&folder.join(LOG_NAME))?;
+    check_own(&folder.join(format!("{LOG_NAME}.lock")))
 }
 
 /// Refuses what has the name of a file of the journal and is something else, or another file
 /// too: the journal would write to that, or lock it.
 fn check_own(path: &Path) -> io::Result<()> {
-    let found = match ask_at(path) {
+    let found = options(SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS)
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .open(path);
+    let found = match found {
         Ok(found) => found,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -552,6 +585,12 @@ fn check_own(path: &Path) -> io::Result<()> {
     {
         return Err(io::Error::other(format!(
             "{} is not a plain file of its own, so no log is written",
+            plain(path).display()
+        )));
+    }
+    if !owned_by_user(&found)? {
+        return Err(io::Error::other(format!(
+            "{} belongs to another user, so no log is written",
             plain(path).display()
         )));
     }

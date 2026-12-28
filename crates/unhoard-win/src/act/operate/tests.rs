@@ -32,6 +32,7 @@ use crate::walk::WalkScanner;
 mod archives;
 mod duplicates;
 mod freeing;
+mod guards;
 mod held;
 mod journal;
 mod rescan;
@@ -85,6 +86,16 @@ impl StandHeld {
 impl AsRef<Held> for StandHeld {
     fn as_ref(&self) -> &Held {
         &self.held
+    }
+}
+
+impl OnDisk for Stand<'_> {
+    fn origin(&self) -> Origin {
+        self.win.origin()
+    }
+
+    fn made_for(&self, tree: &Tree) -> bool {
+        self.win.made_for(tree)
     }
 }
 
@@ -365,7 +376,7 @@ impl Disk {
     fn free_on(&self, operated: Operated<PathBuf>, stand: &Stand<'_>) -> Released<PathBuf> {
         let consent = Irrevocable::confirmed_by_user();
         let progress = Progress::default();
-        free_with(operated, consent, stand, &self.data(), &progress)
+        free_with(operated, consent, stand, Ok(self.data()), &progress)
     }
 
     fn free(&self, operated: Operated<PathBuf>) -> Released<PathBuf> {

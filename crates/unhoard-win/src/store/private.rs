@@ -10,7 +10,7 @@
 //! and used only through it, and a folder or file swapped later has no effect.
 
 use std::ffi::{OsStr, OsString, c_void};
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::mem::{self, offset_of};
 use std::os::windows::ffi::OsStringExt;
@@ -82,13 +82,7 @@ fn open_folder_if(
     child_name(above_name)?;
     child_name(name)?;
 
-    let base = OpenOptions::new()
-        .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
-        .share_mode(SHARE_FOLDER)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(resolve_local(base)?)?;
-    // Before anything is made or changed.
-    accept(&base)?;
+    let base = open_base(&resolve_local(base)?, accept)?;
 
     let descriptor = if make {
         Some(Descriptor::private(user, "OICI")?)
@@ -118,6 +112,50 @@ fn open_folder_if(
         handle: inner,
         path: dir,
     })
+}
+
+/// The folder above the program's own, at the path it was resolved to.
+fn open_base(path: &Path, accept: fn(&File) -> io::Result<()>) -> io::Result<File> {
+    let base = OpenOptions::new()
+        .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_FOLDER)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    // Before anything is made or changed.
+    accept(&base)?;
+    Ok(base)
+}
+
+/// Where [`open_folder`] would find `dir`, which need not be there yet. Nothing is made and no
+/// link is followed that could lead to a server: of the program's own two folders each is looked
+/// at itself, and refused if it is a link or no folder.
+pub(super) fn find_folder(dir: &Path) -> io::Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let above = dir.parent().ok_or_else(invalid)?;
+    let base = above.parent().ok_or_else(invalid)?;
+    let names = [above.file_name(), dir.file_name()];
+
+    let mut found = resolve_local(base)?;
+    open_base(&found, on_this_computer)?;
+    for name in names {
+        found.push(name.ok_or_else(invalid)?);
+        match fs::symlink_metadata(&found) {
+            Ok(data) if data.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                return Err(refused(&found, "is a link"));
+            }
+            Ok(data) if !data.is_dir() => return Err(io::ErrorKind::NotADirectory.into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the owner of an open file is `user`, or one who stands for them.
+pub(super) fn is_of_user(file: &File, user: &str) -> io::Result<bool> {
+    Ok(trusted_owner(&owner(file)?, user))
 }
 
 /// Opens the folder `name` of `parent`, made with `descriptor` if that is given and it is
@@ -156,6 +194,15 @@ fn own_folder(
 impl Folder {
     /// Where the folder really is, with no link left on the way.
     pub(super) fn real_path(&self) -> io::Result<PathBuf> {
+        self.final_path(VOLUME_NAME_DOS)
+    }
+
+    /// [`real_path`](Self::real_path), from the name of the volume rather than its letter.
+    pub(super) fn volume_path(&self) -> io::Result<PathBuf> {
+        self.final_path(VOLUME_NAME_GUID)
+    }
+
+    fn final_path(&self, form: u32) -> io::Result<PathBuf> {
         let mut path = vec![0u16; 512];
         loop {
             // SAFETY: the handle is open and `path` is writable for the length passed.
@@ -164,7 +211,7 @@ impl Folder {
                     self.handle.as_raw_handle(),
                     path.as_mut_ptr(),
                     path.len() as u32,
-                    VOLUME_NAME_DOS,
+                    form,
                 )
             } as usize;
             if length == 0 {

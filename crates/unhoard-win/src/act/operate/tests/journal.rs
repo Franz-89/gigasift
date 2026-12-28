@@ -3,6 +3,7 @@
 use super::*;
 use crate::act::{Step, at, forget};
 use crate::junction::turn_into_junction;
+use crate::store::hold_private;
 
 /// A ledger that stops writing after so many lines.
 struct Failing(u32);
@@ -262,4 +263,80 @@ fn the_log_can_be_under_a_local_that_is_a_junction() {
 
     assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
     assert!(real.join(r"Unhoard\journal\operations.log").is_file());
+}
+
+/// The two folders of the program's own: the data, and that of the log in them.
+fn own_folders(data: &Path) -> [PathBuf; 2] {
+    [data.to_owned(), log_folder_in(data)]
+}
+
+#[test]
+fn a_folder_of_the_log_that_leads_into_what_is_moved_is_refused_as_a_link() {
+    for at in 0..2 {
+        let disk = folder();
+        let data = disk.temp.path().join("Unhoard");
+        let link = &own_folders(&data)[at];
+        fs::create_dir_all(link).unwrap();
+        turn_into_junction(link, &disk.at("p").join("dir"));
+        let plan = disk.plan(&["p/dir"], &[]);
+
+        let error = refusal(&disk, &plan, &log_folder_in(&data));
+
+        assert!(error.to_string().ends_with("is a link"), "{error}");
+        untouched(&disk, false);
+    }
+}
+
+#[test]
+fn a_folder_of_the_log_that_is_a_link_or_a_file_takes_and_frees_nothing() {
+    for at in 0..2 {
+        for file in [false, true] {
+            let disk = folder();
+            let data = disk.temp.path().join("Unhoard");
+            let wrong = &own_folders(&data)[at];
+            let elsewhere = disk.temp.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::create_dir_all(wrong.parent().unwrap()).unwrap();
+            if file {
+                fs::write(wrong, "a file").unwrap();
+            } else {
+                fs::create_dir(wrong).unwrap();
+                turn_into_junction(wrong, &elsewhere);
+            }
+            let plan = disk.plan(&["p/dir"], &[]);
+            let log = log_folder_in(&data);
+
+            refusal(&disk, &plan, &log);
+            untouched(&disk, false);
+
+            let operated = disk.operated(&plan, &[]);
+            let stand = disk.stand(&[], &[]);
+            let consent = Irrevocable::confirmed_by_user();
+            let released = free_with(operated, consent, &stand, Ok(log), &Progress::default());
+            assert!(
+                matches!(released.stopped, Some(Stop::Ledger { .. })),
+                "{:?}",
+                released.stopped
+            );
+            assert!(matches!(released.results[0].status, Status::NotReached));
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn the_log_is_reached_by_the_name_of_its_volume_not_by_the_letter() {
+    let disk = folder();
+    fs::create_dir(disk.temp.path().join("Unhoard")).unwrap();
+
+    let held = hold_private(&log_folder_in(&disk.temp.path().join("Unhoard"))).unwrap();
+    let (_held, real, by_volume) = held;
+
+    let by_volume_text = by_volume.to_str().unwrap();
+    assert!(
+        by_volume_text.starts_with(r"\\?\Volume{"),
+        "{by_volume_text}"
+    );
+    // The same folder, and what the system would make of it: the path with the letter.
+    assert_eq!(fs::canonicalize(&by_volume).unwrap(), real);
 }
