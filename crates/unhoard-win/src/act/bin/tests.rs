@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tempfile::TempDir;
 use unhoard_actions::{Deletion, Entry, Platform};

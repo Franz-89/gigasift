@@ -280,7 +280,12 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    The path that led to the item may stop working: reached through a `subst` letter, the item comes
    back to where it was also when the letter is gone (`other_ways_to_the_disk`). On a volume mounted
    nowhere there is no such path: `NoBin::Unknown`.
-5. **The Bin is on**, by the policies and the two values, read now. `MaxCapacity` 0 is off, also for
+5. **The Bin is on**, by the policies and the two values, read now. Those of the user come from
+   `HKEY_USERS\<SID>`, with the SID that names the folder of step 6, and never from
+   `HKEY_CURRENT_USER`: this stays for the whole process that of whoever needed it first, maybe of a
+   thread that acted for somebody else (`ours::refused::the_settings_are_of_whoever_owns_the_bin`).
+   If they cannot be opened there, `NoBin::Unknown`, and not what Windows does without any.
+   `MaxCapacity` 0 is off, also for
    an empty file, which would otherwise fit (`what_is_lost`). Otherwise `NoBin::Disabled`. This
    comes before the next step, as `SHQueryRecycleBinW` makes the Bin also on a disk where it is off,
    and writes the values of the volume that are missing (`all_the_steps_in_order`).
@@ -325,10 +330,17 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    **The call may never return**: on exFAT it did not with a file in the place of the Bin, when it
    was asked with the letter. So it runs in a thread of its own and has 60 s. Then the answer is
    `NoBin::Unknown`, the thread is left to itself, as nothing can end it, and that volume is not
-   asked again. Asked as here, with the name of the volume and with the error windows of the thread
+   asked again: only one asks at a time, and whoever waited for that looks first whether there was
+   an answer. Asked as here, with the name of the volume and with the error windows of the thread
    turned off (`SetThreadErrorMode`), it returned at once also when a file came there right before
    the call (`ours::made::a_file_in_place_of_the_bin_is_seen`). Which of the two makes the difference was
    not tried.
+
+   The thread that was left alone may still make the folders of the Bin later, when nobody holds
+   what is there any more, and also through a junction that was put there meanwhile. That is
+   accepted: it makes only empty folders with their `desktop.ini`, and only this user or an
+   administrator can have put the junction. Holding the folders for a thread that may never end
+   would keep the volume from being ejected.
 
    **Share writing** (`the_folders_of_the_bin_stay`). Moving something into a folder is writing to
    it: held sharing only reading, our own move fails with `ERROR_SHARING_VIOLATION`, by whatever
@@ -374,17 +386,21 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      ends the pass: `NoBin::CloudOnly`. Taken out of its folder, such a file may be deleted from the
      cloud as well, while the Bin holds a name without content. Tried only with the attribute
      `FILE_ATTRIBUTE_OFFLINE`: the machines have no cloud folder, and exFAT does not keep the
-     attribute. Ask both the listing and the entry once it is open, as either may know first. Close
+     attribute. Ask the listing before the entry is opened, which may not be allowed, and then the
+     open entry too, as either may know first. Close
      all that was opened for the pass, or a folder does not move.
    - **Only one item at a time** in the whole process, from this count to the move, or two that each
      fit would take the same room (`ours::meanwhile::two_at_once_do_not_share_the_same_room`). Whoever had to
-     wait reads the settings of step 5 again. Between
-     processes of the same user the lock of the journal does it, which every operation holds.
+     wait reads the settings of step 5 again. This holds across volumes too, so a disk that hangs
+     while a card is written stops the moves on all the others until it answers. That is accepted:
+     an operation holds the lock of the journal from its start to its end, so a second one would
+     wait or be refused anyway. Between processes of the same user that lock does it.
    - If both together, with a margin, are more than the capacity, `NoBin::Full`.
 9. **The card is a new file in the held folder**, of version 2, with the real place of step 4, as
    people know it, and the size of step 8. First **the name of the content must be free**: open it
    as in step 8, and go on only if it is not found. Otherwise the card would tell of a content that
-   is not ours; if it is taken, take another name.
+   is not ours; if it is taken, take another name. "Access denied" may be a name that is on its way
+   out, so another one is tried too, but if no name does, the answer says that error.
 
    Then make the card with `NtCreateFile`, exactly as it was tried:
    - `RootDirectory` is the held folder, `ObjectName` the name alone, `Attributes` is
@@ -435,7 +451,9 @@ folder with something inside, with the Bin missing, half there and whole. It lea
     `Failure::Other`, which says that a card stays, where, and whether it is blank. Beside a content
     it makes the next moves answer `NoBin::Unknown` (step 8) until somebody removes it.
 
-    The card is taken back in the same way if the thread ends by a fault before the move.
+    The card is taken back in the same way if the thread ends by a fault before the move was asked
+    for, whatever the item says of its place: it cannot be in the Bin. After that, only if the item
+    is where it was.
 
     **A folder that Windows refuses to move** (access denied) is answered with `Failure::InUse`:
     the rights came with the grip, so by far the likely reason is something open in it. For a file

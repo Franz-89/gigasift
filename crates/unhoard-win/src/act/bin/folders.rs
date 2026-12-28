@@ -120,17 +120,14 @@ impl Folders {
 }
 
 /// Whether something in the open folder has this name, in whatever case: the disk itself is asked.
-/// An error if the folder does not tell, as one that became a link.
+/// An error if that is not told, as by a folder that became a link. What is marked for deletion and
+/// still open answers "access denied".
 pub(super) fn is_taken(folder: &File, name: &OsStr) -> io::Result<bool> {
     let Grip { access, share } = Grip::ASKING;
     match open_at(folder, name, access, share, FILE_OPEN_NO_RECALL) {
         Ok(_) => Ok(true),
-        Err(error) => match error.kind() {
-            io::ErrorKind::NotFound => Ok(false),
-            // Also what is marked for deletion and still open.
-            io::ErrorKind::PermissionDenied => Ok(true),
-            _ => Err(error),
-        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

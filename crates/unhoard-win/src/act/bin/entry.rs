@@ -51,13 +51,26 @@ pub(super) fn enter(
     for _ in 0..TRIES {
         let names = names();
         // A card would tell of a content that is not ours.
-        if is_taken(folder, &names.content).map_err(|error| no_card(&error))? {
-            continue;
+        match is_taken(folder, &names.content) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            // This name may be on its way out, and another one free.
+            Err(error) if is_denied(&error) => {
+                last = no_card(&error);
+                continue;
+            }
+            Err(error) => return Err(no_card(&error)),
         }
         let file = match make_card(folder, &names.card) {
             Ok(file) => file,
-            Err(_) if is_taken(folder, &names.card).unwrap_or(false) => continue,
-            Err(error) => return Err(no_card(&error)),
+            Err(error) => match is_taken(folder, &names.card) {
+                Ok(true) => continue,
+                Err(why) if is_denied(&why) => {
+                    last = no_card(&error);
+                    continue;
+                }
+                _ => return Err(no_card(&error)),
+            },
         };
         let mut pending = Pending {
             file: Some(file),
@@ -66,6 +79,7 @@ pub(super) fn enter(
             folder,
             item,
             before: &before,
+            tried: false,
         };
         hooks::reached(Step::CardMade);
         let written = hooks::asked(Change::Write, || {
@@ -78,6 +92,7 @@ pub(super) fn enter(
             return Err(no_card(&error));
         }
         hooks::reached(Step::CardWritten);
+        pending.tried = true;
         let moved = hooks::asked(Change::Move, || rename_into(item, folder, &names.content));
         let file = pending.keep();
         let Err(why) = moved else {
@@ -123,6 +138,8 @@ struct Pending<'a> {
     item: &'a File,
     /// Where the item was.
     before: &'a [u16],
+    /// Whether the item was asked to move.
+    tried: bool,
 }
 
 impl Pending<'_> {
@@ -141,7 +158,7 @@ impl Drop for Pending<'_> {
             return;
         };
         // An item that did move would be lost without its card.
-        if place_of(self.item).is_ok_and(|place| place == self.before) {
+        if !self.tried || place_of(self.item).is_ok_and(|place| place == self.before) {
             _ = take_back(file, self.folder, self.name, self.length);
         }
     }
@@ -163,6 +180,10 @@ fn make_card(folder: &File, name: &OsStr) -> io::Result<File> {
             ptr::null(),
         )
     }
+}
+
+fn is_denied(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 fn no_card(error: &io::Error) -> Failure {

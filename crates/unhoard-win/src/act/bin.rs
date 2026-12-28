@@ -25,7 +25,6 @@ use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -291,6 +290,11 @@ impl WinPlatform {
             folder,
             &mut |folder, number, entry| {
                 count += 1;
+                // Before it is opened, which it may not let us do.
+                if is_elsewhere(entry.attributes) {
+                    content = cloud;
+                    return Ok(Next::End);
+                }
                 let found = self.entry_state(folder, entry)?;
                 let Listed { state, id, .. } = found;
                 if found.elsewhere {
@@ -419,8 +423,9 @@ fn complete(
 /// of the Bin.
 #[derive(Default)]
 pub(super) struct Shell {
-    /// It left a question without an answer, and is not asked again.
-    silent: AtomicBool,
+    /// Whether it left a question without an answer: then it is not asked again. Held while it is
+    /// asked, so that whoever waits meanwhile asks nothing after that either.
+    silent: Mutex<bool>,
 }
 
 impl Shell {
@@ -431,7 +436,8 @@ impl Shell {
         patience: Duration,
         question: impl FnOnce() -> bool + Send + 'static,
     ) -> Option<bool> {
-        if self.silent.load(Ordering::Relaxed) {
+        let mut silent = self.silent.lock().unwrap_or_else(PoisonError::into_inner);
+        if *silent {
             return None;
         }
         let (answer, answered) = mpsc::channel();
@@ -444,7 +450,7 @@ impl Shell {
             Ok(made) => Some(made),
             Err(RecvTimeoutError::Disconnected) => Some(false),
             Err(RecvTimeoutError::Timeout) => {
-                self.silent.store(true, Ordering::Relaxed);
+                *silent = true;
                 None
             }
         }
