@@ -840,7 +840,8 @@ fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
         .filter(|path| !empty.contains_key(*path))
         .filter(|path| {
             let name = path.file_name().unwrap().to_string_lossy();
-            name.starts_with("$I") || name.starts_with("$R")
+            // The folder of the Bin itself can be new too.
+            name != "$RECYCLE.BIN" && (name.starts_with("$I") || name.starts_with("$R"))
         })
         .collect();
     let mut expected = [&in_the_bin[0].card, &in_the_bin[0].content];
