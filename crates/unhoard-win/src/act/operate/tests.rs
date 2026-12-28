@@ -264,6 +264,8 @@ impl Disk {
         let root = temp.path().join("scan");
         fs::create_dir(&root).unwrap();
         fs::create_dir(temp.path().join("bin")).unwrap();
+        // Where the data of programs are, which Windows has made.
+        fs::create_dir(temp.path().join("data")).unwrap();
         for (path, content) in files {
             let path = root.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -276,6 +278,14 @@ impl Disk {
             tree: scan.tree,
             win,
         }
+    }
+
+    /// The same folder scanned once more, and the platform of that scan.
+    fn scanned_again(&self) -> (Tree, WinPlatform) {
+        let root = self.temp.path().join("scan");
+        let scan = scan(&root);
+        let win = WinPlatform::new(&root, &scan.tree, scan.meta.volume_id, scan.method).unwrap();
+        (scan.tree, win)
     }
 
     fn at(&self, path: &str) -> PathBuf {
@@ -292,6 +302,7 @@ impl Disk {
             .path()
             .join("data")
             .join("Unhoard")
+            .join("journal")
             .join("operations.log")
     }
 

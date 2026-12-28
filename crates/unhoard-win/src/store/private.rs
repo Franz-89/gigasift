@@ -40,8 +40,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FileDispositionInfo,
     FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID, WRITE_DAC,
+    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, VOLUME_NAME_GUID,
+    WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -192,17 +192,9 @@ fn own_folder(
 }
 
 impl Folder {
-    /// Where the folder really is, with no link left on the way.
-    pub(super) fn real_path(&self) -> io::Result<PathBuf> {
-        self.final_path(VOLUME_NAME_DOS)
-    }
-
-    /// [`real_path`](Self::real_path), from the name of the volume rather than its letter.
+    /// Where the folder really is, with no link left on the way, from the name of the volume
+    /// rather than its letter.
     pub(super) fn volume_path(&self) -> io::Result<PathBuf> {
-        self.final_path(VOLUME_NAME_GUID)
-    }
-
-    fn final_path(&self, form: u32) -> io::Result<PathBuf> {
         let mut path = vec![0u16; 512];
         loop {
             // SAFETY: the handle is open and `path` is writable for the length passed.
@@ -211,7 +203,7 @@ impl Folder {
                     self.handle.as_raw_handle(),
                     path.as_mut_ptr(),
                     path.len() as u32,
-                    form,
+                    VOLUME_NAME_GUID,
                 )
             } as usize;
             if length == 0 {

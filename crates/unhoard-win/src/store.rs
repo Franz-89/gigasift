@@ -139,14 +139,13 @@ pub(crate) fn owned_by_user(file: &File) -> io::Result<bool> {
 /// Makes `folder` if it is missing, closed to other users as that of the saved scans is, and
 /// keeps it and the folders above it in their place until what is returned is dropped. The folder
 /// above it is taken to be the program's too, as `Unhoard` is above `scans`. Also says where
-/// the folder held really is: what is in it must be reached there, not by the path given. That
-/// is told twice: with the letter of its volume, and with the volume's own name, which no other
-/// can take. Fails if Windows gives no such name.
-pub(crate) fn hold_private(folder: &Path) -> io::Result<(impl Sized + use<>, PathBuf, PathBuf)> {
+/// the folder held really is: what is in it must be reached there, not by the path given. It is
+/// told with the volume's own name, which no other can take, and not with its letter. Fails if
+/// Windows gives no such name.
+pub(crate) fn hold_private(folder: &Path) -> io::Result<(impl Sized + use<>, PathBuf)> {
     let held = private::open_folder(folder, &private::current_user()?, true)?;
-    let real = held.real_path()?;
     let by_volume = held.volume_path()?;
-    Ok((held, real, by_volume))
+    Ok((held, by_volume))
 }
 
 type Loaded = Result<(Tree, SnapshotMeta), FullScanReason>;

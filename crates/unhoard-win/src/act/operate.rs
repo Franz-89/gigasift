@@ -24,7 +24,7 @@ use unhoard_actions::{
 };
 use unhoard_archive::{ErrorKind, Facts, Options, check_unchanged, create, estimate, survey};
 use unhoard_core::record::Flags;
-use unhoard_core::scan::{Method, Progress};
+use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Mismatch, Source, VerifyError, verify};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
@@ -39,7 +39,7 @@ use super::{ArchivePlatform, DupeSource, Receipt, WinPlatform};
 use crate::relative::{SHARE_ALL, reopen};
 use crate::store::Store;
 use crate::volume::QuietErrors;
-use crate::walk::{identity_of, join, narrow_id, os_name, verbatim};
+use crate::walk::{identity_of, join, os_name, verbatim};
 
 #[cfg(test)]
 mod tests;
@@ -218,7 +218,7 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// the chosen items that are in one of `kept_copies`, the groups of duplicates, each is moved
 /// only if a copy that stays is still the same. What fails a check stays where it is.
 ///
-/// `platform` must have been made for the tree of the plan. `kept_copies` must be the groups that
+/// `platform` must be the one made for the tree of the plan. `kept_copies` must be the groups that
 /// were shown at the review, the ones [`left_without_copy`] was asked about: the plan does not
 /// know them, and without them a duplicate is moved like any other item.
 ///
@@ -232,7 +232,7 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// [`Tree::apply`](unhoard_core::tree::Tree::apply) and by reading again what
 /// [`Outcome::rescan`] names.
 ///
-/// Fails, with nothing done, if `platform` is not of the disk of the plan, if an item is now
+/// Fails, with nothing done, if `platform` was made for another tree, also one of the same folder, if an item is now
 /// protected or the protected places cannot be read, or if the log cannot be written or lies in
 /// what the plan moves. The log
 /// is locked while it runs: another operation of the user, in this process or another, fails with
@@ -309,7 +309,7 @@ pub fn operate(
 /// [`Skip::NoReceipt`](unhoard_actions::Skip::NoReceipt) on a disk where an item cannot be found
 /// there again, which the user empties by hand.
 ///
-/// `platform` must be of the same volume and folder as the one given to [`operate`].
+/// `platform` must be the one given to [`operate`], or another made for the same tree.
 ///
 /// If it is not, or the log cannot be written, nothing is deleted and everything stays in
 /// [`Released::left`], which [`Released::stopped`] tells. The log is locked while it runs, and
@@ -324,9 +324,10 @@ pub fn free(
     free_with(operated, consent, platform, log_folder(), progress)
 }
 
-/// Which disk, and from which folder of it, a platform was made for.
+/// Which scan, and of which folder of which disk, a platform was made for.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Origin {
+    tree_number: u64,
     root_name: Vec<u8>,
     mark: Mark,
 }
@@ -335,27 +336,21 @@ pub(crate) struct Origin {
 pub(crate) trait OnDisk: Platform {
     fn origin(&self) -> Origin;
 
-    /// Whether `tree` can be that of this disk, as far as the two can be compared.
+    /// Whether `tree` is the one this platform was made for.
     fn made_for(&self, tree: &Tree) -> bool;
 }
 
 impl OnDisk for WinPlatform {
     fn origin(&self) -> Origin {
         Origin {
+            tree_number: self.tree_number,
             root_name: self.root_name.clone(),
             mark: self.mark,
         }
     }
 
     fn made_for(&self, tree: &Tree) -> bool {
-        // The tree of a folder scan does not have the id of its root: see `WinPlatform::new`.
-        let root = match self.method {
-            Method::FileIndex => {
-                self.mark.id().and_then(narrow_id) == Some(tree.file_id(tree.root()))
-            }
-            Method::Walk => true,
-        };
-        root && tree.name(tree.root()) == self.root_name
+        tree.number() == self.tree_number
     }
 }
 
@@ -375,7 +370,7 @@ where
     let refused = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     let tree = plan.tree();
     if !parts.platform.made_for(tree) {
-        return refused("the plan was not made for this disk".to_owned());
+        return refused("the plan is not of the scan that this platform was made for".to_owned());
     }
     let root = PathBuf::from(os_name(tree.name(tree.root())));
     let places = places(tree, &root)?;

@@ -911,3 +911,14 @@ fn valid_crc_with_a_further_name_of_the_root_is_corrupt() {
     seal(&mut bytes);
     assert_corrupt(load_bytes(&bytes), "root id");
 }
+
+#[test]
+fn a_saved_scan_loaded_twice_gives_two_trees() {
+    let tree = TreeBuilder::new(1, b"root").finish();
+    let saved = bytes_of(&tree, &meta());
+
+    let [first, second] = [(), ()].map(|()| load_bytes(&saved).unwrap().0);
+
+    assert_ne!(first.number(), second.number());
+    assert_ne!(first.number(), tree.number());
+}

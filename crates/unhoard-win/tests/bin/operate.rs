@@ -20,16 +20,19 @@ use unhoard_win::act::{
 use unhoard_win::walk::WalkScanner;
 
 use super::*;
+use crate::ci_disk::{expected, volume_name, windows_volume};
 use crate::setup::make_old;
 
 /// Refuses to go on if the log would be that of the person or of the runner.
 fn log_on_a_virtual_disk(disk: &Disk) {
-    let data = PathBuf::from(crate::ci_disk::expected("UNHOARD_TEST_DATA"));
-    assert!(
-        disk.file_system == "exFAT" || data.starts_with(&disk.root),
-        "{}",
-        data.display()
-    );
+    let data = PathBuf::from(expected("UNHOARD_TEST_DATA"));
+    // On exFAT the log is on a disk of its own, which the script names too.
+    let mount: PathBuf = data.components().take(2).collect();
+    let volume = volume_name(mount.to_str().unwrap()).unwrap();
+    let made = expected("UNHOARD_TEST_DATA_VOLUME");
+    assert!(volume.eq_ignore_ascii_case(&made), "{volume} is not {made}");
+    assert!(!volume.eq_ignore_ascii_case(&windows_volume()), "{volume}");
+    assert!(disk.file_system == "exFAT" || data.starts_with(&disk.root));
     let log = journal_path().expect("a folder for the log");
     assert!(log.starts_with(&data), "{}", log.display());
 }

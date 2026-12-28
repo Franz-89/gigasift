@@ -116,6 +116,8 @@ try {
             }
         }
         $env:UNHOARD_TEST_DATA = "${dataLetter}:\unhoard-data"
+        $names = (Get-Partition -DriveLetter $dataLetter).AccessPaths
+        $env:UNHOARD_TEST_DATA_VOLUME = $names | Where-Object { $_ -like '\\?\Volume{*' }
         New-Item -ItemType Directory -Path $env:UNHOARD_TEST_DATA | Out-Null
     }
     # One run for each name, so that a test that is not there cannot pass unnoticed.
@@ -132,14 +134,16 @@ try {
     }
     if ($failed) { throw "failed or did not run: $failed" }
 } finally {
-    foreach ($file in $dataImage, $image) {
+    # Each is detached even if another cannot be.
+    $attached = foreach ($file in $dataImage, $image) {
         if ((Test-Path -LiteralPath $file) -and (Get-DiskImage -ImagePath $file).Attached) {
             $code = Invoke-DiskPart @("select vdisk file=`"$file`"", 'detach vdisk')
             if ($code -ne 0 -or (Get-DiskImage -ImagePath $file).Attached) {
-                throw "the virtual disk is still attached ($code)"
+                "$file ($code)"
             }
         }
     }
+    if ($attached) { throw "still attached: $attached" }
     Remove-Item -LiteralPath $work -Recurse -Force
 }
 # A native command that failed on the way, and was dealt with, must not fail the step.

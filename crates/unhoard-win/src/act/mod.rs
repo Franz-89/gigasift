@@ -47,6 +47,8 @@ use item::Mark;
 
 /// The disk that one tree was scanned from, as the actions on that tree see it.
 pub struct WinPlatform {
+    /// [`Tree::number`] of what was scanned.
+    tree_number: u64,
     /// The full path of what was scanned, with no length limit.
     root: OsString,
     /// The name the tree has for it.
@@ -65,6 +67,8 @@ pub struct WinPlatform {
 
 impl WinPlatform {
     /// `root` is what was scanned. Fails if it is no longer the volume or folder of the scan.
+    /// [`operate`] and [`free`] act only through the platform made for the tree of the plan,
+    /// which [`Tree::apply`] keeps the same: another scan needs another platform.
     ///
     /// `method` is that of the [`ScanOutcome`](unhoard_core::scan::ScanOutcome), not the one
     /// that was asked for.
@@ -102,6 +106,7 @@ impl WinPlatform {
             )));
         }
         Ok(Self {
+            tree_number: tree.number(),
             root: opened,
             root_name,
             mark,

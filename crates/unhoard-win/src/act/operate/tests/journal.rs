@@ -333,7 +333,7 @@ fn the_log_is_reached_by_the_name_of_its_volume_not_by_the_letter() {
 
     let (_held, journal) = open_journal(&log_folder_in(&data), |_| Ok(())).unwrap();
 
-    let (_folder, _, by_volume) = hold_private(&log_folder_in(&data)).unwrap();
+    let (_folder, by_volume) = hold_private(&log_folder_in(&data)).unwrap();
     let text = by_volume.to_str().unwrap();
     assert!(text.starts_with(r"\\?\Volume{"), "{text}");
     // The journal tells the one path it goes by for all it does from now on.

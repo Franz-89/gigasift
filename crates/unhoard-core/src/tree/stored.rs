@@ -445,6 +445,7 @@ impl Rebuilder {
             // Only live nodes and names are saved.
             free: Vec::new(),
             dead_name_bytes: 0,
+            number: super::next_number(),
         };
         tree.link_children();
         let directories = tree

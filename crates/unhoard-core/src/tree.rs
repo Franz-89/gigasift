@@ -6,6 +6,7 @@ mod apply;
 
 use std::convert::Infallible;
 use std::iter;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::record::{Flags, Record};
 
@@ -228,6 +229,7 @@ impl TreeBuilder {
             skipped: self.skipped,
             free: Vec::new(),
             dead_name_bytes: 0,
+            number: next_number(),
         };
         if !orphaned.is_empty() || !orphaned_cycles.is_empty() {
             let mut adopted: Vec<(u32, u64)> = orphaned
@@ -354,9 +356,23 @@ pub struct Tree {
     /// Slots left by removed nodes, waiting to be used again.
     free: Vec<u32>,
     dead_name_bytes: u64,
+    number: u64,
+}
+
+/// A number no tree of the process has had yet.
+fn next_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Tree {
+    /// Tells this tree from every other one of the process, also one of the same
+    /// entries: each tree built or loaded has its own. [`apply`](Self::apply)
+    /// keeps it, and it is not saved.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     pub fn root(&self) -> NodeId {
         NodeId(ROOT)
     }

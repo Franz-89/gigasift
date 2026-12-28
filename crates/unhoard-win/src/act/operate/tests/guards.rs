@@ -14,13 +14,12 @@ fn two() -> (Disk, Disk) {
 fn checked(
     disk: &Disk,
     plan: &Plan<'_>,
-    on: &Disk,
+    stand: &Stand<'_>,
     places: io::Result<Vec<Place>>,
 ) -> io::Result<Operated<PathBuf>> {
-    let stand = on.stand(&[], &[]);
     let source = DupeSource::new(&disk.win, &disk.tree);
     let parts = Parts {
-        platform: &stand,
+        platform: stand,
         source: &source,
         archive: &ArchivePlatform,
     };
@@ -44,7 +43,7 @@ fn in_the_bin(disk: &Disk) -> usize {
 fn nothing_done(disk: &Disk) {
     assert!(disk.at("p/dir/a").exists() && disk.at("q/x").exists());
     assert_eq!(in_the_bin(disk), 0);
-    assert!(!disk.data().exists());
+    assert!(!disk.temp.path().join("data/Unhoard").exists());
 }
 
 #[test]
@@ -52,7 +51,7 @@ fn a_plan_of_another_disk_is_refused() {
     let (disk, other) = two();
     let plan = disk.plan(&["p/dir"], &[]);
 
-    let error = checked(&disk, &plan, &other, Ok(Vec::new())).unwrap_err();
+    let error = checked(&disk, &plan, &other.stand(&[], &[]), Ok(Vec::new())).unwrap_err();
 
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     nothing_done(&disk);
@@ -68,7 +67,7 @@ fn a_place_that_is_protected_now_refuses_the_whole_operation() {
         kind: PlaceKind::Locked,
     };
 
-    let error = checked(&disk, &plan, &disk, Ok(vec![place])).unwrap_err();
+    let error = checked(&disk, &plan, &disk.stand(&[], &[]), Ok(vec![place])).unwrap_err();
 
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     let path = disk.at("p").join("dir");
@@ -85,7 +84,7 @@ fn places_that_cannot_be_read_refuse() {
     let plan = disk.plan(&["p/dir"], &[]);
 
     let why = io::Error::other("Windows does not say");
-    let error = checked(&disk, &plan, &disk, Err(why)).unwrap_err();
+    let error = checked(&disk, &plan, &disk.stand(&[], &[]), Err(why)).unwrap_err();
 
     assert_eq!(error.to_string(), "Windows does not say");
     nothing_done(&disk);
@@ -100,7 +99,7 @@ fn a_place_that_only_warns_now_does_not_stop() {
         kind: PlaceKind::Synced,
     };
 
-    let done = checked(&disk, &plan, &disk, Ok(vec![place])).unwrap();
+    let done = checked(&disk, &plan, &disk.stand(&[], &[]), Ok(vec![place])).unwrap();
 
     assert_eq!(in_bin(done.outcome()), 1);
 }
@@ -148,5 +147,50 @@ fn without_a_folder_for_the_log_nothing_is_freed_and_the_reason_is_told() {
         panic!("{:?}", released.stopped);
     };
     assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    assert_eq!(in_the_bin(&disk), 1);
+}
+
+#[test]
+fn a_plan_of_an_earlier_scan_of_the_same_folder_is_refused() {
+    let (disk, _) = two();
+    let plan = disk.plan(&["p/dir"], &[]);
+    let (_tree, win) = disk.scanned_again();
+    let mut stand = disk.stand(&[], &[]);
+    stand.win = &win;
+
+    let error = checked(&disk, &plan, &stand, Ok(Vec::new())).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    nothing_done(&disk);
+}
+
+#[test]
+fn the_same_tree_brought_up_to_date_is_still_acted_on() {
+    let (mut disk, _) = two();
+    let first = disk.operated(&disk.plan(&["q/x"], &[]), &[]);
+    let changes = first.outcome().changes.clone();
+    disk.tree.apply(&changes);
+    let plan = disk.plan(&["p/dir"], &[]);
+
+    let done = checked(&disk, &plan, &disk.stand(&[], &[]), Ok(Vec::new())).unwrap();
+
+    assert_eq!(in_bin(done.outcome()), 1);
+    assert!(!disk.at("p/dir").exists());
+}
+
+#[test]
+fn what_an_earlier_scan_put_in_the_bin_is_freed_only_by_its_platform() {
+    let (disk, _) = two();
+    let operated = disk.operated(&disk.plan(&["p/dir"], &[]), &[]);
+    let (_tree, win) = disk.scanned_again();
+    let mut stand = disk.stand(&[], &[]);
+    stand.win = &win;
+
+    let released = disk.free_on(operated, &stand);
+
+    let Some(Stop::Ledger { error, .. }) = &released.stopped else {
+        panic!("{:?}", released.stopped);
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     assert_eq!(in_the_bin(&disk), 1);
 }

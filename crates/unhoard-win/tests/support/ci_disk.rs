@@ -36,7 +36,7 @@ pub fn expected(variable: &str) -> String {
 }
 
 /// The volume mounted at `mount`, by the name that stays its own whatever letter it has.
-fn volume_name(mount: &str) -> io::Result<String> {
+pub fn volume_name(mount: &str) -> io::Result<String> {
     let mount = wide(mount);
     let mut name = [0u16; 64];
     // SAFETY: `mount` is null-terminated and `name` is writable for the length passed.
@@ -49,7 +49,7 @@ fn volume_name(mount: &str) -> io::Result<String> {
     Ok(text(&name))
 }
 
-fn windows_volume() -> String {
+pub fn windows_volume() -> String {
     let mut folder = [0u16; 260];
     // SAFETY: `folder` is writable for the length passed.
     let length = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), folder.len() as u32) };

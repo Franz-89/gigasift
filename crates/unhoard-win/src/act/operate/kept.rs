@@ -496,7 +496,7 @@ where
         true => folder,
         false => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "what is in the Bin was put there from another disk or folder",
+            "what is in the Bin was put there from another scan, disk or folder",
         )),
     };
     let opened = folder.and_then(|folder| open_journal(&folder, |_| Ok(())));
@@ -552,9 +552,9 @@ where
     let found = find_private(folder)?;
     check_log(&found)?;
     accept(&found.join(LOG_NAME))?;
-    let (held, real, by_volume) = hold_private(folder)?;
+    let (held, by_volume) = hold_private(folder)?;
     hooks::reached(Step::LogFolderHeld);
-    accept(&real.join(LOG_NAME))?;
+    accept(&by_volume.join(LOG_NAME))?;
     check_log(&by_volume)?;
     let journal = Journal::open_exact(&by_volume.join(LOG_NAME), JOURNAL_LIMIT)?;
     Ok((held, journal))
