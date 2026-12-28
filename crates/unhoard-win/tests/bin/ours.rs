@@ -4,7 +4,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ops::ControlFlow;
+use std::os::windows::fs::FileTimesExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 
 use unhoard_actions::{
     Choice, Deletion, Ending, Failure, Guard, Intent, Irrevocable, Item, Ledger, NoBin, Plan,
@@ -17,6 +21,7 @@ use unhoard_win::act::{
 };
 use unhoard_win::walk::WalkScanner;
 use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
+use windows_sys::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
 
 use super::*;
 use crate::setup::make_old;
@@ -29,11 +34,18 @@ struct Ours {
     platform: WinPlatform,
     tree: Tree,
     folder: PathBuf,
+    /// Whether the disk gives ids by which an item is found again in the Bin.
+    lasting: bool,
 }
 
 impl Ours {
     /// Whoever has a [`Disk`] knows that it is the virtual one.
-    fn new(_: &Disk, folder: &Path) -> Self {
+    fn new(disk: &Disk, folder: &Path) -> Self {
+        Self::of(folder, has_users(disk))
+    }
+
+    /// For another thread of a test that has the [`Disk`].
+    fn of(folder: &Path, lasting: bool) -> Self {
         use_the_bin();
         let scanner = WalkScanner {
             root: folder.to_path_buf(),
@@ -45,6 +57,7 @@ impl Ours {
             platform: WinPlatform::new(folder, &scan.tree, volume, scan.method).unwrap(),
             tree: scan.tree,
             folder: folder.to_path_buf(),
+            lasting,
         }
     }
 
@@ -65,9 +78,11 @@ impl Ours {
         self.platform.bin_accepts(held, &size)
     }
 
-    fn put(&self, item: &Path) -> Result<Receipt, RecycleError> {
+    /// With a receipt wherever the item can be found again for certain, and nowhere else.
+    fn put(&self, item: &Path) -> Result<Option<Receipt>, RecycleError> {
         let receipt = self.platform.recycle(self.open(item))?;
-        Ok(receipt.expect("an item that is found again"))
+        assert_eq!(receipt.is_some(), self.lasting, "{}", item.display());
+        Ok(receipt)
     }
 
     /// Refused as it should be, by both, and all is as it was.
@@ -239,7 +254,8 @@ fn whatever_it_is_it_goes_and_comes_back() {
         assert_eq!(in_bin(&disk), bin, "{what}");
         // The clock that dates what is written goes in steps.
         let start = now() - 1_000_000;
-        let receipt = ours.platform.recycle(held).unwrap().expect("a receipt");
+        let receipt = ours.platform.recycle(held).unwrap();
+        assert_eq!(receipt.is_some(), has_users(&disk), "{what}");
         assert!(!there(&item), "{what}");
         assert_kept(&disk, &bin);
         assert!(tree_of(&outside) == targets, "{what}");
@@ -257,20 +273,23 @@ fn whatever_it_is_it_goes_and_comes_back() {
             .filter(|shown| *shown[0] == *entry.content.to_str().unwrap());
         assert_eq!(shown.next().unwrap()[1], folder.to_str().unwrap(), "{what}");
 
-        let again = ours.platform.open_recycled(&receipt).unwrap();
-        let mut found = ours.platform.state(&again).unwrap();
-        if !ours.platform.lasting_id(state.file_id) {
-            found.file_id = state.file_id;
+        if let Some(receipt) = &receipt {
+            let again = ours.platform.open_recycled(receipt).unwrap();
+            let mut found = ours.platform.state(&again).unwrap();
+            if !ours.platform.lasting_id(state.file_id) {
+                found.file_id = state.file_id;
+            }
+            assert_eq!(found, state, "{what}");
         }
-        assert_eq!(found, state, "{what}");
-        drop(again);
 
         assert!(restore(&entry.content), "{what}");
         assert!(!has_users(&disk) || id(&item) == number, "{what}");
         assert!(tree_of(&item) == was, "{what}");
         assert_kept(&disk, &bin);
-        let missing = ours.platform.open_recycled(&receipt).unwrap_err();
-        assert_eq!(missing, Failure::Missing, "{what}");
+        if let Some(receipt) = &receipt {
+            let missing = ours.platform.open_recycled(receipt).unwrap_err();
+            assert_eq!(missing, Failure::Missing, "{what}");
+        }
     }
 }
 
@@ -360,6 +379,12 @@ fn what_the_bin_does_not_take_stays() {
         fs::write(user.join(info), bytes).unwrap();
         file(user.join(content), 5);
         ours.refused(&disk, &small, MB, expected);
+        // What is not known comes before what emptying the Bin would not change.
+        let too_much = match expected {
+            NoBin::Unknown => NoBin::Unknown,
+            _ => NoBin::TooLarge,
+        };
+        ours.refused(&disk, &large, 137 * MB, too_much);
         remove(&user.join(content));
         ours.put(&small).unwrap();
         let entry = entry_of(disk.entries(), &small);
@@ -395,10 +420,39 @@ fn what_the_bin_does_not_take_stays() {
         ours.refused(&disk, &small, MB, NoBin::CloudOnly);
         attributes(&small, "-O");
         attributes(&files[1], "+O");
+        // Whoever asks has gone through the folder first, and has seen no file of the cloud.
+        let held = ours.open(&full);
+        let mut cloud = false;
+        let mut visit = |entry: &unhoard_actions::Entry<'_>| {
+            cloud |= entry.state.cloud;
+            ControlFlow::Continue(())
+        };
+        ours.platform.contents(&held, &mut visit).unwrap();
+        assert!(!cloud);
+        assert_eq!(ours.asks(&held, 20), Err(NoBin::CloudOnly));
+        drop(held);
+        let refused = ours.put(&full).unwrap_err();
+        assert_eq!(refused, RecycleError::NoBin(NoBin::CloudOnly));
+        attributes(&files[1], "-O");
+        // Marked after its folder was listed.
+        let late = files[1].clone();
+        at(Step::EntryListed, move || attributes(&late, "+O"));
         let refused = ours.put(&full).unwrap_err();
         assert_eq!(refused, RecycleError::NoBin(NoBin::CloudOnly));
         assert!(files.iter().all(|file| there(file)) && in_bin(&disk) == bin);
     }
+
+    // For another user, even if it is the same one.
+    let bin = in_bin(&disk);
+    // SAFETY: the thread goes back to the user of the process right after.
+    done(unsafe { ImpersonateSelf(SecurityImpersonation) });
+    let asked = ours.asks(&ours.open(&small), MB);
+    let refused = ours.platform.recycle(ours.open(&small)).map(drop);
+    // SAFETY: there is nothing to keep to.
+    done(unsafe { RevertToSelf() });
+    assert_eq!(asked, Err(NoBin::Unknown));
+    assert_eq!(refused, Err(RecycleError::NoBin(NoBin::Unknown)));
+    assert!(there(&small) && in_bin(&disk) == bin);
 
     // Through a share of a disk without ids nothing is acted on at all.
     if has_users(&disk) {
@@ -409,6 +463,10 @@ fn what_the_bin_does_not_take_stays() {
         let shared = share.join(folder.strip_prefix(&disk.root).unwrap());
         let ours = Ours::new(&disk, &shared);
         ours.refused(&disk, &shared.join("shared.bin"), MB, NoBin::Unsupported);
+        // It is not even held for a moment.
+        let writer = OpenOptions::new().append(true).open(&real).unwrap();
+        ours.refused(&disk, &shared.join("shared.bin"), MB, NoBin::Unsupported);
+        drop(writer);
         assert!(there(&real));
     }
 }
@@ -574,12 +632,12 @@ fn nobody_comes_between() {
     });
     let receipt = ours.put(&single).unwrap();
     // The other way leads there still.
-    let found = ours.platform.open_recycled(&receipt).map(drop);
+    let found = receipt.map(|receipt| ours.platform.open_recycled(&receipt).map(drop));
     // In this order: the letter must be free first.
     for undo in undo.borrow_mut().drain(..) {
         drop(undo);
     }
-    assert_eq!(found, Ok(()));
+    assert_eq!(found, has_users(&disk).then_some(Ok(())));
     assert_eq!(fs::read_dir(&decoy).unwrap().count(), 0);
     let entry = entry_of(disk.entries(), &single);
     assert!(restore(&entry.content) && there(&single));
@@ -627,10 +685,16 @@ fn a_failed_move_leaves_all_as_it_was() {
     assert_eq!(failed(&full), Failure::InUse);
     assert!(open.borrow_mut().take().is_some() && files.iter().all(|file| there(file)));
     assert!(in_bin(&disk) == bin);
-    let refused = refuse(Change::Move, 1);
-    assert!(matches!(failed(&item), Failure::Other(_)));
-    drop(refused);
-    assert!(there(&item) && in_bin(&disk) == bin);
+    for change in [Change::Write, Change::Move] {
+        let refused = refuse(change, 1);
+        assert!(matches!(failed(&item), Failure::Other(_)), "{change:?}");
+        drop(refused);
+        assert!(there(&item) && in_bin(&disk) == bin, "{change:?}");
+    }
+    // This thread ends there, and nobody else would take the card back.
+    at(Step::CardWritten, || panic!("as a fault would"));
+    let ended = catch_unwind(AssertUnwindSafe(|| ours.put(&item).map(drop)));
+    assert!(ended.is_err() && there(&item) && in_bin(&disk) == bin);
 
     // It moved, whatever was answered: without its card it would be lost.
     let wrong = misreport(Change::Move, 1, ERROR_GEN_FAILURE);
@@ -724,22 +788,28 @@ fn mounted_only_in_a_folder() {
     let entry = entry_of(entries_in(&mounted.join(user)), &item);
     assert_eq!(listed_on(&mount).unwrap().len(), 1);
     assert!(restore(&entry.content) && there(&item));
-    let missing = ours.platform.open_recycled(&receipt).unwrap_err();
-    assert_eq!(missing, Failure::Missing);
+    if let Some(receipt) = &receipt {
+        let missing = ours.platform.open_recycled(receipt).unwrap_err();
+        assert_eq!(missing, Failure::Missing);
+    }
 
     // Found again whatever way leads to the volume by then.
     make_old(&item);
     let receipt = ours.put(&item).unwrap();
     let entry = entry_of(entries_in(&mounted.join(user)), &item);
     drop(mounting);
-    let held = ours.platform.open_recycled(&receipt).unwrap();
-    assert_eq!(ours.platform.state(&held).unwrap().logical, 10);
-    let deleted = ours.platform.delete(held, &mut |_| true);
-    assert_eq!(deleted, Ok(Deletion::Whole));
+    if let Some(receipt) = &receipt {
+        let held = ours.platform.open_recycled(receipt).unwrap();
+        assert_eq!(ours.platform.state(&held).unwrap().logical, 10);
+        let deleted = ours.platform.delete(held, &mut |_| true);
+        assert_eq!(deleted, Ok(Deletion::Whole));
+    }
     drop(hidden);
-    let gone = [entry.card, entry.content]
-        .map(|path| disk.root.join(path.strip_prefix(&mounted).unwrap()));
-    assert!(gone.iter().all(|path| !there(path)));
+    for path in [entry.card, entry.content] {
+        let path = disk.root.join(path.strip_prefix(&mounted).unwrap());
+        assert_eq!(there(&path), receipt.is_none());
+        remove_if_there(&path);
+    }
 
     // The volume gets its letter back once the item has told its path.
     let mounting = until_dropped("mountvol", [&mount, &volume], [&mount, "/D"]);
@@ -964,9 +1034,25 @@ fn only_what_was_moved_is_freed() {
             .bin
             .items()
             .iter()
-            .all(|item| item.receipt().is_some())
+            .all(|item| item.receipt().is_some() == has_users(&disk))
     );
     assert_kept(&disk, &before);
+    if !has_users(&disk) {
+        // Nothing could tell one of them from another in its place: they stay in the Bin.
+        let bin = in_bin(&disk);
+        let freed = free_now(
+            outcome.bin,
+            Irrevocable::confirmed_by_user(),
+            &ours.platform,
+            &mut |_| Ok(()),
+            &mut NoLedger,
+            &progress,
+        );
+        let deleted = |status: &Status| matches!(status, Status::Deleted);
+        assert!(!freed.results.iter().any(|result| deleted(&result.status)));
+        assert!(in_bin(&disk) == bin);
+        return;
+    }
     // Beside the entry that was already there.
     let ours_of = |path: &Path| {
         let mut entries = disk.entries();
@@ -1085,7 +1171,7 @@ fn a_bin_that_is_not_sound_takes_nothing() {
         assert!(names_in(&user, "$").is_empty());
         set_access(&user, &list);
         let receipt = ours.put(&item).unwrap();
-        assert!(ours.platform.open_recycled(&receipt).is_ok());
+        assert!(ours.platform.open_recycled(&receipt.unwrap()).is_ok());
     }
     remove_if_there(&disk.bin());
 }
@@ -1147,7 +1233,9 @@ fn a_standard_user_inside() {
         ours.put(&by_name(item)).unwrap();
         let entry = entry_of(disk.entries(), item);
         assert!(!there(item) && restore(&entry.content) && there(item));
-        let receipt = ours.put(&by_name(item)).unwrap();
+        let Some(receipt) = ours.put(&by_name(item)).unwrap() else {
+            continue;
+        };
         let entry = entry_of(disk.entries(), item);
         let held = ours.platform.open_recycled(&receipt).unwrap();
         ours.platform.state(&held).unwrap();
@@ -1165,4 +1253,169 @@ fn a_standard_user_inside() {
         assert_eq!(refused, RecycleError::Failed(Failure::Denied));
         assert!(there(&item) && in_bin(&disk) == bin);
     }
+}
+
+/// Two moves of this program, each of which would fit alone.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn two_at_once_do_not_share_the_same_room() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let first = file(folder.join("first.bin"), 100 * MB);
+    let second = file(folder.join("second.bin"), 100 * MB);
+    set_volume("MaxCapacity", ROOM);
+    shell(&["query".into()]);
+    let ours = Ours::new(&disk, &folder);
+    let lasting = has_users(&disk);
+    let other = Rc::new(RefCell::new(None));
+    let kept = other.clone();
+    let item = second.clone();
+    at(Step::ItemCounted, move || {
+        let (done, wait) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            // One of its own, as another window would have.
+            let result = Ours::of(&folder, lasting).put(&item).map(drop);
+            _ = done.send(());
+            result
+        });
+        let ended = wait.recv_timeout(Duration::from_secs(10));
+        *kept.borrow_mut() = Some((thread, ended));
+    });
+    ours.put(&first).unwrap();
+    let (thread, ended) = other.borrow_mut().take().unwrap();
+    let result = thread.join().unwrap();
+    assert_eq!(ended, Err(RecvTimeoutError::Timeout), "it did not wait");
+    assert_eq!(result, Err(RecycleError::NoBin(NoBin::Full)));
+    assert!(!there(&first) && there(&second));
+    assert_eq!(listed().unwrap().len(), 1);
+}
+
+/// On exFAT nothing in a file tells its volume. To be run first: on two volumes of the same size
+/// that were just formatted, folders made one after the other get the same places.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn the_same_file_of_another_volume_is_not_it() {
+    let disk = Disk::new();
+    if has_users(&disk) {
+        return;
+    }
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let place = |name: &str| temporary.path().join(name);
+    let volumes = ["UNHOARD_TEST_VOLUME", "UNHOARD_TEST_TWIN"].map(expected);
+    let mounts = ["outer", "twin"].map(|name| directory(directory(place(name)).join("mounted")));
+    let mounting = [0, 1].map(|at| {
+        let mount = mounts[at].to_str().unwrap();
+        until_dropped("mountvol", [mount, &volumes[at]], [mount, "/D"])
+    });
+    let letter = disk.root.to_str().unwrap();
+    let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volumes[0]]);
+    until_mounted_for_a_while();
+
+    // A file in a folder of its own, by its number.
+    let made = SystemTime::now() - Duration::from_secs(3_600);
+    let numbered = |mount: &Path| -> BTreeMap<u64, PathBuf> {
+        let numbers = directory(mount.join("numbers"));
+        let folders = (0..200).map(|name| directory(numbers.join(name.to_string())));
+        folders
+            .map(|folder| {
+                let path = file(folder.join("a.txt"), 0);
+                let writer = OpenOptions::new().write(true).open(&path).unwrap();
+                let times = fs::FileTimes::new();
+                let times = times.set_created(made).set_modified(made);
+                writer.set_times(times).unwrap();
+                drop(writer);
+                (id(&path), folder)
+            })
+            .collect()
+    };
+    let [ours_by_number, theirs] = [0, 1].map(|at| numbered(&mounts[at]));
+    let same = ours_by_number
+        .iter()
+        .find_map(|(number, folder)| Some((folder, theirs.get(number)?)));
+    let (folder, twin) = same.expect("no number twice: run it first");
+    let below = Path::new("same").join("a.txt");
+    fs::rename(folder, mounts[0].join("same")).unwrap();
+    fs::rename(twin, mounts[1].join("same")).unwrap();
+    let [item, other] = [0, 1].map(|at| mounts[at].join(&below));
+    assert_eq!(id(&item), id(&other));
+
+    let ours = Ours::new(&disk, &mounts[0].join("same"));
+    let names = ["outer", "twin", "exchanged"].map(place);
+    let [outer, standing_in, exchanged] = names.clone();
+    at(Step::PathTold, move || {
+        fs::rename(&outer, &exchanged).unwrap();
+        fs::rename(&standing_in, &outer).unwrap();
+    });
+    let result = ours.put(&item).map(drop);
+    assert!(!forget(Step::PathTold));
+    let [outer, standing_in, exchanged] = &names;
+    let real = exchanged.join("mounted");
+    disk.fact(format!("ours: exchanged for its twin, {result:?}"));
+    let told: Vec<_> = there(&real.join("$RECYCLE.BIN"))
+        .then(|| entries_in(&real.join("$RECYCLE.BIN")))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.original)
+        .collect();
+    let twin_stays = there(&item);
+    let stays = there(&real.join(&below));
+    fs::rename(outer, standing_in).unwrap();
+    fs::rename(exchanged, outer).unwrap();
+    drop((hidden, mounting));
+    assert!(twin_stays);
+    match result {
+        // It tells where the item was, not the twin.
+        Ok(()) => assert_eq!(told, [real.join(&below).to_str().unwrap()]),
+        Err(refused) => {
+            assert_eq!(refused, RecycleError::NoBin(NoBin::Unknown));
+            assert!(stays && told.is_empty(), "{told:?}");
+        }
+    }
+}
+
+const INSIDE: &str = "UNHOARD_TEST_INSIDE";
+
+/// On exFAT the Shell never answers if a file is in the place of the Bin. In a process of its own,
+/// as its thread cannot be ended.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn a_shell_that_never_answers() {
+    if env::var_os(INSIDE).is_some() {
+        a_shell_that_never_answers_inside();
+        std::process::exit(PASSED);
+    }
+    let disk = Disk::new();
+    if has_users(&disk) {
+        return;
+    }
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "ours::a_shell_that_never_answers"])
+        .args(["--ignored", "--nocapture"])
+        .env(INSIDE, "1")
+        .spawn()
+        .unwrap();
+    let ended = wait(&mut child, 180);
+    remove_if_there(&disk.bin());
+    assert_eq!(ended.and_then(|status| status.code()), Some(PASSED));
+}
+
+fn a_shell_that_never_answers_inside() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let item = file(folder.join("a.txt"), 10);
+    let ours = Ours::new(&disk, &folder);
+    remove_if_there(&disk.bin());
+    let bin = disk.bin();
+    at(Step::BinMissing, move || _ = file(&bin, 0));
+    for seconds in [55..90, 0..10] {
+        let start = Instant::now();
+        let refused = ours.put(&item).unwrap_err();
+        let took = start.elapsed().as_secs();
+        disk.fact(format!("ours: no answer, refused after {took} s"));
+        assert_eq!(refused, RecycleError::NoBin(NoBin::Unknown));
+        assert!(seconds.contains(&took) && there(&item), "{took} s");
+        // Then the Bin is only missing, and yet Windows is not asked.
+        remove_if_there(&disk.bin());
+    }
+    assert!(!there(&disk.bin()));
 }

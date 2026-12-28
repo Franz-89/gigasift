@@ -29,10 +29,14 @@ pub enum Step {
     ReadingChosen,
     /// An item told its path, and the folders in it are not held yet.
     PathTold,
+    /// The Bin of the volume is not all there, and Windows is about to be asked for it.
+    BinMissing,
     /// Windows says that it made the Bin, but the folder of the user is not there.
     BinHalfMade,
     /// An item was found fit for the Bin, and nothing was written for it yet.
     ItemCounted,
+    /// The card of an item was made, and nothing is written in it yet.
+    CardMade,
     /// The card of an item is in the Bin, and the item is not yet.
     CardWritten,
     /// What stands for an original was asked what it is, and is not held yet.
@@ -50,6 +54,8 @@ pub enum Change {
     ReadOnlyAgain,
     /// Taking the mark for deletion back.
     Unmark,
+    /// Writing the card of an item.
+    Write,
     /// Moving an item to the Bin.
     Move,
     /// Writing over the card of an item that was not moved.

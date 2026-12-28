@@ -59,7 +59,11 @@ pub(super) fn enter(
             Err(_) if !is_free(folder, &names.card) => continue,
             Err(error) => return Err(no_card(&error)),
         };
-        let written = file.write_all(card).and_then(|()| file.sync_all());
+        hooks::reached(Step::CardMade);
+        let written = hooks::asked(Change::Write, || {
+            file.write_all(card)?;
+            file.sync_all()
+        });
         let moved = written.map_err(|error| no_card(&error)).and_then(|()| {
             hooks::reached(Step::CardWritten);
             let moved = hooks::asked(Change::Move, || rename_into(item, folder, &names.content));

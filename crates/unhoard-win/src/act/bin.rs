@@ -325,7 +325,10 @@ impl Bin {
     fn complete(&self, found: Found) -> Result<Folders, NoBin> {
         complete(
             found,
-            || ask_windows_for_a_bin(&self.root),
+            || {
+                hooks::reached(Step::BinMissing);
+                ask_windows_for_a_bin(&self.root)
+            },
             || hold_folders(&self.root, self.user.as_deref()),
             |pause| {
                 hooks::reached(Step::BinHalfMade);
