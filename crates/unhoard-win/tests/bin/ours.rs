@@ -836,7 +836,7 @@ fn mounted_only_in_a_folder() {
             break moved;
         }
         assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
-        assert!(there(&below.join("a.txt")));
+        assert!(fs::metadata(below.join("a.txt")).is_ok());
         thread::sleep(Duration::from_secs(1));
     };
     disk.fact(format!("ours: below a strange name, {tries} tries"));
