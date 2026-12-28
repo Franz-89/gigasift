@@ -19,8 +19,8 @@ use std::thread;
 use std::time::Duration;
 
 use unhoard_actions::{
-    Action, Failure, Guard, Irrevocable, Item, Ledger, Outcome, Place, Plan, Platform, Prepared,
-    Status, Verdict, run,
+    Action, Failure, FinalPlan, Guard, Irrevocable, Item, Ledger, Outcome, Place, Plan, Platform,
+    Prepared, Status, Verdict, run,
 };
 use unhoard_archive::{ErrorKind, Facts, Options, check_unchanged, create, estimate, survey};
 use unhoard_core::record::Flags;
@@ -44,7 +44,12 @@ use crate::walk::{identity_of, join, os_name, verbatim};
 #[cfg(test)]
 mod tests;
 
+mod forgood;
 mod kept;
+
+#[cfg(test)]
+use forgood::delete_checked;
+pub use forgood::{delete_for_good, left_without_copy_for_good};
 
 use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
@@ -56,15 +61,18 @@ use kept::{
 /// whole included. A copy that is zipped stays in the archive; a folder out of which something
 /// is chosen is no whole copy.
 pub fn left_without_copy(plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
-    let tree = plan.tree();
+    without_copy(plan.tree(), plan.items(), groups)
+}
+
+/// [`left_without_copy`], for the items of any plan of `tree`.
+fn without_copy(tree: &Tree, items: &[Item], groups: &[Group]) -> Vec<usize> {
     // The action of the nearest item at or above a node, as far as known.
-    let mut nearest: HashMap<NodeId, Option<Action>> = plan
-        .items()
+    let mut nearest: HashMap<NodeId, Option<Action>> = items
         .iter()
         .map(|item| (item.node, Some(item.action)))
         .collect();
     let mut around: HashSet<NodeId> = HashSet::new();
-    for item in plan.items() {
+    for item in items {
         let mut node = item.node;
         while let Some(parent) = tree.parent(node) {
             if !around.insert(parent) {
@@ -295,11 +303,7 @@ pub fn operate(
         source: &source,
         archive: &ArchivePlatform,
     };
-    let places = |tree: &Tree, root: &Path| {
-        let found = protected_places(tree, root).map_err(io::Error::other)?;
-        Ok(found.places)
-    };
-    operate_checked(plan, &parts, kept_copies, places, &folder, progress)
+    operate_checked(plan, &parts, kept_copies, places_now, &folder, progress)
 }
 
 /// Deletes for good what `operated` has just put in the Bin, and nothing else there, only while
@@ -365,23 +369,45 @@ pub(crate) fn operate_checked<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    let refused = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
-    let tree = plan.tree();
-    if !parts.platform.made_for(tree) {
-        return refused("the plan is not of the scan that this platform was made for".to_owned());
+    allowed(parts.platform, plan.tree(), plan.items(), places)?;
+    operate_with(plan, parts, kept_copies, folder, progress)
+}
+
+/// Refuses, before anything is done, a tree that the platform was not made for, and items of
+/// which one is no longer allowed by the places as `places` reads them now.
+fn allowed<P: OnDisk>(
+    platform: &P,
+    tree: &Tree,
+    items: &[Item],
+    places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
+) -> io::Result<()> {
+    if !platform.made_for(tree) {
+        return Err(refused(
+            "the plan is not of the scan that this platform was made for".to_owned(),
+        ));
     }
     let root = PathBuf::from(os_name(tree.name(tree.root())));
     let places = places(tree, &root)?;
     let guard = Guard::new(tree, &places).map_err(io::Error::other)?;
     let now_refused = |item: &&Item| matches!(guard.verdict(item.node), Verdict::Refused(_));
-    if let Some(item) = plan.items().iter().find(now_refused) {
+    if let Some(item) = items.iter().find(now_refused) {
         let path = shown(&owned(&tree.path(item.node)));
-        return refused(format!(
+        return Err(refused(format!(
             "{} is protected now, so the plan must be made again",
             path.display()
-        ));
+        )));
     }
-    operate_with(plan, parts, kept_copies, folder, progress)
+    Ok(())
+}
+
+fn refused(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+/// The protected places as they are now.
+fn places_now(tree: &Tree, root: &Path) -> io::Result<Vec<Place>> {
+    let found = protected_places(tree, root).map_err(io::Error::other)?;
+    Ok(found.places)
 }
 
 /// What a plan is carried out with.
@@ -405,7 +431,8 @@ pub(crate) fn operate_with<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    let (_held, mut journal) = open_journal(folder, |log| check_outside(plan, log))?;
+    let (_held, mut journal) =
+        open_journal(folder, |log| check_outside(plan.tree(), plan.items(), log))?;
     Ok(carry(plan, parts, kept_copies, &mut journal, progress))
 }
 
@@ -420,7 +447,7 @@ fn carry<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    let copies = Copies::new(plan, kept_copies);
+    let copies = Copies::new(plan.tree(), plan.items(), kept_copies);
     let mut kept = Kept::default();
     // The files that the archive of each folder left on the disk.
     let mut left: HashMap<NodeId, Left> = HashMap::new();
@@ -443,7 +470,7 @@ where
         let mut partial = None;
         // The entry that is not as scanned, if that is why the check fails.
         let mut differs = None;
-        let checked = catch_unwind(AssertUnwindSafe(|| match item.action {
+        let checked = caught(|| match item.action {
             Action::Zip { .. } => zip(tree, item.node, parts, &archives, progress)
                 .inspect_err(|why| {
                     if let Withheld::Zip(error) = why {
@@ -475,15 +502,11 @@ where
             _ => copies
                 .check(tree, item.node, parts, progress)
                 .map(Some)
-                .map_err(|(why, keeper)| {
-                    differs = match why {
-                        Withheld::Copy(_) => Some(names.clone()),
-                        _ => keeper,
-                    };
+                .map_err(|(why, entry)| {
+                    differs = entry;
                     why
                 }),
-        }))
-        .unwrap_or_else(|panic| Err(Withheld::Panicked(message(&*panic))));
+        });
         unsure.extend(differs);
 
         let (made, temporary) = archives.finish();
@@ -583,6 +606,12 @@ struct Left {
     files: Vec<Vec<Vec<u8>>>,
 }
 
+/// Runs a check, telling what it panics with as the reason.
+fn caught<T>(check: impl FnOnce() -> Result<T, Withheld>) -> Result<T, Withheld> {
+    catch_unwind(AssertUnwindSafe(check))
+        .unwrap_or_else(|panic| Err(Withheld::Panicked(message(&*panic))))
+}
+
 fn owned(path: &[&[u8]]) -> Vec<Vec<u8>> {
     path.iter().map(|name| name.to_vec()).collect()
 }
@@ -651,9 +680,8 @@ struct Copies<'a> {
 }
 
 impl<'a> Copies<'a> {
-    fn new(plan: &Plan<'_>, groups: &'a [Group]) -> Self {
-        let tree = plan.tree();
-        let taken: HashSet<NodeId> = plan.items().iter().map(|item| item.node).collect();
+    fn new(tree: &Tree, items: &[Item], groups: &'a [Group]) -> Self {
+        let taken: HashSet<NodeId> = items.iter().map(|item| item.node).collect();
         let mut around = HashSet::new();
         for &node in &taken {
             let mut at = node;
@@ -691,7 +719,7 @@ impl<'a> Copies<'a> {
 
     /// Reads a chosen duplicate and the copy of it that stays, which is held from before it
     /// is read. Says what the entries of that copy are, none for what is not a chosen
-    /// duplicate. An error comes with the copy it is about.
+    /// duplicate. An error comes with the entry that is not as scanned, if that is why.
     fn check<P: Platform, S: Source>(
         &self,
         tree: &Tree,
@@ -732,7 +760,8 @@ impl<'a> Copies<'a> {
                 other => (Withheld::Group(other), None),
             })?;
             for copy in checked {
-                copy.outcome.map_err(|why| (Withheld::Copy(why), None))?;
+                let item = || Some(owned(&tree.path(node)));
+                copy.outcome.map_err(|why| (Withheld::Copy(why), item()))?;
             }
             for ((names, listing), file) in entries.into_iter().zip(&held.open) {
                 let seen = match listing {
@@ -1014,8 +1043,7 @@ fn message(panic: &(dyn Any + Send)) -> String {
 }
 
 /// Refuses a log that is inside something the plan takes away.
-fn check_outside(plan: &Plan<'_>, journal: &Path) -> io::Result<()> {
-    let tree = plan.tree();
+fn check_outside(tree: &Tree, items: &[Item], journal: &Path) -> io::Result<()> {
     let root = real(&PathBuf::from(os_name(tree.name(tree.root()))))?;
     let journal = real(&std::path::absolute(journal)?)?;
     let Ok(below) = journal.strip_prefix(&root) else {
@@ -1027,8 +1055,7 @@ fn check_outside(plan: &Plan<'_>, journal: &Path) -> io::Result<()> {
         .components()
         .map(|part| fold(part.as_os_str().as_encoded_bytes()))
         .collect();
-    let taken: HashSet<Vec<String>> = plan
-        .items()
+    let taken: HashSet<Vec<String>> = items
         .iter()
         // A link is moved itself: what it leads to stays.
         .filter(|item| !tree.flags(item.node).contains(Flags::LINK))

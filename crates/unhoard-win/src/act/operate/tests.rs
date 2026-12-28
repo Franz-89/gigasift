@@ -19,6 +19,7 @@ use unhoard_actions::{
     RecycleError, Request, Size, Skip, State, Status, Stop, Ticket, read_journal,
 };
 use unhoard_archive::{Facts, Platform as _};
+use unhoard_core::change::Change;
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Scanner;
 use unhoard_core::tree::{NodeId, Tree};
@@ -31,6 +32,7 @@ use crate::walk::WalkScanner;
 
 mod archives;
 mod duplicates;
+mod forgood;
 mod freeing;
 mod guards;
 mod held;

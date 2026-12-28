@@ -1,12 +1,13 @@
-//! `operate` and `free`, as the program calls them, on the Bin of the virtual disk. Their log is
-//! where `LOCALAPPDATA` says, which the script that makes the disks sets to one of them.
+//! `operate`, `free` and `delete_for_good`, as the program calls them, on the Bin of the virtual
+//! disk. Their log is where `LOCALAPPDATA` says, which the script that makes the disks sets to
+//! one of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use unhoard_actions::{
-    Action, Choice, Ending, Guard, Irrevocable, Logged, Outcome, Place, PlaceKind, Plan, Reason,
-    Request, Skip, Status, Stop, read_journal,
+    Action, Choice, Ending, Guard, Irrevocable, Item, Logged, NoBin, Outcome, Place, PlaceKind,
+    Plan, Reason, Request, Skip, Status, Stop, read_journal, review_set_aside,
 };
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
@@ -14,8 +15,8 @@ use unhoard_core::scan::{Progress, ScanOutcome, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Options, find};
 use unhoard_win::act::{
-    DupeSource, Receipt, Step, WinPlatform, Withheld, at, free, journal_path, left_without_copy,
-    operate, use_the_bin,
+    DupeSource, Receipt, Step, WinPlatform, Withheld, at, delete_for_good, free, journal_path,
+    left_without_copy, left_without_copy_for_good, operate, use_the_bin,
 };
 use unhoard_win::walk::WalkScanner;
 
@@ -305,6 +306,7 @@ fn recorded(ending: &Ending) -> &'static str {
         Ending::Skipped(Skip::Changed) => "changed",
         Ending::Skipped(Skip::Refused(_)) => "refused",
         Ending::Skipped(Skip::NoReceipt) => "no receipt",
+        Ending::SetAside(_) => "set aside",
         _ => panic!("{ending:?}"),
     }
 }
@@ -650,4 +652,192 @@ fn cancelled_halfway_the_rest_stays() {
     assert_eq!(entries_of(&scanned.logged()), [entry]);
     drop((plan, guard));
     scanned.assert_agrees(outcome, &[]);
+}
+
+/// The path of each item below the root, in the order of the items.
+fn paths(tree: &Tree, items: &[Item]) -> Vec<String> {
+    let path = |item: &Item| {
+        let names = tree.path(item.node);
+        let names: Vec<_> = names.iter().map(|name| name.to_vec()).collect();
+        below(&names).join("/")
+    };
+    items.iter().map(path).collect()
+}
+
+/// What the log is to say of each path, one way and the other.
+fn entries(
+    paths: &[String],
+    action: Action,
+    ending: &'static str,
+) -> Vec<(String, Action, &'static str)> {
+    let entry = |path: &String| (path.clone(), action, ending);
+    paths.iter().map(entry).collect()
+}
+
+/// With the Bin of the volume off, a file, a folder and a duplicate are set aside whole,
+/// reviewed again and deleted for good, beside what is protected and what was not chosen.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    selection(&folder);
+    let locked = directory(folder.join("locked"));
+    written(locked.join("kept.txt"), 10);
+    written(folder.join("neighbour.txt"), 25);
+    set_volume("MaxCapacity", QUOTA);
+    set_volume("NukeOnDelete", 1);
+    let mut scanned = Scanned::new(&disk, &folder);
+    let groups = scanned.groups();
+    let (a_kept, a) = scanned.kept_and_other(&groups, ["a1.bin", "a2.bin"]);
+
+    let chosen = ["single.txt", "folder", a];
+    let requests: Vec<_> = chosen
+        .iter()
+        .chain(&["locked"])
+        .map(|&path| Request {
+            node: scanned.node(path),
+            choice: Choice::Recycle,
+        })
+        .collect();
+    let place = Place {
+        node: scanned.node("locked"),
+        kind: PlaceKind::Locked,
+    };
+    let guard = Guard::new(&scanned.tree, &[place]).unwrap();
+    let plan = Plan::new(&guard, &requests);
+    assert_eq!(plan.refused().len(), 1);
+    let untouched: Vec<_> = [a_kept, "locked", "neighbour.txt"]
+        .map(|path| (snapshot(&scanned.at(path)), scanned.at(path)))
+        .into();
+    let assert_untouched = || {
+        for (before, path) in &untouched {
+            assert!(snapshot(path) == *before, "{}", path.display());
+        }
+    };
+    let before: BTreeMap<_, _> = chosen
+        .map(|path| (path, snapshot(&scanned.at(path))))
+        .into();
+
+    let first = operate(&scanned.platform, &plan, &groups, &Progress::default()).unwrap();
+
+    for done in &first.outcome().results {
+        assert!(
+            matches!(done.status, Status::SetAside(NoBin::Disabled)),
+            "{done:?}"
+        );
+    }
+    for path in chosen {
+        assert!(snapshot(&scanned.at(path)) == before[path], "{path}");
+    }
+    assert!(disk.entries().is_empty());
+    assert!(first.outcome().changes.is_empty() && first.outcome().rescan.is_empty());
+    let moved = paths(&scanned.tree, plan.items());
+    drop((plan, guard));
+
+    let place = Place {
+        node: scanned.node("locked"),
+        kind: PlaceKind::Locked,
+    };
+    let guard = Guard::new(&scanned.tree, &[place]).unwrap();
+    let second = review_set_aside(&guard, &first.outcome().set_aside, &scanned.platform);
+    assert!(second.lost().is_empty() && second.refused().is_empty());
+    assert!(left_without_copy_for_good(&second, &groups).is_empty());
+    let deleted = paths(&scanned.tree, second.items());
+    let mut listed = deleted.clone();
+    listed.sort();
+    let mut expected = chosen.map(str::to_owned);
+    expected.sort();
+    assert_eq!(listed, expected);
+
+    let consent = Irrevocable::confirmed_by_user();
+    let progress = Progress::default();
+    let done = delete_for_good(&scanned.platform, second, consent, &groups, &progress).unwrap();
+
+    assert!(done.stopped.is_none(), "{:?}", done.stopped);
+    for item in &done.results {
+        assert!(matches!(item.status, Status::Deleted), "{item:?}");
+    }
+    for path in chosen {
+        assert!(!there(&scanned.at(path)), "{path}");
+    }
+    assert_untouched();
+    assert!(disk.entries().is_empty());
+    assert!(done.freed >= 270_000, "{}", done.freed);
+    let mut logged = entries(&moved, Action::Recycle, "set aside");
+    logged.extend(entries(&deleted, Action::DeleteForGood, "deleted"));
+    assert_eq!(entries_of(&scanned.logged()), logged);
+    drop(guard);
+    scanned.assert_agrees(&done, &[]);
+}
+
+/// The item the Bin is too small for is deleted for good, and the one it took stays in it.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let small = written(folder.join("small.txt"), 1_000);
+    let big = file(folder.join("big.bin"), 30 * MB);
+    make_old(&big);
+    set_volume("MaxCapacity", QUOTA);
+    set_volume("NukeOnDelete", 0);
+    let mut scanned = Scanned::new(&disk, &folder);
+    let requests = ["small.txt", "big.bin"].map(|path| Request {
+        node: scanned.node(path),
+        choice: Choice::Recycle,
+    });
+    let guard = Guard::new(&scanned.tree, &[]).unwrap();
+    let plan = Plan::new(&guard, &requests);
+
+    let first = operate(&scanned.platform, &plan, &[], &Progress::default()).unwrap();
+
+    let outcome = first.outcome();
+    let small_done = status(&plan, outcome, scanned.node("small.txt"));
+    assert!(matches!(small_done, Status::InBin), "{small_done:?}");
+    let big_done = status(&plan, outcome, scanned.node("big.bin"));
+    assert!(
+        matches!(big_done, Status::SetAside(NoBin::TooLarge)),
+        "{big_done:?}"
+    );
+    assert!(outcome.rescan.is_empty(), "{:?}", outcome.rescan);
+    let moved = paths(&scanned.tree, plan.items());
+    drop((plan, guard));
+    scanned.tree.apply(&outcome.changes);
+    let in_the_bin = disk.entries();
+    assert_eq!(in_the_bin.len(), 1);
+    assert_eq!(in_the_bin[0].original, small.to_str().unwrap());
+    let stays = [&in_the_bin[0].card, &in_the_bin[0].content].map(|path| (snapshot(path), path));
+
+    let guard = Guard::new(&scanned.tree, &[]).unwrap();
+    let second = review_set_aside(&guard, &outcome.set_aside, &scanned.platform);
+    assert_eq!(paths(&scanned.tree, second.items()), ["big.bin"]);
+    let consent = Irrevocable::confirmed_by_user();
+    let progress = Progress::default();
+    let done = delete_for_good(&scanned.platform, second, consent, &[], &progress).unwrap();
+
+    assert!(
+        matches!(done.results[0].status, Status::Deleted),
+        "{done:?}"
+    );
+    assert!(!there(&big));
+    assert!(done.freed >= 30 * MB, "{}", done.freed);
+    assert_eq!(disk.entries().len(), 1);
+    for (before, path) in &stays {
+        assert!(snapshot(path) == *before, "{}", path.display());
+    }
+    let mut logged: Vec<_> = moved
+        .iter()
+        .map(|path| {
+            let ending = match path.as_str() {
+                "small.txt" => "in the Bin",
+                _ => "set aside",
+            };
+            (path.clone(), Action::Recycle, ending)
+        })
+        .collect();
+    logged.push(("big.bin".to_owned(), Action::DeleteForGood, "deleted"));
+    assert_eq!(entries_of(&scanned.logged()), logged);
+    drop(guard);
+    scanned.assert_agrees(&done, &[]);
 }
