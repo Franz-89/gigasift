@@ -395,14 +395,16 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      all that was opened for the pass, or a folder does not move.
    - **Only one item at a time** in the whole process, by one lock from before step 1 to the end of
      the move. Otherwise two that each fit would take the same room
-     (`ours::meanwhile::two_at_once_do_not_share_the_same_room`), and whoever waits while Windows makes
-     the Bin would go by what was there before. So whoever has to wait has only asked whether its
-     thread acts for another user, and does not hold the item yet. If Windows was asked for the Bin,
-     the settings of step 5 are read again after that. This holds across volumes too, so a disk that hangs while a card is written stops the moves on all the others until it
-     answers, and a Shell that does not answer stops them for its 60 s. That is accepted, and so is
-     that nothing limits how long one waits in all:
-     an operation holds the lock of the journal from its start to its end, so a second one would
-     wait or be refused anyway. Between processes of the same user that lock does it.
+     (`ours::meanwhile::two_at_once_do_not_share_the_same_room`), and whoever waits while Windows
+     makes the Bin would go by what was there before. So whoever has to wait has only asked whether
+     its thread acts for another user, and does not hold the item yet. If Windows was asked for the
+     Bin, the settings of step 5 are read again after that.
+
+     This holds across volumes too, so a disk that hangs while a card is written stops the moves on
+     all the others until it answers, and a Shell that does not answer stops them for its 60 s. That
+     is accepted, and so is that nothing limits how long one waits in all: an operation holds the
+     lock of the journal from its start to its end, so a second one would wait or be refused anyway.
+     Between processes of the same user that lock does it.
    - If both together, with a margin, are more than the capacity, `NoBin::Full`.
 9. **The card is a new file in the held folder**, of version 2, with the real place of step 4, as
    people know it, and the size of step 8. First **the name of the content must be free**: open it
