@@ -19,7 +19,7 @@ use super::*;
 
 /// Carries out a plan of `chosen`, out of the duplicates in `groups`, on a Bin that takes none
 /// of those in `refused`, and leaves the tree as it was.
-fn carry_out(
+pub(super) fn carry_out(
     disk: &Disk,
     groups: &[Group],
     chosen: &[&str],
@@ -36,7 +36,7 @@ fn carry_out(
 }
 
 /// [`carry_out`], and brings the tree up to date.
-fn set_aside(
+pub(super) fn set_aside(
     disk: &mut Disk,
     groups: &[Group],
     chosen: &[&str],
@@ -50,26 +50,26 @@ fn set_aside(
     done
 }
 
-type Review<'t, 'o> = SecondReview<'t, 'o, PathBuf>;
+pub(super) type Review<'t> = SecondReview<'t>;
 
 /// The review of those set aside that are `chosen`.
-fn review_of<'t, 'o>(
+pub(super) fn review_of<'t>(
     disk: &'t Disk,
-    first: &'o Operated<PathBuf>,
+    first: &Operated<PathBuf>,
     chosen: &[usize],
-) -> io::Result<Review<'t, 'o>> {
+) -> io::Result<Review<'t>> {
     let guard = Guard::new(&disk.tree, &[]).unwrap();
     first.review_again(&guard, &disk.win, chosen)
 }
 
 /// The review of all that was set aside.
-fn review<'t, 'o>(disk: &'t Disk, first: &'o Operated<PathBuf>) -> Review<'t, 'o> {
+pub(super) fn review<'t>(disk: &'t Disk, first: &Operated<PathBuf>) -> Review<'t> {
     let all: Vec<usize> = (0..first.outcome().set_aside.len()).collect();
     review_of(disk, first, &all).unwrap()
 }
 
 /// The place of `path` among what was set aside.
-fn place_of(first: &Operated<PathBuf>, path: &str) -> usize {
+pub(super) fn place_of(first: &Operated<PathBuf>, path: &str) -> usize {
     let mut set_aside = first.outcome().set_aside.iter();
     set_aside
         .position(|item| names_of(item.path()) == path)
@@ -77,14 +77,14 @@ fn place_of(first: &Operated<PathBuf>, path: &str) -> usize {
 }
 
 /// What to do the deletion with, besides the review.
-struct With<'a> {
-    stand: Stand<'a>,
+pub(super) struct With<'a> {
+    pub(super) stand: Stand<'a>,
     places: Vec<Place>,
     folder: PathBuf,
     progress: &'a Progress,
 }
 
-fn with<'a>(disk: &'a Disk, progress: &'a Progress) -> With<'a> {
+pub(super) fn with<'a>(disk: &'a Disk, progress: &'a Progress) -> With<'a> {
     With {
         stand: disk.stand(&[], &[]),
         places: Vec::new(),
@@ -93,13 +93,17 @@ fn with<'a>(disk: &'a Disk, progress: &'a Progress) -> With<'a> {
     }
 }
 
-fn delete(disk: &Disk, review: Review<'_, '_>, with: With<'_>) -> io::Result<Outcome<PathBuf>> {
+pub(super) fn delete(
+    disk: &Disk,
+    review: Review<'_>,
+    with: With<'_>,
+) -> io::Result<Outcome<PathBuf>> {
     let source = DupeSource::new(&disk.win, &disk.tree);
     delete_from(review, with, &source)
 }
 
 fn delete_from<S: Reading>(
-    review: Review<'_, '_>,
+    review: Review<'_>,
     with: With<'_>,
     source: &S,
 ) -> io::Result<Outcome<PathBuf>> {
@@ -119,7 +123,7 @@ fn delete_from<S: Reading>(
 }
 
 /// The groups that the review lists, each by the items that take from it.
-fn lost(review: &Review<'_, '_>) -> Vec<Vec<String>> {
+pub(super) fn lost(review: &Review<'_>) -> Vec<Vec<String>> {
     review
         .left_without_copy()
         .iter()
@@ -413,7 +417,7 @@ fn a_copy_that_stays_is_not_lost_with_the_second_review() {
 }
 
 /// Tells the tree of the files at `paths`, as a scan finds them now.
-fn found(disk: &mut Disk, paths: &[&str]) {
+pub(super) fn found(disk: &mut Disk, paths: &[&str]) {
     let fresh = scan(&disk.temp.path().join("scan")).tree;
     let changes: Vec<Change> = paths
         .iter()
@@ -641,87 +645,41 @@ fn one_copy_in_each() -> (Disk, Operated<PathBuf>) {
     (disk, first)
 }
 
+/// Two at once: whoever has the log goes, and the other is refused, or finds no copy after it.
 #[test]
-fn a_review_made_before_something_was_deleted_is_refused() {
-    let (disk, first) = one_copy_in_each();
-    let p = review_of(&disk, &first, &[place_of(&first, "p/dir")]).unwrap();
-    let q = review_of(&disk, &first, &[place_of(&first, "q/dir")]).unwrap();
-    assert!(lost(&p).is_empty() && lost(&q).is_empty());
-    let progress = Progress::default();
+fn of_two_threads_with_reviews_of_one_operation_one_leaves_its_copy() {
+    for _ in 0..10 {
+        let (disk, first) = one_copy_in_each();
+        let reviews = [0, 1].map(|place| review_of(&disk, &first, &[place]).unwrap());
+        assert!(reviews.iter().all(|review| lost(review).is_empty()));
+        let start = Barrier::new(2);
 
-    delete(&disk, p, with(&disk, &progress)).unwrap();
-    let error = delete(&disk, q, with(&disk, &progress)).unwrap_err();
-
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
-    assert!(error.to_string().contains("once more"), "{error}");
-    assert!(!disk.at("p/dir").exists() && disk.at("q/dir/x").exists());
-    // The tree still has the copy that was deleted.
-    assert!(disk.tree.contains(disk.node("p/dir/x")));
-    let again = review_of(&disk, &first, &[place_of(&first, "q/dir")]).unwrap();
-    assert_eq!(lost(&again), [["q/dir"]]);
-}
-
-#[test]
-fn of_two_threads_with_reviews_of_one_operation_one_gets_through() {
-    let (disk, first) = one_copy_in_each();
-    let reviews = [0, 1].map(|place| review_of(&disk, &first, &[place]).unwrap());
-    let folders = [disk.data(), disk.temp.path().join("data-two")];
-    fs::create_dir(&folders[1]).unwrap();
-    let start = Barrier::new(2);
-
-    let results = thread::scope(|scope| {
-        let threads: Vec<_> = reviews
-            .into_iter()
-            .zip(&folders)
-            .map(|(review, folder)| {
+        let results = thread::scope(|scope| {
+            let threads = reviews.map(|review| {
                 let (start, disk) = (&start, &disk);
                 scope.spawn(move || {
-                    let stand = disk.stand(&[], &[]);
-                    let source = DupeSource::new(&disk.win, &disk.tree);
-                    let parts = Parts {
-                        platform: &stand,
-                        source: &source,
-                        archive: &ArchivePlatform,
-                    };
-                    let consent = Irrevocable::confirmed_by_user();
-                    let places = |_: &Tree, _: &Path| Ok(Vec::new());
-                    start.wait();
                     let progress = Progress::default();
-                    delete_checked(review, consent, &parts, places, folder, &progress)
-                        .map(|outcome| outcome.freed)
+                    let given = with(disk, &progress);
+                    start.wait();
+                    delete(disk, review, given)
+                        .map(|outcome| matches!(outcome.results[0].status, Status::Deleted))
                         .map_err(|error| error.kind())
                 })
-            })
-            .collect();
-        threads
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .collect::<Vec<_>>()
-    });
+            });
+            threads.map(|thread| thread.join().unwrap())
+        });
 
-    let refused =
-        |result: &&Result<u64, io::ErrorKind>| matches!(result, Err(io::ErrorKind::InvalidInput));
-    assert_eq!(results.iter().filter(refused).count(), 1, "{results:?}");
-    assert!(results.iter().any(Result::is_ok), "{results:?}");
-    assert!(disk.at("p/dir/x").exists() != disk.at("q/dir/x").exists());
-}
-
-/// What could not be logged counts as something that was about to be deleted, and as nothing
-/// that was.
-#[test]
-fn a_deletion_that_could_not_start_leaves_earlier_reviews_refused_and_nothing_gone() {
-    let (disk, first) = one_copy_in_each();
-    let p = review_of(&disk, &first, &[0]).unwrap();
-    let q = review_of(&disk, &first, &[1]).unwrap();
-    let progress = Progress::default();
-    let mut unlogged = with(&disk, &progress);
-    unlogged.folder = disk.at("p/dir/x");
-
-    delete(&disk, p, unlogged).unwrap_err();
-    let error = delete(&disk, q, with(&disk, &progress)).unwrap_err();
-
-    assert!(error.to_string().contains("once more"), "{error}");
-    assert!(lost(&review_of(&disk, &first, &[1]).unwrap()).is_empty());
+        let gone = results.iter().filter(|result| **result == Ok(true));
+        assert_eq!(gone.count(), 1, "{results:?}");
+        let locked = |result: &Result<bool, _>| *result == Err(io::ErrorKind::WouldBlock);
+        assert!(
+            results
+                .iter()
+                .all(|result| result.is_ok() || locked(result)),
+            "{results:?}"
+        );
+        assert!(disk.at("p/dir/x").exists() != disk.at("q/dir/x").exists());
+    }
 }
 
 #[test]
@@ -782,9 +740,10 @@ fn an_item_that_a_deletion_left_is_still_checked_against_its_copies() {
     assert!(disk.at("b/dir/f").exists());
 }
 
-/// The tree is the one of before the operation, and still has what it moved.
+/// The tree is the one of before the operation, and still has what it moved: nothing is told, and
+/// the item stays.
 #[test]
-fn what_the_operation_moved_does_not_stay_whatever_the_tree_says() {
+fn what_the_operation_moved_does_not_stand_for_an_item_whatever_the_tree_says() {
     let files = [
         ("a/dir/one", TEXT),
         ("a/dir/own", "own"),
@@ -798,32 +757,52 @@ fn what_the_operation_moved_does_not_stay_whatever_the_tree_says() {
     assert!(!disk.at("a/dir").exists());
 
     let plan = review(&disk, &first);
+    assert!(lost(&plan).is_empty());
+    let progress = Progress::default();
+    let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
 
-    assert_eq!(lost(&plan), [["b/kept"]]);
+    let why = withheld(&done, 0);
+    assert!(matches!(why, Withheld::CopyGone), "{why:?}");
+    assert!(disk.at("b/kept/two").exists());
 }
 
-/// The copy whose move failed: in use, it is where it was; otherwise it is not known.
+/// Whatever its move failed with, the copy stays if it is where it was.
 #[test]
-fn a_copy_whose_move_failed_stays_only_if_it_is_known_to_be_there() {
-    for (failure, stays) in [
-        (Failure::InUse, true),
-        (Failure::Denied, true),
-        (Failure::Missing, false),
-        (Failure::Other("unknown".to_owned()), false),
-    ] {
-        let files = [("a/one", TEXT), ("b/two", TEXT), ("c/three", TEXT)];
-        let mut disk = Disk::new(&files);
-        let groups = disk.groups();
-        let mut stand = disk.stand(&["two"], &["one"]);
-        stand.failure = failure.clone();
-        let first = carry_out(&disk, &groups, &["a/one", "b/two"], &stand);
-        drop(stand);
-        disk.tree.apply(&first.outcome().changes);
-        remove(&mut disk, "c/three");
+fn a_copy_whose_move_failed_stands_for_an_item_while_it_is_there() {
+    let failures = [
+        Failure::InUse,
+        Failure::Denied,
+        Failure::Missing,
+        Failure::Other("unknown".to_owned()),
+    ];
+    for failure in failures {
+        for there in [true, false] {
+            let files = [
+                ("a/one", TEXT),
+                ("b/dir/two", TEXT),
+                ("b/dir/own", "own"),
+                ("c/three", TEXT),
+            ];
+            let mut disk = Disk::new(&files);
+            let groups = disk.groups();
+            let mut stand = disk.stand(&["dir"], &["one"]);
+            stand.failure = failure.clone();
+            let first = carry_out(&disk, &groups, &["a/one", "b/dir"], &stand);
+            drop(stand);
+            disk.tree.apply(&first.outcome().changes);
+            remove(&mut disk, "c/three");
+            let plan = review(&disk, &first);
+            assert!(lost(&plan).is_empty(), "{failure:?}");
+            if !there {
+                fs::remove_file(disk.at("a/one")).unwrap();
+            }
+            let progress = Progress::default();
 
-        let plan = review(&disk, &first);
+            let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
 
-        assert_eq!(lost(&plan).is_empty(), stays, "{failure:?}");
+            let gone = !disk.at("b/dir").exists();
+            assert_eq!(gone, there, "{failure:?}: {:?}", done.results);
+        }
     }
 }
 
@@ -1102,13 +1081,13 @@ fn only_the_groups_that_are_touched_are_noted_and_each_folder_is_asked_for_once(
         asked.set(asked.get() + 1);
         disk.tree.parent(node)
     };
-    let noted = Noted::of(&disk.tree, plan.items(), &[], &groups, |_| true, parent_of);
+    let noted = Noted::of(&disk.tree, plan.items(), &groups, |_| true, parent_of);
 
     assert_eq!(noted.len(), (1, 2));
     // Each file once, and each folder once or twice.
     assert!(asked.get() <= 2 * GROUPS + 3 * DEPTH, "{}", asked.get());
     // Each folder on the way to the members is listed once, and no other.
-    let again = noted.find(&disk.tree, plan.items(), |_| true, std::iter::empty());
+    let again = noted.find(&disk.tree, plan.items(), |_| true);
     assert_eq!(again.listed, DEPTH + 2);
 }
 

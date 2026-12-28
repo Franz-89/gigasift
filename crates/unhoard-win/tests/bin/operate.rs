@@ -656,7 +656,7 @@ fn cancelled_halfway_the_rest_stays() {
 }
 
 /// A file in use and one to which access is denied are told so only while they are where they
-/// were: a second review counts them as copies that stay.
+/// were.
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn a_move_that_was_carried_out_is_never_told_as_in_use_or_denied() {
@@ -828,6 +828,73 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
     assert_eq!(entries_of(&scanned.logged()), logged);
     drop(guard);
     scanned.assert_agrees(&done, &[]);
+}
+
+/// Two folders with the only two copies of a file, each set aside by an operation of its own and
+/// reviewed before either is deleted: the second to go stays.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn of_two_operations_the_second_does_not_delete_the_last_copy() {
+    let disk = Disk::new();
+    let folder = disk.folder();
+    for name in ["p", "q"] {
+        let inside = directory(folder.join(name));
+        written(inside.join("copy.bin"), 5_000);
+        fs::write(inside.join("own.txt"), format!("only in {name}")).unwrap();
+    }
+    set_volume("NukeOnDelete", 1);
+    let scanned = Scanned::new(&disk, &folder);
+    let groups = scanned.groups();
+    let copies = ["p/copy.bin", "q/copy.bin"].map(|path| scanned.node(path));
+    assert!(
+        groups
+            .iter()
+            .any(|group| copies.iter().all(|copy| group.members.contains(copy)))
+    );
+    let guard = Guard::new(&scanned.tree, &[]).unwrap();
+    let progress = Progress::default();
+    let bin = bin_raw(&disk);
+    let operations = ["p", "q"].map(|name| {
+        let request = Request {
+            node: scanned.node(name),
+            choice: Choice::Recycle,
+        };
+        let plan = Plan::new(&guard, &[request]);
+        assert!(left_without_copy(&plan, &groups).is_empty());
+        let operated = operate(&scanned.platform, &plan, &groups, &progress).unwrap();
+        let status = &operated.outcome().results[0].status;
+        assert!(
+            matches!(status, Status::SetAside(NoBin::Disabled)),
+            "{status:?}"
+        );
+        operated
+    });
+    let before = snapshot(&scanned.at("q"));
+
+    let reviews = operations.each_ref().map(|operated| {
+        let review = operated.review_again(&guard, &scanned.platform, &[0]);
+        let review = review.unwrap();
+        assert!(review.left_without_copy().is_empty());
+        review
+    });
+    let [first, second] = reviews.map(|review| {
+        let consent = Irrevocable::confirmed_by_user();
+        delete_for_good(&scanned.platform, review, consent, &progress).unwrap()
+    });
+
+    let status = &first.results[0].status;
+    assert!(matches!(status, Status::Deleted), "{status:?}");
+    let why = withheld(&second.results[0].status);
+    assert!(matches!(why, Withheld::CopyGone), "{why:?}");
+    assert!(!there(&scanned.at("p")));
+    assert!(snapshot(&scanned.at("q")) == before, "q was touched");
+    let rescan: BTreeSet<_> = second
+        .rescan
+        .iter()
+        .map(|path| below(path).join("/"))
+        .collect();
+    assert!(rescan.contains("p/copy.bin") && rescan.contains("q"));
+    assert!(bin_raw(&disk) == bin, "the Bin was written to");
 }
 
 /// The item the Bin is too small for is deleted for good, and the one it took stays in it.

@@ -1,5 +1,8 @@
 //! The log of an operation.
 
+use std::io::BufRead;
+use std::process::{Command, Stdio};
+
 use super::super::kept::open_journal;
 use super::*;
 use crate::act::{Step, at, forget};
@@ -58,6 +61,112 @@ fn nothing_more_is_touched_once_the_journal_cannot_be_written() {
         let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
         assert_eq!(left, ["p/dir.zip"]);
     }
+}
+
+/// Whether the log can be had by somebody else.
+fn is_free(folder: &Path) -> bool {
+    match open_journal(folder, |_| Ok(())) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// From before the first look at the disk until the last change nobody else can begin, so what
+/// one operation has found holds for all that it does.
+#[test]
+fn each_operation_has_the_log_from_its_first_look_to_its_last_change() {
+    let files = [
+        ("p/dir/x", TEXT),
+        ("p/dir/own", "own"),
+        ("q/set/x", TEXT),
+        ("q/set/own", "another"),
+        ("r/x", TEXT),
+    ];
+    let mut disk = Disk::new(&files);
+    let groups = disk.groups();
+    let folder = disk.data();
+    let looks = Cell::new(0);
+    let looked = || assert!(looks.replace(0) > 0 && is_free(&folder));
+    fn watch<'a>(stand: &mut Stand<'a>, folder: &'a Path, looks: &'a Cell<u32>) {
+        let locked = move || assert!(!is_free(folder));
+        stand.moving = RefCell::new(Some(Box::new(locked)));
+        stand.deleting = RefCell::new(Some(Box::new(locked)));
+        stand.then = RefCell::new(Some(Box::new(locked)));
+        stand.opening = RefCell::new(Some(Box::new(move |_| {
+            locked();
+            looks.set(looks.get() + 1);
+        })));
+    }
+
+    let mut stand = disk.stand(&["set"], &[]);
+    watch(&mut stand, &folder, &looks);
+    let first = super::forgood::carry_out(&disk, &groups, &["p/dir", "q/set"], &stand);
+    assert!(stand.moving.borrow().is_none());
+    looked();
+    drop(stand);
+    assert_eq!(in_bin(first.outcome()), 1);
+
+    disk.tree.apply(&first.outcome().changes);
+    let review = super::forgood::review(&disk, &first);
+    let progress = Progress::default();
+    let mut given = super::forgood::with(&disk, &progress);
+    watch(&mut given.stand, &folder, &looks);
+    let done = super::forgood::delete(&disk, review, given).unwrap();
+    assert!(matches!(done.results[0].status, Status::Deleted));
+    looked();
+
+    let mut stand = disk.stand(&[], &[]);
+    watch(&mut stand, &folder, &looks);
+    assert_eq!(deleted(&disk.free_on(first, &stand)), 1);
+    assert!(stand.then.borrow().is_none());
+    looked();
+}
+
+/// Run by the test below, in a process of its own: has the log until its input ends.
+#[test]
+#[ignore = "only for the test that starts it"]
+fn another_process_with_the_log() {
+    let folder = std::env::var_os("UNHOARD_TEST_LOG").expect("the folder of the log");
+    let _log = open_journal(Path::new(&folder), |_| Ok(())).unwrap();
+    println!("HELD");
+    io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+}
+
+#[test]
+fn nothing_is_done_while_another_process_has_the_log() {
+    let files = [("p/a", "one"), ("p/set", "two"), ("p/b", "three")];
+    let mut disk = Disk::new(&files);
+    let first = super::forgood::set_aside(&mut disk, &[], &["p/a", "p/set"], &["set"]);
+    let review = super::forgood::review(&disk, &first);
+    let plan = disk.plan(&["p/b"], &[]);
+    let progress = Progress::default();
+    let given = super::forgood::with(&disk, &progress);
+    let mut other = Command::new(std::env::current_exe().unwrap())
+        .args(["another_process_with_the_log", "--ignored", "--nocapture"])
+        .env("UNHOARD_TEST_LOG", disk.data())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Kept until the end: the process fails if nobody takes what it writes.
+    let mut output = io::BufReader::new(other.stdout.take().unwrap()).lines();
+    let held = output.any(|line| line.unwrap().contains("HELD"));
+
+    let operated = refusal(&disk, &plan, &disk.data());
+    let reviewed = super::forgood::delete(&disk, review, given).unwrap_err();
+    let freed = disk.free(first);
+    drop(other.stdin.take());
+    assert!(other.wait().unwrap().success() && held);
+
+    assert_eq!(operated.kind(), io::ErrorKind::WouldBlock, "{operated}");
+    assert_eq!(reviewed.kind(), io::ErrorKind::WouldBlock, "{reviewed}");
+    let Some(Stop::Ledger { error, .. }) = &freed.stopped else {
+        panic!("{:?}", freed.stopped);
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert_eq!(disk.names("p"), ["b", "set"]);
+    assert_eq!(deleted(&disk.free(freed.left)), 1);
 }
 
 fn refusal(disk: &Disk, plan: &Plan<'_>, folder: &Path) -> io::Error {

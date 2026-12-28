@@ -36,6 +36,7 @@ mod forgood;
 mod freeing;
 mod guards;
 mod held;
+mod holders;
 mod journal;
 mod rescan;
 
@@ -587,9 +588,9 @@ fn folder_and_its_twin() -> (Disk, Vec<Group>) {
     (disk, groups)
 }
 
-type FolderHarm = (&'static str, fn(&Path));
+type Harm = (&'static str, fn(&Path));
 
-const FOLDER_HARMS: [FolderHarm; 4] = [
+const FOLDER_HARMS: [Harm; 4] = [
     ("an empty folder removed", |kept| {
         fs::remove_dir(kept.join("empty")).unwrap();
     }),

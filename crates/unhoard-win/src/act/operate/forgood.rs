@@ -2,14 +2,13 @@
 //! start and the same checks of the copies as for the Bin.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::hash::RandomState;
 use std::ops::ControlFlow;
-use std::sync::{MutexGuard, PoisonError};
 
 use unhoard_actions::{Deletion, Entry, NoBin, RecycleError, Size, State, review_set_aside};
 
 use super::super::item::Stamped;
-use super::notes::Again;
 use super::*;
 
 /// A [`Source`] that tells what each file was while it was read through it.
@@ -32,29 +31,17 @@ impl Reading for DupeSource<'_> {
     }
 }
 
-/// What has been deleted for good of what one operation set aside.
-#[derive(Default, Debug)]
-pub(super) struct Deleted {
-    /// How often something was about to be deleted.
-    times: u64,
-    /// The paths of what was deleted, may have been, or is about to be, with how often.
-    paths: HashMap<Names, u32>,
-}
-
 /// A second review of items that one operation set aside, to be shown and then given to
 /// [`delete_for_good`]. It is made by [`Operated::review_again`] alone, so what is deleted is
 /// checked against the duplicates of the very operation that set it aside.
-pub struct SecondReview<'t, 'o, R> {
+pub struct SecondReview<'t> {
     plan: FinalPlan<'t>,
-    operated: &'o Operated<R>,
     again: Again,
     /// Of the platform it was made with.
     origin: Origin,
-    /// [`Deleted::times`] when it was made.
-    times: u64,
 }
 
-impl<'t, R> SecondReview<'t, '_, R> {
+impl<'t> SecondReview<'t> {
     /// What is to be shown: the items, and those that are no longer there or have changed.
     pub fn plan(&self) -> &FinalPlan<'t> {
         &self.plan
@@ -65,26 +52,21 @@ impl<'t, R> SecondReview<'t, '_, R> {
     /// listed, and one whose chosen file is no longer as it was at the first operation is.
     ///
     /// The groups are those given to [`operate`]. Which of their copies are taken goes by their
-    /// paths. A copy stays only if the tree of the plan has it as it was, and neither the
-    /// operation has moved it nor [`delete_for_good`] has deleted it since: these count as gone,
-    /// also once taken back out of the Bin. A copy that went away since by other hands, in a tree
-    /// that was not read again, is not seen.
+    /// paths, and a copy stays if the tree of the plan has it as it was then. So a tree that was
+    /// not brought up to date can leave a warning out: [`delete_for_good`] then finds no copy on
+    /// the disk, and the item stays. What is told of here goes once it is confirmed.
     pub fn left_without_copy(&self) -> Vec<LostCopies> {
         let tree = self.plan.tree();
         let path = |&item: &usize| owned(&tree.path(self.plan.items()[item].node));
-        let lost = self.again.lost.iter();
-        lost.map(|items| LostCopies {
-            items: items.iter().map(path).collect(),
+        let lost = self.again.taken.iter().filter(|group| group.lost);
+        lost.map(|group| LostCopies {
+            items: group.items.iter().map(path).collect(),
         })
         .collect()
     }
 }
 
 impl<R> Operated<R> {
-    fn deleted(&self) -> MutexGuard<'_, Deleted> {
-        self.deleted.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Reviews once more those of the items set aside that are `chosen`, by their place in
     /// [`Outcome::set_aside`], as [`review_set_aside`] does, with the duplicates that this
     /// operation noted.
@@ -93,23 +75,26 @@ impl<R> Operated<R> {
     /// with what its `rescan` names read again, or that of a new scan of the same folder made
     /// after it, and `platform` is the one made for it.
     ///
+    /// The duplicates are those given to [`operate`]. Groups found after it are not known here: an
+    /// item that takes from one of them is to be chosen anew, in a new plan with those groups.
+    ///
     /// Fails, with nothing done, if `platform` is of another volume or folder than the
     /// operation, or was not made for the tree, or if a place is not in the list.
-    pub fn review_again<'t, 'o>(
-        &'o self,
+    pub fn review_again<'t>(
+        &self,
         guard: &Guard<'t>,
         platform: &WinPlatform,
         chosen: &[usize],
-    ) -> io::Result<SecondReview<'t, 'o, R>> {
+    ) -> io::Result<SecondReview<'t>> {
         self.review_with(guard, platform, chosen)
     }
 
-    pub(crate) fn review_with<'t, 'o, P: OnDisk>(
-        &'o self,
+    pub(crate) fn review_with<'t, P: OnDisk>(
+        &self,
         guard: &Guard<'t>,
         platform: &P,
         chosen: &[usize],
-    ) -> io::Result<SecondReview<'t, 'o, R>> {
+    ) -> io::Result<SecondReview<'t>> {
         let origin = platform.origin();
         if origin != self.origin {
             return Err(refused(
@@ -130,18 +115,12 @@ impl<R> Operated<R> {
                 "the tree is not that of the scan that this platform was made for".to_owned(),
             ));
         }
-        let deleted = self.deleted();
         let lasting = |file_id| platform.lasting_id(file_id);
-        let gone = deleted.paths.keys();
-        let again = self.noted.find(plan.tree(), plan.items(), lasting, gone);
-        let times = deleted.times;
-        drop(deleted);
+        let again = self.noted.find(plan.tree(), plan.items(), lasting);
         Ok(SecondReview {
             plan,
-            operated: self,
             again,
             origin,
-            times,
         })
     }
 }
@@ -167,18 +146,17 @@ pub struct LostCopies {
 ///
 /// The duplicates are found again in the tree of the review by their paths, and taken for the
 /// same only if they are as they were at the operation. A chosen item that has changed since is
-/// refused. As [`operate`] does, this verifies the items that are members of a group; an item
-/// inside a folder that is one is not checked for a copy, and only
-/// [`SecondReview::left_without_copy`] tells of it.
+/// refused. As for [`operate`], of what an item takes without being a duplicate itself a copy that
+/// stays has to be on the disk right before, as the tree has it, unless
+/// [`SecondReview::left_without_copy`] told that there is none.
 ///
 /// `platform` must be the one the review was made with.
 ///
 /// The protected places are read anew, and the log is that of [`operate`]. Nothing at all is
-/// done in the cases in which [`operate`] does nothing, nor if `platform` is another one, nor if
-/// something else was deleted from the same operation since the review was made, which is then to
-/// be made once more. What happened is in the returned [`Outcome`], of which nothing is in the
-/// Bin: the reason of [`Skip::Refused`](unhoard_actions::Skip::Refused) is a [`Withheld`], and
-/// the tree is brought up to date as after [`operate`].
+/// done in the cases in which [`operate`] does nothing, nor if `platform` is another one. What
+/// happened is in the returned [`Outcome`], of which nothing is in the Bin: the reason of
+/// [`Skip::Refused`](unhoard_actions::Skip::Refused) is a [`Withheld`], and the tree is brought up
+/// to date as after [`operate`].
 ///
 /// ```no_run
 /// use std::path::Path;
@@ -252,7 +230,7 @@ pub struct LostCopies {
 /// ```
 pub fn delete_for_good(
     platform: &WinPlatform,
-    review: SecondReview<'_, '_, Receipt>,
+    review: SecondReview<'_>,
     consent: Irrevocable,
     progress: &Progress,
 ) -> io::Result<Outcome<Receipt>> {
@@ -335,7 +313,7 @@ where
 
 /// [`delete_for_good`], with what it is carried out with.
 pub(crate) fn delete_checked<P: OnDisk, S: Reading>(
-    review: SecondReview<'_, '_, P::Receipt>,
+    review: SecondReview<'_>,
     consent: Irrevocable,
     parts: &Parts<'_, P, S>,
     places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
@@ -347,13 +325,15 @@ where
 {
     let SecondReview {
         plan,
-        operated,
-        again: Again {
-            groups, changed, ..
-        },
+        again,
         origin,
-        times,
     } = review;
+    let Again {
+        groups,
+        changed,
+        taken,
+        ..
+    } = again;
     let tree = plan.tree();
     allowed(parts.platform, tree, plan.items(), places)?;
     if origin != parts.platform.origin() {
@@ -363,34 +343,13 @@ where
     }
     // The plan is given away below, while the folder of the log is still held.
     let items = plan.items().to_vec();
-    let paths: Vec<Names> = items
-        .iter()
-        .map(|item| owned(&tree.path(item.node)))
-        .collect();
-    // Under one lock, so that of two reviews made before either deletes only one gets through.
-    // Counted as gone from here on, whatever stops this.
-    {
-        let mut deleted = operated.deleted();
-        if deleted.times != times {
-            return Err(refused(
-                "something was deleted since this review was made: review it once more".to_owned(),
-            ));
-        }
-        deleted.times += 1;
-        for path in &paths {
-            *deleted.paths.entry(path.clone()).or_default() += 1;
-        }
-    }
-    let log = open_journal(folder, |log| check_outside(tree, &items, log));
-    let (_held, mut journal) = match log {
-        Ok(log) => log,
-        Err(error) => {
-            unrecord(&mut operated.deleted(), &paths);
-            return Err(error);
-        }
-    };
+    let (_held, mut journal) = open_journal(folder, |log| check_outside(tree, &items, log))?;
 
     let copies = Copies::new(tree, &items, &groups);
+    let untold = taken.into_iter().filter(|group| !group.lost);
+    let lasting = |file_id| parts.platform.lasting_id(file_id);
+    let hasher = RandomState::new();
+    let mut stays = Stays::new(tree, &items, untold, lasting, &hasher);
     let platform = Unchanged {
         platform: parts.platform,
         read: RefCell::new(None),
@@ -422,6 +381,8 @@ where
                 })?;
                 platform.read.replace(Some(read));
             }
+            // Last, and so right before the item goes.
+            stays.check(item.node, parts.platform, progress, &mut unsure)?;
             Ok(checked)
         });
         unsure.extend(differs);
@@ -443,25 +404,5 @@ where
     );
     drop(holding);
     outcome.rescan.append(&mut unsure);
-    let stayed = paths.into_iter().zip(&outcome.results).filter(|(_, done)| {
-        !matches!(
-            done.status,
-            Status::Deleted | Status::Partial { .. } | Status::Failed(_)
-        )
-    });
-    let stayed: Vec<Names> = stayed.map(|(path, _)| path).collect();
-    unrecord(&mut operated.deleted(), &stayed);
     Ok(outcome)
-}
-
-/// Takes back that the paths were about to be deleted: they were not.
-fn unrecord(deleted: &mut Deleted, paths: &[Names]) {
-    for path in paths {
-        if let Some(times) = deleted.paths.get_mut(path) {
-            *times -= 1;
-            if *times == 0 {
-                deleted.paths.remove(path);
-            }
-        }
-    }
 }

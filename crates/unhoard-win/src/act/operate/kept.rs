@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::fs::{File, OpenOptions};
+use std::hash::RandomState;
 use std::io;
 use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use unhoard_actions::{
     Action, Ending, Failure, Freeing, InBin, Intent, Irrevocable, Journal, Ledger, Outcome,
@@ -25,7 +25,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     READ_CONTROL,
 };
 
-use super::{Deleted, JOURNAL_LIMIT, LOG_NAME, Noted, OnDisk, Origin, disk_path};
+use super::stays::{Looked, look};
+use super::{JOURNAL_LIMIT, LOG_NAME, Noted, OnDisk, Origin, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
 };
@@ -299,6 +300,11 @@ pub(super) enum Standing {
 pub(super) struct Kept {
     /// By the names of the item.
     pub(super) items: HashMap<Vec<Vec<u8>>, Standing>,
+    /// The copies that were found, right before each item went, of what it takes from groups that
+    /// it is no member of itself. By the names of the item too.
+    pub(super) looked: HashMap<Vec<Vec<u8>>, Vec<Looked>>,
+    /// Of the sums in `looked`.
+    pub(super) hasher: RandomState,
 }
 
 /// Why an item stays, and the entry it is about.
@@ -310,35 +316,79 @@ impl Kept {
         &self,
         item: &InBin<P::Receipt>,
         platform: &P,
-    ) -> Result<Option<Hold<P::Held>>, Refusal>
+        progress: &Progress,
+    ) -> Result<Vec<Hold<P::Held>>, Refusal>
     where
         P::Held: AsRef<Held>,
     {
         let zip = matches!(item.action(), Action::Zip { .. });
-        let (stood, archive) = match self.items.get(item.path()) {
-            Some(Standing::Plain) if !zip => return Ok(None),
-            Some(Standing::Archive(stood)) if zip => (std::slice::from_ref(stood), true),
-            Some(Standing::Copy(stood)) if !zip => (stood.as_slice(), false),
+        let mut holding = Vec::new();
+        match self.items.get(item.path()) {
+            Some(Standing::Plain) if !zip => {}
+            Some(Standing::Archive(stood)) if zip => holding.push(held_archive(platform, stood)?),
+            Some(Standing::Copy(stood)) if !zip => {
+                let copy = |path, why| Unkept::Copy { path, why };
+                holding.push(held_as_it_was(platform, stood, copy)?);
+            }
             _ => return Err((Unkept::Unknown, None)),
-        };
-        let refusal = |names: &[Vec<u8>], why| {
-            let path = shown(names);
-            let unkept = match archive {
-                true => Unkept::Archive { path, why },
-                false => Unkept::Copy { path, why },
-            };
-            (unkept, Some(names.to_vec()))
-        };
-        let entries = stood.iter().map(|stood| {
-            let folder = matches!(stood.seen, Seen::Folder { .. });
-            (stood.names.as_slice(), folder)
-        });
-        let hold = Hold::of(platform, entries).map_err(|(names, why)| refusal(names, why))?;
-        for (stood, held) in stood.iter().zip(&hold.open) {
-            unchanged(&stood.seen, held).map_err(|why| refusal(&stood.names, why))?;
         }
-        Ok(Some(hold))
+        // Last, and so right before the item goes.
+        for then in self.looked.get(item.path()).into_iter().flatten() {
+            if let Some(stood) = self.archive_with(&then.names) {
+                holding.push(held_archive(platform, stood)?);
+                continue;
+            }
+            let now = look(platform, &then.names, &self.hasher, progress, |_, _| true);
+            let same = now.and_then(|now| now.same(then).then_some(()).ok_or(Altered::Changed));
+            match same {
+                // What asked for this then tells it as cancelled.
+                _ if progress.is_cancelled() => break,
+                Ok(()) => {}
+                Err(why) => {
+                    let path = shown(&then.names);
+                    return Err((Unkept::Copy { path, why }, Some(then.names.clone())));
+                }
+            }
+        }
+        Ok(holding)
     }
+
+    /// The archive that was made, after the look, of a folder that holds what is at `names`.
+    fn archive_with(&self, names: &[Vec<u8>]) -> Option<&Stood> {
+        (1..=names.len()).find_map(|length| match self.items.get(&names[..length])? {
+            Standing::Archive(stood) => Some(stood),
+            Standing::Plain | Standing::Copy(_) => None,
+        })
+    }
+}
+
+fn held_archive<P: Platform>(platform: &P, stood: &Stood) -> Result<Hold<P::Held>, Refusal>
+where
+    P::Held: AsRef<Held>,
+{
+    let archive = |path, why| Unkept::Archive { path, why };
+    held_as_it_was(platform, std::slice::from_ref(stood), archive)
+}
+
+/// Holds the entries, if they are as they were noted.
+fn held_as_it_was<P: Platform>(
+    platform: &P,
+    stood: &[Stood],
+    unkept: fn(PathBuf, Altered) -> Unkept,
+) -> Result<Hold<P::Held>, Refusal>
+where
+    P::Held: AsRef<Held>,
+{
+    let refusal = |names: &[Vec<u8>], why| (unkept(shown(names), why), Some(names.to_vec()));
+    let entries = stood.iter().map(|stood| {
+        let folder = matches!(stood.seen, Seen::Folder { .. });
+        (stood.names.as_slice(), folder)
+    });
+    let hold = Hold::of(platform, entries).map_err(|(names, why)| refusal(names, why))?;
+    for (stood, held) in stood.iter().zip(&hold.open) {
+        unchanged(&stood.seen, held).map_err(|why| refusal(&stood.names, why))?;
+    }
+    Ok(hold)
 }
 
 /// The path as it is shown to people.
@@ -367,7 +417,6 @@ pub struct Operated<R> {
     pub(super) origin: Origin,
     /// For a second review of what was set aside.
     pub(super) noted: Noted,
-    pub(super) deleted: Mutex<Deleted>,
 }
 
 impl<R> Operated<R> {
@@ -493,7 +542,6 @@ where
         kept,
         origin,
         noted,
-        deleted,
     } = operated;
     let bin = outcome.bin;
     // An error would take `operated` with it, and what is in the Bin could not be freed any
@@ -506,12 +554,12 @@ where
         )),
     };
     let opened = folder.and_then(|folder| open_journal(&folder, |_| Ok(())));
-    let mut holding = None;
+    let mut holding = Vec::new();
     let mut rescan = Vec::new();
     let mut check = |item: &InBin<P::Receipt>| {
         // What was held for the last item is let go.
-        holding = None;
-        match kept.check(item, platform) {
+        holding.clear();
+        match kept.check(item, platform, progress) {
             Ok(hold) => {
                 holding = hold;
                 Ok(())
@@ -539,7 +587,6 @@ where
             kept,
             origin,
             noted,
-            deleted,
         },
     }
 }
