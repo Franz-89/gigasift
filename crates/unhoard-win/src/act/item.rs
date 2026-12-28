@@ -256,9 +256,7 @@ impl Same {
             created: told.created,
         })
     }
-}
 
-impl Same {
     /// Whether it is told by an id, and not only by what another file could have too.
     pub(super) fn has_id(&self) -> bool {
         self.identity.is_some()
