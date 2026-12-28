@@ -685,7 +685,6 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
     let locked = directory(folder.join("locked"));
     written(locked.join("kept.txt"), 10);
     written(folder.join("neighbour.txt"), 25);
-    set_volume("MaxCapacity", QUOTA);
     set_volume("NukeOnDelete", 1);
     let mut scanned = Scanned::new(&disk, &folder);
     let groups = scanned.groups();
@@ -780,7 +779,9 @@ fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
     let small = written(folder.join("small.txt"), 1_000);
     let big = file(folder.join("big.bin"), 30 * MB);
     make_old(&big);
-    set_volume("MaxCapacity", QUOTA);
+    // In megabytes: with the margin that is left free, the small file fits and the big one is
+    // larger than the Bin takes even when empty.
+    set_volume("MaxCapacity", 80);
     set_volume("NukeOnDelete", 0);
     let mut scanned = Scanned::new(&disk, &folder);
     let requests = ["small.txt", "big.bin"].map(|path| Request {
