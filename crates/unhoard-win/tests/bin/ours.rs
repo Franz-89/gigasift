@@ -762,52 +762,6 @@ fn mounted_only_in_a_folder() {
     assert!(there(&real.join("a.txt")));
 }
 
-#[test]
-#[ignore = "only on the virtual disks of CI"]
-fn diagnose_the_mounted_folder() {
-    let disk = Disk::new();
-    shell(&["query".into()]);
-    let user = disk.user_folder();
-    let user = user.strip_prefix(&disk.root).unwrap().to_owned();
-    let real = disk.folder();
-    file(real.join("a.txt"), 10);
-    let name = real.file_name().unwrap();
-    let volume = expected("UNHOARD_TEST_VOLUME");
-    let letter = disk.root.to_str().unwrap();
-    for round in 0..30 {
-        let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
-        let mounted = directory(temporary.path().join("mounted"));
-        let mount = mounted.to_str().unwrap().to_owned();
-        let mounting = until_dropped("mountvol", [&mount, &volume], [&mount, "/D"]);
-        let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
-        let folder = mounted.join(name);
-        let item = folder.join("a.txt");
-        let ours = Ours::new(&disk, &folder);
-        for missing in [true, false] {
-            if missing {
-                remove(&mounted.join("$RECYCLE.BIN"));
-            }
-            for attempt in 0..4 {
-                eprintln!("DIAG == round {round} missing {missing} attempt {attempt}");
-                let result = ours.put(&item).map(drop);
-                let made = there(&mounted.join("$RECYCLE.BIN"));
-                eprintln!("DIAG => {result:?}, bin there {made}");
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(300));
-            }
-            for entry in entries_in(&mounted.join(&user)) {
-                if there(&entry.content) {
-                    fs::rename(&entry.content, &item).unwrap();
-                }
-            }
-        }
-        drop(hidden);
-        drop(mounting);
-    }
-}
-
 struct NoLedger;
 
 impl Ledger for NoLedger {
