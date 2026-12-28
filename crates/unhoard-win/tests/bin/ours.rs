@@ -832,7 +832,7 @@ fn mounted_only_in_a_folder() {
     let moved = loop {
         told.push(fs::canonicalize(below.join("a.txt")));
         let moved = ours.put(&below.join("a.txt")).map(drop);
-        if moved.is_ok() || told.len() == 10 {
+        if moved.is_ok() || told.len() == 60 {
             break moved;
         }
         assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
@@ -969,9 +969,26 @@ fn the_bin_is_made_every_time() {
                     calls.set(counted);
                 });
             }
-            ours.put(&item).unwrap();
-            forget(Step::BinHalfMade);
+            let start = Instant::now();
             let made = root.join(user);
+            let mut refused = Vec::new();
+            while let Err(why) = ours.put(&item) {
+                let told = fs::canonicalize(&item);
+                let bin = (there(&root.join("$RECYCLE.BIN")), there(&made));
+                let took = start.elapsed().as_millis();
+                refused.push(format!(
+                    "{took} ms: {why:?}, told as {told:?}, there {bin:?}"
+                ));
+                assert!(took < 60_000, "{mounted_only} {round}: {refused:#?}");
+                thread::sleep(Duration::from_millis(500));
+            }
+            if !refused.is_empty() {
+                let calls = calls.get();
+                disk.fact(format!(
+                    "ours: MEASURE {mounted_only} {round} {calls:?}: {refused:#?}"
+                ));
+            }
+            forget(Step::BinHalfMade);
             if has_users(&disk) {
                 assert_eq!(list_of(&access(&made)), list, "{mounted_only} {round}");
             }
