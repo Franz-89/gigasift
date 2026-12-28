@@ -103,6 +103,7 @@ pub(super) fn enter(
         let refused_name = why.kind() == io::ErrorKind::AlreadyExists;
         // A driver on the way can report an error for what the disk has done, and without its card
         // the item would be lost in the Bin.
+        hooks::reached(Step::MoveRefused);
         let now = place_of(item).ok();
         if !refused_name && now.as_ref() != Some(&before) {
             let there = place_of(folder).ok().map(|mut place| {
@@ -524,10 +525,12 @@ mod tests {
             rename_into(&same, &root, "away.txt".as_ref()).unwrap();
             fs::write(other, "another").unwrap();
         });
+        hooks::at(Step::MoveRefused, || panic!("the item was asked"));
         let mut given = names_of(["AAAAAA", "BBBBBB"]);
         let entered = enter(&item, &place.bin, &bytes(), || given.next().unwrap());
         // What it holds would outlive the folder.
         assert!(!hooks::forget(Step::CardWritten));
+        assert!(hooks::forget(Step::MoveRefused));
         assert_eq!(entered.unwrap().names.content, "$RBBBBBB.txt");
         let expected = ["$IBBBBBB.txt", "$RAAAAAA.txt", "$RBBBBBB.txt"];
         assert_eq!(place.names(), expected);

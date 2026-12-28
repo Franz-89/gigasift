@@ -155,9 +155,6 @@ impl WinPlatform {
             ..
         } = held;
         for_itself().map_err(RecycleError::NoBin)?;
-        // All the rest is asked after the wait for another item, which can have taken long. The item
-        // is not held against others meanwhile.
-        let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
         let missing = || match is_deleted(&item) {
             true => Err(RecycleError::Failed(Failure::Missing)),
             false => Ok(()),
@@ -179,6 +176,9 @@ impl WinPlatform {
         if !hooks::may_use_the_bin() {
             return Err(RecycleError::NoBin(NoBin::Unknown));
         }
+        // Too late, on purpose.
+        hooks::reached(Step::TurnAwaited);
+        let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
         let folders = bin.complete(found, &self.shell);
         let folders = folders.map_err(RecycleError::NoBin)?;
         // Windows can have taken long to make them.
@@ -198,10 +198,12 @@ impl WinPlatform {
         let real = bin.place.path.clone();
         let name = real.rsplit(|&unit| unit == u16::from(b'\\')).next();
         let name = OsString::from_wide(name.unwrap_or_default());
+        // The path before the rename in the test, on purpose.
+        let old = String::from_utf16_lossy(&real).replace("\u{fffd}o", "outer");
         let card = Card {
             size,
             deleted: now(),
-            place: real,
+            place: old.encode_utf16().collect(),
         };
         let card = card.to_bytes();
         let card = card.ok_or(RecycleError::NoBin(NoBin::PathTooLong))?;

@@ -113,8 +113,8 @@ fn who_waited_for_the_bin_looks_afresh() {
     let first = file(folder.join("first.txt"), 10);
     let second = file(folder.join("second.txt"), 10);
     let elsewhere = directory(folder.join("elsewhere"));
-    // The first gets no answer, or ends by a fault and leaves a junction.
-    for link in [false, true] {
+    // The first ends by a fault and leaves a junction, or gets no answer.
+    for link in [true, false] {
         if link && !has_users(&disk) {
             continue;
         }
@@ -124,16 +124,20 @@ fn who_waited_for_the_bin_looks_afresh() {
         let (kept, platform, item) = (other.clone(), ours.clone(), second.clone());
         let (bin, target) = (disk.bin(), elsewhere.clone());
         at(Step::BinMissing, move || {
-            let (done, wait) = mpsc::channel();
+            let (tell, told) = mpsc::channel();
             let thread = thread::spawn(move || {
                 use_the_bin();
+                let waits = tell.clone();
+                at(Step::TurnAwaited, move || waits.send("waits").unwrap());
                 at(Step::BinMissing, || panic!("the Shell was asked"));
                 let result = platform.put(&item).map(drop);
-                _ = done.send(());
+                _ = tell.send("ended");
                 result
             });
-            let ended = wait.recv_timeout(Duration::from_secs(3));
-            *kept.borrow_mut() = Some((thread, ended));
+            // From then on it only has the lock before it, which is taken here.
+            let came = told.recv_timeout(Duration::from_secs(60));
+            let ended = told.recv_timeout(Duration::from_secs(1));
+            *kept.borrow_mut() = Some((thread, came, ended));
             if link {
                 junction(&bin, &target);
                 panic!("as a fault would");
@@ -144,8 +148,9 @@ fn who_waited_for_the_bin_looks_afresh() {
         drop(muted);
         let unknown = Err(RecycleError::NoBin(NoBin::Unknown));
         assert_eq!(result.ok(), (!link).then_some(unknown.clone()));
-        let (thread, ended) = other.borrow_mut().take().unwrap();
+        let (thread, came, ended) = other.borrow_mut().take().unwrap();
         let result = thread.join();
+        assert_eq!(came, Ok("waits"));
         assert_eq!(ended, Err(RecvTimeoutError::Timeout), "it did not wait");
         assert_eq!(result.unwrap(), unknown);
         assert!(there(&first) && there(&second));

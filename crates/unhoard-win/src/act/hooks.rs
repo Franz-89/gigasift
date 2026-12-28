@@ -35,6 +35,9 @@ pub enum Step {
     BinMissing,
     /// Windows says that it made the Bin, but the folder of the user is not there.
     BinHalfMade,
+    /// Nothing of an item that is to go to the Bin was asked yet, and whoever moves another one is
+    /// about to be waited for.
+    TurnAwaited,
     /// An item that is to go to the Bin is held, and nobody else can write to it.
     ItemHeld,
     /// An item was found fit for the Bin, and nothing was written for it yet.
@@ -43,6 +46,9 @@ pub enum Step {
     CardMade,
     /// The card of an item is in the Bin, and the item is not yet.
     CardWritten,
+    /// Windows moved no item, and not because of a name that is taken, and the item is about to be
+    /// asked where it is.
+    MoveRefused,
     /// What stands for an original was asked what it is, and is not held yet.
     KindAsked,
     /// The folder of the log is held, and nothing in it has been looked at.
