@@ -233,10 +233,9 @@ move, and stays.
 ## What a move by handle must do
 
 In this order, and all of it again at each move, as nothing found earlier is still true. Whatever is
-refused stays where it is, and nothing is written before step 10, but for the folders of the Bin
-that Windows makes in step 6. The test `all_the_steps_in_order` goes through it, for a file and for
-a folder with something inside, with the Bin missing, half there and whole. It leaves out step 2,
-and in step 8 no file was in the cloud.
+refused stays where it is, and nothing is written before step 9, but for the folders of the Bin that
+Windows makes in step 6. The test `all_the_steps_in_order` goes through it, for a file and for a
+folder with something inside, with the Bin missing, half there and whole. It leaves out step 2.
 
 1. **The item is on a local fixed disk with NTFS, ReFS or exFAT**, asked of the volume of the opened
    item and not of the letter in its path: a `subst` letter hides which disk it is, and Windows has
@@ -245,19 +244,33 @@ and in step 8 no file was in the cloud.
    else, the item would go to the Bin of that account, where the person at the PC neither sees nor
    restores it. Otherwise `NoBin::Unknown`. Not tried: it follows from the folder being that of the
    user of the process.
-3. **The item is held**, itself and not what a link points to: with `DELETE` and
-   `FILE_READ_ATTRIBUTES`, sharing neither writing nor deletion, until the end. See that it is the
-   item of step 1, by volume and file number, or something else came in its place meanwhile. From
-   here on nobody writes to it, renames it or replaces it. **Whatever the later steps ask about the
-   item, its place, size and cloud state, they ask through this grip**: what was read before it may
-   have changed since. If somebody has it open for writing, it cannot be held, and stays. A folder
-   is held only itself: files in it can still be added, written to and removed.
-4. **The real place is known**, from the grip (`GetFinalPathNameByHandleW`), without `\\?\` in
-   front. This is what the card will say. The path that led to the item may stop working: reached
-   through a `subst` letter, the item comes back to where it was also when the letter is gone
-   (`other_ways_to_the_disk`). On a volume mounted nowhere there is no such path: `NoBin::Unknown`.
-   Hold the folders around it too, up to the root of the volume, for listing and without
-   `FILE_SHARE_DELETE`, or the place could be renamed (`with_things_held`).
+3. **The item is held**, itself and not what a link points to, sharing neither writing nor deletion,
+   until the end. See that it is the item of step 1, by volume and file number, or something else
+   came in its place meanwhile. From here on nobody writes to it, renames it or replaces it.
+   **Whatever the later steps ask about the item, its place, size, content and cloud state, they ask
+   through this grip**: what was read before it may have changed since. If somebody has it open for
+   writing, it cannot be held, and stays. A folder is held only itself: files in it can still be
+   added, written to and removed.
+4. **The real place is known, and stays** (`the_place_is_asked_twice`). It is what the card will
+   say.
+   - Ask the grip for it (`GetFinalPathNameByHandleW`), without `\\?\` in front.
+   - Hold every folder of it up to the root of the letter, without `FILE_SHARE_DELETE`. If the
+     volume is mounted in a folder, these are also that folder and those around it, on the other
+     volume. Each must be a real folder, but for the one where the volume is mounted: this is a
+     reparse point like a junction, told from one by `GetVolumeNameForVolumeMountPointW`. Hold it
+     **sharing only reading**: if writing is shared, the volume can still be unmounted.
+   - **Ask the grip again, and open the place by its path**: it must be the same place, and the path
+     must lead to the item, by volume and file number. Otherwise let go of the folders and start
+     this step over, a few times, then `NoBin::Unknown`.
+
+   Both checks are needed. Asking again notices a volume that got its letter back. It does not
+   notice that a folder around the one where the volume is mounted was exchanged for another:
+   Windows goes on telling the old place, and only opening it shows that something else is there. On
+   the volume of the item itself no folder around it can be renamed once the item is held.
+
+   The path that led to the item may stop working: reached through a `subst` letter, the item comes
+   back to where it was also when the letter is gone (`other_ways_to_the_disk`). On a volume mounted
+   nowhere there is no such path: `NoBin::Unknown`.
 5. **The Bin is on**, by the policies and the two values, read now. `MaxCapacity` 0 is off, also for
    an empty file, which would otherwise fit (`what_is_lost`). Otherwise `NoBin::Disabled`. This
    comes before the next step, as `SHQueryRecycleBinW` makes the Bin also on a disk where it is off,
@@ -274,40 +287,63 @@ and in step 8 no file was in the cloud.
 7. **The access list of the folder of the user is exactly the one above**, on NTFS and ReFS: the
    same three entries, in any order, whoever owns the folder. With another list, Windows neither
    shows nor restores what is in it (`a_bin_of_our_own`). Otherwise `NoBin::Unknown`.
-8. **Nothing of the item is only in the cloud**: the item itself, asked through the grip, and
-   everything inside a folder. Taken out of its folder, such a file may be deleted from the cloud as
-   well, while the Bin holds a name without content. Otherwise `NoBin::CloudOnly`. Not tried: the
-   machines have no cloud folder.
-9. **There is room**, with a margin. The size of a file is asked through the grip. **What is inside
-   a folder cannot be held, so it is counted last**, in the same pass that looks for files in the
-   cloud and right before the card. Room taken is the sum of the sizes in the cards whose content is
-   there. A card without content counts nothing: restoring leaves it. A card of version 1 counts
-   like one of version 2: Windows itself lists and restores it, and a Bin in use since before
-   Windows 10 may hold some. A card with its content that cannot be read, is of another version, or
-   has not exactly the length of its version, makes the sum unknown: `NoBin::Unknown`, never skipped
-   (`cards_of_other_kinds`). If the item does not fit, `NoBin::Full`.
-10. **The card is a new file** (`CREATE_NEW`), of version 2, with the real place of step 4 and the
-    size of step 9. Its name is six random letters or digits and the extension of the item, and it
-    is flushed before the move. An extension longer than 100 characters is left out, or the name in
-    the Bin would be too long; Windows restores the item with its whole name all the same
-    (`moved_by_handle`). If the name is taken, take another one. Overwriting would leave the older
-    entry without its card: its content would be neither shown, nor restored, nor removed by
-    emptying the Bin (`names_that_are_taken`, `an_entry_of_our_own`).
-11. **The move is `SetFileInformationByHandle` with `FileRenameInfo`** on the grip of step 3, the
+8. **There is room, and nothing of the item is only in the cloud.** One step, in this order:
+   - *The room taken in the Bin*: the sum of the sizes in the cards whose content is there. A card
+     without content counts nothing: restoring leaves it. A card of version 1 counts like one of
+     version 2: Windows itself lists and restores it, and a Bin in use since before Windows 10 may
+     hold some. A card with its content that cannot be read, is of another version, or has not
+     exactly the length of its version, makes the sum unknown: `NoBin::Unknown`, never skipped
+     (`cards_of_other_kinds`, `all_the_steps_in_order`).
+   - *The item, in one pass*, for its size and for what is only in the cloud, right before the card,
+     as **what is inside a folder cannot be held**. A file is asked through the grip. A folder is
+     walked **from the grip, never by its path**: open the grip again for listing, and each folder
+     in it by its name in the one that is open (`NtCreateFile` with `RootDirectory`). A link or a
+     junction counts as itself, with no size, and is never entered. Whatever is only in the cloud
+     ends the pass: `NoBin::CloudOnly`. Taken out of its folder, such a file may be deleted from the
+     cloud as well, while the Bin holds a name without content. Tried only with the attribute
+     `FILE_ATTRIBUTE_OFFLINE`: the machines have no cloud folder, and exFAT does not keep the
+     attribute. Close all that was opened for the pass, or a folder does not move.
+   - If both together, with a margin, are more than the capacity, `NoBin::Full`.
+9. **The card is a new file** (`CREATE_NEW`), of version 2, with the real place of step 4 and the
+   size of step 8. Its name is six random letters or digits and the extension of the item, and it is
+   flushed before the move. An extension longer than 100 characters is left out, or the name in the
+   Bin would be too long; Windows restores the item with its whole name all the same
+   (`moved_by_handle`). If the name is taken, take another one. Overwriting would leave the older
+   entry without its card: its content would be neither shown, nor restored, nor removed by emptying
+   the Bin (`names_that_are_taken`, `an_entry_of_our_own`).
+10. **The move is `SetFileInformationByHandle` with `FileRenameInfo`** on the grip of step 3, the
     full path of the new name and `ReplaceIfExists` false. Not `FileRenameInfoEx`, which exFAT
     refuses (`moved_by_handle`). Nothing inside a folder may be open, not even by us, or it does not
     move (`with_things_held`). If the move fails, remove the card, which is ours as the step before
-    made it. If it fails because the name of the content is taken, start again from 10 with another
+    made it. If it fails because the name of the content is taken, start again from 9 with another
     name.
 
-**What can still happen**, only to a folder, between the count of step 9 and the move:
+**The access each handle needs.** `CreateFileW` adds `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` to
+what is asked, `NtCreateFile` does not.
 
-- Something is added to it or grows. It goes to the Bin with the rest and comes back with it, but
-  the card says the size that was counted. If it is more than the margin, the Bin holds more than
-  its capacity, and Windows may drop this entry or older ones whenever it likes.
-- A file in it becomes one that is only in the cloud, or such a file is added. It goes to the Bin
-  too, as step 8 no longer sees it.
-- A file in it is opened by somebody. Then the move fails and nothing moves.
+| Handle | Access | Shares |
+|---|---|---|
+| the item (step 3) | `DELETE`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | reading |
+| the folders around it (step 4) | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | reading, writing |
+| the folder where the volume is mounted (step 4) | the same | reading |
+| the folders of the Bin (step 6) | the same, and `READ_CONTROL` to read the access list of step 7 from the handle | reading, writing |
+| the item once more, if a folder, and the folders in it (step 8) | `FILE_LIST_DIRECTORY`, `SYNCHRONIZE` | everything: the grip has `DELETE` |
+
+A folder open only for its attributes can be renamed all the same (`with_things_held`).
+
+**What can still happen**, as it cannot be held:
+
+- Something is added to a folder, or grows in it, after the count of step 8. It goes to the Bin with
+  the rest and comes back with it, but the card says the size that was counted.
+- A file in a folder becomes one that is only in the cloud, or such a file is added, after that
+  count. It goes to the Bin too.
+- A file in a folder is opened by somebody. Then the move fails and nothing moves.
+- Something else goes to the Bin after its cards were read, or somebody lowers the capacity after it
+  was read. Like a folder that grows by more than the margin, this may leave the Bin beyond its
+  capacity, and Windows may drop this entry or older ones whenever it likes.
+- An administrator or a policy turns the Bin off after step 5, or changes the access list of the
+  folder after step 7. The move itself deletes nothing, but with another access list Windows neither
+  shows nor restores the entry.
 
 ## Not tried
 
@@ -334,8 +370,8 @@ above.** `IFileOperation` is not used, not even as a fallback.
 - With the move by handle no way was found to lose anything, and the item moved is the one that was
   opened and checked.
 - An item that does not fit when it is counted is refused, not moved beyond the capacity: Windows
-  may drop such an entry, and older ones with it, whenever it likes. Only a folder that grows by
-  more than the margin between the count and the move can still end there.
+  may drop such an entry, and older ones with it, whenever it likes. What changes between the count
+  and the move, as listed above, can still end there.
 - The price is a format that Microsoft does not document. Whatever differs from what is described
   here (version of the card, access of the folder, kind of volume) is refused with `NoBin::Unknown`,
   and the tests are repeated on new versions of Windows.

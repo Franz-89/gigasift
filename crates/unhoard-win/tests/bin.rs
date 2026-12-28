@@ -11,7 +11,7 @@ mod ci_disk;
 #[path = "support/standard_user.rs"]
 mod standard_user;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
@@ -2044,9 +2044,12 @@ fn hold_around(place: &Path) -> Option<Vec<File>> {
     let held = place.ancestors().skip(1).map(|folder| {
         let held = hold(folder, FILE_LIST_DIRECTORY, NO_DELETE).ok()?;
         let attributes = held.metadata().ok()?.file_attributes();
-        let is_link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-        let sound = attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && (!is_link || is_mount(folder));
-        sound.then_some(held)
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return (attributes & FILE_ATTRIBUTE_DIRECTORY != 0).then_some(held);
+        }
+        // Whoever may write to it can still unmount the volume.
+        let held = hold(folder, FILE_LIST_DIRECTORY, FILE_SHARE_READ).ok()?;
+        is_mount(folder).then_some(held)
     });
     held.collect()
 }
@@ -2356,8 +2359,12 @@ fn all_the_steps_in_order() {
     let inner = file(directory(item.join("inner")).join("three.txt"), 30);
     for (item, away) in [(&other, &other), (&item, &inner)] {
         attributes(away, "+O");
-        let marks = fs::metadata(away).unwrap().file_attributes();
-        disk.fact(format!("offline: {marks:x}"));
+        // exFAT does not keep the mark.
+        let marked = fs::metadata(away).unwrap().file_attributes() & IN_THE_CLOUD != 0;
+        assert_eq!(marked, has_users);
+        if !marked {
+            continue;
+        }
         let refused = step_by_step(item, "UNH105", &NOTHING);
         assert_eq!(refused, Err(No::CloudOnly));
         assert!(there(away) && disk.entries().is_empty());
@@ -2373,6 +2380,8 @@ fn the_place_is_asked_twice() {
     let outer = directory(at.join("outer"));
     let item = file(outer.join("a.txt"), 10);
     let grip = hold(&item, GRIP, FILE_SHARE_READ).unwrap();
+    // On its own volume nothing: no folder around an open item can be renamed, not even with the
+    // semantics of POSIX (2), also replacing (1) and whatever is read-only (0x40).
     for (class, flags) in [
         (FileRenameInfo, 0),
         (FileRenameInfoEx, 0),
@@ -2381,19 +2390,16 @@ fn the_place_is_asked_twice() {
         (FileRenameInfoEx, 0x43),
     ] {
         let folder = hold(&outer, DELETE | SYNCHRONIZE, ALL).unwrap();
-        let target = at.join("elsewhere");
-        let moved = rename_as(&folder, class, flags, &long(&target));
-        disk.fact(format!(
-            "folder around a held item, {class} {flags}: {moved:?}, item at {:?}",
-            real_place(&grip)
-        ));
-        if moved.is_ok() {
-            rename(&folder, &outer).unwrap();
+        let target = long(&at.join("elsewhere"));
+        let error = rename_as(&folder, class, flags, &target).unwrap_err();
+        if class == FileRenameInfo {
+            assert_eq!(code(&error), ERROR_ACCESS_DENIED);
         }
+        assert_eq!(real_place(&grip).unwrap(), item);
     }
     drop(grip);
 
-    // Mounted only in a folder, whose own folders are on another volume.
+    // Mounted only in a folder, the folders around that one are on another volume.
     let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
     let place = |name: &str| temporary.path().join(name);
     let outer = directory(place("outer"));
@@ -2402,17 +2408,27 @@ fn the_place_is_asked_twice() {
     let volume = expected("UNHOARD_TEST_VOLUME");
     let letter = disk.root.to_str().unwrap();
     let _mounting = until_dropped("mountvol", [mount, &volume], [mount, "/D"]);
-    let _hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
-    let inside = Path::new("mounted")
-        .join(at.file_name().unwrap())
-        .join("b.txt");
-    let item = file(outer.join(&inside), 10);
-    remove_if_there(&mounted.join("$RECYCLE.BIN"));
+    let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
+    let hidden = Cell::new(Some(hidden));
+    let below = Path::new(at.file_name().unwrap()).join("b.txt");
+    let item = file(mounted.join(&below), 10);
+    let bin = mounted.join("$RECYCLE.BIN");
+    let unmount = || {
+        let mut command = Command::new("mountvol");
+        command
+            .args([mount, "/D"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    remove_if_there(&bin);
     let held = || {
         for folder in [&outer, &mounted] {
             let error = fs::rename(folder, place("elsewhere")).unwrap_err();
-            disk.fact(format!("mounted, held: {error}"));
+            assert_eq!(code(&error), ERROR_SHARING_VIOLATION);
         }
+        assert!(!unmount() && is_mount(&mounted));
     };
     let meanwhile = Meanwhile {
         held: &held,
@@ -2421,75 +2437,61 @@ fn the_place_is_asked_twice() {
     let (info, content) = step_by_step(&item, "UNH001", &meanwhile).unwrap();
     let entry = Entry::read(info, content.clone()).unwrap();
     assert_eq!(entry.original, item.to_str().unwrap());
-    assert!(content.starts_with(&mounted) && there(&content) && !there(&item));
+    assert!(content.starts_with(&bin) && there(&content) && !there(&item));
     assert!(restore(&content) && there(&item));
 
-    // The folder around it is exchanged for another with the same things in it.
-    let before = id(&item);
-    let times = Cell::new(0);
+    // This is why nobody may write to it: only kept from deletion, the volume is unmounted.
+    let grip = hold(&item, GRIP, FILE_SHARE_READ).unwrap();
+    let held = hold(&mounted, FILE_LIST_DIRECTORY, NO_DELETE).unwrap();
+    assert!(unmount() && !is_mount(&mounted));
+    let nowhere = real_place(&grip).unwrap_err();
+    assert_eq!(nowhere.kind(), io::ErrorKind::NotFound);
+    drop((grip, held));
+    let again = Command::new("mountvol").args([mount, &volume]).status();
+    assert!(again.unwrap().success());
+
+    // A folder around it is exchanged for another with the same names in it. Windows goes on
+    // telling the old place, so that only opening it shows that it is another.
     let elsewhere = place("exchanged");
+    let times = Cell::new(0);
     let exchange = || {
         if times.replace(times.get() + 1) == 0 {
+            let grip = hold(&item, FILE_READ_ATTRIBUTES, ALL).unwrap();
             fs::rename(&outer, &elsewhere).unwrap();
             fs::create_dir_all(item.parent().unwrap()).unwrap();
             file(&item, 20);
+            assert_eq!(real_place(&grip).unwrap(), item);
         }
     };
     let meanwhile = Meanwhile {
         asked: &exchange,
         ..NOTHING
     };
-    let moved = step_by_step(&item, "UNH002", &meanwhile);
-    disk.fact(format!("exchanged: {moved:?}, asked {} times", times.get()));
-    if let Ok((info, content)) = moved {
-        let entry = Entry::read(info, content.clone()).unwrap();
-        disk.fact(format!("card {}", entry.original));
-        assert_eq!(entry.original, elsewhere.join(&inside).to_str().unwrap());
-        assert_eq!(id(&content) == before, disk.file_system != "exFAT");
-        assert!(restore(&content) && there(&elsewhere.join(&inside)));
-    }
+    let refused = step_by_step(&item, "UNH002", &meanwhile);
+    assert_eq!((refused, times.get()), (Err(No::Unknown), 3));
     assert_eq!(fs::metadata(&item).unwrap().len(), 20);
+    let real = elsewhere.join("mounted").join(&below);
+    assert_eq!(fs::metadata(real).unwrap().len(), 10);
     fs::remove_dir_all(&outer).unwrap();
     fs::rename(&elsewhere, &outer).unwrap();
 
-    // Exchanged every time.
-    let now = RefCell::new(outer.clone());
-    let exchange = || {
+    // The volume gets its letter back, which is told before any folder: the second time it is
+    // the place.
+    let times = Cell::new(0);
+    let give_back = || {
         times.set(times.get() + 1);
-        let next = place(&format!("exchanged {}", times.get()));
-        fs::rename(&*now.borrow(), &next).unwrap();
-        now.replace(next);
+        drop(hidden.take());
     };
     let meanwhile = Meanwhile {
-        asked: &exchange,
+        asked: &give_back,
         ..NOTHING
     };
-    let moved = step_by_step(&item, "UNH003", &meanwhile);
-    fs::rename(&*now.borrow(), &outer).unwrap();
-    assert_eq!(moved, Err(No::Unknown));
-    assert!(there(&item));
-
-    // Holding the place where the volume is mounted, does it stay mounted?
-    for share in [NO_DELETE, FILE_SHARE_READ] {
-        let grip = hold(&item, GRIP, FILE_SHARE_READ).unwrap();
-        let held = hold(&mounted, FILE_LIST_DIRECTORY, share).unwrap();
-        let output = Command::new("mountvol")
-            .args([mount, "/D"])
-            .output()
-            .unwrap();
-        disk.fact(format!(
-            "mountvol /D, shared {share}: {:?} {}, still mounted {}, item at {:?}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout).trim(),
-            is_mount(&mounted),
-            real_place(&grip)
-        ));
-        drop((grip, held));
-        if !is_mount(&mounted) {
-            let again = Command::new("mountvol").args([mount, &volume]).status();
-            assert!(again.unwrap().success());
-        }
-    }
+    let (info, content) = step_by_step(&item, "UNH003", &meanwhile).unwrap();
+    let entry = Entry::read(info, content.clone()).unwrap();
+    let real = disk.root.join(&below);
+    assert_eq!(entry.original, real.to_str().unwrap());
+    assert_eq!(times.get(), 2);
+    assert!(content.starts_with(disk.bin()) && restore(&content) && there(&real));
 }
 
 fn link(link: &Path, target: &Path) {
