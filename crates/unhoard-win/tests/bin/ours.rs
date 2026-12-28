@@ -400,14 +400,17 @@ fn what_the_bin_does_not_take_stays() {
         assert!(files.iter().all(|file| there(file)) && in_bin(&disk) == bin);
     }
 
-    let letter = &disk.root.to_str().unwrap()[..1];
-    let share = PathBuf::from(format!(r"\\localhost\{letter}$"));
-    let folder = disk.folder();
-    let real = file(folder.join("shared.bin"), MB);
-    let shared = share.join(folder.strip_prefix(&disk.root).unwrap());
-    let ours = Ours::new(&disk, &shared);
-    ours.refused(&disk, &shared.join("shared.bin"), MB, NoBin::Unsupported);
-    assert!(there(&real));
+    // Through a share of a disk without ids nothing is acted on at all.
+    if has_users(&disk) {
+        let letter = &disk.root.to_str().unwrap()[..1];
+        let share = PathBuf::from(format!(r"\\localhost\{letter}$"));
+        let folder = disk.folder();
+        let real = file(folder.join("shared.bin"), MB);
+        let shared = share.join(folder.strip_prefix(&disk.root).unwrap());
+        let ours = Ours::new(&disk, &shared);
+        ours.refused(&disk, &shared.join("shared.bin"), MB, NoBin::Unsupported);
+        assert!(there(&real));
+    }
 }
 
 fn turn_off(what: &str) {
