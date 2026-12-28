@@ -2450,33 +2450,6 @@ fn the_place_is_asked_twice() {
     let again = Command::new("mountvol").args([mount, &volume]).status();
     assert!(again.unwrap().success());
 
-    // A folder around it is exchanged for another with the same names in it. Windows goes on
-    // telling the old place, so that only opening it shows that it is another. After a while, not
-    // always the same, it may tell none: how often the item is asked says nothing.
-    let elsewhere = place("exchanged");
-    let times = Cell::new(0);
-    let exchange = || {
-        if times.replace(times.get() + 1) == 0 {
-            let grip = hold(&item, FILE_READ_ATTRIBUTES, ALL).unwrap();
-            fs::rename(&outer, &elsewhere).unwrap();
-            assert_eq!(real_place(&grip).unwrap(), item);
-            fs::create_dir_all(item.parent().unwrap()).unwrap();
-            file(&item, 20);
-        }
-    };
-    let meanwhile = Meanwhile {
-        asked: &exchange,
-        ..NOTHING
-    };
-    let refused = step_by_step(&item, "UNH002", &meanwhile);
-    assert_eq!(refused, Err(No::Unknown));
-    disk.fact(format!("exchanged: asked {} times", times.get()));
-    assert_eq!(fs::metadata(&item).unwrap().len(), 20);
-    let real = elsewhere.join("mounted").join(&below);
-    assert_eq!(fs::metadata(real).unwrap().len(), 10);
-    fs::remove_dir_all(&outer).unwrap();
-    fs::rename(&elsewhere, &outer).unwrap();
-
     // The volume gets its letter back, which is told before any folder: the second time it is
     // the place.
     let times = Cell::new(0);
@@ -2494,6 +2467,46 @@ fn the_place_is_asked_twice() {
     assert_eq!(entry.original, real.to_str().unwrap());
     assert_eq!(times.get(), 2);
     assert!(content.starts_with(disk.bin()) && restore(&content) && there(&real));
+
+    // A folder around it is exchanged for another with the same names in it. For a while Windows
+    // goes on telling the old place, so that only opening it shows that it is another.
+    let _hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
+    let elsewhere = place("exchanged");
+    let times = Cell::new(0);
+    let exchange = || {
+        if times.replace(times.get() + 1) == 0 {
+            let grip = hold(&item, FILE_READ_ATTRIBUTES, ALL).unwrap();
+            fs::rename(&outer, &elsewhere).unwrap();
+            assert_eq!(real_place(&grip).unwrap(), item);
+            fs::create_dir_all(item.parent().unwrap()).unwrap();
+            file(&item, 20);
+        }
+    };
+    let meanwhile = Meanwhile {
+        asked: &exchange,
+        ..NOTHING
+    };
+    let moved = step_by_step(&item, "UNH002", &meanwhile);
+    disk.fact(format!(
+        "exchanged: asked {} times, moved {}",
+        times.get(),
+        moved.is_ok()
+    ));
+    let real = elsewhere.join("mounted").join(&below);
+    // When Windows tells the new place depends on the machine. Until then the item stays.
+    if let Ok((info, content)) = moved {
+        let entry = Entry::read(info, content.clone()).unwrap();
+        assert_eq!(entry.original, real.to_str().unwrap());
+        assert!(content.starts_with(&elsewhere) && !there(&real));
+        assert_eq!(fs::metadata(&content).unwrap().len(), 10);
+    } else {
+        assert_eq!(moved, Err(No::Unknown));
+        assert_eq!(fs::metadata(&real).unwrap().len(), 10);
+    }
+    // The other one is never touched.
+    assert_eq!(fs::metadata(&item).unwrap().len(), 20);
+    fs::remove_dir_all(&outer).unwrap();
+    fs::rename(&elsewhere, &outer).unwrap();
 }
 
 fn link(link: &Path, target: &Path) {

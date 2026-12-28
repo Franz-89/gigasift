@@ -264,10 +264,11 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      this step over, a few times, then `NoBin::Unknown`.
 
    Both checks are needed. Asking again notices a volume that got its letter back. It does not
-   notice that a folder around the one where the volume is mounted was exchanged for another:
-   Windows goes on telling the old place, and only opening it shows that something else is there.
-   After a while it may tell none, never the new one in what was seen: such an item is refused. On
-   the volume of the item itself no folder around it can be renamed once the item is held.
+   always notice that a folder around the one where the volume is mounted was exchanged for another:
+   Windows goes on telling the old place for a while, and only opening it shows that something else
+   is there. Later it told the new place, or for a moment none. When differs between machines, so
+   such an item is either refused or moved with the new place in its card. On the volume of the item
+   itself no folder around it can be renamed once the item is held.
 
    The path that led to the item may stop working: reached through a `subst` letter, the item comes
    back to where it was also when the letter is gone (`other_ways_to_the_disk`). On a volume mounted
