@@ -556,7 +556,7 @@ where
     hooks::reached(Step::LogFolderHeld);
     accept(&real.join(LOG_NAME))?;
     check_log(&by_volume)?;
-    let journal = Journal::open(&by_volume.join(LOG_NAME), JOURNAL_LIMIT)?;
+    let journal = Journal::open_exact(&by_volume.join(LOG_NAME), JOURNAL_LIMIT)?;
     Ok((held, journal))
 }
 

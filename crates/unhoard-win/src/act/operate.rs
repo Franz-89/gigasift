@@ -222,6 +222,9 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// were shown at the review, the ones [`left_without_copy`] was asked about: the plan does not
 /// know them, and without them a duplicate is moved like any other item.
 ///
+/// On a PC whose data folder for the program is on a disk that keeps no owner of a file (exFAT,
+/// FAT32) no log opens, so nothing is moved.
+///
 /// The protected places are read anew, and nothing at all is done if one of them no longer
 /// allows an item of the plan. What happened is in
 /// [`Operated::outcome`]: the reason of [`Skip::Refused`](unhoard_actions::Skip::Refused) is a

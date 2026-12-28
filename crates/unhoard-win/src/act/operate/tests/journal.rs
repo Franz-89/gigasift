@@ -1,5 +1,6 @@
 //! The log of an operation.
 
+use super::super::kept::open_journal;
 use super::*;
 use crate::act::{Step, at, forget};
 use crate::junction::turn_into_junction;
@@ -327,16 +328,16 @@ fn a_folder_of_the_log_that_is_a_link_or_a_file_takes_and_frees_nothing() {
 #[test]
 fn the_log_is_reached_by_the_name_of_its_volume_not_by_the_letter() {
     let disk = folder();
-    fs::create_dir(disk.temp.path().join("Unhoard")).unwrap();
+    let data = disk.temp.path().join("Unhoard");
+    fs::create_dir(&data).unwrap();
 
-    let held = hold_private(&log_folder_in(&disk.temp.path().join("Unhoard"))).unwrap();
-    let (_held, real, by_volume) = held;
+    let (_held, journal) = open_journal(&log_folder_in(&data), |_| Ok(())).unwrap();
 
-    let by_volume_text = by_volume.to_str().unwrap();
-    assert!(
-        by_volume_text.starts_with(r"\\?\Volume{"),
-        "{by_volume_text}"
-    );
-    // The same folder, and what the system would make of it: the path with the letter.
-    assert_eq!(fs::canonicalize(&by_volume).unwrap(), real);
+    let (_folder, _, by_volume) = hold_private(&log_folder_in(&data)).unwrap();
+    let text = by_volume.to_str().unwrap();
+    assert!(text.starts_with(r"\\?\Volume{"), "{text}");
+    // The journal tells the one path it goes by for all it does from now on.
+    let kept = format!("path: {:?}", by_volume.join(LOG_NAME));
+    let told = format!("{journal:?}");
+    assert!(told.contains(&kept), "{told}");
 }
