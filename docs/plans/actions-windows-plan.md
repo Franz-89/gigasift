@@ -55,10 +55,10 @@ Prove su dischi virtuali NTFS, ReFS ed exFAT. Ogni risposta riporta la prova che
 6. Con le cartelle intorno tenute aperte senza `FILE_SHARE_DELETE`, lo spostamento riesce? E con l'elemento stesso aperto?
 7. Quali file scrive Windows (`$R`, `$I`) e con quale formato? Uno spostamento per handle (`FileRenameInfoEx`) con una scheda `$I` scritta da noi è riconosciuto e ripristinabile da Windows?
 
-- [ ] **Passo 1:** test esplorativi per le sette domande e un lavoro `bin` nel workflow dei dischi virtuali, che rifiuta di partire fuori da GitHub.
-- [ ] **Passo 2:** `docs/recycle-bin.md` in inglese: domanda, risposta, prova, versione di Windows.
-- [ ] **Passo 3:** decisione del coordinatore, annotata nel documento: `IFileOperation` se 2, 3 e 6 danno garanzie; altrimenti lo spostamento per handle; se nessuno dei due basta, si torna dall'utente.
-- [ ] **Passo 4:** revisione, CI verde, merge.
+- [x] **Passo 1:** test esplorativi per le sette domande e un lavoro `bin` nel workflow dei dischi virtuali, che rifiuta di partire fuori da GitHub.
+- [x] **Passo 2:** `docs/recycle-bin.md` in inglese: domanda, risposta, prova, versione di Windows.
+- [x] **Passo 3:** decisione del coordinatore, annotata nel documento: `IFileOperation` se 2, 3 e 6 danno garanzie; altrimenti lo spostamento per handle; se nessuno dei due basta, si torna dall'utente.
+- [x] **Passo 4:** revisione, CI verde, merge.
 
 ## Fase 1: guardare senza toccare
 
