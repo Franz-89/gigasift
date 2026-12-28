@@ -190,9 +190,9 @@ pub fn operate(plan: &Plan<'_>, operation: &Operation<'_>, progress: &Progress) 
 - Il registro sta in `%LOCALAPPDATA%\Unhoard`, nella cartella protetta della scansione salvata, al massimo 8 MiB.
 - Dopo l'operazione l'albero si aggiorna con le modifiche restituite e i percorsi da rileggere.
 
-- [ ] **Passo 1:** test su disco virtuale: selezione mista con file, cartella, zip, duplicato, luogo protetto ed elemento cambiato; albero aggiornato uguale a una scansione nuova; registro letto e completo; annullamento a metà; `free_now` dopo l'operazione.
-- [ ] **Passo 2:** implementazione.
-- [ ] **Passo 3:** revisione, tutti i controlli verdi, merge.
+- [x] **Passo 1:** test su disco virtuale: selezione mista con file, cartella, zip, duplicato, luogo protetto ed elemento cambiato; albero aggiornato uguale a una scansione nuova; registro letto e completo; annullamento a metà; `free_now` dopo l'operazione.
+- [x] **Passo 2:** implementazione.
+- [x] **Passo 3:** revisione, tutti i controlli verdi, merge.
 
 ### Task 3.2: revisione finale e prova con l'utente
 
