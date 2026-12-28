@@ -1,14 +1,15 @@
 mod common;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Answer, Fake, PLAIN};
 use tempfile::TempDir;
 use unhoard_archive::{
-    Archive, Error, ErrorKind, Facts, Options, Survey, check_unchanged, create, estimate, survey,
+    Archive, Error, ErrorKind, Facts, Options, Platform, Survey, check_unchanged, create, estimate,
+    survey,
 };
 use unhoard_core::scan::Progress;
 use zip::extra_fields::ExtraField;
@@ -352,4 +353,51 @@ fn archives_more_than_65_535_entries() {
 
     let zip = ZipArchive::new(File::open(&made.path).unwrap()).unwrap();
     assert_eq!(zip.len(), 70_001);
+}
+
+/// A platform that hands out another file to check the archive through.
+struct Handing<'a>(Fake<'a>, PathBuf);
+
+impl Platform for Handing<'_> {
+    fn facts(&self, path: &Path, metadata: &fs::Metadata) -> io::Result<Facts> {
+        self.0.facts(path, metadata)
+    }
+
+    fn free_space(&self, folder: &Path) -> io::Result<u64> {
+        self.0.free_space(folder)
+    }
+
+    fn utc_offset(&self, unix_seconds: i64) -> i32 {
+        self.0.utc_offset(unix_seconds)
+    }
+
+    fn written(&self, _: &Path, _: File) -> Option<File> {
+        Some(File::open(&self.1).unwrap())
+    }
+
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename_new(from, to)
+    }
+}
+
+#[test]
+fn the_archive_is_checked_through_the_handle_the_platform_gives() {
+    let (temp, data) = folder();
+    fs::write(data.join("file"), "text").unwrap();
+    let other = temp.path().join("other");
+    fs::write(&other, "not an archive").unwrap();
+    let survey = surveyed(&data);
+    let expected = estimate(&survey, &Progress::default()).unwrap();
+
+    let error = create(
+        &survey,
+        &expected,
+        &Options::default(),
+        &Handing(Fake::default(), other),
+        &Progress::default(),
+    )
+    .unwrap_err();
+
+    assert!(matches!(error.kind, ErrorKind::Corrupt(_)), "{error}");
+    assert_eq!(names_in(temp.path()), ["data", "other"]);
 }

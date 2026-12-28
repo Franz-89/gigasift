@@ -8,7 +8,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::iter;
 use std::os::windows::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,17 +18,22 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use unhoard_actions::{
-    Action, Failure, Item, Journal, Ledger, Outcome, Plan, Platform, Prepared, run,
-};
+use unhoard_actions::{Action, Failure, Item, Ledger, Outcome, Plan, Platform, Prepared, run};
 use unhoard_archive::{ErrorKind, Facts, Options, check_unchanged, create, estimate, survey};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Mismatch, Source, VerifyError, verify};
-use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+    FILE_SHARE_READ,
+};
 
-use crate::store::{Store, hold_private};
+use super::item::{Grip, Held, Same, regrip};
+use crate::relative::{SHARE_ALL, reopen};
+use crate::store::Store;
+use crate::volume::QuietErrors;
 use crate::walk::{identity_of, join, os_name, verbatim};
 
 #[cfg(test)]
@@ -45,7 +50,9 @@ mod kept;
 )]
 pub(crate) use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
-use kept::{Hold, Kept, Seen, Sight, Standing, Stood, hold_file, shown, sight_of};
+use kept::{
+    Hold, Kept, Seen, Sight, Standing, Stood, hold_file, open_journal, plain, shown, sight_of,
+};
 
 /// The groups, by their place in the list, of which the plan leaves no copy, folders chosen
 /// whole included. A copy that is zipped stays in the archive; a folder out of which something
@@ -200,11 +207,12 @@ pub(crate) fn operate_with<P: Platform, S: Source>(
     kept_copies: &[Group],
     journal: &Path,
     progress: &Progress,
-) -> io::Result<Operated<P::Receipt>> {
+) -> io::Result<Operated<P::Receipt>>
+where
+    P::Held: AsRef<Held>,
+{
     check_outside(plan, journal)?;
-    let folder = journal.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let _held = hold_private(folder)?;
-    let mut journal = Journal::open(journal, JOURNAL_LIMIT)?;
+    let (_held, mut journal) = open_journal(journal)?;
     Ok(carry(plan, parts, kept_copies, &mut journal, progress))
 }
 
@@ -215,7 +223,10 @@ fn carry<P: Platform, S: Source>(
     kept_copies: &[Group],
     ledger: &mut dyn Ledger,
     progress: &Progress,
-) -> Operated<P::Receipt> {
+) -> Operated<P::Receipt>
+where
+    P::Held: AsRef<Held>,
+{
     let copies = Copies::new(plan, kept_copies);
     let mut kept = Kept::default();
     // The files that the archive of each folder left on the disk.
@@ -241,11 +252,18 @@ fn carry<P: Platform, S: Source>(
                 .inspect_err(|why| {
                     if let Withheld::Zip(error) = why {
                         partial = error.leftover.clone();
-                        let differed = matches!(
-                            error.kind,
-                            ErrorKind::Changed(_) | ErrorKind::Refused(_) | ErrorKind::Io { .. }
-                        );
-                        differs = differed.then(|| names.clone());
+                        differs = match &error.kind {
+                            // The name was free when the folder was scanned.
+                            ErrorKind::Exists(there) => {
+                                let there = beside(&names, there);
+                                (!scanned(tree, item.node, &there)).then_some(there)
+                            }
+                            ErrorKind::Changed(_)
+                            | ErrorKind::Refused(_)
+                            | ErrorKind::InUse(_)
+                            | ErrorKind::Io { .. } => Some(names.clone()),
+                            _ => None,
+                        };
                     }
                     if let Withheld::Folder(_) = why {
                         differs = Some(names.clone());
@@ -264,23 +282,16 @@ fn carry<P: Platform, S: Source>(
                 }),
         }))
         .unwrap_or_else(|panic| Err(Withheld::Panicked(message(&*panic))));
-        unsure.extend(differs.filter(|_| !progress.is_cancelled()));
+        unsure.extend(differs);
 
         let (made, temporary) = archives.finish();
-        // Beside the folder, as is anything left of it.
-        let beside = |file: &Path| {
-            let mut path = names[..names.len().saturating_sub(1)].to_vec();
-            let name = file.file_name().map(|name| name.as_encoded_bytes());
-            path.push(name.unwrap_or_default().to_vec());
-            path
-        };
-        let archive = made.as_ref().map(|made| beside(&made.path));
+        let archive = made.as_ref().map(|made| beside(&names, &made.path));
         let written = made.as_ref().map_or(0, |made| {
             fs::metadata(&made.path).map_or(0, |metadata| metadata.len())
         });
         let unfinished = temporary.filter(|_| made.is_none());
         let partial = partial.or_else(|| unfinished.clone());
-        let partial = partial.as_deref().map(beside);
+        let partial = partial.as_deref().map(|file| beside(&names, file));
         let found = Left {
             written,
             files: archive.iter().chain(&partial).cloned().collect(),
@@ -302,7 +313,7 @@ fn carry<P: Platform, S: Source>(
             let seen = match made.held {
                 Ok((file, sight)) => {
                     holding = Some(Hold {
-                        around: None,
+                        around: Vec::new(),
                         open: vec![file],
                     });
                     Ok(sight)
@@ -332,7 +343,7 @@ fn carry<P: Platform, S: Source>(
                     why: Box::new(why),
                 },
                 (None, Some(file)) if matches!(why, Withheld::Panicked(_)) => Withheld::Partial {
-                    file,
+                    file: plain(&file),
                     why: Box::new(why),
                 },
                 _ => why,
@@ -470,7 +481,10 @@ impl<'a> Copies<'a> {
         node: NodeId,
         parts: &Parts<'_, P, S>,
         progress: &Progress,
-    ) -> Result<Checked<P::Held>, (Withheld, Option<Names>)> {
+    ) -> Result<Checked<P::Held>, (Withheld, Option<Names>)>
+    where
+        P::Held: AsRef<Held>,
+    {
         let mut stood = Vec::new();
         let mut holding: Option<Hold<P::Held>> = None;
         for &index in self.of.get(&node).into_iter().flatten() {
@@ -506,7 +520,7 @@ impl<'a> Copies<'a> {
             for ((names, listing), file) in entries.into_iter().zip(&held.open) {
                 let seen = match listing {
                     Some(listing) => Seen::Folder {
-                        identity: identity_of(file),
+                        same: Same::of(file).map_err(|error| error.to_string()),
                         listing,
                     },
                     None => Seen::File(sight_of(file).map_err(|error| error.to_string())),
@@ -514,7 +528,10 @@ impl<'a> Copies<'a> {
                 stood.push(Stood { names, seen });
             }
             match &mut holding {
-                Some(holding) => holding.open.extend(held.open),
+                Some(holding) => {
+                    holding.around.extend(held.around);
+                    holding.open.extend(held.open);
+                }
                 None => holding = Some(held),
             }
         }
@@ -618,30 +635,32 @@ impl Recorder<'_> {
     fn finish(self) -> (Option<Made>, Option<PathBuf>) {
         let temporary = self.temporary.into_inner();
         let temporary = temporary.unwrap_or_else(PoisonError::into_inner);
-        // Dropped here, so that a removal that waits for it happens.
-        let temporary = temporary.map(|(path, _)| path);
-        let there = |path: &PathBuf| fs::symlink_metadata(path).is_ok();
-        let unfinished = temporary.filter(there);
         let named = self.named.into_inner();
         let named = named.unwrap_or_else(PoisonError::into_inner);
         let made = named.and_then(|(path, named)| {
             let held = match named {
                 Named::Done(held) => held,
-                // It panicked: the rename had happened if the temporary name is gone.
-                Named::Asked if unfinished.is_none() && there(&path) => {
-                    Err("the rename did not finish".to_owned())
+                // It panicked: the rename had happened if the file that was written has the
+                // new name.
+                Named::Asked => {
+                    let (_, written) = temporary.as_ref()?;
+                    let there = read_at(&path).ok()?;
+                    let ours = same_as_written(written.as_ref().ok()?, &there);
+                    ours.unwrap_or(false)
+                        .then(|| Err("the rename did not finish".to_owned()))?
                 }
-                Named::Asked => return None,
             };
             Some(Made { path, held })
         });
-        (made, unfinished)
+        // Dropped here, so that a removal that waits for it happens.
+        let temporary = temporary.map(|(path, _)| path);
+        let there = |path: &PathBuf| fs::symlink_metadata(path).is_ok();
+        (made, temporary.filter(there))
     }
 
-    /// The file at `to`, held, if it is the one held before the rename.
+    /// The file at `to`, held, if it is the one that was written.
     fn hold_published(&self, to: &Path) -> Result<(File, Sight), String> {
-        let text = |error: io::Error| error.to_string();
-        let held = hold_file(to).map_err(text)?;
+        let held = hold_file(to).map_err(|why| format!("it cannot be held: {why:?}"))?;
         let temporary = self
             .temporary
             .lock()
@@ -650,15 +669,44 @@ impl Recorder<'_> {
             return Err("it was not held while it was checked".to_owned());
         };
         let written = written.as_ref().map_err(ToString::to_string)?;
-        // A disk may give no id, or another one after a rename: then what is in them tells.
-        let id = identity_of(written);
-        if (id.is_none() || id != identity_of(&held))
-            && !same_content(written, &held).map_err(text)?
-        {
+        let text = |error: io::Error| error.to_string();
+        if !same_as_written(written, &held).map_err(text)? {
             return Err("another file took its name".to_owned());
         }
         let sight = sight_of(&held).map_err(text)?;
         Ok((held, sight))
+    }
+}
+
+/// Opens the file at the path to read it, hindering nobody.
+fn read_at(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
+        .open(path)
+}
+
+/// The file that was written, kept from being written to from here on. It is the file of the
+/// handle it was written through, never what has its name by now.
+fn keep_written(file: File) -> io::Result<File> {
+    let reading = |share| Grip {
+        access: FILE_GENERIC_READ,
+        share,
+    };
+    let _quiet = QuietErrors::new();
+    let beside = reopen(&file, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN_NO_RECALL)?;
+    // It writes, and so keeps the next one from being had.
+    drop(file);
+    regrip(&beside, reading(FILE_SHARE_READ | FILE_SHARE_DELETE))
+        .map_err(|why| io::Error::other(format!("the archive cannot be held: {why:?}")))
+}
+
+/// Whether `there` is the file that was written. A disk may give no id: then what is in them
+/// tells.
+fn same_as_written(written: &File, there: &File) -> io::Result<bool> {
+    match (identity_of(written), identity_of(there)) {
+        (Some(written), Some(there)) => Ok(written == there),
+        _ => same_content(written, there),
     }
 }
 
@@ -667,6 +715,8 @@ fn same_content(mut first: &File, mut second: &File) -> io::Result<bool> {
     if second.metadata()?.len() != length {
         return Ok(false);
     }
+    first.rewind()?;
+    second.rewind()?;
     let (mut one, mut other) = (vec![0; 1 << 16], vec![0; 1 << 16]);
     loop {
         let read = first.read(&mut one)?;
@@ -693,18 +743,18 @@ impl unhoard_archive::Platform for Recorder<'_> {
         self.inner.utc_offset(unix_seconds)
     }
 
-    fn written(&self, temporary: &Path) {
-        let held = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-            .open(temporary);
+    fn written(&self, temporary: &Path, file: File) -> Option<File> {
+        if let Ok(same) = file.try_clone() {
+            drop(self.inner.written(temporary, same));
+        }
+        let held = keep_written(file);
+        let checked = held.as_ref().ok().and_then(|held| held.try_clone().ok());
         let mut slot = self
             .temporary
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *slot = Some((temporary.to_owned(), held));
-        drop(slot);
-        self.inner.written(temporary);
+        checked
     }
 
     fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -718,6 +768,23 @@ impl unhoard_archive::Platform for Recorder<'_> {
         note(Some((to.to_owned(), Named::Done(self.hold_published(to)))));
         Ok(())
     }
+}
+
+/// What lies beside the folder with these names, as an archive of it does.
+fn beside(names: &[Vec<u8>], file: &Path) -> Vec<Vec<u8>> {
+    let mut path = names[..names.len().saturating_sub(1)].to_vec();
+    let name = file.file_name().map(|name| name.as_encoded_bytes());
+    path.push(name.unwrap_or_default().to_vec());
+    path
+}
+
+/// Whether the scan had something beside `node` with the last of `names`.
+fn scanned(tree: &Tree, node: NodeId, names: &[Vec<u8>]) -> bool {
+    let siblings = tree.parent(node).into_iter();
+    let mut siblings = siblings.flat_map(|folder| tree.children(folder));
+    names
+        .last()
+        .is_some_and(|name| siblings.any(|sibling| tree.name(sibling) == name))
 }
 
 fn message(panic: &(dyn Any + Send)) -> String {

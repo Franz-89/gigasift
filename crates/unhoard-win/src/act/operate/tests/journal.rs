@@ -1,6 +1,7 @@
 //! The log of an operation.
 
 use super::*;
+use crate::junction::turn_into_junction;
 
 /// A ledger that stops writing after so many lines.
 struct Failing(u32);
@@ -124,4 +125,74 @@ fn the_journal_of_the_user_is_beside_the_saved_scans() {
 
     assert_eq!(journal.parent(), scans.parent());
     assert_eq!(journal.file_name().unwrap(), "operations.log");
+}
+
+/// Puts something in the place of the file beside the journal that has `suffix`, and says
+/// which of the user's files it leads to.
+fn in_place_of_the_log(disk: &Disk, suffix: &str, put: fn(&Path, &Path)) -> (PathBuf, PathBuf) {
+    let own = disk.temp.path().join("own");
+    fs::write(&own, "a file of the user\n").unwrap();
+    let mut name = disk.journal().into_os_string();
+    name.push(suffix);
+    let path = PathBuf::from(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    put(&own, &path);
+    (path, own)
+}
+
+fn second_name(own: &Path, path: &Path) {
+    fs::hard_link(own, path).unwrap();
+}
+
+fn folder_there(_: &Path, path: &Path) {
+    fs::create_dir(path).unwrap();
+}
+
+fn junction_there(own: &Path, path: &Path) {
+    fs::create_dir(path).unwrap();
+    turn_into_junction(path, own.parent().unwrap());
+}
+
+type Put = fn(&Path, &Path);
+
+const NOT_A_LOG: [Put; 3] = [second_name, folder_there, junction_there];
+
+#[test]
+fn nothing_is_done_with_a_log_that_is_not_a_file_of_its_own() {
+    for suffix in ["", ".lock"] {
+        for put in NOT_A_LOG {
+            let disk = folder();
+            let plan = disk.plan(&["p/dir"], &[]);
+            let (path, own) = in_place_of_the_log(&disk, suffix, put);
+
+            let error = refusal(&disk, &plan, &disk.journal());
+
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(error.to_string().contains(name), "{suffix}: {error}");
+            assert!(
+                error.to_string().contains("of its own"),
+                "{suffix}: {error}"
+            );
+            assert_eq!(fs::read_to_string(own).unwrap(), "a file of the user\n");
+            untouched(&disk, false);
+        }
+    }
+}
+
+#[test]
+fn nothing_is_freed_with_a_log_that_is_not_a_file_of_its_own() {
+    for suffix in ["", ".lock"] {
+        let Moved { disk, done, .. } = zipped();
+        let mut name = disk.journal().into_os_string();
+        name.push(suffix);
+        fs::remove_file(&name).unwrap();
+        let (_, own) = in_place_of_the_log(&disk, suffix, second_name);
+
+        let freed = disk.free(done);
+
+        assert_eq!(deleted(&freed), 0, "{:?}", freed.results);
+        let told = format!("{:?}{:?}", freed.results, freed.stopped);
+        assert!(told.contains("of its own"), "{suffix}: {told}");
+        assert_eq!(fs::read_to_string(own).unwrap(), "a file of the user\n");
+    }
 }

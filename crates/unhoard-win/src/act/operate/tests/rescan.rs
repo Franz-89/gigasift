@@ -100,3 +100,51 @@ fn what_is_refused_for_not_being_as_scanned_is_to_be_read_again() {
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
     assert_agrees(&mut disk, &outcome, &["p/dir", "p/dir.zip"]);
 }
+
+/// What is to be read again after zipping `p/dir`.
+fn read_again(disk: &Disk, archive: &Archives<'_>, progress: &Progress) -> Vec<String> {
+    let outcome = disk.zip_with("p/dir", archive, progress);
+    assert_eq!(in_bin(&outcome), 0, "{:?}", outcome.results);
+    outcome.rescan.iter().map(|path| names_of(path)).collect()
+}
+
+#[test]
+fn an_archive_that_was_not_scanned_is_to_be_read() {
+    let disk = folder();
+    fs::write(disk.at("p/dir.zip"), "from after the scan").unwrap();
+
+    let left = read_again(&disk, &Archives::default(), &Progress::default());
+
+    assert_eq!(left, ["p/dir.zip"]);
+}
+
+#[test]
+fn a_folder_with_something_being_written_is_to_be_read_again() {
+    let disk = folder();
+    let writing = OpenOptions::new()
+        .write(true)
+        .open(disk.at("p/dir/a"))
+        .unwrap();
+
+    let left = read_again(&disk, &Archives::default(), &Progress::default());
+
+    assert_eq!(left, ["p/dir"]);
+    drop(writing);
+}
+
+#[test]
+fn a_difference_found_is_not_forgotten_when_the_operation_is_cancelled() {
+    let disk = folder();
+    let progress = Progress::default();
+    let archive = Archives {
+        rename: Box::new(|_, _| {
+            progress.cancel();
+            Err(io::Error::other("the disk went away"))
+        }),
+        ..Archives::default()
+    };
+
+    let left = read_again(&disk, &archive, &progress);
+
+    assert_eq!(left, ["p/dir"]);
+}

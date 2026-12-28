@@ -1,6 +1,10 @@
 //! What stands for an original while it is moved.
 
 use super::*;
+use crate::act::forget_ids;
+use crate::act::item::Same;
+use crate::junction::turn_into_junction;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
 /// The same scenarios as `zipped` and `deduplicated`, with `during` run right before the move.
 fn moved_while(during: impl Fn(&Path) + Copy) {
@@ -103,4 +107,82 @@ fn the_folders_of_a_copy_that_stays_are_held_while_the_other_is_moved() {
     );
 
     assert_eq!(removed.get(), Some(false));
+}
+
+/// `dir2` moved out of the scan, with a junction to it in its place.
+fn behind_a_junction(disk: &Disk) {
+    let (there, elsewhere) = (disk.at("dir2"), disk.temp.path().join("elsewhere"));
+    fs::rename(&there, &elsewhere).unwrap();
+    fs::create_dir(&there).unwrap();
+    turn_into_junction(&there, &elsewhere);
+}
+
+/// `b` moved as a duplicate of a group that keeps `dir1`, and of one that keeps `dir2`.
+fn kept_by_two(disk: &Disk, item: &str, keepers: [&str; 2]) {
+    let found = disk.groups();
+    let of_item = found
+        .iter()
+        .find(|group| group.members.contains(&disk.node(item)))
+        .unwrap();
+    let groups: Vec<Group> = keepers
+        .iter()
+        .map(|keeper| Group {
+            members: vec![disk.node(keeper), disk.node(item)],
+            keep: disk.node(keeper),
+            ..of_item.clone()
+        })
+        .collect();
+    let plan = disk.plan(&[item], &[]);
+    let done = disk.operated(&plan, &groups);
+    drop(plan);
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+    behind_a_junction(disk);
+
+    let freed = disk.free(done);
+
+    assert_eq!(deleted(&freed), 0, "{:?}", freed.results);
+    assert!(
+        matches!(&freed.results[0].status, Status::Skipped(Skip::Refused(why))
+            if matches!(why.downcast_ref(), Some(Unkept::Copy { .. }))),
+        "{:?}",
+        freed.results
+    );
+}
+
+#[test]
+fn the_file_every_group_keeps_is_reached_with_no_link_on_the_way() {
+    let disk = Disk::new(&[("dir1/one", TEXT), ("dir2/three", TEXT), ("b/two", TEXT)]);
+    kept_by_two(&disk, "b/two", ["dir1/one", "dir2/three"]);
+}
+
+#[test]
+fn the_folder_every_group_keeps_is_reached_with_no_link_on_the_way() {
+    let disk = Disk::new(&[
+        ("dir1/x/data", TEXT),
+        ("dir2/x/data", TEXT),
+        ("b/data", TEXT),
+    ]);
+    kept_by_two(&disk, "b", ["dir1/x", "dir2/x"]);
+}
+
+#[test]
+fn a_folder_without_an_id_is_not_taken_for_another_one() {
+    let temp = TempDir::new().unwrap();
+    let (first, second) = (temp.path().join("first"), temp.path().join("second"));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let open = |path: &Path| {
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        options.open(path).unwrap()
+    };
+    forget_ids(2);
+    let noted = Seen::Folder {
+        same: Same::of(&open(&first)).map_err(|error| error.to_string()),
+        listing: Vec::new(),
+    };
+
+    let other = kept::unchanged(&noted, &open(&second));
+
+    assert!(matches!(other, Err(Altered::Changed)), "{other:?}");
 }

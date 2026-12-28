@@ -1,6 +1,6 @@
 //! What the caller knows about files and volumes and `std` does not.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
@@ -18,10 +18,14 @@ pub trait Platform: Sync {
     /// Seconds to add to UTC to get the local time at that moment: zip dates are local.
     fn utc_offset(&self, unix_seconds: i64) -> i32;
 
-    /// The archive is written under its temporary name and is about to be checked: from
-    /// here on a caller that has to know it stays as checked can keep it from being written
-    /// to. It must stay free to be renamed and removed.
-    fn written(&self, _temporary: &Path) {}
+    /// The archive is written under its temporary name and is about to be checked. `file` is
+    /// the handle it was written through, still open, which tells which file it is whatever
+    /// has the name by now. A caller that has to know the archive stays as checked closes it,
+    /// keeps the same file from being written to, and returns a handle to check it through;
+    /// with none, what has the name is checked. It must stay free to be renamed and removed.
+    fn written(&self, _temporary: &Path, _file: File) -> Option<File> {
+        None
+    }
 
     /// Renames a file to a name that must be free, in one atomic system call that
     /// fails with [`io::ErrorKind::AlreadyExists`] if `to` exists: `MoveFileExW`

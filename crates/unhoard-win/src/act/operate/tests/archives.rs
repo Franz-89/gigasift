@@ -454,3 +454,67 @@ fn a_rename_that_panics_before_it_tells_of_what_is_left() {
     let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
     assert_eq!(left, ["p/dir.zip.0.unhoard-partial"]);
 }
+
+#[test]
+fn the_archive_is_the_file_that_was_written_whatever_takes_its_temporary_name() {
+    let disk = folder();
+    let archive = Archives {
+        written: Box::new(|temporary| {
+            let aside = temporary.with_extension("aside");
+            fs::rename(temporary, &aside)?;
+            fs::copy(&aside, temporary)?;
+            Ok(())
+        }),
+        ..Archives::default()
+    };
+
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    assert_eq!(in_bin(&outcome), 0, "{:?}", outcome.results);
+    let why = withheld(&outcome, 0);
+    assert!(
+        matches!(why, Withheld::ArchiveStays { why, .. } if matches!(**why, Withheld::NotHeld(_))),
+        "{why}"
+    );
+}
+
+#[test]
+fn an_archive_somebody_else_put_there_is_not_told_as_that_of_the_operation() {
+    let disk = folder();
+    let archive = Archives {
+        rename: Box::new(|_, to| {
+            fs::write(to, "of somebody else")?;
+            panic!("before the rename");
+        }),
+        ..Archives::default()
+    };
+
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0);
+    assert!(matches!(why, Withheld::Panicked(_)), "{why}");
+    assert_eq!(outcome.written, 0);
+    assert!(disk.at("p/dir.zip").exists());
+}
+
+#[test]
+fn a_partial_archive_is_named_as_people_write_its_path() {
+    let disk = folder();
+    let held = Mutex::new(None);
+    let archive = Archives {
+        rename: Box::new(|from, _| {
+            let open = OpenOptions::new().read(true).share_mode(1).open(from)?;
+            *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(open);
+            panic!("before the rename");
+        }),
+        ..Archives::default()
+    };
+
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0);
+    let Withheld::Partial { file, .. } = why else {
+        panic!("{why}");
+    };
+    assert!(!file.to_string_lossy().starts_with(r"\\?\"), "{file:?}");
+}

@@ -82,6 +82,12 @@ impl StandHeld {
     }
 }
 
+impl AsRef<Held> for StandHeld {
+    fn as_ref(&self) -> &Held {
+        &self.held
+    }
+}
+
 impl Platform for Stand<'_> {
     type Held = StandHeld;
     type Receipt = PathBuf;
@@ -173,6 +179,7 @@ struct Archives<'a> {
     free: u64,
     facts: OnFacts<'a>,
     rename: OnRename<'a>,
+    written: OnFacts<'a>,
 }
 
 impl Default for Archives<'_> {
@@ -181,6 +188,7 @@ impl Default for Archives<'_> {
             free: u64::MAX,
             facts: Box::new(|_| Ok(())),
             rename: Box::new(|from, to| ArchivePlatform.rename_new(from, to)),
+            written: Box::new(|_| Ok(())),
         }
     }
 }
@@ -197,6 +205,11 @@ impl unhoard_archive::Platform for Archives<'_> {
 
     fn utc_offset(&self, unix_seconds: i64) -> i32 {
         ArchivePlatform.utc_offset(unix_seconds)
+    }
+
+    fn written(&self, temporary: &Path, _: fs::File) -> Option<fs::File> {
+        (self.written)(temporary).unwrap();
+        None
     }
 
     fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {

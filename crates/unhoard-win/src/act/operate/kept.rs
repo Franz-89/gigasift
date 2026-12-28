@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -15,21 +16,24 @@ use unhoard_actions::{
     Platform, Stop, Ticket, free_now,
 };
 use unhoard_core::scan::Progress;
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
 };
 
 use super::{JOURNAL_LIMIT, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
 };
-use crate::act::item::{basic_info, is_away};
-use crate::relative::SHARE_ALL;
+use crate::act::item::{
+    FOLDER_ACCESS, Grip, Held, Same, basic_info, is_away, list, listed, regrip,
+};
+use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
 use crate::store::hold_private;
 use crate::volume::QuietErrors;
-use crate::walk::{Identity, identity_of, os_name};
+use crate::walk::{BUFFER_WORDS, os_name};
 
 /// Makes a disk that keeps no time of the last change, for this thread, until dropped.
 #[cfg(test)]
@@ -67,55 +71,81 @@ fn options(share: u32, flags: u32) -> OpenOptions {
     options
 }
 
-/// Fails for what is only in the cloud, a link, or not of the kind expected.
-fn check_kind(path: &Path, folder: bool) -> io::Result<()> {
-    // Asked first, as nothing is to be read of what is only in the cloud.
-    let asking = options(SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS)
+/// Only asks, of what is at the path itself.
+fn ask_at(path: &Path) -> io::Result<File> {
+    options(SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS)
         .access_mode(FILE_READ_ATTRIBUTES)
-        .open(path)?;
-    let attributes = basic_info(&asking)?.FileAttributes;
-    if is_away(attributes) {
-        return Err(io::Error::other("it is only in the cloud"));
+        .open(path)
+}
+
+/// Fails for what is only in the cloud, a link, or not of the kind expected. `away` is what
+/// the folder of the item said of the cloud.
+fn check_kind(item: &File, away: bool, folder: bool) -> Result<(), Altered> {
+    let attributes = basic_info(item)?.FileAttributes;
+    if away || is_away(attributes) {
+        return Err(cloud_only());
     }
-    let tag = reparse_tag(&asking, attributes)?;
+    let tag = reparse_tag(item, attributes)?;
     let is_folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     if is_folder != folder || reparse_holds_data(attributes, tag) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "it is no longer what it was",
-        ));
+        return Err(Altered::Changed);
     }
     Ok(())
 }
 
-/// Opens a file to read, letting others only read it: until dropped it cannot be written,
-/// renamed or removed. Fails while another program writes to it.
-pub(super) fn hold_file(path: &Path) -> io::Result<File> {
-    let _quiet = QuietErrors::new();
-    check_kind(path, false)?;
-    // Without the flag for folders, which would let a backup right pass over the access list.
-    options(FILE_SHARE_READ, 0).read(true).open(path)
+fn cloud_only() -> Altered {
+    Altered::Unreadable("it is only in the cloud".to_owned())
 }
 
-/// As [`hold_file`], for a folder, which cannot be renamed or removed until dropped. What is
-/// in it can still change: see its listing.
-fn hold_folder(path: &Path) -> io::Result<File> {
+/// Opens once more what `asking` is a handle of, to keep it as it is until dropped. A file is
+/// read and can only be read by others: not written, renamed or removed, and this fails while
+/// another program writes to it. A folder is listed and cannot be renamed or removed; what is
+/// in it can still change.
+fn grip(asking: &File, away: bool, folder: bool) -> Result<File, Altered> {
+    // Asked first, as nothing is to be read of what is only in the cloud.
+    check_kind(asking, away, folder)?;
+    let grip = match folder {
+        true => Grip {
+            access: FOLDER_ACCESS,
+            share: SHARE_FOLDER,
+        },
+        // Without the rights of a backup, which would pass over the access list.
+        false => Grip {
+            access: FILE_GENERIC_READ,
+            share: FILE_SHARE_READ,
+        },
+    };
+    Ok(regrip(asking, grip)?)
+}
+
+/// The file at the path, held as [`grip`] does.
+pub(super) fn hold_file(path: &Path) -> Result<File, Altered> {
     let _quiet = QuietErrors::new();
-    check_kind(path, true)?;
-    options(
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        FILE_FLAG_BACKUP_SEMANTICS,
-    )
-    .read(true)
-    .open(path)
+    grip(&ask_at(path)?, false, false)
+}
+
+/// The entry `name` of a held folder, held as [`grip`] does.
+fn entry_in(folder: &File, name: &[u8], is_folder: bool) -> Result<File, Altered> {
+    let name = os_name(name);
+    // Asked first, as only the folder tells all about the cloud.
+    if is_away(listed(&anew(folder)?, &name)?.attributes) {
+        return Err(cloud_only());
+    }
+    let asking = open_at(
+        folder,
+        &name,
+        FILE_READ_ATTRIBUTES,
+        SHARE_ALL,
+        FILE_OPEN_NO_RECALL,
+    )?;
+    grip(&asking, false, is_folder)
 }
 
 /// A file as it was at one moment.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub(super) struct Sight {
-    identity: Option<Identity>,
+    same: Same,
     size: u64,
-    created: i64,
     modified: i64,
     /// `None` where the disk keeps no time of the last change: size and date can be put back
     /// there, so nothing but reading tells whether it is still the same.
@@ -128,10 +158,9 @@ pub(super) fn sight_of(file: &File) -> io::Result<Sight> {
     #[cfg(test)]
     let changed = changed.filter(|_| !fault::is_without());
     Ok(Sight {
-        identity: identity_of(file),
+        same: Same::of(file)?,
         size: u64::try_from(standard_info(file)?.EndOfFile)
             .map_err(|_| io::ErrorKind::InvalidData)?,
-        created: basic.CreationTime,
         modified: basic.LastWriteTime,
         changed,
     })
@@ -150,7 +179,8 @@ pub(super) enum Seen {
     /// `Err` says why it could not be looked at when it was to be noted.
     File(Result<Sight, String>),
     Folder {
-        identity: Option<Identity>,
+        /// As for a file.
+        same: Result<Same, String>,
         /// The names in it, sorted.
         listing: Vec<Vec<u8>>,
     },
@@ -159,65 +189,78 @@ pub(super) enum Seen {
 /// What keeps an archive or a copy as it is, until dropped.
 #[derive(Debug)]
 pub(super) struct Hold<H> {
-    /// Keeps the folders above where they are.
-    pub(super) around: Option<H>,
+    /// What was opened as the platform opens items: it keeps the folders above where they are.
+    pub(super) around: Vec<H>,
     /// Each file and folder, in the order they were given.
     pub(super) open: Vec<File>,
 }
 
-impl<H> Hold<H> {
-    /// Holds what is at `entries`, each with whether it is a folder, the top one first and
-    /// each folder before what it holds. No link is followed on the way. The error names the
-    /// entry it is about.
+impl<H: AsRef<Held>> Hold<H> {
+    /// Holds what is at `entries`, each with whether it is a folder, the top one of each copy
+    /// first and each folder before what it holds. No link is followed on the way. The error
+    /// names the entry it is about.
     pub(super) fn of<'a, P: Platform<Held = H>>(
         platform: &P,
         entries: impl IntoIterator<Item = (&'a [Vec<u8>], bool)>,
     ) -> Result<Self, (&'a [Vec<u8>], Altered)> {
+        let _quiet = QuietErrors::new();
         let mut hold = Self {
-            around: None,
+            around: Vec::new(),
             open: Vec::new(),
         };
+        // Where in `open` each folder is.
+        let mut folders: HashMap<&[Vec<u8>], usize> = HashMap::new();
         for (names, folder) in entries {
-            if hold.around.is_none() {
-                let path: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-                let around = platform.open(&path).map_err(|failure| {
-                    let why = match failure {
-                        Failure::Missing => Altered::Missing,
-                        Failure::InUse => Altered::InUse,
-                        Failure::Denied => Altered::Unreadable("access is denied".to_owned()),
-                        Failure::Other(why) => Altered::Unreadable(why),
-                    };
-                    (names, why)
-                })?;
-                hold.around = Some(around);
-            }
-            let path = disk_path(names);
-            let opened = match folder {
-                true => hold_folder(&path),
-                false => hold_file(&path),
+            let parent = names
+                .split_last()
+                .and_then(|(name, above)| Some((*folders.get(above)?, name)));
+            let opened = match parent {
+                Some((at, name)) => entry_in(&hold.open[at], name, folder),
+                None => {
+                    let path: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+                    let reached = platform.open(&path).map_err(Altered::from);
+                    reached.and_then(|reached| {
+                        let held = reached.as_ref();
+                        let file = grip(held.item(), held.away, folder)?;
+                        hold.around.push(reached);
+                        Ok(file)
+                    })
+                }
             };
-            hold.open
-                .push(opened.map_err(|error| (names, Altered::from(error)))?);
+            let file = opened.map_err(|why| (names, why))?;
+            if folder {
+                folders.insert(names, hold.open.len());
+            }
+            hold.open.push(file);
         }
         Ok(hold)
     }
 }
 
-/// The names in a folder, sorted.
-fn listing(path: &Path) -> io::Result<Vec<Vec<u8>>> {
-    let mut names = fs::read_dir(path)?
-        .map(|entry| Ok(entry?.file_name().into_encoded_bytes()))
-        .collect::<io::Result<Vec<_>>>()?;
+/// Another handle on a held folder: the first listing of a handle settles what all the later
+/// ones can give.
+fn anew(folder: &File) -> Result<File, Failure> {
+    regrip(folder, Grip::LISTING)
+}
+
+/// The names in a held folder, sorted.
+fn listing(folder: &File) -> Result<Vec<Vec<u8>>, Altered> {
+    let mut names = Vec::new();
+    let mut buffer = vec![0u64; BUFFER_WORDS];
+    _ = list(&anew(folder)?, &mut buffer, &mut |entry| {
+        names.push(entry.name.as_encoded_bytes().to_vec());
+        Ok(ControlFlow::Continue(()))
+    })?;
     names.sort_unstable();
     Ok(names)
 }
 
 /// Whether what is held is as it was noted.
-fn unchanged(stood: &Stood, held: &File) -> Result<(), Altered> {
-    match &stood.seen {
+pub(super) fn unchanged(seen: &Seen, held: &File) -> Result<(), Altered> {
+    let unread = |why: &String| Altered::Unreadable(why.clone());
+    match seen {
         Seen::File(then) => {
-            let then = then.as_ref();
-            let then = then.map_err(|why| Altered::Unreadable(why.clone()))?;
+            let then = then.as_ref().map_err(unread)?;
             let now = sight_of(held)?;
             if then.changed.is_none() || now.changed.is_none() {
                 return Err(Altered::Untellable);
@@ -225,11 +268,11 @@ fn unchanged(stood: &Stood, held: &File) -> Result<(), Altered> {
             (now == *then).then_some(()).ok_or(Altered::Changed)
         }
         Seen::Folder {
-            identity,
-            listing: then,
+            same: then,
+            listing: listed,
         } => {
-            let same =
-                *identity == identity_of(held) && listing(&disk_path(&stood.names))? == *then;
+            let then = then.as_ref().map_err(unread)?;
+            let same = Same::of(held)? == *then && listing(held)? == *listed;
             same.then_some(()).ok_or(Altered::Changed)
         }
     }
@@ -260,7 +303,10 @@ impl Kept {
         &self,
         item: &InBin<P::Receipt>,
         platform: &P,
-    ) -> Result<Option<Hold<P::Held>>, Refusal> {
+    ) -> Result<Option<Hold<P::Held>>, Refusal>
+    where
+        P::Held: AsRef<Held>,
+    {
         let zip = matches!(item.action(), Action::Zip { .. });
         let (stood, archive) = match self.items.get(item.path()) {
             Some(Standing::Plain) if !zip => return Ok(None),
@@ -282,7 +328,7 @@ impl Kept {
         });
         let hold = Hold::of(platform, entries).map_err(|(names, why)| refusal(names, why))?;
         for (stood, held) in stood.iter().zip(&hold.open) {
-            unchanged(stood, held).map_err(|why| refusal(&stood.names, why))?;
+            unchanged(&stood.seen, held).map_err(|why| refusal(&stood.names, why))?;
         }
         Ok(Some(hold))
     }
@@ -290,13 +336,17 @@ impl Kept {
 
 /// The path as it is shown to people.
 pub(super) fn shown(names: &[Vec<u8>]) -> PathBuf {
-    let path = disk_path(names);
+    plain(&disk_path(names))
+}
+
+/// A path without what only the system reads at its start.
+pub(super) fn plain(path: &Path) -> PathBuf {
     let text = path.as_os_str().as_encoded_bytes();
     match text.strip_prefix(br"\\?\UNC\") {
         Some(share) => PathBuf::from(os_name(&[br"\\", share].concat())),
         None => match text.strip_prefix(br"\\?\") {
             Some(plain) => PathBuf::from(os_name(plain)),
-            None => path,
+            None => path.to_owned(),
         },
     }
 }
@@ -364,6 +414,17 @@ pub enum Altered {
     Unreadable(String),
 }
 
+impl From<Failure> for Altered {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Missing => Self::Missing,
+            Failure::InUse => Self::InUse,
+            Failure::Denied => Self::Unreadable("access is denied".to_owned()),
+            Failure::Other(why) => Self::Unreadable(why),
+        }
+    }
+}
+
 impl From<io::Error> for Altered {
     fn from(error: io::Error) -> Self {
         let shared = [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION];
@@ -411,16 +472,15 @@ pub(crate) fn free_with<P: Platform>(
     platform: &P,
     journal: &Path,
     progress: &Progress,
-) -> Released<P::Receipt> {
+) -> Released<P::Receipt>
+where
+    P::Held: AsRef<Held>,
+{
     let Operated { mut outcome, kept } = operated;
     let bin = outcome.bin;
     // An error would take `operated` with it, and what is in the Bin could not be freed any
     // more.
-    let opened = journal
-        .parent()
-        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
-        .and_then(hold_private)
-        .and_then(|held| Ok((held, Journal::open(journal, JOURNAL_LIMIT)?)));
+    let opened = open_journal(journal);
     let mut holding = None;
     let mut rescan = Vec::new();
     let mut check = |item: &InBin<P::Receipt>| {
@@ -451,6 +511,39 @@ pub(crate) fn free_with<P: Platform>(
         rescan,
         left: Operated { outcome, kept },
     }
+}
+
+/// The log at `journal`, in a folder of the program's own, which is held with it.
+pub(super) fn open_journal(journal: &Path) -> io::Result<(impl Sized + use<>, Journal)> {
+    let folder = journal.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let held = hold_private(folder)?;
+    let mut lock = journal.as_os_str().to_owned();
+    lock.push(".lock");
+    check_own(journal)?;
+    check_own(Path::new(&lock))?;
+    Ok((held, Journal::open(journal, JOURNAL_LIMIT)?))
+}
+
+/// Refuses what has the name of a file of the journal and is something else, or another file
+/// too: the journal would write to that, or lock it.
+fn check_own(path: &Path) -> io::Result<()> {
+    let found = match ask_at(path) {
+        Ok(found) => found,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let attributes = basic_info(&found)?.FileAttributes;
+    let tag = reparse_tag(&found, attributes)?;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        || reparse_holds_data(attributes, tag)
+        || standard_info(&found)?.NumberOfLinks != 1
+    {
+        return Err(io::Error::other(format!(
+            "{} is not a plain file of its own, so no log is written",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The ledger of a log that could not be opened: it says why, and so nothing is touched.

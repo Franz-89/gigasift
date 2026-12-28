@@ -51,7 +51,7 @@ use crate::walk::{
 
 /// What the scan needed too. Being allowed to list a folder is also what makes Windows mind how
 /// the handle is shared: one that only asks about a folder does not keep it in its place.
-const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+pub(super) const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
 
 /// Stands for the id of what has none that fits the tree. It is one of those that a scan gives
 /// itself, which are never compared.
@@ -81,6 +81,12 @@ pub struct Held {
     pub(super) record: Option<File>,
     /// From the root to the folder of the item.
     pub(super) around: Vec<File>,
+}
+
+impl AsRef<Held> for Held {
+    fn as_ref(&self) -> &Held {
+        self
+    }
 }
 
 /// What an item was at one moment, finer than the caller can tell.
@@ -215,8 +221,8 @@ impl Grip {
 }
 
 /// What tells an open file, folder or link from any other, also from one at the same path.
-#[derive(PartialEq, Eq, Debug)]
-struct Same {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Same {
     /// `None` where the file system tells none.
     identity: Option<Identity>,
     /// Without an identity, the place of its entry on the disk. The date alone is not enough:
@@ -229,7 +235,7 @@ struct Same {
 impl Same {
     /// Fails where nothing can tell: a server that gives no ids may give another place each
     /// time, or the same one for something else.
-    fn of(file: &File) -> io::Result<Self> {
+    pub(super) fn of(file: &File) -> io::Result<Self> {
         let told = ask(file)?;
         let place = match told.identity {
             Some(_) => None,
