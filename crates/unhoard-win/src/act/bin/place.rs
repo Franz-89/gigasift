@@ -42,11 +42,16 @@ impl RealPlace {
         let path = with_letter(&full)?.to_vec();
         hooks::reached(Step::PathTold);
         let opened = OsString::from_wide(&full);
-        let around = hold_around(opened.as_ref())?;
-        let again = path_of(item, VOLUME_NAME_DOS).ok()?;
-        (again == full && leads_to(opened.as_ref(), item)).then_some(Self {
+        let around = hold_around(opened.as_ref()).filter(|_| {
+            let again = path_of(item, VOLUME_NAME_DOS);
+            again.is_ok_and(|again| again == full) && leads_to(opened.as_ref(), item)
+        });
+        if around.is_none() {
+            hooks::reached(Step::PlaceRefused);
+        }
+        Some(Self {
             path,
-            _around: around,
+            _around: around?,
         })
     }
 }
@@ -181,8 +186,14 @@ mod tests {
         let item = ask_only(&path);
         let to = away.clone();
         hooks::at(Step::PathTold, move || fs::rename(path, to).unwrap());
+        for _ in 0..2 {
+            hooks::at(Step::PlaceRefused, || {});
+        }
         let place = RealPlace::hold(&item).unwrap();
         assert_eq!(format!(r"\\?\{}", text(&place)), away.to_str().unwrap());
+        // Once, and not the second time.
+        hooks::reached(Step::PlaceRefused);
+        assert!(!hooks::forget(Step::PlaceRefused));
     }
 
     #[test]
@@ -203,9 +214,13 @@ mod tests {
                 times.set(times.get() + 1);
             });
         }
+        for _ in 0..3 {
+            hooks::at(Step::PlaceRefused, || {});
+        }
         assert!(RealPlace::hold(&item).is_none());
         assert_eq!(times.get(), 3);
         assert!(hooks::forget(Step::PathTold));
+        assert!(!hooks::forget(Step::PlaceRefused));
         assert!(RealPlace::hold(&item).is_some());
     }
 

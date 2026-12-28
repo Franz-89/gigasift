@@ -79,30 +79,46 @@ fn mounted_only_in_a_folder() {
     fs::rename(&outer, &strange).unwrap();
     let below = strange.join("mounted").join(name);
     let item_there = below.join("a.txt");
-    let took = windows_tells(&item_there, Duration::from_secs(30));
     let all = || {
         [Path::new(name), Path::new("$RECYCLE.BIN")].map(|at| tree_of(&Path::new(&volume).join(at)))
     };
     let ours = Ours::new(&disk, &below);
-    let mut tries = 0;
-    // What Windows tells can change at any time: a refusal says something only between two looks
-    // that are the same.
-    let (told, moved, same) = loop {
-        tries += 1;
-        let look = || fs::canonicalize(&item_there).ok();
-        let (first, before) = (look(), all());
-        let moved = ours.put(&item_there).map(drop);
-        let (same, told) = (all() == before, [first, look()]);
-        if moved.is_ok() || told[0] == told[1] || !same || tries == 20 {
-            break (told, moved, same);
-        }
+    let old = Some(long(&item));
+    // On purpose, for one run: a refusal for another reason, another error once, or no second try.
+    let (mistake, limit) = match disk.file_system.as_str() {
+        "exFAT" => (1, 30),
+        "ReFS" => (2, 30),
+        _ => (0, 0),
     };
+    unhoard_win::act::MISTAKE.store(mistake, std::sync::atomic::Ordering::Relaxed);
+    let (start, mut tries) = (Instant::now(), 0);
+    // For a while Windows can tell the old path, which leads nowhere now: then the item is refused,
+    // and only then it is tried again.
+    let (told, moved, same, by_path) = loop {
+        tries += 1;
+        let (told, before) = (fs::canonicalize(&item_there).ok(), all());
+        // As often as it asks for the path before it gives up.
+        for _ in 0..3 {
+            at(Step::PlaceRefused, || {});
+        }
+        let moved = ours.put(&item_there).map(drop);
+        let by_path = !forget(Step::PlaceRefused);
+        let same = all() == before;
+        let unknown = moved == Err(RecycleError::NoBin(NoBin::Unknown));
+        let expected = unknown && by_path && same && told == old;
+        if !expected || start.elapsed() > Duration::from_secs(limit) {
+            break (told, moved, same, by_path);
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    unhoard_win::act::MISTAKE.store(0, std::sync::atomic::Ordering::Relaxed);
+    let took = start.elapsed().as_millis();
     let cards = entries_in(&Path::new(&volume).join(user));
     let cards = cards.iter().filter(|entry| there(&entry.content));
     let cards: Vec<_> = cards.map(|entry| fs::read(&entry.card).unwrap()).collect();
     disk.fact(format!(
-        "ours: the new name of a folder around it, told after ms, or the old one: {took:?}, \
-         {moved:?} at try {tries}, told {told:?}"
+        "ours: a new name for a folder around it, {moved:?} at try {tries} after {took} ms, told \
+         {told:?}"
     ));
     fs::rename(&strange, &outer).unwrap();
     drop(hidden);
@@ -122,8 +138,8 @@ fn mounted_only_in_a_folder() {
     } else {
         // With the old path, which may last, the item could not come back: it stays.
         assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
-        let old = Some(long(&item));
-        assert_eq!(told, [old.clone(), old]);
+        assert!(by_path, "refused for another reason than its path");
+        assert_eq!(told, old);
         assert!(same && cards.is_empty(), "something changed");
     }
 

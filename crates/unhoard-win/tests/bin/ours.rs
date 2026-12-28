@@ -230,12 +230,6 @@ fn until_mounted_for_a_while() {
 /// When a folder around a mounted volume gets another name, it can go on telling the old one for
 /// more than two minutes, and until then the item is refused.
 fn until_windows_tells(item: &Path) -> u128 {
-    let told = windows_tells(item, Duration::from_secs(120));
-    told.unwrap_or_else(|other| panic!("{other:?}"))
-}
-
-/// The same, or the path that Windows still tells after `limit`.
-fn windows_tells(item: &Path, limit: Duration) -> Result<u128, PathBuf> {
     let mut known = OsString::from(r"\\?\");
     known.push(item);
     let start = Instant::now();
@@ -243,11 +237,9 @@ fn windows_tells(item: &Path, limit: Duration) -> Result<u128, PathBuf> {
         let told = fs::canonicalize(item).unwrap();
         let took = start.elapsed();
         if told.as_os_str() == known {
-            return Ok(took.as_millis());
+            return took.as_millis();
         }
-        if took > limit {
-            return Err(told);
-        }
+        assert!(took < Duration::from_secs(120), "{told:?}");
         thread::sleep(Duration::from_millis(100));
     }
 }

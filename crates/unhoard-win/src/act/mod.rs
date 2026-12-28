@@ -15,6 +15,7 @@ use crate::walk::{absolute, narrow_id, verbatim};
 
 mod archive;
 mod bin;
+pub use bin::MISTAKE;
 mod delete;
 mod dupes;
 mod hooks;
