@@ -775,6 +775,7 @@ fn mounted_only_in_a_folder() {
     let item = folder.join("a.txt");
     let ours = Ours::new(&disk, &folder);
     until_mounted_for_a_while();
+    until_windows_tells(&item);
     // Windows makes it, with no letter to ask with.
     remove(&mounted.join("$RECYCLE.BIN"));
     let (path, around) = (mount.clone(), outer.clone());
@@ -826,20 +827,12 @@ fn mounted_only_in_a_folder() {
     let strange = temporary.path().join(strange);
     fs::rename(&outer, &strange).unwrap();
     let below = strange.join("mounted").join(name);
-    // For a moment Windows may still tell the old name.
-    let ours = Ours::new(&disk, &below);
-    let mut told = Vec::new();
-    let moved = loop {
-        told.push(fs::canonicalize(below.join("a.txt")));
-        let moved = ours.put(&below.join("a.txt")).map(drop);
-        if moved.is_ok() || told.len() == 60 {
-            break moved;
-        }
-        assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
-        assert!(fs::metadata(below.join("a.txt")).is_ok());
-        thread::sleep(Duration::from_secs(1));
-    };
-    disk.fact(format!("ours: below a strange name, told as {told:?}"));
+    let item_there = below.join("a.txt");
+    let took = until_windows_tells(&item_there);
+    disk.fact(format!(
+        "ours: the new name of a folder around it, told after {took} ms"
+    ));
+    let moved = Ours::new(&disk, &below).put(&item_there).map(drop);
     fs::rename(&strange, &outer).unwrap();
     drop(hidden);
     assert_eq!(moved, Ok(()));
@@ -863,6 +856,24 @@ fn mounted_only_in_a_folder() {
 /// all was there. From 2 s after mounting the first call made all of it, 90 times of 90.
 fn until_mounted_for_a_while() {
     thread::sleep(Duration::from_secs(2));
+}
+
+/// Until Windows tells of an item the path by which the test knows it, and how many ms that took.
+/// When a folder around a mounted volume gets another name, it can go on telling the old one for
+/// more than 10 s, and until then the item is refused.
+fn until_windows_tells(item: &Path) -> u128 {
+    let mut known = OsString::from(r"\\?\");
+    known.push(item);
+    let start = Instant::now();
+    loop {
+        let told = fs::canonicalize(item).unwrap();
+        let took = start.elapsed();
+        if told.as_os_str() == known {
+            return took.as_millis();
+        }
+        assert!(took < Duration::from_secs(120), "{told:?}");
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Mounts the disk in this folder and takes its letter away, until what is returned is dropped.
@@ -969,24 +980,12 @@ fn the_bin_is_made_every_time() {
                     calls.set(counted);
                 });
             }
-            let start = Instant::now();
+            until_windows_tells(&item);
             let made = root.join(user);
-            let mut refused = Vec::new();
-            while let Err(why) = ours.put(&item) {
-                let told = fs::canonicalize(&item);
-                let bin = (there(&root.join("$RECYCLE.BIN")), there(&made));
-                let took = start.elapsed().as_millis();
-                refused.push(format!(
-                    "{took} ms: {why:?}, told as {told:?}, there {bin:?}"
-                ));
-                assert!(took < 60_000, "{mounted_only} {round}: {refused:#?}");
-                thread::sleep(Duration::from_millis(500));
-            }
-            if !refused.is_empty() {
-                let calls = calls.get();
-                disk.fact(format!(
-                    "ours: MEASURE {mounted_only} {round} {calls:?}: {refused:#?}"
-                ));
+            if let Err(refused) = ours.put(&item) {
+                let there = [&root.join("$RECYCLE.BIN"), &made].map(|path| there(path));
+                let (told, calls) = (fs::canonicalize(&item), calls.get());
+                panic!("{mounted_only} {round}: {refused:?}, {there:?} {calls:?} {told:?}");
             }
             forget(Step::BinHalfMade);
             if has_users(&disk) {

@@ -82,7 +82,7 @@ jobs:
         os: [windows-2022, windows-2025, windows-11-arm]
         file-system: [NTFS, ReFS, exFAT]
         include:
-          - tests: first_use,ours::the_bin_is_made_every_time,ours::the_bin_is_made_every_time,ours::the_bin_is_made_every_time,ours::the_bin_is_made_every_time,ours::the_bin_is_made_every_time,ours::the_bin_is_made_every_time,ours::mounted_only_in_a_folder,ours::mounted_only_in_a_folder
+          - tests: ours::the_same_file_of_another_volume_is_not_it,first_use,what_is_lost,what_changes_meanwhile,what_arrives,when_the_bin_is_full,where_the_settings_are,with_things_held,moved_by_handle,names_that_are_taken,all_the_steps_in_order,the_place_is_asked_twice,the_folders_of_the_bin_stay,a_letter_changes_hands,a_card_is_taken_back,an_entry_of_our_own,cards_of_other_kinds,a_bin_of_our_own,something_in_the_place_of_the_bin,without_rights,other_ways_to_the_disk,who_makes_room,ours::whatever_it_is_it_goes_and_comes_back,ours::the_bin_is_made_if_it_is_not_there,ours::the_bin_is_made_every_time,ours::right_after_mounting_it_is_whole_or_refused,ours::what_the_bin_does_not_take_stays,ours::what_changes_a_moment_before_is_noticed,ours::nobody_comes_between,ours::a_failed_move_leaves_all_as_it_was,ours::mounted_only_in_a_folder,ours::only_what_was_moved_is_freed,ours::a_bin_that_is_not_sound_takes_nothing,ours::a_standard_user_too,ours::two_at_once_do_not_share_the_same_room,ours::a_file_in_place_of_the_bin_is_seen
             size: 4096
           - os: windows-2025
             file-system: NTFS, large
