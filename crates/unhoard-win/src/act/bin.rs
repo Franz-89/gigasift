@@ -359,8 +359,9 @@ impl Bin {
 /// `ask` has Windows make what is missing and tells whether it says that it did, `hold` looks at
 /// all of it again.
 ///
-/// Of a volume mounted only in a folder Windows often says so and has made only the outer folder.
-/// The one of the user does not come by itself then, but it does when Windows is asked again.
+/// When a volume was mounted in a folder and lost its letter less than about half a second before,
+/// Windows often says so and has made only the outer folder. The one of the user does not come by
+/// itself then: Windows has to be asked again, a little later.
 fn complete(
     mut found: Found,
     mut ask: impl FnMut() -> bool,

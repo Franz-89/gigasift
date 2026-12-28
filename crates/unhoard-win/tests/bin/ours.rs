@@ -762,8 +762,8 @@ fn mounted_only_in_a_folder() {
     assert!(there(&real.join("a.txt")));
 }
 
-/// Of a volume mounted only in a folder Windows often makes only the outer folder, and says that it
-/// made the Bin.
+/// Right after a volume was mounted in a folder Windows often makes only the outer folder, and says
+/// that it made the Bin.
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn the_bin_is_made_every_time() {
@@ -822,113 +822,6 @@ fn the_bin_is_made_every_time() {
         disk.fact(format!(
             "ours: mounted only {mounted_only}, in 20 a second call {second}, a third {third}"
         ));
-    }
-}
-
-#[test]
-#[ignore = "only on the virtual disks of CI"]
-fn measure_the_half_made_bin() {
-    let disk = Disk::new();
-    shell(&["query".into()]);
-    let inner = disk.user_folder();
-    let inner = inner.strip_prefix(&disk.root).unwrap();
-    let volume = expected("UNHOARD_TEST_VOLUME");
-    let letter = disk.root.to_str().unwrap();
-    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
-    fn query(name: &str) -> i32 {
-        let mut info = SHQUERYRBINFO {
-            cbSize: size_of::<SHQUERYRBINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `info` is writable and knows its size.
-        let result = unsafe { SHQueryRecycleBinW(&HSTRING::from(name), &mut info) };
-        result.map_or_else(|error| error.code().0, |()| 0)
-    }
-    fn on_a_thread(name: &str) -> i32 {
-        let name = name.to_owned();
-        let asking = thread::spawn(move || {
-            // SAFETY: the thread is used for nothing else.
-            _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            query(&name)
-        });
-        asking.join().unwrap()
-    }
-    let modes = [
-        "same thread",
-        "threads",
-        "threads, 100 ms",
-        "threads, 100 ms, held",
-        "threads, 1 s",
-        "by mount, threads",
-        "processes",
-        "2 s after mounting, threads",
-        "same mount, threads",
-    ];
-    for (number, mode) in modes.into_iter().enumerate() {
-        let mut told = Vec::new();
-        let mut kept = None;
-        for round in 0..15 {
-            let same = mode.starts_with("same mount");
-            if kept.is_none() || !same {
-                drop(kept.take());
-                let mounted = directory(temporary.path().join(format!("m{number}-{round}")));
-                let mount = mounted.to_str().unwrap().to_owned();
-                let mounting = until_dropped("mountvol", [&mount, &volume], [&mount, "/D"]);
-                let hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
-                kept = Some((hidden, mounting, mounted));
-            }
-            let mounted = &kept.as_ref().unwrap().2;
-            if mode.starts_with("2 s") {
-                thread::sleep(Duration::from_secs(2));
-            }
-            let outer = mounted.join("$RECYCLE.BIN");
-            remove(&outer);
-            let mut held = Vec::new();
-            if mode.ends_with("held") {
-                held.push(hold(mounted, FILE_LIST_DIRECTORY | READ_CONTROL, NO_DELETE).unwrap());
-            }
-            let start = Instant::now();
-            let mut calls = 0;
-            let mut answers = Vec::new();
-            while calls < 25 {
-                calls += 1;
-                let told = match mode {
-                    "same thread" => query(&volume),
-                    "by mount, threads" => on_a_thread(&format!(r"{}\", mounted.display())),
-                    "processes" => {
-                        let told = answer(ASK, &volume, 60).unwrap();
-                        i32::from(told != "0")
-                    }
-                    _ => on_a_thread(&volume),
-                };
-                if told != 0 {
-                    answers.push(format!("{told:x}"));
-                }
-                if there(&mounted.join(inner)) {
-                    break;
-                }
-                if held.len() == 1 && there(&outer) {
-                    held.push(hold(&outer, FILE_LIST_DIRECTORY | READ_CONTROL, NO_DELETE).unwrap());
-                }
-                if mode.contains("100 ms") {
-                    thread::sleep(Duration::from_millis(100));
-                }
-                if mode.contains("1 s") {
-                    thread::sleep(Duration::from_secs(1));
-                }
-            }
-            let made = if there(&mounted.join(inner)) {
-                ""
-            } else {
-                " NOT"
-            };
-            told.push(format!(
-                "{calls}{made}/{}ms{}",
-                start.elapsed().as_millis(),
-                answers.join("+")
-            ));
-        }
-        disk.fact(format!("half: {mode}: {}", told.join(" ")));
     }
 }
 
