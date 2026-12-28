@@ -268,10 +268,10 @@ folder with something inside, with the Bin missing, half there and whole. It lea
 
    Both checks are needed. Asking again notices a volume that got its letter back. It does not
    always notice that a folder around the one where the volume is mounted was exchanged for another:
-   Windows goes on telling the old place for a while, and only opening it shows that something else
-   is there. Later it told the new place, or for a moment none. When differs between machines, so
-   such an item is either refused or moved with the new place in its card. On the volume of the item
-   itself no folder around it can be renamed once the item is held.
+   Windows may go on telling the old place for a while, and then only opening it shows that
+   something else is there. Later, or at once, it told the new place, or for a moment none. When
+   differs between machines, so such an item is either refused or moved with the new place in its
+   card. On the volume of the item itself no folder around it can be renamed once the item is held.
 
    The path that led to the item may stop working: reached through a `subst` letter, the item comes
    back to where it was also when the letter is gone (`other_ways_to_the_disk`). On a volume mounted
@@ -372,10 +372,10 @@ folder with something inside, with the Bin missing, half there and whole. It lea
 
     Once the card is gone: if the name of the content was taken, start again from 9 with another
     name, otherwise answer with the failure of the move. **If the card still cannot be removed**, as
-    when somebody has it mapped into memory, do not try again: the item is where it was, and the
-    answer is `RecycleError::Failed` with `Failure::Other`, which says that a card stays, where, and
-    whether it is blank. Beside a content it makes the next moves answer `NoBin::Unknown` (step 8)
-    until somebody removes it.
+    on exFAT, and on Windows Server 2022 also on NTFS, while somebody has it mapped into memory, do
+    not try again: the item is where it was, and the answer is `RecycleError::Failed` with
+    `Failure::Other`, which says that a card stays, where, and whether it is blank. Beside a content
+    it makes the next moves answer `NoBin::Unknown` (step 8) until somebody removes it.
 
     So a letter that comes to stand for another volume between the card and the move changes
     nothing: the item goes to the Bin of its own volume, or the card is taken back there, and what

@@ -2777,15 +2777,20 @@ fn the_place_is_asked_twice() {
     assert!(content.starts_with(disk.bin()) && restore(&content) && there(&real));
 
     // A folder around it is exchanged for another with the same names in it. For a while Windows
-    // goes on telling the old place, so that only opening it shows that it is another.
+    // may go on telling the old place, so that only opening it shows that it is another.
     let _hidden = until_dropped("mountvol", [letter, "/D"], [letter, &volume]);
     let elsewhere = place("exchanged");
+    let real = elsewhere.join("mounted").join(&below);
     let times = Cell::new(0);
     let exchange = || {
         if times.replace(times.get() + 1) == 0 {
             let grip = hold(&item, FILE_READ_ATTRIBUTES, ALL).unwrap();
             fs::rename(&outer, &elsewhere).unwrap();
-            assert_eq!(real_place(&grip).unwrap(), item);
+            // When it tells what differs between machines.
+            match real_place(&grip) {
+                Ok(told) => assert!([&item, &real].contains(&&told), "{told:?}"),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+            }
             fs::create_dir_all(item.parent().unwrap()).unwrap();
             file(&item, 20);
         }
@@ -2800,7 +2805,6 @@ fn the_place_is_asked_twice() {
         times.get(),
         moved.is_ok()
     ));
-    let real = elsewhere.join("mounted").join(&below);
     // When Windows tells the new place depends on the machine. Until then the item stays.
     if let Ok((info, content)) = moved {
         let entry = Entry::read(info, content.clone()).unwrap();
@@ -3030,15 +3034,19 @@ fn a_card_is_taken_back() {
             ..NOTHING
         };
         let refused = step_by_step(&item, name, &meanwhile);
-        let expected = if is_mapped { No::CardStays } else { No::Failed };
+        // Newer versions of Windows remove also what is mapped, but not from exFAT.
+        let stays = there(&info);
+        disk.fact(format!("card: mapped {is_mapped}, stays {stays}"));
+        assert!(!stays || is_mapped);
+        assert!(stays || !is_mapped || disk.file_system != "exFAT");
+        let expected = if stays { No::CardStays } else { No::Failed };
         assert_eq!(refused, Err(expected(ERROR_ALREADY_EXISTS)), "{name}");
-        assert_eq!(there(&info), is_mapped, "{name}");
         assert!(there(&item), "{name}");
         assert_eq!(fs::metadata(&content).unwrap().len(), 3, "{name}");
         assert_eq!(listed(), Some(Vec::new()), "{name}");
         assert_eq!(shell(&["query".into()]).query, [(0, 0, 0)], "{name}");
         drop(view.take());
-        if is_mapped {
+        if stays {
             assert!(fs::read(&info).unwrap().iter().all(|byte| *byte == 0));
             // It tells nothing any more, so nobody knows how much room is taken.
             let refused = step_by_step(&item, "UNH004", &NOTHING);
