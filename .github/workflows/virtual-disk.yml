@@ -1,9 +1,15 @@
-# Both ways of scanning on virtual disks. Run by hand at the end of each phase:
-# gh workflow run virtual-disk.yml --ref <branch>
+# Both ways of scanning, and the Recycle Bin, on virtual disks. Run by hand at the end of each
+# phase: gh workflow run virtual-disk.yml --ref <branch> [-f only=scan|bin]
 name: Virtual disks
 
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: What to test
+        type: choice
+        options: [all, scan, bin]
+        default: all
 
 concurrency:
   group: virtual-disk-${{ github.ref }}
@@ -15,6 +21,7 @@ permissions:
 
 jobs:
   test:
+    if: inputs.only != 'bin'
     name: ${{ matrix.name }}
     runs-on: windows-latest
     timeout-minutes: 30
@@ -62,3 +69,40 @@ jobs:
         run: >-
           ./.github/scripts/virtual-disk.ps1
           -FileSystem $env:FILE_SYSTEM -Cluster $env:CLUSTER -Tests $env:TESTS
+
+  # What docs/recycle-bin.md says about Windows, on every version GitHub offers.
+  bin:
+    if: inputs.only != 'scan'
+    name: Bin, ${{ matrix.file-system }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+        file-system: [NTFS, ReFS, exFAT]
+        include:
+          - tests: first_use,what_is_lost,what_changes_meanwhile,what_arrives,when_the_bin_is_full,where_the_settings_are,with_things_held,moved_by_handle,names_that_are_taken,all_the_steps_in_order,the_place_is_asked_twice,the_folders_of_the_bin_stay,a_letter_changes_hands,a_card_is_taken_back,an_entry_of_our_own,cards_of_other_kinds,a_bin_of_our_own,something_in_the_place_of_the_bin,without_rights,other_ways_to_the_disk,who_makes_room
+            size: 4096
+          - os: windows-2025
+            file-system: NTFS, large
+            tests: what_the_size_gives
+            size: 102400
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: bin
+
+      - name: Tests on a virtual disk
+        shell: pwsh
+        env:
+          FILE_SYSTEM: ${{ matrix.file-system }}
+          TESTS: ${{ matrix.tests }}
+          SIZE: ${{ matrix.size }}
+        run: >-
+          ./.github/scripts/virtual-disk.ps1 -Binary bin
+          -FileSystem ($env:FILE_SYSTEM -split ',')[0]
+          -Cluster ($env:FILE_SYSTEM -eq 'exFAT' ? 32768 : 4096)
+          -Tests $env:TESTS -SizeMB $env:SIZE
