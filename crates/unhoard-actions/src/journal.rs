@@ -51,6 +51,9 @@ const RETRY: u64 = 4096;
 /// the Bin can be found there. Dropping the journal forces what is left, but
 /// cannot report an error in doing so.
 ///
+/// The caller answers for the place, a folder where only the user and the
+/// program write: the log is never checked to be one.
+///
 /// The log is the file `path` leads to when it is opened, links followed. If
 /// it is deleted or replaced meanwhile, which shows when it is gone or its
 /// length changed, the next line goes to the file then at that place, created
@@ -243,7 +246,12 @@ impl Journal {
         let kept = newest(&self.path, start, in_progress, self.limit / 2)?;
 
         let new = beside(&self.path, ".new")?;
-        let file = File::create(&new)?;
+        // Made anew: what has the name may be another file under one more name.
+        match fs::remove_file(&new) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let file = OpenOptions::new().write(true).create_new(true).open(&new)?;
         // Before anything is in it: the log may be private.
         file.set_permissions(self.file()?.metadata()?.permissions())?;
         let mut out = BufWriter::new(file);
