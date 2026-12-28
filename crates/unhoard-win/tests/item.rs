@@ -28,9 +28,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 mod junction;
 #[path = "support/scanned.rs"]
 mod scanned;
+#[path = "support/setup.rs"]
+mod setup;
 
 use junction::turn_into_junction;
 use scanned::scanned_state;
+use setup::{Closed, mklink, verbatim};
 
 /// A path below the root, one name per component.
 type Key = Vec<Vec<u8>>;
@@ -139,41 +142,6 @@ fn compared(platform: &WinPlatform, scanned: &State, state: &State) -> impl Part
 
 fn write(path: &Path, size: usize) {
     fs::write(path, vec![b'a'; size]).unwrap();
-}
-
-fn verbatim(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap()
-}
-
-fn mklink(kind: &str, link: &Path, target: &Path) {
-    let output = Command::new("cmd")
-        .args(["/c", "mklink", kind])
-        .arg(link)
-        .arg(target)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "mklink {kind} failed");
-}
-
-/// Takes the right to list a folder, or what a link leads to, away from everyone, until dropped.
-struct Closed(PathBuf);
-
-impl Closed {
-    fn new(path: PathBuf) -> Self {
-        Self::icacls(&path, &["/deny", "*S-1-1-0:(RD)", "/L"]);
-        Self(path)
-    }
-
-    fn icacls(path: &Path, args: &[&str]) {
-        let output = Command::new("icacls").arg(path).args(args).output();
-        assert!(output.unwrap().status.success(), "icacls {args:?}");
-    }
-}
-
-impl Drop for Closed {
-    fn drop(&mut self) {
-        Self::icacls(&self.0, &["/remove:d", "*S-1-1-0", "/L"]);
-    }
 }
 
 /// Written past the capture of the test runner, which would hide it.

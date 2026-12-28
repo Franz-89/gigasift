@@ -25,27 +25,27 @@ jobs:
           - name: NTFS, 4 KB clusters
             file-system: NTFS
             cluster: 4096
-            tests: index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change
+            tests: index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system
           - name: NTFS, 64 KB clusters
             file-system: NTFS
             cluster: 65536
-            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item
+            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,deletes_for_good_on_every_file_system
           - name: NTFS, 512 byte clusters
             file-system: NTFS
             cluster: 512
-            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item
+            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,deletes_for_good_on_every_file_system
           - name: exFAT
             file-system: exFAT
             cluster: 32768
-            tests: exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change
+            tests: exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system
           - name: FAT32
             file-system: FAT32
             cluster: 4096
-            tests: no_zip_without_a_time_of_last_change
+            tests: no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system
           - name: ReFS
             file-system: ReFS
             cluster: 4096
-            tests: exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change
+            tests: exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system
     steps:
       - uses: actions/checkout@v7
 
