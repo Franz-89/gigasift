@@ -335,9 +335,10 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    was asked with the letter. So it runs in a thread of its own and has 60 s. Then the answer is
    `NoBin::Unknown`, the thread is left to itself, as nothing can end it, and that volume is not
    asked again by the platform that asked. Whoever scans it anew has another platform, which asks
-   once more: at worst 60 s for each scan, which is accepted. Only one asks at a time in the whole
-   process, by the lock of step 8, and whoever waited looks at the folders afresh
-   (`ours::made::who_waited_for_the_bin_looks_afresh`).
+   once more: at worst 60 s for each scan, which is accepted. By the lock of step 8 only one at a
+   time in the whole process waits for an answer, and whoever waited for that one looks at the
+   folders afresh (`ours::made::who_waited_for_the_bin_looks_afresh`). The lock does not hold back a
+   thread that Windows never answered: it may still be in its call while another scan asks.
 
    Asked as here, with the name of the volume and with the error windows of the thread turned off
    (`SetThreadErrorMode`), it returned at once also when a file came there right before the call
@@ -439,9 +440,9 @@ folder with something inside, with the Bin missing, half there and whole. It lea
     NTFS, ReFS and exFAT. Nothing inside a folder may be open, not even by us, or it does not move
     (`with_things_held`).
 
-    **If the move answers that the name is taken, nothing was moved**: take the card back, whatever
-    the item says of its place, and start again from 9 with another name. Left there, it would tell
-    of the content of somebody else.
+    **If the move answers that the name is taken, nothing was moved**: take the card back at once,
+    without asking the item where it is, which could take long, and start again from 9 with another
+    name. Left there, it would tell of the content of somebody else.
 
     **With any other error, ask the item where it is before anything else.** A driver
     on the way can report an error for what the disk has done, and without its card the item would

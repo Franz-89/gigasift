@@ -79,25 +79,52 @@ fn mounted_only_in_a_folder() {
     fs::rename(&outer, &strange).unwrap();
     let below = strange.join("mounted").join(name);
     let item_there = below.join("a.txt");
-    let told = windows_tells(&item_there, Duration::from_secs(30));
+    let took = windows_tells(&item_there, Duration::from_secs(30));
     let all = || {
         [Path::new(name), Path::new("$RECYCLE.BIN")].map(|at| tree_of(&Path::new(&volume).join(at)))
     };
-    let before = all();
-    let moved = Ours::new(&disk, &below).put(&item_there).map(drop);
-    let same = all() == before;
+    let ours = Ours::new(&disk, &below);
+    let mut tries = 0;
+    // What Windows tells can change at any time: a refusal says something only between two looks
+    // that are the same.
+    let (told, moved, same) = loop {
+        tries += 1;
+        let look = || fs::canonicalize(&item_there).ok();
+        let (first, before) = (look(), all());
+        let moved = ours.put(&item_there).map(drop);
+        let (same, told) = (all() == before, [first, look()]);
+        if moved.is_ok() || told[0] == told[1] || !same || tries == 20 {
+            break (told, moved, same);
+        }
+    };
+    let cards = entries_in(&Path::new(&volume).join(user));
+    let cards = cards.iter().filter(|entry| there(&entry.content));
+    let cards: Vec<_> = cards.map(|entry| fs::read(&entry.card).unwrap()).collect();
     disk.fact(format!(
-        "ours: the new name of a folder around it, told after ms, or the old one: {told:?}, {moved:?}"
+        "ours: the new name of a folder around it, told after ms, or the old one: {took:?}, \
+         {moved:?} at try {tries}, told {told:?}"
     ));
     fs::rename(&strange, &outer).unwrap();
     drop(hidden);
-    // With the old path, which may last, the item could not come back: it stays.
-    if told.is_err() && moved.is_err() {
-        assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
-        assert!(same, "something changed");
-    } else {
-        assert_eq!(moved, Ok(()));
+    if moved.is_ok() {
+        // The path by which the test knows it, whatever Windows told a moment before.
+        let units = item_there.as_os_str().encode_wide().chain([0]);
+        let path: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+        let [card] = &cards[..] else {
+            panic!("{} cards", cards.len());
+        };
+        assert!(
+            card[28..] == path,
+            "{}",
+            String::from_utf8_lossy(&card[28..]).replace('\0', "")
+        );
         file(&item, 20);
+    } else {
+        // With the old path, which may last, the item could not come back: it stays.
+        assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
+        let old = Some(long(&item));
+        assert_eq!(told, [old.clone(), old]);
+        assert!(same && cards.is_empty(), "something changed");
     }
 
     // Nowhere: no path leads to the item, and it could not come back.
