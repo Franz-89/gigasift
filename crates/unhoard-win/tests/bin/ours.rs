@@ -820,7 +820,7 @@ fn the_bin_is_made_every_time() {
         }
         let [second, third] = calls.replace([0, 0]);
         disk.fact(format!(
-            "ours: mounted only {mounted_only}, asked again {times} times in 20"
+            "ours: mounted only {mounted_only}, in 20 a second call {second}, a third {third}"
         ));
     }
 }
