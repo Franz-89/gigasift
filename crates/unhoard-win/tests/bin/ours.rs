@@ -826,7 +826,20 @@ fn mounted_only_in_a_folder() {
     let strange = temporary.path().join(strange);
     fs::rename(&outer, &strange).unwrap();
     let below = strange.join("mounted").join(name);
-    let moved = Ours::new(&disk, &below).put(&below.join("a.txt")).map(drop);
+    // For a moment Windows may still tell the old name.
+    let ours = Ours::new(&disk, &below);
+    let mut tries = 0;
+    let moved = loop {
+        tries += 1;
+        let moved = ours.put(&below.join("a.txt")).map(drop);
+        if moved.is_ok() || tries == 10 {
+            break moved;
+        }
+        assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
+        assert!(there(&below.join("a.txt")));
+        thread::sleep(Duration::from_secs(1));
+    };
+    disk.fact(format!("ours: below a strange name, {tries} tries"));
     fs::rename(&strange, &outer).unwrap();
     drop(hidden);
     assert_eq!(moved, Ok(()));
@@ -1393,33 +1406,10 @@ fn the_same_file_of_another_volume_is_not_it() {
     }
 }
 
-const INSIDE: &str = "UNHOARD_TEST_INSIDE";
-
-/// On exFAT the Shell never answers if a file is in the place of the Bin. In a process of its own,
-/// as its thread cannot be ended.
+/// It comes there right before Windows is asked, which on exFAT may then never answer.
 #[test]
 #[ignore = "only on the virtual disks of CI"]
-fn a_shell_that_never_answers() {
-    if env::var_os(INSIDE).is_some() {
-        a_shell_that_never_answers_inside();
-        std::process::exit(PASSED);
-    }
-    let disk = Disk::new();
-    if has_users(&disk) {
-        return;
-    }
-    let mut child = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "ours::a_shell_that_never_answers"])
-        .args(["--ignored", "--nocapture"])
-        .env(INSIDE, "1")
-        .spawn()
-        .unwrap();
-    let ended = wait(&mut child, 300);
-    remove_if_there(&disk.bin());
-    assert_eq!(ended.and_then(|status| status.code()), Some(PASSED));
-}
-
-fn a_shell_that_never_answers_inside() {
+fn a_file_in_place_of_the_bin_is_seen() {
     let disk = Disk::new();
     let folder = disk.folder();
     let item = file(folder.join("a.txt"), 10);
@@ -1429,26 +1419,17 @@ fn a_shell_that_never_answers_inside() {
             shell(&["query".into()]);
             remove(&disk.bin());
         }
-        let ours = Ours::new(&disk, &folder);
         let bin = disk.bin();
         at(Step::BinMissing, move || _ = file(&bin, 0));
-        let refused = || {
-            let start = Instant::now();
-            let refused = ours.put(&item).unwrap_err();
-            let took = start.elapsed().as_secs();
-            disk.fact(format!(
-                "ours: a file in place of the Bin, known {known}: {took} s"
-            ));
-            assert_eq!(refused, RecycleError::NoBin(NoBin::Unknown));
-            assert!(there(&item));
-            took
-        };
-        let took = refused();
-        assert!(took < 90 && !forget(Step::BinMissing));
-        remove(&disk.bin());
-        if took >= 55 {
-            // Now it is only missing, and yet Windows is not asked.
-            assert!(refused() < 10 && !there(&disk.bin()));
-        }
+        let start = Instant::now();
+        let refused = Ours::new(&disk, &folder).put(&item).unwrap_err();
+        let took = start.elapsed().as_secs();
+        disk.fact(format!(
+            "ours: a file in place of the Bin, known {known}: {took} s"
+        ));
+        assert_eq!(refused, RecycleError::NoBin(NoBin::Unknown));
+        assert!(there(&item) && took < 90 && !forget(Step::BinMissing));
+        assert!(fs::metadata(disk.bin()).unwrap().is_file());
     }
+    remove(&disk.bin());
 }

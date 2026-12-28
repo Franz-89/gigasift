@@ -412,8 +412,8 @@ fn complete(
     }
 }
 
-/// Asks the Shell, which may never answer: on exFAT it does not if a file is in the place of the
-/// Bin.
+/// Asks the Shell, which may never answer: on exFAT it was seen waiting when a file was in the place
+/// of the Bin.
 #[derive(Default)]
 pub(super) struct Shell {
     /// It left a question without an answer, and is not asked again.
