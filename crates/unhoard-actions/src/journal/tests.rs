@@ -990,3 +990,78 @@ fn a_second_ending_does_not_take_the_place_of_the_first_in_a_shortening() {
         "{text}"
     );
 }
+
+/// Makes `link` lead to the folder `target`: a junction on Windows, which needs
+/// no right to be made, and a symbolic link elsewhere.
+fn link_folder(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+fn unlink_folder(link: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(link).unwrap();
+}
+
+#[test]
+fn a_log_opened_at_the_exact_path_given_keeps_to_it_through_a_link() {
+    let folder = tempfile::tempdir().unwrap();
+    let [first, second, link] = ["first", "second", "link"].map(|name| folder.path().join(name));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    link_folder(&link, &first);
+    let log = link.join("log");
+    let resolved = open(&log);
+    assert_eq!(resolved.path, fs::canonicalize(first.join("log")).unwrap());
+    drop(resolved);
+
+    let size = entry_bytes();
+    let mut journal = Journal::open_exact(&log, size * 4).unwrap();
+    assert_eq!(journal.path, log);
+    entry(&mut journal, "before");
+    // The link now leads elsewhere, and so does the path.
+    unlink_folder(&link);
+    link_folder(&link, &second);
+    for number in 0..20 {
+        entry(&mut journal, &number.to_string());
+    }
+
+    check(&first.join("log"), &["before"], 0);
+    let there = names(&read_journal(&second.join("log")).unwrap());
+    assert_eq!(there.last().unwrap(), "19");
+    // Shortened there, and nothing left of how it was done.
+    assert!(there.len() < 20, "{there:?}");
+    assert!(!second.join("log.new").exists() && !first.join("log.new").exists());
+}
+
+#[test]
+fn a_log_opened_at_the_exact_path_given_is_locked_beside_it() {
+    let (_folder, log) = folder();
+    let _journal = Journal::open_exact(&log, u64::MAX).unwrap();
+
+    let error = Journal::open_exact(&log, u64::MAX).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(log.with_file_name("log.lock").exists());
+}
+
+#[test]
+fn a_relative_path_is_not_taken_as_an_exact_one() {
+    let name = Path::new("a-log-that-must-not-be-made");
+
+    let error = Journal::open_exact(name, u64::MAX).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!name.exists());
+}
