@@ -24,6 +24,7 @@ if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
 $work = Join-Path $env:RUNNER_TEMP "unhoard-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $work | Out-Null
 $image = Join-Path $work 'disk.vhd'
+$dataImage = Join-Path $work 'data.vhd'
 # exFAT tells its volumes apart by nothing but their name: a second one of the same size, on which
 # the same numbers stand for other files.
 $twin = $FileSystem -eq 'exFAT' -and $Binary -eq 'bin'
@@ -90,8 +91,38 @@ try {
         if ($name.Count -ne 1) { throw 'no single name for the second volume' }
         $env:UNHOARD_TEST_TWIN = $name[0]
     }
+    # Where the tests of `operate` have their log: on the disk under test, or on one of NTFS
+    # beside exFAT, which keeps no owner of a file and so takes no log.
+    $profileData = $env:LOCALAPPDATA
+    if ($Binary -eq 'bin') {
+        $dataLetter = $letter
+        if ($FileSystem -eq 'exFAT') {
+            $dataLetter = 'TUVWXYZ'.ToCharArray() |
+                Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
+            if (-not $dataLetter) { throw 'no free drive letter' }
+            $code = Invoke-DiskPart @(
+                "create vdisk file=`"$dataImage`" maximum=256 type=expandable",
+                "select vdisk file=`"$dataImage`"",
+                'attach vdisk',
+                'create partition primary',
+                'format fs=ntfs label=UNHOARDDATA quick',
+                "assign letter=$dataLetter"
+            )
+            if ($code -ne 0) { throw "diskpart could not make the disk of the log ($code)" }
+            $data = Get-DiskImage -ImagePath $dataImage | Get-Disk
+            $partition = Get-Partition -DriveLetter $dataLetter
+            if ($null -eq $data.Number -or $partition.DiskNumber -ne $data.Number) {
+                throw "${dataLetter}: is not on the disk of the log"
+            }
+        }
+        $env:UNHOARD_TEST_DATA = "${dataLetter}:\unhoard-data"
+        $names = (Get-Partition -DriveLetter $dataLetter).AccessPaths
+        $env:UNHOARD_TEST_DATA_VOLUME = $names | Where-Object { $_ -like '\\?\Volume{*' }
+        New-Item -ItemType Directory -Path $env:UNHOARD_TEST_DATA | Out-Null
+    }
     # One run for each name, so that a test that is not there cannot pass unnoticed.
     $failed = foreach ($name in $Tests -split ',') {
+        $env:LOCALAPPDATA = $name -like 'operate::*' ? $env:UNHOARD_TEST_DATA : $profileData
         cargo test -p unhoard-win --test $Binary -- --ignored --exact --nocapture $name |
             Tee-Object -Variable output | Out-Host
         if ($LASTEXITCODE -ne 0 -or
@@ -103,14 +134,20 @@ try {
     }
     if ($failed) { throw "failed or did not run: $failed" }
 } finally {
-    if (Test-Path -LiteralPath $image) {
-        if ((Get-DiskImage -ImagePath $image).Attached) {
-            $code = Invoke-DiskPart @("select vdisk file=`"$image`"", 'detach vdisk')
-            if ($code -ne 0 -or (Get-DiskImage -ImagePath $image).Attached) {
-                throw "the virtual disk is still attached ($code)"
+    # Each is detached even if another cannot be, or cannot even be asked about.
+    $attached = foreach ($file in $dataImage, $image) {
+        try {
+            if ((Test-Path -LiteralPath $file) -and (Get-DiskImage -ImagePath $file).Attached) {
+                $code = Invoke-DiskPart @("select vdisk file=`"$file`"", 'detach vdisk')
+                if ($code -ne 0 -or (Get-DiskImage -ImagePath $file).Attached) {
+                    "$file ($code)"
+                }
             }
+        } catch {
+            "$file ($_)"
         }
     }
+    if ($attached) { throw "still attached: $attached" }
     Remove-Item -LiteralPath $work -Recurse -Force
 }
 # A native command that failed on the way, and was dealt with, must not fail the step.

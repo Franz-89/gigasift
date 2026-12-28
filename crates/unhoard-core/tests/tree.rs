@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use unhoard_core::change::Change;
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
@@ -642,4 +643,16 @@ fn a_record_with_several_links_keeps_its_first() {
         .collect();
 
     assert_eq!(sizes, [(&b"zzz"[..], 4096), (&b"aaa"[..], 0)]);
+}
+
+#[test]
+fn every_tree_built_has_a_number_of_its_own_which_an_update_keeps() {
+    let mut first = TreeBuilder::new(1, b"root").finish();
+    let second = TreeBuilder::new(1, b"root").finish();
+    let number = first.number();
+    assert_ne!(number, second.number());
+
+    first.apply(&[Change::Remove { file_id: 9 }]);
+
+    assert_eq!(first.number(), number);
 }

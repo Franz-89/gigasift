@@ -1,4 +1,10 @@
 //! Acting on what was scanned: apart from the scan, which only ever reads.
+//!
+//! A program acts only through [`operate`] and [`free`], and through what will delete for good
+//! what the Bin does not take: they keep the journal, read the protected places anew and check
+//! the copies and archives that stand for what goes. [`WinPlatform`], its functions and its
+//! `Platform` implementation are public for the contract of `unhoard-actions` and for its tests,
+//! and do none of that: calling them acts on the disk as calling Windows would.
 
 use std::ffi::OsString;
 use std::io;
@@ -19,17 +25,15 @@ mod delete;
 mod dupes;
 mod hooks;
 mod item;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing public runs it until the Bin is there")
-)]
 mod operate;
 pub mod places;
 
 pub use archive::ArchivePlatform;
 pub use bin::Receipt;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
-pub use operate::{Altered, Operated, Released, Unkept, Withheld, journal_path, left_without_copy};
+pub use operate::{
+    Altered, Operated, Released, Unkept, Withheld, free, journal_path, left_without_copy, operate,
+};
 
 use bin::{Cards, Shell};
 #[cfg(feature = "test-hooks")]
@@ -43,6 +47,8 @@ use item::Mark;
 
 /// The disk that one tree was scanned from, as the actions on that tree see it.
 pub struct WinPlatform {
+    /// [`Tree::number`] of what was scanned.
+    tree_number: u64,
     /// The full path of what was scanned, with no length limit.
     root: OsString,
     /// The name the tree has for it.
@@ -61,6 +67,9 @@ pub struct WinPlatform {
 
 impl WinPlatform {
     /// `root` is what was scanned. Fails if it is no longer the volume or folder of the scan.
+    /// [`operate`] acts only through the platform made for the tree of the plan, which
+    /// [`Tree::apply`] keeps the same: another scan needs another platform. [`free`] takes any
+    /// of the same volume and folder.
     ///
     /// `method` is that of the [`ScanOutcome`](unhoard_core::scan::ScanOutcome), not the one
     /// that was asked for.
@@ -98,6 +107,7 @@ impl WinPlatform {
             )));
         }
         Ok(Self {
+            tree_number: tree.number(),
             root: opened,
             root_name,
             mark,

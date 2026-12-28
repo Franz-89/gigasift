@@ -264,7 +264,7 @@ impl Same {
 }
 
 /// What tells a root from another one at the same path.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Mark {
     volume: u64,
     folder: Same,

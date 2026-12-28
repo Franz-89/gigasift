@@ -125,14 +125,27 @@ impl Store {
     }
 }
 
+/// Where [`hold_private`] would find `folder`, told without making anything and without
+/// asking anything of a server. Fails for what it would refuse as a link or as no folder.
+pub(crate) fn find_private(folder: &Path) -> io::Result<PathBuf> {
+    private::find_folder(folder)
+}
+
+/// Whether an open file belongs to the user, or to whoever may stand for them.
+pub(crate) fn owned_by_user(file: &File) -> io::Result<bool> {
+    private::is_of_user(file, &private::current_user()?)
+}
+
 /// Makes `folder` if it is missing, closed to other users as that of the saved scans is, and
 /// keeps it and the folders above it in their place until what is returned is dropped. The folder
 /// above it is taken to be the program's too, as `Unhoard` is above `scans`. Also says where
-/// the folder held really is: what is in it must be reached there, not by the path given.
+/// the folder held really is: what is in it must be reached there, not by the path given. It is
+/// told with the volume's own name, which no other can take, and not with its letter. Fails if
+/// Windows gives no such name.
 pub(crate) fn hold_private(folder: &Path) -> io::Result<(impl Sized + use<>, PathBuf)> {
     let held = private::open_folder(folder, &private::current_user()?, true)?;
-    let real = held.real_path()?;
-    Ok((held, real))
+    let by_volume = held.volume_path()?;
+    Ok((held, by_volume))
 }
 
 type Loaded = Result<(Tree, SnapshotMeta), FullScanReason>;
