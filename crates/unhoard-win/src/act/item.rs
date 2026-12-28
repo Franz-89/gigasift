@@ -4,7 +4,7 @@
 //! the folder opened before it. Every folder on the way stays open, so none can be renamed or
 //! exchanged, and what is asked about an item is asked of its handle.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -25,14 +25,14 @@ use windows_sys::Win32::Foundation::{
     ERROR_SHARING_VIOLATION, FILETIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO,
-    FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
-    VOLUME_NAME_NONE,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
+    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_READ_FILE_USN_DATA};
@@ -71,6 +71,9 @@ pub struct Held {
     /// Whether the folder of the item told, when this was opened, that its content is elsewhere.
     /// Some of that shows only there.
     pub(super) away: bool,
+    /// Whether the item, or anything that [`WinPlatform::contents`] found in it, is one that the
+    /// Bin does not take for being elsewhere: see [`is_elsewhere`].
+    pub(super) elsewhere: Cell<bool>,
     /// Where the item was opened.
     pub(super) place: Vec<u16>,
     /// What the caller was last told of the item, and so what it agreed to act on, and when it
@@ -255,6 +258,13 @@ impl Same {
     }
 }
 
+impl Same {
+    /// Whether it is told by an id, and not only by what another file could have too.
+    pub(super) fn has_id(&self) -> bool {
+        self.identity.is_some()
+    }
+}
+
 /// What tells a root from another one at the same path.
 #[derive(PartialEq, Eq, Debug)]
 pub(super) struct Mark {
@@ -345,6 +355,17 @@ pub(super) struct Told {
     /// Counted in the same way.
     created: i64,
     pub(super) cloud: bool,
+    /// See [`is_elsewhere`].
+    pub(super) elsewhere: bool,
+}
+
+/// What an entry of an open folder is, and the id by which to know it again.
+#[derive(Debug)]
+pub(super) struct Listed {
+    pub(super) state: State,
+    pub(super) id: Option<[u8; 16]>,
+    /// See [`is_elsewhere`], as the folder says or the entry itself.
+    pub(super) elsewhere: bool,
 }
 
 pub(super) fn ask(file: &File) -> io::Result<Told> {
@@ -367,6 +388,7 @@ pub(super) fn ask(file: &File) -> io::Result<Told> {
         written: basic.LastWriteTime,
         created: basic.CreationTime,
         cloud: is_away(attributes),
+        elsewhere: is_elsewhere(attributes),
     })
 }
 
@@ -473,6 +495,12 @@ fn content(attributes: u32, size: u64) -> u64 {
 /// the cloud does not say: it stays once the file has been downloaded.
 pub(super) fn is_away(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// What the Bin does not take for being elsewhere: it counts the attribute that archives of old used
+/// too, which anybody can set.
+pub(super) fn is_elsewhere(attributes: u32) -> bool {
+    is_away(attributes) || attributes & FILE_ATTRIBUTE_OFFLINE != 0
 }
 
 /// The same file, folder or link through a handle of its own, wherever it is by now. On a server
@@ -690,6 +718,7 @@ impl WinPlatform {
         Ok(Held {
             item,
             away: told.cloud,
+            elsewhere: Cell::new(told.elsewhere),
             place,
             seen: RefCell::new(None),
             record: None,
@@ -717,6 +746,7 @@ impl WinPlatform {
         }
         // A handle does not tell all of it.
         told.cloud |= is_away(listed.attributes);
+        told.elsewhere |= is_elsewhere(listed.attributes);
         Ok((file, told))
     }
 
@@ -867,7 +897,11 @@ impl WinPlatform {
         let _quiet = QuietErrors::new();
         let folder = self.listable(held)?;
         let mut take = |folder: &File, number, entry: &walk::Entry| {
-            let (state, id) = self.entry_state(folder, entry)?;
+            let found = self.entry_state(folder, entry)?;
+            let Listed { state, id, .. } = found;
+            if found.elsewhere {
+                held.elsewhere.set(true);
+            }
             let flow = visit(&Entry {
                 folder: number,
                 name: entry.name.as_encoded_bytes(),
@@ -984,12 +1018,12 @@ impl WinPlatform {
         Ok(folder)
     }
 
-    /// The state of an entry of an open folder, and the id by which to know it again.
+    /// Asks an entry of an open folder what it is, or, if its content is away, only its folder.
     pub(super) fn entry_state(
         &self,
         folder: &File,
         entry: &walk::Entry,
-    ) -> Result<(State, Option<[u8; 16]>), Failure> {
+    ) -> Result<Listed, Failure> {
         hooks::reached(Step::EntryListed);
         let kind = kind_of(entry.attributes, entry.tag);
         if is_away(entry.attributes) {
@@ -1003,7 +1037,11 @@ impl WinPlatform {
                 modified: self.unix_time(entry.written),
                 cloud: true,
             };
-            return Ok((state, entry.file_id));
+            return Ok(Listed {
+                state,
+                id: entry.file_id,
+                elsewhere: true,
+            });
         }
         let file = open_at(
             folder,
@@ -1017,8 +1055,11 @@ impl WinPlatform {
         if !self.is_listed(&told, kind, entry.file_id) {
             return Err(changed());
         }
-        let id = told.identity.map(|identity| identity.id);
-        Ok((self.state_of(&told), id))
+        Ok(Listed {
+            state: self.state_of(&told),
+            id: told.identity.map(|identity| identity.id),
+            elsewhere: told.elsewhere || is_elsewhere(entry.attributes),
+        })
     }
 
     pub(super) fn state_of(&self, told: &Told) -> State {
@@ -1315,7 +1356,7 @@ mod tests {
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
             FILE_ATTRIBUTE_RECALL_ON_OPEN,
         ] {
-            let (state, _) = disk.entry_state(&root, &entry(attributes)).unwrap();
+            let state = disk.entry_state(&root, &entry(attributes)).unwrap().state;
             let expected = State {
                 file_id: 77,
                 kind: Kind::File,
@@ -1381,6 +1422,7 @@ mod tests {
             written,
             created: 0,
             cloud: false,
+            elsewhere: false,
         };
         let day_one = 116_444_736_000_000_000;
         for method in [Method::Walk, Method::FileIndex] {
@@ -1612,8 +1654,9 @@ mod tests {
                     written,
                     created: 0,
                     cloud: true,
+                    elsewhere: false,
                 };
-                let (listed, _) = disk.entry_state(&root, &entry).unwrap();
+                let listed = disk.entry_state(&root, &entry).unwrap().state;
                 assert_eq!(listed.modified, disk.state_of(&told).modified, "{written}");
             }
         }

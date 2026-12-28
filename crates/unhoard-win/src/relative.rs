@@ -167,6 +167,9 @@ pub(crate) fn rename_into(file: &File, to: &File, name: &OsStr) -> io::Result<()
     let bytes = mem::size_of_val(&name[..]);
     // Never less than the structure, whose name has one character. Aligned for it.
     let size = (NAME + bytes).max(mem::size_of::<FILE_RENAME_INFORMATION>());
+    let too_long = |_| io::Error::from(io::ErrorKind::InvalidInput);
+    let length = u32::try_from(bytes).map_err(too_long)?;
+    let whole = u32::try_from(size).map_err(too_long)?;
     let mut buffer = vec![0u64; size.div_ceil(8)];
     let information: *mut FILE_RENAME_INFORMATION = buffer.as_mut_ptr().cast();
     let mut status = IO_STATUS_BLOCK::default();
@@ -174,14 +177,14 @@ pub(crate) fn rename_into(file: &File, to: &File, name: &OsStr) -> io::Result<()
     // a valid one, which replaces nothing. Both handles are open, and outlive the call.
     let result = unsafe {
         (*information).RootDirectory = to.as_raw_handle();
-        (*information).FileNameLength = bytes as u32;
+        (*information).FileNameLength = length;
         let start = (&raw mut (*information).FileName).cast();
         ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
         NtSetInformationFile(
             file.as_raw_handle(),
             &mut status,
             information.cast_const().cast(),
-            size as u32,
+            whole,
             FileRenameInformation,
         )
     };

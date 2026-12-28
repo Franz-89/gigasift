@@ -820,6 +820,18 @@ fn mounted_only_in_a_folder() {
     let entry = entry_of(disk.entries(), &real.join("a.txt"));
     assert!(restore(&entry.content) && there(&real.join("a.txt")));
 
+    // Below a folder whose name is no text, as NTFS allows.
+    let hidden = hide();
+    let strange = OsString::from_wide(&[0xd800, u16::from(b'o')]);
+    let strange = temporary.path().join(strange);
+    fs::rename(&outer, &strange).unwrap();
+    let below = strange.join("mounted").join(name);
+    let moved = Ours::new(&disk, &below).put(&below.join("a.txt")).map(drop);
+    fs::rename(&strange, &outer).unwrap();
+    drop(hidden);
+    assert_eq!(moved, Ok(()));
+    file(&item, 20);
+
     // Nowhere: no path leads to the item, and it could not come back.
     drop(mounting);
     let hidden = hide();
@@ -1260,34 +1272,40 @@ fn a_standard_user_inside() {
 #[ignore = "only on the virtual disks of CI"]
 fn two_at_once_do_not_share_the_same_room() {
     let disk = Disk::new();
-    let folder = disk.folder();
-    let first = file(folder.join("first.bin"), 100 * MB);
-    let second = file(folder.join("second.bin"), 100 * MB);
-    set_volume("MaxCapacity", ROOM);
-    shell(&["query".into()]);
-    let ours = Ours::new(&disk, &folder);
     let lasting = has_users(&disk);
-    let other = Rc::new(RefCell::new(None));
-    let kept = other.clone();
-    let item = second.clone();
-    at(Step::ItemCounted, move || {
-        let (done, wait) = mpsc::channel();
-        let thread = thread::spawn(move || {
-            // One of its own, as another window would have.
-            let result = Ours::of(&folder, lasting).put(&item).map(drop);
-            _ = done.send(());
-            result
+    // The second time there is room, but the Bin is turned off while the other one waits.
+    for (size, off, expected) in [(100, false, NoBin::Full), (10, true, NoBin::Disabled)] {
+        disk.reset();
+        set_volume("MaxCapacity", ROOM);
+        shell(&["query".into()]);
+        let folder = disk.folder();
+        let first = file(folder.join("first.bin"), size * MB);
+        let second = file(folder.join("second.bin"), size * MB);
+        let ours = Ours::new(&disk, &folder);
+        let other = Rc::new(RefCell::new(None));
+        let (kept, item) = (other.clone(), second.clone());
+        at(Step::ItemCounted, move || {
+            let (done, wait) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                // One of its own, as another window would have.
+                let result = Ours::of(&folder, lasting).put(&item).map(drop);
+                _ = done.send(());
+                result
+            });
+            let ended = wait.recv_timeout(Duration::from_secs(10));
+            if off {
+                turn_off("off");
+            }
+            *kept.borrow_mut() = Some((thread, ended));
         });
-        let ended = wait.recv_timeout(Duration::from_secs(10));
-        *kept.borrow_mut() = Some((thread, ended));
-    });
-    ours.put(&first).unwrap();
-    let (thread, ended) = other.borrow_mut().take().unwrap();
-    let result = thread.join().unwrap();
-    assert_eq!(ended, Err(RecvTimeoutError::Timeout), "it did not wait");
-    assert_eq!(result, Err(RecycleError::NoBin(NoBin::Full)));
-    assert!(!there(&first) && there(&second));
-    assert_eq!(listed().unwrap().len(), 1);
+        ours.put(&first).unwrap();
+        let (thread, ended) = other.borrow_mut().take().unwrap();
+        let result = thread.join().unwrap();
+        assert_eq!(ended, Err(RecvTimeoutError::Timeout), "it did not wait");
+        assert_eq!(result, Err(RecycleError::NoBin(expected)));
+        assert!(!there(&first) && there(&second));
+        assert_eq!(disk.entries().len(), 1);
+    }
 }
 
 /// On exFAT nothing in a file tells its volume. To be run first: on two volumes of the same size
@@ -1350,13 +1368,15 @@ fn the_same_file_of_another_volume_is_not_it() {
     assert!(!forget(Step::PathTold));
     let [outer, standing_in, exchanged] = &names;
     let real = exchanged.join("mounted");
-    disk.fact(format!("ours: exchanged for its twin, {result:?}"));
     let told: Vec<_> = there(&real.join("$RECYCLE.BIN"))
         .then(|| entries_in(&real.join("$RECYCLE.BIN")))
         .into_iter()
         .flatten()
         .map(|entry| entry.original)
         .collect();
+    disk.fact(format!(
+        "ours: exchanged for its twin, {result:?}, card {told:?}"
+    ));
     let twin_stays = there(&item);
     let stays = there(&real.join(&below));
     fs::rename(outer, standing_in).unwrap();
@@ -1394,7 +1414,7 @@ fn a_shell_that_never_answers() {
         .env(INSIDE, "1")
         .spawn()
         .unwrap();
-    let ended = wait(&mut child, 180);
+    let ended = wait(&mut child, 300);
     remove_if_there(&disk.bin());
     assert_eq!(ended.and_then(|status| status.code()), Some(PASSED));
 }
@@ -1403,19 +1423,32 @@ fn a_shell_that_never_answers_inside() {
     let disk = Disk::new();
     let folder = disk.folder();
     let item = file(folder.join("a.txt"), 10);
-    let ours = Ours::new(&disk, &folder);
-    remove_if_there(&disk.bin());
-    let bin = disk.bin();
-    at(Step::BinMissing, move || _ = file(&bin, 0));
-    for seconds in [55..90, 0..10] {
-        let start = Instant::now();
-        let refused = ours.put(&item).unwrap_err();
-        let took = start.elapsed().as_secs();
-        disk.fact(format!("ours: no answer, refused after {took} s"));
-        assert_eq!(refused, RecycleError::NoBin(NoBin::Unknown));
-        assert!(seconds.contains(&took) && there(&item), "{took} s");
-        // Then the Bin is only missing, and yet Windows is not asked.
+    for known in [false, true] {
         remove_if_there(&disk.bin());
+        if known {
+            shell(&["query".into()]);
+            remove(&disk.bin());
+        }
+        let ours = Ours::new(&disk, &folder);
+        let bin = disk.bin();
+        at(Step::BinMissing, move || _ = file(&bin, 0));
+        let refused = || {
+            let start = Instant::now();
+            let refused = ours.put(&item).unwrap_err();
+            let took = start.elapsed().as_secs();
+            disk.fact(format!(
+                "ours: a file in place of the Bin, known {known}: {took} s"
+            ));
+            assert_eq!(refused, RecycleError::NoBin(NoBin::Unknown));
+            assert!(there(&item));
+            took
+        };
+        let took = refused();
+        assert!(took < 90 && !forget(Step::BinMissing));
+        remove(&disk.bin());
+        if took >= 55 {
+            // Now it is only missing, and yet Windows is not asked.
+            assert!(refused() < 10 && !there(&disk.bin()));
+        }
     }
-    assert!(!there(&disk.bin()));
 }

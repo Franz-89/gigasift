@@ -2,12 +2,15 @@ use std::fs;
 use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use tempfile::TempDir;
 use unhoard_actions::{Deletion, Entry, Platform};
 use unhoard_core::scan::{Progress, Scanner};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, SetFileAttributesW,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    SetFileAttributesW,
 };
 
 use super::card::tests::card;
@@ -120,11 +123,17 @@ fn each_refusal_says_the_right_thing() {
     assert_eq!(judge(Ok(900 * MEGABYTE), of(37)), Err(NoBin::Full));
     // Emptying the Bin would be of no use.
     for megabytes in [937, 1_001, 1 << 30] {
-        for taken in [Ok(0), Ok(capacity), Err(NoBin::Unknown)] {
+        for taken in [Ok(0), Ok(capacity)] {
             assert_eq!(judge(taken, of(megabytes)), Err(NoBin::TooLarge));
         }
     }
-    assert_eq!(judge(Err(NoBin::Unknown), of(1)), Err(NoBin::Unknown));
+    // Something in the Bin is not as expected, and so is all else about it.
+    for megabytes in [1, 937, 1 << 30] {
+        assert_eq!(
+            judge(Err(NoBin::Unknown), of(megabytes)),
+            Err(NoBin::Unknown)
+        );
+    }
 
     let cloud = Content {
         cloud: true,
@@ -134,12 +143,15 @@ fn each_refusal_says_the_right_thing() {
     assert_eq!(judge(Err(NoBin::Unknown), cloud), Err(NoBin::CloudOnly));
 
     let deep = |longest| Content { longest, ..of(1) };
-    let most = (LONGEST_PATH - 60 - LONGEST_NAME - 2) as u64;
+    // Windows opens a path of this length only with `\\?\` in front.
+    let most = (LONGEST_PATH - 4 - 60 - LONGEST_NAME - 2) as u64;
     assert_eq!(judge(Ok(0), deep(most)), Ok(()));
     assert_eq!(judge(Ok(0), deep(most + 1)), Err(NoBin::PathTooLong));
     assert_eq!(judge(Ok(0), deep(u64::MAX)), Err(NoBin::PathTooLong));
-    let unknown = Err(NoBin::Unknown);
-    assert_eq!(judge(unknown, deep(most + 1)), Err(NoBin::PathTooLong));
+    assert_eq!(
+        judge(Err(NoBin::Unknown), deep(most + 1)),
+        Err(NoBin::Unknown)
+    );
 }
 
 /// What `item` in this folder holds.
@@ -147,7 +159,7 @@ fn content_of(root: &Path) -> Result<Content, NoBin> {
     let disk = disk(root);
     let held = open(&disk, root, "item");
     let own = regrip(&held.item, Grip::ALONE).unwrap();
-    disk.content(&own, held.away)
+    disk.content(&own, held.elsewhere.get())
 }
 
 #[test]
@@ -193,6 +205,12 @@ fn an_item_is_counted_as_it_is_now() {
     assert_eq!(content_of(root.path()), is(1_006, 14));
 }
 
+fn set_attributes(path: &Path, attributes: u32) {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the path is null-terminated.
+    assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0);
+}
+
 #[test]
 fn what_is_only_in_the_cloud_is_told_and_not_opened() {
     let root = TempDir::new().unwrap();
@@ -208,18 +226,57 @@ fn what_is_only_in_the_cloud_is_told_and_not_opened() {
         let _listed = hooks::list_as(name, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
         assert_eq!(content_of(root.path()), cloud, "{name}");
     }
-    // The attribute that anybody can set.
-    let set = |path: &Path, attributes| {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: the path is null-terminated.
-        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0);
-    };
     for path in [item.join(r"one\two\deep"), item.clone()] {
-        set(&path, FILE_ATTRIBUTE_OFFLINE);
+        set_attributes(&path, FILE_ATTRIBUTE_OFFLINE);
         assert_eq!(content_of(root.path()), cloud, "{}", path.display());
-        set(&path, FILE_ATTRIBUTE_NORMAL);
+        set_attributes(&path, FILE_ATTRIBUTE_NORMAL);
     }
     assert_eq!(content_of(root.path()).map(|told| told.size), Ok(4));
+}
+
+/// The attribute that anybody can set, here once the folder was listed and before the entry is
+/// opened.
+#[test]
+fn what_leaves_the_disk_during_the_count_is_noticed() {
+    let root = TempDir::new().unwrap();
+    let item = root.path().join("item");
+    fs::create_dir(&item).unwrap();
+    fs::write(item.join("a"), "text").unwrap();
+    let path = item.join("a");
+    hooks::at(Step::EntryListed, move || {
+        set_attributes(&path, FILE_ATTRIBUTE_OFFLINE);
+    });
+    assert_eq!(content_of(root.path()).map(|told| told.cloud), Ok(true));
+    assert!(!hooks::forget(Step::EntryListed));
+}
+
+/// So that the Bin gives the same answer before the item is held for it.
+#[test]
+fn what_was_seen_elsewhere_in_a_folder_is_kept_in_mind() {
+    let root = TempDir::new().unwrap();
+    let item = root.path().join("item");
+    fs::create_dir_all(item.join("inner")).unwrap();
+    fs::write(item.join(r"inner\a"), "text").unwrap();
+    let disk = disk(root.path());
+    let look = || {
+        let held = open(&disk, root.path(), "item");
+        let mut cloud = false;
+        let mut visit = |entry: &Entry<'_>| {
+            cloud |= entry.state.cloud;
+            ControlFlow::Continue(())
+        };
+        disk.contents(&held, &mut visit).unwrap();
+        // For everything else it is a file like any other.
+        assert!(!cloud);
+        held.elsewhere.get()
+    };
+    assert!(!look());
+    set_attributes(&item.join(r"inner\a"), FILE_ATTRIBUTE_OFFLINE);
+    assert!(look());
+    set_attributes(&item.join(r"inner\a"), FILE_ATTRIBUTE_NORMAL);
+    assert!(!look());
+    set_attributes(&item, FILE_ATTRIBUTE_OFFLINE);
+    assert!(open(&disk, root.path(), "item").elsewhere.get());
 }
 
 #[test]
@@ -263,6 +320,30 @@ fn an_item_that_cannot_be_held_is_not_moved() {
     let held = opened();
     fs::remove_file(&path).unwrap();
     assert_eq!(recycled(held), RecycleError::Failed(Failure::Missing));
+}
+
+/// Holding it could stand in the way of others, for an item that goes nowhere.
+#[test]
+fn what_has_no_bin_is_not_even_held() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("item");
+    fs::write(&path, "text").unwrap();
+    let disk = disk(root.path());
+    let in_a_bin = || {
+        let mut held = open(&disk, root.path(), "item");
+        held.place = r"\$RECYCLE.BIN\item".encode_utf16().collect();
+        held
+    };
+    let unknown = RecycleError::NoBin(NoBin::Unknown);
+    let held = in_a_bin();
+    hooks::at(Step::ItemHeld, || {});
+    assert_eq!(disk.recycle(held).unwrap_err(), unknown);
+    assert!(hooks::forget(Step::ItemHeld), "it was held");
+    // Of what is gone nothing else can be told.
+    let held = in_a_bin();
+    fs::remove_file(&path).unwrap();
+    let missing = RecycleError::Failed(Failure::Missing);
+    assert_eq!(disk.recycle(held).unwrap_err(), missing);
 }
 
 /// A folder that stands for the root of a volume, with an entry in its Bin.
@@ -493,6 +574,36 @@ fn only_its_own_card_goes_with_an_item() {
     assert_eq!(moved.names(), OLDER);
 }
 
+#[test]
+fn an_item_without_an_id_has_no_receipt() {
+    for forgotten in [0, 1] {
+        let moved = Moved::file(Some(USER));
+        let item = File::open(moved.path("R")).unwrap();
+        let bin = Bin {
+            volume: BinVolume {
+                root: moved.receipt.root.to_str().unwrap().to_string(),
+                total: 0,
+                per_user: true,
+            },
+            user: Some(USER.to_string()),
+            capacity: 0,
+            path: 0,
+            place: RealPlace::hold(&item).unwrap(),
+        };
+        let folders = Folders::hold(open_folder(moved.root.path()), Some(USER));
+        let Found::Whole(folders) = folders.unwrap() else {
+            panic!("not whole");
+        };
+        let entered = Entered {
+            names: moved.receipt.names.clone(),
+            card: File::open(moved.path("I")).unwrap(),
+        };
+        hooks::forget_ids(forgotten);
+        let receipt = bin.receipt(&folders, entered);
+        assert_eq!(receipt.is_some(), forgotten == 0);
+    }
+}
+
 /// The room is told from the folder each time, also of a platform that has already told it.
 #[test]
 fn the_room_taken_is_that_of_the_folder_of_the_bin() {
@@ -520,7 +631,7 @@ fn completed(
     let mut waits = Vec::new();
     let ask = || {
         calls += 1;
-        make(calls, &outer)
+        Some(make(calls, &outer))
     };
     let result = complete(hold().unwrap(), ask, hold, |pause| {
         // What is there is held all along.
@@ -566,6 +677,66 @@ fn windows_is_asked_again_for_the_rest_of_a_bin() {
             Err(why) => assert_eq!((whole_at, why), (4, NoBin::Unknown)),
         }
     }
+}
+
+#[test]
+fn a_shell_that_does_not_answer_is_not_asked_again() {
+    let root = with_folders(USER);
+    let path = root.path().to_str().unwrap();
+    let hold = || hold_folders(path, Some("S-1-5-21-1-2-3-1002"));
+    let shell = Shell::default();
+    let soon = Duration::from_millis(50);
+    let (never, waiting) = mpsc::channel::<()>();
+    let mut waiting = Some(waiting);
+    let asked = Arc::new(AtomicU32::new(0));
+    for _ in 0..2 {
+        let (mut waiting, asked) = (waiting.take(), asked.clone());
+        let ask = || {
+            let (waiting, asked) = (waiting.take(), asked.clone());
+            shell.ask(soon, move || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                waiting.is_some_and(|waiting| waiting.recv().is_ok())
+            })
+        };
+        let result = complete(hold().unwrap(), ask, hold, |_| panic!("no answer"));
+        assert_eq!(result.unwrap_err(), NoBin::Unknown);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+    drop(never);
+
+    // An answer, and a thread that ended without one.
+    let shell = Shell::default();
+    let long = Duration::from_secs(60);
+    assert_eq!(shell.ask(long, || true), Some(true));
+    assert_eq!(shell.ask(long, || panic!("as a fault would")), Some(false));
+    assert_eq!(shell.ask(long, || false), Some(false));
+}
+
+/// Windows would follow it, and make the rest wherever it leads.
+#[test]
+fn what_is_there_is_looked_at_again_after_a_pause() {
+    let user = current_user().unwrap();
+    let root = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let path = root.path().to_str().unwrap();
+    let outer = root.path().join(folders::NAME);
+    let mut calls = 0;
+    let ask = || {
+        calls += 1;
+        if calls == 1 {
+            fs::create_dir(&outer).unwrap();
+        } else {
+            make_as_windows_does(&outer.join(&user), &user);
+        }
+        Some(true)
+    };
+    let hold = || hold_folders(path, Some(&user));
+    let result = complete(hold().unwrap(), ask, hold, |_| {
+        turn_into_junction(&outer, elsewhere.path());
+    });
+    assert_eq!(result.unwrap_err(), NoBin::Unknown);
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    assert_eq!(calls, 1);
 }
 
 #[test]

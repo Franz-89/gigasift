@@ -35,6 +35,8 @@ pub enum Step {
     BinMissing,
     /// Windows says that it made the Bin, but the folder of the user is not there.
     BinHalfMade,
+    /// An item that is to go to the Bin is held, and nobody else can write to it.
+    ItemHeld,
     /// An item was found fit for the Bin, and nothing was written for it yet.
     ItemCounted,
     /// The card of an item was made, and nothing is written in it yet.

@@ -243,7 +243,8 @@ folder with something inside, with the Bin missing, half there and whole. It lea
 2. **The user of the process is the owner of the session.** Elevated with the account of somebody
    else, the item would go to the Bin of that account, where the person at the PC neither sees nor
    restores it. Otherwise `NoBin::Unknown`. Not tried: it follows from the folder being that of the
-   user of the process.
+   user of the process. So a thread that acts for another user is refused before anything else:
+   the settings, the folder and the rights could be of two accounts.
 3. **The item is held**, itself and not what a link points to, sharing neither writing nor deletion,
    until the end. See that it is the item of step 1, by volume and file number, or something else
    came in its place meanwhile. From here on nobody writes to it, renames it or replaces it.
@@ -263,8 +264,10 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      volume. So the place is what the card says, and **from step 6 on nothing goes by a path with a
      letter**, or with the folder where the volume is mounted.
    - **Ask the grip again, and open the place by its path**: it must be the same place, and the path
-     must lead to the item, by volume and file number. Otherwise let go of the folders and start
-     this step over, a few times, then `NoBin::Unknown`.
+     must lead to the item, by volume and file number. The volume is compared by its name
+     (`\\?\Volume{guid}\`): a copy of a disk has the same serial number, and on exFAT files of two
+     volumes can have the same number and dates (`ours::the_same_file_of_another_volume_is_not_it`).
+     Otherwise let go of the folders and start this step over, a few times, then `NoBin::Unknown`.
 
    Both checks are needed. Asking again notices a volume that got its letter back. It does not
    always notice that a folder around the one where the volume is mounted was exchanged for another:
@@ -315,7 +318,13 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    first, with what is there still held. If it is still missing: `NoBin::Unknown`. This can happen
    right after mounting: the item stays, and a second try works
    (`ours::right_after_mounting_it_is_whole_or_refused`). At any other time it would be new
-   (`ours::the_bin_is_made_every_time`). **Never make a folder of the Bin ourselves.**
+   (`ours::the_bin_is_made_every_time`). **Never make a folder of the Bin ourselves.** Look at the
+   folders again also after each wait: Windows would follow one that became a junction.
+
+   **The call may never return**, as on exFAT if a file comes under the name of the Bin right before
+   it. So it runs in a thread of its own and has 60 s. Then the answer is `NoBin::Unknown`, the
+   thread is left to itself, as nothing can end it, and that volume is not asked again
+   (`ours::a_shell_that_never_answers`).
 
    **Share writing** (`the_folders_of_the_bin_stay`). Moving something into a folder is writing to
    it: held sharing only reading, our own move fails with `ERROR_SHARING_VIOLATION`, by whatever
@@ -337,12 +346,19 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      itself knows which letters are the same. Only if it is not found the card has no content, and
      counts nothing: restoring leaves such cards. With any other answer it has one.
 
+     What a card says may be remembered for the next item, or thousands of items would each read
+     thousands of cards. Read it through one handle that keeps writers out, and remember it only if
+     that handle tells the id, size and dates that the listing has. If somebody has it open for
+     writing, read it all the same and do not remember it. It counts again only while the listing,
+     made anew for each item, still has the same.
+
      Version 1 counts like version 2: Windows itself lists and restores it, and a Bin in use since
      before Windows 10 may hold some. A card must be sound: in version 2 the length it says is that
      of the rest of the card, and its path has its null at the end and nowhere before; in version 1
      it has 544 bytes, and a null somewhere in the 520 for the path, whatever follows. A card with
      its content that is not, is of another version or cannot be read makes the sum unknown:
-     `NoBin::Unknown`, never skipped (`cards_of_other_kinds`, `all_the_steps_in_order`).
+     `NoBin::Unknown`, never skipped (`cards_of_other_kinds`, `all_the_steps_in_order`), and also
+     for an item that would be too large for an empty Bin.
 
      The size of the volume, for a capacity that is not set, is asked by the name of the volume
      (`GetDiskFreeSpaceExW`).
@@ -354,7 +370,12 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      ends the pass: `NoBin::CloudOnly`. Taken out of its folder, such a file may be deleted from the
      cloud as well, while the Bin holds a name without content. Tried only with the attribute
      `FILE_ATTRIBUTE_OFFLINE`: the machines have no cloud folder, and exFAT does not keep the
-     attribute. Close all that was opened for the pass, or a folder does not move.
+     attribute. Ask both the listing and the entry once it is open, as either may know first. Close
+     all that was opened for the pass, or a folder does not move.
+   - **Only one item at a time** in the whole process, from this count to the move, or two that each
+     fit would take the same room (`ours::two_at_once_do_not_share_the_same_room`). Whoever had to
+     wait reads the settings of step 5 again. Between
+     processes of the same user the lock of the journal does it, which every operation holds.
    - If both together, with a margin, are more than the capacity, `NoBin::Full`.
 9. **The card is a new file in the held folder**, of version 2, with the real place of step 4, as
    people know it, and the size of step 8. First **the name of the content must be free**: open it
@@ -368,8 +389,9 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      `FILE_SYNCHRONOUS_IO_NONALERT`; attribute `FILE_ATTRIBUTE_NORMAL`;
    - the access of the table below, sharing only reading.
 
-   Flush it, and **keep it open until the item is in**: as long as it is there, the folder cannot
-   become a junction. If it became one just before, the card is refused
+   If it cannot be written, take it back as in step 10 and end there: nothing was asked to move.
+   Otherwise flush it, and **keep it open until the item is in**: as long as it is there, the folder
+   cannot become a junction. If it became one just before, the card is refused
    (`ERROR_CANT_RESOLVE_FILENAME`, on one ReFS `ERROR_BAD_PATHNAME`), and nothing goes where the
    junction leads (`the_folders_of_the_bin_stay`).
 
@@ -409,6 +431,17 @@ folder with something inside, with the Bin missing, half there and whole. It lea
     `Failure::Other`, which says that a card stays, where, and whether it is blank. Beside a content
     it makes the next moves answer `NoBin::Unknown` (step 8) until somebody removes it.
 
+    The card is taken back in the same way if the thread ends by a fault before the move.
+
+    **A folder that Windows refuses to move** (access denied) is answered with `Failure::InUse`:
+    the rights came with the grip, so by far the likely reason is something open in it. For a file
+    it is `Failure::Denied`.
+
+    **An entry can be found again for certain only where ids last.** On exFAT the number of a file is
+    the place of its entry, and dates and size can be given to any other one. There the item goes to
+    the Bin, but without a receipt: it can be restored, and to free its room the person empties the
+    Bin.
+
     So a letter that comes to stand for another volume between the card and the move changes
     nothing: the item goes to the Bin of its own volume, or the card is taken back there, and what
     the other volume has under the same names stays (`a_letter_changes_hands`).
@@ -430,7 +463,7 @@ what is asked, `NtCreateFile` does not.
 | the folders around it (step 4) | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | reading, writing |
 | the folder where the volume is mounted (step 4) | the same | reading |
 | the folders of the Bin (step 6) | the same, and `READ_CONTROL` to read the access list of step 7 from the handle | reading, writing |
-| a card that is read (step 8) | `FILE_READ_DATA`, `SYNCHRONIZE` | everything |
+| a card that is read (step 8) | `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | reading, deleting; everything if somebody has it open for writing |
 | the item once more, if a folder, and the folders in it (step 8) | `FILE_LIST_DIRECTORY`, `SYNCHRONIZE` | everything: the grip has `DELETE` |
 | the content of a card, and whether a name is free (steps 8 and 9) | `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | everything |
 | our card (step 9) | `FILE_WRITE_DATA`, `DELETE`, `FILE_READ_ATTRIBUTES`, `FILE_WRITE_ATTRIBUTES`, `SYNCHRONIZE` | reading |
@@ -450,6 +483,16 @@ A folder open only for its attributes can be renamed all the same (`with_things_
 - Something else goes to the Bin after its cards were read, or somebody lowers the capacity after it
   was read. Like a folder that grows by more than the margin, this may leave the Bin beyond its
   capacity, and Windows may drop this entry or older ones whenever it likes.
+- A card that is remembered changes without its folder telling: written to by another name of the
+  file, or by a program that still has it open, until that closes it. The room is then counted with
+  what it said before. Only the user, administrators and SYSTEM can do it. Opening every card for
+  this would take 190 ms for 10,000 of them, listing them takes 25 ms and reading them all 380 ms.
+- **On exFAT all users share one Bin**, but each has a capacity of their own, and nobody can read
+  that of another. An entry that fits for one user may be beyond the capacity of another, and the
+  next time that one deletes something Windows may drop older entries. The same happens when anybody
+  deletes there with Explorer.
+- Another program, or this one started by another user, puts something in the Bin between the count
+  and the move: the lock of step 8 is only for this program and this user.
 - Another content comes under the name of ours between the look at it and the move. The move fails,
   but until the card is blank, a moment later, it tells of that content. If the process ends in that
   moment, it stays so.

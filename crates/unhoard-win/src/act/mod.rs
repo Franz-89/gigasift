@@ -31,7 +31,7 @@ pub use bin::Receipt;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 pub use operate::{Altered, Operated, Released, Unkept, Withheld, journal_path, left_without_copy};
 
-use bin::Cards;
+use bin::{Cards, Shell};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use hooks::{
@@ -56,6 +56,7 @@ pub struct WinPlatform {
     method: Method,
     /// What was read in the Bin of this volume.
     cards: Mutex<Cards>,
+    shell: Shell,
 }
 
 impl WinPlatform {
@@ -105,6 +106,7 @@ impl WinPlatform {
             lasting: facts.checked.is_some() && facts.hard_links,
             method,
             cards: Mutex::default(),
+            shell: Shell::default(),
         })
     }
 }
