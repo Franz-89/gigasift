@@ -22,7 +22,10 @@ pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use hooks::{Listed, OldDisk, Step, at, forget_ids, list_as, old_disk, reopen_as};
+pub use hooks::{
+    Change, Listed, NoJournal, OldDisk, Refused, Step, at, forget, forget_ids, list_as, no_journal,
+    old_disk, refuse, reopen_as,
+};
 pub use item::Held;
 use item::Mark;
 

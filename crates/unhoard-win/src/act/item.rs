@@ -361,7 +361,7 @@ fn journal_entry(file: &File) -> i64 {
     if told == 0 || (read as usize) < at + 8 {
         return 0;
     }
-    record[at / 8] as i64
+    hooks::journaled(record[at / 8] as i64)
 }
 
 fn standard_info(file: &File) -> io::Result<FILE_STANDARD_INFO> {

@@ -41,7 +41,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::WinPlatform;
-use super::hooks::{self, Step};
+use super::hooks::{self, Change, Step};
 use super::item::{
     CLOUD_ONLY, Grip, Held, Told, ask, basic_info, changed, check_place, descend, entry_failure,
     failure, is_away, is_deleted, kind_of, listed, next_entries, refused, regrip,
@@ -449,9 +449,13 @@ fn mark_without_flags(file: &File) -> Result<(), Failure> {
     let marked = delete(true).map_err(mark_failure);
     // Whatever came of it, and before the file goes: another name of it can be given at any time,
     // and once this one is gone nothing here leads to the others.
-    if let Err(why) = set_attributes(attributes) {
-        _ = delete(false);
-        _ = set_attributes(attributes);
+    let again = || {
+        hooks::allowed(Change::ReadOnlyAgain).map_err(failure)?;
+        set_attributes(attributes)
+    };
+    if let Err(why) = again() {
+        _ = hooks::allowed(Change::Unmark).and_then(|()| delete(false));
+        _ = again();
         return Err(why);
     }
     marked
@@ -480,6 +484,7 @@ unsafe fn set<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, information: &T)
 mod tests {
     use std::fs;
     use std::ops::ControlFlow;
+    use std::panic::{self, AssertUnwindSafe};
     use std::path::Path;
 
     use tempfile::TempDir;
@@ -604,6 +609,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_record_stays_if_the_deletion_is_cut_short() {
+        for old in [false, true] {
+            let _old = old.then(hooks::old_disk);
+            let (folder, disk) = some_items();
+            let held = with_record(&disk, folder.path(), "folder");
+            let cut = panic::catch_unwind(AssertUnwindSafe(|| {
+                disk.delete(held, &mut |_| panic!("as a caller may"))
+            }));
+            assert!(cut.is_err());
+            assert_eq!(there(folder.path()).len(), 4);
+        }
+    }
+
     /// Whatever cannot tell that the item is gone does not say so.
     #[test]
     fn an_item_is_gone_only_if_its_folder_says_so() {
@@ -614,6 +633,7 @@ mod tests {
         let parent = held.around.last();
         assert!(!disk.is_gone(parent, &held.place, id));
         assert!(!disk.is_gone(None, &held.place, id));
+        assert!(!disk.is_gone(parent, &held.place, None));
         // Another one in its place.
         assert!(disk.is_gone(parent, &held.place, Some([7; 16])));
         fs::rename(root.join("file"), root.join("moved")).unwrap();

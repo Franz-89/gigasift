@@ -7,8 +7,11 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::mem;
 use std::ops::ControlFlow;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -16,13 +19,18 @@ use std::time::Duration;
 use tempfile::TempDir;
 use unhoard_actions::{Deletion, Entry, Failure, Kind, State};
 use unhoard_core::scan::{Progress, Scanner};
-use unhoard_win::act::{Held, OldDisk, Step, WinPlatform, at, forget_ids, list_as, old_disk};
+use unhoard_win::act::{
+    Change, Held, OldDisk, Step, WinPlatform, at, forget, forget_ids, list_as, no_journal,
+    old_disk, refuse,
+};
 use unhoard_win::walk::WalkScanner;
+use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_DATA,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
@@ -34,7 +42,7 @@ mod setup;
 mod view;
 
 use junction::turn_into_junction;
-use setup::{Closed, mklink, verbatim};
+use setup::{Closed, make_old, mklink, new_folder, plain_name, verbatim};
 use view::View;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -102,7 +110,8 @@ impl Disk {
         log.calls.into_iter().collect()
     }
 
-    /// Deletes a checked item, asking `approve` with the path of each entry below it.
+    /// Deletes a checked item, asking `approve` with the path of each entry below it. A file is
+    /// made an old one first: where there is no journal, one just written is not deleted.
     fn delete_if(
         &self,
         below: &str,
@@ -119,6 +128,9 @@ impl Disk {
         mut approve: impl FnMut(&str) -> bool,
     ) -> (Result<Deletion, Failure>, Log) {
         let mut log = Log::default();
+        if fs::symlink_metadata(self.path(below)).unwrap().is_file() {
+            make_old(&self.path(below));
+        }
         let held = self.checked(below);
         happens();
         let deletion = self.platform.delete(held, &mut |entry| {
@@ -158,7 +170,7 @@ struct Log {
 impl Log {
     /// The path of the entry below the item, from the numbers alone.
     fn take(&mut self, entry: &Entry<'_>) -> String {
-        let name = str::from_utf8(entry.name).unwrap();
+        let name = plain_name(entry.name);
         let path = match entry.folder {
             0 => name.to_string(),
             number => {
@@ -602,22 +614,23 @@ fn a_file_in_use_stays_as_it_is() {
 struct Running(Child);
 
 impl Running {
-    fn new(path: &Path) -> Self {
+    fn new(path: &Path, current: &Path) -> Self {
         fs::copy(r"C:\Windows\System32\cmd.exe", path).unwrap();
         let mut program = Command::new(path);
         program
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .current_dir(path.ancestors().nth(3).unwrap());
+            .current_dir(current);
         Self(program.spawn().unwrap())
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.kill().unwrap();
-        self.0.wait().unwrap();
+        // It may have ended by itself.
+        _ = self.0.kill();
+        _ = self.0.wait();
     }
 }
 
@@ -626,7 +639,7 @@ fn a_running_program_stays() {
     both_ways(|way| {
         let disk = Disk::new(some_items);
         let path = disk.path(r"item\sub\program.exe");
-        let running = Running::new(&path);
+        let running = Running::new(&path, disk.folder.path());
         let content = fs::read(&path).unwrap();
         set_read_only(&path);
 
@@ -779,18 +792,9 @@ fn read_only_is_lifted_only_where_it_must_be() {
             some_items(root);
             set_read_only(&root.join(r"item\a"));
         });
-        let said = disk.path("said");
-        at(Step::ReadOnlyLifted, move || fs::write(said, "").unwrap());
+        at(Step::ReadOnlyLifted, || {});
         assert_eq!(disk.delete("item"), WHOLE);
-        let lifted = disk.is_there("said");
-        if !lifted {
-            // Not left for another test of this thread.
-            let _old = old_disk();
-            fs::write(disk.path("last"), "").unwrap();
-            set_read_only(&disk.path("last"));
-            assert_eq!(disk.delete("last"), WHOLE);
-        }
-        lifted
+        !forget(Step::ReadOnlyLifted)
     };
     assert!(!lifted(false));
     assert!(lifted(true));
@@ -816,6 +820,9 @@ fn a_link_goes_and_what_it_leads_to_stays() {
                     std::os::windows::fs::symlink_file(target, link)
                 };
                 if let Err(error) = made {
+                    let denied = error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32);
+                    let in_ci = std::env::var_os("GITHUB_ACTIONS").is_some();
+                    assert!(denied && !in_ci, "no symbolic link: {error}");
                     let _ = writeln!(std::io::stderr(), "skipped: no symbolic link: {error}");
                 }
             }
@@ -896,9 +903,9 @@ fn a_file_with_several_names_loses_only_those_in_the_item() {
     });
 }
 
-/// Longer than Windows takes to move its clock on.
+/// Longer than Windows takes to move its clock on, and than a file counts as just written.
 fn next_instant() {
-    std::thread::sleep(Duration::from_millis(40));
+    std::thread::sleep(Duration::from_millis(150));
 }
 
 /// What was agreed to is what `state` said last.
@@ -971,7 +978,6 @@ fn an_item_that_changed_since_it_was_looked_at_is_not_deleted() {
 fn an_item_written_twice_in_an_instant_is_not_deleted() {
     let disk = Disk::new(some_items);
     let path = disk.path(r"item\a");
-    let date = || fs::metadata(&path).unwrap().last_write_time();
     let journal = Command::new("fsutil")
         .args(["usn", "readdata"])
         .arg(&path)
@@ -980,6 +986,17 @@ fn an_item_written_twice_in_an_instant_is_not_deleted() {
         let _ = writeln!(std::io::stderr(), "skipped: no journal on this volume");
         return;
     }
+    write_twice(&disk);
+    // There it need not be old.
+    fs::write(&path, "3").unwrap();
+    let held = disk.checked(r"item\a");
+    assert_eq!(disk.platform.delete(held, &mut |_| true), WHOLE);
+}
+
+/// Until two writes to `item\a` had the same date, with a look at it between them.
+fn write_twice(disk: &Disk) {
+    let path = disk.path(r"item\a");
+    let date = || fs::metadata(&path).unwrap().last_write_time();
     let tried = (0..200).any(|_| {
         fs::write(&path, "1").unwrap();
         let held = disk.checked(r"item\a");
@@ -992,6 +1009,25 @@ fn an_item_written_twice_in_an_instant_is_not_deleted() {
         same
     });
     assert!(tried, "never two writes in the same instant");
+}
+
+/// Nothing tells it from one written again right after it was looked at.
+#[test]
+fn without_a_journal_a_file_just_written_is_not_deleted() {
+    let _none = no_journal();
+    let disk = Disk::new(some_items);
+    write_twice(&disk);
+    let path = disk.path(r"item\a");
+    let mut yes = |_: &Entry<'_>| true;
+    fs::write(&path, "3").unwrap();
+    assert_other(disk.platform.delete(disk.checked(r"item\a"), &mut yes));
+    assert_eq!(fs::read(&path).unwrap(), b"3");
+    next_instant();
+    let deletion = disk.platform.delete(disk.checked(r"item\a"), &mut yes);
+    assert_eq!(deletion, WHOLE);
+    // What is in a folder is held from the moment its state is read.
+    fs::write(disk.path(r"item\b"), "new").unwrap();
+    assert_eq!(disk.delete("item"), WHOLE);
 }
 
 #[test]
@@ -1015,7 +1051,7 @@ fn nobody_reaches_an_entry_between_its_state_and_its_deletion() {
     both_ways(|way| {
         let disk = Disk::new(some_items);
         let (deletion, log) = disk.delete_if("item", |path| {
-            let path = disk.path("item").join(path);
+            let path = disk.path(&format!(r"item\{path}"));
             if path.is_dir() {
                 assert!(fs::rename(&path, disk.path("away")).is_err(), "{way}");
             } else {
@@ -1159,4 +1195,232 @@ fn a_hundred_thousand_files_are_deleted_without_holding_them() {
     assert!(!disk.is_there("item"));
     // Other tests of this process hold some too.
     assert!(handles < 10_000, "{handles}");
+}
+
+/// Where the content is that a junction leads to, as Windows says it.
+fn target_of(link: &Path) -> PathBuf {
+    fs::read_link(link).unwrap()
+}
+
+/// Lets `act` change what is at `path` without a trace in any of its dates.
+fn keeping_dates(path: &Path, act: impl FnOnce()) {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap();
+    let size = mem::size_of::<FILE_BASIC_INFO>() as u32;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open and `info` is writable for the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    assert_ne!(read, 0);
+    act();
+    // SAFETY: the handle is open and `info` is readable for the size passed.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw const info).cast(),
+            size,
+        )
+    };
+    assert_ne!(set, 0);
+}
+
+#[test]
+fn a_link_that_leads_elsewhere_by_now_stays() {
+    both_ways(|way| {
+        let disk = Disk::new(|root| {
+            some_items(root);
+            for folder in ["target", "other"] {
+                fs::create_dir(root.join(folder)).unwrap();
+                fs::write(root.join(folder).join("file"), "kept").unwrap();
+            }
+            mklink("/J", &root.join("link"), &root.join("target"));
+            mklink("/J", &root.join(r"item\link"), &root.join("target"));
+        });
+        let other = disk.path("other");
+        // While the caller makes up its mind.
+        let (deletion, _) = disk.delete_if("item", |path| {
+            if path == "link" {
+                turn_into_junction(&disk.path(r"item\link"), &other);
+            }
+            true
+        });
+        assert_eq!(deletion, partial(2), "{way}");
+        assert_eq!(disk.left("item"), set(&["link"]), "{way}");
+        assert_eq!(target_of(&disk.path(r"item\link")), other);
+
+        // After it was looked at, in the same instant.
+        let _none = no_journal();
+        let held = disk.checked("link");
+        let link = disk.path("link");
+        keeping_dates(&link, || turn_into_junction(&link, &other));
+        assert_other(disk.platform.delete(held, &mut |_| true));
+        assert_eq!(target_of(&link), other, "{way}");
+        assert_eq!(disk.delete("link"), WHOLE, "{way}");
+        for folder in ["target", "other"] {
+            assert_eq!(disk.left(folder), set(&["file"]), "{way}");
+        }
+    });
+}
+
+/// `item` with only a read-only file in it, and one beside it.
+fn read_only_items(root: &Path) {
+    fs::create_dir(root.join("item")).unwrap();
+    for name in [r"item\only", "file"] {
+        fs::write(root.join(name), "text").unwrap();
+        set_read_only(&root.join(name));
+    }
+}
+
+/// The file then goes or not, as Windows likes: what is said is what its folder lists.
+#[test]
+fn a_mark_that_cannot_be_taken_back_is_no_error() {
+    let _old = old_disk();
+    let _no_unmark = refuse(Change::Unmark, u32::MAX);
+    let _no_again = refuse(Change::ReadOnlyAgain, u32::MAX);
+    let disk = Disk::new(read_only_items);
+    assert_eq!(disk.delete("file"), WHOLE);
+    assert_eq!(disk.delete("item"), WHOLE);
+    assert_eq!(disk.left("."), set(&[]));
+
+    let disk = Disk::new(read_only_items);
+    for (name, item, left) in [("file", "file", 1), (r"item\only", "item", 2)] {
+        let asking = open_as(&disk.path(name), FILE_READ_ATTRIBUTES, SHARE_ALL);
+        assert_eq!(disk.delete(item), partial(left), "{item}");
+        assert!(is_listed(&disk.path(name)), "{item}");
+        drop(asking);
+        assert!(!is_listed(&disk.path(name)), "{item}");
+    }
+}
+
+#[test]
+fn a_file_that_stays_and_is_no_longer_read_only_is_told() {
+    let _old = old_disk();
+    let disk = Disk::new(read_only_items);
+    let file = disk.path("file");
+    let told = |item: &str| match disk.delete(item) {
+        Err(Failure::Other(why)) => why.contains("no longer read-only"),
+        other => panic!("{other:?}"),
+    };
+
+    // The second try works.
+    let once = refuse(Change::ReadOnlyAgain, 1);
+    assert!(!told("file"));
+    assert!(is_read_only(&file));
+    drop(once);
+
+    let _never = refuse(Change::ReadOnlyAgain, u32::MAX);
+    assert!(told("file"));
+    assert!(!is_read_only(&file));
+    assert!(told("item"));
+
+    // Nor is it hidden by what stopped the deletion. Nothing was marked then, so that nothing
+    // need be taken back.
+    let _no_unmark = refuse(Change::Unmark, u32::MAX);
+    set_read_only(&file);
+    let view = View::of(&file);
+    assert!(told("file"));
+    drop(view);
+    assert_eq!(disk.left("."), set(&["file", "item", r"item\only"]));
+}
+
+/// What is in it by then was never shown to anybody.
+#[test]
+fn a_folder_that_only_the_cloud_can_list_by_now_stays() {
+    both_ways(|way| {
+        for (name, stays, left) in [("deep", &["sub", r"sub\deep"][..], 3), ("item", &[], 1)] {
+            let disk = Disk::new(some_items);
+            let happens = || {
+                // Once all is gone from the item itself, and before that from the deepest.
+                let skipped = if name == "item" { 2 } else { 0 };
+                for _ in 0..skipped {
+                    at(Step::FolderEmptied, || {});
+                }
+                at(Step::FolderEmptied, move || {
+                    mem::forget(list_as(name, FILE_ATTRIBUTE_RECALL_ON_OPEN));
+                });
+            };
+            let (deletion, _) = disk.delete_after("item", happens, |_| true);
+            drop(list_as(name, 0));
+            assert_eq!(deletion, partial(left), "{way}: {name}");
+            assert_eq!(disk.left("item"), set(stays), "{way}: {name}");
+        }
+    });
+}
+
+#[test]
+fn a_folder_only_in_the_cloud_is_refused_as_such_even_if_in_use() {
+    let disk = Disk::new(some_items);
+    let _listed = list_as("item", FILE_ATTRIBUTE_RECALL_ON_OPEN);
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    let _program = open_as(&disk.path("item"), FILE_LIST_DIRECTORY, share);
+    let deletion = disk.delete("item");
+    let Err(Failure::Other(why)) = deletion else {
+        panic!("{deletion:?}");
+    };
+    assert!(why.contains("cloud"), "{why}");
+}
+
+/// The folder was opened while it could be.
+#[test]
+fn what_is_left_is_counted_in_a_folder_that_can_no_longer_be_opened() {
+    both_ways(|way| {
+        let disk = Disk::new(some_items);
+        let mut closed = None;
+        let (deletion, _) = disk.delete_if("item", |path| {
+            closed.get_or_insert_with(|| Closed::new(disk.path("item")));
+            path == "a"
+        });
+        drop(closed);
+        assert_eq!(deletion, partial(8), "{way}");
+        assert_eq!(disk.left("item"), set(&ALL[1..]), "{way}");
+    });
+}
+
+/// These tests delete: no name that the code under test gives them may lead out of their folder.
+#[test]
+fn no_path_is_made_from_what_is_not_a_plain_name() {
+    let state = State {
+        file_id: 1,
+        kind: Kind::File,
+        logical: 0,
+        modified: 0,
+        cloud: false,
+    };
+    let take = |name: &str| {
+        let entry = Entry {
+            folder: 0,
+            name: name.as_bytes(),
+            state,
+        };
+        catch_unwind(AssertUnwindSafe(|| Log::default().take(&entry)))
+    };
+    for name in [
+        "", ".", "..", r"..\a", r"a\b", r"\a", "/a", "C:", r"C:\a", "a:b", "a\0",
+    ] {
+        assert!(take(name).is_err(), "{name:?}");
+    }
+    assert_eq!(take("...a b").unwrap(), "...a b");
+}
+
+#[test]
+fn a_folder_of_a_test_is_never_one_that_was_there() {
+    let folder = TempDir::new().unwrap();
+    let (link, target) = (folder.path().join("link"), folder.path().join("target"));
+    new_folder(&target);
+    mklink("/J", &link, &target);
+    for path in [&link, &target, &link.join("a").join("b")] {
+        let made = catch_unwind(AssertUnwindSafe(|| new_folder(path)));
+        assert!(made.is_err(), "{}", path.display());
+    }
+    assert_eq!(on_disk(&target), set(&[]));
 }

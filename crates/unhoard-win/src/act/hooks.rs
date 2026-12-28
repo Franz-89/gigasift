@@ -3,9 +3,12 @@
 //! anything.
 
 #[cfg(any(test, feature = "test-hooks"))]
-pub use set::{Listed, OldDisk, at, forget_ids, list_as, old_disk, reopen_as};
+pub use set::{
+    Listed, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, no_journal, old_disk,
+    refuse, reopen_as,
+};
 #[cfg(any(test, feature = "test-hooks"))]
-pub(super) use set::{identified, knows_flags, listed, reached, reopened};
+pub(super) use set::{allowed, identified, journaled, knows_flags, listed, reached, reopened};
 
 /// What has just been done, and nothing after it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,11 +27,21 @@ pub enum Step {
     ReadingChosen,
 }
 
+/// What Windows can be made to refuse, as a server that is gone or a filter would.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    /// Making a file read-only again.
+    ReadOnlyAgain,
+    /// Taking the mark for deletion back.
+    Unmark,
+}
+
 #[cfg(not(any(test, feature = "test-hooks")))]
 mod unset {
     use std::fs::File;
+    use std::io;
 
-    use super::Step;
+    use super::{Change, Step};
     use crate::walk::{Entry, Identity};
 
     #[inline]
@@ -45,6 +58,16 @@ mod unset {
     }
 
     #[inline]
+    pub fn journaled(entry: i64) -> i64 {
+        entry
+    }
+
+    #[inline]
+    pub fn allowed(_: Change) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
     pub fn listed(_: &mut Entry) {}
 
     #[inline]
@@ -53,15 +76,18 @@ mod unset {
     }
 }
 #[cfg(not(any(test, feature = "test-hooks")))]
-pub(super) use unset::{identified, knows_flags, listed, reached, reopened};
+pub(super) use unset::{allowed, identified, journaled, knows_flags, listed, reached, reopened};
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod set {
     use std::cell::{Cell, RefCell};
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
+    use std::io;
 
-    use super::Step;
+    use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
+
+    use super::{Change, Step};
     use crate::walk::{Entry, Identity};
 
     /// Something to do once, at the next such step.
@@ -71,6 +97,8 @@ mod set {
         static ACTS: RefCell<Vec<Act>> = const { RefCell::new(Vec::new()) };
         static LISTED: RefCell<Vec<(OsString, u32)>> = const { RefCell::new(Vec::new()) };
         static OLD_DISK: Cell<bool> = const { Cell::new(false) };
+        static NO_JOURNAL: Cell<bool> = const { Cell::new(false) };
+        static REFUSED: RefCell<Vec<(Change, u32)>> = const { RefCell::new(Vec::new()) };
         static FORGOTTEN: Cell<u32> = const { Cell::new(0) };
         static REOPENED: RefCell<Option<File>> = const { RefCell::new(None) };
     }
@@ -78,6 +106,15 @@ mod set {
     /// Does `act` at the next `step` this thread reaches.
     pub fn at(step: Step, act: impl FnOnce() + 'static) {
         ACTS.with_borrow_mut(|acts| acts.push((step, Box::new(act))));
+    }
+
+    /// Drops what waits for the next `step`. Tells whether anything did, and so was not reached.
+    pub fn forget(step: Step) -> bool {
+        ACTS.with_borrow_mut(|acts| {
+            let all = acts.len();
+            acts.retain(|(at, _)| *at != step);
+            acts.len() < all
+        })
     }
 
     /// The listings of this thread give what is called `name` these attributes too, until what
@@ -114,6 +151,52 @@ mod set {
 
     pub fn knows_flags() -> bool {
         !OLD_DISK.get()
+    }
+
+    /// To this thread no volume has a journal, until what is returned is dropped.
+    #[must_use]
+    pub fn no_journal() -> NoJournal {
+        NO_JOURNAL.set(true);
+        NoJournal(())
+    }
+
+    pub struct NoJournal(());
+
+    impl Drop for NoJournal {
+        fn drop(&mut self) {
+            NO_JOURNAL.set(false);
+        }
+    }
+
+    pub fn journaled(entry: i64) -> i64 {
+        if NO_JOURNAL.get() { 0 } else { entry }
+    }
+
+    /// The next `times` that this thread asks Windows for `change`, it fails without being
+    /// asked, until what is returned is dropped.
+    #[must_use]
+    pub fn refuse(change: Change, times: u32) -> Refused {
+        REFUSED.with_borrow_mut(|all| all.push((change, times)));
+        Refused(change)
+    }
+
+    pub struct Refused(Change);
+
+    impl Drop for Refused {
+        fn drop(&mut self) {
+            REFUSED.with_borrow_mut(|all| all.retain(|(change, _)| *change != self.0));
+        }
+    }
+
+    pub fn allowed(change: Change) -> io::Result<()> {
+        let refused = REFUSED.with_borrow_mut(|all| {
+            let left = all.iter_mut().find(|(of, left)| *of == change && *left > 0);
+            left.map(|(_, left)| *left -= 1).is_some()
+        });
+        if refused {
+            return Err(io::Error::from_raw_os_error(ERROR_GEN_FAILURE as i32));
+        }
+        Ok(())
     }
 
     /// The next handle that is opened again is this one, as a server may answer that opens
