@@ -36,7 +36,7 @@ use bin::Cards;
 #[doc(hidden)]
 pub use hooks::{
     Change, Listed, NoJournal, OldDisk, Refused, Step, at, forget, forget_ids, list_as, misreport,
-    no_journal, old_disk, refuse, reopen_as, use_the_bin,
+    no_journal, old_disk, refuse, refuse_with, reopen_as, use_the_bin,
 };
 pub use item::Held;
 use item::Mark;

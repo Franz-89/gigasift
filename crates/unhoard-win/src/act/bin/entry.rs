@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::card::Names;
-use super::folders::is_free;
+use super::folders::{is_free, is_taken};
 use crate::act::delete::set;
 use crate::act::hooks::{self, Change, Step};
 use crate::act::item::{ask, descend, failure, path_of, place_of, refused};
@@ -51,24 +51,35 @@ pub(super) fn enter(
     for _ in 0..TRIES {
         let names = names();
         // A card would tell of a content that is not ours.
-        if !is_free(folder, &names.content) {
+        if is_taken(folder, &names.content).map_err(|error| no_card(&error))? {
             continue;
         }
-        let mut file = match make_card(folder, &names.card) {
+        let file = match make_card(folder, &names.card) {
             Ok(file) => file,
-            Err(_) if !is_free(folder, &names.card) => continue,
+            Err(_) if is_taken(folder, &names.card).unwrap_or(false) => continue,
             Err(error) => return Err(no_card(&error)),
+        };
+        let mut pending = Pending {
+            file: Some(file),
+            name: &names.card,
+            length: card.len(),
+            folder,
+            item,
+            before: &before,
         };
         hooks::reached(Step::CardMade);
         let written = hooks::asked(Change::Write, || {
+            let file = pending.file();
             file.write_all(card)?;
             file.sync_all()
         });
-        let moved = written.map_err(|error| no_card(&error)).and_then(|()| {
-            hooks::reached(Step::CardWritten);
-            let moved = hooks::asked(Change::Move, || rename_into(item, folder, &names.content));
-            moved.map_err(|error| move_failure(item, error))
-        });
+        if let Err(error) = written {
+            take_back(pending.keep(), folder, &names.card, card.len())?;
+            return Err(no_card(&error));
+        }
+        hooks::reached(Step::CardWritten);
+        let moved = hooks::asked(Change::Move, || rename_into(item, folder, &names.content));
+        let file = pending.keep();
         let Err(why) = moved else {
             return Ok(Entered { names, card: file });
         };
@@ -90,6 +101,7 @@ pub(super) fn enter(
             )));
         }
 
+        let why = move_failure(item, why);
         let taken = !is_free(folder, &names.content);
         take_back(file, folder, &names.card, card.len())?;
         if !taken {
@@ -98,6 +110,41 @@ pub(super) fn enter(
         last = why;
     }
     Err(last)
+}
+
+/// The card of an item that is not in the Bin yet. If the thread ends before that, by a fault,
+/// nobody else would take it back.
+struct Pending<'a> {
+    /// `None` once somebody else sees to it.
+    file: Option<File>,
+    name: &'a OsStr,
+    length: usize,
+    folder: &'a File,
+    item: &'a File,
+    /// Where the item was.
+    before: &'a [u16],
+}
+
+impl Pending<'_> {
+    fn file(&mut self) -> &mut File {
+        self.file.as_mut().unwrap_or_else(|| unreachable!("kept"))
+    }
+
+    fn keep(mut self) -> File {
+        self.file.take().unwrap_or_else(|| unreachable!("kept"))
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let Some(file) = self.file.take() else {
+            return;
+        };
+        // An item that did move would be lost without its card.
+        if place_of(self.item).is_ok_and(|place| place == self.before) {
+            _ = take_back(file, self.folder, self.name, self.length);
+        }
+    }
 }
 
 /// A new file, which nobody else can write to or remove while it is open. As long as it is there the
@@ -201,8 +248,10 @@ mod tests {
     use std::os::windows::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use tempfile::TempDir;
-    use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_GEN_FAILURE};
 
     use super::super::card::tests::card;
     use super::super::folders::tests::open_folder;
@@ -319,7 +368,8 @@ mod tests {
         fs::create_dir(place.path("elsewhere")).unwrap();
         turn_into_junction(&place.path("bin"), &place.path("elsewhere"));
         let refused = place.enter("item.txt").unwrap_err();
-        assert!(matches!(refused, Failure::Other(_)), "{refused:?}");
+        // Why, and not only that no name did.
+        assert!(matches!(&refused, Failure::Other(why) if !why.contains("no name")));
         assert_eq!(names(&place.path("elsewhere")), [""; 0]);
         assert_eq!(fs::read(place.path("item.txt")).unwrap(), b"text");
     }
@@ -370,6 +420,54 @@ mod tests {
             drop(refused);
             assert!(!hooks::forget(Step::CardWritten));
             place.assert_untouched();
+        }
+    }
+
+    /// Nothing was asked to move, so nothing is said about where the item is, nor tried again.
+    #[test]
+    fn a_card_that_cannot_be_written_ends_it() {
+        let place = Place::new();
+        let folder = place.path("bin");
+        let _refused = hooks::refuse_with(Change::Write, 1, ERROR_DISK_FULL);
+        let item = place.path("item.txt");
+        let away = place.path("away.txt");
+        // Another content comes under the name, and somebody hides where the item is.
+        hooks::at(Step::CardMade, move || {
+            fs::write(folder.join("$RAAAAAA.txt"), "another").unwrap();
+            assert!(fs::rename(item, away).is_err());
+        });
+        hooks::at(Step::CardWritten, || panic!("it was not"));
+        let mut given = names_of(["AAAAAA", "BBBBBB"]);
+        let error = place.enter_as("item.txt", || given.next().unwrap());
+        assert!(hooks::forget(Step::CardWritten));
+        let Failure::Other(why) = error.unwrap_err() else {
+            panic!("not told");
+        };
+        assert!(why.contains("no record of the item"), "{why}");
+        assert_eq!(given.count(), 1, "tried again");
+        assert_eq!(place.names(), ["$RAAAAAA.txt"]);
+        assert_eq!(fs::read(place.path("item.txt")).unwrap(), b"text");
+    }
+
+    #[test]
+    fn a_thread_that_ends_on_the_way_leaves_no_card() {
+        for step in [Step::CardMade, Step::CardWritten] {
+            let place = Place::new();
+            hooks::at(step, || panic!("as a fault would"));
+            let ended = catch_unwind(AssertUnwindSafe(|| place.enter("item.txt").map(drop)));
+            assert!(ended.is_err());
+            place.assert_untouched();
+        }
+    }
+
+    #[test]
+    fn who_does_not_let_an_item_move_is_told() {
+        let place = Place::new();
+        fs::create_dir(place.path("folder")).unwrap();
+        for (item, expected) in [("item.txt", Failure::Denied), ("folder", Failure::InUse)] {
+            let _refused = hooks::refuse_with(Change::Move, 1, ERROR_ACCESS_DENIED);
+            assert_eq!(place.enter(item).unwrap_err(), expected);
+            assert_eq!(place.names(), [""; 0]);
         }
     }
 

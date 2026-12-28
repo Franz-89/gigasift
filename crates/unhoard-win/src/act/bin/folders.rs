@@ -24,6 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
 use super::card::{Card, MOST_BYTES, Part, content_name};
+use crate::act::hooks::{self, Step};
 use crate::act::item::{FOLDER_ACCESS, Grip, SECOND, basic_info, failure, list, now, refused};
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
 use crate::store::sid_text;
@@ -117,12 +118,24 @@ impl Folders {
     }
 }
 
-/// Whether nothing in the open folder has this name, in whatever case: the disk itself is asked,
-/// and with any other answer something has it.
-pub(super) fn is_free(folder: &File, name: &OsStr) -> bool {
+/// Whether something in the open folder has this name, in whatever case: the disk itself is asked.
+/// An error if the folder does not tell, as one that became a link.
+pub(super) fn is_taken(folder: &File, name: &OsStr) -> io::Result<bool> {
     let Grip { access, share } = Grip::ASKING;
-    let found = open_at(folder, name, access, share, FILE_OPEN_NO_RECALL);
-    found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    match open_at(folder, name, access, share, FILE_OPEN_NO_RECALL) {
+        Ok(_) => Ok(true),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound => Ok(false),
+            // Also what is marked for deletion and still open.
+            io::ErrorKind::PermissionDenied => Ok(true),
+            _ => Err(error),
+        },
+    }
+}
+
+/// Whether surely nothing in the open folder has this name.
+pub(super) fn is_free(folder: &File, name: &OsStr) -> bool {
+    is_taken(folder, name).is_ok_and(|taken| !taken)
 }
 
 /// An access list, if it only lets somebody in.
@@ -285,6 +298,7 @@ impl Cards {
             Ok(ControlFlow::Continue(()))
         });
         _ = listed.map_err(|_| NoBin::Unknown)?;
+        hooks::reached(Step::BinListed);
         // Most have one by the very same name. The others are asked about one by one.
         cards.retain(|(rest, _)| contents.contains(rest) || !is_free(folder, &content_name(rest)));
 
