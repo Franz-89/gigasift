@@ -60,16 +60,17 @@ use kept::{
     Hold, Kept, Seen, Sight, Standing, Stood, hold_file, open_journal, plain, shown, sight_of,
 };
 use notes::{Again, Entries, Noted};
-use stays::{Archived, Stays};
+use stays::{Archived, Looked, Stays};
 
 /// The groups, by their place in the list, that the plan takes from and of which it leaves no
 /// copy, folders chosen whole included. A group of which it takes nothing is not told, also if none
-/// of its copies is there any more; if it takes a member that is no copy by now, the group is. A
-/// copy that is zipped stays in the archive; a folder out of which something is chosen is no whole
-/// copy. Where something is taken that is no duplicate itself, but holds one or lies in one, a copy
-/// that [`operate`] could never find on the disk does not stay either: one that the tree has as in
-/// the cloud, or, where ids do not stay with their files, one of no known date or with several
-/// names.
+/// of its copies is there any more. If none is and it takes a member that was no copy either by
+/// now, the group is told. A copy that is zipped stays in the archive; a folder out of which
+/// something is chosen is no whole copy. Where something is taken that is no duplicate itself, but
+/// holds one or lies in one, a copy that [`operate`] could never find on the disk does not stay
+/// either: one that the tree has as in the cloud, or, where ids do not stay with their files, one
+/// of no known date or with several names. For a folder one such file in it is enough, whatever is
+/// taken.
 ///
 /// `platform` must be the one made for the tree of the plan.
 ///
@@ -88,7 +89,7 @@ pub fn left_without_copy(platform: &WinPlatform, plan: &Plan<'_>, groups: &[Grou
 }
 
 /// The groups that `items` take from and of which no copy stays once these are gone. The parents
-/// of folders are asked about once each.
+/// of folders are asked about once each. Once `entries` are stopped it goes no further.
 fn lost_groups<L: Fn(u64) -> bool + Copy>(
     tree: &Tree,
     items: &[Item],
@@ -96,9 +97,11 @@ fn lost_groups<L: Fn(u64) -> bool + Copy>(
     parent_of: impl Fn(NodeId) -> Option<NodeId>,
     entries: &mut Entries<'_, L>,
 ) -> Vec<usize> {
+    let go_on = entries.go_on();
     let mut over = Over::new(tree, items, parent_of);
     let mut lost = |group: &Group| {
         let members = group.members.iter().copied().enumerate();
+        let members = members.take_while(|_| go_on());
         let mut there = members.filter(|&(_, node)| tree.contains(node));
         if !there.clone().any(|(_, node)| over.touches(node)) {
             return false;
@@ -213,7 +216,8 @@ pub enum Withheld {
     /// there as the tree has it. What takes them is to be reviewed again.
     CopyGone,
     /// As [`CopyGone`](Self::CopyGone), but this copy could not be looked at now and may still be
-    /// as it was: it can be tried again.
+    /// as it was: it can be tried again. A copy with a folder that another program holds open, and
+    /// could delete, is in use too, until that program closes it.
     CopyUnread { path: PathBuf, why: Altered },
     /// The duplicate could not be found to be the same as the others, or is no longer what the
     /// search for duplicates saw.
@@ -339,15 +343,15 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// were shown at the review, the ones [`left_without_copy`] was asked about: the plan does not
 /// know them, and without them a duplicate is moved like any other item. They can be older than what
 /// was read again into the tree, as there: a member that the tree no longer has as the search saw
-/// it is no copy, and stays if it was chosen itself, until a new search tells what it is now. A
-/// member that an operation moved is to be taken out of its group before the next one: its number
-/// in the tree can go to a new entry, which would be taken for a changed duplicate.
+/// it is no copy, and stays if it was chosen itself, until a new search tells what it is now. What
+/// an operation moved is to be taken out of the groups with [`Group::remove`] before the next one:
+/// its number in the tree can go to a new entry, which would be taken for a changed duplicate.
 ///
 /// An item in a folder that is a member and changed since the search can by now have the content
 /// of anything in the copy. So every file there that has the size of the item, or of a file in it,
-/// has to be on the disk, and where these are many the whole copy. If thousands of items are chosen
-/// one by one in such a folder, with thousands of files of one size, that can take an hour, unless
-/// it is cancelled; after a new search it does not.
+/// has to be on the disk, each in any of the copies, and where these are many a whole copy. If
+/// thousands of items are chosen one by one in such a folder, with thousands of files of one size,
+/// that can take an hour, unless it is cancelled; after a new search it does not.
 ///
 /// On a PC whose data folder for the program is on a disk that keeps no owner of a file (exFAT,
 /// FAT32) no log opens, so nothing is moved.
@@ -582,6 +586,8 @@ where
     let hasher = kept.hasher.clone();
     // Shared, so that each folder is summed up once, and only if something asks about it.
     let mut entries = Entries::new(tree, lasting);
+    // Once cancelled each of these stops where it is: nothing is begun then, whatever they say.
+    entries.stop_with(Some(progress));
     let copies = Copies::new(tree, items, kept_copies, &mut entries);
     let told = lost_groups(tree, items, kept_copies, parent_of, &mut entries);
     let told: HashSet<usize> = told.into_iter().collect();
@@ -624,7 +630,10 @@ where
             Action::Zip { .. } => {
                 let copies = in_zips.remove(&names).unwrap_or_default();
                 let has = |survey: &Survey| {
-                    let looked = |item: &Names, place| kept.looked.get(item)?.get(place);
+                    let looked = |item: &Names, place: usize| {
+                        let looked = kept.looked.get(item)?.get(place)?;
+                        Some(looked.as_ref())
+                    };
                     Archived::new(survey, &names, copies, looked, &hasher)
                 };
                 let made = zip(tree, item.node, parts, &archives, progress, has);
@@ -768,11 +777,17 @@ where
     // any other is looked for on the disk again.
     for (node, made) in archived.iter().filter(|(node, _)| moved.contains(node)) {
         let folder = Arc::new(owned(&tree.path(*node)));
+        // Items share what was looked at, and so what became of it.
+        let mut moved: HashMap<*const Looked, (Arc<Looked>, Arc<Looked>)> = HashMap::new();
         for (item, places) in &made.copies {
             for &place in places {
                 let looked = kept.looked.get_mut(item);
                 if let Some(copy) = looked.and_then(|looked| looked.get_mut(place)) {
-                    copy.archived = Some(Arc::clone(&folder));
+                    let (_, now) = moved.entry(Arc::as_ptr(copy)).or_insert_with(|| {
+                        let now = copy.archived_in(&folder);
+                        (Arc::clone(copy), Arc::new(now))
+                    });
+                    *copy = Arc::clone(now);
                 }
             }
         }
@@ -789,7 +804,9 @@ where
         .filter(|(_, done)| matches!(done.status, Status::SetAside(_)))
         .map(|(item, _)| item.clone())
         .collect();
-    // The tree is still the one of before.
+    // The tree is still the one of before. Also after a cancel all of it is noted, as a second
+    // review of what was set aside by then goes by this alone.
+    entries.stop_with(None);
     let noted = Noted::of(&set_aside, kept_copies, parent_of, &mut entries);
     Operated {
         noted,
@@ -897,8 +914,12 @@ impl<'a> Copies<'a> {
         let mut of: HashMap<NodeId, Vec<usize>> = HashMap::new();
         let mut keep = HashMap::new();
         let mut changed = HashSet::new();
+        let go_on = entries.go_on();
         for (index, group) in groups.iter().enumerate() {
-            let members = || group.members.iter().copied().enumerate();
+            let members = || {
+                let members = group.members.iter().copied().enumerate();
+                members.take_while(|_| go_on())
+            };
             for (place, member) in members().filter(|(_, member)| taken.contains(member)) {
                 if !entries.is_as_seen(group, place) {
                     changed.insert(member);
@@ -970,6 +991,8 @@ impl<'a> Copies<'a> {
             let kinds = entries
                 .iter()
                 .map(|(names, listing)| (names.as_slice(), listing.is_some()));
+            // What reads the copy then tells that it was cancelled.
+            let kinds = kinds.take_while(|_| !progress.is_cancelled());
             let held = Hold::of(parts.platform, kinds)
                 .map_err(|(_, why)| (Withheld::Kept(mismatch(why)), keeper.clone()))?;
             let checked = cancellable(progress, |progress| {

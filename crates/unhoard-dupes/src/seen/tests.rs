@@ -426,3 +426,34 @@ fn deep_folders_are_summed_up_once_each() {
     assert_eq!(all.len(), DEPTH as usize);
     assert_eq!(asked.get(), 1);
 }
+
+/// A folder can hold millions of files.
+#[test]
+fn a_sum_is_stopped_in_the_middle_of_a_folder_and_can_be_asked_again() {
+    let records: Vec<OwnedRecord> = (0..100)
+        .flat_map(|number| {
+            let folder = record(100 + number, P, &format!("d{number}"), None);
+            let file = record(1000 + number, 100 + number, "x", Some(SAME));
+            [folder, file]
+        })
+        .chain([record(P, ROOT_FILE_ID, "p", None)])
+        .collect();
+    let tree = build(&records);
+    let top = tree.nodes_of(P)[0];
+    let whole = Sums::new(&tree, |_| true).of(top);
+    let (progress, asked) = (Progress::default(), Cell::new(0));
+    let mut sums = Sums::new(&tree, |_| {
+        asked.set(asked.get() + 1);
+        if asked.get() == 3 {
+            progress.cancel();
+        }
+        true
+    });
+    sums.stop_with(Some(&progress));
+    assert_eq!(sums.of(top), None);
+    assert_eq!(asked.get(), 3);
+    assert_eq!(sums.of(tree.nodes_of(1000)[0]), None);
+    sums.stop_with(None);
+    assert_eq!(sums.of(top), whole);
+    assert_eq!(asked.get(), 100);
+}

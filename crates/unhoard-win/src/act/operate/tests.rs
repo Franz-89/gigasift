@@ -56,6 +56,8 @@ struct Stand<'a> {
     /// Done once, right before the next move and the next deletion.
     moving: Hook<'a>,
     deleting: Hook<'a>,
+    /// Done once, when the Bin is asked whether it takes something.
+    accepting: Hook<'a>,
     /// Done once, when something is opened for the second time.
     reopening: Hook<'a>,
     opened: Cell<u32>,
@@ -164,6 +166,7 @@ impl Platform for Stand<'_> {
     }
 
     fn bin_accepts(&self, held: &StandHeld, _: &Size) -> Result<(), NoBin> {
+        run_once(&self.accepting);
         match held.named(self.refused) {
             true => Err(NoBin::TooLarge),
             false => Ok(()),
@@ -395,6 +398,7 @@ impl Disk {
             then: RefCell::new(None),
             moving: RefCell::new(None),
             deleting: RefCell::new(None),
+            accepting: RefCell::new(None),
             reopening: RefCell::new(None),
             opened: Cell::new(0),
             opening: RefCell::new(None),

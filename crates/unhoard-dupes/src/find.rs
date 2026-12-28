@@ -20,8 +20,7 @@ pub enum Kind {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Group {
     pub kind: Kind,
-    /// In node order. One that an operation moved is to be taken out once the tree knows of it:
-    /// its number can go to a new entry, which is then taken for a member that changed.
+    /// In node order. What an operation moved is to be taken out, with [`Group::remove`].
     pub members: Vec<NodeId>,
     /// What the search saw of each member, in the same order, as [`Sums`] tells it.
     /// [`Group::is_as_seen`] compares it with a tree.
@@ -111,12 +110,11 @@ fn note_seen<S: Source>(
     progress: &Progress,
 ) -> Result<(), Stopped> {
     let mut sums = Sums::new(tree, |file_id| source.lasting_id(file_id));
+    sums.stop_with(Some(progress));
     for group in groups {
-        let seen = group.members.iter().map(|&member| {
-            let go_on = !progress.is_cancelled();
-            go_on.then(|| sums.sum(member)).ok_or(Stopped)
-        });
-        group.seen = seen.collect::<Result<_, _>>()?;
+        // The tree has all members.
+        let seen = group.members.iter().map(|&member| sums.of(member));
+        group.seen = seen.collect::<Option<_>>().ok_or(Stopped)?;
     }
     Ok(())
 }

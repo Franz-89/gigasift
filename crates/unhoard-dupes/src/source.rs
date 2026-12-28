@@ -16,7 +16,8 @@ pub trait Source: Sync {
 
     /// The date of a stamp as the scan has it in the tree: in seconds since 1970, `i64::MIN` for
     /// none. The search leaves out a file with another date than in the tree, as it was written
-    /// to since the scan.
+    /// to since the scan. So it leaves out each file for which a server tells another second in a
+    /// listing than of the open file, also after a new scan.
     fn modified(&self, stamp: &Stamp) -> i64;
 
     /// Whether this id of the tree stays with its file as long as the file exists, and is given to

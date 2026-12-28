@@ -59,7 +59,7 @@ pub(super) fn review_of<'t>(
     chosen: &[usize],
 ) -> io::Result<Review<'t>> {
     let guard = Guard::new(&disk.tree, &[]).unwrap();
-    first.review_again(&guard, &disk.win, chosen)
+    first.review_again(&guard, &disk.win, chosen, &Progress::default())
 }
 
 /// The review of all that was set aside.
@@ -998,7 +998,7 @@ fn a_platform_of_another_folder_or_scan_is_refused() {
 
     // Of another folder, and of another scan than the tree's.
     for platform in [&other.win, &disk.scanned_again().1] {
-        let Err(error) = first.review_again(&guard, platform, &[0]) else {
+        let Err(error) = first.review_again(&guard, platform, &[0], &Progress::default()) else {
             panic!("reviewed");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");

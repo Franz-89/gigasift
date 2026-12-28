@@ -463,3 +463,62 @@ fn progress_counts_each_file_once_and_stays_within_the_total() {
     assert_eq!(progress.bytes_done(), disk.served_in_all());
     assert_eq!(progress.bytes_done(), progress.bytes_total());
 }
+
+#[test]
+fn a_member_taken_out_goes_with_what_was_seen_of_it() {
+    let (tree, disk, n) = world(&vec![plain(SMALL); 4]);
+    let group = run(&tree, &disk, &[]).groups.remove(0);
+    let size = |node| tree.totals(node).allocated;
+    for gone in [n[1], group.keep] {
+        let mut left = group.clone();
+        left.remove(&tree, &[], |member| member == gone);
+        let mut sums = Sums::new(&tree, |_| true);
+        assert_eq!(left.members.len(), 3);
+        assert!(!left.members.contains(&gone));
+        assert!((0..3).all(|place| left.is_as_seen(place, &mut sums)));
+        assert!(left.members.contains(&left.keep));
+        assert_eq!(left.keep == group.keep, gone != group.keep);
+        assert_eq!(left.recoverable, 2 * size(n[0]));
+    }
+
+    let mut last = group.clone();
+    last.remove(&tree, &[], |member| member != n[2]);
+    assert_eq!((last.members, last.seen.len()), (vec![n[2]], 1));
+    assert_eq!((last.keep, last.recoverable), (n[2], 0));
+
+    let mut none = group.clone();
+    none.remove(&tree, &[], |_| true);
+    assert!(none.members.is_empty() && none.seen.is_empty());
+    assert_eq!(none.recoverable, 0);
+
+    let mut same = group.clone();
+    same.remove(&tree, &[], |_| false);
+    assert_eq!(same, group);
+}
+
+/// The copy in the downloads is worse than any other also when the one to keep went.
+#[test]
+fn the_next_one_to_keep_is_chosen_as_the_first_was() {
+    let mut fixture = Fixture::new();
+    let disk = Disk::default();
+    let folders = [0; 3].map(|_| fixture.dir(TOP, Flags::default()));
+    let nodes = folders.map(|folder| {
+        let node = fixture.file(folder, SMALL as u64, Flags::default());
+        disk.put(node, plain(SMALL));
+        // So that the folders themselves are no duplicates.
+        fixture.file(folder, 1 + folder.0 as u64, Flags::default());
+        node
+    });
+    let tree = fixture.finish();
+    let transient = [folders[1]];
+    let options = Options {
+        transient: &transient,
+        ..options(1)
+    };
+    let report = find(&tree, &disk, &options, &[], &Progress::default()).unwrap();
+    let mut group = report.groups[0].clone();
+    assert_eq!(group.keep, nodes[0]);
+    group.remove(&tree, &transient, |member| member == nodes[0]);
+    assert_eq!(group.keep, nodes[2]);
+    assert_eq!(group.reason, KeepReason::OutsideTransient);
+}

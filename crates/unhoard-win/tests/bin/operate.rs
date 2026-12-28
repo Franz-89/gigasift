@@ -794,7 +794,9 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
     };
     let guard = Guard::new(&scanned.tree, &[place]).unwrap();
     let all: Vec<usize> = (0..first.outcome().set_aside.len()).collect();
-    let second = first.review_again(&guard, &scanned.platform, &all).unwrap();
+    let second = first
+        .review_again(&guard, &scanned.platform, &all, &Progress::default())
+        .unwrap();
     assert!(second.plan().lost().is_empty() && second.plan().refused().is_empty());
     assert!(second.left_without_copy().is_empty());
     let deleted = paths(&scanned.tree, second.plan().items());
@@ -872,7 +874,7 @@ fn of_two_operations_the_second_does_not_delete_the_last_copy() {
     let before = snapshot(&scanned.at("q"));
 
     let reviews = operations.each_ref().map(|operated| {
-        let review = operated.review_again(&guard, &scanned.platform, &[0]);
+        let review = operated.review_again(&guard, &scanned.platform, &[0], &Progress::default());
         let review = review.unwrap();
         assert!(review.left_without_copy().is_empty());
         review
@@ -953,7 +955,9 @@ fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
     assert_eq!(moved_in, expected);
 
     let guard = Guard::new(&scanned.tree, &[]).unwrap();
-    let second = first.review_again(&guard, &scanned.platform, &[0]).unwrap();
+    let second = first
+        .review_again(&guard, &scanned.platform, &[0], &Progress::default())
+        .unwrap();
     assert_eq!(paths(&scanned.tree, second.plan().items()), ["big.bin"]);
     let consent = Irrevocable::confirmed_by_user();
     let progress = Progress::default();

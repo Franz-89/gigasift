@@ -57,6 +57,37 @@ pub(crate) fn arrange(
         .collect()
 }
 
+impl Group {
+    /// Takes out the members that are `gone`, with what the search saw of them, once an operation
+    /// moved them. Their numbers in the tree can go to new entries, which would then be taken for
+    /// members that changed.
+    ///
+    /// The group is to be kept also with one member left: only by it the user is told that the
+    /// last copy goes. If the one to keep is gone, another is suggested, with `transient` as in
+    /// [`Options`](crate::Options); what the search kept or not around it does not count any more.
+    /// `tree` is that of the group, brought up to date or not.
+    pub fn remove(&mut self, tree: &Tree, transient: &[NodeId], gone: impl Fn(NodeId) -> bool) {
+        let mut members = self.members.iter();
+        self.seen
+            .retain(|_| members.next().is_some_and(|&member| !gone(member)));
+        self.members.retain(|&member| !gone(member));
+        let there = self.members.iter().copied();
+        let there: Vec<NodeId> = there.filter(|&member| tree.contains(member)).collect();
+        if gone(self.keep) && !there.is_empty() {
+            (self.keep, self.reason) = Places::new(tree, transient).choose(&there);
+        }
+        self.recoverable = recoverable(tree, self.kind, &there, self.keep).unwrap_or(0);
+    }
+}
+
+/// What the members but `keep` take up on the disk, `None` if deleting them could gain nothing.
+fn recoverable(tree: &Tree, kind: Kind, members: &[NodeId], keep: NodeId) -> Option<u64> {
+    let others = members.iter().filter(|&&member| member != keep);
+    let gains = others.filter(|&&member| kind == Kind::Folders || !has_several_names(tree, member));
+    let sizes = gains.map(|&member| tree.totals(member).allocated);
+    sizes.reduce(u64::saturating_add)
+}
+
 /// `None` if deleting a copy could gain nothing.
 fn settle(tree: &Tree, places: &mut Places<'_>, kind: Kind, alike: Alike) -> Option<Group> {
     let mut members = alike.members;
@@ -65,15 +96,8 @@ fn settle(tree: &Tree, places: &mut Places<'_>, kind: Kind, alike: Alike) -> Opt
         return None;
     }
     let (keep, reason) = places.choose(&members);
-    let mut gains = false;
-    let mut recoverable: u64 = 0;
-    for &member in members.iter().filter(|&&member| member != keep) {
-        if kind == Kind::Folders || !has_several_names(tree, member) {
-            gains = true;
-            recoverable = recoverable.saturating_add(tree.totals(member).allocated);
-        }
-    }
-    gains.then_some(Group {
+    let recoverable = recoverable(tree, kind, &members, keep)?;
+    Some(Group {
         kind,
         members,
         // Only once all groups are known.

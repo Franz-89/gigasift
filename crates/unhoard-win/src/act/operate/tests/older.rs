@@ -1,13 +1,16 @@
 //! Groups older than the tree: something was read again into it since they were found, and a
 //! member that is no longer what the search saw is no copy.
 
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use unhoard_core::change::{OwnedLink, OwnedRecord};
 
+use super::forgood::{Review, carry_out};
 use super::forgood::{delete, found, lost, review, set_aside, with};
 use super::holders::{holder_of_a_folder, holders, no_copy_found, opened, rescanned};
 use super::*;
+use crate::act::hooks::{Step, at, forget};
 use crate::act::operate::notes::{Entries, LIKES, Noted};
 
 fn told(disk: &Disk, groups: &[Group], recycle: &[&str]) -> Vec<usize> {
@@ -669,7 +672,15 @@ fn the_files_of_a_copy_are_sorted_by_size_once_for_all_items() {
     let noted = Noted::of(plan.items(), &groups, parent_of, &mut entries);
     let again = noted.find(plan.items(), &mut entries);
 
-    assert_eq!(again.taken[0].needs.len(), FILES * FILES);
+    let needs = &again.taken[0].needs;
+    assert_eq!(needs.len(), FILES);
+    assert_eq!(needs[0].1.len(), FILES);
+    // One list for all.
+    assert!(
+        needs
+            .iter()
+            .all(|(_, list)| list.as_ptr() == needs[0].1.as_ptr())
+    );
     assert_eq!(again.sized, FILES);
 }
 
@@ -716,4 +727,143 @@ fn cancel_is_answered_between_the_files_that_an_item_needs() {
     let status = &outcome.results[0].status;
     let cancelled = matches!(status, Status::Skipped(Skip::Cancelled));
     assert!(cancelled, "{status:?}");
+}
+
+/// What was found of each file is kept for the second look, for all items at once.
+#[test]
+fn what_was_looked_at_for_many_items_is_kept_once() {
+    const FILES: usize = 10;
+    let (disk, groups) = many_of_one_size(FILES);
+    let chosen: Vec<String> = (0..FILES).map(|number| format!("p/one/{number}")).collect();
+    let chosen: Vec<&str> = chosen.iter().map(String::as_str).collect();
+
+    let done = disk.operated(&disk.plan(&chosen, &[]), &groups);
+
+    assert_eq!(in_bin(done.outcome()), FILES);
+    let looked: Vec<_> = done.kept.looked.values().collect();
+    assert_eq!(looked.len(), FILES);
+    assert!(looked.iter().all(|looked| looked.len() == FILES));
+    let kept: HashSet<_> = looked.into_iter().flatten().map(Arc::as_ptr).collect();
+    assert_eq!(kept.len(), FILES);
+    assert_eq!(deleted(&disk.free(done)), FILES);
+}
+
+/// Cancels at the third such step from now. The one after it is waited for: [`forget`] says that it
+/// did not come.
+fn cancel_at_the_third(step: Step) -> Rc<Progress> {
+    let progress = Rc::new(Progress::default());
+    let cancel = Rc::clone(&progress);
+    at(step, || ());
+    at(step, || ());
+    at(step, move || cancel.cancel());
+    at(step, || ());
+    progress
+}
+
+#[test]
+fn cancel_is_answered_while_the_needs_of_many_items_are_noted() {
+    const FILES: usize = 10;
+    for step in [Step::CopySorted, Step::NeedNoted] {
+        let (mut disk, groups) = many_of_one_size(FILES);
+        let chosen: Vec<String> = (0..FILES).map(|number| format!("p/one/{number}")).collect();
+        let chosen: Vec<&str> = chosen.iter().map(String::as_str).collect();
+        let plan = disk.plan(&chosen, &[]);
+        let (stand, archives) = (disk.stand(&[], &[]), Archives::default());
+
+        let progress = cancel_at_the_third(step);
+        let outcome = disk.operate_on(&plan, &stand, &archives, &groups, &progress);
+
+        assert!(forget(step), "{step:?}");
+        assert!(matches!(outcome.stopped, Some(Stop::Cancelled)));
+        assert_eq!(outcome.results.len(), FILES);
+        let results = outcome.results.iter();
+        let mut statuses = results.map(|done| &done.status);
+        assert!(statuses.all(|status| matches!(status, Status::NotReached)));
+        assert!(chosen.iter().all(|path| disk.at(path).exists()));
+        drop((plan, stand));
+
+        let names: Vec<String> = (0..FILES).map(|number| number.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let first = set_aside(&mut disk, &groups, &chosen, &names);
+        let all: Vec<usize> = (0..FILES).collect();
+        let guard = Guard::new(&disk.tree, &[]).unwrap();
+
+        let progress = cancel_at_the_third(step);
+        let again = first.review_again(&guard, &disk.win, &all, &progress);
+
+        assert!(forget(step), "{step:?}");
+        let error = again.err().expect("cancelled");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let again: Review<'_> = review(&disk, &first);
+        assert_eq!(again.plan().items().len(), FILES);
+    }
+}
+
+/// What was set aside before a cancel is known to a second review as if there had been none.
+#[test]
+fn what_was_set_aside_before_a_cancel_keeps_its_groups() {
+    let (mut disk, groups) = holders(&["p", "q"]);
+    let first = {
+        let plan = disk.plan(&["p/dir"], &[]);
+        let progress = Progress::default();
+        let stand = disk.stand(&["dir"], &[]);
+        // The Bin is asked once the item is held, after all looks.
+        *stand.accepting.borrow_mut() = Some(Box::new(|| progress.cancel()));
+        let parts = Parts {
+            platform: &stand,
+            source: &DupeSource::new(&disk.win, &disk.tree),
+            archive: &ArchivePlatform,
+        };
+        let first = operate_with(&plan, &parts, &groups, &disk.data(), &progress);
+        assert!(progress.is_cancelled());
+        first.unwrap()
+    };
+    assert_eq!(first.outcome().set_aside.len(), 1);
+
+    let change = gone(&disk, "q/dir/x");
+    disk.tree.apply(&[change]);
+
+    assert_eq!(lost(&review(&disk, &first)), [["p/dir"]]);
+}
+
+/// Once moved, its number can go to anything.
+#[test]
+fn of_a_group_whose_other_members_were_moved_the_last_copy_is_told() {
+    let (mut disk, mut groups) = holders(&["p", "q", "r"]);
+    for path in ["p/dir/x", "q/dir/x"] {
+        let done = carry_out(&disk, &groups, &[path], &disk.stand(&[], &[]));
+        assert_eq!(in_bin(done.outcome()), 1);
+        let node = disk.node(path);
+        disk.tree.apply(&done.outcome().changes);
+        groups[0].remove(&disk.tree, &[], |member| member == node);
+    }
+    assert_eq!(groups[0].members, [disk.node("r/dir/x")]);
+    assert_eq!(groups[0].keep, disk.node("r/dir/x"));
+    assert_eq!(told(&disk, &groups, &["r/dir"]), [0]);
+    let plan = disk.plan(&["r/dir/x"], &[]);
+    let outcome = disk.operate(&plan, &groups);
+    let why = withheld(&outcome, 0);
+    assert!(matches!(why, Withheld::NoCopyStays), "{why}");
+}
+
+/// Whether a folder can be known again takes a look at all it holds.
+#[test]
+fn what_a_folder_holds_is_counted_until_it_is_stopped() {
+    let (disk, _) = many_of_one_size(10);
+    let folder = disk.node("p");
+    let (progress, asked) = (Progress::default(), Cell::new(0));
+    // First about `p`, then about what is in `one`, and then about what is beside that.
+    let mut entries = Entries::new(&disk.tree, |_| {
+        asked.set(asked.get() + 1);
+        if asked.get() == 2 {
+            progress.cancel();
+        }
+        true
+    });
+    entries.stop_with(Some(&progress));
+    assert_eq!(entries.below(folder), None);
+    assert_eq!(asked.get(), 1 + 11);
+    entries.stop_with(None);
+    // The file beside it, the folder, and the new one in there.
+    assert_eq!(entries.below(folder), Some(10 + 3));
 }

@@ -55,6 +55,10 @@ pub enum Step {
     KindAsked,
     /// The folder of the log is held, and nothing in it has been looked at.
     LogFolderHeld,
+    /// A file of a copy was put with those of its size.
+    CopySorted,
+    /// What an item in a changed folder needs of a copy was noted.
+    NeedNoted,
 }
 
 /// What Windows can be made to refuse, as a server that is gone or a filter would.

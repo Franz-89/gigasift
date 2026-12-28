@@ -19,7 +19,7 @@ use super::{Names, Withheld, owned};
 use crate::walk::unix_time;
 
 /// What was at a path of the disk at one moment.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Looked {
     pub(super) names: Names,
     /// The id where it lasts.
@@ -37,6 +37,14 @@ impl Looked {
     /// Whether the other was the same, at the same path.
     pub(super) fn same(&self, other: &Self) -> bool {
         (self.id, self.itself, self.ids) == (other.id, other.itself, other.ids)
+    }
+
+    /// The same, for which the archive of this folder stands now.
+    pub(super) fn archived_in(&self, folder: &Arc<Names>) -> Self {
+        Self {
+            archived: Some(Arc::clone(folder)),
+            ..self.clone()
+        }
     }
 }
 
@@ -235,13 +243,16 @@ struct Wanted {
     next: usize,
     /// The last of those that may still be as the tree has it, as it could not be looked at.
     unread: Option<(Names, Altered)>,
+    /// What was found last, which is the same for every item as long as nothing changes.
+    found: Option<Arc<Looked>>,
 }
 
 /// What has to be found on the disk before each item goes.
 pub(super) struct Stays<'e, 'a, L> {
     tree: &'a Tree,
     wanted: Vec<Wanted>,
-    of: HashMap<NodeId, Vec<usize>>,
+    /// The places in `wanted` for each item, in lists that items share.
+    of: HashMap<NodeId, Vec<Rc<[usize]>>>,
     entries: &'e mut Entries<'a, L>,
     hasher: &'e RandomState,
     folders: Folders<'a>,
@@ -257,21 +268,30 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
         hasher: &'e RandomState,
     ) -> Self {
         let mut wanted: Vec<Wanted> = Vec::new();
-        let mut of: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        let mut of: HashMap<NodeId, Vec<Rc<[usize]>>> = HashMap::new();
         for group in groups {
             let copies = Rc::new(group.stays);
             let mut places: HashMap<Names, usize> = HashMap::new();
-            for (item, below) in group.needs {
-                let place = *places.entry(below).or_insert_with_key(|below| {
-                    wanted.push(Wanted {
-                        copies: Rc::clone(&copies),
-                        below: below.clone(),
-                        next: 0,
-                        unread: None,
-                    });
-                    wanted.len() - 1
+            // By where each list of names is, which stays there as long as the group does.
+            let mut lists: HashMap<*const Names, Rc<[usize]>> = HashMap::new();
+            for (item, likes) in &group.needs {
+                let list = lists.entry(likes.as_ptr()).or_insert_with(|| {
+                    let place = |below: &Names| {
+                        *places.entry(below.clone()).or_insert_with_key(|below| {
+                            wanted.push(Wanted {
+                                copies: Rc::clone(&copies),
+                                below: below.clone(),
+                                next: 0,
+                                unread: None,
+                                found: None,
+                            });
+                            wanted.len() - 1
+                        })
+                    };
+                    likes.iter().map(place).collect()
                 });
-                of.entry(items[item].node).or_default().push(place);
+                let lists = of.entry(items[*item].node).or_default();
+                lists.push(Rc::clone(list));
             }
         }
         Self {
@@ -292,10 +312,11 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
         platform: &P,
         progress: &Progress,
         differs: &mut Vec<Names>,
-    ) -> Result<Vec<Looked>, Withheld> {
-        let places = self.of.remove(&item).unwrap_or_default().into_iter();
+    ) -> Result<Vec<Arc<Looked>>, Withheld> {
+        let lists = self.of.remove(&item).unwrap_or_default();
+        let places = lists.iter().flat_map(|list| list.iter());
         let found: Result<_, _> = places
-            .map(|place| self.copy(place, platform, progress, differs))
+            .map(|&place| self.copy(place, platform, progress, differs))
             .collect();
         found.inspect_err(|_| {
             if !progress.is_cancelled() {
@@ -310,7 +331,7 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
         platform: &P,
         progress: &Progress,
         differs: &mut Vec<Names>,
-    ) -> Result<Looked, Withheld> {
+    ) -> Result<Arc<Looked>, Withheld> {
         loop {
             // One item can need many files, and the look at a file does not ask.
             if progress.is_cancelled() {
@@ -328,7 +349,16 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
             };
             if let Some(node) = self.folders.below(copy, &wanted.below) {
                 match self.as_known(node, platform, progress) {
-                    Ok(looked) => return Ok(looked),
+                    Ok(looked) => {
+                        let found = &mut self.wanted[place].found;
+                        let same = found.take().filter(|found| {
+                            (&found.names, found.holds) == (&looked.names, looked.holds)
+                                && found.same(&looked)
+                        });
+                        return Ok(Arc::clone(
+                            found.insert(same.unwrap_or_else(|| Arc::new(looked))),
+                        ));
+                    }
                     Err(_) if progress.is_cancelled() => continue,
                     Err(why) => {
                         let names = owned(&self.tree.path(node));

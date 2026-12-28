@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use unhoard_core::record::Flags;
+use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 
 use crate::Group;
@@ -36,6 +37,7 @@ impl Group {
 pub struct Sums<'a, L> {
     tree: &'a Tree,
     lasting: L,
+    until: Option<&'a Progress>,
     folders: HashMap<NodeId, Sum>,
     /// The paths of folders, each as one number.
     ways: HashMap<NodeId, u64>,
@@ -69,33 +71,45 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
         Self {
             tree,
             lasting,
+            until: None,
             folders: HashMap::new(),
             ways: HashMap::new(),
             linked: HashMap::new(),
         }
     }
 
-    /// `None` if the tree does not have the node.
-    pub fn of(&mut self, node: NodeId) -> Option<u64> {
-        self.tree.contains(node).then(|| self.sum(node))
+    /// From now on [`of`](Self::of) answers `None` once `progress` is cancelled, also in the middle
+    /// of a folder. With `None` here it goes to the end again.
+    pub fn stop_with(&mut self, progress: Option<&'a Progress>) {
+        self.until = progress;
     }
 
-    /// The tree must have the node.
-    pub(crate) fn sum(&mut self, node: NodeId) -> u64 {
+    fn is_stopped(&self) -> bool {
+        self.until.is_some_and(Progress::is_cancelled)
+    }
+
+    /// `None` if the tree does not have the node.
+    pub fn of(&mut self, node: NodeId) -> Option<u64> {
+        let there = self.tree.contains(node) && !self.is_stopped();
+        there.then(|| self.sum(node))?
+    }
+
+    /// `None` if it was stopped. The tree must have the node.
+    fn sum(&mut self, node: NodeId) -> Option<u64> {
         let sum = match kind(self.tree, node) {
-            FOLDER => self.folder(node),
+            FOLDER => self.folder(node)?,
             LINK => A_LINK,
             _ => self.file(node),
         };
         if !sum.by_path {
-            return sum.value;
+            return Some(sum.value);
         }
         let above = self.tree.parent(node).map_or(0, |folder| self.way(folder));
         let way = step(above, self.tree.name(node));
-        digest(PLACED, |hasher| {
+        Some(digest(PLACED, |hasher| {
             hasher.update(&sum.value.to_le_bytes());
             hasher.update(&way.to_le_bytes());
-        })
+        }))
     }
 
     fn file(&mut self, node: NodeId) -> Sum {
@@ -130,9 +144,10 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
         })
     }
 
-    fn folder(&mut self, folder: NodeId) -> Sum {
+    /// `None` if it was stopped. What was summed up by then is kept.
+    fn folder(&mut self, folder: NodeId) -> Option<Sum> {
         if let Some(&known) = self.folders.get(&folder) {
-            return known;
+            return Some(known);
         }
         let tree = self.tree;
         // Each folder before those it holds.
@@ -140,6 +155,9 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
         let mut next = 0;
         while let Some(&node) = order.get(next) {
             next += 1;
+            if self.is_stopped() {
+                return None;
+            }
             if self.folders.contains_key(&node) {
                 continue;
             }
@@ -150,6 +168,9 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
         }
         let mut entries: Vec<(&[u8], u8, u64)> = Vec::new();
         for &node in order.iter().rev() {
+            if self.is_stopped() {
+                return None;
+            }
             if self.folders.contains_key(&node) {
                 continue;
             }
@@ -176,7 +197,7 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
             });
             self.folders.insert(node, Sum { value, by_path });
         }
-        self.folders[&folder]
+        self.folders.get(&folder).copied()
     }
 
     /// The path of a folder.
