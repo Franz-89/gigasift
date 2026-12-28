@@ -82,7 +82,7 @@ jobs:
         os: [windows-11-arm]
         file-system: [NTFS, ReFS, exFAT]
         include:
-          - tests: ours::mounted_only_in_a_folder,ours::diagnose_the_mounted_folder
+          - tests: ours::diagnose_the_mounted_folder,ours::nobody_comes_between,ours::a_failed_move_leaves_all_as_it_was,ours::mounted_only_in_a_folder
             size: 4096
           - os: windows-2025
             file-system: NTFS, large

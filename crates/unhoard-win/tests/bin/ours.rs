@@ -767,6 +767,8 @@ fn mounted_only_in_a_folder() {
 fn diagnose_the_mounted_folder() {
     let disk = Disk::new();
     shell(&["query".into()]);
+    let user = disk.user_folder();
+    let user = user.strip_prefix(&disk.root).unwrap().to_owned();
     let real = disk.folder();
     file(real.join("a.txt"), 10);
     let name = real.file_name().unwrap();
@@ -795,9 +797,7 @@ fn diagnose_the_mounted_folder() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
-            for entry in
-                entries_in(&mounted.join(disk.user_folder().strip_prefix(&disk.root).unwrap()))
-            {
+            for entry in entries_in(&mounted.join(&user)) {
                 if there(&entry.content) {
                     fs::rename(&entry.content, &item).unwrap();
                 }
