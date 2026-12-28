@@ -109,13 +109,21 @@ pub fn left_without_copy_for_good(plan: &FinalPlan<'_>, groups: &[Group]) -> Vec
     let tree = plan.tree();
     let mut lost = without_copy(tree, plan.items(), groups);
     let taken: HashSet<NodeId> = plan.items().iter().map(|item| item.node).collect();
+    let mut around: HashSet<NodeId> = HashSet::new();
+    for &item in &taken {
+        let mut node = item;
+        while let Some(parent) = tree.parent(node) {
+            if !around.insert(parent) {
+                break;
+            }
+            node = parent;
+        }
+    }
     // At, around or below an item.
     let touched = |member: NodeId| {
         tree.contains(member)
-            && (iter::successors(Some(member), |&n| tree.parent(n)).any(|n| taken.contains(&n))
-                || taken.iter().any(|&item| {
-                    iter::successors(Some(item), |&n| tree.parent(n)).any(|n| n == member)
-                }))
+            && (around.contains(&member)
+                || iter::successors(Some(member), |&n| tree.parent(n)).any(|n| taken.contains(&n)))
     };
     lost.retain(|&group| groups[group].members.iter().copied().any(touched));
     lost
