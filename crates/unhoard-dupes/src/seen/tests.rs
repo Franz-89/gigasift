@@ -353,6 +353,23 @@ fn trees_of_both_scanners_have_the_same_sums() {
     assert_ne!(now[0], now[1]);
 }
 
+/// The scanners do not agree on the id, size and date of one, and no member holds one.
+#[test]
+fn a_link_is_told_by_its_name_alone() {
+    let sum_with = |file_id: u64, name: &str, modified: i64| {
+        let mut link = record(file_id, P + 2, name, None);
+        link.flags = Flags::DIRECTORY | Flags::LINK;
+        link.modified = modified;
+        let mut records = folders();
+        records.push(link);
+        let tree = build(&records);
+        Sums::new(&tree, |id| id != 31).of(tree.nodes_of(P)[0])
+    };
+    let sum = sum_with(30, "link", DATE);
+    assert_eq!(sum, sum_with(31, "link", 0));
+    assert_ne!(sum, sum_with(30, "other", DATE));
+}
+
 #[test]
 fn a_member_that_the_tree_or_the_list_does_not_have_is_not_as_seen() {
     let mut found = found(&files(), true);

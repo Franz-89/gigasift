@@ -47,6 +47,12 @@ struct Sum {
     by_path: bool,
 }
 
+/// No member is a link or holds one when it is found, so it matters only that this is one.
+const A_LINK: Sum = Sum {
+    value: 0,
+    by_path: false,
+};
+
 /// First in what is digested, so that nothing of one sort is taken for another.
 const FILE: u8 = 0;
 const FOLDER: u8 = 1;
@@ -75,7 +81,8 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
     pub(crate) fn sum(&mut self, node: NodeId) -> u64 {
         let sum = match kind(self.tree, node) {
             FOLDER => self.folder(node),
-            kind => self.leaf(node, kind),
+            LINK => A_LINK,
+            _ => self.file(node),
         };
         if !sum.by_path {
             return sum.value;
@@ -88,17 +95,13 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
         })
     }
 
-    /// A file, or a link of whatever sort.
-    fn leaf(&mut self, node: NodeId, kind: u8) -> Sum {
+    fn file(&mut self, node: NodeId) -> Sum {
         let file_id = self.tree.file_id(node);
         let size = self.size(node, file_id);
         let id = (self.lasting)(file_id).then_some(file_id);
-        let value = digest(kind, |hasher| {
-            // Those of a link are told in one way by one scanner, and in another by the other.
-            if kind == FILE {
-                hasher.update(&size.to_le_bytes());
-                hasher.update(&self.tree.totals(node).newest.to_le_bytes());
-            }
+        let value = digest(FILE, |hasher| {
+            hasher.update(&size.to_le_bytes());
+            hasher.update(&self.tree.totals(node).newest.to_le_bytes());
             if let Some(id) = id {
                 hasher.update(&id.to_le_bytes());
             }
@@ -148,7 +151,8 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
                 let kind = kind(tree, child);
                 let sum = match kind {
                     FOLDER => self.folders[&child],
-                    _ => self.leaf(child, kind),
+                    LINK => A_LINK,
+                    _ => self.file(child),
                 };
                 by_path |= sum.by_path;
                 entries.push((tree.name(child), kind, sum.value));

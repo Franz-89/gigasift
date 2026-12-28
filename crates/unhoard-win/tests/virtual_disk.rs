@@ -867,10 +867,15 @@ fn index_and_walk_agree_on_ntfs() {
     let lasting = |id| id < 0xFFFF_FFFF_0000_0000;
     let mut by_index = Sums::new(&index.tree, lasting);
     let mut by_walk = Sums::new(&walk.tree, lasting);
+    let mut differences = Vec::new();
     for (key, &node) in &indexed {
-        let name = String::from_utf8_lossy(&key.join(&b'/')).into_owned();
-        assert_eq!(by_index.of(node), by_walk.of(walked[key]), "{name}");
+        if by_index.of(node) != by_walk.of(walked[key]) {
+            let told = |tree: &Tree, node| (tree.file_id(node), tree.flags(node), tree.own(node));
+            let (index, walk) = (told(&index.tree, node), told(&walk.tree, walked[key]));
+            differences.push(format!("{}: {index:?}, {walk:?}", shown(key)));
+        }
     }
+    report("what a search sees", differences);
 
     // The space each takes, against what Windows says. The index counts every stream that
     // has clusters; a listing only the content, or its size rounded up to 8 bytes while it

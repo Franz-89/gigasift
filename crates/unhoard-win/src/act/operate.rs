@@ -63,12 +63,12 @@ use notes::{Again, Entries, Noted};
 use stays::{Archived, Stays};
 
 /// The groups, by their place in the list, that the plan takes from and of which it leaves no
-/// copy, folders chosen whole included. A group of which it takes nothing is not told, also if
-/// none of its copies is there any more. A copy that is zipped stays in the archive; a folder out of which something
-/// is chosen is no whole copy. Where something is taken that is no duplicate itself, but holds
-/// one or lies in one, a copy that [`operate`] could never find on the disk does not stay either:
-/// one that the tree has as in the cloud, or, where ids do not stay with their files, one of no
-/// known date or with several names.
+/// copy, folders chosen whole included. A group of which it takes nothing is not told, also if none
+/// of its copies is there any more. A copy that is zipped stays in the archive; a folder out of
+/// which something is chosen is no whole copy. Where something is taken that is no duplicate
+/// itself, but holds one or lies in one, a copy that [`operate`] could never find on the disk does
+/// not stay either: one that the tree has as in the cloud, or, where ids do not stay with their
+/// files, one of no known date or with several names.
 ///
 /// `platform` must be the one made for the tree of the plan.
 ///
