@@ -35,6 +35,10 @@ pub enum Step {
     ItemCounted,
     /// The card of an item is in the Bin, and the item is not yet.
     CardWritten,
+    /// What stands for an original was asked what it is, and is not held yet.
+    KindAsked,
+    /// The folder of the log is held, and nothing in it has been looked at.
+    LogFolderHeld,
 }
 
 /// What Windows can be made to refuse, as a server that is gone or a filter would.

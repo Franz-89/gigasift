@@ -83,6 +83,12 @@ pub struct Held {
     pub(super) around: Vec<File>,
 }
 
+impl AsRef<Held> for Held {
+    fn as_ref(&self) -> &Held {
+        self
+    }
+}
+
 /// What an item was at one moment, finer than the caller can tell.
 #[derive(PartialEq, Eq, Debug)]
 pub(super) struct Seen {
@@ -215,7 +221,7 @@ impl Grip {
 }
 
 /// What tells an open file, folder or link from any other, also from one at the same path.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Same {
     /// `None` where the file system tells none.
     identity: Option<Identity>,

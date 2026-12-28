@@ -633,7 +633,10 @@ fn refuses_every_flip(large_from: u64) {
         archive: &path,
     };
     let records = job.write(File::create_new(&path).unwrap()).unwrap();
-    let check = || verify(&path, &path, &survey, &records, &progress);
+    let check = || {
+        let file = File::open(&path).unwrap();
+        verify(&file, &path, &survey, &records, &progress)
+    };
     check().unwrap();
 
     let good = fs::read(&path).unwrap();

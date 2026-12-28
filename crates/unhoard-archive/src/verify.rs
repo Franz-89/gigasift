@@ -19,7 +19,7 @@ use crate::write::{BUFFER, Record};
 /// The zip reader decompresses every entry. All the rest of the file is compared
 /// byte for byte with what it has to be, leaving no room for anything else.
 pub(crate) fn verify(
-    temporary: &Path,
+    temporary: &File,
     archive: &Path,
     survey: &Survey,
     records: &[Record],
@@ -28,7 +28,7 @@ pub(crate) fn verify(
     let compressed = verify_data(temporary, archive, survey, records, progress)?;
     let failure = |e| io_failure(archive, e);
     let mut file = Cursor {
-        file: File::open(temporary).map_err(failure)?,
+        file: temporary,
         position: 0,
     };
     let expected = || {
@@ -74,14 +74,13 @@ pub(crate) fn verify(
 
 /// Decompresses every entry, and returns the compressed size of each.
 fn verify_data(
-    temporary: &Path,
+    temporary: &File,
     archive: &Path,
     survey: &Survey,
     records: &[Record],
     progress: &Progress,
 ) -> Result<Vec<u64>, Error> {
-    let file = File::open(temporary).map_err(|e| io_failure(archive, e))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| broken(archive, e))?;
+    let mut zip = ZipArchive::new(temporary).map_err(|e| broken(archive, e))?;
     let entries = survey.entries();
     if zip.len() != entries.len() || records.len() != entries.len() {
         return Err(corrupt(archive));
@@ -118,12 +117,12 @@ fn verify_data(
 }
 
 /// Reads an archive front to back.
-struct Cursor {
-    file: File,
+struct Cursor<'a> {
+    file: &'a File,
     position: u64,
 }
 
-impl Cursor {
+impl Cursor<'_> {
     /// Whether exactly these bytes come next.
     fn holds(&mut self, expected: &[u8]) -> io::Result<bool> {
         let mut found = vec![0; expected.len()];
