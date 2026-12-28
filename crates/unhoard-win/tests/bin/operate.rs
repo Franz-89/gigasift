@@ -654,6 +654,14 @@ fn cancelled_halfway_the_rest_stays() {
     scanned.assert_agrees(outcome, &[]);
 }
 
+/// Every file and folder of the raw folder of the Bin, whether or not Windows would show it.
+fn bin_raw(disk: &Disk) -> BTreeMap<PathBuf, Vec<u8>> {
+    match disk.bin().is_dir() {
+        true => bin_now(disk),
+        false => BTreeMap::new(),
+    }
+}
+
 /// The path of each item below the root, in the order of the items.
 fn paths(tree: &Tree, items: &[Item]) -> Vec<String> {
     let path = |item: &Item| {
@@ -718,6 +726,8 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
         .map(|path| (path, snapshot(&scanned.at(path))))
         .into();
 
+    let bin = bin_raw(&disk);
+
     let first = operate(&scanned.platform, &plan, &groups, &Progress::default()).unwrap();
 
     for done in &first.outcome().results {
@@ -741,7 +751,7 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
     let guard = Guard::new(&scanned.tree, &[place]).unwrap();
     let second = review_set_aside(&guard, &first.outcome().set_aside, &scanned.platform);
     assert!(second.lost().is_empty() && second.refused().is_empty());
-    assert!(left_without_copy_for_good(&second, &groups).is_empty());
+    assert!(left_without_copy_for_good(&second, &groups, &first).is_empty());
     let deleted = paths(&scanned.tree, second.items());
     let mut listed = deleted.clone();
     listed.sort();
@@ -751,7 +761,15 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
 
     let consent = Irrevocable::confirmed_by_user();
     let progress = Progress::default();
-    let done = delete_for_good(&scanned.platform, second, consent, &groups, &progress).unwrap();
+    let done = delete_for_good(
+        &scanned.platform,
+        second,
+        consent,
+        &groups,
+        &first,
+        &progress,
+    )
+    .unwrap();
 
     assert!(done.stopped.is_none(), "{:?}", done.stopped);
     for item in &done.results {
@@ -762,6 +780,11 @@ fn what_the_bin_is_off_for_is_set_aside_and_deleted_for_good() {
     }
     assert_untouched();
     assert!(disk.entries().is_empty());
+    assert_eq!(
+        bin_raw(&disk).keys().collect::<Vec<_>>(),
+        bin.keys().collect::<Vec<_>>()
+    );
+    assert!(bin_raw(&disk) == bin, "the Bin was written to");
     assert!(done.freed >= 270_000, "{}", done.freed);
     let mut logged = entries(&moved, Action::Recycle, "set aside");
     logged.extend(entries(&deleted, Action::DeleteForGood, "deleted"));
@@ -791,6 +814,8 @@ fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
     let guard = Guard::new(&scanned.tree, &[]).unwrap();
     let plan = Plan::new(&guard, &requests);
 
+    let empty = bin_raw(&disk);
+
     let first = operate(&scanned.platform, &plan, &[], &Progress::default()).unwrap();
 
     let outcome = first.outcome();
@@ -809,13 +834,25 @@ fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
     assert_eq!(in_the_bin.len(), 1);
     assert_eq!(in_the_bin[0].original, small.to_str().unwrap());
     let stays = [&in_the_bin[0].card, &in_the_bin[0].content].map(|path| (snapshot(path), path));
+    let bin = bin_raw(&disk);
+    let moved_in: Vec<_> = bin
+        .keys()
+        .filter(|path| !empty.contains_key(*path))
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("$I") || name.starts_with("$R")
+        })
+        .collect();
+    let mut expected = [&in_the_bin[0].card, &in_the_bin[0].content];
+    expected.sort();
+    assert_eq!(moved_in, expected);
 
     let guard = Guard::new(&scanned.tree, &[]).unwrap();
     let second = review_set_aside(&guard, &outcome.set_aside, &scanned.platform);
     assert_eq!(paths(&scanned.tree, second.items()), ["big.bin"]);
     let consent = Irrevocable::confirmed_by_user();
     let progress = Progress::default();
-    let done = delete_for_good(&scanned.platform, second, consent, &[], &progress).unwrap();
+    let done = delete_for_good(&scanned.platform, second, consent, &[], &first, &progress).unwrap();
 
     assert!(
         matches!(done.results[0].status, Status::Deleted),
@@ -824,6 +861,11 @@ fn too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it() {
     assert!(!there(&big));
     assert!(done.freed >= 30 * MB, "{}", done.freed);
     assert_eq!(disk.entries().len(), 1);
+    assert_eq!(
+        bin_raw(&disk).keys().collect::<Vec<_>>(),
+        bin.keys().collect::<Vec<_>>()
+    );
+    assert!(bin_raw(&disk) == bin, "the Bin was written to");
     for (before, path) in &stays {
         assert!(snapshot(path) == *before, "{}", path.display());
     }

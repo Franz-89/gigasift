@@ -50,6 +50,7 @@ impl Tree {
         if changes.is_empty() {
             return;
         }
+        self.updates += 1;
         let mut update = Update::default();
         let edits = self.edits(changes, name_limit, &mut update);
         self.remove_names(&edits, &mut update);
@@ -486,6 +487,7 @@ impl Tree {
     fn take_slot(&mut self, node: Node) -> u32 {
         match self.free.pop() {
             Some(n) => {
+                self.taken_again.insert(n, self.updates);
                 self.nodes[n as usize] = node;
                 n
             }
@@ -737,6 +739,40 @@ mod tests {
         let sorted = |list: &[u32]| list.is_sorted_by_key(|&n| (tree.nodes[n as usize].file_id, n));
         assert!(sorted(&tree.by_file_id));
         assert_eq!(tree.nodes_of(17).len(), 2);
+    }
+
+    #[test]
+    fn an_id_given_again_is_told_by_the_update_that_gave_it() {
+        let set = |file_id: u64| Change::Set(named(file_id, format!("{file_id}")));
+        let gone = |file_id| Change::Remove { file_id };
+        let mut tree = TreeBuilder::new(5, b"root").finish();
+        tree.apply(&[set(10), set(11)]);
+        let of = |tree: &Tree, file_id| tree.nodes_of(file_id)[0];
+        let (first, stays) = (of(&tree, 10), of(&tree, 11));
+        let before = tree.updates();
+        assert_eq!(before, 1);
+        // Neither a new slot nor a freed one has been taken again.
+        assert!(!tree.taken_again_since(first, 0));
+
+        tree.apply(&[gone(10)]);
+        assert!(!tree.contains(first) && !tree.taken_again_since(first, before));
+        tree.apply(&[set(12)]);
+
+        assert_eq!(of(&tree, 12), first);
+        assert_eq!(tree.updates(), 3);
+        assert!(tree.taken_again_since(first, before));
+        assert!(tree.taken_again_since(first, 2));
+        assert!(!tree.taken_again_since(first, 3));
+        assert!(!tree.taken_again_since(stays, 0));
+        assert!(!tree.taken_again_since(tree.root(), 0));
+
+        // In one update too.
+        tree.apply(&[gone(11), set(13)]);
+        assert_eq!(of(&tree, 13), stays);
+        assert!(tree.taken_again_since(stays, 3));
+        // Nothing to apply is no update.
+        tree.apply(&[]);
+        assert_eq!(tree.updates(), 4);
     }
 
     #[test]

@@ -55,7 +55,11 @@ struct Stand<'a> {
     /// Done once, when something is opened for the second time.
     reopening: Hook<'a>,
     opened: Cell<u32>,
+    /// Told of each path that is opened, before it is.
+    opening: RefCell<Option<Told<'a>>>,
 }
+
+type Told<'a> = Box<dyn FnMut(&Path) + 'a>;
 
 type Hook<'a> = RefCell<Option<Box<dyn FnOnce() + 'a>>>;
 
@@ -113,11 +117,15 @@ impl Platform for Stand<'_> {
         if self.opened.replace(self.opened.get() + 1) == 1 {
             run_once(&self.reopening);
         }
-        let held = self.win.open(path)?;
-        let path = path
+        let names: PathBuf = path
             .iter()
             .map(|name| str::from_utf8(name).unwrap())
             .collect();
+        if let Some(told) = self.opening.borrow_mut().as_mut() {
+            told(&names);
+        }
+        let held = self.win.open(path)?;
+        let path = names;
         Ok(StandHeld {
             held,
             path,
@@ -353,6 +361,7 @@ impl Disk {
             deleting: RefCell::new(None),
             reopening: RefCell::new(None),
             opened: Cell::new(0),
+            opening: RefCell::new(None),
         }
     }
 

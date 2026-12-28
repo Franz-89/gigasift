@@ -364,6 +364,9 @@ pub struct Operated<R> {
     pub(super) outcome: Outcome<R>,
     pub(super) kept: Kept,
     pub(super) origin: Origin,
+    /// The number of the tree of the plan, and how often it had been updated.
+    pub(super) tree: u64,
+    pub(super) since: u64,
 }
 
 impl<R> Operated<R> {
@@ -488,6 +491,8 @@ where
         mut outcome,
         kept,
         origin,
+        tree,
+        since,
     } = operated;
     let bin = outcome.bin;
     // An error would take `operated` with it, and what is in the Bin could not be freed any
@@ -532,6 +537,8 @@ where
             outcome,
             kept,
             origin,
+            tree,
+            since,
         },
     }
 }

@@ -446,6 +446,8 @@ impl Rebuilder {
             free: Vec::new(),
             dead_name_bytes: 0,
             number: super::next_number(),
+            updates: 0,
+            taken_again: Default::default(),
         };
         tree.link_children();
         let directories = tree

@@ -4,6 +4,7 @@
 
 mod apply;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -230,6 +231,8 @@ impl TreeBuilder {
             free: Vec::new(),
             dead_name_bytes: 0,
             number: next_number(),
+            updates: 0,
+            taken_again: Default::default(),
         };
         if !orphaned.is_empty() || !orphaned_cycles.is_empty() {
             let mut adopted: Vec<(u32, u64)> = orphaned
@@ -357,6 +360,11 @@ pub struct Tree {
     free: Vec<u32>,
     dead_name_bytes: u64,
     number: u64,
+    /// How many times changes were applied.
+    updates: u64,
+    /// The slots that were given to a node again, and at which of the updates
+    /// last.
+    taken_again: HashMap<u32, u64>,
 }
 
 /// A number no tree of the process has had yet.
@@ -371,6 +379,19 @@ impl Tree {
     /// keeps it, and it is not saved.
     pub fn number(&self) -> u64 {
         self.number
+    }
+
+    /// How many times [`apply`](Self::apply) was given changes. It is not saved.
+    pub fn updates(&self) -> u64 {
+        self.updates
+    }
+
+    /// Whether the id was given again, to a node that is not the one it named
+    /// before, in an update after the first `updates`: see
+    /// [`updates`](Self::updates). What held the id from then is about another
+    /// node.
+    pub fn taken_again_since(&self, id: NodeId, updates: u64) -> bool {
+        self.taken_again.get(&id.0).is_some_and(|&at| at > updates)
     }
 
     pub fn root(&self) -> NodeId {
@@ -514,6 +535,7 @@ impl Tree {
             + self.directories.capacity() * size_of::<Directory>()
             + self.adopted.capacity() * size_of::<(u32, u64)>()
             + self.free.capacity() * size_of::<u32>()
+            + self.taken_again.capacity() * size_of::<(u32, u64)>()
     }
 
     fn node(&self, id: NodeId) -> &Node {
