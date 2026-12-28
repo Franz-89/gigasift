@@ -47,8 +47,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_SHARING_VIOLATION, LocalFree, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME, ERROR_CANT_RESOLVE_FILENAME,
+    ERROR_DIR_NOT_EMPTY, ERROR_INVALID_FUNCTION, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, LocalFree, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -2302,7 +2303,7 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
     let mut bins = hold_bin(volume, &system)?;
     if bins.len() < whole {
         // Asked while the item, the folders around it and what there is of the Bin are held.
-        let asked = answer(ASK, root.to_str().unwrap(), 30);
+        let asked = answer(ASK, &format!(r"{volume}\"), 30);
         assert_eq!(asked.as_deref(), Some("0"));
         bins = hold_bin(volume, &system)?;
         if bins.len() < whole {
@@ -2648,6 +2649,18 @@ fn the_place_is_asked_twice() {
     drop((grip, held));
     let again = Command::new("mountvol").args([mount, &volume]).status();
     assert!(again.unwrap().success());
+    // And with nobody writing, whoever only writes its attributes still leads it elsewhere.
+    let held = hold(&mounted, FILE_LIST_DIRECTORY, FILE_SHARE_READ).unwrap();
+    let writing = hold(&mounted, FILE_WRITE_ATTRIBUTES, ALL).unwrap();
+    set_junction(&writing, temporary.path()).unwrap();
+    assert!(!is_mount(&mounted) && !there(&item));
+    let back = format!(
+        r"{}\",
+        volume.strip_prefix(r"\\?\").unwrap().trim_end_matches('\\')
+    );
+    set_junction(&writing, Path::new(&back)).unwrap();
+    assert!(is_mount(&mounted) && there(&item));
+    drop((held, writing));
 
     // The volume gets its letter back, which is told before any folder: the second time it is
     // the place.
@@ -2708,6 +2721,10 @@ fn the_place_is_asked_twice() {
     fs::rename(&elsewhere, &outer).unwrap();
 }
 
+/// What a name in a held folder that became a junction is refused with: `ERROR_CANT_RESOLVE_FILENAME`,
+/// and on ReFS of some systems `ERROR_BAD_PATHNAME`.
+const NOT_THROUGH: [u32; 2] = [ERROR_CANT_RESOLVE_FILENAME, ERROR_BAD_PATHNAME];
+
 /// The folders of the Bin are held, so that nobody puts something else in their place.
 #[test]
 #[ignore = "only on the virtual disks of CI"]
@@ -2726,7 +2743,9 @@ fn the_folders_of_the_bin_stay() {
     // Without its `desktop.ini` the folder is empty.
     let empty = || remove_if_there(&user.join("desktop.ini"));
 
-    // An empty folder becomes a junction where it is, whatever it is held with.
+    // Nobody else writes to a folder that is held sharing only reading, but who asks for no more
+    // than to write its attributes is not kept from it, and that is enough to make it a junction.
+    // Only something in it stops that. exFAT knows no junctions.
     for share in [FILE_SHARE_READ, NO_DELETE] {
         for access in [FILE_WRITE_DATA, FILE_WRITE_ATTRIBUTES] {
             for with_card in [false, true] {
@@ -2748,25 +2767,30 @@ fn the_folders_of_the_bin_stay() {
                 let turned = hold(&user, access, ALL)
                     .and_then(|folder| set_junction(&folder, &elsewhere))
                     .map_err(|error| code(&error));
-                let after = turned.is_ok().then(|| {
-                    let late = make("late").map(drop).map_err(|error| code(&error));
-                    (late, there(&elsewhere.join("late")))
-                });
-                disk.fact(format!(
-                    "junction: shared {share}, {access:x}, card {with_card}: {turned:?}, {after:?}"
-                ));
-                assert!(turned.is_err() || (has_links && !with_card));
+                let expected = match (share, access) {
+                    (FILE_SHARE_READ, FILE_WRITE_DATA) => Err(ERROR_SHARING_VIOLATION),
+                    _ if !has_links => Err(ERROR_INVALID_FUNCTION),
+                    _ if with_card => Err(ERROR_DIR_NOT_EMPTY),
+                    _ => Ok(()),
+                };
+                assert_eq!(turned, expected, "{share} {access:x} {with_card}");
+                if turned.is_ok() {
+                    // What goes by the held folder does not go through the junction.
+                    let error = code(&make("late").unwrap_err());
+                    assert!(NOT_THROUGH.contains(&error), "{error}");
+                    assert!(!there(&elsewhere.join("late")));
+                }
                 drop((card, held));
             }
         }
     }
 
-    // The ways to move something in while the folder is held.
-    for share in [FILE_SHARE_READ, NO_DELETE] {
+    // Moving something in is writing to the folder, for us as for the Shell.
+    for (share, works) in [(FILE_SHARE_READ, false), (NO_DELETE, true)] {
         clean();
         let held = hold(&user, BIN_ACCESS, share).unwrap();
         let below = user.strip_prefix(&disk.root).unwrap();
-        for way in ["letter", "volume", "Win32 with root", "root"] {
+        for way in ["letter", "volume", "root", "Win32 with root"] {
             let item = file(disk.folder().join("a.txt"), 10);
             let grip = hold(&item, GRIP, FILE_SHARE_READ).unwrap();
             let name = format!("$R{way}.txt");
@@ -2775,27 +2799,41 @@ fn the_folders_of_the_bin_stay() {
             let moved = match way {
                 "letter" => rename(&grip, &user.join(target)),
                 "volume" => rename(&grip, &Path::new(&volume).join(below).join(target)),
-                "Win32 with root" => rename_as(&grip, class, 0, Some(&held), target),
-                _ => rename_into(&grip, &held, &name),
+                "root" => rename_into(&grip, &held, &name),
+                _ => rename_as(&grip, class, 0, Some(&held), target),
             };
             let moved = moved.map_err(|error| code(&error));
-            disk.fact(format!("move: shared {share}, {way}: {moved:?}"));
+            let expected = match way {
+                "Win32 with root" if has_links => Err(ERROR_INVALID_PARAMETER),
+                "Win32 with root" => Err(ERROR_INVALID_NAME),
+                _ if works => Ok(()),
+                _ => Err(ERROR_SHARING_VIOLATION),
+            };
+            assert_eq!(moved, expected, "{share} {way}");
             assert_eq!(moved.is_ok(), there(&user.join(target)));
+            assert_eq!(moved.is_ok(), !there(&item));
         }
-        // And the Shell.
+        drop(held);
+        let files = [file(disk.folder().join("b.txt"), 10)];
         clean();
-        let held = hold(&user, BIN_ACCESS, share).unwrap();
-        let outer = hold(&disk.bin(), BIN_ACCESS, share).unwrap();
-        let item = file(disk.folder().join("b.txt"), 10);
-        let files = [item];
+        let held = [&user, &disk.bin()].map(|path| hold(path, BIN_ACCESS, share).unwrap());
         let report = recycle(&files[0], USUAL, "refuse");
         let fate = disk.fate(&files);
-        let back = disk.entries().first().map(|entry| restore(&entry.content));
-        disk.fact(format!(
-            "Shell: shared {share}: {report}, {fate:?}, back {back:?} {}",
-            there(&files[0])
-        ));
-        drop((held, outer));
+        disk.fact(format!("Shell: shared {share}: {report}, {fate:?}"));
+        let expected = if works {
+            Fate::in_bin(1)
+        } else {
+            Fate::left(1)
+        };
+        assert_eq!(fate, expected, "{share}");
+        if !works {
+            drop(held);
+            recycle(&files[0], USUAL, "refuse");
+            assert_eq!(disk.fate(&files), Fate::in_bin(1));
+        }
+        // Moving something out is not.
+        let _held = [&user, &disk.bin()].map(|path| hold(path, BIN_ACCESS, share).unwrap());
+        assert!(restore(&disk.entries()[0].content) && there(&files[0]));
     }
 
     // At the last moment before the card.
@@ -2812,8 +2850,10 @@ fn the_folders_of_the_bin_stay() {
             ..NOTHING
         };
         let refused = step_by_step(&item, "UNH001", &meanwhile);
-        disk.fact(format!("turned before the card: {refused:?}"));
-        assert!(matches!(refused, Err(No::Failed(_))) && there(&item));
+        let Err(No::Failed(error)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(NOT_THROUGH.contains(&error) && there(&item));
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 

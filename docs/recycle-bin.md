@@ -160,8 +160,8 @@ something open, nothing.
 - `FileRenameInfo` works everywhere. `FileRenameInfoEx` is refused by exFAT with "invalid
   parameter".
 - Without the flag to replace, a name that is taken is an error and stays what it is.
-- `SetFileInformationByHandle` did not take a name relative to an opened folder: seen in an earlier
-  run, with no test that holds it.
+- `SetFileInformationByHandle` does not take a name relative to an opened folder,
+  `NtSetInformationFile` does (`the_folders_of_the_bin_stay`).
 
 **Interrupted writes.** Explorer lists an entry only if the card is whole and the content is there:
 
@@ -257,8 +257,11 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    - Hold every folder of it up to the root of the letter, without `FILE_SHARE_DELETE`. If the
      volume is mounted in a folder, these are also that folder and those around it, on the other
      volume. Each must be a real folder, but for the one where the volume is mounted: this is a
-     reparse point like a junction, told from one by `GetVolumeNameForVolumeMountPointW`. Hold it
-     **sharing only reading**: if writing is shared, the volume can still be unmounted.
+     reparse point like a junction, told from one by `GetVolumeNameForVolumeMountPointW`. Hold that
+     one sharing only reading: if writing is shared, `mountvol` can still unmount the volume. This
+     does not stop who opens it only to write its attributes, nor who gives the letter to another
+     volume. So the place is what the card says, and **from step 6 on nothing goes by a path with a
+     letter**, or with the folder where the volume is mounted.
    - **Ask the grip again, and open the place by its path**: it must be the same place, and the path
      must lead to the item, by volume and file number. Otherwise let go of the folders and start
      this step over, a few times, then `NoBin::Unknown`.
@@ -277,25 +280,42 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    an empty file, which would otherwise fit (`what_is_lost`). Otherwise `NoBin::Disabled`. This
    comes before the next step, as `SHQueryRecycleBinW` makes the Bin also on a disk where it is off,
    and writes the values of the volume that are missing (`all_the_steps_in_order`).
-6. **Both folders of the Bin are real folders**: `$RECYCLE.BIN` in the root of the real place and,
-   but for exFAT, the one of the user in it. Open each itself (`FILE_FLAG_OPEN_REPARSE_POINT`), for
-   listing and without `FILE_SHARE_DELETE`, see that it is a folder and no reparse point, and keep
-   it open until the end. Through a junction the item would end in another folder, where nobody
-   finds it. This comes **before any call to the Shell**, which on exFAT does not return when a file
-   is there (`something_in_the_place_of_the_bin`). Only if one is missing, let `SHQueryRecycleBinW`
-   make it, with the root of the real place (`GetVolumePathNameW`), be it a letter or a folder where
-   the volume is mounted (`other_ways_to_the_disk`), then open and check what was missing. The grip
-   of the item and of the folders does not stop Windows from making it. Otherwise `NoBin::Unknown`.
+6. **Both folders of the Bin are real folders, and held**: `$RECYCLE.BIN` in the root of the volume
+   and, but for exFAT, the one of the user in it. Open the first by the name of the volume
+   (`\\?\Volume{guid}\$RECYCLE.BIN`, from the grip with `VOLUME_NAME_GUID`) and the second by its
+   name in the first, which is open (`NtCreateFile` with `RootDirectory`). Open each itself
+   (`FILE_FLAG_OPEN_REPARSE_POINT`), without `FILE_SHARE_DELETE`, see that it is a folder and no
+   reparse point, and keep it open until the end. Through a junction the item would end in another
+   folder, where nobody finds it. This comes **before any call to the Shell**, which on exFAT does
+   not return when a file is there (`something_in_the_place_of_the_bin`). Only if one is missing,
+   let `SHQueryRecycleBinW` make it, asked with the name of the volume too (`\\?\Volume{guid}\`,
+   with the last backslash), then open both again as before, with the first ones still held. The
+   grip of the item and of the folders does not stop Windows from making it. Otherwise
+   `NoBin::Unknown`.
+
+   **Share writing** (`the_folders_of_the_bin_stay`). Moving something into a folder is writing to
+   it: held sharing only reading, our own move fails with `ERROR_SHARING_VIOLATION`, by whatever
+   name, and until the end nothing else goes to the Bin, by Explorer or by others. Nor would it
+   help. An empty folder can become a junction where it is, on NTFS and ReFS, also by who opens it
+   only to write its attributes, and no way of sharing stops that. What stops it is something in the
+   folder: the outer one has that of the user in it, and that one the card of step 9. exFAT knows no
+   junctions.
 7. **The access list of the folder of the user is exactly the one above**, on NTFS and ReFS: the
    same three entries, in any order, whoever owns the folder. With another list, Windows neither
-   shows nor restores what is in it (`a_bin_of_our_own`). Otherwise `NoBin::Unknown`.
+   shows nor restores what is in it (`a_bin_of_our_own`). Read it from the handle of step 6
+   (`GetKernelObjectSecurity`). Otherwise `NoBin::Unknown`.
 8. **There is room, and nothing of the item is only in the cloud.** One step, in this order:
-   - *The room taken in the Bin*: the sum of the sizes in the cards whose content is there. A card
-     without content counts nothing: restoring leaves it. A card of version 1 counts like one of
-     version 2: Windows itself lists and restores it, and a Bin in use since before Windows 10 may
-     hold some. A card with its content that cannot be read, is of another version, or has not
-     exactly the length of its version, makes the sum unknown: `NoBin::Unknown`, never skipped
-     (`cards_of_other_kinds`, `all_the_steps_in_order`).
+   - *The room taken in the Bin*: the sum of the sizes in the cards whose content is there. List the
+     held folder, and open each card by its name in it. A card without content counts nothing:
+     restoring leaves it. Version 1 counts like version 2: Windows itself lists and restores it, and
+     a Bin in use since before Windows 10 may hold some. A card must be sound: in version 2 the
+     length it says is that of the rest of the card, and its path has its null at the end and
+     nowhere before; in version 1 it has 544 bytes, and a null somewhere in the 520 for the path,
+     whatever follows. A card with its content that is not, is of another version or cannot be read
+     makes the sum unknown: `NoBin::Unknown`, never skipped (`cards_of_other_kinds`,
+     `all_the_steps_in_order`).
+     The size of the volume, for a capacity that is not set, is asked by the name of the volume
+     (`GetDiskFreeSpaceExW`).
    - *The item, in one pass*, for its size and for what is only in the cloud, right before the card,
      as **what is inside a folder cannot be held**. A file is asked through the grip. A folder is
      walked **from the grip, never by its path**: open the grip again for listing, and each folder
@@ -306,19 +326,37 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      `FILE_ATTRIBUTE_OFFLINE`: the machines have no cloud folder, and exFAT does not keep the
      attribute. Close all that was opened for the pass, or a folder does not move.
    - If both together, with a margin, are more than the capacity, `NoBin::Full`.
-9. **The card is a new file** (`CREATE_NEW`), of version 2, with the real place of step 4 and the
-   size of step 8. Its name is six random letters or digits and the extension of the item, and it is
-   flushed before the move. An extension longer than 100 characters is left out, or the name in the
-   Bin would be too long; Windows restores the item with its whole name all the same
-   (`moved_by_handle`). If the name is taken, take another one. Overwriting would leave the older
-   entry without its card: its content would be neither shown, nor restored, nor removed by emptying
-   the Bin (`names_that_are_taken`, `an_entry_of_our_own`).
-10. **The move is `SetFileInformationByHandle` with `FileRenameInfo`** on the grip of step 3, the
-    full path of the new name and `ReplaceIfExists` false. Not `FileRenameInfoEx`, which exFAT
-    refuses (`moved_by_handle`). Nothing inside a folder may be open, not even by us, or it does not
-    move (`with_things_held`). If the move fails, remove the card, which is ours as the step before
-    made it. If it fails because the name of the content is taken, start again from 9 with another
-    name.
+9. **The card is a new file in the held folder**, of version 2, with the real place of step 4, as
+   people know it, and the size of step 8. Make it by its name in the folder that is open
+   (`NtCreateFile` with `RootDirectory` and `FILE_CREATE`), with `DELETE` and sharing only reading,
+   flush it, and **keep it open until the item is in**: as long as it is there, the folder cannot
+   become a junction. If it became one just before, the card is refused
+   (`ERROR_CANT_RESOLVE_FILENAME`, on one ReFS `ERROR_BAD_PATHNAME`), and nothing goes where the
+   junction leads.
+
+   Its name is six random letters or digits and the extension of the item. An extension longer than
+   100 characters is left out, or the name in the Bin would be too long; Windows restores the item
+   with its whole name all the same (`moved_by_handle`). If the name is taken, take another one.
+   Overwriting would leave the older entry without its card: its content would be neither shown, nor
+   restored, nor removed by emptying the Bin (`names_that_are_taken`, `an_entry_of_our_own`).
+10. **The move is `NtSetInformationFile` with `FileRenameInformation`** on the grip of step 3, with
+    `RootDirectory` the held folder, the new name alone, and `ReplaceIfExists` false. It works on
+    NTFS, ReFS and exFAT. Nothing inside a folder may be open, not even by us, or it does not move
+    (`with_things_held`). If the move fails, remove the card **through its own handle**
+    (`FileDispositionInfo`), never by its path. If it fails because the name of the content is
+    taken, start again from 9 with another name.
+
+    So a letter that comes to stand for another volume between the card and the move changes
+    nothing: the item goes to the Bin of its own volume, or the card is taken back there, and what
+    the other volume has under the same names stays (`a_letter_changes_hands`).
+
+    The other ways that were tried (`the_folders_of_the_bin_stay`, `moved_by_handle`):
+    - `SetFileInformationByHandle` with `FileRenameInfo` and `RootDirectory` works nowhere:
+      `ERROR_INVALID_PARAMETER`, on exFAT `ERROR_INVALID_NAME`.
+    - With the full path by the name of the volume (`\\?\Volume{guid}\$RECYCLE.BIN\...`) it works
+      everywhere, but goes by names again.
+    - With the full path by the letter it works everywhere, and goes to whatever has the letter.
+    - `FileRenameInfoEx` is refused by exFAT.
 
 **The access each handle needs.** `CreateFileW` adds `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` to
 what is asked, `NtCreateFile` does not.
@@ -329,12 +367,17 @@ what is asked, `NtCreateFile` does not.
 | the folders around it (step 4) | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | reading, writing |
 | the folder where the volume is mounted (step 4) | the same | reading |
 | the folders of the Bin (step 6) | the same, and `READ_CONTROL` to read the access list of step 7 from the handle | reading, writing |
+| a card that is read (step 8) | `FILE_READ_DATA`, `SYNCHRONIZE` | everything |
 | the item once more, if a folder, and the folders in it (step 8) | `FILE_LIST_DIRECTORY`, `SYNCHRONIZE` | everything: the grip has `DELETE` |
+| our card (step 9) | `FILE_WRITE_DATA`, `DELETE`, `SYNCHRONIZE` | reading |
 
 A folder open only for its attributes can be renamed all the same (`with_things_held`).
 
 **What can still happen**, as it cannot be held:
 
+- The letter of the volume or the folder where it is mounted changes after step 4. The item goes to
+  the right Bin, but its card says the place as it was: Windows would restore it to whatever that
+  path leads to.
 - Something is added to a folder, or grows in it, after the count of step 8. It goes to the Bin with
   the rest and comes back with it, but the card says the size that was counted.
 - A file in a folder becomes one that is only in the cloud, or such a file is added, after that
