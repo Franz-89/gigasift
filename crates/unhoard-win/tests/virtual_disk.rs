@@ -2868,17 +2868,17 @@ impl Doomed {
     }
 }
 
+/// Windows refuses the question if this is not on a multiple of 4 bytes, which its own type does
+/// not say.
+#[repr(C, align(4))]
+struct Versions(READ_FILE_USN_DATA);
+
 /// What the disk answers for the last entry of a file in its journal: the version of the entry
 /// and its number.
-fn last_entry(path: &Path, versions: Option<READ_FILE_USN_DATA>) -> io::Result<(u16, u64)> {
+fn last_entry(path: &Path, versions: Option<&Versions>) -> io::Result<(u16, u64)> {
     let mut entry = [0u64; 128];
     let file = open_to_ask(path);
-    control(
-        &file,
-        FSCTL_READ_FILE_USN_DATA,
-        versions.as_ref(),
-        &mut entry,
-    )?;
+    control(&file, FSCTL_READ_FILE_USN_DATA, versions, &mut entry)?;
     let version = (entry[0] >> 32) as u16;
     // After the length and version, and two ids of 8 or 16 bytes.
     Ok((version, entry[if version == 2 { 3 } else { 5 }]))
@@ -2901,13 +2901,13 @@ fn deletes_for_good_on_every_file_system() {
         create_journal();
         let written = base.join("written");
         fs::write(&written, "text").unwrap();
-        let versions = READ_FILE_USN_DATA {
+        let versions = Versions(READ_FILE_USN_DATA {
             MinMajorVersion: 2,
             MaxMajorVersion: 3,
-        };
+        });
         let (plain, asked) = (
             last_entry(&written, None),
-            last_entry(&written, Some(versions)),
+            last_entry(&written, Some(&versions)),
         );
         println!("{system}: entry in the journal: {plain:?}, version 3 allowed: {asked:?}");
         assert!(asked.unwrap().1 > 0);
