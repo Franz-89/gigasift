@@ -412,7 +412,7 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
     let freed = scanned.logged().split_off(ran.len());
     assert_eq!(freed.len(), in_bin);
     for (path, logged) in &freed {
-        assert_eq!(logged.action, Action::DeleteForGood, "{path}");
+        assert_eq!(logged.action, Action::DeleteFromBin, "{path}");
         assert!(logged.ending.is_some(), "{path}");
     }
     drop((plan, guard));
