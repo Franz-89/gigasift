@@ -75,7 +75,7 @@ Nuovo repository `unhoard`, workspace Cargo:
 | `unhoard-core` | Albero dei file, formato della scansione salvata, regole, suggerimenti, stima di compressione, creazione e verifica degli zip, piano delle operazioni, protezioni, registro | No |
 | `unhoard-win` | Lettura di MFT e registro modifiche, scansione alternativa, Cestino, compressione sul posto, programmi installati, ultimo uso | Windows |
 | `unhoard-ui` | Finestra, viste, disegno, accessibilità | Windows |
-| `unhoard` | Eseguibile `unhoard.exe`: interfaccia e comandi `unhoard scan` e `unhoard volumes` per misure e test | Windows |
+| `unhoard` | Eseguibile `unhoard.exe`: riga di comando completa (sezione 11). La finestra usa le stesse funzioni | Windows |
 
 - `core` definisce le interfacce che ogni sistema implementa: scansione, aggiornamento, Cestino, compressione sul posto, programmi, percorsi noti. Non contiene chiamate a Windows né separatori di percorso fissi.
 - I nomi dei file si conservano senza perdite, anche se non sono testo Unicode valido.
@@ -233,6 +233,34 @@ Moderna come quella di RustTaskManager **[Utente]**: stessi colori, metriche, ve
 - Durante la prima scansione si vede l'avanzamento; le viste si riempiono alla fine.
 - `Aggiorna` (F5) applica le modifiche del registro; avviene anche al ritorno sulla finestra e dopo ogni operazione.
 
+### Riga di comando
+
+Unhoard si usa anche solo da terminale, senza finestra. **[Utente, 2026-12-28]** I dettagli sono proposte.
+
+| Comando | Cosa fa |
+|---|---|
+| `unhoard volumes` | Elenca i dischi con spazio usato e libero (esiste già) |
+| `unhoard scan <disco o cartella>` | Analizza e mostra gli elementi più grandi (esiste già) |
+| `unhoard suggest <disco o cartella>` | Mostra i suggerimenti della sezione 9, con motivo e spazio |
+| `unhoard duplicates <disco o cartella>` | Mostra i gruppi di file duplicati |
+| `unhoard delete <percorsi>` | Sposta nel Cestino gli elementi indicati |
+| `unhoard zip <percorsi>` | Crea e verifica lo zip, poi sposta gli originali nel Cestino |
+| `unhoard log` | Mostra il registro delle operazioni |
+
+- `unhoard programs` e `unhoard compress` si aggiungono insieme alle parti corrispondenti (sezioni 10 e 8).
+- **Stesse regole della finestra:** protezioni, controlli prima di agire e registro della sezione 8 sono le stesse funzioni, non una copia. Nessuna opzione le disattiva.
+- **Conferma:** `delete` e `zip` mostrano sempre l'elenco completo con lo spazio stimato e chiedono conferma. `--dry-run` si ferma all'elenco.
+- **Negli script:** senza un terminale a cui rispondere non si fa nulla, salvo `--yes`. Vale solo per percorsi scritti uno per uno, senza caratteri jolly interpretati da Unhoard, e solo verso il Cestino. Non esiste un comando che esegue tutti i suggerimenti.
+- **Eliminazione definitiva**, per ciò che il Cestino non accetta o per liberare subito lo spazio: solo dal terminale, con una seconda conferma da scrivere per esteso. `--yes` non basta mai.
+- **Duplicati:** `delete` ricontrolla che resti almeno una copia uguale solo se l'elemento viene scelto dai gruppi appena mostrati (`unhoard duplicates --delete`, che chiede quale copia tenere).
+- **Risultati per altri programmi:** `--json` su ogni comando, con un numero di versione del formato. Dati su stdout, avvisi ed errori su stderr.
+- **Codici di uscita:** 0 riuscito, 1 errore, 2 comando sbagliato, 3 riuscito solo in parte, 4 annullato o senza conferma.
+- **Privilegi:** nessuna richiesta automatica. Senza amministratore il comando funziona in modalità limitata e lo dice.
+- **Testi in inglese**, come le opzioni.
+- **Due eseguibili:** Windows distingue i programmi da terminale da quelli con finestra. La finestra avrà quindi un eseguibile suo, accanto a `unhoard.exe`; il nome si decide nel piano della finestra.
+
+**Ordine dei lavori:** azioni su Windows (in corso) → riga di comando → finestra → programmi e compressione sul posto → pubblicazione → Mac. La riga di comando viene prima della finestra perché usa funzioni già pronte e le mette alla prova su casi veri prima che ci sia una grafica.
+
 ## 12. Versione Mac (dopo)
 
 Progetto separato, con un proprio documento. Decisioni già prese: stesso `core`, app in Swift, collegamento con UniFFI come in Lanterna. **[Utente per lo schema]**
@@ -245,6 +273,7 @@ Differenze note, da approfondire allora: non esiste un indice equivalente all'MF
 - **Lettura NTFS:** test su record campione, inclusi quelli danneggiati, e confronto con la scansione per cartelle su un disco virtuale di prova.
 - **Ambienti:** NTFS, exFAT e ReFS su dischi virtuali creati nella CI, mai sul PC di qualcuno; utente senza privilegi; Windows 11 e disco meccanico a mano prima della pubblicazione.
 - **Azioni:** solo su cartelle create dai test. Mai sui dati reali dell'utente.
+- **Riga di comando:** senza terminale e senza `--yes` non cambia nulla; `--yes` non elimina mai definitivamente; formato JSON e codici di uscita coperti da test.
 - **Cestino:** elemento oltre la quota, percorso lungo, Cestino disattivato: nessuna eliminazione definitiva senza conferma.
 - **Duplicati:** stessa dimensione ma contenuto diverso, copia modificata dopo la ricerca, tentativo di eliminare tutte le copie, nomi multipli dello stesso file, segnaposto cloud mai letti.
 - **Interruzioni:** zip annullato, disco pieno, file in uso, file cambiato dopo la scansione.
