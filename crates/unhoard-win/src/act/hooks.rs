@@ -5,7 +5,7 @@
 #[cfg(any(test, feature = "test-hooks"))]
 pub use set::{
     Listed, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, misreport, no_journal,
-    old_disk, refuse, reopen_as,
+    old_disk, refuse, reopen_as, use_the_bin,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub(super) use set::{asked, identified, journaled, knows_flags, listed, reached, reopened};
@@ -27,6 +27,10 @@ pub enum Step {
     ReadingChosen,
     /// An item told its path, and the folders in it are not held yet.
     PathTold,
+    /// An item was found fit for the Bin, and nothing was written for it yet.
+    ItemCounted,
+    /// The card of an item is in the Bin, and the item is not yet.
+    CardWritten,
 }
 
 /// What Windows can be made to refuse, as a server that is gone or a filter would.
@@ -38,6 +42,10 @@ pub enum Change {
     ReadOnlyAgain,
     /// Taking the mark for deletion back.
     Unmark,
+    /// Moving an item to the Bin.
+    Move,
+    /// Writing over the card of an item that was not moved.
+    Blank,
 }
 
 #[cfg(not(any(test, feature = "test-hooks")))]
@@ -109,6 +117,7 @@ mod set {
     thread_local! {
         static ACTS: RefCell<Vec<Act>> = const { RefCell::new(Vec::new()) };
         static LISTED: RefCell<Vec<(OsString, u32)>> = const { RefCell::new(Vec::new()) };
+        static REAL_BIN: Cell<bool> = const { Cell::new(false) };
         static OLD_DISK: Cell<bool> = const { Cell::new(false) };
         static NO_JOURNAL: Cell<bool> = const { Cell::new(false) };
         static REFUSED: RefCell<Vec<Refusal>> = const { RefCell::new(Vec::new()) };
@@ -144,6 +153,12 @@ mod set {
         fn drop(&mut self) {
             LISTED.with_borrow_mut(Vec::clear);
         }
+    }
+
+    /// Lets this thread put items in the Bin of the disk they are on. Without this no test does, not
+    /// even one that expects a refusal and does not get it.
+    pub fn use_the_bin() {
+        REAL_BIN.set(true);
     }
 
     /// To this thread every disk is one that cannot delete with flags, as FAT is, until what is
