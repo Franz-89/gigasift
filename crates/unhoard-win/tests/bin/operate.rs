@@ -416,7 +416,12 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
         assert!(logged.ending.is_some(), "{path}");
     }
     drop((plan, guard));
-    scanned.assert_agrees(outcome, &["changed.txt"]);
+    // The archive is new: it is read again, as what had changed.
+    let unsure: &[&str] = match exfat {
+        true => &["changed.txt"],
+        false => &["changed.txt", "zipped.zip"],
+    };
+    scanned.assert_agrees(outcome, unsure);
 }
 
 /// One item of each kind, moved by `operate` and restored by Windows, is as it was.
