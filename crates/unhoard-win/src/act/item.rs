@@ -51,7 +51,7 @@ use crate::walk::{
 
 /// What the scan needed too. Being allowed to list a folder is also what makes Windows mind how
 /// the handle is shared: one that only asks about a folder does not keep it in its place.
-const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+pub(super) const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
 
 /// Stands for the id of what has none that fits the tree. It is one of those that a scan gives
 /// itself, which are never compared.
@@ -122,7 +122,7 @@ impl Seen {
 }
 
 /// As Windows counts.
-const SECOND: i64 = 10_000_000;
+pub(super) const SECOND: i64 = 10_000_000;
 
 /// The clock by which this computer dates what is written, counted as Windows does.
 pub(super) fn now() -> i64 {
@@ -181,7 +181,7 @@ impl Grip {
     /// Can delete and rename through the handle, and nobody else can, nor open the item for
     /// writing: a file stays as its state was read. A move by path fails. It cannot be had while
     /// another program can write to the item. What is in a folder is not kept from changing.
-    const ALONE: Self = Self {
+    pub(super) const ALONE: Self = Self {
         access: DELETE | FILE_READ_ATTRIBUTES,
         share: FILE_SHARE_READ,
     };
@@ -216,7 +216,7 @@ impl Grip {
 
 /// What tells an open file, folder or link from any other, also from one at the same path.
 #[derive(PartialEq, Eq, Debug)]
-struct Same {
+pub(super) struct Same {
     /// `None` where the file system tells none.
     identity: Option<Identity>,
     /// Without an identity, the place of its entry on the disk. The date alone is not enough:
@@ -229,7 +229,7 @@ struct Same {
 impl Same {
     /// Fails where nothing can tell: a server that gives no ids may give another place each
     /// time, or the same one for something else.
-    fn of(file: &File) -> io::Result<Self> {
+    pub(super) fn of(file: &File) -> io::Result<Self> {
         let told = ask(file)?;
         let place = match told.identity {
             Some(_) => None,
@@ -497,7 +497,12 @@ fn regrip_by(
 
 /// Where an open file is on its volume, spelled as on the disk: with the case each name has, and
 /// long names for short ones. For a file with several names, the one it was opened by.
-fn place_of(file: &File) -> io::Result<Vec<u16>> {
+pub(super) fn place_of(file: &File) -> io::Result<Vec<u16>> {
+    path_of(file, VOLUME_NAME_NONE)
+}
+
+/// [`place_of`] with the volume in front, as `volume` says to name it.
+pub(super) fn path_of(file: &File, volume: u32) -> io::Result<Vec<u16>> {
     let mut path = vec![0u16; 512];
     loop {
         // SAFETY: the handle is open and `path` is writable for the length passed.
@@ -506,7 +511,7 @@ fn place_of(file: &File) -> io::Result<Vec<u16>> {
                 file.as_raw_handle(),
                 path.as_mut_ptr(),
                 path.len() as u32,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_NONE,
+                FILE_NAME_NORMALIZED | volume,
             )
         } as usize;
         if length == 0 {
@@ -616,7 +621,7 @@ struct Level {
 }
 
 /// What to do after an entry of a listing.
-enum Next {
+pub(super) enum Next {
     End,
     Pass,
     /// Go through the folder too, which must have this id.
@@ -688,7 +693,7 @@ impl WinPlatform {
 
     /// Opens the entry `name` of a held folder that has not been listed yet, which must be at
     /// `place` and be what the folder lists.
-    fn open_entry(
+    pub(super) fn open_entry(
         &self,
         folder: &File,
         name: &OsStr,
@@ -893,7 +898,7 @@ impl WinPlatform {
     /// Gives `take` everything below an open folder, with the folder that holds it and the number
     /// of that folder: 0 for the first, n for the n-th entry given. What cannot be listed or
     /// entered goes to `failed`, which says whether to go on without it.
-    fn go_through(
+    pub(super) fn go_through(
         &self,
         mut folder: File,
         take: &mut dyn FnMut(&File, u64, &walk::Entry) -> Result<Next, Failure>,
@@ -974,7 +979,7 @@ impl WinPlatform {
     }
 
     /// The state of an entry of an open folder, and the id by which to know it again.
-    fn entry_state(
+    pub(super) fn entry_state(
         &self,
         folder: &File,
         entry: &walk::Entry,
@@ -1297,6 +1302,7 @@ mod tests {
             allocated: 0,
             modified: 1_700_000_000,
             written: 133_444_736_000_000_000,
+            changed: 0,
         };
 
         for attributes in [
@@ -1529,6 +1535,7 @@ mod tests {
             allocated: 0,
             modified: 0,
             written: 0,
+            changed: 0,
         };
         assert!(disk.entry_state(&root, &away).is_ok());
         away.file_id = None;
@@ -1590,6 +1597,7 @@ mod tests {
                     allocated: 0,
                     modified: walk::unix_time(written),
                     written,
+                    changed: 0,
                 };
                 let told = Told {
                     identity: None,

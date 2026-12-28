@@ -482,7 +482,7 @@ impl Drop for Descriptor {
 }
 
 /// The security id of the user this process runs as, as text.
-pub(super) fn current_user() -> io::Result<String> {
+pub(crate) fn current_user() -> io::Result<String> {
     let mut token = ptr::null_mut();
     // SAFETY: the pseudo handle of this process is always valid and `token` is writable.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -545,7 +545,7 @@ fn owner(file: &File) -> io::Result<String> {
 /// # Safety
 ///
 /// `sid` must point to a valid security id.
-unsafe fn sid_text(sid: PSID) -> io::Result<String> {
+pub(crate) unsafe fn sid_text(sid: PSID) -> io::Result<String> {
     let mut text = ptr::null_mut();
     // SAFETY: the caller vouches for `sid`, and `text` is writable.
     if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {

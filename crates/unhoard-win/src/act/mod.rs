@@ -2,8 +2,11 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::Mutex;
 
+use unhoard_actions::{Deletion, Entry, Failure, NoBin, Platform, RecycleError, Size, State};
 use unhoard_core::scan::Method;
 use unhoard_core::tree::Tree;
 
@@ -11,6 +14,7 @@ use crate::volume::QuietErrors;
 use crate::walk::{absolute, narrow_id, verbatim};
 
 mod archive;
+mod bin;
 mod delete;
 mod dupes;
 mod hooks;
@@ -18,8 +22,10 @@ mod item;
 pub mod places;
 
 pub use archive::ArchivePlatform;
+pub use bin::Receipt;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 
+use bin::Cards;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use hooks::{
@@ -42,6 +48,8 @@ pub struct WinPlatform {
     /// Whether the volume gives its files ids that stay theirs.
     lasting: bool,
     method: Method,
+    /// What was read in the Bin of this volume.
+    cards: Mutex<Cards>,
 }
 
 impl WinPlatform {
@@ -90,6 +98,53 @@ impl WinPlatform {
             // Where files cannot have several names, as on FAT, an id is only a place.
             lasting: facts.checked.is_some() && facts.hard_links,
             method,
+            cards: Mutex::default(),
         })
+    }
+}
+
+/// Each does what the function of the same name does, which says more.
+impl Platform for WinPlatform {
+    type Held = Held;
+    type Receipt = Receipt;
+
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.lasting_id(file_id)
+    }
+
+    fn open(&self, path: &[&[u8]]) -> Result<Held, Failure> {
+        self.open(path)
+    }
+
+    fn state(&self, held: &Held) -> Result<State, Failure> {
+        self.state(held)
+    }
+
+    fn contents(
+        &self,
+        held: &Held,
+        visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
+    ) -> Result<(), Failure> {
+        self.contents(held, visit)
+    }
+
+    fn bin_accepts(&self, held: &Held, size: &Size) -> Result<(), NoBin> {
+        self.bin_accepts(held, size)
+    }
+
+    fn recycle(&self, held: Held) -> Result<Option<Receipt>, RecycleError> {
+        self.recycle(held)
+    }
+
+    fn open_recycled(&self, receipt: &Receipt) -> Result<Held, Failure> {
+        self.open_recycled(receipt)
+    }
+
+    fn delete(
+        &self,
+        held: Held,
+        approve: &mut dyn FnMut(&Entry<'_>) -> bool,
+    ) -> Result<Deletion, Failure> {
+        self.delete(held, approve)
     }
 }

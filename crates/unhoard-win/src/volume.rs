@@ -244,7 +244,7 @@ impl Drop for QuietErrors {
     }
 }
 
-fn query(root: String) -> io::Result<Volume> {
+pub(crate) fn query(root: String) -> io::Result<Volume> {
     let _quiet = QuietErrors::new();
     let wide_root = extended(Path::new(&root));
 

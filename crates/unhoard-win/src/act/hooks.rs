@@ -25,6 +25,8 @@ pub enum Step {
     ReadOnlyLifted,
     /// How a file is to be read has been chosen, and it is not opened to be read yet.
     ReadingChosen,
+    /// An item told its path, and the folders in it are not held yet.
+    PathTold,
 }
 
 /// What Windows can be made to refuse, as a server that is gone or a filter would.
