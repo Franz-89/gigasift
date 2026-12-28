@@ -3,6 +3,7 @@
 //! in it: a member is told by its path, and by what was there.
 
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::ops::Deref;
 
 use unhoard_actions::{Action, Item, Kind, State};
@@ -85,7 +86,7 @@ impl Entry {
     }
 }
 
-/// Tells entries of a tree, each folder and the names of each file gone through once.
+/// Tells entries of a tree, each folder gone through once.
 pub(super) struct Entries<'a, L> {
     tree: Counted<'a>,
     lasting: L,
@@ -94,8 +95,6 @@ pub(super) struct Entries<'a, L> {
     folders: HashMap<NodeId, Option<u64>>,
     /// Of those, the ones that hold something only in the cloud.
     away: HashSet<NodeId>,
-    /// The sizes of the files with several names, by their ids.
-    linked: HashMap<u64, u64>,
 }
 
 impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
@@ -106,7 +105,6 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
             sums: Sums::new(tree, lasting),
             folders: HashMap::new(),
             away: HashSet::new(),
-            linked: HashMap::new(),
         }
     }
 
@@ -163,29 +161,14 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
         if kind != Kind::File {
             return Some(entry);
         }
-        let own = self.tree.own(node);
-        let linked = self.linked_size(file_id);
-        entry.modified = own.modified;
-        entry.logical = linked.unwrap_or(own.logical);
+        entry.modified = self.tree.own(node).modified;
+        entry.logical = self.sums.size(node);
         // Without an id, neither a name of a file that has others nor one of no known date could
-        // be told from another file.
-        let told = entry.id.is_some() || (linked.is_none() && own.modified != i64::MIN);
+        // be told from another file. All its names but one are marked, so only that one asks for
+        // the others.
+        let others = || flags.contains(Flags::EXTRA_NAME) || self.tree.nodes_of(file_id).len() > 1;
+        let told = entry.id.is_some() || (entry.modified != i64::MIN && !others());
         told.then_some(entry)
-    }
-
-    /// The size of a file with several names, of which only one carries it in the tree.
-    fn linked_size(&mut self, file_id: u64) -> Option<u64> {
-        if let Some(&known) = self.linked.get(&file_id) {
-            return Some(known);
-        }
-        let names = self.tree.nodes_of(file_id);
-        if names.len() < 2 {
-            return None;
-        }
-        let sizes = names.iter().map(|&name| self.tree.own(name).logical);
-        let size = sizes.fold(0, u64::saturating_add);
-        self.linked.insert(file_id, size);
-        Some(size)
     }
 
     fn holds(&mut self, folder: NodeId) -> Option<u64> {
@@ -237,13 +220,22 @@ pub(super) struct Again {
     /// How many folders were listed for it.
     #[cfg(test)]
     pub(super) listed: usize,
+    /// How many files of copies were sorted by size for it.
+    #[cfg(test)]
+    pub(super) sized: usize,
 }
+
+/// How many files of a copy an item in a changed folder needs one by one at most: of more, it needs
+/// the whole copy. Where thousands of files have one size and are all chosen, a list of them for
+/// each would fill the memory.
+pub(super) const LIKES: usize = 100;
 
 pub(super) struct TakenGroup {
     /// The places in the plan of the items that take from it.
     pub(super) items: Vec<usize>,
     /// Of these the ones that hold a member or lie in one, but for folders to be zipped, whose
-    /// archive is a copy. Each with where in the member it lies: nowhere if it holds the whole.
+    /// archive is a copy. Each with where in the copy its like is, or one that may be: nowhere if
+    /// it needs the whole.
     pub(super) needs: Vec<(usize, Names)>,
     /// The members that stay as far as the tree tells, and if there are any `needs` can be found on
     /// the disk, the suggested one first. Those in a folder to be zipped come last: that is done
@@ -323,12 +315,16 @@ impl Noted {
             taken: Vec::new(),
             #[cfg(test)]
             listed: 0,
+            #[cfg(test)]
+            sized: 0,
         };
         for noted in &self.groups {
             let mut members = Vec::new();
             let mut seen = Vec::new();
             let mut takes = Vec::new();
             let mut needs = Vec::new();
+            // Items in a member that is not as the search saw it.
+            let mut loose = Vec::new();
             let mut stays = Vec::new();
             let mut stays_zipped = Vec::new();
             let mut changed = false;
@@ -341,10 +337,17 @@ impl Noted {
                         .filter(|_| !over.itself)
                         .map(|n| (n, Vec::new())),
                 );
-                needs.extend(over.below.iter().map(|&item| {
-                    let path = tree.path(items[item].node);
-                    (item, owned(&path[member.path.len()..]))
-                }));
+                // In a folder that is as the search saw it, the item is what its like in the copy
+                // is. In any other its name says nothing about its content. A change after the
+                // operation does not matter: a second review only has the items that are still
+                // what they were then.
+                match member.copy {
+                    true => needs.extend(over.below.iter().map(|&item| {
+                        let path = tree.path(items[item].node);
+                        (item, owned(&path[member.path.len()..]))
+                    })),
+                    false => loose.extend_from_slice(over.below),
+                }
                 if !over.below.is_empty() {
                     // Out of which something is taken: it is no whole copy.
                     continue;
@@ -386,11 +389,24 @@ impl Noted {
                 takes.sort_unstable();
                 takes.dedup();
                 needs.retain(|&(item, _)| !zipped(item));
-                needs.sort_unstable();
-                needs.dedup();
-                if !needs.is_empty() {
+                loose.retain(|&item| !zipped(item));
+                if !needs.is_empty() || !loose.is_empty() {
                     stays.retain(|&node| entries.can_be_found(node));
                 }
+                if let Some(&copy) = stays.first().filter(|_| !loose.is_empty()) {
+                    // The copies are all as the search saw them, and so have the same.
+                    let sizes = BySize::new(tree, copy, entries);
+                    #[cfg(test)]
+                    {
+                        again.sized += sizes.files.values().map(Vec::len).sum::<usize>();
+                    }
+                    for item in loose {
+                        let likes = sizes.likes(tree, items[item].node, entries);
+                        needs.extend(likes.into_iter().map(|like| (item, like)));
+                    }
+                }
+                needs.sort_unstable();
+                needs.dedup();
                 again.taken.push(TakenGroup {
                     items: takes,
                     needs,
@@ -413,6 +429,65 @@ impl Noted {
         }
         again
     }
+}
+
+/// The files of a copy by their size.
+struct BySize {
+    copy: NodeId,
+    files: HashMap<u64, Vec<NodeId>>,
+}
+
+impl BySize {
+    fn new<L: Fn(u64) -> bool + Copy>(
+        tree: &Tree,
+        copy: NodeId,
+        entries: &mut Entries<'_, L>,
+    ) -> Self {
+        let mut files: HashMap<u64, Vec<NodeId>> = HashMap::new();
+        for file in files_of(tree, copy) {
+            files.entry(entries.sums.size(file)).or_default().push(file);
+        }
+        Self { copy, files }
+    }
+
+    /// Where in the copy the files are that can have the content of a file of `item`: what still
+    /// has a content that the search saw has the size of its like. With an empty file nothing is
+    /// lost.
+    fn likes<L: Fn(u64) -> bool + Copy>(
+        &self,
+        tree: &Tree,
+        item: NodeId,
+        entries: &mut Entries<'_, L>,
+    ) -> Vec<Names> {
+        let sizes: HashSet<u64> = files_of(tree, item)
+            .map(|file| entries.sums.size(file))
+            .filter(|&size| size > 0)
+            .collect();
+        let likes = sizes.iter().filter_map(|size| self.files.get(size));
+        let likes: Vec<NodeId> = likes.flatten().copied().take(LIKES + 1).collect();
+        if likes.len() > LIKES {
+            return vec![Vec::new()];
+        }
+        let above = tree.path(self.copy).len();
+        let below = |&like: &NodeId| owned(&tree.path(like)[above..]);
+        likes.iter().map(below).collect()
+    }
+}
+
+/// The files at and below a node.
+fn files_of(tree: &Tree, top: NodeId) -> impl Iterator<Item = NodeId> {
+    let mut left = vec![top];
+    iter::from_fn(move || {
+        while let Some(node) = left.pop() {
+            let flags = tree.flags(node);
+            if flags.contains(Flags::DIRECTORY) {
+                left.extend(tree.children(node));
+            } else if !flags.contains(Flags::LINK) {
+                return Some(node);
+            }
+        }
+        None
+    })
 }
 
 /// A set of paths, name by name, each with its place in the order given.

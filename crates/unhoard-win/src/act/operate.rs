@@ -64,11 +64,12 @@ use stays::{Archived, Stays};
 
 /// The groups, by their place in the list, that the plan takes from and of which it leaves no
 /// copy, folders chosen whole included. A group of which it takes nothing is not told, also if none
-/// of its copies is there any more. A copy that is zipped stays in the archive; a folder out of
-/// which something is chosen is no whole copy. Where something is taken that is no duplicate
-/// itself, but holds one or lies in one, a copy that [`operate`] could never find on the disk does
-/// not stay either: one that the tree has as in the cloud, or, where ids do not stay with their
-/// files, one of no known date or with several names.
+/// of its copies is there any more; if it takes a member that is no copy by now, the group is. A
+/// copy that is zipped stays in the archive; a folder out of which something is chosen is no whole
+/// copy. Where something is taken that is no duplicate itself, but holds one or lies in one, a copy
+/// that [`operate`] could never find on the disk does not stay either: one that the tree has as in
+/// the cloud, or, where ids do not stay with their files, one of no known date or with several
+/// names.
 ///
 /// `platform` must be the one made for the tree of the plan.
 ///
@@ -338,7 +339,15 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// were shown at the review, the ones [`left_without_copy`] was asked about: the plan does not
 /// know them, and without them a duplicate is moved like any other item. They can be older than what
 /// was read again into the tree, as there: a member that the tree no longer has as the search saw
-/// it is no copy, and stays if it was chosen itself, until a new search tells what it is now.
+/// it is no copy, and stays if it was chosen itself, until a new search tells what it is now. A
+/// member that an operation moved is to be taken out of its group before the next one: its number
+/// in the tree can go to a new entry, which would be taken for a changed duplicate.
+///
+/// An item in a folder that is a member and changed since the search can by now have the content
+/// of anything in the copy. So every file there that has the size of the item, or of a file in it,
+/// has to be on the disk, and where these are many the whole copy. If thousands of items are chosen
+/// one by one in such a folder, with thousands of files of one size, that can take an hour, unless
+/// it is cancelled; after a new search it does not.
 ///
 /// On a PC whose data folder for the program is on a disk that keeps no owner of a file (exFAT,
 /// FAT32) no log opens, so nothing is moved.

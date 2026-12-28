@@ -59,6 +59,7 @@ impl World {
             Flags::default(),
         );
         self.disk.put(node, content.to_vec());
+        self.disk.date(node, modified);
         self.files.push(node);
         node
     }

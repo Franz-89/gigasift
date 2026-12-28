@@ -218,6 +218,10 @@ impl Source for DupeSource<'_> {
         Ok(file)
     }
 
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.platform.unix_time(stamp.modified)
+    }
+
     fn lasting_id(&self, file_id: u64) -> bool {
         self.platform.lasting_id(file_id)
     }

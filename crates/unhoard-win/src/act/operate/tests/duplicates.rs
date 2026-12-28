@@ -230,6 +230,10 @@ impl Source for Cancelling<'_> {
         self.0.stamp(file)
     }
 
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.0.modified(stamp)
+    }
+
     fn lasting_id(&self, file_id: u64) -> bool {
         self.0.lasting_id(file_id)
     }

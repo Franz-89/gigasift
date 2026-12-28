@@ -61,11 +61,15 @@ struct Stand<'a> {
     opened: Cell<u32>,
     /// Told of each path that is opened, before it is.
     opening: RefCell<Option<Told<'a>>>,
+    /// Told of each entry that is listed, before it is.
+    listing: RefCell<Option<Listing<'a>>>,
     /// What opening the paths that end so fails with.
     closed: Option<(&'a str, Failure)>,
 }
 
 type Told<'a> = Box<dyn FnMut(&Path) + 'a>;
+
+type Listing<'a> = Box<dyn FnMut() + 'a>;
 
 type Hook<'a> = RefCell<Option<Box<dyn FnOnce() + 'a>>>;
 
@@ -151,7 +155,12 @@ impl Platform for Stand<'_> {
         held: &StandHeld,
         visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
-        self.of(held).contents(&held.held, visit)
+        self.of(held).contents(&held.held, &mut |entry| {
+            if let Some(told) = self.listing.borrow_mut().as_mut() {
+                told();
+            }
+            visit(entry)
+        })
     }
 
     fn bin_accepts(&self, held: &StandHeld, _: &Size) -> Result<(), NoBin> {
@@ -259,6 +268,10 @@ impl Source for Panicking<'_> {
 
     fn stamp(&self, file: &DupeFile) -> io::Result<Stamp> {
         self.0.stamp(file)
+    }
+
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.0.modified(stamp)
     }
 
     fn lasting_id(&self, file_id: u64) -> bool {
@@ -385,6 +398,7 @@ impl Disk {
             reopening: RefCell::new(None),
             opened: Cell::new(0),
             opening: RefCell::new(None),
+            listing: RefCell::new(None),
             closed: None,
         }
     }

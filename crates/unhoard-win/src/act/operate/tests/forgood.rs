@@ -876,6 +876,10 @@ impl Source for Untold<'_> {
         self.0.stamp(file)
     }
 
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.0.modified(stamp)
+    }
+
     fn lasting_id(&self, file_id: u64) -> bool {
         self.0.lasting_id(file_id)
     }
@@ -1215,6 +1219,10 @@ impl Source for Swapped<'_> {
 
     fn stamp(&self, file: &DupeFile) -> io::Result<Stamp> {
         self.inner.stamp(file)
+    }
+
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.inner.modified(stamp)
     }
 
     fn lasting_id(&self, file_id: u64) -> bool {

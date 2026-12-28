@@ -86,6 +86,7 @@ fn found(records: &[OwnedRecord], lasting: bool) -> Found {
     for id in (0..tree.id_limit() as u32).map(NodeId) {
         if !tree.flags(id).contains(Flags::DIRECTORY) {
             disk.put(id, vec![b'c'; tree.totals(id).logical as usize]);
+            disk.date(id, DATE);
         }
     }
     let options = Options {

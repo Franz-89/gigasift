@@ -1106,7 +1106,7 @@ impl WinPlatform {
     }
 
     /// A date as the scan gave it: the two ways differ on files without one.
-    fn unix_time(&self, written: i64) -> i64 {
+    pub(super) fn unix_time(&self, written: i64) -> i64 {
         match self.method {
             Method::FileIndex => record::unix_time(written as u64),
             Method::Walk => walk::unix_time(written),

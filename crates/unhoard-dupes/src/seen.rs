@@ -30,6 +30,9 @@ impl Group {
 /// path if one of these files has no id that lasts. The ids of folders say nothing: a scan may
 /// have made them up. So the numbers are the same in every tree of one state of a disk, and in
 /// every run of the program.
+///
+/// A link counts in its folder by its name alone, and all links asked about themselves are the
+/// same. What has no place, which the tree keeps in a folder of its own, counts in the root.
 pub struct Sums<'a, L> {
     tree: &'a Tree,
     lasting: L,
@@ -97,7 +100,7 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
 
     fn file(&mut self, node: NodeId) -> Sum {
         let file_id = self.tree.file_id(node);
-        let size = self.size(node, file_id);
+        let size = self.size(node);
         let id = (self.lasting)(file_id).then_some(file_id);
         let value = digest(FILE, |hasher| {
             hasher.update(&size.to_le_bytes());
@@ -112,12 +115,14 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
         }
     }
 
-    /// Of a file with several names the tree gives the size to one alone.
-    fn size(&mut self, node: NodeId, file_id: u64) -> u64 {
+    /// The size of a file, also where the tree gives it to another of its names. The tree must
+    /// have the node.
+    pub fn size(&mut self, node: NodeId) -> u64 {
         let tree = self.tree;
         if !tree.flags(node).contains(Flags::EXTRA_NAME) {
             return tree.totals(node).logical;
         }
+        let file_id = tree.file_id(node);
         *self.linked.entry(file_id).or_insert_with(|| {
             let names = tree.nodes_of(file_id).into_iter();
             let mut sized = names.filter(|&name| !tree.flags(name).contains(Flags::EXTRA_NAME));
@@ -126,6 +131,9 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
     }
 
     fn folder(&mut self, folder: NodeId) -> Sum {
+        if let Some(&known) = self.folders.get(&folder) {
+            return known;
+        }
         let tree = self.tree;
         // Each folder before those it holds.
         let mut order = vec![folder];

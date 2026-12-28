@@ -229,7 +229,7 @@ pub(super) fn look<P: Platform>(
 struct Wanted {
     /// Where the copies that may stand for them are, the best first: one list for the whole group.
     copies: Rc<Vec<NodeId>>,
-    /// Where in each of them it is what the items take: nowhere for the whole.
+    /// Where in each of them the like of the items is: nowhere if they need the whole.
     below: Names,
     /// Those before were not as the tree has them, and are not looked at again.
     next: usize,
@@ -312,6 +312,10 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
         differs: &mut Vec<Names>,
     ) -> Result<Looked, Withheld> {
         loop {
+            // One item can need many files, and the look at a file does not ask.
+            if progress.is_cancelled() {
+                return Err(Withheld::CopyGone);
+            }
             let wanted = &self.wanted[place];
             let Some(&copy) = wanted.copies.get(wanted.next) else {
                 return Err(match &wanted.unread {
@@ -325,7 +329,7 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
             if let Some(node) = self.folders.below(copy, &wanted.below) {
                 match self.as_known(node, platform, progress) {
                     Ok(looked) => return Ok(looked),
-                    Err(_) if progress.is_cancelled() => return Err(Withheld::CopyGone),
+                    Err(_) if progress.is_cancelled() => continue,
                     Err(why) => {
                         let names = owned(&self.tree.path(node));
                         if matches!(why, Altered::InUse | Altered::Unreadable(_)) {

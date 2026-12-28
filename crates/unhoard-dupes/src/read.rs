@@ -214,8 +214,10 @@ impl<S: Source> Disk<'_, S> {
         let file = retry(self.progress, || self.source.open(job.node))?;
         let stamp = retry(self.progress, || self.source.stamp(&file))?;
         *examined = true;
-        let size = self.tree.totals(job.node).logical;
-        if stamp.size != size || job.prior.is_some_and(|prior| prior.stamp != stamp) {
+        let totals = self.tree.totals(job.node);
+        let size = totals.logical;
+        let as_scanned = stamp.size == size && self.source.modified(&stamp) == totals.newest;
+        if !as_scanned || job.prior.is_some_and(|prior| prior.stamp != stamp) {
             return Err(Failure::Changed);
         }
         let file_id = self.tree.file_id(job.node);

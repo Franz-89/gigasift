@@ -47,6 +47,10 @@ impl Source for Folder {
         })
     }
 
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        stamp.modified.div_euclid(1_000_000_000)
+    }
+
     /// The ids are numbers of this walk.
     fn lasting_id(&self, _: u64) -> bool {
         false

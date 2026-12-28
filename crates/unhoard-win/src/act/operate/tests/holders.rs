@@ -35,7 +35,7 @@ pub(super) fn no_copy_found<R>(outcome: &Outcome<R>, index: usize) {
     assert!(why.contains("no longer there"), "{why}");
 }
 
-fn rescanned(rescan: &[Vec<Vec<u8>>]) -> Vec<String> {
+pub(super) fn rescanned(rescan: &[Vec<Vec<u8>>]) -> Vec<String> {
     let mut paths: Vec<String> = rescan.iter().map(|path| names_of(path)).collect();
     paths.sort();
     paths
@@ -333,7 +333,7 @@ fn an_item_inside_a_duplicate_folder_needs_its_like_in_the_other() {
 }
 
 /// How often each path is opened while `chosen` go to the Bin.
-fn opened(disk: &Disk, groups: &[Group], chosen: &[&str]) -> BTreeMap<String, usize> {
+pub(super) fn opened(disk: &Disk, groups: &[Group], chosen: &[&str]) -> BTreeMap<String, usize> {
     let opened = RefCell::new(BTreeMap::new());
     let root = disk.temp.path().join("scan");
     let stand = disk.stand(&[], &[]);
@@ -653,7 +653,7 @@ pub(super) fn retold(disk: &mut Disk, path: &str, change: impl FnOnce(&mut Owned
 type Retold = (&'static str, fn(&mut Disk, &str));
 
 /// Why the look before an item goes can never find a copy, whatever is on the disk.
-const NEVER_FOUND: [Retold; 3] = [
+const NEVER_FOUND: [Retold; 4] = [
     ("only in the cloud", |disk, path| {
         retold(disk, path, |record| {
             record.flags = record.flags | Flags::CLOUD
@@ -668,6 +668,15 @@ const NEVER_FOUND: [Retold; 3] = [
         (disk.tree, disk.win) = disk.scanned_again();
         disk.win.forget_lasting();
     }),
+    (
+        "with several names, the others without its size",
+        |disk, path| {
+            fs::hard_link(disk.at(path), disk.at(&format!("{path}-too"))).unwrap();
+            (disk.tree, disk.win) = disk.scanned_again();
+            disk.win.forget_lasting();
+            assert_ne!(disk.tree.totals(disk.node(path)).logical, 0);
+        },
+    ),
 ];
 
 /// There is no way to have such a copy found, so the user is told, and decides.

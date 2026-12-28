@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 
 use super::*;
@@ -238,12 +239,54 @@ fn a_changed_stamp_ignores_and_replaces_the_known_fingerprint() {
     let old = run(&tree, &disk, &[]).fingerprints;
     disk.put(n[0], content(SMALL, 5, 255));
     disk.touch(n[0]);
+    let tree = later(tree, n[0]);
     let report = run(&tree, &disk, &old);
     assert!(report.groups.is_empty());
     assert_eq!(disk.served(n[0]), 2 * SMALL as u64);
     assert_eq!(disk.served(n[1]), SMALL as u64);
     assert_eq!(report.fingerprints.len(), 2);
     assert!(!report.fingerprints.contains(&old[0]));
+}
+
+/// The tree, once it was told of a file that was written to a second later.
+fn later(mut tree: Tree, node: NodeId) -> Tree {
+    let own = tree.own(node);
+    let record = OwnedRecord {
+        file_id: tree.file_id(node),
+        links: vec![OwnedLink {
+            parent_id: tree.file_id(TOP),
+            name: tree.name(node).to_vec(),
+        }],
+        logical: own.logical,
+        allocated: own.allocated,
+        modified: own.modified + 1,
+        flags: tree.flags(node),
+    };
+    tree.apply(&[Change::Set(record)]);
+    tree
+}
+
+/// Else a group could have a member whose content is not that of the date in the tree.
+#[test]
+fn a_file_with_another_date_than_in_the_tree_is_left_out_unread() {
+    let (tree, disk, n) = world(&[plain(LARGE), plain(LARGE), plain(LARGE)]);
+    disk.touch(n[0]);
+    let report = run(&tree, &disk, &[]);
+    assert_eq!(members(&report), [[n[1], n[2]]]);
+    assert_eq!(unread(&report), [(n[0], true)]);
+    assert_eq!(disk.served(n[0]), 0);
+    assert_eq!(run(&later(tree, n[0]), &disk, &[]).groups[0].members, n);
+}
+
+/// The last thing a search does is to note what it saw, which can take long too.
+#[test]
+fn cancel_is_answered_while_the_members_are_noted() {
+    let (tree, disk, _) = world(&vec![plain(SMALL); 100]);
+    let progress = Arc::new(Progress::default());
+    disk.cancel_at_id(&progress);
+    let cancelled = find(&tree, &disk, &options(1), &[], &progress).expect_err("cancelled");
+    assert_eq!(cancelled.fingerprints.len(), 100);
+    assert_eq!(disk.ids_asked(), 1);
 }
 
 #[test]
