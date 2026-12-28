@@ -306,14 +306,20 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    (`GetKernelObjectSecurity`). Otherwise `NoBin::Unknown`.
 8. **There is room, and nothing of the item is only in the cloud.** One step, in this order:
    - *The room taken in the Bin*: the sum of the sizes in the cards whose content is there. List the
-     held folder, and open each card by its name in it. A card without content counts nothing:
-     restoring leaves it. Version 1 counts like version 2: Windows itself lists and restores it, and
-     a Bin in use since before Windows 10 may hold some. A card must be sound: in version 2 the
-     length it says is that of the rest of the card, and its path has its null at the end and
-     nowhere before; in version 1 it has 544 bytes, and a null somewhere in the 520 for the path,
-     whatever follows. A card with its content that is not, is of another version or cannot be read
-     makes the sum unknown: `NoBin::Unknown`, never skipped (`cards_of_other_kinds`,
-     `all_the_steps_in_order`).
+     held folder, take the names that start with `$I` or `$i`, and open each card by its name in it.
+     **A card and its content belong together whatever the case of their names**, `$Ixxxxxx.bin` and
+     `$Rxxxxxx.BIN` too: Windows lists such an entry. So do not compare the names, but open the one
+     with `$R` in the held folder with `OBJ_CASE_INSENSITIVE`, only for its attributes: the disk
+     itself knows which letters are the same. Only if it is not found the card has no content, and
+     counts nothing: restoring leaves such cards. With any other answer it has one.
+
+     Version 1 counts like version 2: Windows itself lists and restores it, and a Bin in use since
+     before Windows 10 may hold some. A card must be sound: in version 2 the length it says is that
+     of the rest of the card, and its path has its null at the end and nowhere before; in version 1
+     it has 544 bytes, and a null somewhere in the 520 for the path, whatever follows. A card with
+     its content that is not, is of another version or cannot be read makes the sum unknown:
+     `NoBin::Unknown`, never skipped (`cards_of_other_kinds`, `all_the_steps_in_order`).
+
      The size of the volume, for a capacity that is not set, is asked by the name of the volume
      (`GetDiskFreeSpaceExW`).
    - *The item, in one pass*, for its size and for what is only in the cloud, right before the card,
@@ -327,12 +333,21 @@ folder with something inside, with the Bin missing, half there and whole. It lea
      attribute. Close all that was opened for the pass, or a folder does not move.
    - If both together, with a margin, are more than the capacity, `NoBin::Full`.
 9. **The card is a new file in the held folder**, of version 2, with the real place of step 4, as
-   people know it, and the size of step 8. Make it by its name in the folder that is open
-   (`NtCreateFile` with `RootDirectory` and `FILE_CREATE`), with `DELETE` and sharing only reading,
-   flush it, and **keep it open until the item is in**: as long as it is there, the folder cannot
+   people know it, and the size of step 8. First **the name of the content must be free**: open it
+   as in step 8, and go on only if it is not found. Otherwise the card would tell of a content that
+   is not ours; if it is taken, take another name.
+
+   Then make the card with `NtCreateFile`, exactly as it was tried:
+   - `RootDirectory` is the held folder, `ObjectName` the name alone, `Attributes` is
+     `OBJ_CASE_INSENSITIVE`;
+   - disposition `FILE_CREATE`; options `FILE_NON_DIRECTORY_FILE`, `FILE_OPEN_REPARSE_POINT` and
+     `FILE_SYNCHRONOUS_IO_NONALERT`; attribute `FILE_ATTRIBUTE_NORMAL`;
+   - the access of the table below, sharing only reading.
+
+   Flush it, and **keep it open until the item is in**: as long as it is there, the folder cannot
    become a junction. If it became one just before, the card is refused
    (`ERROR_CANT_RESOLVE_FILENAME`, on one ReFS `ERROR_BAD_PATHNAME`), and nothing goes where the
-   junction leads.
+   junction leads (`the_folders_of_the_bin_stay`).
 
    Its name is six random letters or digits and the extension of the item. An extension longer than
    100 characters is left out, or the name in the Bin would be too long; Windows restores the item
@@ -342,9 +357,25 @@ folder with something inside, with the Bin missing, half there and whole. It lea
 10. **The move is `NtSetInformationFile` with `FileRenameInformation`** on the grip of step 3, with
     `RootDirectory` the held folder, the new name alone, and `ReplaceIfExists` false. It works on
     NTFS, ReFS and exFAT. Nothing inside a folder may be open, not even by us, or it does not move
-    (`with_things_held`). If the move fails, remove the card **through its own handle**
-    (`FileDispositionInfo`), never by its path. If it fails because the name of the content is
-    taken, start again from 9 with another name.
+    (`with_things_held`).
+
+    **If the move fails, take the card back through its own handle**, never by its path
+    (`a_card_is_taken_back`). Another content may have come under the name since step 9, and the
+    card must not tell of it:
+    - Write zeros over the whole card and flush it: Windows does not see such a card. No way of
+      marking or mapping it keeps us from that, as the handle is there. Should it fail all the same,
+      go on.
+    - Remove it with `FileDispositionInfoEx` and the flags to delete, with the semantics of POSIX,
+      ignoring that it is read-only: sharing does not keep others from making it so. If that fails,
+      as always on exFAT, lift the attribute through the handle (`FileBasicInfo`) and use
+      `FileDispositionInfo`.
+
+    Once the card is gone: if the name of the content was taken, start again from 9 with another
+    name, otherwise answer with the failure of the move. **If the card still cannot be removed**, as
+    when somebody has it mapped into memory, do not try again: the item is where it was, and the
+    answer is `RecycleError::Failed` with `Failure::Other`, which says that a card stays, where, and
+    whether it is blank. Beside a content it makes the next moves answer `NoBin::Unknown` (step 8)
+    until somebody removes it.
 
     So a letter that comes to stand for another volume between the card and the move changes
     nothing: the item goes to the Bin of its own volume, or the card is taken back there, and what
@@ -369,7 +400,8 @@ what is asked, `NtCreateFile` does not.
 | the folders of the Bin (step 6) | the same, and `READ_CONTROL` to read the access list of step 7 from the handle | reading, writing |
 | a card that is read (step 8) | `FILE_READ_DATA`, `SYNCHRONIZE` | everything |
 | the item once more, if a folder, and the folders in it (step 8) | `FILE_LIST_DIRECTORY`, `SYNCHRONIZE` | everything: the grip has `DELETE` |
-| our card (step 9) | `FILE_WRITE_DATA`, `DELETE`, `SYNCHRONIZE` | reading |
+| the content of a card, and whether a name is free (steps 8 and 9) | `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | everything |
+| our card (step 9) | `FILE_WRITE_DATA`, `DELETE`, `FILE_READ_ATTRIBUTES`, `FILE_WRITE_ATTRIBUTES`, `SYNCHRONIZE` | reading |
 
 A folder open only for its attributes can be renamed all the same (`with_things_held`).
 
@@ -386,6 +418,9 @@ A folder open only for its attributes can be renamed all the same (`with_things_
 - Something else goes to the Bin after its cards were read, or somebody lowers the capacity after it
   was read. Like a folder that grows by more than the margin, this may leave the Bin beyond its
   capacity, and Windows may drop this entry or older ones whenever it likes.
+- Another content comes under the name of ours between the look at it and the move. The move fails,
+  but until the card is blank, a moment later, it tells of that content. If the process ends in that
+  moment, it stays so.
 - An administrator or a policy turns the Bin off after step 5, or changes the access list of the
   folder after step 7. The move itself deletes nothing, but with another access list Windows neither
   shows nor restores the entry.

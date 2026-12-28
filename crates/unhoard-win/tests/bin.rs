@@ -20,7 +20,7 @@ use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::mem::{self, offset_of};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -51,7 +51,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME, ERROR_CANT_RESOLVE_FILENAME,
     ERROR_DIR_NOT_EMPTY, ERROR_INVALID_FUNCTION, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, LocalFree, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, LocalFree, OBJ_CASE_INSENSITIVE,
+    RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -63,14 +64,17 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileDispositionInfo, FileFullDirectoryInfo,
-    FileRenameInfo, FileRenameInfoEx, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileBasicInfo, FileDispositionInfo,
+    FileDispositionInfoEx, FileFullDirectoryInfo, FileRenameInfo, FileRenameInfoEx,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Registry::{
@@ -1012,18 +1016,47 @@ fn nt_result(status: i32) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(error as i32))
 }
 
-/// Removes the file through the handle that made it, wherever its path leads by now.
-fn take_back(file: &File) {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+/// Blanks the card and removes it, through the handle that made it, wherever its path leads by now.
+/// If it cannot be removed, it is one that Windows does not see.
+fn take_back(card: &mut File) -> io::Result<()> {
+    // Where this fails, removing it may still work.
+    _ = card.stream_position().and_then(|length| {
+        card.rewind()?;
+        card.write_all(&vec![0; length as usize])?;
+        card.sync_all()
+    });
+    let flags = FILE_DISPOSITION_FLAG_DELETE
+        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+    let info = FILE_DISPOSITION_INFO_EX { Flags: flags };
+    set_info(card, FileDispositionInfoEx, &info).or_else(|_| {
+        // As exFAT asks for it.
+        let info = FILE_BASIC_INFO {
+            FileAttributes: FILE_ATTRIBUTE_NORMAL,
+            ..Default::default()
+        };
+        set_info(card, FileBasicInfo, &info)?;
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        set_info(card, FileDispositionInfo, &info)
+    })
+}
+
+/// `T` is what the class takes.
+fn set_info<T>(file: &File, class: i32, info: &T) -> io::Result<()> {
+    let size = size_of::<T>() as u32;
     // SAFETY: `info` is readable for the size passed.
-    done(unsafe {
+    let set = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            size_of_val(&info) as u32,
+            class,
+            ptr::from_ref(info).cast(),
+            size,
         )
-    });
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn now() -> u64 {
@@ -1941,8 +1974,27 @@ fn own(folder: &Path, item: &Path, name: &str, size: u64) -> io::Result<(PathBuf
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(long(folder))?;
     let place = real_place(&held)?;
-    let (info, content) = enter(&held, &place, &opened, name, size, NOTHING.carded)?;
+    let entered = enter(&held, &place, &opened, name, size, NOTHING.carded);
+    let (info, content) = entered.map_err(|no| match no {
+        No::Failed(code) => io::Error::from_raw_os_error(code as i32),
+        other => panic!("{other:?}"),
+    })?;
     Ok((folder.join(info), folder.join(content)))
+}
+
+/// An empty card, held so that nobody else writes to it or removes it.
+fn new_card(folder: &File, name: &str) -> io::Result<File> {
+    let attributes = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    let access = FILE_WRITE_DATA | DELETE | attributes;
+    let options = FILE_NON_DIRECTORY_FILE;
+    open_at(
+        folder,
+        name.as_ref(),
+        access,
+        FILE_SHARE_READ,
+        FILE_CREATE,
+        options,
+    )
 }
 
 /// The last two steps: the card, and then the move of what is held. Both go into the open folder,
@@ -1954,22 +2006,29 @@ fn enter(
     name: &str,
     size: u64,
     carded: &dyn Fn(),
-) -> io::Result<(String, String)> {
+) -> Result<(String, String), No> {
     let extension = place.extension().map(|text| text.to_str().unwrap());
     // One that would make the new name too long is left out: Explorer does not need it.
     let extension = extension.filter(|text| text.len() < 100);
     let extension = extension.map_or(String::new(), |text| format!(".{text}"));
     let names = ['I', 'R'].map(|sign| format!("${sign}{name}{extension}"));
     let [info, content] = &names;
-    // Held until the item is in: a folder with something in it cannot become a junction.
-    let mut info = open_at(
+    let failed = |error: io::Error| No::Failed(code(&error));
+    // A card would tell of the content that has this name.
+    match open_at(
         folder,
-        info.as_ref(),
-        FILE_WRITE_DATA | DELETE,
-        FILE_SHARE_READ,
-        FILE_CREATE,
-        FILE_NON_DIRECTORY_FILE,
-    )?;
+        content.as_ref(),
+        FILE_READ_ATTRIBUTES,
+        ALL,
+        FILE_OPEN,
+        0,
+    ) {
+        Ok(_) => return Err(No::Failed(ERROR_ALREADY_EXISTS)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(error)),
+    }
+    // Held until the item is in: a folder with something in it cannot become a junction.
+    let mut info = new_card(folder, info).map_err(failed)?;
     let moved = info
         .write_all(&card(place, size))
         .and_then(|()| info.sync_all())
@@ -1978,8 +2037,11 @@ fn enter(
             rename_into(held, folder, content)
         });
     if let Err(error) = moved {
-        take_back(&info);
-        return Err(error);
+        let error = code(&error);
+        return Err(match take_back(&mut info) {
+            Ok(()) => No::Failed(error),
+            Err(_) => No::CardStays(error),
+        });
     }
     Ok(names.into())
 }
@@ -2062,6 +2124,7 @@ fn open_at(
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: folder.as_raw_handle(),
         ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
         ..Default::default()
     };
     let mut handle = ptr::null_mut();
@@ -2324,17 +2387,31 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
     let names = inside(folder).into_iter().map(|entry| entry.0);
     let names: Vec<String> = names.map(|name| name.into_string().unwrap()).collect();
     for card in &names {
-        let Some(rest) = card.strip_prefix("$I") else {
+        let Some((sign, rest)) = card.split_at_checked(2) else {
             continue;
         };
-        if names.contains(&format!("$R{rest}")) {
-            let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
-            let mut bytes = Vec::new();
-            let read = open_at(folder, card.as_ref(), access, ALL, FILE_OPEN, 0)
-                .and_then(|mut card| card.read_to_end(&mut bytes));
-            let size = read.ok().and_then(|_| size_told(&bytes));
-            taken = taken.saturating_add(size.ok_or(No::Unknown)?);
+        if !sign.eq_ignore_ascii_case("$I") {
+            continue;
         }
+        // Windows compares the names, with whatever is the same letter to this disk.
+        let content = format!("$R{rest}");
+        let content = open_at(
+            folder,
+            content.as_ref(),
+            FILE_READ_ATTRIBUTES,
+            ALL,
+            FILE_OPEN,
+            0,
+        );
+        if content.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            continue;
+        }
+        let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
+        let mut bytes = Vec::new();
+        let read = open_at(folder, card.as_ref(), access, ALL, FILE_OPEN, 0)
+            .and_then(|mut card| card.read_to_end(&mut bytes));
+        let size = read.ok().and_then(|_| size_told(&bytes));
+        taken = taken.saturating_add(size.ok_or(No::Unknown)?);
     }
     let mut total = 0;
     // SAFETY: the name is null-terminated, `total` is writable, and the rest is not asked for.
@@ -2362,8 +2439,7 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
         return Err(No::Full);
     }
     (meanwhile.counted)();
-    let (info, content) = enter(&grip, &place, folder, name, size, meanwhile.carded)
-        .map_err(|error| No::Failed(code(&error)))?;
+    let (info, content) = enter(&grip, &place, folder, name, size, meanwhile.carded)?;
     let mut folder = root.join("$RECYCLE.BIN");
     if system != "exFAT" {
         folder.push(user_id());
@@ -2772,18 +2848,7 @@ fn the_folders_of_the_bin_stay() {
                 clean();
                 empty();
                 let held = hold(&user, BIN_ACCESS, share).unwrap();
-                let make = |name: &str| {
-                    let (access, option) = (FILE_WRITE_DATA | DELETE, FILE_NON_DIRECTORY_FILE);
-                    open_at(
-                        &held,
-                        name.as_ref(),
-                        access,
-                        FILE_SHARE_READ,
-                        FILE_CREATE,
-                        option,
-                    )
-                };
-                let card = with_card.then(|| make("card").unwrap());
+                let card = with_card.then(|| new_card(&held, "card").unwrap());
                 let turned = hold(&user, access, ALL)
                     .and_then(|folder| set_junction(&folder, &elsewhere))
                     .map_err(|error| code(&error));
@@ -2796,7 +2861,7 @@ fn the_folders_of_the_bin_stay() {
                 assert_eq!(turned, expected, "{share} {access:x} {with_card}");
                 if turned.is_ok() {
                     // What goes by the held folder does not go through the junction.
-                    let error = code(&make("late").unwrap_err());
+                    let error = code(&new_card(&held, "late").unwrap_err());
                     assert!(NOT_THROUGH.contains(&error), "{error}");
                     assert!(!there(&elsewhere.join("late")));
                 }
