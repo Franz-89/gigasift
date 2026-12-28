@@ -828,18 +828,18 @@ fn mounted_only_in_a_folder() {
     let below = strange.join("mounted").join(name);
     // For a moment Windows may still tell the old name.
     let ours = Ours::new(&disk, &below);
-    let mut tries = 0;
+    let mut told = Vec::new();
     let moved = loop {
-        tries += 1;
+        told.push(fs::canonicalize(below.join("a.txt")));
         let moved = ours.put(&below.join("a.txt")).map(drop);
-        if moved.is_ok() || tries == 10 {
+        if moved.is_ok() || told.len() == 10 {
             break moved;
         }
         assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
         assert!(fs::metadata(below.join("a.txt")).is_ok());
         thread::sleep(Duration::from_secs(1));
     };
-    disk.fact(format!("ours: below a strange name, {tries} tries"));
+    disk.fact(format!("ours: below a strange name, told as {told:?}"));
     fs::rename(&strange, &outer).unwrap();
     drop(hidden);
     assert_eq!(moved, Ok(()));
