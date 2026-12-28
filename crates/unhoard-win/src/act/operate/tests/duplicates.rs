@@ -141,15 +141,9 @@ fn a_panic_of_the_check_leaves_the_item_and_the_rest_goes_on() {
         source: &source,
         archive: &ArchivePlatform,
     };
-    let outcome = operate_with(
-        &plan,
-        &parts,
-        &groups,
-        &disk.journal(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .outcome;
+    let outcome = operate_with(&plan, &parts, &groups, &disk.data(), &Progress::default())
+        .unwrap()
+        .outcome;
 
     let why = withheld(&outcome, 0);
     assert!(
@@ -258,7 +252,7 @@ fn cancelling_while_a_duplicate_is_read_leaves_it() {
         source: &source,
         archive: &ArchivePlatform,
     };
-    let done = operate_with(&plan, &parts, &groups, &disk.journal(), &progress);
+    let done = operate_with(&plan, &parts, &groups, &disk.data(), &progress);
     let outcome = done.unwrap().outcome;
 
     assert!(

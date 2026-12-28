@@ -271,6 +271,11 @@ impl Disk {
         self.temp.path().join("scan").join(path)
     }
 
+    /// The folder of the log.
+    fn data(&self) -> PathBuf {
+        self.journal().parent().unwrap().to_path_buf()
+    }
+
     fn journal(&self) -> PathBuf {
         self.temp
             .path()
@@ -341,7 +346,7 @@ impl Disk {
             source: &source,
             archive,
         };
-        let done = operate_with(plan, &parts, groups, &self.journal(), progress);
+        let done = operate_with(plan, &parts, groups, &self.data(), progress);
         done.unwrap().outcome
     }
 
@@ -354,13 +359,13 @@ impl Disk {
             source: &source,
             archive: &ArchivePlatform,
         };
-        operate_with(plan, &parts, groups, &self.journal(), &Progress::default()).unwrap()
+        operate_with(plan, &parts, groups, &self.data(), &Progress::default()).unwrap()
     }
 
     fn free_on(&self, operated: Operated<PathBuf>, stand: &Stand<'_>) -> Released<PathBuf> {
         let consent = Irrevocable::confirmed_by_user();
         let progress = Progress::default();
-        free_with(operated, consent, stand, &self.journal(), &progress)
+        free_with(operated, consent, stand, &self.data(), &progress)
     }
 
     fn free(&self, operated: Operated<PathBuf>) -> Released<PathBuf> {

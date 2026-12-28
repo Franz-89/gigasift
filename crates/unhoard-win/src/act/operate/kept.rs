@@ -23,10 +23,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
 };
 
-use super::{JOURNAL_LIMIT, disk_path};
+use super::{JOURNAL_LIMIT, LOG_NAME, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
 };
+use crate::act::hooks::{self, Step};
 use crate::act::item::{
     FOLDER_ACCESS, Grip, Held, Same, basic_info, is_away, list, listed, regrip,
 };
@@ -101,7 +102,7 @@ fn cloud_only() -> Altered {
 /// read and can only be read by others: not written, renamed or removed, and this fails while
 /// another program writes to it. A folder is listed and cannot be renamed or removed; what is
 /// in it can still change.
-fn grip(asking: &File, away: bool, folder: bool) -> Result<File, Altered> {
+pub(super) fn grip(asking: &File, away: bool, folder: bool) -> Result<File, Altered> {
     // Asked first, as nothing is to be read of what is only in the cloud.
     check_kind(asking, away, folder)?;
     let grip = match folder {
@@ -115,7 +116,11 @@ fn grip(asking: &File, away: bool, folder: bool) -> Result<File, Altered> {
             share: FILE_SHARE_READ,
         },
     };
-    Ok(regrip(asking, grip)?)
+    hooks::reached(Step::KindAsked);
+    let held = regrip(asking, grip)?;
+    // What it is can change in place until it is held.
+    check_kind(&held, away, folder)?;
+    Ok(held)
 }
 
 /// The file at the path, held as [`grip`] does.
@@ -470,7 +475,7 @@ pub(crate) fn free_with<P: Platform>(
     operated: Operated<P::Receipt>,
     consent: Irrevocable,
     platform: &P,
-    journal: &Path,
+    folder: &Path,
     progress: &Progress,
 ) -> Released<P::Receipt>
 where
@@ -480,7 +485,7 @@ where
     let bin = outcome.bin;
     // An error would take `operated` with it, and what is in the Bin could not be freed any
     // more.
-    let opened = open_journal(journal);
+    let opened = open_journal(folder, |_| Ok(()));
     let mut holding = None;
     let mut rescan = Vec::new();
     let mut check = |item: &InBin<P::Receipt>| {
@@ -513,15 +518,22 @@ where
     }
 }
 
-/// The log at `journal`, in a folder of the program's own, which is held with it.
-pub(super) fn open_journal(journal: &Path) -> io::Result<(impl Sized + use<>, Journal)> {
-    let folder = journal.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let held = hold_private(folder)?;
-    let mut lock = journal.as_os_str().to_owned();
-    lock.push(".lock");
-    check_own(journal)?;
-    check_own(Path::new(&lock))?;
-    Ok((held, Journal::open(journal, JOURNAL_LIMIT)?))
+/// The log in `folder`, a folder of the program's own, which is held with it. `accept` is asked
+/// about the path by which the log is then reached, before anything in the folder is.
+pub(super) fn open_journal<A>(
+    folder: &Path,
+    accept: A,
+) -> io::Result<(impl Sized + use<A>, Journal)>
+where
+    A: FnOnce(&Path) -> io::Result<()>,
+{
+    let (held, real) = hold_private(folder)?;
+    hooks::reached(Step::LogFolderHeld);
+    let log = real.join(LOG_NAME);
+    accept(&log)?;
+    check_own(&log)?;
+    check_own(&real.join(format!("{LOG_NAME}.lock")))?;
+    Ok((held, Journal::open(&log, JOURNAL_LIMIT)?))
 }
 
 /// Refuses what has the name of a file of the journal and is something else, or another file
@@ -540,7 +552,7 @@ fn check_own(path: &Path) -> io::Result<()> {
     {
         return Err(io::Error::other(format!(
             "{} is not a plain file of its own, so no log is written",
-            path.display()
+            plain(path).display()
         )));
     }
     Ok(())

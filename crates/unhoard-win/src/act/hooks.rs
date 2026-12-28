@@ -25,6 +25,10 @@ pub enum Step {
     ReadOnlyLifted,
     /// How a file is to be read has been chosen, and it is not opened to be read yet.
     ReadingChosen,
+    /// What stands for an original was asked what it is, and is not held yet.
+    KindAsked,
+    /// The folder of the log is held, and nothing in it has been looked at.
+    LogFolderHeld,
 }
 
 /// What Windows can be made to refuse, as a server that is gone or a filter would.

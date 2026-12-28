@@ -1,10 +1,10 @@
 //! What stands for an original while it is moved.
 
 use super::*;
-use crate::act::forget_ids;
 use crate::act::item::Same;
+use crate::act::{Step, at, forget_ids};
 use crate::junction::turn_into_junction;
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
 
 /// The same scenarios as `zipped` and `deduplicated`, with `during` run right before the move.
 fn moved_while(during: impl Fn(&Path) + Copy) {
@@ -72,7 +72,7 @@ fn a_file_that_came_in_after_the_last_listing_stays_in_the_bin() {
         source: &source,
         archive: &ArchivePlatform,
     };
-    let done = operate_with(&plan, &parts, &[], &disk.journal(), &Progress::default()).unwrap();
+    let done = operate_with(&plan, &parts, &[], &disk.data(), &Progress::default()).unwrap();
     assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
 
     let freed = disk.free(done);
@@ -185,4 +185,24 @@ fn a_folder_without_an_id_is_not_taken_for_another_one() {
     let other = kept::unchanged(&noted, &open(&second));
 
     assert!(matches!(other, Err(Altered::Changed)), "{other:?}");
+}
+
+#[test]
+fn what_is_held_is_asked_what_it_is_once_more() {
+    let temp = TempDir::new().unwrap();
+    let (empty, elsewhere) = (temp.path().join("empty"), temp.path().join("elsewhere"));
+    fs::create_dir(&empty).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    let asking = options.open(&empty).unwrap();
+    at(Step::KindAsked, move || {
+        turn_into_junction(&empty, &elsewhere)
+    });
+
+    let held = kept::grip(&asking, false, true);
+
+    assert!(matches!(held, Err(Altered::Changed)), "{held:?}");
 }

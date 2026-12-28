@@ -125,9 +125,12 @@ impl Store {
 
 /// Makes `folder` if it is missing, closed to other users as that of the saved scans is, and
 /// keeps it and the folders above it in their place until what is returned is dropped. The folder
-/// above it is taken to be the program's too, as `Unhoard` is above `scans`.
-pub(crate) fn hold_private(folder: &Path) -> io::Result<impl Sized + use<>> {
-    private::open_folder(folder, &private::current_user()?, true)
+/// above it is taken to be the program's too, as `Unhoard` is above `scans`. Also says where
+/// the folder held really is: what is in it must be reached there, not by the path given.
+pub(crate) fn hold_private(folder: &Path) -> io::Result<(impl Sized + use<>, PathBuf)> {
+    let held = private::open_folder(folder, &private::current_user()?, true)?;
+    let real = held.real_path()?;
+    Ok((held, real))
 }
 
 type Loaded = Result<(Tree, SnapshotMeta), FullScanReason>;

@@ -401,3 +401,50 @@ fn the_archive_is_checked_through_the_handle_the_platform_gives() {
     assert!(matches!(error.kind, ErrorKind::Corrupt(_)), "{error}");
     assert_eq!(names_in(temp.path()), ["data", "other"]);
 }
+
+/// A platform that puts another file at the temporary name, and hands out the one written.
+struct Swapping<'a>(Fake<'a>);
+
+impl Platform for Swapping<'_> {
+    fn facts(&self, path: &Path, metadata: &fs::Metadata) -> io::Result<Facts> {
+        self.0.facts(path, metadata)
+    }
+
+    fn free_space(&self, folder: &Path) -> io::Result<u64> {
+        self.0.free_space(folder)
+    }
+
+    fn utc_offset(&self, unix_seconds: i64) -> i32 {
+        self.0.utc_offset(unix_seconds)
+    }
+
+    fn written(&self, temporary: &Path, _: File) -> Option<File> {
+        let aside = temporary.with_extension("aside");
+        fs::rename(temporary, &aside).unwrap();
+        fs::write(temporary, "other").unwrap();
+        Some(File::open(aside).unwrap())
+    }
+
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename_new(from, to)
+    }
+}
+
+#[test]
+fn what_gets_the_name_is_what_was_checked_through_the_handle() {
+    let (temp, data) = folder();
+    fs::write(data.join("file"), "text").unwrap();
+    let survey = surveyed(&data);
+    let expected = estimate(&survey, &Progress::default()).unwrap();
+
+    let result = create(
+        &survey,
+        &expected,
+        &Options::default(),
+        &Swapping(Fake::default()),
+        &Progress::default(),
+    );
+
+    assert!(!temp.path().join("data.zip").exists(), "{result:?}");
+    assert!(matches!(result.unwrap_err().kind, ErrorKind::Corrupt(_)));
+}

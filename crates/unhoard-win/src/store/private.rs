@@ -40,8 +40,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FileDispositionInfo,
     FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, VOLUME_NAME_GUID,
-    WRITE_DAC,
+    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -154,6 +154,30 @@ fn own_folder(
 }
 
 impl Folder {
+    /// Where the folder really is, with no link left on the way.
+    pub(super) fn real_path(&self) -> io::Result<PathBuf> {
+        let mut path = vec![0u16; 512];
+        loop {
+            // SAFETY: the handle is open and `path` is writable for the length passed.
+            let length = unsafe {
+                GetFinalPathNameByHandleW(
+                    self.handle.as_raw_handle(),
+                    path.as_mut_ptr(),
+                    path.len() as u32,
+                    VOLUME_NAME_DOS,
+                )
+            } as usize;
+            if length == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if length < path.len() {
+                return Ok(OsString::from_wide(&path[..length]).into());
+            }
+            // The length needed, which can have grown again by the next call.
+            path.resize(length + 1, 0);
+        }
+    }
+
     /// Opens a file of the folder for reading: a real one, of the user.
     pub(super) fn open_file(&self, name: &OsStr, user: &str) -> io::Result<File> {
         let file = open_at(

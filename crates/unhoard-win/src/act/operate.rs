@@ -101,6 +101,8 @@ pub fn left_without_copy(plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
 
 /// The log is kept around this many bytes.
 const JOURNAL_LIMIT: u64 = 8 << 20;
+/// The only name the log has, in whatever folder.
+const LOG_NAME: &str = "operations.log";
 /// How long a cancellation may take to reach a check that is going on.
 const NOTICE: Duration = Duration::from_millis(20);
 
@@ -187,7 +189,7 @@ fn told(why: &Mismatch) -> String {
 /// does not say where that is.
 pub fn journal_path() -> Option<PathBuf> {
     let scans = Store::for_user()?.dir;
-    Some(scans.parent()?.join("operations.log"))
+    Some(scans.parent()?.join(LOG_NAME))
 }
 
 /// What a plan is carried out with.
@@ -197,7 +199,7 @@ pub(crate) struct Parts<'a, P, S> {
     pub archive: &'a dyn unhoard_archive::Platform,
 }
 
-/// Carries out `plan`, writing it down in the log at `journal`. Of the chosen items that are in
+/// Carries out `plan`, writing it down in the log in `folder`. Of the chosen items that are in
 /// one of `kept_copies`, each is moved only if a copy that stays is still the same.
 ///
 /// Fails, with nothing done, if the log cannot be written or lies in what the plan moves.
@@ -205,14 +207,15 @@ pub(crate) fn operate_with<P: Platform, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
-    journal: &Path,
+    folder: &Path,
     progress: &Progress,
 ) -> io::Result<Operated<P::Receipt>>
 where
     P::Held: AsRef<Held>,
 {
-    check_outside(plan, journal)?;
-    let (_held, mut journal) = open_journal(journal)?;
+    // Before anything is made for it, and again where the folder turns out to be.
+    check_outside(plan, &folder.join(LOG_NAME))?;
+    let (_held, mut journal) = open_journal(folder, |log| check_outside(plan, log))?;
     Ok(carry(plan, parts, kept_copies, &mut journal, progress))
 }
 
@@ -747,8 +750,12 @@ impl unhoard_archive::Platform for Recorder<'_> {
         if let Ok(same) = file.try_clone() {
             drop(self.inner.written(temporary, same));
         }
-        let held = keep_written(file);
-        let checked = held.as_ref().ok().and_then(|held| held.try_clone().ok());
+        // One that cannot be had twice, to be checked through, is not held.
+        let both = keep_written(file).and_then(|held| Ok((held.try_clone()?, held)));
+        let (checked, held) = match both {
+            Ok((checked, held)) => (Some(checked), Ok(held)),
+            Err(error) => (None, Err(error)),
+        };
         let mut slot = self
             .temporary
             .lock()

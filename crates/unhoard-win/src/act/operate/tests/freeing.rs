@@ -287,7 +287,7 @@ fn the_archive_of_an_item_can_be_asked_of_what_is_kept() {
         source: &source,
         archive: &ArchivePlatform,
     };
-    let done = operate_with(&plan, &parts, &[], &disk.journal(), &Progress::default()).unwrap();
+    let done = operate_with(&plan, &parts, &[], &disk.data(), &Progress::default()).unwrap();
     let item = disk.tree.path(disk.node("p/dir"));
     assert_eq!(done.archive(&item), Some(disk.at("p/dir.zip")));
 
@@ -309,7 +309,7 @@ fn the_archive_of_an_item_can_be_asked_of_what_is_kept() {
         source: &source,
         archive: &archive,
     };
-    let done = operate_with(&plan, &parts, &[], &disk.journal(), &Progress::default()).unwrap();
+    let done = operate_with(&plan, &parts, &[], &disk.data(), &Progress::default()).unwrap();
     let item = disk.tree.path(disk.node("p/dir"));
     assert_eq!(done.archive(&item), Some(disk.at("p/dir.zip")));
 
@@ -489,7 +489,7 @@ fn each_operation_frees_only_what_it_moved() {
         archive: &ArchivePlatform,
     };
     let plan = later.plan(&["a"], &[]);
-    let second = operate_with(&plan, &parts, &[], &later.journal(), &Progress::default()).unwrap();
+    let second = operate_with(&plan, &parts, &[], &later.data(), &Progress::default()).unwrap();
     assert_eq!(in_bin(&second.outcome), 1, "{:?}", second.outcome.results);
     fs::remove_file(later.at("b")).unwrap();
 

@@ -1,6 +1,7 @@
 //! The log of an operation.
 
 use super::*;
+use crate::act::{Step, at, forget};
 use crate::junction::turn_into_junction;
 
 /// A ledger that stops writing after so many lines.
@@ -57,7 +58,7 @@ fn nothing_more_is_touched_once_the_journal_cannot_be_written() {
     }
 }
 
-fn refusal(disk: &Disk, plan: &Plan<'_>, journal: &Path) -> io::Error {
+fn refusal(disk: &Disk, plan: &Plan<'_>, folder: &Path) -> io::Error {
     let stand = disk.stand(&[], &[]);
     let source = DupeSource::new(&disk.win, &disk.tree);
     let parts = Parts {
@@ -65,7 +66,7 @@ fn refusal(disk: &Disk, plan: &Plan<'_>, journal: &Path) -> io::Error {
         source: &source,
         archive: &ArchivePlatform,
     };
-    operate_with(plan, &parts, &[], journal, &Progress::default()).unwrap_err()
+    operate_with(plan, &parts, &[], folder, &Progress::default()).unwrap_err()
 }
 
 #[test]
@@ -74,7 +75,7 @@ fn nothing_is_done_without_a_journal() {
     let plan = disk.plan(&["p/dir"], &[]);
     fs::create_dir_all(disk.journal()).unwrap();
 
-    refusal(&disk, &plan, &disk.journal());
+    refusal(&disk, &plan, &disk.data());
 
     untouched(&disk, false);
 }
@@ -82,7 +83,7 @@ fn nothing_is_done_without_a_journal() {
 #[test]
 fn a_journal_inside_what_the_plan_moves_is_refused() {
     let disk = folder();
-    for inside in ["p/dir/log", "P/DIR/sub/new/Unhoard/log"] {
+    for inside in ["p/dir", "P/DIR/sub/new/Unhoard"] {
         let plan = disk.plan(&["p/dir"], &[]);
 
         let error = refusal(&disk, &plan, &disk.at(inside));
@@ -165,7 +166,7 @@ fn nothing_is_done_with_a_log_that_is_not_a_file_of_its_own() {
             let plan = disk.plan(&["p/dir"], &[]);
             let (path, own) = in_place_of_the_log(&disk, suffix, put);
 
-            let error = refusal(&disk, &plan, &disk.journal());
+            let error = refusal(&disk, &plan, &disk.data());
 
             let name = path.file_name().unwrap().to_str().unwrap();
             assert!(error.to_string().contains(name), "{suffix}: {error}");
@@ -195,4 +196,44 @@ fn nothing_is_freed_with_a_log_that_is_not_a_file_of_its_own() {
         assert!(told.contains("of its own"), "{suffix}: {told}");
         assert_eq!(fs::read_to_string(own).unwrap(), "a file of the user\n");
     }
+}
+
+#[test]
+fn the_log_is_that_of_the_folder_that_was_held() {
+    let disk = folder();
+    let temp = disk.temp.path();
+    let own = temp.join("own");
+    fs::write(&own, "a file of the user\n").unwrap();
+    for real in ["real1", "real2/data/Unhoard"] {
+        fs::create_dir_all(temp.join(real)).unwrap();
+    }
+    let elsewhere = temp.join("real2/data/Unhoard");
+    fs::hard_link(&own, elsewhere.join("operations.log")).unwrap();
+    // As a profile moved to another disk is.
+    let profile = temp.join("profile");
+    fs::create_dir(&profile).unwrap();
+    turn_into_junction(&profile, &temp.join("real1"));
+    let (link, other) = (profile.clone(), temp.join("real2"));
+    at(Step::LogFolderHeld, move || {
+        fs::remove_dir(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        turn_into_junction(&link, &other);
+    });
+    let plan = disk.plan(&["p/dir"], &[]);
+    let stand = disk.stand(&[], &[]);
+    let source = DupeSource::new(&disk.win, &disk.tree);
+    let parts = Parts {
+        platform: &stand,
+        source: &source,
+        archive: &ArchivePlatform,
+    };
+
+    let folder = profile.join("data/Unhoard");
+    let done = operate_with(&plan, &parts, &[], &folder, &Progress::default()).unwrap();
+
+    assert!(!forget(Step::LogFolderHeld));
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+    assert_eq!(fs::read_to_string(&own).unwrap(), "a file of the user\n");
+    let written = temp.join("real1/data/Unhoard/operations.log");
+    assert!(!fs::read(written).unwrap().is_empty());
 }
