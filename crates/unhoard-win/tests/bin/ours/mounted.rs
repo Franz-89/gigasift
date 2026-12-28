@@ -79,15 +79,26 @@ fn mounted_only_in_a_folder() {
     fs::rename(&outer, &strange).unwrap();
     let below = strange.join("mounted").join(name);
     let item_there = below.join("a.txt");
-    let took = until_windows_tells(&item_there);
-    disk.fact(format!(
-        "ours: the new name of a folder around it, told after {took} ms"
-    ));
+    let told = windows_tells(&item_there, Duration::from_secs(30));
+    let all = || {
+        [Path::new(name), Path::new("$RECYCLE.BIN")].map(|at| tree_of(&Path::new(&volume).join(at)))
+    };
+    let before = all();
     let moved = Ours::new(&disk, &below).put(&item_there).map(drop);
+    let same = all() == before;
+    disk.fact(format!(
+        "ours: the new name of a folder around it, told after ms, or the old one: {told:?}, {moved:?}"
+    ));
     fs::rename(&strange, &outer).unwrap();
     drop(hidden);
-    assert_eq!(moved, Ok(()));
-    file(&item, 20);
+    // With the old path, which may last, the item could not come back: it stays.
+    if told.is_err() && moved.is_err() {
+        assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
+        assert!(same, "something changed");
+    } else {
+        assert_eq!(moved, Ok(()));
+        file(&item, 20);
+    }
 
     // Nowhere: no path leads to the item, and it could not come back.
     drop(mounting);

@@ -52,8 +52,8 @@ fn the_bin_is_made_every_time() {
     let name = real.file_name().unwrap();
     let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
     let list = format!("D:P{}", only_for_the_user("OICI"));
-    // How many times it took a second call, and a third.
-    let calls = Rc::new(Cell::new([0, 0]));
+    // How many times it took a second call, a third and a fourth.
+    let calls = Rc::new(Cell::new([0; 3]));
     for mounted_only in [true, false] {
         for round in 0..20 {
             let mounted = directory(temporary.path().join(format!("{mounted_only}{round}")));
@@ -68,7 +68,7 @@ fn the_bin_is_made_every_time() {
             let item = folder.join("a.txt");
             let ours = Ours::new(&disk, &folder);
             remove(&root.join("$RECYCLE.BIN"));
-            for call in 0..2 {
+            for call in 0..3 {
                 let calls = calls.clone();
                 at(Step::BinHalfMade, move || {
                     let mut counted = calls.get();
@@ -96,9 +96,10 @@ fn the_bin_is_made_every_time() {
             }
             drop(changed);
         }
-        let [second, third] = calls.replace([0, 0]);
+        let [second, third, fourth] = calls.replace([0; 3]);
         disk.fact(format!(
-            "ours: mounted only {mounted_only}, in 20 a second call {second}, a third {third}"
+            "ours: mounted only {mounted_only}, in 20 a second call {second}, a third {third}, a \
+             fourth {fourth}"
         ));
     }
 }

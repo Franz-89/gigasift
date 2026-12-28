@@ -271,8 +271,8 @@ folder with something inside, with the Bin missing, half there and whole. It lea
 
    Both checks are needed. Asking again notices a volume that got its letter back. It does not
    always notice that a folder around the one where the volume is mounted was exchanged for another:
-   Windows may go on telling the old place for a while, seen for more than 10 s after a folder was
-   renamed, and then only opening it shows that something else is there. Later, or at once, it
+   Windows may go on telling the old place for a while, mostly 100 ms after a folder was renamed,
+   but once for more than two minutes, and then only opening it shows that something else is there. Later, or at once, it
    told the new place, or for a moment none. When differs between machines, so such an item is
    either refused or moved with the new place in its card. On the volume of the item itself no
    folder around it can be renamed once the item is held.
@@ -320,10 +320,14 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    tried apart.
 
    So, only while the call answers success and only the folder of the user is missing, wait 100 ms
-   and ask again, then 300 ms and once more. After each call look at everything again as after the
-   first, with what is there still held. If it is still missing: `NoBin::Unknown`. This can happen
-   right after mounting: the item stays, and a second try works
-   (`ours::mounted::right_after_mounting_it_is_whole_or_refused`). At any other time it would be new
+   and ask again, then 300 ms and once more, then 1 s and a last time. After each call look at
+   everything again as after the first, with what is there still held. If it is still missing:
+   `NoBin::Unknown`, the item stays, and a second try works
+   (`ours::mounted::right_after_mounting_it_is_whole_or_refused`).
+
+   The last wait came later: on ReFS with Windows 11 on ARM the Bin was still half made after three
+   calls, though the volume had been mounted for 2 s and Windows told the right path of the item. So
+   the 90 of 90 above are no promise. It was seen only with a volume mounted just before
    (`ours::made::the_bin_is_made_every_time`). **Never make a folder of the Bin ourselves.** Look at the
    folders again also after each wait: Windows would follow one that became a junction.
 

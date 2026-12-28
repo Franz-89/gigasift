@@ -220,15 +220,22 @@ fn turn_off(what: &str) {
 
 /// In the first half second after a volume was mounted in a folder and lost its letter, Windows
 /// often says that it made the Bin and has made only its outer folder: it took up to 433 ms until
-/// all was there. From 2 s after mounting the first call made all of it, 90 times of 90.
+/// all was there. From 2 s after mounting the first call made all of it, 90 times of 90, though
+/// later it was seen to take more than three calls on a slow machine.
 fn until_mounted_for_a_while() {
     thread::sleep(Duration::from_secs(2));
 }
 
 /// Until Windows tells of an item the path by which the test knows it, and how many ms that took.
 /// When a folder around a mounted volume gets another name, it can go on telling the old one for
-/// more than 10 s, and until then the item is refused.
+/// more than two minutes, and until then the item is refused.
 fn until_windows_tells(item: &Path) -> u128 {
+    let told = windows_tells(item, Duration::from_secs(120));
+    told.unwrap_or_else(|other| panic!("{other:?}"))
+}
+
+/// The same, or the path that Windows still tells after `limit`.
+fn windows_tells(item: &Path, limit: Duration) -> Result<u128, PathBuf> {
     let mut known = OsString::from(r"\\?\");
     known.push(item);
     let start = Instant::now();
@@ -236,9 +243,11 @@ fn until_windows_tells(item: &Path) -> u128 {
         let told = fs::canonicalize(item).unwrap();
         let took = start.elapsed();
         if told.as_os_str() == known {
-            return took.as_millis();
+            return Ok(took.as_millis());
         }
-        assert!(took < Duration::from_secs(120), "{told:?}");
+        if took > limit {
+            return Err(told);
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }

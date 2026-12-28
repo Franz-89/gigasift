@@ -96,7 +96,11 @@ struct Bin {
 }
 
 /// Before Windows is asked again for a Bin that it has made only half.
-const WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
+const WAITS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_secs(1),
+];
 
 /// How long Windows may take to make the Bin of a volume.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -401,8 +405,8 @@ impl Bin {
 /// `ask` has Windows make what is missing and tells whether it says that it did, or `None` without
 /// an answer. `hold` looks at all of it again.
 ///
-/// When a volume was mounted in a folder and lost its letter less than about half a second before,
-/// Windows often says so and has made only the outer folder. The one of the user does not come by
+/// When a volume was mounted in a folder and lost its letter a moment before, Windows often says so
+/// and has made only the outer folder, seldom also after 2 s. The one of the user does not come by
 /// itself then: Windows has to be asked again, a little later.
 fn complete(
     mut found: Found,
