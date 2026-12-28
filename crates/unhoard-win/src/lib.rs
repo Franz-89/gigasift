@@ -15,5 +15,8 @@ mod relative;
 mod reparse;
 pub mod scanner;
 pub mod store;
+#[cfg(test)]
+#[path = "../tests/support/view.rs"]
+mod view;
 pub mod volume;
 pub mod walk;
