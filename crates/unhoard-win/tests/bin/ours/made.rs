@@ -123,6 +123,7 @@ fn who_waited_for_the_bin_looks_afresh() {
         let other = Rc::new(RefCell::new(None));
         let (kept, platform, item) = (other.clone(), ours.clone(), second.clone());
         let (bin, target) = (disk.bin(), elsewhere.clone());
+        at(Step::TurnAwaited, || {});
         at(Step::BinMissing, move || {
             let (tell, told) = mpsc::channel();
             let thread = thread::spawn(move || {
@@ -134,11 +135,11 @@ fn who_waited_for_the_bin_looks_afresh() {
                 _ = tell.send("ended");
                 result
             });
-            // From then on it only has the lock before it, which is taken here.
+            // Told only by whoever finds the lock taken, which it is here, and has looked at nothing.
             let came = told.recv_timeout(Duration::from_secs(60));
             let ended = told.recv_timeout(Duration::from_secs(1));
             *kept.borrow_mut() = Some((thread, came, ended));
-            if link {
+            if link && came.is_ok() {
                 junction(&bin, &target);
                 panic!("as a fault would");
             }
@@ -146,13 +147,17 @@ fn who_waited_for_the_bin_looks_afresh() {
         let muted = mute_shell(Duration::from_millis(500));
         let result = catch_unwind(AssertUnwindSafe(|| ours.put(&first).map(drop)));
         drop(muted);
-        let unknown = Err(RecycleError::NoBin(NoBin::Unknown));
-        assert_eq!(result.ok(), (!link).then_some(unknown.clone()));
+        assert!(
+            forget(Step::TurnAwaited),
+            "the first had nobody to wait for"
+        );
         let (thread, came, ended) = other.borrow_mut().take().unwrap();
-        let result = thread.join();
+        let waited = thread.join();
         assert_eq!(came, Ok("waits"));
         assert_eq!(ended, Err(RecvTimeoutError::Timeout), "it did not wait");
-        assert_eq!(result.unwrap(), unknown);
+        let unknown = Err(RecycleError::NoBin(NoBin::Unknown));
+        assert_eq!(result.ok(), (!link).then_some(unknown.clone()));
+        assert_eq!(waited.unwrap(), unknown);
         assert!(there(&first) && there(&second));
         assert_eq!(there(&disk.bin()), link, "nobody made it");
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);

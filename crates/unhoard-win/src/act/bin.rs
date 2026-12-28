@@ -27,7 +27,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, TryLockError};
 use std::thread;
 use std::time::Duration;
 
@@ -157,8 +157,14 @@ impl WinPlatform {
         for_itself().map_err(RecycleError::NoBin)?;
         // All the rest is asked after the wait for another item, which can have taken long. The item
         // is not held against others meanwhile.
-        hooks::reached(Step::TurnAwaited);
-        let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _moving = match MOVING.try_lock() {
+            Ok(moving) => moving,
+            Err(TryLockError::Poisoned(moving)) => moving.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                hooks::reached(Step::TurnAwaited);
+                MOVING.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+        };
         let missing = || match is_deleted(&item) {
             true => Err(RecycleError::Failed(Failure::Missing)),
             false => Ok(()),
