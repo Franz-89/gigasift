@@ -218,6 +218,10 @@ impl Source for DupeSource<'_> {
         Ok(file)
     }
 
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.platform.lasting_id(file_id)
+    }
+
     /// Fails while another program has the file open for writing. Where the disk keeps no time
     /// of the last change, `changed` is zero and the size and date are all there is.
     fn stamp(&self, file: &DupeFile) -> io::Result<Stamp> {

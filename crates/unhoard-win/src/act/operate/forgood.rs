@@ -80,8 +80,8 @@ impl<R> Operated<R> {
     /// The new scan, or what is read again, has to be of the same kind of scanner:
     /// [`WalkScanner`](crate::walk::WalkScanner) makes up the ids of folders, and
     /// [`NtfsScanner`](crate::scanner::NtfsScanner) has those of the disk. After one of the other
-    /// kind nothing is deleted that should stay, but a folder with folders in it is not known
-    /// again: as an item it has to be chosen anew, and as a copy it is told as if it were gone.
+    /// kind nothing is deleted that should stay, but an item that is a folder with folders in it is
+    /// not known again and has to be chosen anew.
     ///
     /// The duplicates are those given to [`operate`]. Groups found after it are not known here: an
     /// item that takes from one of them is to be chosen anew, in a new plan with those groups.
@@ -124,7 +124,7 @@ impl<R> Operated<R> {
             ));
         }
         let lasting = |file_id| platform.lasting_id(file_id);
-        let mut entries = self.noted.entries(plan.tree(), lasting);
+        let mut entries = Entries::new(plan.tree(), lasting);
         let again = self.noted.find(plan.items(), &mut entries);
         Ok(SecondReview {
             plan,
@@ -398,12 +398,12 @@ where
     let items = plan.items().to_vec();
     let (_held, mut journal) = open_journal(folder, |log| check_outside(tree, &items, log))?;
 
-    let copies = Copies::new(tree, &items, &groups);
     let untold = taken.into_iter().filter(|group| !group.lost);
     let lasting = |file_id| parts.platform.lasting_id(file_id);
     let hasher = RandomState::new();
-    let mut entries = Entries::new(tree, lasting, &hasher);
-    let mut stays = Stays::new(tree, &items, untold, &mut entries);
+    let mut entries = Entries::new(tree, lasting);
+    let copies = Copies::new(tree, &items, &groups, &mut entries);
+    let mut stays = Stays::new(tree, &items, untold, &mut entries, &hasher);
     let platform = Unchanged::new(parts.platform, &hasher);
     let mut unsure = Vec::new();
     // The copy that stands for the item being deleted, until the next one or the end.

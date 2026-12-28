@@ -124,7 +124,7 @@ fn kept_by_two(disk: &Disk, item: &str, keepers: [&str; 2]) {
         .iter()
         .find(|group| group.members.contains(&disk.node(item)))
         .unwrap();
-    let groups: Vec<Group> = keepers
+    let mut groups: Vec<Group> = keepers
         .iter()
         .map(|keeper| Group {
             members: vec![disk.node(keeper), disk.node(item)],
@@ -132,6 +132,7 @@ fn kept_by_two(disk: &Disk, item: &str, keepers: [&str; 2]) {
             ..of_item.clone()
         })
         .collect();
+    disk.as_found(&mut groups);
     let plan = disk.plan(&[item], &[]);
     let done = disk.operated(&plan, &groups);
     drop(plan);

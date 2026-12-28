@@ -600,6 +600,10 @@ impl<'a> Source for TaggedOnceOpen<'a> {
         self.inner.stamp(file)
     }
 
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.inner.lasting_id(file_id)
+    }
+
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
         self.inner.list(node)
     }

@@ -76,6 +76,8 @@ fn settle(tree: &Tree, places: &mut Places<'_>, kind: Kind, alike: Alike) -> Opt
     gains.then_some(Group {
         kind,
         members,
+        // Only once all groups are known.
+        seen: Vec::new(),
         keep,
         reason,
         recoverable,

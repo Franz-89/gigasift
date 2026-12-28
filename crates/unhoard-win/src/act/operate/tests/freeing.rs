@@ -329,11 +329,12 @@ fn the_copy_of_each_group_is_kept_for_a_duplicate_in_two() {
         ]);
         let found = disk.groups().remove(0);
         let [one, two, three] = ["a/one", "b/two", "c/three"].map(|path| disk.node(path));
-        let groups = [(one, two), (three, two)].map(|(keep, chosen)| Group {
+        let mut groups = [(one, two), (three, two)].map(|(keep, chosen)| Group {
             members: vec![keep, chosen],
             keep,
             ..found.clone()
         });
+        disk.as_found(&mut groups);
         let plan = disk.plan(&["b/two"], &[]);
         let done = disk.operated(&plan, &groups);
         delete_it(&disk.at(gone));

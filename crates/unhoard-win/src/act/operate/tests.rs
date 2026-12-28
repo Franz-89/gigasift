@@ -23,7 +23,7 @@ use unhoard_core::change::Change;
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Scanner;
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::{Mismatch, Options, Stamp, find};
+use unhoard_dupes::{Mismatch, Options, Stamp, Sums, find};
 
 use super::*;
 use crate::act::{ArchivePlatform, DupeFile, DupeSource, Held, WinPlatform};
@@ -38,6 +38,7 @@ mod guards;
 mod held;
 mod holders;
 mod journal;
+mod older;
 mod rescan;
 
 /// The disk as Windows has it, with a folder of the test in place of the Bin.
@@ -260,6 +261,10 @@ impl Source for Panicking<'_> {
         self.0.stamp(file)
     }
 
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.0.lasting_id(file_id)
+    }
+
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
         self.0.list(node)
     }
@@ -355,6 +360,15 @@ impl Disk {
         find(&self.tree, &source, &options, &[], &Progress::default())
             .unwrap()
             .groups
+    }
+
+    /// The groups, put together or changed by hand, as a search of the tree of now has them.
+    fn as_found(&self, groups: &mut [Group]) {
+        let mut sums = Sums::new(&self.tree, |id| self.win.lasting_id(id));
+        for group in groups {
+            let seen = group.members.iter().map(|&member| sums.of(member).unwrap());
+            group.seen = seen.collect();
+        }
     }
 
     fn stand<'a>(&'a self, refused: &'a [&'a str], failing: &'a [&'a str]) -> Stand<'a> {

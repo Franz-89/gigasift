@@ -243,16 +243,18 @@ pub(super) struct Stays<'e, 'a, L> {
     wanted: Vec<Wanted>,
     of: HashMap<NodeId, Vec<usize>>,
     entries: &'e mut Entries<'a, L>,
+    hasher: &'e RandomState,
     folders: Folders<'a>,
 }
 
-impl<'e, 'a, L: Fn(u64) -> bool> Stays<'e, 'a, L> {
+impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
     /// For what `items` take of `groups`, of which the user was not told that nothing stays.
     pub(super) fn new(
         tree: &'a Tree,
         items: &[Item],
         groups: impl IntoIterator<Item = TakenGroup>,
         entries: &'e mut Entries<'a, L>,
+        hasher: &'e RandomState,
     ) -> Self {
         let mut wanted: Vec<Wanted> = Vec::new();
         let mut of: HashMap<NodeId, Vec<usize>> = HashMap::new();
@@ -277,6 +279,7 @@ impl<'e, 'a, L: Fn(u64) -> bool> Stays<'e, 'a, L> {
             wanted,
             of,
             entries,
+            hasher,
             folders: Folders::new(tree),
         }
     }
@@ -343,12 +346,11 @@ impl<'e, 'a, L: Fn(u64) -> bool> Stays<'e, 'a, L> {
         platform: &P,
         progress: &Progress,
     ) -> Result<Looked, Altered> {
-        let whole = self.entries.of(top).ok_or(Altered::Untellable)?;
+        let below = self.entries.below(top).ok_or(Altered::Untellable)?;
         // By the number of the entry.
         let mut nodes = Vec::new();
         let names = owned(&self.tree.path(top));
-        let hasher = self.entries.hasher;
-        let looked = look(platform, &names, hasher, progress, |place, state| {
+        let looked = look(platform, &names, self.hasher, progress, |place, state| {
             let node = match place {
                 None => Some(top),
                 Some((folder, name)) => {
@@ -360,7 +362,7 @@ impl<'e, 'a, L: Fn(u64) -> bool> Stays<'e, 'a, L> {
             let known = node.and_then(|node| self.entries.own(node));
             known.is_some_and(|known| known.is(state))
         })?;
-        let all = looked.holds.0 == whole.holds.0;
+        let all = looked.holds.0 == below;
         all.then_some(looked).ok_or(Altered::Changed)
     }
 }

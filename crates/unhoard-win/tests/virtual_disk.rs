@@ -38,7 +38,7 @@ use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
-use unhoard_dupes::{Options, Source, find, verify};
+use unhoard_dupes::{Options, Source, Sums, find, verify};
 use unhoard_win::act::{
     ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, misreport,
 };
@@ -861,6 +861,16 @@ fn index_and_walk_agree_on_ntfs() {
             .flags(walked[&made.looked_at])
             .contains(Flags::EXTRA_NAME)
     );
+
+    // Groups found in one of the trees are compared with the other: the walk makes up the ids of
+    // folders, from here upwards.
+    let lasting = |id| id < 0xFFFF_FFFF_0000_0000;
+    let mut by_index = Sums::new(&index.tree, lasting);
+    let mut by_walk = Sums::new(&walk.tree, lasting);
+    for (key, &node) in &indexed {
+        let name = String::from_utf8_lossy(&key.join(&b'/')).into_owned();
+        assert_eq!(by_index.of(node), by_walk.of(walked[key]), "{name}");
+    }
 
     // The space each takes, against what Windows says. The index counts every stream that
     // has clusters; a listing only the content, or its size rounded up to 8 bytes while it

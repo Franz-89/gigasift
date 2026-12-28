@@ -8,7 +8,7 @@ use crate::groups::{Alike, arrange, shared_runs};
 use crate::keep::KeepReason;
 use crate::read::{Reader, Stopped};
 use crate::select::Selection;
-use crate::{Fingerprint, Options, Source, Unread};
+use crate::{Fingerprint, Options, Source, Sums, Unread};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -22,6 +22,9 @@ pub struct Group {
     pub kind: Kind,
     /// In node order.
     pub members: Vec<NodeId>,
+    /// What the search saw of each member, in the same order, as [`Sums`] tells it.
+    /// [`Group::is_as_seen`] compares it with a tree.
+    pub seen: Vec<u64>,
     /// The member best left alone.
     pub keep: NodeId,
     pub reason: KeepReason,
@@ -69,7 +72,10 @@ pub fn find<S: Source>(
         Err(Stopped)
     } else {
         let selection = Selection::new(tree, options);
-        compare(tree, &selection, &mut reader, options)
+        compare(tree, &selection, &mut reader, options).map(|mut groups| {
+            note_seen(tree, source, &mut groups);
+            groups
+        })
     };
     let (fingerprints, unread) = reader.finish();
     match groups {
@@ -94,6 +100,15 @@ fn compare<S: Source>(
     let folders = alike_folders(tree, selection, reader, options.min_size)?;
     let files = alike_files(reader, selection.same_size())?;
     Ok(arrange(tree, options.transient, folders, files))
+}
+
+/// Notes what the tree tells of each member, now that their contents are known to be equal.
+fn note_seen<S: Source>(tree: &Tree, source: &S, groups: &mut [Group]) {
+    let mut sums = Sums::new(tree, |file_id| source.lasting_id(file_id));
+    for group in groups {
+        let seen = group.members.iter().map(|&member| sums.sum(member));
+        group.seen = seen.collect();
+    }
 }
 
 /// Nodes with the value they are compared by.

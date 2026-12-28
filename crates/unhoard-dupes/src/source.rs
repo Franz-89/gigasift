@@ -14,6 +14,16 @@ pub trait Source: Sync {
 
     fn stamp(&self, file: &Self::File) -> io::Result<Stamp>;
 
+    /// Whether this id of the tree stays with its file as long as the file exists, and is given to
+    /// no other after it. On FAT and exFAT an id is the place of an entry in its folder, and some
+    /// ids are made up by the scan: neither lasts.
+    ///
+    /// A file whose id lasts is known again by it, wherever it is by then; any other by its path.
+    /// So a wrong yes can cost the last copy: another file of the same size and date that was
+    /// given the id of a copy counts as that copy, which stays, and the real last one is deleted.
+    /// A wrong no costs only that a copy that was moved or renamed no longer counts.
+    fn lasting_id(&self, file_id: u64) -> bool;
+
     /// Names in a directory as they are on the disk now, encoded as in the
     /// tree. Used only before a deletion. Fails, as [`open`](Self::open) does,
     /// if the path no longer leads to the directory with this node's file id.

@@ -47,6 +47,11 @@ impl Source for Folder {
         })
     }
 
+    /// The ids are numbers of this walk.
+    fn lasting_id(&self, _: u64) -> bool {
+        false
+    }
+
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
         fs::read_dir(self.path(node)?)?
             .map(|entry| Ok(entry?.file_name().into_encoded_bytes()))
