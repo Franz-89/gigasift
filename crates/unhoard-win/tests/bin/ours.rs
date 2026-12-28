@@ -870,7 +870,7 @@ fn measure_the_half_made_bin() {
         for round in 0..15 {
             let same = mode.starts_with("same mount");
             if kept.is_none() || !same {
-                kept = None;
+                drop(kept.take());
                 let mounted = directory(temporary.path().join(format!("m{number}-{round}")));
                 let mount = mounted.to_str().unwrap().to_owned();
                 let mounting = until_dropped("mountvol", [&mount, &volume], [&mount, "/D"]);
