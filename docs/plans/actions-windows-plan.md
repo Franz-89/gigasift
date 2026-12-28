@@ -168,10 +168,10 @@ pub fn excluded_from_duplicates(tree: &Tree, protected: &Protected) -> Vec<NodeI
 - `rename_new` è `MoveFileExW` senza sostituzione. `facts` guarda prima l'elenco della cartella e non apre mai un segnaposto cloud. Flussi: tutti tranne `Zone.Identifier`. `changed` è `ChangeTime`.
 - `DupeSource::open` controlla l'identificativo del file e rifiuta i segnaposto cloud.
 
-- [ ] **Passo 1:** test: più nomi, flussi con e senza `Zone.Identifier`, file cifrato se il sistema lo permette, nome finale già esistente, spazio libero, ora legale, file sostituito, segnaposto simulato dagli attributi.
-- [ ] **Passo 2:** test completi con le due librerie: `survey` → `create` → `check_unchanged`, e `find` → `verify`, su cartelle temporanee.
-- [ ] **Passo 3:** implementazione.
-- [ ] **Passo 4:** revisione, CI verde, merge.
+- [x] **Passo 1:** test: più nomi, flussi con e senza `Zone.Identifier`, file cifrato se il sistema lo permette, nome finale già esistente, spazio libero, ora legale, file sostituito, segnaposto simulato dagli attributi.
+- [x] **Passo 2:** test completi con le due librerie: `survey` → `create` → `check_unchanged`, e `find` → `verify`, su cartelle temporanee.
+- [x] **Passo 3:** implementazione.
+- [x] **Passo 4:** revisione, CI verde, merge.
 
 ## Fase 3: tutto insieme
 
