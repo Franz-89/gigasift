@@ -13,6 +13,8 @@ mod ci_disk;
 mod junction;
 #[path = "support/standard_user.rs"]
 mod standard_user;
+#[path = "support/view.rs"]
+mod view;
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -79,6 +81,7 @@ use windows_sys::Win32::System::Registry::{
 use crate::ci_disk::{done, drive, expected, text, wide};
 use crate::junction::set_junction;
 use crate::standard_user::{restricted_token, run_with_token};
+use crate::view::View;
 
 const NO_WINDOWS: u32 = 0x4 | 0x10 | 0x200 | 0x400;
 const NUKE_WARNING: u32 = 0x4000;
@@ -2007,7 +2010,7 @@ fn names_that_are_taken() {
     refused("UNH001");
     assert_eq!(fs::read(&info).unwrap(), bytes);
 
-    // Only a content: our card is taken back.
+    // Only a content.
     let lone = file(user.join("$RUNH002.txt"), 3);
     refused("UNH002");
     assert!(!there(&user.join("$IUNH002.txt")));
@@ -2023,6 +2026,8 @@ enum No {
     Full,
     /// Everything was in order, but Windows refused the card or the move.
     Failed(u32),
+    /// The same, and the card could not be removed: it is there, but blank.
+    CardStays(u32),
 }
 
 /// What is not on this disk: offline, or to be fetched when it is opened or read.
@@ -2533,6 +2538,21 @@ fn all_the_steps_in_order() {
         }
     }
 
+    // A card and its content belong together whatever the case of their names.
+    for (info, content) in [
+        ("$IUNH103.bin", "$RUNH103.BIN"),
+        ("$iUNH103.bin", "$rUNH103.bin"),
+        ("$IUNH103.\u{e9}", "$RUNH103.\u{c9}"),
+    ] {
+        disk.wipe();
+        fs::write(user.join(info), card(&big, 15 * MB)).unwrap();
+        file(user.join(content), 5);
+        assert_eq!(listed().unwrap().len(), 1, "{info}");
+        let refused = step_by_step(&other, "UNH104", &NOTHING).map(drop);
+        assert_eq!(refused, full, "{info}");
+        assert!(there(&other), "{info}");
+    }
+
     // Who may do what in the folder: the same entries in another order, and then one more.
     if has_users {
         disk.wipe();
@@ -2888,6 +2908,59 @@ fn the_folders_of_the_bin_stay() {
     assert!(restore(&content) && there(&item));
 }
 
+/// A card of ours never tells anything about a content that is not ours.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn a_card_is_taken_back() {
+    let disk = Disk::new();
+    shell(&["query".into()]);
+    let user = disk.user_folder();
+    let item = file(disk.folder().join("a.txt"), 10);
+    let names = |name: &str| ['I', 'R'].map(|sign| user.join(format!("${sign}{name}.txt")));
+
+    // Where there is such a content, no card is made, not even for a moment.
+    let [info, _] = names("UNH001");
+    file(user.join("$RUNH001.TXT"), 3);
+    let carded = Cell::new(false);
+    let meanwhile = Meanwhile {
+        carded: &|| carded.set(true),
+        ..NOTHING
+    };
+    let refused = step_by_step(&item, "UNH001", &meanwhile);
+    assert_eq!(refused, Err(No::Failed(ERROR_ALREADY_EXISTS)));
+    assert!(there(&item) && !there(&info) && !carded.get());
+
+    // One comes after the card, which somebody makes read-only or keeps mapped as well.
+    for (name, is_mapped) in [("UNH002", false), ("UNH003", true)] {
+        let [info, content] = names(name);
+        let view = Cell::new(None);
+        let change = || {
+            attributes(&info, "+R");
+            file(&content, 3);
+            view.set(is_mapped.then(|| View::of(&info)));
+        };
+        let meanwhile = Meanwhile {
+            carded: &change,
+            ..NOTHING
+        };
+        let refused = step_by_step(&item, name, &meanwhile);
+        let expected = if is_mapped { No::CardStays } else { No::Failed };
+        assert_eq!(refused, Err(expected(ERROR_ALREADY_EXISTS)), "{name}");
+        assert_eq!(there(&info), is_mapped, "{name}");
+        assert!(there(&item), "{name}");
+        assert_eq!(fs::metadata(&content).unwrap().len(), 3, "{name}");
+        assert_eq!(listed(), Some(Vec::new()), "{name}");
+        assert_eq!(shell(&["query".into()]).query, [(0, 0, 0)], "{name}");
+        drop(view.take());
+        if is_mapped {
+            assert!(fs::read(&info).unwrap().iter().all(|byte| *byte == 0));
+            // It tells nothing any more, so nobody knows how much room is taken.
+            let refused = step_by_step(&item, "UNH004", &NOTHING);
+            assert_eq!(refused, Err(No::Unknown));
+        }
+    }
+}
+
 /// Between the card and the move, the letter of the volume comes to stand for something else that
 /// has a Bin with the same names in it.
 #[test]
@@ -2908,10 +2981,10 @@ fn a_letter_changes_hands() {
     for (name, taken) in [("UNH001", false), ("UNH002", true)] {
         let [info, content] = ['I', 'R'].map(|sign| format!("${sign}{name}.txt"));
         file(decoy.join(&info), 3);
-        if taken {
-            file(user.join(&content), 3);
-        }
         let change = || {
+            if taken {
+                file(user.join(&content), 3);
+            }
             let hidden = until_dropped("mountvol", [&letter, "/D"], [&letter, &volume]);
             let folder = temporary.path().to_str().unwrap();
             let given = until_dropped("subst", [&letter, folder], [&letter, "/D"]);
