@@ -134,13 +134,17 @@ try {
     }
     if ($failed) { throw "failed or did not run: $failed" }
 } finally {
-    # Each is detached even if another cannot be.
+    # Each is detached even if another cannot be, or cannot even be asked about.
     $attached = foreach ($file in $dataImage, $image) {
-        if ((Test-Path -LiteralPath $file) -and (Get-DiskImage -ImagePath $file).Attached) {
-            $code = Invoke-DiskPart @("select vdisk file=`"$file`"", 'detach vdisk')
-            if ($code -ne 0 -or (Get-DiskImage -ImagePath $file).Attached) {
-                "$file ($code)"
+        try {
+            if ((Test-Path -LiteralPath $file) -and (Get-DiskImage -ImagePath $file).Attached) {
+                $code = Invoke-DiskPart @("select vdisk file=`"$file`"", 'detach vdisk')
+                if ($code -ne 0 -or (Get-DiskImage -ImagePath $file).Attached) {
+                    "$file ($code)"
+                }
             }
+        } catch {
+            "$file ($_)"
         }
     }
     if ($attached) { throw "still attached: $attached" }

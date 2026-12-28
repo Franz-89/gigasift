@@ -472,8 +472,8 @@ impl Error for Unkept {}
 /// while what stands for each item is as it was. It is held and looked at for each item,
 /// right before it, until the item is gone. What is refused stays in the Bin.
 ///
-/// If the log cannot be written, or `platform` is not the one the operation was made with,
-/// nothing is deleted, which [`Released::stopped`] tells.
+/// If the log cannot be written, or `platform` is not of the same volume and folder as the one
+/// the operation was made with, nothing is deleted, which [`Released::stopped`] tells.
 pub(crate) fn free_with<P: OnDisk>(
     operated: Operated<P::Receipt>,
     consent: Irrevocable,
