@@ -18,6 +18,9 @@ Without administrator rights it stops with exit code 2.
 
 For numbers worth keeping, close other programs and do not use the PC while it runs.
 
+`cargo xtask try-actions <new folder>` tries the actions on the real Recycle Bin, on files that it
+makes there; `cargo xtask look-at <folder>` says, changing nothing, whether a folder is accepted.
+
 The command builds and runs the code of the checkout as administrator: run it only from a folder
 that other users of the PC cannot change.
 
