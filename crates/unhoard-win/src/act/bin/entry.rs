@@ -246,9 +246,8 @@ mod tests {
     use std::fs;
     use std::fs::OpenOptions;
     use std::os::windows::fs::MetadataExt;
-    use std::path::{Path, PathBuf};
-
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_GEN_FAILURE};

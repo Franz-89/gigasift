@@ -205,7 +205,7 @@ and junctions, on NTFS and ReFS, led to a folder with the same access as the rea
 
 | In the place of | is | `SHQueryRecycleBinW` | A move by handle that does not look |
 |---|---|---|---|
-| `$RECYCLE.BIN` | a file | `0x80070003`; on exFAT it does not return | fails |
+| `$RECYCLE.BIN` | a file | `0x80070003`; on exFAT, asked with the letter, it does not return | fails |
 | `$RECYCLE.BIN` | a junction or a link | works: Windows follows it, recycles and restores through it | ends in the other folder, listed and restored |
 | the folder of the user | a file | `0x80004005` | fails |
 | the folder of the user | a junction or a link | `0x80004005`; further deletions are for good | **ends in the other folder, neither listed nor restored** |
@@ -321,10 +321,13 @@ folder with something inside, with the Bin missing, half there and whole. It lea
    (`ours::the_bin_is_made_every_time`). **Never make a folder of the Bin ourselves.** Look at the
    folders again also after each wait: Windows would follow one that became a junction.
 
-   **The call may never return**, as on exFAT if a file comes under the name of the Bin right before
-   it. So it runs in a thread of its own and has 60 s. Then the answer is `NoBin::Unknown`, the
-   thread is left to itself, as nothing can end it, and that volume is not asked again
-   (`ours::a_shell_that_never_answers`).
+   **The call may never return**: on exFAT it did not with a file in the place of the Bin, when it
+   was asked with the letter. So it runs in a thread of its own and has 60 s. Then the answer is
+   `NoBin::Unknown`, the thread is left to itself, as nothing can end it, and that volume is not
+   asked again. Asked as here, with the name of the volume and with the error windows of the thread
+   turned off (`SetThreadErrorMode`), it returned at once also when a file came there right before
+   the call (`ours::a_file_in_place_of_the_bin_is_seen`). Which of the two makes the difference was
+   not tried.
 
    **Share writing** (`the_folders_of_the_bin_stay`). Moving something into a folder is writing to
    it: held sharing only reading, our own move fails with `ERROR_SHARING_VIOLATION`, by whatever

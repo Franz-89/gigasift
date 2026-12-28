@@ -12,6 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, VOLUME_NAME_DOS,
 };
 
+use super::volume_of;
 use crate::act::hooks::{self, Step};
 use crate::act::item::{FOLDER_ACCESS, Grip, Same, ask, path_of};
 use crate::relative::SHARE_FOLDER;
@@ -89,9 +90,10 @@ fn is_mount(folder: &Path) -> bool {
     volume_name(root).is_ok()
 }
 
-/// Whether what is at this path now is the item.
+/// Whether what is at this path now is the item. The volume is compared too: exFAT gives the same
+/// place to files of two volumes, and a copy of a disk has the same serial number.
 fn leads_to(path: &Path, item: &File) -> bool {
-    let told = |file: &File| Same::of(file).ok();
+    let told = |file: &File| Some((volume_of(file)?, Same::of(file).ok()?));
     let found = open(path, Grip::ASKING.access, Grip::ASKING.share);
     let found = found.and_then(|found| told(&found));
     found.is_some() && found == told(item)
