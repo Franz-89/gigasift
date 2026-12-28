@@ -278,6 +278,19 @@ where
     let mut before = |item: &Item| {
         holding = None;
         platform.noted.take();
+        // Mistakes put in on purpose: a copy of the item stays in the Bin, and the neighbour
+        // goes too.
+        let path = shown(&owned(&tree.path(item.node)));
+        let bin = path.ancestors().map(|above| above.join("$RECYCLE.BIN"));
+        if let (Some(bin), Some(name)) =
+            (bin.into_iter().find(|bin| bin.is_dir()), path.file_name())
+        {
+            let _ = std::fs::copy(
+                &path,
+                bin.join(format!("$Rmistake-{}", name.to_string_lossy())),
+            );
+        }
+        let _ = std::fs::remove_file(path.with_file_name("neighbour.txt"));
         let mut differs = None;
         let checked = caught(|| {
             // Of a duplicate file, what it is before it is read. A folder's entries are looked
