@@ -24,7 +24,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use unhoard_actions::{Deletion, Failure, Kind, State};
 use unhoard_archive::{Platform, survey};
@@ -2941,10 +2941,14 @@ fn deletes_for_good_on_every_file_system() {
     let fresh = folder.join("fresh");
     fs::write(&fresh, "text").unwrap();
     if !has_links {
+        let date = fs::metadata(&fresh).unwrap().modified().unwrap();
+        let ahead = date.duration_since(SystemTime::now());
+        println!("{system}: the date of a new file is ahead: {ahead:?}");
         let deletion = doomed.delete("fresh", |_| true);
         assert!(matches!(deletion, Err(Failure::Other(_))), "{deletion:?}");
         assert_eq!(fs::read(&fresh).unwrap(), b"text");
-        thread::sleep(Duration::from_millis(4_100));
+        // The four seconds count from its date.
+        thread::sleep(Duration::from_millis(4_100) + ahead.unwrap_or_default());
     }
     assert_eq!(doomed.delete("fresh", |_| true), Ok(Deletion::Whole));
     assert!(!is_listed(&fresh));

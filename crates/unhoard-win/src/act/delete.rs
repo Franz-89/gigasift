@@ -69,8 +69,8 @@ impl WinPlatform {
     /// The item must be where it was opened and, if it is a file or link, as
     /// [`state`](Self::state) last said, which must have been asked. Where the volume has no
     /// journal, a file written right before that, by the clock of this computer, counts as
-    /// changed: it cannot be told from one written again right after. Four seconds do on FAT and
-    /// exFAT, and a tenth of one elsewhere.
+    /// changed: it cannot be told from one written again right after. Its date must be four seconds
+    /// old on FAT and exFAT, where it can be two ahead, and a tenth of one elsewhere.
     pub fn delete(
         &self,
         held: Held,
