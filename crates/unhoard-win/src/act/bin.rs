@@ -323,10 +323,14 @@ impl Bin {
             // Held until the others are too.
             part => part,
         };
+        eprintln!("DIAG asking windows");
         ask_windows_for_a_bin(&self.root);
         match hold_folders(&self.root, self.user.as_deref())? {
             Found::Whole(folders) => Ok(folders),
-            Found::Part { .. } => Err(NoBin::Unknown),
+            Found::Part { _around } => {
+                eprintln!("DIAG still missing, held {}", _around.len());
+                Err(NoBin::Unknown)
+            }
         }
     }
 
@@ -365,7 +369,8 @@ fn ask_windows_for_a_bin(root: &str) {
             ..Default::default()
         };
         // SAFETY: the name is null-terminated, and `info` is writable and says its size.
-        _ = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+        let hr = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+        eprintln!("DIAG com {started:x} query {hr:x}");
         if started >= 0 {
             // SAFETY: goes with the call above, which succeeded.
             unsafe { CoUninitialize() };
@@ -379,10 +384,17 @@ fn ask_windows_for_a_bin(root: &str) {
 
 /// The folders of the Bin, held if they are as Windows makes them.
 fn hold_folders(root: &str, user: Option<&str>) -> Result<Found, NoBin> {
-    let root = open_volume(root.as_ref()).map_err(|_| NoBin::Unknown)?;
-    let found = Folders::hold(root, user).map_err(|_| NoBin::Unknown)?;
+    let root = open_volume(root.as_ref()).map_err(|e| {
+        eprintln!("DIAG volume {e}");
+        NoBin::Unknown
+    })?;
+    let found = Folders::hold(root, user).map_err(|e| {
+        eprintln!("DIAG hold {e:?}");
+        NoBin::Unknown
+    })?;
     if let (Found::Whole(folders), Some(user)) = (&found, user) {
         let sound = is_as_windows_makes_it(folders.entries(), user);
+        eprintln!("DIAG sound {sound:?}");
         if !sound.unwrap_or(false) {
             return Err(NoBin::Unknown);
         }
@@ -452,7 +464,10 @@ impl BinVolume {
         }
         let path = path_of(item, VOLUME_NAME_GUID).map_err(|_| NoBin::Unknown)?;
         let root = volume_root(&String::from_utf16_lossy(&path)).ok_or(NoBin::Unknown)?;
-        let asked = volume::query(root.clone()).map_err(|_| NoBin::Unknown)?;
+        let asked = volume::query(root.clone()).map_err(|e| {
+            eprintln!("DIAG query {e:?}");
+            NoBin::Unknown
+        })?;
         let per_user = has_a_bin(asked.kind, &asked.file_system)?;
         Ok(Self {
             root,

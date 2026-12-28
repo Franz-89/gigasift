@@ -37,12 +37,22 @@ impl RealPlace {
     }
 
     fn try_hold(item: &File) -> Option<Self> {
-        let full = path_of(item, VOLUME_NAME_DOS).ok()?;
+        let full = path_of(item, VOLUME_NAME_DOS)
+            .inspect_err(|e| eprintln!("DIAG path {e}"))
+            .ok()?;
+        eprintln!("DIAG place {}", String::from_utf16_lossy(&full));
         let path = with_letter(&full)?.to_vec();
         hooks::reached(Step::PathTold);
         let opened = OsString::from_wide(&full);
         let around = hold_around(opened.as_ref())?;
-        let again = path_of(item, VOLUME_NAME_DOS).ok()?;
+        let again = path_of(item, VOLUME_NAME_DOS)
+            .inspect_err(|e| eprintln!("DIAG again {e}"))
+            .ok()?;
+        eprintln!(
+            "DIAG same {} leads {}",
+            again == full,
+            leads_to(opened.as_ref(), item)
+        );
         (again == full && leads_to(opened.as_ref(), item)).then_some(Self {
             path,
             _around: around,
@@ -76,7 +86,12 @@ fn hold_around(item: &Path) -> Option<Vec<File>> {
                     let still = ask(&folder).ok()?.kind == Kind::Link && is_mount(path);
                     still.then_some(folder)
                 }
-                _ => None,
+                kind => {
+                    let root = format!(r"{}\", path.display());
+                    let name = volume_name(&root).map_err(|e| e.to_string());
+                    eprintln!("DIAG folder {} is {kind:?} {name:?}", path.display());
+                    None
+                }
             }
         })
         .collect()
@@ -105,6 +120,7 @@ fn open(path: &Path, access: u32, share: u32) -> Option<File> {
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
         )
         .open(path)
+        .inspect_err(|e| eprintln!("DIAG open {} share {share}: {e}", path.display()))
         .ok()
 }
 
