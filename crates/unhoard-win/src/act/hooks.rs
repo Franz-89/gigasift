@@ -5,7 +5,7 @@
 #[cfg(any(test, feature = "test-hooks"))]
 pub use set::{
     Listed, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, misreport, no_journal,
-    old_disk, refuse, reopen_as, use_the_bin,
+    old_disk, refuse, refuse_with, reopen_as, use_the_bin,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub(super) use set::{
@@ -29,10 +29,18 @@ pub enum Step {
     ReadingChosen,
     /// An item told its path, and the folders in it are not held yet.
     PathTold,
+    /// What is in the Bin was listed, and no card is read yet.
+    BinListed,
+    /// The Bin of the volume is not all there, and Windows is about to be asked for it.
+    BinMissing,
     /// Windows says that it made the Bin, but the folder of the user is not there.
     BinHalfMade,
+    /// An item that is to go to the Bin is held, and nobody else can write to it.
+    ItemHeld,
     /// An item was found fit for the Bin, and nothing was written for it yet.
     ItemCounted,
+    /// The card of an item was made, and nothing is written in it yet.
+    CardMade,
     /// The card of an item is in the Bin, and the item is not yet.
     CardWritten,
     /// What stands for an original was asked what it is, and is not held yet.
@@ -50,6 +58,8 @@ pub enum Change {
     ReadOnlyAgain,
     /// Taking the mark for deletion back.
     Unmark,
+    /// Writing the card of an item.
+    Write,
     /// Moving an item to the Bin.
     Move,
     /// Writing over the card of an item that was not moved.
@@ -224,6 +234,12 @@ mod set {
     #[must_use]
     pub fn refuse(change: Change, times: u32) -> Refused {
         refusal(change, times, ERROR_GEN_FAILURE, false)
+    }
+
+    /// [`refuse`], with an error of Windows of one's choice.
+    #[must_use]
+    pub fn refuse_with(change: Change, times: u32, error: u32) -> Refused {
+        refusal(change, times, error, false)
     }
 
     /// The next `times` that this thread asks Windows for `change`, that is done and yet answered

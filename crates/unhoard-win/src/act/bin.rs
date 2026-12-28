@@ -16,6 +16,7 @@ mod place;
 mod settings;
 mod user;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -24,7 +25,9 @@ use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
-use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -32,8 +35,8 @@ use unhoard_actions::{Failure, Kind, NoBin, RecycleError, Size};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Foundation::S_OK;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_OFFLINE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, VOLUME_NAME_GUID,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
@@ -47,8 +50,8 @@ use self::settings::{Settings, has_room};
 use super::WinPlatform;
 use super::hooks::{self, Step};
 use super::item::{
-    FOLDER_ACCESS, Grip, Held, Mark, Next, Same, ask, basic_info, check_place, descend, failure,
-    is_away, is_deleted, kind_of, now, path_of, place_of, refused, regrip,
+    FOLDER_ACCESS, Grip, Held, Listed, Mark, Next, Same, ask, basic_info, check_place, descend,
+    failure, is_deleted, is_elsewhere, kind_of, now, path_of, place_of, refused, regrip,
 };
 use crate::relative::{SHARE_FOLDER, open_at};
 use crate::store::current_user;
@@ -65,8 +68,7 @@ pub struct Receipt {
     /// Whose folder of the Bin it is in, on a volume that has one for each user.
     user: Option<String>,
     names: Names,
-    /// The item, as it was once in the Bin: where files have no ids, a move changes what tells
-    /// them apart.
+    /// The item, as it was once in the Bin. It has an id, as the card does.
     content: Same,
     card: Same,
 }
@@ -83,8 +85,7 @@ struct BinVolume {
 
 /// The Bin that an item would go to.
 struct Bin {
-    /// The root of the volume, by its guid.
-    root: String,
+    volume: BinVolume,
     /// Whose folder it has, on a volume with one for each user.
     user: Option<String>,
     capacity: u64,
@@ -96,6 +97,9 @@ struct Bin {
 
 /// Before Windows is asked again for a Bin that it has made only half.
 const WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
+
+/// How long Windows may take to make the Bin of a volume.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// What of an item decides whether the Bin takes it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -119,6 +123,7 @@ impl WinPlatform {
     /// emptying it, as for [`NoBin::Full`], would be of no use.
     pub fn bin_accepts(&self, held: &Held, size: &Size) -> Result<(), NoBin> {
         let _quiet = QuietErrors::new();
+        for_itself()?;
         let volume = usable_volume(&held.item, &held.place)?;
         let (bin, found) = find(volume, &held.item, &held.place)?;
         let taken = self.taken(found.whole());
@@ -126,7 +131,7 @@ impl WinPlatform {
         let content = Content {
             size: size.logical,
             longest: size.longest,
-            cloud: size.cloud || held.away || is_elsewhere(attributes.FileAttributes),
+            cloud: size.cloud || held.elsewhere.get() || is_elsewhere(attributes.FileAttributes),
         };
         judge(bin.capacity, taken, bin.path, &content)
     }
@@ -140,32 +145,42 @@ impl WinPlatform {
         let _quiet = QuietErrors::new();
         let Held {
             item,
-            away,
+            elsewhere,
             place,
             around: _around,
             ..
         } = held;
+        for_itself().map_err(RecycleError::NoBin)?;
+        let missing = || match is_deleted(&item) {
+            true => Err(RecycleError::Failed(Failure::Missing)),
+            false => Ok(()),
+        };
         let volume = usable_volume(&item, &place);
+        // Before any other answer, as nothing can be told of what is gone.
+        missing()?;
+        // What cannot go anywhere is not held even for a moment.
+        let volume = volume.map_err(RecycleError::NoBin)?;
         // The very item that was just asked: from here on it stays what and where it is.
         let own = regrip(&item, Grip::ALONE);
-        // Before any other answer, as nothing can be told of what is gone, and Windows may open
-        // again even what has no name any more.
-        if is_deleted(&item) {
-            return Err(RecycleError::Failed(Failure::Missing));
-        }
-        let volume = volume.map_err(RecycleError::NoBin)?;
+        // Windows may open again even what has no name any more.
+        missing()?;
         let own = own.map_err(RecycleError::Failed)?;
+        hooks::reached(Step::ItemHeld);
         drop(item);
         check_place(&own, &place).map_err(RecycleError::Failed)?;
         let (bin, found) = find(volume, &own, &place).map_err(RecycleError::NoBin)?;
         if !hooks::may_use_the_bin() {
             return Err(RecycleError::NoBin(NoBin::Unknown));
         }
-        let folders = bin.complete(found).map_err(RecycleError::NoBin)?;
+        let folders = bin.complete(found, &self.shell);
+        let folders = folders.map_err(RecycleError::NoBin)?;
+        let _moving = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another item can have taken long to go.
+        let capacity = bin.volume.capacity().map_err(RecycleError::NoBin)?;
         // The item comes last, as nothing keeps what is in a folder from changing.
         let taken = self.taken(Some(&folders));
-        let accepted = self.content(&own, away).and_then(|content| {
-            judge(bin.capacity, taken, bin.path, &content)?;
+        let accepted = self.content(&own, elsewhere.get()).and_then(|content| {
+            judge(capacity, taken, bin.path, &content)?;
             Ok(content)
         });
         let size = accepted.map_err(RecycleError::NoBin)?.size;
@@ -183,8 +198,10 @@ impl WinPlatform {
         let card = card.ok_or(RecycleError::NoBin(NoBin::PathTooLong))?;
         let entered = enter(&own, folders.entries(), &card, || Names::new(&name));
         let entered = entered.map_err(RecycleError::Failed)?;
-        // The item is in the Bin, whatever cannot be told of it.
-        Ok(bin.receipt(&folders, entered))
+        // The item is in the Bin, whatever cannot be told of it. Where no id lasts, another one
+        // could later be taken for it.
+        let receipt = self.lasting.then(|| bin.receipt(&folders, entered));
+        Ok(receipt.flatten())
     }
 
     /// If the card cannot be opened as the only one who has it open, it stays in the Bin when the
@@ -224,6 +241,7 @@ impl WinPlatform {
         Ok(Held {
             item,
             away: told.cloud,
+            elsewhere: Cell::new(told.elsewhere),
             place,
             seen: Default::default(),
             record: card,
@@ -243,15 +261,14 @@ impl WinPlatform {
 
     /// Goes through the item once, all through its own handle. Of what is only in the cloud nothing
     /// else is told.
-    fn content(&self, item: &File, away: bool) -> Result<Content, NoBin> {
+    fn content(&self, item: &File, elsewhere: bool) -> Result<Content, NoBin> {
         let unknown = |_| NoBin::Unknown;
         let cloud = Content {
             cloud: true,
             ..Content::default()
         };
-        let attributes = basic_info(item).map_err(unknown)?.FileAttributes;
         let told = ask(item).map_err(unknown)?;
-        if away || told.cloud || is_elsewhere(attributes) {
+        if elsewhere || told.elsewhere {
             return Ok(cloud);
         }
         let mut content = Content::default();
@@ -271,13 +288,9 @@ impl WinPlatform {
             folder,
             &mut |folder, number, entry| {
                 count += 1;
-                // Before it is opened. Its folder tells more of the cloud than a handle does.
-                if is_elsewhere(entry.attributes) {
-                    content = cloud;
-                    return Ok(Next::End);
-                }
-                let (state, id) = self.entry_state(folder, entry)?;
-                if state.cloud {
+                let found = self.entry_state(folder, entry)?;
+                let Listed { state, id, .. } = found;
+                if found.elsewhere {
                     content = cloud;
                     return Ok(Next::End);
                 }
@@ -304,9 +317,17 @@ impl WinPlatform {
     }
 }
 
-/// Whether the content is not on this disk, also by the attribute that archives of old used.
-fn is_elsewhere(attributes: u32) -> bool {
-    is_away(attributes) || attributes & FILE_ATTRIBUTE_OFFLINE != 0
+/// Held from the count of the room to the move, whichever platform of this process it is: two items
+/// that both fit can be too much together. Other processes of this program are kept away by the
+/// lock of the journal, which every operation holds.
+static MOVING: Mutex<()> = Mutex::new(());
+
+/// Refuses a thread that acts for another user than that of the process.
+fn for_itself() -> Result<(), NoBin> {
+    match user::acts_for_another() {
+        Ok(false) => Ok(()),
+        _ => Err(NoBin::Unknown),
+    }
 }
 
 /// The volume of an open item, which is at `place` on it, if whoever runs this may have a Bin there
@@ -322,11 +343,15 @@ fn usable_volume(item: &File, place: &[u16]) -> Result<BinVolume, NoBin> {
 
 impl Bin {
     /// With all its folders: if any is missing Windows is asked to make it.
-    fn complete(&self, found: Found) -> Result<Folders, NoBin> {
+    fn complete(&self, found: Found, shell: &Shell) -> Result<Folders, NoBin> {
         complete(
             found,
-            || ask_windows_for_a_bin(&self.root),
-            || hold_folders(&self.root, self.user.as_deref()),
+            || {
+                hooks::reached(Step::BinMissing);
+                let root = self.volume.root.clone();
+                shell.ask(PATIENCE, move || ask_windows_for_a_bin(&root))
+            },
+            || hold_folders(&self.volume.root, self.user.as_deref()),
             |pause| {
                 hooks::reached(Step::BinHalfMade);
                 thread::sleep(pause);
@@ -342,29 +367,29 @@ impl Bin {
         // Opened again, as whoever looks for them will.
         let same = |name: &OsStr| {
             let file = open_at(folders.entries(), name, access, share, FILE_OPEN_NO_RECALL);
-            Same::of(&file.ok()?).ok()
+            Same::of(&file.ok()?).ok().filter(Same::has_id)
         };
         let root = folders.root();
         Some(Receipt {
-            mark: Mark::of(root, &volume_facts(root).ok()?).ok()?,
-            root: self.root.into(),
-            user: self.user,
             content: same(&names.content)?,
             card: same(&names.card)?,
+            mark: Mark::of(root, &volume_facts(root).ok()?).ok()?,
+            root: self.volume.root.into(),
+            user: self.user,
             names,
         })
     }
 }
 
-/// `ask` has Windows make what is missing and tells whether it says that it did, `hold` looks at
-/// all of it again.
+/// `ask` has Windows make what is missing and tells whether it says that it did, or `None` without
+/// an answer. `hold` looks at all of it again.
 ///
 /// When a volume was mounted in a folder and lost its letter less than about half a second before,
 /// Windows often says so and has made only the outer folder. The one of the user does not come by
 /// itself then: Windows has to be asked again, a little later.
 fn complete(
     mut found: Found,
-    mut ask: impl FnMut() -> bool,
+    mut ask: impl FnMut() -> Option<bool>,
     mut hold: impl FnMut() -> Result<Found, NoBin>,
     mut wait: impl FnMut(Duration),
 ) -> Result<Folders, NoBin> {
@@ -375,39 +400,72 @@ fn complete(
             // Held until the others are too.
             part => part,
         };
-        let made = ask();
+        let made = ask().ok_or(NoBin::Unknown)?;
         found = hold()?;
         if made && found.is_half() {
             wait(waits.next().ok_or(NoBin::Unknown)?);
+            // What is there can have become a link, which Windows would follow.
+            found = hold()?;
         } else if found.whole().is_none() {
             return Err(NoBin::Unknown);
         }
     }
 }
 
+/// Asks the Shell, which may never answer: on exFAT it does not if a file is in the place of the
+/// Bin.
+#[derive(Default)]
+pub(super) struct Shell {
+    /// It left a question without an answer, and is not asked again.
+    silent: AtomicBool,
+}
+
+impl Shell {
+    /// `None` if there is no answer by the end of `patience`. The thread that waits for it cannot be
+    /// ended, and is left to itself.
+    fn ask(
+        &self,
+        patience: Duration,
+        question: impl FnOnce() -> bool + Send + 'static,
+    ) -> Option<bool> {
+        if self.silent.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (answer, answered) = mpsc::channel();
+        // The thread of the caller may use COM in a way of its own.
+        let asking = thread::Builder::new().spawn(move || _ = answer.send(question()));
+        if asking.is_err() {
+            return Some(false);
+        }
+        match answered.recv_timeout(patience) {
+            Ok(made) => Some(made),
+            Err(RecvTimeoutError::Disconnected) => Some(false),
+            Err(RecvTimeoutError::Timeout) => {
+                self.silent.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
 /// Asking how much is in the Bin of a volume is what makes Windows make it. Whether it did, only
-/// looking for it tells, whatever it answers here.
+/// looking for it tells, whatever it answers here. To be called on a thread of its own.
 fn ask_windows_for_a_bin(root: &str) -> bool {
     let root: Vec<u16> = root.encode_utf16().chain([0]).collect();
-    let ask = move || {
-        let _quiet = QuietErrors::new();
-        // SAFETY: the thread is used for nothing else.
-        let started = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-        let mut info = SHQUERYRBINFO {
-            cbSize: mem::size_of::<SHQUERYRBINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the name is null-terminated, and `info` is writable and says its size.
-        let answer = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
-        if started >= 0 {
-            // SAFETY: goes with the call above, which succeeded.
-            unsafe { CoUninitialize() };
-        }
-        answer == S_OK
+    let _quiet = QuietErrors::new();
+    // SAFETY: the thread is used for nothing else.
+    let started = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let mut info = SHQUERYRBINFO {
+        cbSize: mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
     };
-    // The thread of the caller may use COM in a way of its own.
-    let asking = thread::Builder::new().spawn(ask);
-    asking.is_ok_and(|asking| asking.join().unwrap_or(false))
+    // SAFETY: the name is null-terminated, and `info` is writable and says its size.
+    let answer = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+    if started >= 0 {
+        // SAFETY: goes with the call above, which succeeded.
+        unsafe { CoUninitialize() };
+    }
+    answer == S_OK
 }
 
 /// The folders of the Bin, held if they are as Windows makes them.
@@ -426,8 +484,7 @@ fn hold_folders(root: &str, user: Option<&str>) -> Result<Found, NoBin> {
 /// The Bin of this volume for an open item, which is at `place` there. It makes nothing.
 fn find(volume: BinVolume, item: &File, place: &[u16]) -> Result<(Bin, Found), NoBin> {
     let real = RealPlace::hold(item).ok_or(NoBin::Unknown)?;
-    let settings = Settings::read(volume.guid()).map_err(|_| NoBin::Unknown)?;
-    let capacity = settings.capacity(volume.total)?;
+    let capacity = volume.capacity()?;
     let user = volume.per_user.then(current_user).transpose();
     let user = user.map_err(|_| NoBin::Unknown)?;
     let found = hold_folders(&volume.root, user.as_deref())?;
@@ -435,7 +492,7 @@ fn find(volume: BinVolume, item: &File, place: &[u16]) -> Result<(Bin, Found), N
     let mount = real.path.len().saturating_sub(place.len());
     let inner = user.as_ref().map_or(0, |user| user.len() + 1);
     let bin = Bin {
-        root: volume.root,
+        volume,
         user,
         capacity,
         path: mount + folders::NAME.len() + 2 + inner,
@@ -450,8 +507,9 @@ fn is_in_a_bin(place: &[u16]) -> bool {
     first.is_some_and(|name| OsString::from_wide(name).eq_ignore_ascii_case(folders::NAME))
 }
 
-/// What is certain comes first: only the room depends on what others have in the Bin. `bin` are the
-/// characters of the path of its entries, up to their name.
+/// A Bin with something in it that is not known is one of which nothing can be told, not even that
+/// the item is too large for it. `bin` are the characters of the path of its entries, up to their
+/// name.
 fn judge(
     capacity: u64,
     taken: Result<u64, NoBin>,
@@ -461,17 +519,19 @@ fn judge(
     if content.cloud {
         return Err(NoBin::CloudOnly);
     }
+    let taken = taken?;
     if !has_room(capacity, 0, content.size) {
         return Err(NoBin::TooLarge);
     }
-    // With a separator and the zero at the end.
+    // With `\\?\` in front, without which Windows opens no path of this length, a separator and the
+    // zero at the end.
     let path = content
         .longest
-        .saturating_add((bin + LONGEST_NAME + 2) as u64);
+        .saturating_add((4 + bin + LONGEST_NAME + 2) as u64);
     if path > LONGEST_PATH as u64 {
         return Err(NoBin::PathTooLong);
     }
-    if !has_room(capacity, taken?, content.size) {
+    if !has_room(capacity, taken, content.size) {
         return Err(NoBin::Full);
     }
     Ok(())
@@ -483,8 +543,7 @@ impl BinVolume {
         if tells_remote(item).ok_or(NoBin::Unknown)? {
             return Err(NoBin::Unsupported);
         }
-        let path = path_of(item, VOLUME_NAME_GUID).map_err(|_| NoBin::Unknown)?;
-        let root = volume_root(&String::from_utf16_lossy(&path)).ok_or(NoBin::Unknown)?;
+        let root = volume_of(item).ok_or(NoBin::Unknown)?;
         let asked = volume::query(root.clone()).map_err(|_| NoBin::Unknown)?;
         let per_user = has_a_bin(asked.kind, &asked.file_system)?;
         Ok(Self {
@@ -492,6 +551,12 @@ impl BinVolume {
             total: asked.total,
             per_user,
         })
+    }
+
+    /// Of its Bin for this user, as the settings are now.
+    fn capacity(&self) -> Result<u64, NoBin> {
+        let settings = Settings::read(self.guid()).map_err(|_| NoBin::Unknown)?;
+        settings.capacity(self.total)
     }
 
     /// With its braces.
@@ -502,6 +567,12 @@ impl BinVolume {
 }
 
 const VOLUME: &str = r"\\?\Volume";
+
+/// The volume that an open item is on, as [`volume_root`] names it.
+fn volume_of(item: &File) -> Option<String> {
+    let path = path_of(item, VOLUME_NAME_GUID).ok()?;
+    volume_root(&String::from_utf16_lossy(&path))
+}
 
 /// `\\?\Volume{...}\`, of a path that starts with it.
 fn volume_root(path: &str) -> Option<String> {

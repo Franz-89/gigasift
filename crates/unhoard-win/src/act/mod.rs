@@ -29,12 +29,12 @@ pub use operate::{
     Altered, Operated, Released, Unkept, Withheld, free, journal_path, left_without_copy, operate,
 };
 
-use bin::Cards;
+use bin::{Cards, Shell};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use hooks::{
     Change, Listed, NoJournal, OldDisk, Refused, Step, at, forget, forget_ids, list_as, misreport,
-    no_journal, old_disk, refuse, reopen_as, use_the_bin,
+    no_journal, old_disk, refuse, refuse_with, reopen_as, use_the_bin,
 };
 pub use item::Held;
 use item::Mark;
@@ -54,6 +54,7 @@ pub struct WinPlatform {
     method: Method,
     /// What was read in the Bin of this volume.
     cards: Mutex<Cards>,
+    shell: Shell,
 }
 
 impl WinPlatform {
@@ -103,6 +104,7 @@ impl WinPlatform {
             lasting: facts.checked.is_some() && facts.hard_links,
             method,
             cards: Mutex::default(),
+            shell: Shell::default(),
         })
     }
 }

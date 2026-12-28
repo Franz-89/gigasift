@@ -87,6 +87,7 @@ impl WinPlatform {
         let Held {
             item,
             away,
+            elsewhere: _,
             place,
             seen,
             record,

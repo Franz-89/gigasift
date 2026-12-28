@@ -84,15 +84,17 @@ fn hold_around(item: &Path) -> Option<Vec<File>> {
 
 /// Whether a volume is mounted in this folder: to the disk it is a link like a junction.
 fn is_mount(folder: &Path) -> bool {
-    let root = folder.to_str().map(|path| format!(r"{path}\"));
-    root.is_some_and(|root| volume_name(&root).is_ok())
+    let mut root = folder.as_os_str().to_os_string();
+    root.push(r"\");
+    volume_name(root).is_ok()
 }
 
 /// Whether what is at this path now is the item.
 fn leads_to(path: &Path, item: &File) -> bool {
+    let told = |file: &File| Same::of(file).ok();
     let found = open(path, Grip::ASKING.access, Grip::ASKING.share);
-    let found = found.and_then(|found| Same::of(&found).ok());
-    found.is_some() && found == Same::of(item).ok()
+    let found = found.and_then(|found| told(&found));
+    found.is_some() && found == told(item)
 }
 
 /// Opens what is at the path itself, a link included.
