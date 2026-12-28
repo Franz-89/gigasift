@@ -29,14 +29,16 @@ pub enum Step {
     ReadingChosen,
     /// An item told its path, and the folders in it are not held yet.
     PathTold,
+    /// The path that an item told does not lead to it, or did not stay, and is not gone by.
+    PlaceRefused,
     /// What is in the Bin was listed, and no card is read yet.
     BinListed,
     /// The Bin of the volume is not all there, and Windows is about to be asked for it.
     BinMissing,
     /// Windows says that it made the Bin, but the folder of the user is not there.
     BinHalfMade,
-    /// Nothing of an item that is to go to the Bin was asked yet, and whoever moves another one is
-    /// about to be waited for.
+    /// Somebody else was found to be moving an item to the Bin, and is about to be waited for.
+    /// Nothing of the own item was asked yet.
     TurnAwaited,
     /// An item that is to go to the Bin is held, and nobody else can write to it.
     ItemHeld,
