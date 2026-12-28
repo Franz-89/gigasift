@@ -12,20 +12,21 @@ use std::ptr;
 
 use unhoard_actions::{Failure, NoBin};
 use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN_NO_RECALL};
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
     GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
     OBJECT_INHERIT_ACE, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ,
-    READ_CONTROL,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
 use super::card::{Card, MOST_BYTES, Part, content_name};
 use crate::act::hooks::{self, Step};
-use crate::act::item::{FOLDER_ACCESS, Grip, SECOND, basic_info, failure, list, now, refused};
+use crate::act::item::{FOLDER_ACCESS, Grip, SECOND, ask, basic_info, failure, list, now, refused};
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
 use crate::store::sid_text;
 use crate::walk::{self, BUFFER_WORDS};
@@ -225,12 +226,12 @@ fn access_of(folder: &File) -> io::Result<Option<Access>> {
         if unsafe { GetAce(acl, index, &mut entry) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        let entry: *const ACCESS_ALLOWED_ACE = entry.cast_const().cast();
         // SAFETY: every kind of entry starts with this header.
-        let header = unsafe { (*entry).Header };
+        let header = unsafe { *entry.cast::<ACE_HEADER>() };
         if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
             return Ok(None);
         }
+        let entry: *const ACCESS_ALLOWED_ACE = entry.cast_const().cast();
         // SAFETY: an entry of this kind has a mask, and a security id from `SidStart` on.
         let (mask, who) = unsafe {
             let who = (&raw const (*entry).SidStart).cast_mut().cast();
@@ -257,6 +258,12 @@ fn access_of(folder: &File) -> io::Result<Option<Access>> {
 /// same dates of its last write and last change, down to a ten-millionth of a second. The date of
 /// the last change is one that no program sets by accident. Where the disk has no lasting ids or
 /// no such date every card is read each time.
+///
+/// The folder tells late of what is written to a card that is still open, and never of what is
+/// written by another name of it. So a card counts again only if nobody could write to it while it
+/// was read, and it was then all that the folder said. What is written later in one of these ways
+/// goes unnoticed, in the first until it is closed: looking at every card for it would take half
+/// as long as reading them all. Only this user, administrators and the system can do it.
 #[derive(Default)]
 pub(in crate::act) struct Cards(HashMap<[u8; 16], Known>);
 
@@ -307,7 +314,7 @@ impl Cards {
         let mut sum = 0u64;
         for (_, entry) in &cards {
             let asked = now();
-            let id = entry.file_id.filter(|_| lasting);
+            let mut id = entry.file_id.filter(|_| lasting);
             let before = id.and_then(|id| self.0.get(&id).copied());
             let before = before.filter(|before| {
                 (before.logical, before.written, before.changed)
@@ -316,7 +323,10 @@ impl Cards {
             let size = match before {
                 Some(before) => before.size,
                 None => match read_card(folder, entry) {
-                    Ok(size) => size.ok_or(NoBin::Unknown)?,
+                    Ok((size, as_listed)) => {
+                        id = id.filter(|_| as_listed);
+                        size.ok_or(NoBin::Unknown)?
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                     Err(_) => return Err(NoBin::Unknown),
                 },
@@ -342,21 +352,33 @@ impl Cards {
     }
 }
 
-/// The size that a card says, `None` if it is none that is known.
-fn read_card(folder: &File, entry: &walk::Entry) -> io::Result<Option<u64>> {
-    if entry.logical > MOST_BYTES {
-        return Ok(None);
-    }
+/// The size that a card says, `None` if it is none that is known, and whether it is the file that
+/// was listed, as it was listed, with nobody who could write to it meanwhile.
+fn read_card(folder: &File, entry: &walk::Entry) -> io::Result<(Option<u64>, bool)> {
     let options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_NO_RECALL;
-    let card = open_at(folder, &entry.name, FILE_GENERIC_READ, SHARE_ALL, options)?;
-    let mut bytes = Vec::with_capacity(entry.logical as usize + 1);
-    card.take(MOST_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok(Card::parse(&bytes).map(|card| card.size))
+    let open = |share| open_at(folder, &entry.name, FILE_GENERIC_READ, share, options);
+    let (mut card, alone) = match open(FILE_SHARE_READ | FILE_SHARE_DELETE) {
+        // What it says now counts, but only now.
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+            (open(SHARE_ALL)?, false)
+        }
+        card => (card?, true),
+    };
+    let told = ask(&card)?;
+    let dates = basic_info(&card)?;
+    let as_listed = told.identity.map(|identity| identity.id) == entry.file_id
+        && (told.logical, dates.LastWriteTime, dates.ChangeTime)
+            == (entry.logical, entry.written, entry.changed);
+    let mut bytes = Vec::new();
+    card.by_ref().take(MOST_BYTES + 1).read_to_end(&mut bytes)?;
+    let size = Card::parse(&bytes).map(|card| card.size);
+    Ok((size, alone && as_listed))
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use std::fs::{self, OpenOptions};
+    use std::io::{Seek, SeekFrom, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
@@ -698,6 +720,63 @@ pub(super) mod tests {
         entries.wait();
         assert_eq!(entries.sum(), Ok(100));
         assert_eq!(entries.cards.0.len(), 1);
+    }
+
+    /// Opens a card to write in it, and hinders nobody.
+    fn writer(entries: &Entries, name: &str) -> File {
+        let path = entries.folder.path().join(name);
+        OpenOptions::new().write(true).open(path).unwrap()
+    }
+
+    /// Says another size in an open card.
+    fn say(card: &mut File, size: u64) {
+        card.seek(SeekFrom::Start(8)).unwrap();
+        card.write_all(&size.to_le_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_card_that_somebody_may_be_writing_is_not_remembered() {
+        let mut entries = Entries::new();
+        entries.add("AAAAAA", 100);
+        entries.wait();
+        let mut open = writer(&entries, "$IAAAAAA");
+        assert_eq!(entries.sum(), Ok(100));
+        assert!(entries.cards.0.is_empty());
+        say(&mut open, 300);
+        assert_eq!(entries.sum(), Ok(300));
+        drop(open);
+        entries.wait();
+        assert_eq!(entries.sum(), Ok(300));
+        assert_eq!(entries.cards.0.len(), 1);
+    }
+
+    /// While it is open the folder goes on telling the old dates.
+    #[test]
+    fn a_card_that_was_written_once_it_was_read_is_read_again() {
+        let mut entries = Entries::new();
+        entries.add("AAAAAA", 100);
+        entries.wait();
+        assert_eq!(entries.sum(), Ok(100));
+        assert_eq!(entries.cards.0.len(), 1);
+        let mut open = writer(&entries, "$IAAAAAA");
+        say(&mut open, 300);
+        drop(open);
+        assert_eq!(entries.sum(), Ok(300));
+    }
+
+    /// Another card comes under the name between the listing and the look at it.
+    #[test]
+    fn a_card_is_remembered_only_as_the_file_that_was_read() {
+        let mut entries = Entries::new();
+        entries.add("AAAAAA", 100);
+        entries.write("other", card(r"C:\a", 300).to_bytes().unwrap());
+        entries.wait();
+        let folder = entries.folder.path().to_path_buf();
+        hooks::at(Step::BinListed, move || {
+            fs::rename(folder.join("other"), folder.join("$IAAAAAA")).unwrap();
+        });
+        assert_eq!(entries.sum(), Ok(300));
+        assert!(entries.cards.0.is_empty());
     }
 
     #[test]

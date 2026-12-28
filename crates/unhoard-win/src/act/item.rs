@@ -339,7 +339,7 @@ pub(super) fn open_root(path: &OsStr) -> io::Result<(File, VolumeFacts)> {
 pub(super) struct Told {
     pub(super) identity: Option<Identity>,
     pub(super) kind: Kind,
-    logical: u64,
+    pub(super) logical: u64,
     /// As Windows counts: hundreds of nanoseconds since 1601.
     written: i64,
     /// Counted in the same way.
