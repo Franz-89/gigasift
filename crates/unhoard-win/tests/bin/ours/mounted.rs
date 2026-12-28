@@ -84,13 +84,6 @@ fn mounted_only_in_a_folder() {
     };
     let ours = Ours::new(&disk, &below);
     let old = Some(long(&item));
-    // On purpose, for one run: a refusal for another reason, another error once, or no second try.
-    let (mistake, limit) = match disk.file_system.as_str() {
-        "exFAT" => (1, 30),
-        "ReFS" => (2, 30),
-        _ => (0, 0),
-    };
-    unhoard_win::act::MISTAKE.store(mistake, std::sync::atomic::Ordering::Relaxed);
     let (start, mut tries) = (Instant::now(), 0);
     // For a while Windows can tell the old path, which leads nowhere now: then the item is refused,
     // and only then it is tried again.
@@ -106,12 +99,11 @@ fn mounted_only_in_a_folder() {
         let same = all() == before;
         let unknown = moved == Err(RecycleError::NoBin(NoBin::Unknown));
         let expected = unknown && by_path && same && told == old;
-        if !expected || start.elapsed() > Duration::from_secs(limit) {
+        if !expected || start.elapsed() > Duration::from_secs(30) {
             break (told, moved, same, by_path);
         }
         thread::sleep(Duration::from_millis(100));
     };
-    unhoard_win::act::MISTAKE.store(0, std::sync::atomic::Ordering::Relaxed);
     let took = start.elapsed().as_millis();
     let cards = entries_in(&Path::new(&volume).join(user));
     let cards = cards.iter().filter(|entry| there(&entry.content));

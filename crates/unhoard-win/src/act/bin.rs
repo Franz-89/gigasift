@@ -157,7 +157,6 @@ impl WinPlatform {
         for_itself().map_err(RecycleError::NoBin)?;
         // All the rest is asked after the wait for another item, which can have taken long. The item
         // is not held against others meanwhile.
-        hooks::reached(Step::TurnAwaited);
         let _moving = match MOVING.try_lock() {
             Ok(moving) => moving,
             Err(TryLockError::Poisoned(moving)) => moving.into_inner(),
@@ -173,15 +172,6 @@ impl WinPlatform {
         let volume = usable_volume(&item, &place);
         // Before any other answer, as nothing can be told of what is gone.
         missing()?;
-        // On purpose, for one run.
-        match MISTAKE.load(Ordering::Relaxed) {
-            1 => return Err(RecycleError::NoBin(NoBin::Unknown)),
-            2 => {
-                MISTAKE.store(0, Ordering::Relaxed);
-                return Err(RecycleError::NoBin(NoBin::Disabled));
-            }
-            _ => {}
-        }
         // What cannot go anywhere is not held even for a moment.
         let volume = volume.map_err(RecycleError::NoBin)?;
         // The very item that was just asked: from here on it stays what and where it is.
@@ -347,9 +337,6 @@ impl WinPlatform {
         Ok(content)
     }
 }
-
-/// On purpose, for one run.
-pub static MISTAKE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Held from the first look at the volume to the move, whichever platform of this process it is: two
 /// items that both fit can be too much together, and while one waits for Windows to make a Bin
