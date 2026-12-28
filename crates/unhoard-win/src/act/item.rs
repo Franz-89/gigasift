@@ -4,7 +4,7 @@
 //! the folder opened before it. Every folder on the way stays open, so none can be renamed or
 //! exchanged, and what is asked about an item is asked of its handle.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -22,7 +22,7 @@ use unhoard_core::scan::Method;
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND,
-    ERROR_SHARING_VIOLATION,
+    ERROR_SHARING_VIOLATION, FILETIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -31,10 +31,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO,
     FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::FSCTL_READ_FILE_USN_DATA;
+use windows_sys::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_READ_FILE_USN_DATA};
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
 use super::WinPlatform;
 use super::hooks::{self, Step};
@@ -71,8 +73,9 @@ pub struct Held {
     pub(super) away: bool,
     /// Where the item was opened.
     pub(super) place: Vec<u16>,
-    /// What the caller was last told of the item, and so what it agreed to act on.
-    pub(super) seen: Cell<Option<Seen>>,
+    /// What the caller was last told of the item, and so what it agreed to act on, and when it
+    /// asked.
+    pub(super) seen: RefCell<Option<(Seen, i64)>>,
     /// What the Bin keeps beside the item, opened with [`Grip::SOLE`], to be deleted after it.
     /// `None` for what is not in the Bin.
     pub(super) record: Option<File>,
@@ -81,9 +84,13 @@ pub struct Held {
 }
 
 /// What an item was at one moment, finer than the caller can tell.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub(super) struct Seen {
     pub(super) state: State,
+    /// The whole of it, where the state has only what fits the tree.
+    pub(super) id: Option<[u8; 16]>,
+    /// See [`link_data`]. `None` also for a link that does not tell.
+    pub(super) link: Option<Vec<u8>>,
     /// As Windows counts: a second is long enough to write twice.
     written: i64,
     /// Tells a write also from a program that puts the date back. Zero on FAT and exFAT.
@@ -91,6 +98,38 @@ pub(super) struct Seen {
     /// Two writes in the same instant of the clock of Windows, which can last 15 ms, have the
     /// same dates, but each its place in the journal of the volume. Zero without a journal.
     entry: i64,
+}
+
+impl Seen {
+    /// Whether a file that was looked at twice, at `first` and before `last`, and was the same
+    /// can have been written to between: nothing but the date tells it, and one written then can
+    /// have this one too.
+    ///
+    /// On a server the date is by another clock, and this is only as good as they agree.
+    pub(super) fn may_hide_a_write(&self, first: i64, last: i64) -> bool {
+        // As far as two dates can be from each other and look the same, and more: FAT counts in
+        // steps of two seconds, and the clock of Windows moves on every 15 ms.
+        let step = if self.changed == 0 {
+            4 * SECOND
+        } else {
+            SECOND / 10
+        };
+        self.state.kind == Kind::File
+            && self.entry == 0
+            && self.written > first.saturating_sub(step)
+            && self.written < last.saturating_add(step)
+    }
+}
+
+/// As Windows counts.
+const SECOND: i64 = 10_000_000;
+
+/// The clock by which this computer dates what is written, counted as Windows does.
+pub(super) fn now() -> i64 {
+    let mut now = FILETIME::default();
+    // SAFETY: the output is writable.
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    (i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime)
 }
 
 impl Held {
@@ -364,6 +403,35 @@ fn journal_entry(file: &File) -> i64 {
     hooks::journaled(record[at / 8] as i64)
 }
 
+/// The tag of an open link and all that says where it leads, as the disk has it. `None` for what
+/// is not a link.
+pub(super) fn link_data(file: &File, kind: Kind) -> io::Result<Option<Vec<u8>>> {
+    if kind != Kind::Link {
+        return Ok(None);
+    }
+    let mut data = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize];
+    let mut read = 0;
+    // SAFETY: the handle is open and synchronous, there is no input, and both outputs are
+    // writable, the first for the size passed.
+    let told = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut read,
+            ptr::null_mut(),
+        )
+    };
+    if told == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    data.truncate(read as usize);
+    Ok(Some(data))
+}
+
 fn standard_info(file: &File) -> io::Result<FILE_STANDARD_INFO> {
     // SAFETY: the information class fills this type, which is made of integers only.
     let info: Option<FILE_STANDARD_INFO> = unsafe { query(file, FileStandardInfo) };
@@ -612,7 +680,7 @@ impl WinPlatform {
             item,
             away: told.cloud,
             place,
-            seen: Cell::new(None),
+            seen: RefCell::new(None),
             record: None,
             around,
         })
@@ -708,9 +776,12 @@ impl WinPlatform {
     /// Whether the content is in the cloud is what the folder of the item said when it was
     /// opened, or the item says now.
     pub fn state(&self, held: &Held) -> Result<State, Failure> {
+        // First: what is written after this may not show.
+        let asked = now();
         let seen = self.look(&held.item, held.away)?;
-        held.seen.set(Some(seen));
-        Ok(seen.state)
+        let state = seen.state;
+        held.seen.replace(Some((seen, asked)));
+        Ok(state)
     }
 
     /// What an item is now. `away` is what its folder said of the cloud.
@@ -725,6 +796,8 @@ impl WinPlatform {
         told.cloud |= away;
         Ok(Seen {
             state: self.state_of(&told),
+            id: told.identity.map(|identity| identity.id),
+            link: link_data(item, told.kind).unwrap_or_default(),
             written: dates.LastWriteTime,
             changed: dates.ChangeTime,
             entry,
@@ -799,7 +872,8 @@ impl WinPlatform {
         self.go_through(folder, &mut take, &mut Err)
     }
 
-    /// How many entries are in a folder and below it, as far as that can be told.
+    /// How many entries are in a folder and below it, as far as that can be told: at least so many.
+    /// The folder is one that may be listed, and may have been before.
     pub(super) fn count(&self, folder: File) -> u64 {
         let mut count = 0;
         let mut take = |_: &File, _, entry: &walk::Entry| {
@@ -986,13 +1060,13 @@ pub(super) fn listed(folder: &File, name: &OsStr) -> Result<walk::Entry, Failure
     }
 }
 
-/// Gives every entry of an open folder to `take`, until that breaks.
+/// Gives every entry of an open folder to `take`, from the first one on, until that breaks.
 fn list(
     folder: &File,
     buffer: &mut [u64],
     take: &mut dyn FnMut(walk::Entry) -> Result<ControlFlow<()>, Failure>,
 ) -> Result<ControlFlow<()>, Failure> {
-    let mut listing = Listing::new(true);
+    let mut listing = Listing::over_again();
     while let Some(entries) = next_entries(folder, &mut listing, buffer)? {
         for entry in entries {
             if take(entry)?.is_break() {
@@ -1305,6 +1379,42 @@ mod tests {
         assert_eq!(disk.state_of(&told(0)).modified, -11_644_473_600);
         disk.method = Method::Walk;
         assert_eq!(disk.state_of(&told(0)).modified, i64::MIN);
+    }
+
+    #[test]
+    fn a_date_hides_a_write_only_within_its_step() {
+        let (folder, disk) = some_items();
+        let held = open_item(folder.path(), &disk, "file", Grip::ASKING).unwrap();
+        let mut seen = disk.look(&held.item, false).unwrap();
+        let (first, last) = (1_000 * SECOND, 1_010 * SECOND);
+        // Of a disk that tells when a file was last changed, and of FAT.
+        for (changed, step) in [(1, SECOND / 10), (0, 4 * SECOND)] {
+            seen.changed = changed;
+            for (written, hides) in [
+                (first - step, false),
+                (first - step + 1, true),
+                // One dated ahead, whose time comes before the file goes.
+                (first + 5 * SECOND, true),
+                (last + step - 1, true),
+                (last + step, false),
+                (i64::MIN, false),
+                (i64::MAX, false),
+            ] {
+                seen.written = written;
+                seen.entry = 0;
+                let told = seen.may_hide_a_write(first, last);
+                assert_eq!(told, hides, "{changed}: {written}");
+                seen.entry = 7;
+                assert!(!seen.may_hide_a_write(first, last));
+            }
+        }
+        // Where a link leads is compared itself, and what is in a folder is looked at again.
+        seen.written = first;
+        seen.entry = 0;
+        for kind in [Kind::Link, Kind::Directory] {
+            seen.state.kind = kind;
+            assert!(!seen.may_hide_a_write(first, last));
+        }
     }
 
     #[test]

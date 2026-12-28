@@ -2799,7 +2799,8 @@ impl Doomed {
     }
 
     /// Goes through all that depends on the file system. Tells whether read-only had to be lifted.
-    fn check(&self) -> bool {
+    /// `local` is false through a share.
+    fn check(&self, local: bool) -> bool {
         at(Step::ReadOnlyLifted, || {});
         let path = |name: &str| self.root.join(name);
 
@@ -2821,7 +2822,9 @@ impl Doomed {
         let deletion = self.platform.delete(held, &mut |_| true);
         assert!(matches!(deletion, Err(Failure::Other(_))), "{deletion:?}");
         assert_eq!(fs::read(path("kept")).unwrap(), b"KEPT");
-        self.write_twice();
+        let same = self.write_twice();
+        println!("two writes with the same date: {same}");
+        assert!(same || !local);
 
         // All together, but for what is refused, in use or new.
         let reader = File::open(path(r"item\used")).unwrap();
@@ -2846,11 +2849,12 @@ impl Doomed {
         !forget(Step::ReadOnlyLifted)
     }
 
-    /// Until two writes to a file had the same date, with a look at it between them.
-    fn write_twice(&self) {
+    /// Two writes to a file with a look at it between them, until both had the same date. Tells
+    /// whether they ever had: through a share they may take too long.
+    fn write_twice(&self) -> bool {
         let path = self.root.join("twice");
         let date = || fs::metadata(&path).unwrap().modified().unwrap();
-        let tried = (0..200).any(|_| {
+        (0..200).any(|_| {
             fs::write(&path, "1").unwrap();
             let held = self.checked("twice");
             let before = date();
@@ -2863,8 +2867,7 @@ impl Doomed {
             );
             assert_eq!(fs::read(&path).unwrap(), b"2");
             same
-        });
-        assert!(tried, "never two writes with the same date");
+        })
     }
 }
 
@@ -2910,7 +2913,8 @@ fn deletes_for_good_on_every_file_system() {
             last_entry(&written, Some(&versions)),
         );
         println!("{system}: entry in the journal: {plain:?}, version 3 allowed: {asked:?}");
-        assert!(asked.unwrap().1 > 0);
+        let number = plain.unwrap().1;
+        assert!(number > 0 && asked.unwrap().1 == number);
         fs::hard_link(folder.join(r"item\read-only"), base.join("other name")).unwrap();
         new_folder(&base.join("target"));
         fs::write(base.join(r"target\file"), "kept").unwrap();
@@ -2920,7 +2924,7 @@ fn deletes_for_good_on_every_file_system() {
             &base.join("target"),
         );
     }
-    let lifted = doomed.check();
+    let lifted = doomed.check(true);
     println!("{system}: read-only was lifted: {lifted}");
     match system {
         "NTFS" => assert!(!lifted),
@@ -2975,7 +2979,7 @@ fn deletes_for_good_on_every_file_system() {
     let doomed = Doomed::new(&shared, Path::new(&format!(r"\\localhost\{name}")));
     let other = base.join("other name of a shared file");
     fs::hard_link(shared.join(r"item\read-only"), &other).unwrap();
-    let lifted = doomed.check();
+    let lifted = doomed.check(false);
     assert!(is_read_only(&other));
     assert_eq!(fs::read(&other).unwrap(), b"read-only");
     println!("{system}, shared: read-only was lifted: {lifted}");

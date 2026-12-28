@@ -13,10 +13,15 @@
 //! nobody has the content open, and a program that runs or a file that is mapped into memory
 //! refuses the mark. The file then stays whole, under its name, and counts as left.
 //!
+//! The one exception is another stream of a file (`file:name`). Who has that open and does not
+//! share deletion makes Windows refuse; who shares it has agreed that the file may go, does not
+//! show, and is not looked for: it loses what it writes there.
+//!
 //! The same handle makes the end certain: the mark could be taken back only through another one
 //! with the right to delete, which nobody can have. Closing it reports nothing, so what is said
 //! to be gone was looked for: a folder goes only if Windows finds nothing in it, and the item
-//! itself is no longer listed. What is left is counted on the disk, not deduced.
+//! itself is no longer listed. What is left is counted on the disk, not deduced, and is a minimum:
+//! nobody can count what is in a folder that cannot be listed.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -44,7 +49,7 @@ use super::WinPlatform;
 use super::hooks::{self, Change, Step};
 use super::item::{
     CLOUD_ONLY, Grip, Held, Told, ask, basic_info, changed, check_place, descend, entry_failure,
-    failure, is_away, is_deleted, kind_of, listed, next_entries, refused, regrip,
+    failure, is_away, is_deleted, kind_of, link_data, listed, next_entries, now, refused, regrip,
 };
 use crate::relative::open_at;
 use crate::volume::QuietErrors;
@@ -62,7 +67,10 @@ impl WinPlatform {
     /// refused it is [`Deletion::Partial`]. What cannot be listed counts as one entry.
     ///
     /// The item must be where it was opened and, if it is a file or link, as
-    /// [`state`](Self::state) last said, which must have been asked.
+    /// [`state`](Self::state) last said, which must have been asked. Where the volume has no
+    /// journal, a file written right before that, by the clock of this computer, counts as
+    /// changed: it cannot be told from one written again right after. Four seconds do on FAT and
+    /// exFAT, and a tenth of one elsewhere.
     pub fn delete(
         &self,
         held: Held,
@@ -77,9 +85,12 @@ impl WinPlatform {
             record,
             around,
         } = held;
-        let seen = seen.get();
-        let seen = seen.ok_or_else(|| refused("nobody has looked at what it is"))?;
+        let seen = seen.into_inner();
+        let (seen, asked) = seen.ok_or_else(|| refused("nobody has looked at what it is"))?;
         let is_folder = seen.state.kind == Kind::Directory;
+        if is_folder && seen.state.cloud {
+            return Err(refused(CLOUD_ONLY));
+        }
         let grip = if is_folder {
             Grip::EMPTYING
         } else {
@@ -94,16 +105,22 @@ impl WinPlatform {
         // Where Windows deletes only what nobody has open, this handle counts too.
         drop(item);
         check_place(&own, &place)?;
-        let now = self.look(&own, away)?;
+        let found = self.look(&own, away)?;
         // What is in a folder changes its dates, and is looked at entry by entry.
-        if now.state.kind != seen.state.kind || (!is_folder && now != seen) {
+        if found.state.kind != seen.state.kind || (!is_folder && found != seen) {
             return Err(refused("it was changed since it was looked at"));
         }
+        if found.state.kind == Kind::Link && found.link.is_none() {
+            return Err(refused("the link does not tell where it leads"));
+        }
+        if found.may_hide_a_write(asked, now()) {
+            return Err(refused(
+                "it was written a moment ago, and nothing tells whether it was again since",
+            ));
+        }
 
-        let id = ask(&own).map_err(failure)?.identity;
-        let id = id.map(|identity| identity.id);
         let left = if is_folder {
-            if now.state.cloud {
+            if found.state.cloud {
                 return Err(refused(CLOUD_ONLY));
             }
             let mut emptying = Emptying {
@@ -113,11 +130,12 @@ impl WinPlatform {
                 deleted: false,
                 failure: None,
             };
-            match emptying.run(own, place.clone()) {
+            match emptying.run(own, place.clone(), around.last()) {
                 None => 0,
                 Some(folder) => match emptying.failure {
                     Some(why) if !emptying.deleted => return Err(why),
-                    _ => 1 + regrip(&folder, Grip::LISTING).map_or(0, |folder| self.count(folder)),
+                    // By the same handle: the folder may not let itself be opened again.
+                    _ => 1 + self.count(folder),
                 },
             }
         } else {
@@ -128,7 +146,7 @@ impl WinPlatform {
         if left > 0 {
             return Ok(Deletion::Partial { left });
         }
-        if !self.is_gone(around.last(), &place, id) {
+        if !self.is_gone(around.last(), &place, found.id) {
             return Ok(Deletion::Partial { left: 1 });
         }
         if let Some(record) = record {
@@ -141,19 +159,29 @@ impl WinPlatform {
     /// Whether the item with this id, deleted a moment ago from this place, is no longer listed
     /// there. If that cannot be told, it is not.
     fn is_gone(&self, folder: Option<&File>, place: &[u16], id: Option<[u8; 16]>) -> bool {
-        let name = place.rsplit(|&unit| unit == u16::from(b'\\')).next();
-        let name = OsString::from_wide(name.unwrap_or_default());
-        // One that has not been listed by any other name.
-        let folder = folder.map(|folder| regrip(folder, Grip::LISTING));
-        let Some(Ok(folder)) = folder else {
-            return false;
-        };
-        match listed(&folder, &name) {
-            Err(Failure::Missing) => true,
-            // Another one, made since.
-            Ok(entry) => self.checked.is_some() && entry.file_id.is_some() && entry.file_id != id,
+        match listed_at(folder, place) {
+            Ok(None) => true,
+            // Another one, made since, if both say who they are.
+            Ok(Some(entry)) => {
+                let ids = id.zip(entry.file_id);
+                self.checked.is_some() && ids.is_some_and(|(id, found)| id != found)
+            }
             Err(_) => false,
         }
+    }
+}
+
+/// What the folder that holds `place` lists there now.
+fn listed_at(folder: Option<&File>, place: &[u16]) -> Result<Option<walk::Entry>, Failure> {
+    let name = place.rsplit(|&unit| unit == u16::from(b'\\')).next();
+    let name = OsString::from_wide(name.unwrap_or_default());
+    let folder = folder.ok_or_else(|| refused("nothing holds its folder"))?;
+    // One that has not been listed by any other name.
+    let folder = regrip(folder, Grip::LISTING)?;
+    match listed(&folder, &name) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(Failure::Missing) => Ok(None),
+        Err(why) => Err(why),
     }
 }
 
@@ -226,8 +254,9 @@ struct Opened {
 }
 
 impl Emptying<'_> {
-    /// Deletes a folder at `place` with what is approved in it. Gives it back if it stays.
-    fn run(&mut self, folder: File, mut place: Vec<u16>) -> Option<File> {
+    /// Deletes a folder at `place`, in the folder `above`, with what is approved in it. Gives it
+    /// back if it stays.
+    fn run(&mut self, folder: File, mut place: Vec<u16>, above: Option<&File>) -> Option<File> {
         let mut buffer = vec![0u64; BUFFER_WORDS];
         let mut around: Vec<Level> = Vec::new();
         let mut level = Level::new(folder, None, &place, 0);
@@ -248,11 +277,13 @@ impl Emptying<'_> {
                     level.stays = true;
                 }
             }
-            let kept = self.finish(level);
-            let Some(above) = around.pop() else {
+            place.truncate(level.place);
+            let holder = around.last().map(|level| &level.folder).or(above);
+            let kept = self.finish(level, holder, &place);
+            let Some(outer) = around.pop() else {
                 return kept;
             };
-            level = above;
+            level = outer;
             level.stays |= kept.is_some();
         }
     }
@@ -271,6 +302,10 @@ impl Emptying<'_> {
             Ok(told) => told,
             Err(why) => return self.keep(why),
         };
+        let leads = match link_data(&file, told.kind) {
+            Ok(leads) => leads,
+            Err(error) => return self.keep(entry_failure(error)),
+        };
         self.calls += 1;
         let approved = (self.approve)(&Entry {
             folder: level.number,
@@ -286,7 +321,15 @@ impl Emptying<'_> {
             }
             return Fate::Entered(Level::new(file, hindered, place, self.calls));
         }
-        match hindered.map_or_else(|| mark(&file), Err) {
+        // No way of sharing a link keeps anyone from changing where it leads.
+        let deletion = hindered.map_or_else(
+            || match link_data(&file, told.kind).map_err(entry_failure)? {
+                now if now == leads => mark(&file),
+                _ => Err(refused("a link has changed since it was approved")),
+            },
+            Err,
+        );
+        match deletion {
             Ok(()) => {
                 self.deleted = true;
                 Fate::Gone
@@ -311,15 +354,15 @@ impl Emptying<'_> {
         Ok(told)
     }
 
-    /// Deletes a folder that was gone through, or gives it back.
-    fn finish(&mut self, level: Level) -> Option<File> {
+    /// Deletes a folder at `place` that was gone through, or gives it back.
+    fn finish(&mut self, level: Level, above: Option<&File>, place: &[u16]) -> Option<File> {
         if !level.stays {
             hooks::reached(Step::FolderEmptied);
             let deletion = level.hindered.map_or_else(
-                || match ask(&level.folder).map_err(entry_failure)?.kind {
+                || {
+                    check_emptied(&level.folder, above, place)?;
                     // Windows refuses if anything is in it, and lets nothing in from then on.
-                    Kind::Directory => mark(&level.folder),
-                    _ => Err(refused("a folder has become a link")),
+                    mark(&level.folder)
                 },
                 Err,
             );
@@ -342,6 +385,21 @@ impl Emptying<'_> {
     fn note(&mut self, why: Failure) {
         self.failure.get_or_insert(why);
     }
+}
+
+/// Whether what was gone through is still a folder that has all its content here: what is only in
+/// the cloud would go with it, and nobody was asked.
+fn check_emptied(folder: &File, above: Option<&File>, place: &[u16]) -> Result<(), Failure> {
+    let told = ask(folder).map_err(entry_failure)?;
+    if told.kind != Kind::Directory {
+        return Err(refused("a folder has become a link"));
+    }
+    // Some of it shows only in the listing.
+    let listed = listed_at(above, place)?.ok_or_else(changed)?;
+    if told.cloud || is_away(listed.attributes) {
+        return Err(refused(CLOUD_ONLY));
+    }
+    Ok(())
 }
 
 fn listed_kind(entry: &walk::Entry) -> Kind {
@@ -375,8 +433,9 @@ fn open(folder: &File, entry: &walk::Entry) -> Result<Option<Opened>, Failure> {
     Err(hindered.unwrap_or_else(changed))
 }
 
-/// Marks what is open for deletion, which closing this handle then carries out. If it fails, all
-/// is as before.
+/// Marks what is open for deletion, which closing this handle then carries out. If it fails,
+/// nothing is marked. Where Windows leaves it in doubt this is no failure: only the listing tells,
+/// after the handle is closed.
 fn mark(file: &File) -> Result<(), Failure> {
     let flags = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
@@ -442,23 +501,32 @@ fn mark_without_flags(file: &File) -> Result<(), Failure> {
             ..Default::default()
         };
         // SAFETY: the information class takes this type.
-        unsafe { set(&marking, FileBasicInfo, &information) }.map_err(failure)
+        unsafe { set(&marking, FileBasicInfo, &information) }
     };
-    set_attributes(attributes & !FILE_ATTRIBUTE_READONLY)?;
+    let put_back =
+        || hooks::allowed(Change::ReadOnlyAgain).and_then(|()| set_attributes(attributes));
+    set_attributes(attributes & !FILE_ATTRIBUTE_READONLY).map_err(failure)?;
     hooks::reached(Step::ReadOnlyLifted);
     let marked = delete(true).map_err(mark_failure);
     // Whatever came of it, and before the file goes: another name of it can be given at any time,
     // and once this one is gone nothing here leads to the others.
-    let again = || {
-        hooks::allowed(Change::ReadOnlyAgain).map_err(failure)?;
-        set_attributes(attributes)
+    let Err(error) = put_back() else {
+        return marked;
     };
-    if let Err(why) = again() {
-        _ = hooks::allowed(Change::Unmark).and_then(|()| delete(false));
-        _ = again();
-        return Err(why);
+    if marked.is_ok() {
+        let unmarked = hooks::allowed(Change::Unmark).and_then(|()| delete(false));
+        if unmarked.is_err() {
+            // The mark may still be carried out.
+            _ = put_back();
+            return Ok(());
+        }
     }
-    marked
+    match put_back() {
+        Ok(()) => Err(marked.err().unwrap_or_else(|| failure(error))),
+        Err(error) => Err(refused(&format!(
+            "a file stays, but is no longer read-only: {error}"
+        ))),
+    }
 }
 
 /// # Safety
