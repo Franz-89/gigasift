@@ -378,6 +378,7 @@ mod tests {
                 },
                 method: Method::FileIndex,
                 unreadable: 0,
+                unreadable_folders: Vec::new(),
             },
             full_scan_reason,
             seconds: Stages {

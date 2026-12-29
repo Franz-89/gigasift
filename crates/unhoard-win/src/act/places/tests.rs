@@ -761,6 +761,7 @@ fn a_cloud_drive_is_synced_as_a_whole() {
     let sim = Sim::new();
     let (tree, result) = sim.with(|pc| pc.volumes[0].cloud = true);
     let protected = result.unwrap();
+    assert!(protected.cloud_drive);
     assert_eq!(
         verdict(&tree, &protected, r"Users\me\Downloads\stuff"),
         Verdict::Warned(Warning::InSynced(tree.root()))
@@ -770,6 +771,8 @@ fn a_cloud_drive_is_synced_as_a_whole() {
 #[test]
 fn system_entries_count_only_at_the_root_of_a_volume() {
     let sim = Sim::new();
+    let (_, result) = sim.with(|_| ());
+    assert!(!result.unwrap().cloud_drive);
     fs::write(sim.at(r"Users\me\hidden.sys"), b"x").unwrap();
     set_system(&sim.at(r"Users\me\hidden.sys"));
     let tree = sim.scan(r"Users\me");

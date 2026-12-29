@@ -1855,7 +1855,9 @@ fn many_broken_files_do_not_each_cost_their_own_wait() {
     let result = scanner.refresh(&mut old.tree, &mut old.meta, &Progress::default());
 
     let taken = started.elapsed();
-    assert!(taken < Duration::from_secs(2), "{taken:?}");
+    // The pauses of the two further rounds are half a second together, and a wait for each file
+    // would be 50 seconds: the limit is far from both, however busy the PC is.
+    assert!(taken < Duration::from_secs(20), "{taken:?}");
     assert_eq!(result.unwrap(), Refresh::Updated { changed: 0 });
     assert_eq!(everything(&old.tree), before);
 }

@@ -9,7 +9,7 @@ compile_error!(
 );
 
 pub mod act;
-mod facts;
+pub mod facts;
 pub mod fingerprints;
 #[cfg(test)]
 #[path = "../tests/support/junction.rs"]

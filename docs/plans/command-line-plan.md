@@ -121,11 +121,11 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 
 **Produce:** `facts::Known::of(tree: &Tree, root: &Path, protected: &Protected, unreadable: &[NodeId]) -> io::Result<Known>`, da cui si ottiene `unhoard_rules::Facts`; `Known::answer(&self, tree: &Tree, question: &Question) -> Option<Answer>`.
 
-- [ ] **Passo 1:** cartelle note con i tipi di `unhoard-rules`, comprese temporanee e Cestino; programmi in esecuzione; volume che è un servizio cloud.
-- [ ] **Passo 2:** la scansione per cartelle dice quali non ha potuto leggere, non solo quante (`ScanOutcome`).
-- [ ] **Passo 3:** "in uso": ogni file si apre chiedendo il diritto di eliminarlo e condividendo tutto, così non si disturba mai un altro programma. Un errore diverso da "in uso" vale come nessuna risposta.
-- [ ] **Passo 4:** "in Git": si legge l'indice del repository senza avviare `git`, che potrebbe eseguire comandi scritti nel repository. Versioni 2, 3 e 4; un formato non riconosciuto vale come nessuna risposta. I file dell'indice sono dati non fidati: limiti e test su indici rovinati.
-- [ ] **Passo 5:** risparmio di uno zip con `estimate_without`; una cartella che non si può archiviare è `ZipRefused`.
+- [x] **Passo 1:** cartelle note con i tipi di `unhoard-rules`, comprese temporanee e Cestino; programmi in esecuzione; volume che è un servizio cloud.
+- [x] **Passo 2:** la scansione per cartelle dice quali non ha potuto leggere, non solo quante (`ScanOutcome`).
+- [x] **Passo 3:** "in uso": ogni file si apre chiedendo il diritto di eliminarlo e condividendo tutto, così non si disturba mai un altro programma. Un errore diverso da "in uso" vale come nessuna risposta.
+- [x] **Passo 4:** "in Git": si legge l'indice del repository senza avviare `git`, che potrebbe eseguire comandi scritti nel repository. Versioni 2, 3 e 4; un formato non riconosciuto vale come nessuna risposta. I file dell'indice sono dati non fidati: limiti e test su indici rovinati.
+- [x] **Passo 5:** risparmio di uno zip con `estimate_without`; una cartella che non si può archiviare è `ZipRefused`.
 
 ### Task 4.2: `unhoard suggest`
 
