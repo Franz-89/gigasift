@@ -98,7 +98,6 @@ jobs:
           TESTS: ${{ matrix.tests }}
           SIZE: ${{ matrix.size }}
         run: |
-          1..$env:NUMBER_OF_PROCESSORS | ForEach-Object { Start-Process pwsh -ArgumentList '-NoProfile', '-Command', '"while (`$true) {}"' }
           ./.github/scripts/virtual-disk.ps1 -Binary bin `
             -FileSystem ($env:FILE_SYSTEM -split ',')[0] `
             -Cluster ($env:FILE_SYSTEM -eq 'exFAT' ? 32768 : 4096) `
