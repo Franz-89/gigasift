@@ -83,6 +83,7 @@ fn json_lists_every_entry_the_newest_first() {
                     "action": "zip",
                     "outcome": "unfinished",
                     "reason": null,
+                    "left": null,
                     "detail": "not finished: interrupted, or still going on",
                     "started": 1_798_553_300,
                     "ended": null,
@@ -93,6 +94,7 @@ fn json_lists_every_entry_the_newest_first() {
                     "action": "delete_from_bin",
                     "outcome": "deleted",
                     "reason": null,
+                    "left": null,
                     "detail": "deleted for good",
                     "started": 1_798_553_200,
                     "ended": 1_798_553_201,
@@ -103,6 +105,7 @@ fn json_lists_every_entry_the_newest_first() {
                     "action": "recycle",
                     "outcome": "in_bin",
                     "reason": null,
+                    "left": null,
                     "detail": "moved to the Recycle Bin, its space is not free yet",
                     "started": 1_798_553_105,
                     "ended": 1_798_553_106,
@@ -319,4 +322,66 @@ fn an_entry_of_a_deletion_from_the_bin_speaks_of_the_bin() {
             "skipped: it is not in the Recycle Bin any more"
         ]
     );
+}
+
+#[test]
+fn a_partly_deleted_entry_counts_what_is_left() {
+    let local = written(&[
+        sealed(&["1", "I", "1", "1798553105", "delete", "1", "C:\\/x"]),
+        sealed(&["1", "E", "1", "1798553106", "partial:3", ""]),
+    ]);
+
+    let report = entries(&log(local.path(), &["--json"]));
+
+    assert_eq!(report["entries"][0]["left"], 3);
+}
+
+#[test]
+fn a_message_of_the_system_reaches_the_terminal_without_control_characters() {
+    let local = written(&[
+        sealed(&["1", "I", "1", "1798553105", "recycle", "1", "C:\\/x"]),
+        sealed(&[
+            "1",
+            "E",
+            "1",
+            "1798553106",
+            "failed:other",
+            "a%1B[2J%0D%0Ab",
+        ]),
+        "damaged\n".to_string(),
+    ]);
+
+    let output = log(local.path(), &[]);
+
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.ends_with("a?[2J??b\n"), "{text:?}");
+    assert_eq!(text.lines().count(), 2, "{text:?}");
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "unhoard: warning: 1 line of the log is damaged and left out\n"
+    );
+}
+
+/// A log that was altered can hold any number.
+#[test]
+fn a_time_with_no_date_keeps_the_columns_and_absurd_sizes_are_written() {
+    let largest = u64::MAX.to_string();
+    let local = written(&[
+        sealed(&["1", "I", "1", "999999999999", "recycle", &largest, "C:\\/x"]),
+        sealed(&["1", "I", "2", "1798553105", "recycle", &largest, "C:\\/x"]),
+    ]);
+
+    let text = String::from_utf8(log(local.path(), &[]).stdout).unwrap();
+    let report = entries(&log(local.path(), &["--json"]));
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[2], "-                   16.0 EiB  C:\\x", "{text}");
+    assert_eq!(
+        lines[0].find("16.0 EiB"),
+        lines[2].find("16.0 EiB"),
+        "{text}"
+    );
+    assert_eq!(report["entries"][1]["started"], 999_999_999_999_i64);
+    assert_eq!(report["entries"][1]["size"], u64::MAX);
 }

@@ -61,6 +61,14 @@ fn reason(ending: Option<&Ending>) -> Option<&'static str> {
     }
 }
 
+/// How many items are still there at least, of one that was only partly deleted.
+fn left(ending: Option<&Ending>) -> Option<u64> {
+    match ending? {
+        Ending::Partial { left } => Some(*left),
+        _ => None,
+    }
+}
+
 fn write_json(history: &History, top: usize, out: &mut impl Write) -> io::Result<()> {
     let entries = newest(history, top)
         .map(|entry| {
@@ -69,6 +77,7 @@ fn write_json(history: &History, top: usize, out: &mut impl Write) -> io::Result
                 "action": words::action_name(entry.action),
                 "outcome": words::ending_name(ending),
                 "reason": reason(ending),
+                "left": left(ending),
                 "detail": words::ending(ending, Context::of(entry.action), size),
                 "started": entry.started,
                 "ended": entry.ended,
@@ -95,7 +104,7 @@ fn write_text(history: &History, top: usize, out: &mut impl Write) -> io::Result
     for entry in newest(history, top) {
         writeln!(
             out,
-            "{}  {:>10}  {}",
+            "{:<16}  {:>10}  {}",
             date(entry.started),
             size(entry.size),
             printable(&path_of(entry))
