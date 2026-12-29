@@ -12,7 +12,7 @@ use unhoard_win::locate;
 
 use super::args::{RemoveArgs, Verb};
 use super::{Exit, Failure};
-use crate::show::{joined, printable, size};
+use crate::show::{joined, printable, size, spelled};
 use crate::terminal::{self, Talk, terminal, watch};
 use crate::words;
 use engine::{Engine, Windows};
@@ -128,7 +128,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
         .iter()
         .find(|(_, error)| words::locate_refusal(error) == Some(locate::Refusal::Wildcard));
     if let Some((typed, error)) = wildcard {
-        desk.say(&format!("unhoard: {}: {error}", typed.display()));
+        desk.say(&format!("unhoard: {}: {error}", spelled(typed)));
         return Ok(Exit::Usage);
     }
     let mut report = Report::new(args.dry_run, args.permanently);
@@ -148,7 +148,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
             }
             Err((trouble, items)) => {
                 for item in items {
-                    let path = item.to_string_lossy().into_owned();
+                    let path = spelled(&item);
                     report.refuse(path, trouble.name(), trouble.text());
                 }
             }
@@ -310,7 +310,7 @@ fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
             Ok(request) => requests.push(*request),
             Err(path) => {
                 let why = Refusal::NotInTree;
-                let path = path.to_string_lossy().into_owned();
+                let path = spelled(path);
                 report.refuse(path, words::refusal_name(why), words::refusal(why));
             }
         }
@@ -367,7 +367,7 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         if args.dry_run {
             return Some(match desk.json {
                 // The object has all of it.
-                true => finish(report, desk, dry_exit(report)),
+                true => finish(report, desk, dry_exit(args, report)),
                 false => Err(error.into()),
             });
         }
@@ -387,9 +387,7 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         }
     }
 
-    let warned = report.items.iter().any(|item| !item.warnings.is_empty())
-        || !report.short_of_space.is_empty();
-    let objects = args.yes && (report.leaves_out() || warned);
+    let objects = args.yes && (report.leaves_out() || report.is_warned());
     if objects {
         desk.say(match args.dry_run {
             true => words::YES_WOULD_STOP,
@@ -402,11 +400,9 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         _ = desk.print_aside(&text::objections(report));
     }
     let exit = if args.dry_run {
-        dry_exit(report)
-    } else if nothing || (args.yes && report.leaves_out()) {
-        Exit::Failed
-    } else if objects {
-        Exit::NotConfirmed
+        dry_exit(args, report)
+    } else if let Some(exit) = stopped_by_the_list(args, report) {
+        exit
     } else if args.yes
         || (asks
             && desk
@@ -435,11 +431,24 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
     Some(finish(report, desk, exit))
 }
 
-fn dry_exit(report: &Report) -> Exit {
-    match report.leaves_out() {
+/// How the command ends if the list alone decides it: nothing on it, or something that `--yes`
+/// does not go on with.
+fn stopped_by_the_list(args: &RemoveArgs, report: &Report) -> Option<Exit> {
+    if report.items.is_empty() || (args.yes && report.leaves_out()) {
+        Some(Exit::Failed)
+    } else if args.yes && report.is_warned() {
+        Some(Exit::NotConfirmed)
+    } else {
+        None
+    }
+}
+
+/// As the run would end if all of it went well.
+fn dry_exit(args: &RemoveArgs, report: &Report) -> Exit {
+    stopped_by_the_list(args, report).unwrap_or(match report.leaves_out() {
         true => Exit::Partly,
         false => Exit::Done,
-    }
+    })
 }
 
 /// Asks whether to delete for good what is now in the Bin, and does it.

@@ -22,7 +22,7 @@ Usage:
                              tell what could be removed and why, removes nothing
   unhoard log [--top N] [--json]
                              list what was done, the newest first
-  unhoard --help             show this help
+  unhoard --help             show this help, also with --help or -h anywhere
   unhoard --version          show the version
 
 Options of scan:
@@ -41,6 +41,8 @@ Options of delete, which first lists what it would move and asks:
 
 Options of zip are those of delete. Each folder becomes a zip beside it, which
 is checked before the folder goes to the Recycle Bin.
+With --permanently, a folder that the Recycle Bin does not take is not asked
+about: it stays. With --yes, nothing is done if a drive lacks room for the zips.
 
 Options of duplicates:
   --json         print the result as JSON
@@ -141,7 +143,14 @@ pub struct RemoveArgs {
     pub permanently: bool,
 }
 
-pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let args: Vec<OsString> = args.collect();
+    // Wherever it is asked for, whatever else the line says. After `--` it is a name.
+    let mut options = args.iter().take_while(|&arg| arg != "--");
+    if options.any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Command::Help);
+    }
+    let mut args = args.into_iter();
     let Some(first) = args.next() else {
         return Err("no command".to_string());
     };
@@ -161,7 +170,6 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
                 _ => Err("bench-read takes one drive".to_string()),
             }
         }
-        Some("-h" | "--help") => nothing_after(rest, Command::Help),
         Some("-V" | "--version") => nothing_after(rest, Command::Version),
         _ => Err(format!("unknown command '{}'", first.display())),
     }
@@ -171,7 +179,6 @@ fn volumes(mut args: Parser) -> Result<Command, String> {
     let mut json = false;
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
-            Arg::Short('h') | Arg::Long("help") => return nothing_after(args, Command::Help),
             Arg::Long("json") => json = true,
             other => return Err(unexpected(other)),
         }
@@ -181,18 +188,13 @@ fn volumes(mut args: Parser) -> Result<Command, String> {
 
 fn suggestions(mut args: Parser) -> Result<Command, String> {
     let (mut target, mut json, mut top) = (None, false, DEFAULT_PATHS);
-    let mut first = true;
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
-            Arg::Short('h') | Arg::Long("help") if first => {
-                return nothing_after(args, Command::Help);
-            }
             Arg::Long("json") => json = true,
             Arg::Long("top") => top = number(&mut args)?,
             Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
             other => return Err(unexpected(other)),
         }
-        first = false;
     }
     let target = target.ok_or("nothing to look at")?;
     Ok(Command::Suggest(SuggestArgs { target, json, top }))
@@ -202,7 +204,6 @@ fn log(mut args: Parser) -> Result<Command, String> {
     let (mut json, mut top) = (false, DEFAULT_LOG_TOP);
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
-            Arg::Short('h') | Arg::Long("help") => return nothing_after(args, Command::Help),
             Arg::Long("json") => json = true,
             Arg::Long("top") => top = number(&mut args)?,
             other => return Err(unexpected(other)),
@@ -223,13 +224,8 @@ fn scan(mut args: Parser) -> Result<Command, String> {
     let mut target = None;
     let (mut json, mut full, mut no_save, mut top) = (false, false, false, DEFAULT_TOP);
     let mut bench_store = None;
-    let mut first = true;
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
-            // Help on a command; nothing may follow it.
-            Arg::Short('h') | Arg::Long("help") if first => {
-                return nothing_after(args, Command::Help);
-            }
             Arg::Long("json") => json = true,
             Arg::Long("full") => full = true,
             Arg::Long("no-save") => no_save = true,
@@ -241,7 +237,6 @@ fn scan(mut args: Parser) -> Result<Command, String> {
             Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
             other => return Err(unexpected(other)),
         }
-        first = false;
     }
     let target = target.ok_or("nothing to scan")?;
     Ok(Command::Scan(ScanArgs {
@@ -257,12 +252,8 @@ fn scan(mut args: Parser) -> Result<Command, String> {
 fn removal(mut args: Parser, verb: Verb) -> Result<Command, String> {
     let mut paths = Vec::new();
     let (mut json, mut dry_run, mut yes, mut permanently) = (false, false, false, false);
-    let mut first = true;
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
-            Arg::Short('h') | Arg::Long("help") if first => {
-                return nothing_after(args, Command::Help);
-            }
             Arg::Long("json") => json = true,
             Arg::Long("dry-run") => dry_run = true,
             Arg::Long("yes") => yes = true,
@@ -270,7 +261,6 @@ fn removal(mut args: Parser, verb: Verb) -> Result<Command, String> {
             Arg::Value(path) => paths.push(PathBuf::from(path)),
             other => return Err(unexpected(other)),
         }
-        first = false;
     }
     if paths.is_empty() {
         return Err(format!("nothing to {}", verb.name()));
@@ -296,12 +286,8 @@ fn duplicates(mut args: Parser) -> Result<Command, String> {
     let (mut target, mut json, mut min_size) = (None, false, None);
     let mut top = DEFAULT_GROUPS;
     let (mut delete, mut dry_run, mut yes, mut permanently) = (false, false, false, false);
-    let mut first = true;
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
-            Arg::Short('h') | Arg::Long("help") if first => {
-                return nothing_after(args, Command::Help);
-            }
             Arg::Long("json") => json = true,
             Arg::Long("min-size") => {
                 let bytes = args.value().ok().and_then(|value| size(value.to_str()?));
@@ -315,7 +301,6 @@ fn duplicates(mut args: Parser) -> Result<Command, String> {
             Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
             other => return Err(unexpected(other)),
         }
-        first = false;
     }
     let target = target.ok_or("nothing to search")?;
     if yes {

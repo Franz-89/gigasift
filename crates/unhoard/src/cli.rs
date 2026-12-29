@@ -42,6 +42,8 @@ enum Failure {
     /// Only where the save is part of what was asked.
     Save(String),
     Scan(PathBuf, ScanError),
+    /// What was to be scanned is a file.
+    File(PathBuf),
     /// The log of operations cannot be read.
     Log(String),
     /// What the command was asked cannot be done here.
@@ -98,6 +100,12 @@ fn explain(failure: Failure) -> (Option<String>, Exit) {
             (format!("cannot read the log: {complaint}"), Exit::Failed)
         }
         Failure::Usage(complaint) => (complaint.to_string(), Exit::Usage),
+        Failure::File(target) => {
+            let target = path(&target);
+            let complaint =
+                format!("cannot scan {target}: it is a file, scan the folder that holds it");
+            (complaint, Exit::Failed)
+        }
         Failure::Scan(target, error) => {
             let exit = match error {
                 ScanError::Cancelled => Exit::NotConfirmed,

@@ -18,7 +18,7 @@ use super::scanned::Trouble;
 use super::zip::{Expected, zip_of};
 use crate::cli::Exit;
 use crate::cli::args::Verb;
-use crate::show::{envelope, joined, size};
+use crate::show::{envelope, joined, size, spelled};
 use crate::words::{self, Context};
 
 type Names = Vec<Vec<u8>>;
@@ -259,7 +259,7 @@ impl Report {
     }
 
     pub fn not_located(&mut self, typed: &Path, error: &io::Error) {
-        let path = typed.to_string_lossy().into_owned();
+        let path = spelled(typed);
         if words::locate_refusal(error) == Some(Refusal::Nothing) {
             self.missing.push(path);
         } else {
@@ -692,6 +692,11 @@ impl Report {
         all.filter(|&at| self.items[at].left_out).collect()
     }
 
+    /// Whether something on the list has a warning, or the zips may not fit.
+    pub fn is_warned(&self) -> bool {
+        self.items.iter().any(|item| !item.warnings.is_empty()) || !self.short_of_space.is_empty()
+    }
+
     /// Whether something that was named is not among the items.
     pub fn leaves_out(&self) -> bool {
         !self.refused.is_empty() || !self.missing.is_empty()
@@ -701,11 +706,11 @@ impl Report {
     ///
     /// | Code | When |
     /// |---|---|
-    /// | 0 | All done, also if Ctrl+C came during the last item, or if a later question was declined and the rest went well. A dry run with nothing missing or refused. |
-    /// | 1 | Nothing done: every item failed, was refused, set aside or is missing; `--yes` with something missing or refused; the list could not be shown. |
+    /// | 0 | All done, also if Ctrl+C came during the last item, or if a later question was declined and the rest went well. A dry run of such a run. |
+    /// | 1 | Nothing done: every item failed, was refused, set aside or is missing; `--yes` with something missing or refused; the list could not be shown; a dry run with nothing on its list. |
     /// | 2 | A wrong command: no path, a wildcard, an unknown option, `--yes` with `--permanently`, `--permanently` without a terminal. |
-    /// | 3 | Some done and some not, or never asked about; or the log lacks some of it. A dry run with something missing or refused. |
-    /// | 4 | Not confirmed: another answer than `yes`, no terminal, `--yes` with a warning, all of it left where it is at the last question. Ctrl+C with anything left undone. |
+    /// | 3 | Some done and some not, or never asked about; or the log lacks some of it. A dry run with something on its list and something missing or refused. |
+    /// | 4 | Not confirmed: another answer than `yes`, no terminal, `--yes` with a warning (a dry run too), all of it left where it is at the last question. Ctrl+C with anything left undone. |
     pub fn exit(&self) -> Exit {
         let undone = |entry: &Entry| entry.fate.as_ref().is_some_and(|fate| fate.undone);
         let touched = self.items.iter().any(|entry| entry.touched);

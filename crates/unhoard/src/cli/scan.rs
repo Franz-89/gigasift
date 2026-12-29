@@ -99,6 +99,9 @@ pub(super) fn target_of(path: &Path) -> Result<(Target, Option<Volume>), Failure
     // Without the facts about the volume the folder can still be scanned.
     let volume = volume_of(path).ok();
     let root = absolute(path).map_err(|error| Failure::Scan(path.to_path_buf(), error.into()))?;
+    if root.is_file() {
+        return Err(Failure::File(path.to_path_buf()));
+    }
     let whole = volume.filter(|volume| same_folder(&root, &volume.root));
     let target = match &whole {
         Some(volume) => Target::Volume(volume.clone()),
@@ -267,10 +270,7 @@ fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
     if report.args.bench_store.is_some() {
         stages["save"] = json!(report.opened.seconds.save);
     }
-    let method = match report.opened.outcome.method {
-        Method::FileIndex => "file_index",
-        Method::Walk => "walk",
-    };
+    let method = words::method_name(report.opened.outcome.method);
     // Signed: a tree that counts more than the volume uses must show.
     let unattributed = report.volume_used.map(|used| {
         let rest = unattributed(used, totals.allocated);
