@@ -41,21 +41,22 @@ pub struct Report {
     /// Sum over the groups.
     pub recoverable: u64,
     pub unread: Vec<Unread>,
-    /// Replaces the fingerprints given to the search.
+    /// Replaces the fingerprints given to the search. Empty where no file id lasts.
     pub fingerprints: Vec<Fingerprint>,
 }
 
 /// The search stopped on request.
 #[derive(Debug)]
 pub struct Cancelled {
-    /// Give these to the next search to resume.
+    /// Give these to the next search to resume. Empty where no file id lasts.
     pub fingerprints: Vec<Fingerprint>,
 }
 
 /// Searches the tree for files with the same content, reading them through
 /// `source`. `known` spares reading the files that did not change: its entries
 /// are matched by file id, which is unique only within a volume, so the caller
-/// keeps one list per volume.
+/// keeps one list per volume. Those whose id does not last, as
+/// [`Source::lasting_id`] tells, are neither used nor given back.
 ///
 /// `progress` must be new. Its total bytes are an upper bound of what will be
 /// read, and grow when a further pass over some files turns out to be needed.
