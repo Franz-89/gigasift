@@ -711,7 +711,7 @@ fn a_tag_that_comes_before_the_file_is_opened_to_be_read_is_seen() {
 /// Through the share that Windows makes of a drive for its administrators.
 #[test]
 fn nothing_on_a_network_volume_is_to_be_zipped() {
-    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+    if std::env::var_os("RUNNER_ENVIRONMENT").is_none_or(|is| is != "github-hosted") {
         eprintln!("skipped: asks a share of this PC, only on GitHub's machines");
         return;
     }

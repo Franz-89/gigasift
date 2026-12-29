@@ -1145,7 +1145,7 @@ fn a_volume_is_walked_however_it_is_reached_but_not_once_gone() {
     let _share = Alias::new(
         "net",
         &["share", &format!("{name}={}", folder.display())],
-        ["share", name, "/delete"],
+        ["share", name, "/delete", "/y"],
     );
     let share = format!(r"\\localhost\{name}");
     walk_volume_at(&format!("{share}\\"), &from_folder).unwrap();
@@ -1153,7 +1153,7 @@ fn a_volume_is_walked_however_it_is_reached_but_not_once_gone() {
     let _mapped = Alias::new(
         "net",
         &["use", &mapped, &share, "/persistent:no"],
-        ["use", &mapped, "/delete"],
+        ["use", &mapped, "/delete", "/y"],
     );
     walk_volume_at(&format!("{mapped}\\"), &from_folder).unwrap();
 
@@ -2345,7 +2345,7 @@ fn a_chosen_share_is_opened_like_a_folder() {
     let _share = Alias::new(
         "net",
         &["share", &format!("{name}={}", folder.display())],
-        ["share", name, "/delete"],
+        ["share", name, "/delete", "/y"],
     );
     let root = PathBuf::from(format!(r"\\localhost\{name}"));
     let scan = walk(&root, &volume);
