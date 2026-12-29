@@ -31,6 +31,7 @@ use crate::setup::Closed;
 use crate::walk::WalkScanner;
 
 mod archives;
+mod binned;
 mod duplicates;
 mod forgood;
 mod freeing;
@@ -115,6 +116,10 @@ impl OnDisk for Stand<'_> {
 
     fn made_for(&self, tree: &Tree) -> bool {
         self.win.made_for(tree)
+    }
+
+    fn is_binned(&self) -> bool {
+        self.win.is_binned()
     }
 }
 

@@ -1208,7 +1208,7 @@ fn only_the_groups_that_are_touched_are_noted_and_each_folder_is_asked_for_once(
         asked.set(asked.get() + 1);
         disk.tree.parent(node)
     };
-    let mut entries = Entries::new(&disk.tree, |_| true);
+    let mut entries = Entries::new(&disk.tree, |_| true, false);
     let noted = Noted::of(plan.items(), &groups, parent_of, &mut entries);
 
     assert_eq!(noted.len(), (1, 2));

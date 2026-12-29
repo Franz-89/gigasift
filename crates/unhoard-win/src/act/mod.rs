@@ -60,6 +60,8 @@ pub struct WinPlatform {
     checked: Option<u64>,
     /// Whether the volume gives its files ids that stay theirs.
     lasting: bool,
+    /// Whether what was scanned lies in a Bin, wherever its path leads.
+    binned: bool,
     method: Method,
     /// What was read in the Bin of this volume.
     cards: Mutex<Cards>,
@@ -114,6 +116,7 @@ impl WinPlatform {
             mark,
             checked: facts.checked,
             lasting: facts.lasting_ids(),
+            binned: bin::is_below_a_bin(&item::place_of(&folder)?),
             method,
             cards: Mutex::default(),
             shell: Shell::default(),

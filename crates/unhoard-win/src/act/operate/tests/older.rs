@@ -217,7 +217,7 @@ fn a_noted_item_that_was_no_longer_as_seen_is_refused_as_changed() {
     rewritten(&mut disk);
     let plan = disk.plan(&["q/dir/x"], &[]);
     let parent_of = |node| disk.tree.parent(node);
-    let mut entries = Entries::new(&disk.tree, |_| true);
+    let mut entries = Entries::new(&disk.tree, |_| true, false);
 
     let noted = Noted::of(plan.items(), &groups, parent_of, &mut entries);
     let again = noted.find(plan.items(), &mut entries);
@@ -351,10 +351,11 @@ fn only_the_groups_that_are_taken_from_are_summed_up() {
     let asked = Cell::new(0);
     let count = |chosen: &str| {
         asked.set(0);
-        let mut entries = Entries::new(&disk.tree, |_| {
+        let lasting = |_| {
             asked.set(asked.get() + 1);
             true
-        });
+        };
+        let mut entries = Entries::new(&disk.tree, lasting, false);
         let plan = disk.plan(&[chosen], &[]);
         let parent_of = |node| disk.tree.parent(node);
         let lost = lost_groups(&disk.tree, plan.items(), &groups, parent_of, &mut entries);
@@ -646,7 +647,7 @@ fn a_folder_to_be_zipped_in_a_changed_folder_needs_nothing() {
             false => disk.plan(&["p/one/sub"], &[]),
         };
         let parent_of = |node| disk.tree.parent(node);
-        let mut entries = Entries::new(&disk.tree, |_| true);
+        let mut entries = Entries::new(&disk.tree, |_| true, false);
         let noted = Noted::of(plan.items(), &groups, parent_of, &mut entries);
         let again = noted.find(plan.items(), &mut entries);
         assert_eq!(again.taken[0].needs.is_empty(), zip);
@@ -689,7 +690,7 @@ fn the_files_of_a_copy_are_sorted_by_size_once_for_all_items() {
     let chosen: Vec<&str> = chosen.iter().map(String::as_str).collect();
     let plan = disk.plan(&chosen, &[]);
     let parent_of = |node| disk.tree.parent(node);
-    let mut entries = Entries::new(&disk.tree, |_| true);
+    let mut entries = Entries::new(&disk.tree, |_| true, false);
 
     let noted = Noted::of(plan.items(), &groups, parent_of, &mut entries);
     let again = noted.find(plan.items(), &mut entries);
@@ -892,13 +893,14 @@ fn what_a_folder_holds_is_counted_until_it_is_stopped() {
     let folder = disk.node("p");
     let (progress, asked) = (Progress::default(), Cell::new(0));
     // First about `p`, and then about each file in `one`.
-    let mut entries = Entries::new(&disk.tree, |_| {
+    let lasting = |_| {
         asked.set(asked.get() + 1);
         if asked.get() == 4 {
             progress.cancel();
         }
         true
-    });
+    };
+    let mut entries = Entries::new(&disk.tree, lasting, false);
     entries.stop_with(Some(&progress));
     assert_eq!(entries.below(folder), None);
     assert_eq!(asked.get(), 4);

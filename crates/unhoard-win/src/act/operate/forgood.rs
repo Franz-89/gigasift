@@ -133,7 +133,7 @@ impl<R> Operated<R> {
             return Err(NotBegun::OtherScan.into());
         }
         let lasting = |file_id| platform.lasting_id(file_id);
-        let mut entries = Entries::new(plan.tree(), lasting);
+        let mut entries = Entries::new(plan.tree(), lasting, platform.is_binned());
         entries.stop_with(Some(progress));
         let again = self.noted.find(plan.items(), &mut entries);
         // It may lack the loss of a copy, which nobody would be told of.
@@ -185,9 +185,10 @@ pub struct LostCopies {
 ///
 /// The protected places are read anew at the start and once more after the preparation, but not for
 /// each item: a folder that becomes synced while this runs is not noticed, and what is deleted in
-/// it goes in the cloud too. The log is that of [`operate`]. Nothing at all is done in the cases in which [`operate`] does nothing, a warning that the review did not show
-/// among them, nor if `platform` is another one; [`NotBegun::of`] tells which it is. What
-/// happened is in the returned [`Outcome`], of which nothing is in the Bin: the reason of
+/// it goes in the cloud too. The log is that of [`operate`]. Nothing at all is done in the cases in
+/// which [`operate`] does nothing, a warning that the review did not show among them, nor if
+/// `platform` is another one; [`NotBegun::of`] tells which it is. What happened is in the returned
+/// [`Outcome`], of which nothing is in the Bin: the reason of
 /// [`Skip::Refused`](unhoard_actions::Skip::Refused) is a [`Withheld`], and the tree is brought up
 /// to date as after [`operate`].
 ///
@@ -436,7 +437,7 @@ where
     let untold = taken.into_iter().filter(|group| !group.lost);
     let lasting = |file_id| parts.platform.lasting_id(file_id);
     let hasher = RandomState::new();
-    let mut entries = Entries::new(tree, lasting);
+    let mut entries = Entries::new(tree, lasting, parts.platform.is_binned());
     entries.stop_with(Some(progress));
     let mut copies = Copies::new(tree, &items, &groups, &mut entries);
     let mut stays = Stays::new(tree, &items, untold, &mut entries, &hasher);

@@ -14,6 +14,7 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Sums};
 
 use super::{Names, Over, owned};
+use crate::act::bin::is_a_bin;
 use crate::act::hooks::{Step as Reached, reached};
 
 /// A tree that is asked for the way up from a node here alone, so that the tests can count it.
@@ -103,10 +104,15 @@ pub(super) struct Entries<'a, L> {
     folders: HashMap<NodeId, Option<u64>>,
     /// Of those, the ones that hold something only in the cloud.
     away: HashSet<NodeId>,
+    /// Whether all of the tree lies in a Bin.
+    all_binned: bool,
+    /// The folders asked about so far, each with whether it lies in a Bin.
+    binned: HashMap<NodeId, bool>,
 }
 
 impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
-    pub(super) fn new(tree: &'a Tree, lasting: L) -> Self {
+    /// `all_binned` is whether what was scanned lies in a Bin itself.
+    pub(super) fn new(tree: &'a Tree, lasting: L, all_binned: bool) -> Self {
         Self {
             tree: Counted(tree),
             lasting,
@@ -114,6 +120,8 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
             sums: Sums::new(tree, lasting),
             folders: HashMap::new(),
             away: HashSet::new(),
+            all_binned,
+            binned: HashMap::new(),
         }
     }
 
@@ -137,10 +145,38 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
         group.is_as_seen(place, &mut self.sums)
     }
 
+    /// Whether `node` is or lies in a Bin, and so is no copy that stays, for all who ask: the Bin
+    /// can be emptied any time, by Windows too. Any folder with the name of one is taken for it, as
+    /// nobody tells where in a share a volume starts.
+    pub(super) fn is_in_a_bin(&mut self, node: NodeId) -> bool {
+        if self.all_binned {
+            return true;
+        }
+        let tree = self.tree;
+        let mut way = Vec::new();
+        let mut at = Some(node);
+        let found = loop {
+            let Some(node) = at else { break false };
+            if let Some(&known) = self.binned.get(&node) {
+                break known;
+            }
+            if tree.flags(node).contains(Flags::DIRECTORY) {
+                way.push(node);
+                if is_a_bin(tree.name(node)) {
+                    break true;
+                }
+            }
+            at = tree.parent(node);
+        };
+        self.binned
+            .extend(way.into_iter().map(|node| (node, found)));
+        found
+    }
+
     /// The other names of the file at `node` that keep its content if this one goes, and that the
     /// look at the disk can find. Where ids do not last there are none: there a name says nothing
     /// about which file it is.
-    pub(super) fn other_names(&self, node: NodeId) -> Vec<NodeId> {
+    pub(super) fn other_names(&mut self, node: NodeId) -> Vec<NodeId> {
         let tree = self.tree;
         let flags = tree.flags(node);
         let file_id = tree.file_id(node);
@@ -152,7 +188,11 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
         if names.is_empty() || !(self.lasting)(file_id) {
             return Vec::new();
         }
-        names.retain(|&name| !tree.is_unplaced(name) && !tree.flags(name).contains(Flags::CLOUD));
+        names.retain(|&name| {
+            !tree.is_unplaced(name)
+                && !tree.flags(name).contains(Flags::CLOUD)
+                && !self.is_in_a_bin(name)
+        });
         names
     }
 
@@ -330,7 +370,7 @@ impl Noted {
             let members = group.members.iter().copied().enumerate();
             let there = members.filter(|&(_, node)| tree.contains(node));
             let mut touched = |node| {
-                let others = || entries.other_names(node);
+                let mut others = || entries.other_names(node);
                 over.touches(node) || others().into_iter().any(|name| over.touches(name))
             };
             let mut asked = there.clone().take_while(|_| go_on());
@@ -475,10 +515,12 @@ impl Noted {
                         }
                     }
                     (Some((node, sum)), nearest) => {
-                        any_there = true;
+                        // Still what an item can be, but no copy that stays.
+                        let binned = entries.is_in_a_bin(node);
+                        any_there |= !binned;
                         let first = noted.keep == Some(index);
                         let kept = match nearest {
-                            _ if !whole => None,
+                            _ if !whole || binned => None,
                             None => Some(&mut stays),
                             Some(item) => zipped(item).then_some(&mut stays_zipped),
                         };
@@ -489,12 +531,14 @@ impl Noted {
                             members.insert(if first { 0 } else { members.len() }, node);
                             seen.insert(if first { 0 } else { seen.len() }, sum);
                             // Names that the file was given since.
-                            stays.extend(entries.other_names(node).into_iter().filter(|&name| {
+                            let mut new = entries.other_names(node);
+                            new.retain(|&name| {
                                 let path = owned(&tree.path(name));
                                 let over = taken.over(&path);
                                 let known = path == member.path || member.others.contains(&path);
                                 !known && over.nearest.is_none()
-                            }));
+                            });
+                            stays.extend(new);
                         }
                     }
                 }
