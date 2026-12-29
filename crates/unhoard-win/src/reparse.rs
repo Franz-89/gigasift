@@ -38,3 +38,21 @@ pub(crate) fn is_away(attributes: u32, tag: u32) -> bool {
         && is_cloud(tag);
     attributes & away != 0 || holes
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_away_by_its_attributes_is_what_the_archive_takes_for_it() {
+        // The same as `unhoard-archive` is tested with: the two go by the same bits.
+        // Archive, and synced but kept on the disk.
+        for here in [0x20, 0x8_0020] {
+            assert!(!is_away(here, 0), "{here:x}");
+        }
+        // Offline, and what asks for a recall.
+        for away in [0x1000, 0x4_0020, 0x40_0020, 0x50_0420] {
+            assert!(is_away(away, 0), "{away:x}");
+        }
+    }
+}

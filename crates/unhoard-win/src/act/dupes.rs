@@ -174,7 +174,9 @@ impl<'t> DupeSource<'t> {
             .map_err(io_error)?;
         let state = self.platform.state(&held).map_err(io_error)?;
         if state.cloud {
-            return Err(refused("it is only in the cloud"));
+            return Err(refused(
+                "it is not all on this disk: in the cloud, or marked as offline",
+            ));
         }
         let folder = self.tree.flags(node).contains(Flags::DIRECTORY);
         let kind = if folder { Kind::Directory } else { Kind::File };

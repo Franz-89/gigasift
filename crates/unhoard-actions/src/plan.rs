@@ -24,6 +24,10 @@ pub enum Choice {
     /// Move to the Bin.
     Recycle,
     /// Zip, then move the originals to the Bin.
+    ///
+    /// The archive has the names, the contents and the dates of the last change. It does not
+    /// have who owns a file, who may open it, and whether it is read-only or hidden: say so
+    /// before the user chooses this.
     Zip {
         /// Expected size of the archive of the folder, without what is nested
         /// in it for the Bin.

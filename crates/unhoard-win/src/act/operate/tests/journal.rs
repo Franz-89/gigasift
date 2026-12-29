@@ -3,8 +3,13 @@
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+};
+
 use super::super::kept::open_journal;
 use super::*;
+use crate::act::hooks;
 use crate::act::{Step, at, forget};
 use crate::junction::turn_into_junction;
 use crate::store::hold_private;
@@ -308,6 +313,30 @@ fn nothing_is_freed_with_a_log_that_is_not_a_file_of_its_own() {
         assert!(told.contains("of its own"), "{suffix}: {told}");
         assert_eq!(fs::read_to_string(own).unwrap(), "a file of the user\n");
     }
+}
+
+#[test]
+fn a_log_that_is_only_in_the_cloud_is_not_fetched_to_write_to_it() {
+    let Moved { disk, done, .. } = zipped();
+    for name in ["operations.log", "operations.log.lock"] {
+        for away in [
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        ] {
+            let _listed = hooks::list_as(name, away);
+            let error = open_journal(&disk.data(), |_| Ok(()))
+                .map(drop)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("not all on this disk"),
+                "{error}"
+            );
+        }
+    }
+    let _listed = hooks::list_as("operations.log", FILE_ATTRIBUTE_RECALL_ON_OPEN);
+    let freed = disk.free(done);
+    assert!(matches!(freed.stopped, Some(Stop::Ledger { .. })));
+    assert_eq!(freed.left.outcome().bin.items().len(), 1);
 }
 
 #[test]

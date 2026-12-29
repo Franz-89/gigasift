@@ -113,8 +113,7 @@ impl WinPlatform {
             root_name,
             mark,
             checked: facts.checked,
-            // Where files cannot have several names, as on FAT, an id is only a place.
-            lasting: facts.checked.is_some() && facts.hard_links,
+            lasting: facts.lasting_ids(),
             method,
             cards: Mutex::default(),
             shell: Shell::default(),

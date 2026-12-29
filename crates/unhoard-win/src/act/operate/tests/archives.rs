@@ -1,6 +1,10 @@
 //! The archive of a folder: made, refused, and what is left when it goes wrong.
 
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+
 use super::*;
+use crate::act::{at, forget};
+use crate::walk::identity_of;
 
 #[test]
 fn an_archive_with_no_room_is_not_started() {
@@ -25,7 +29,7 @@ fn an_archive_with_no_room_is_not_started() {
 fn a_disk_that_fills_up_leaves_no_partial_archive() {
     let disk = folder();
     let archive = Archives {
-        rename: Box::new(|_, _| Err(io::ErrorKind::StorageFull.into())),
+        rename: Box::new(|_, _, _| Err(io::ErrorKind::StorageFull.into())),
         ..Archives::default()
     };
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
@@ -42,21 +46,92 @@ fn a_disk_that_fills_up_leaves_no_partial_archive() {
 #[test]
 fn a_partial_archive_that_cannot_be_removed_is_told() {
     let disk = folder();
-    let held = Mutex::new(None);
     let archive = Archives {
-        rename: Box::new(|from, _| {
-            // Without sharing deletion, so that it cannot be removed.
-            let file = OpenOptions::new().read(true).share_mode(1).open(from)?;
-            *held.lock().unwrap() = Some(file);
-            Err(io::ErrorKind::StorageFull.into())
+        rename: Box::new(|_, _, _| Err(io::ErrorKind::StorageFull.into())),
+        remove: Box::new(|_, _| Err(io::ErrorKind::PermissionDenied.into())),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0);
+    let Withheld::Zip(error) = why else {
+        panic!("{why}");
+    };
+    // As every other path that is told, without the prefix that lifts the length limit.
+    let leftover = error.leftover.as_ref().unwrap().to_string_lossy();
+    assert!(!leftover.starts_with(r"\\?\"), "{leftover}");
+    let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
+    assert_eq!(left, ["p/dir.zip.0.unhoard-partial"]);
+}
+
+/// As a scanner of new files may, which keeps the file from being renamed and removed.
+#[test]
+fn an_archive_that_somebody_opened_without_sharing_its_deletion_is_told() {
+    let disk = folder();
+    let partial = disk.at("p/dir.zip.0.unhoard-partial");
+    let open = Rc::new(RefCell::new(None));
+    let (path, opened) = (partial.clone(), Rc::clone(&open));
+    at(Step::WriterClosed, move || {
+        let mut options = OpenOptions::new();
+        let sharing = options
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        *opened.borrow_mut() = Some(sharing.open(path).unwrap());
+    });
+    let outcome = disk.zip_with("p/dir", &Archives::default(), &Progress::default());
+
+    assert!(open.borrow().is_some());
+    let why = withheld(&outcome, 0);
+    let leftover = match why {
+        Withheld::Zip(error) => error.leftover.as_ref(),
+        _ => None,
+    };
+    let named = leftover.is_some_and(|file| file.ends_with("dir.zip.0.unhoard-partial"));
+    assert!(named, "{why}");
+    assert!(partial.exists() && !disk.at("p/dir.zip").exists());
+    let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
+    assert!(
+        left.contains(&"p/dir.zip.0.unhoard-partial".to_owned()),
+        "{left:?}"
+    );
+}
+
+/// Whoever may delete it could also rename it, or let others write to it.
+#[test]
+fn an_archive_that_could_not_be_held_does_not_get_its_name() {
+    let disk = folder();
+    let other = Mutex::new(None);
+    let archive = Archives {
+        written: Box::new(|temporary| {
+            let mut options = OpenOptions::new();
+            let deleting = options.access_mode(DELETE).share_mode(SHARE_ALL);
+            *other.lock().unwrap() = Some(deleting.open(temporary)?);
+            Ok(())
         }),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0).to_string();
+    assert!(why.contains("cannot be held"), "{why}");
+    drop(archive);
+    drop(other);
+    untouched(&disk, false);
+    assert_eq!(outcome.written, 0);
+}
+
+#[test]
+fn an_archive_whose_exchange_of_handles_panics_is_told() {
+    let disk = folder();
+    let archive = Archives {
+        written: Box::new(|_| panic!("while it is exchanged")),
         ..Archives::default()
     };
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
 
     let why = withheld(&outcome, 0);
     assert!(
-        matches!(why, Withheld::Zip(error) if error.leftover.is_some()),
+        matches!(why, Withheld::Partial { file, .. } if file.ends_with("dir.zip.0.unhoard-partial")),
         "{why}"
     );
     let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
@@ -66,18 +141,13 @@ fn a_partial_archive_that_cannot_be_removed_is_told() {
 #[test]
 fn a_partial_archive_left_by_a_late_refusal_is_told_too() {
     let disk = folder();
-    let held = Mutex::new(None);
     let archive = Archives {
-        // Refuses once the partial file is there, and keeps it from being removed.
-        facts: Box::new(|_| {
-            let Some(partial) = disk.names("p").into_iter().find(|name| name != "dir") else {
-                return Ok(());
-            };
-            let partial = disk.at("p").join(partial);
-            let file = OpenOptions::new().read(true).share_mode(3).open(partial)?;
-            *held.lock().unwrap() = Some(file);
-            Err(io::Error::new(io::ErrorKind::Unsupported, "no longer told"))
+        // Refuses once the partial file is there.
+        facts: Box::new(|_| match disk.names("p").len() {
+            1 => Ok(()),
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, "no longer told")),
         }),
+        remove: Box::new(|_, _| Err(io::ErrorKind::PermissionDenied.into())),
         ..Archives::default()
     };
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
@@ -171,8 +241,8 @@ fn an_archive_whose_original_changed_stays_and_is_reported() {
     let disk = folder();
     let late = disk.at("p/dir/late");
     let archive = Archives {
-        rename: Box::new(|from, to| {
-            ArchivePlatform.rename_new(from, to)?;
+        rename: Box::new(|file, from, to| {
+            ArchivePlatform.rename_new(file, from, to)?;
             fs::write(&late, "late")
         }),
         ..Archives::default()
@@ -266,8 +336,8 @@ fn cancelling_once_the_archive_has_its_name_keeps_it_and_the_original() {
     let disk = folder();
     let progress = Progress::default();
     let archive = Archives {
-        rename: Box::new(|from, to| {
-            ArchivePlatform.rename_new(from, to)?;
+        rename: Box::new(|file, from, to| {
+            ArchivePlatform.rename_new(file, from, to)?;
             progress.cancel();
             Ok(())
         }),
@@ -295,8 +365,8 @@ fn a_panic_after_the_archive_has_its_name_still_tells_of_it() {
             assert!(!named.load(Ordering::Relaxed), "the second look went wrong");
             Ok(())
         }),
-        rename: Box::new(|from, to| {
-            ArchivePlatform.rename_new(from, to)?;
+        rename: Box::new(|file, from, to| {
+            ArchivePlatform.rename_new(file, from, to)?;
             named.store(true, Ordering::Relaxed);
             Ok(())
         }),
@@ -378,28 +448,23 @@ fn the_archive_cannot_be_changed_from_the_moment_it_is_checked() {
     assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
     drop(archive);
     let seen = seen.into_inner().unwrap();
-    // Under its temporary name it has to stay free to be renamed, and so could be swapped
-    // for another file: see below.
     let expected = [
         ("p/dir.zip", vec![]),
-        ("p/dir.zip.0.unhoard-partial", vec!["removing"]),
+        ("p/dir.zip.0.unhoard-partial", vec![]),
     ];
     assert_eq!(seen, BTreeMap::from(expected));
 }
 
 #[test]
-fn an_archive_swapped_for_another_while_it_is_checked_is_not_taken() {
+fn an_archive_cannot_be_swapped_for_another_while_it_is_checked() {
     let disk = folder();
-    let swapped = AtomicBool::new(false);
+    let tried = AtomicBool::new(false);
     let archive = Archives {
         facts: Box::new(|_| {
             let partial = disk.at("p/dir.zip.0.unhoard-partial");
-            if partial.exists() && !swapped.swap(true, Ordering::Relaxed) {
-                let metadata = fs::metadata(&partial)?;
-                fs::rename(&partial, disk.at("p/aside"))?;
-                fs::write(&partial, "z".repeat(metadata.len() as usize))?;
-                let other = OpenOptions::new().write(true).open(&partial)?;
-                other.set_modified(metadata.modified()?)?;
+            if partial.exists() {
+                tried.store(true, Ordering::Relaxed);
+                assert!(fs::rename(&partial, disk.at("p/aside")).is_err());
             }
             Ok(())
         }),
@@ -407,6 +472,44 @@ fn an_archive_swapped_for_another_while_it_is_checked_is_not_taken() {
     };
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
 
+    assert!(tried.load(Ordering::Relaxed));
+    assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
+    assert_eq!(disk.names("p"), ["dir.zip"]);
+}
+
+/// For a moment after it got its name it is not held.
+#[test]
+fn an_archive_swapped_for_another_right_after_it_got_its_name_is_not_taken() {
+    let disk = folder();
+    let (named, aside) = (disk.at("p/dir.zip"), disk.at("p/aside"));
+    at(Step::KindAsked, move || {
+        let metadata = fs::metadata(&named).unwrap();
+        fs::rename(&named, &aside).unwrap();
+        fs::write(&named, "z".repeat(metadata.len() as usize)).unwrap();
+        let other = OpenOptions::new().write(true).open(&named).unwrap();
+        other.set_modified(metadata.modified().unwrap()).unwrap();
+    });
+    let outcome = disk.zip_with("p/dir", &Archives::default(), &Progress::default());
+
+    assert!(!forget(Step::KindAsked));
+    let why = withheld(&outcome, 0).to_string();
+    assert!(why.contains("another file took its name"), "{why}");
+    assert!(disk.at("p/dir/a").exists(), "{why}");
+}
+
+/// The disk gives no ids, and what takes the name is a copy of the archive.
+#[test]
+fn a_copy_of_an_archive_is_not_taken_for_it() {
+    let disk = folder();
+    let (named, aside) = (disk.at("p/dir.zip"), disk.at("p/aside"));
+    at(Step::KindAsked, move || {
+        fs::rename(&named, &aside).unwrap();
+        fs::copy(&aside, &named).unwrap();
+        hooks::forget_ids(100);
+    });
+    let outcome = disk.zip_with("p/dir", &Archives::default(), &Progress::default());
+
+    hooks::forget_ids(0);
     let why = withheld(&outcome, 0).to_string();
     assert!(why.contains("another file took its name"), "{why}");
     assert!(disk.at("p/dir/a").exists(), "{why}");
@@ -416,10 +519,11 @@ fn an_archive_swapped_for_another_while_it_is_checked_is_not_taken() {
 fn a_rename_that_panics_after_it_still_tells_of_the_archive() {
     let disk = folder();
     let archive = Archives {
-        rename: Box::new(|from, to| {
-            ArchivePlatform.rename_new(from, to)?;
+        rename: Box::new(|file, from, to| {
+            ArchivePlatform.rename_new(file, from, to)?;
             panic!("after the rename");
         }),
+        remove: Box::new(|_, _| Err(io::ErrorKind::PermissionDenied.into())),
         ..Archives::default()
     };
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
@@ -434,17 +538,56 @@ fn a_rename_that_panics_after_it_still_tells_of_the_archive() {
     assert!(outcome.written > 0);
 }
 
+/// The archive of the first try has the name that the second one needs.
+#[test]
+fn a_folder_whose_move_failed_is_zipped_again_with_its_old_archive_for_the_bin() {
+    let mut disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let stand = disk.stand(&[], &["dir"]);
+    let failed = disk.operate_on(
+        &plan,
+        &stand,
+        &Archives::default(),
+        &[],
+        &Progress::default(),
+    );
+    assert!(matches!(failed.results[0].status, Status::Failed(_)));
+    drop((plan, stand));
+    (disk.tree, disk.win) = disk.scanned_again();
+
+    let alone = disk.operate(&disk.plan(&[], &["p/dir"]), &[]);
+    assert!(withheld(&alone, 0).to_string().contains("already exists"));
+    untouched(&disk, true);
+
+    let both = disk.operate(&disk.plan(&["p/dir.zip"], &["p/dir"]), &[]);
+    assert_eq!(in_bin(&both), 2, "{:?}", both.results);
+    assert_eq!(disk.names("p"), ["dir.zip"]);
+}
+
+#[test]
+fn a_rename_that_panics_after_it_leaves_no_archive_that_can_be_removed() {
+    let disk = folder();
+    let archive = Archives {
+        rename: Box::new(|file, from, to| {
+            ArchivePlatform.rename_new(file, from, to)?;
+            panic!("after the rename");
+        }),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0);
+    assert!(matches!(why, Withheld::Panicked(_)), "{why}");
+    untouched(&disk, false);
+    assert_eq!((outcome.written, outcome.rescan.len()), (0, 0));
+}
+
 #[test]
 fn a_rename_that_panics_before_it_tells_of_what_is_left() {
     let disk = folder();
-    let held = Mutex::new(None);
     let archive = Archives {
-        rename: Box::new(|from, _| {
-            // As a program that reads it would, which keeps it from being removed.
-            let open = OpenOptions::new().read(true).share_mode(1).open(from)?;
-            *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(open);
-            panic!("before the rename");
-        }),
+        rename: Box::new(|_, _, _| panic!("before the rename")),
+        remove: Box::new(|_, _| Err(io::ErrorKind::PermissionDenied.into())),
         ..Archives::default()
     };
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
@@ -458,8 +601,11 @@ fn a_rename_that_panics_before_it_tells_of_what_is_left() {
 #[test]
 fn the_archive_is_the_file_that_was_written_whatever_takes_its_temporary_name() {
     let disk = folder();
+    let number = |path: &Path| identity_of(&fs::File::open(path).unwrap()).unwrap();
+    let written = Mutex::new(None);
     let archive = Archives {
         written: Box::new(|temporary| {
+            *written.lock().unwrap() = Some(number(temporary));
             let aside = temporary.with_extension("aside");
             fs::rename(temporary, &aside)?;
             fs::copy(&aside, temporary)?;
@@ -470,11 +616,12 @@ fn the_archive_is_the_file_that_was_written_whatever_takes_its_temporary_name() 
 
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
 
-    assert_eq!(in_bin(&outcome), 0, "{:?}", outcome.results);
-    let why = withheld(&outcome, 0);
-    assert!(
-        matches!(why, Withheld::ArchiveStays { why, .. } if matches!(**why, Withheld::NotHeld(_))),
-        "{why}"
+    assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
+    // What took the name of the archive stays where it is, and the archive is the one written.
+    assert_eq!(disk.names("p"), ["dir.zip", "dir.zip.0.unhoard-partial"]);
+    assert_eq!(
+        *written.lock().unwrap(),
+        Some(number(&disk.at("p/dir.zip")))
     );
 }
 
@@ -482,7 +629,7 @@ fn the_archive_is_the_file_that_was_written_whatever_takes_its_temporary_name() 
 fn an_archive_somebody_else_put_there_is_not_told_as_that_of_the_operation() {
     let disk = folder();
     let archive = Archives {
-        rename: Box::new(|_, to| {
+        rename: Box::new(|_, _, to| {
             fs::write(to, "of somebody else")?;
             panic!("before the rename");
         }),
@@ -500,13 +647,9 @@ fn an_archive_somebody_else_put_there_is_not_told_as_that_of_the_operation() {
 #[test]
 fn a_partial_archive_is_named_as_people_write_its_path() {
     let disk = folder();
-    let held = Mutex::new(None);
     let archive = Archives {
-        rename: Box::new(|from, _| {
-            let open = OpenOptions::new().read(true).share_mode(1).open(from)?;
-            *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(open);
-            panic!("before the rename");
-        }),
+        rename: Box::new(|_, _, _| panic!("before the rename")),
+        remove: Box::new(|_, _| Err(io::ErrorKind::PermissionDenied.into())),
         ..Archives::default()
     };
 

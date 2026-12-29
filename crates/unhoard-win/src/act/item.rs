@@ -4,7 +4,7 @@
 //! the folder opened before it. Every folder on the way stays open, so none can be renamed or
 //! exchanged, and what is asked about an item is asked of its handle.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -15,6 +15,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
+use std::sync::{Arc, OnceLock};
 
 use unhoard_actions::{Entry, Failure, Kind, State};
 use unhoard_core::record::Flags;
@@ -82,6 +83,11 @@ pub struct Held {
     /// What the Bin keeps beside the item, opened with [`Grip::SOLE`], to be deleted after it.
     /// `None` for what is not in the Bin.
     pub(super) record: Option<File>,
+    /// Set by who deletes a folder for which an archive stands, right before: then nothing goes
+    /// that has a stream or a reparse point, as the archive has none. The contract of a platform
+    /// knows no archives, so this is how the deletion is told, and how it tells of what stayed for
+    /// that after something had already gone.
+    pub(super) bare: OnceCell<Arc<OnceLock<String>>>,
     /// From the root to the folder of the item.
     pub(super) around: Vec<File>,
 }
@@ -295,7 +301,7 @@ impl Same {
 /// What tells a root from another one at the same path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Mark {
-    volume: u64,
+    pub(super) volume: u64,
     folder: Same,
 }
 
@@ -617,7 +623,8 @@ fn exact_name(bytes: &[u8]) -> Result<OsString, Failure> {
     Ok(name)
 }
 
-pub(super) const CLOUD_ONLY: &str = "only the cloud can tell what is in the folder";
+pub(super) const CLOUD_ONLY: &str =
+    "the folder is not all on this disk: it is in the cloud or marked as offline";
 
 pub(super) fn refused(why: &str) -> Failure {
     Failure::Other(why.to_string())
@@ -738,6 +745,7 @@ impl WinPlatform {
             place,
             seen: RefCell::new(None),
             record: None,
+            bare: OnceCell::new(),
             around,
         })
     }

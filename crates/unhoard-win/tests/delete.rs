@@ -404,7 +404,6 @@ fn what_appears_meanwhile_stays() {
     });
 }
 
-/// The state is that of the moment, not of the listing before.
 fn set_offline(path: &Path) {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: `name` is null-terminated.
@@ -434,6 +433,21 @@ fn what_went_offline_since_the_check_is_told_as_it_is_now() {
     assert!(told.unwrap().1.cloud, "{:?}", log.calls);
 }
 
+/// Old storage software and anybody can mark what no cloud has.
+#[test]
+fn a_folder_marked_offline_is_not_blamed_on_the_cloud() {
+    let disk = Disk::new(some_items);
+    set_offline(&disk.path("item"));
+
+    let deletion = disk.delete("item");
+
+    let Err(Failure::Other(why)) = deletion else {
+        panic!("{deletion:?}");
+    };
+    assert!(why.contains("offline"), "{why}");
+}
+
+/// The state is that of the moment, not of the listing before.
 #[test]
 fn what_changed_since_the_check_is_told_as_it_is_now() {
     let disk = Disk::new(some_items);
