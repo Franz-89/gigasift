@@ -138,7 +138,8 @@ fn mounted_only_in_a_folder() {
         "ours: a new name for a folder around it, {moved:?} at try {tries} after {took} ms, told \
          {told:?}, not gone by {refused:?}"
     ));
-    rename_once_let_go(&strange, &outer);
+    let waited = rename_once_let_go(&strange, &outer);
+    disk.fact(format!("ours: and its old name back after {waited} ms"));
     drop(hidden);
     if moved.is_ok() {
         // The path by which the test knows it, whatever Windows told a moment before.

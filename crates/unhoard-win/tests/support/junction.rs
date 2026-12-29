@@ -1,8 +1,9 @@
 //! Turns a folder into a link where it is, as no command does.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -19,9 +20,11 @@ use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 #[allow(dead_code, reason = "not every test does")]
 pub fn junction(link: &Path, target: &Path) {
     fs::create_dir(link).unwrap_or_else(|error| panic!("{}: {error}", link.display()));
-    // A junction keeps its target without what makes a path verbatim.
-    let text = target.to_str().and_then(|text| text.strip_prefix(r"\\?\"));
-    turn_into_junction(link, text.map_or(target, Path::new));
+    // A junction keeps its target without what makes a path verbatim. A name need not be text.
+    let units: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let plain = units.strip_prefix(&prefix[..]).unwrap_or(&units);
+    turn_into_junction(link, Path::new(&OsString::from_wide(plain)));
 }
 
 /// Makes the empty folder at `path` a junction to `target`, in place, as any program of the

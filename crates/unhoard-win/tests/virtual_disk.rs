@@ -2646,7 +2646,7 @@ impl Doomed {
         let held = self.checked("twice");
         fs::write(&path, "2").unwrap();
         put_back(&path, first);
-        let same = dates(&path).written == first.written;
+        let same = dates(&path) == first;
         let deletion = self.platform.delete(held, &mut |_| true);
         assert!(
             matches!(deletion, Err(Failure::Other(_))),

@@ -861,3 +861,16 @@ fn a_local_path_never_leads_to_a_server() {
         Err(error) => skipped(&format!("no symbolic link to a server: {error}")),
     }
 }
+
+/// A name of NTFS need not be text, and a junction keeps it all the same.
+#[test]
+fn a_junction_of_the_tests_leads_to_a_name_that_is_not_text() {
+    let folder = some_files();
+    let name = OsString::from_wide(&[0xd800, u16::from(b'o')]);
+    let target = verbatim(folder.path()).join(name);
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("inside"), "text").unwrap();
+    let link = folder.path().join("to it");
+    junction(&link, &target);
+    assert_eq!(fs::read_to_string(link.join("inside")).unwrap(), "text");
+}
