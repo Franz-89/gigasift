@@ -63,7 +63,13 @@ fn an_empty_folder_has_nothing_to_suggest_and_a_missing_one_fails() {
     let empty = unhoard(local.path(), &["suggest", folder.path().to_str().unwrap()]);
     assert_eq!(empty.status.code(), Some(0));
     let text = String::from_utf8(empty.stdout).unwrap();
-    assert_eq!(text.trim_end(), "Nothing to suggest here.");
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].starts_with("Only this folder was looked at"),
+        "{text}"
+    );
+    assert_eq!(lines[1], "Nothing to suggest here.");
 
     let missing = folder.path().join("not-there");
     let missing = unhoard(local.path(), &["suggest", missing.to_str().unwrap()]);

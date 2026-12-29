@@ -33,7 +33,8 @@ Options of duplicates:
 
 Options of suggest:
   --json      print the result as JSON
-  --top N     name the N largest paths of each suggestion (default 5)
+  --top N     name the N largest paths of each suggestion (default 5); with
+              --json all paths are there
 
 Options of log:
   --json      print the result as JSON

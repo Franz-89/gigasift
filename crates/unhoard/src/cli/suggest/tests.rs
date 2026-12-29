@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::tree::TreeBuilder;
@@ -136,26 +136,22 @@ fn use_is_asked_at_once_of_the_most_bytes_for_each_entry_first() {
 }
 
 #[test]
-fn use_that_comes_up_past_the_time_is_not_asked() {
+fn use_that_comes_up_past_the_time_is_still_put_to_what_reads_the_disk() {
     let tree = built(&[("a", MIB, 30), ("b", MIB, 30)]);
     let [a, b] = ["a", "b"].map(|name| node(&tree, name));
     let asked = RefCell::new(Vec::new());
     let start = Instant::now();
     let now = Cell::new(start);
-    let seen = RefCell::new(Vec::new());
 
     settle(
         &tree,
-        |answers| {
-            *seen.borrow_mut() = answers.to_vec();
-            match answers.len() {
-                0 => outcome(vec![Question::InUse(a)]),
-                _ => outcome(vec![Question::InUse(b)]),
-            }
+        |answers| match answers.len() {
+            0 => outcome(vec![Question::InUse(a)]),
+            _ => outcome(vec![Question::InUse(b)]),
         },
         |nodes, until| {
-            asked.borrow_mut().extend_from_slice(nodes);
-            now.set(now.get() + IN_USE_TIME);
+            asked.borrow_mut().push((nodes.to_vec(), until));
+            now.set(now.get() + IN_USE_TIME * 2);
             free(nodes, until)
         },
         |question| panic!("{question:?}"),
@@ -164,11 +160,80 @@ fn use_that_comes_up_past_the_time_is_not_asked() {
     )
     .unwrap();
 
-    assert_eq!(*asked.borrow(), [a]);
-    assert_eq!(
-        *seen.borrow(),
-        [Answer::InUse(a, false), Answer::InUseUnknown(b)]
+    // Only it can tell what is late from what can never be answered.
+    let until = start + IN_USE_TIME;
+    assert_eq!(*asked.borrow(), [(vec![a], until), (vec![b], until)]);
+}
+
+#[test]
+fn git_is_asked_before_the_time_for_use_begins() {
+    let tree = built(&[("a", 2 * MIB, 30), ("b", MIB, 30)]);
+    let [a, b] = ["a", "b"].map(|name| node(&tree, name));
+    let questions = vec![Question::InUse(a), Question::Versioned(b)];
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let asked = RefCell::new(Vec::new());
+
+    settle(
+        &tree,
+        |_| outcome(questions.clone()),
+        |_, until| {
+            asked.borrow_mut().push("use");
+            assert_eq!(until, start + IN_USE_TIME * 2);
+            Vec::new()
+        },
+        |_| {
+            asked.borrow_mut().push("git");
+            now.set(start + IN_USE_TIME);
+            None
+        },
+        || now.get(),
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(*asked.borrow(), ["git", "use"]);
+}
+
+#[test]
+fn once_stopped_the_rules_are_not_run_again() {
+    let tree = built(&[("a", MIB, 30)]);
+    let a = node(&tree, "a");
+    let runs = Cell::new(0);
+    let stop = Cell::new(false);
+
+    let settled = settle(
+        &tree,
+        |_| {
+            runs.set(runs.get() + 1);
+            outcome(vec![Question::InUse(a)])
+        },
+        |nodes, until| {
+            stop.set(true);
+            free(nodes, until)
+        },
+        |question| panic!("{question:?}"),
+        Instant::now,
+        || stop.get(),
     );
+
+    assert!(settled.is_none());
+    assert_eq!(runs.get(), 1);
+}
+
+#[test]
+fn a_zip_without_an_answer_is_counted_once() {
+    let zip = |folder| Question::ZipSaving {
+        folder: NodeId(folder),
+        without: Vec::new(),
+    };
+    let mut count = ZipCount::default();
+
+    count.seen(&[zip(1), zip(2), Question::InUse(NodeId(3))]);
+    assert_eq!(count.begin(), (1, 2));
+    // The one that got no answer is asked for again by the rules.
+    count.seen(&[zip(1), zip(2)]);
+    assert_eq!(count.begin(), (2, 2));
 }
 
 #[test]
@@ -277,6 +342,7 @@ fn report<'a>(tree: &'a Tree, settled: &'a Settled) -> Report<'a> {
         unreadable: 0,
         elevated: true,
         cloud_drive: false,
+        whole_volume: true,
         top: 5,
     }
 }
@@ -405,6 +471,78 @@ fn names_from_the_disk_cannot_steer_the_terminal() {
 
     assert!(!text.contains('\u{1b}'), "{text:?}");
     assert!(text.contains(r"T:\a?[2J"), "{text}");
+}
+
+#[test]
+fn the_last_lines_follow_what_was_suggested() {
+    let tree = built(&[("a", MIB, 30)]);
+    let of = |action| {
+        let mut one = suggestion(
+            RuleId::StillFolders,
+            Level::Review,
+            MIB,
+            vec![node(&tree, "a")],
+        );
+        one.action = action;
+        text(&report(&tree, &said(vec![one])))
+    };
+
+    for action in [Action::Delete, Action::Choose] {
+        let shown = of(action);
+        assert!(shown.contains("unhoard delete <path>"), "{shown}");
+    }
+    for action in [Action::Zip, Action::EmptyRecycleBin] {
+        let shown = of(action);
+        assert!(!shown.contains("unhoard delete"), "{shown}");
+        assert!(shown.contains("Nothing was removed."), "{shown}");
+    }
+}
+
+#[test]
+fn a_folder_alone_is_told_at_the_top_and_in_json() {
+    let tree = built(&[("a", MIB, 30)]);
+    let settled = said(Vec::new());
+    let whole = report(&tree, &settled);
+    assert!(!text(&whole).contains(words::ONLY_A_FOLDER));
+
+    let mut folder = report(&tree, &settled);
+    folder.whole_volume = false;
+    places_in(
+        &text(&folder),
+        &[words::ONLY_A_FOLDER, words::NOTHING_SUGGESTED],
+    );
+    for (shown, expected) in [(&whole, true), (&folder, false)] {
+        let mut out = Vec::new();
+        write_json(shown, &mut out).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["whole_volume"], expected);
+    }
+}
+
+#[test]
+fn no_path_is_named_with_top_0_and_none_is_counted() {
+    let tree = built(&[(r"project\target\f", MIB, 400), (r"project\f", MIB, 400)]);
+    let mut zip = suggestion(
+        RuleId::StillFolders,
+        Level::Review,
+        MIB,
+        vec![node(&tree, "project")],
+    );
+    zip.action = Action::Zip;
+    zip.after = vec![node(&tree, r"project\target")];
+    let settled = said(vec![zip]);
+    let mut none = report(&tree, &settled);
+    none.top = 0;
+
+    let shown = text(&none);
+
+    assert!(!shown.contains(r"T:\"), "{shown}");
+    // Paths and their count are indented further than what is said of them.
+    assert!(
+        !shown.lines().any(|line| line.starts_with("      ")),
+        "{shown}"
+    );
+    assert!(!shown.contains(words::REMOVE_FIRST), "{shown}");
 }
 
 #[test]

@@ -115,6 +115,11 @@ impl Known {
         self
     }
 
+    /// Whether what was scanned is a whole volume of this computer.
+    pub fn whole_volume(&self) -> bool {
+        self.whole_volume
+    }
+
     /// Calls `with` with the facts, among which `answers`. Nothing is ignored yet.
     pub fn with_facts<R>(&self, answers: &[Answer], with: impl FnOnce(&Facts<'_>) -> R) -> R {
         let running: Option<Vec<&str>> = self

@@ -1,6 +1,6 @@
 //! `unhoard suggest`: what could be removed, and why. It reads only: nothing is carried out.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_rules::{Answer, Level, Outcome, Question, Suggestion, Thresholds, suggest};
+use unhoard_rules::{Action, Answer, Level, Outcome, Question, Suggestion, Thresholds, suggest};
 use unhoard_win::act::places::protected_places;
 use unhoard_win::facts::Known;
 use unhoard_win::scanner::Target;
@@ -25,7 +25,7 @@ use crate::terminal::{progress, say, watch_saying};
 use crate::words;
 
 /// How long all the questions about use may take together, from the first one.
-const IN_USE_TIME: Duration = Duration::from_secs(30);
+const IN_USE_TIME: Duration = Duration::from_secs(60);
 /// And after how long no further zip is estimated. One that has begun is finished.
 const ZIP_TIME: Duration = Duration::from_secs(60);
 
@@ -63,6 +63,30 @@ fn largest_first(tree: &Tree, nodes: &[NodeId]) -> Vec<NodeId> {
     let mut nodes = nodes.to_vec();
     nodes.sort_by_key(|&node| Reverse(tree.totals(node).allocated));
     nodes
+}
+
+/// How far the estimates of the zips have got.
+#[derive(Default)]
+struct ZipCount {
+    seen: HashSet<NodeId>,
+    begun: usize,
+}
+
+impl ZipCount {
+    fn seen(&mut self, questions: &[Question]) {
+        // One without an answer is asked for again, and is still one.
+        self.seen
+            .extend(questions.iter().filter_map(|question| match question {
+                Question::ZipSaving { folder, .. } => Some(*folder),
+                _ => None,
+            }));
+    }
+
+    /// Which one begins, and out of how many.
+    fn begin(&mut self) -> (usize, usize) {
+        self.begun += 1;
+        (self.begun, self.seen.len())
+    }
 }
 
 /// Answers what the rules ask until there is nothing new. `None` if stopped.
@@ -127,11 +151,11 @@ fn settle(
             // So that many small entries do not take the time of a few large ones.
             used.sort_by_key(|&node| Reverse(worth(tree, node)));
             let until = *in_use_until.get_or_insert_with(|| now() + IN_USE_TIME);
-            if now() < until {
-                answers.extend(in_use(&used, until));
-            } else {
-                answers.extend(used.into_iter().map(Answer::InUseUnknown));
-            }
+            answers.extend(in_use(&used, until));
+        }
+        // The rules take seconds on a large volume.
+        if stopped() {
+            return None;
         }
         // The same answers would only bring the same questions back.
         if answers.len() > before {
@@ -148,6 +172,7 @@ struct Report<'a> {
     unreadable: u64,
     elevated: bool,
     cloud_drive: bool,
+    whole_volume: bool,
     /// The most paths of a suggestion that the text names.
     top: usize,
 }
@@ -174,6 +199,9 @@ fn write_suggestion(
     let why = words::why(suggestion, &Thresholds::default(), size);
     writeln!(out, "    {}", printable(&why))?;
     writeln!(out, "    {}", printable(&words::what_happens(suggestion)))?;
+    if report.top == 0 {
+        return Ok(());
+    }
     if !suggestion.after.is_empty() {
         writeln!(out, "    {}", words::REMOVE_FIRST)?;
         list(report.tree, &suggestion.after, report.top, out)?;
@@ -193,6 +221,9 @@ fn sum(suggestions: &[Suggestion], level: Level) -> u64 {
 fn write_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
     if report.cloud_drive {
         return writeln!(out, "{}", words::CLOUD_DRIVE);
+    }
+    if !report.whole_volume {
+        writeln!(out, "{}", words::ONLY_A_FOLDER)?;
     }
     if report.unreadable > 0 {
         writeln!(
@@ -229,7 +260,16 @@ fn write_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
     }
     if suggestions.iter().any(|s| s.level != Level::Info) {
         writeln!(out)?;
-        for line in words::HOW_TO_ACT {
+        let deletes = suggestions
+            .iter()
+            .any(|s| matches!(s.action, Action::Delete | Action::Choose));
+        writeln!(out, "{}", words::NOTHING_REMOVED)?;
+        let to_delete = if deletes { words::TO_DELETE } else { &[] };
+        for line in to_delete
+            .iter()
+            .chain(words::TO_ZIP)
+            .chain(words::TO_FIND_COPIES)
+        {
             writeln!(out, "{line}")?;
         }
     }
@@ -281,6 +321,7 @@ fn write_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
             ("not_estimated", json!(report.settled.not_estimated)),
             ("unreadable", json!(report.unreadable)),
             ("cloud_drive", json!(report.cloud_drive)),
+            ("whole_volume", json!(report.whole_volume)),
         ],
     );
     serde_json::to_writer_pretty(&mut *out, &value)?;
@@ -325,6 +366,7 @@ pub fn run(args: &SuggestArgs, out: &mut impl Write) -> Result<Exit, Failure> {
         unreadable: outcome.unreadable,
         elevated: is_elevated(),
         cloud_drive: protected.cloud_drive,
+        whole_volume: known.whole_volume(),
         top: args.top,
     };
     if args.json {
@@ -346,15 +388,13 @@ fn ask(tree: &Tree, known: &Known, stopped: impl Fn() -> bool) -> Option<Settled
             .clone()
     };
     let show = |text: String| *status.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
-    let (estimated, zips) = (Cell::new(0), Cell::new(0));
+    let zips = RefCell::new(ZipCount::default());
     watch_saying(line, || {
         settle(
             tree,
             |answers| {
                 let outcome = known.with_facts(answers, |facts| suggest(tree, facts));
-                let open = outcome.questions.iter();
-                let open = open.filter(|q| matches!(q, Question::ZipSaving { .. }));
-                zips.set(estimated.get() + open.count());
+                zips.borrow_mut().seen(&outcome.questions);
                 outcome
             },
             |nodes, until| {
@@ -362,11 +402,13 @@ fn ask(tree: &Tree, known: &Known, stopped: impl Fn() -> bool) -> Option<Settled
                 known.answers_in_use(tree, nodes, until)
             },
             |question| {
-                // Git answers at once: only an estimate takes long enough to be told of.
-                if matches!(question, Question::ZipSaving { .. }) {
-                    estimated.set(estimated.get() + 1);
-                    show(words::estimating(estimated.get(), zips.get()));
-                }
+                show(match question {
+                    Question::ZipSaving { .. } => {
+                        let (number, of) = zips.borrow_mut().begin();
+                        words::estimating(number, of)
+                    }
+                    _ => words::ASKING_GIT.to_string(),
+                });
                 // No question of these has a time of its own.
                 known.answer(tree, question, Instant::now())
             },

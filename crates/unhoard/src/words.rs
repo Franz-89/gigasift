@@ -1012,13 +1012,21 @@ pub const THEN_ZIP: &str = "then zip these:";
 pub const SAFE_HEADING: &str = "Safe to delete";
 pub const REVIEW_HEADING: &str = "For you to judge";
 pub const INFORMATION_HEADING: &str = "For your information";
-/// Only the commands that exist.
-pub const HOW_TO_ACT: &[&str] = &[
-    "Nothing was removed. To remove a path listed here:",
+pub const NOTHING_REMOVED: &str = "Nothing was removed.";
+pub const TO_DELETE: &[&str] = &[
+    "To delete what is proposed for deletion:",
     "  unhoard delete <path>",
+];
+/// The line of the command that zips, once there is one: only the commands that exist are named.
+pub const TO_ZIP: &[&str] = &[];
+pub const TO_FIND_COPIES: &[&str] = &[
     "To look for copies of the same content:",
     "  unhoard duplicates <drive or folder>",
 ];
+pub const ONLY_A_FOLDER: &str = "Only this folder was looked at, not a whole volume: temporary \
+                                 files, the Recycle Bin, caches and the like outside it are not \
+                                 judged.";
+pub const ASKING_GIT: &str = "Asking Git what it tracks";
 pub const SUGGESTING_STOPPED: &str = "stopped";
 
 pub fn not_seen(places: u64, elevated: bool) -> String {
