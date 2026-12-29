@@ -11,6 +11,7 @@ use crate::show::{path, printable};
 use args::{Command, USAGE};
 
 mod args;
+mod duplicates;
 mod scan;
 mod volumes;
 
@@ -109,6 +110,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<Exit, Failure> {
         Command::Version => writeln!(out, "unhoard {}", env!("CARGO_PKG_VERSION"))?,
         Command::Volumes { json } => volumes::run(json, out)?,
         Command::Scan(args) => scan::run(&args, out)?,
+        Command::Duplicates(args) => return duplicates::run(&args, out),
         Command::BenchRead(drive) => scan::bench_read(&drive, out)?,
     }
     Ok(Exit::Done)

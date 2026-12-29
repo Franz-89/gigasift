@@ -365,6 +365,15 @@ pub fn say(text: &str) {
 
 /// Does `work`, showing how far `progress` has got if standard error is a console.
 pub fn watch<T>(progress: &Progress, doing: &str, work: impl FnOnce() -> T) -> T {
+    let line = || {
+        let (items, bytes) = (progress.items(), progress.bytes_done());
+        (items > 0 || bytes > 0).then(|| format!("{doing}: {items} items, {}", size(bytes)))
+    };
+    watch_saying(line, work)
+}
+
+/// [`watch`] with a line of the caller's own, which has none while there is nothing to tell.
+pub fn watch_saying<T>(line: impl Fn() -> Option<String> + Send, work: impl FnOnce() -> T) -> T {
     if !io::stderr().is_terminal() {
         return work();
     }
@@ -373,9 +382,7 @@ pub fn watch<T>(progress: &Progress, doing: &str, work: impl FnOnce() -> T) -> T
         let (working, ended) = mpsc::channel::<()>();
         scope.spawn(move || {
             while ended.recv_timeout(Duration::from_millis(200)) == Err(RecvTimeoutError::Timeout) {
-                let (items, bytes) = (progress.items(), progress.bytes_done());
-                if items > 0 || bytes > 0 {
-                    let text = format!("{doing}: {items} items, {}", size(bytes));
+                if let Some(text) = line() {
                     lock(&STATUS).draw(&mut io::stderr(), &text);
                 }
             }

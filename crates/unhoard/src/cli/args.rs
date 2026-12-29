@@ -10,6 +10,8 @@ Usage:
   unhoard volumes [--json]   list the drives and how full they are
   unhoard scan <drive or folder> [--json] [--top N] [--full] [--no-save]
                              measure what takes up the space
+  unhoard duplicates <drive or folder> [--min-size N] [--top N] [--json]
+                             find files and folders with the same content
   unhoard --help             show this help
   unhoard --version          show the version
 
@@ -18,9 +20,16 @@ Options of scan:
   --top N     list the N largest entries, files and folders (default 10)
   --full      scan from the start, ignoring a saved scan
   --no-save   do not save the scan
+
+Options of duplicates:
+  --json         print the result as JSON
+  --min-size N   leave out smaller files (default 1MB): bytes, or as in 10MB
+                 and 1.5GiB; KB, MB and GB count 1024, like the sizes shown
+  --top N        show the N groups that give back the most (default 20)
 ";
 
 const DEFAULT_TOP: usize = 10;
+const DEFAULT_GROUPS: usize = 20;
 
 pub enum Command {
     Help,
@@ -29,8 +38,17 @@ pub enum Command {
         json: bool,
     },
     Scan(ScanArgs),
+    Duplicates(DuplicatesArgs),
     /// Not in the help: part of the benchmarks.
     BenchRead(PathBuf),
+}
+
+pub struct DuplicatesArgs {
+    pub target: PathBuf,
+    pub json: bool,
+    /// `None` for the usual smallest size.
+    pub min_size: Option<u64>,
+    pub top: usize,
 }
 
 pub struct ScanArgs {
@@ -52,6 +70,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     match first.to_str() {
         Some("volumes") => volumes(rest),
         Some("scan") => scan(rest),
+        Some("duplicates") => duplicates(rest),
         Some("bench-read") => {
             let mut raw = rest.raw_args().map_err(complaint)?;
             match (raw.next(), raw.next()) {
@@ -118,6 +137,63 @@ fn scan(mut args: Parser) -> Result<Command, String> {
     }))
 }
 
+fn duplicates(mut args: Parser) -> Result<Command, String> {
+    let (mut target, mut json, mut min_size) = (None, false, None);
+    let mut top = DEFAULT_GROUPS;
+    let mut first = true;
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") if first => {
+                return nothing_after(args, Command::Help);
+            }
+            Arg::Long("json") => json = true,
+            Arg::Long("min-size") => {
+                let bytes = args.value().ok().and_then(|value| size(value.to_str()?));
+                min_size = Some(bytes.ok_or("--min-size needs a size above 0, such as 10MB")?);
+            }
+            Arg::Long("top") => {
+                top = args
+                    .value()
+                    .ok()
+                    .and_then(|number| number.to_str()?.parse().ok())
+                    .ok_or("--top needs a number")?;
+            }
+            Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
+            other => return Err(unexpected(other)),
+        }
+        first = false;
+    }
+    let target = target.ok_or("nothing to search")?;
+    Ok(Command::Duplicates(DuplicatesArgs {
+        target,
+        json,
+        min_size,
+        top,
+    }))
+}
+
+/// The bytes of a size such as `10MB` or `1.5GiB`, with units of 1024 as sizes are shown.
+/// `None` for what is no size, or less than a byte.
+fn size(text: &str) -> Option<u64> {
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let power = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 1,
+        "m" | "mb" | "mib" => 2,
+        "g" | "gb" | "gib" => 3,
+        "t" | "tb" | "tib" => 4,
+        _ => return None,
+    };
+    let bytes = number.parse::<f64>().ok()? * 1024_f64.powi(power);
+    // Above this a double cannot be told from the largest number of bytes.
+    (1.0..u64::MAX as f64)
+        .contains(&bytes)
+        .then_some(bytes as u64)
+}
+
 /// `command`, if nothing else was written.
 fn nothing_after(mut args: Parser, command: Command) -> Result<Command, String> {
     match args.raw_args().map_err(complaint)?.next() {
@@ -164,6 +240,60 @@ mod tests {
 
         assert_eq!((args.top, args.target), (5, PathBuf::from("x")));
         assert_eq!(args.bench_store, Some(PathBuf::from("a=b")));
+    }
+
+    #[test]
+    fn sizes_count_1024_and_nothing_is_no_size() {
+        for (text, bytes) in [
+            ("1", 1),
+            ("512B", 512),
+            ("2k", 2048),
+            ("10MB", 10 << 20),
+            ("10MiB", 10 << 20),
+            ("1.5GiB", 3 << 29),
+            ("1tb", 1 << 40),
+        ] {
+            assert_eq!(size(text), Some(bytes), "{text}");
+        }
+        for text in [
+            "",
+            "0",
+            "0MB",
+            "0.1",
+            "-1",
+            "MB",
+            "1XB",
+            "1 MB",
+            "1e3",
+            "inf",
+            "1.2.3",
+            "99999999999999999999TB",
+        ] {
+            assert_eq!(size(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn duplicates_shows_twenty_groups_unless_told_otherwise() {
+        let of = |line: &[&str]| match parse(line.iter().map(OsString::from)) {
+            Ok(Command::Duplicates(args)) => Ok((args.top, args.min_size, args.json)),
+            Ok(_) => Err("another command".to_string()),
+            Err(complaint) => Err(complaint),
+        };
+
+        assert_eq!(of(&["duplicates", "x"]), Ok((20, None, false)));
+        assert_eq!(
+            of(&["duplicates", "--min-size=1KB", "x", "--top", "3", "--json"]),
+            Ok((3, Some(1024), true))
+        );
+        for wrong in [
+            &["duplicates"][..],
+            &["duplicates", "x", "--min-size", "0"],
+            &["duplicates", "x", "--delete"],
+            &["duplicates", "x", "y"],
+        ] {
+            assert!(of(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]
