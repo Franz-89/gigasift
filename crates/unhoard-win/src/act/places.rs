@@ -775,7 +775,7 @@ pub(crate) struct Below {
     pub(crate) doubled: bool,
 }
 
-pub(crate) fn names_of(below: &Path) -> impl Iterator<Item = &[u8]> {
+fn names_of(below: &Path) -> impl Iterator<Item = &[u8]> {
     below.iter().map(OsStr::as_encoded_bytes)
 }
 

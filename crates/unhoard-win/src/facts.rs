@@ -1,6 +1,7 @@
 //! What the rules of `unhoard-rules` need to know of this PC, and the answers to what they ask.
 //! Only reads. Wherever Windows leaves a doubt there is no answer, and the rule stays silent.
 
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -23,7 +24,7 @@ use crate::act::ArchivePlatform;
 use crate::act::dupes::bins_below_the_root;
 use crate::act::places::{
     Below, KnownFolders, Looked, Protected, Share, descend, entry, is_remote, known_folder,
-    known_folders, names_of, resolve,
+    known_folders, resolve,
 };
 use crate::relative::{SHARE_ALL, open_at};
 use crate::store::current_user;
@@ -327,7 +328,7 @@ fn real(path: &Path, local_only: bool) -> Option<PathBuf> {
 /// The nodes of `path`, which is at or below `root`.
 fn nodes(tree: &Tree, root: &Path, path: &Path) -> Option<Below> {
     let below = path.strip_prefix(root).ok()?;
-    Some(descend(tree, names_of(below)))
+    Some(descend(tree, below.iter().map(OsStr::as_encoded_bytes)))
 }
 
 fn passage(tree: &Tree, root: &Path, folders: &Folders) -> Vec<NodeId> {
