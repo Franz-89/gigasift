@@ -15,6 +15,8 @@ use console::Console;
 
 #[path = "program/console.rs"]
 mod console;
+#[path = "program/zip.rs"]
+mod zip;
 
 /// The disk, refused unless it and that of the log are virtual ones of CI.
 fn disk() -> Disk {
