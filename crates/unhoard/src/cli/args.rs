@@ -12,6 +12,8 @@ Usage:
                              measure what takes up the space
   unhoard delete <paths> [--dry-run] [--yes] [--permanently] [--json]
                              move files and folders to the Recycle Bin
+  unhoard zip <folders> [--dry-run] [--yes] [--permanently] [--json]
+                             zip folders, then move them to the Recycle Bin
   unhoard log [--top N] [--json]
                              list what was done, the newest first
   unhoard --help             show this help
@@ -31,6 +33,9 @@ Options of delete, which first lists what it would move and asks:
                  and what the Recycle Bin did not take
   --json         print the result as JSON
 
+Options of zip are those of delete. Each folder becomes a zip beside it, which
+is checked before the folder goes to the Recycle Bin.
+
 Options of log:
   --json      print the result as JSON
   --top N     list the N newest operations (default 50)
@@ -47,6 +52,7 @@ pub enum Command {
     },
     Scan(ScanArgs),
     Delete(RemoveArgs),
+    Zip(RemoveArgs),
     Log {
         json: bool,
         top: usize,
@@ -66,7 +72,25 @@ pub struct ScanArgs {
     pub bench_store: Option<PathBuf>,
 }
 
+/// Which command takes the paths away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Verb {
+    #[default]
+    Delete,
+    Zip,
+}
+
+impl Verb {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Zip => "zip",
+        }
+    }
+}
+
 pub struct RemoveArgs {
+    pub verb: Verb,
     /// At least one.
     pub paths: Vec<PathBuf>,
     pub json: bool,
@@ -84,7 +108,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     match first.to_str() {
         Some("volumes") => volumes(rest),
         Some("scan") => scan(rest),
-        Some("delete") => delete(rest),
+        Some("delete") => removal(rest, Verb::Delete),
+        Some("zip") => removal(rest, Verb::Zip),
         Some("log") => log(rest),
         Some("bench-read") => {
             let mut raw = rest.raw_args().map_err(complaint)?;
@@ -167,7 +192,7 @@ fn scan(mut args: Parser) -> Result<Command, String> {
     }))
 }
 
-fn delete(mut args: Parser) -> Result<Command, String> {
+fn removal(mut args: Parser, verb: Verb) -> Result<Command, String> {
     let mut paths = Vec::new();
     let (mut json, mut dry_run, mut yes, mut permanently) = (false, false, false, false);
     let mut first = true;
@@ -186,18 +211,23 @@ fn delete(mut args: Parser) -> Result<Command, String> {
         first = false;
     }
     if paths.is_empty() {
-        return Err("nothing to delete".to_string());
+        return Err(format!("nothing to {}", verb.name()));
     }
     if yes && permanently {
         return Err("--permanently always asks, so it cannot be used with --yes".to_string());
     }
-    Ok(Command::Delete(RemoveArgs {
+    let args = RemoveArgs {
+        verb,
         paths,
         json,
         dry_run,
         yes,
         permanently,
-    }))
+    };
+    Ok(match verb {
+        Verb::Delete => Command::Delete(args),
+        Verb::Zip => Command::Zip(args),
+    })
 }
 
 /// `command`, if nothing else was written.

@@ -8,7 +8,7 @@ use unhoard_actions::{Choice, Irrevocable, Plan, Refusal, Request};
 use unhoard_core::scan::Progress;
 use unhoard_win::locate;
 
-use super::args::RemoveArgs;
+use super::args::{RemoveArgs, Verb};
 use super::{Exit, Failure};
 use crate::show::{joined, printable, size};
 use crate::terminal::{self, Talk, terminal, watch};
@@ -23,6 +23,7 @@ mod scanned;
 #[cfg(test)]
 mod tests;
 mod text;
+mod zip;
 
 /// The whole answer to the question before the move, and to those before what cannot be undone.
 const YES: &str = "yes";
@@ -126,6 +127,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
         return Ok(Exit::Usage);
     }
     let mut report = Report::new(args.dry_run, args.permanently);
+    report.verb = args.verb;
     for (typed, error) in &failed {
         report.not_located(typed, error);
     }
@@ -150,10 +152,17 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
     // Each with its place in `found`.
     let mut plans = Vec::new();
     for (place, found) in found.iter().enumerate() {
-        if let Some((group, plan)) = planned(&mut report, found) {
-            plans.push((place, group, plan));
+        match planned(engine, desk, &mut report, found) {
+            Ok(Some((group, plan))) => plans.push((place, group, plan)),
+            Ok(None) => {}
+            Err(zip::Cancelled) => {
+                report.cancel();
+                desk.say(words::CANCELLED_EARLY);
+                return finish(&report, desk, Exit::NotConfirmed);
+            }
         }
     }
+    zip::check_space(engine, &mut report);
 
     if let Some(end) = stops_at_the_list(args, engine, desk, &mut report, &found) {
         return end;
@@ -168,12 +177,23 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
             continue;
         }
         let platform = &found[*place].scanned.platform;
-        let done = watch(&work, words::MOVING, || {
-            engine.operate(platform, plan, &[], &work)
-        });
+        let doing = match args.verb {
+            Verb::Delete => words::MOVING,
+            Verb::Zip => words::ZIPPING,
+        };
+        let done = watch(&work, doing, || engine.operate(platform, plan, &[], &work));
         match done {
             Ok(done) => {
-                report.moved(group, engine.outcome(&done));
+                let outcome = engine.outcome(&done);
+                report.moved(group, outcome);
+                for (at, (item, result)) in
+                    group.clone().zip(plan.items().iter().zip(&outcome.results))
+                {
+                    let names = plan.tree().path(item.node);
+                    if let Some(zip) = engine.archive(&done, &names) {
+                        report.made(at, &zip, result.written);
+                    }
+                }
                 operated[*place] = Some((group.clone(), done));
             }
             Err(error) => {
@@ -231,7 +251,13 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
 }
 
 /// What would be done with what was found, with all that is left out of it told in the report.
-fn planned<'t, P>(report: &mut Report, found: &'t Found<P>) -> Option<(Group, Plan<'t>)> {
+/// For a zip that takes reading the folders, which Ctrl+C can stop.
+fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
+    engine: &E,
+    desk: &mut Desk<'_, T, O, W>,
+    report: &mut Report,
+    found: &'t Found<E::Platform>,
+) -> Result<Option<(Group, Plan<'t>)>, zip::Cancelled> {
     let Found { scanned, items } = found;
     let mut requests: Vec<Request> = Vec::new();
     for item in items {
@@ -246,15 +272,23 @@ fn planned<'t, P>(report: &mut Report, found: &'t Found<P>) -> Option<(Group, Pl
     }
     match scanned.guard() {
         Ok(guard) => {
+            let expected = match report.verb {
+                Verb::Delete => None,
+                Verb::Zip => Some(zip::estimates(engine, desk, report, &guard, &mut requests)?),
+            };
             let plan = Plan::new(&guard, &requests);
-            Some((report.plan(&plan, scanned.has_all_names()), plan))
+            let group = report.plan(&plan, scanned.has_all_names());
+            if let Some(expected) = expected {
+                report.zips(&group, &plan, &expected);
+            }
+            Ok(Some((group, plan)))
         }
         Err(trouble) => {
             for request in &requests {
                 let path = joined(scanned.tree().path(request.node));
                 report.refuse(path, trouble.name(), trouble.text());
             }
-            None
+            Ok(None)
         }
     }
 }
@@ -274,7 +308,11 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
     if args.dry_run {
         list.push_str(&format!("{}\n", words::DRY_RUN));
         if args.permanently {
-            list.push_str(&format!("{}\n", words::DRY_RUN_FOR_GOOD));
+            let later = match args.verb {
+                Verb::Delete => words::DRY_RUN_FOR_GOOD,
+                Verb::Zip => words::DRY_RUN_FOR_GOOD_ZIP,
+            };
+            list.push_str(&format!("{later}\n"));
         }
     }
     if let Err(error) = desk.list(&list, asks) {
@@ -300,7 +338,8 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         }
     }
 
-    let warned = report.items.iter().any(|item| !item.warnings.is_empty());
+    let warned = report.items.iter().any(|item| !item.warnings.is_empty())
+        || !report.short_of_space.is_empty();
     let objects = args.yes && (report.leaves_out() || warned);
     if objects {
         desk.say(match args.dry_run {
@@ -319,7 +358,16 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         Exit::Failed
     } else if objects {
         Exit::NotConfirmed
-    } else if args.yes || (asks && desk.is_answered(words::MOVE_QUESTION, YES)) {
+    } else if args.yes
+        || (asks
+            && desk.is_answered(
+                match args.verb {
+                    Verb::Delete => words::MOVE_QUESTION,
+                    Verb::Zip => words::ZIP_QUESTION,
+                },
+                YES,
+            ))
+    {
         return None;
     } else if (desk.progress)().is_cancelled() {
         report.cancel();
@@ -350,7 +398,11 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
     report: &mut Report,
     acted: Vec<Done<E>>,
 ) -> Vec<Done<E>> {
-    let question = words::free_question(&size(report.in_bin()), report.frees_at_most());
+    let bytes = size(report.in_bin());
+    let question = match report.verb {
+        Verb::Delete => words::free_question(&bytes, report.frees_at_most()),
+        Verb::Zip => words::free_zipped_question(&bytes, report.frees_at_most()),
+    };
     let confirmed = desk.is_answered(&question, FOREVER);
     let progress = (desk.progress)();
     if !confirmed {
@@ -381,6 +433,7 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
             let in_bin = engine.outcome(&freed.left).in_bin;
             let stopped = freed.stopped.as_ref();
             report.freed(&group, &freed.results, freed.freed, in_bin, stopped);
+            report.lacking(&group, &freed.lacking);
             freed.left
         };
         left.push(Acted {
@@ -519,7 +572,7 @@ fn finish<T: Talk, O: Write, W: Write>(
     if !desk.json {
         return Ok(exit);
     }
-    let object = format!("{:#}\n", report.json("delete"));
+    let object = format!("{:#}\n", report.json());
     if let Err(error) = desk.print(&object) {
         if report.dry_run {
             return Err(error.into());

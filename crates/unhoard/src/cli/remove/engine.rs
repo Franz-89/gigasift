@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use unhoard_actions::{FinalPlan, Freeing, Guard, Irrevocable, Outcome, Plan, Stop};
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::Tree;
+use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, protected_places};
 use unhoard_win::act::{
-    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, free, operate,
+    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, estimate_zip, free,
+    operate,
 };
 use unhoard_win::locate::{Located, roots};
 use unhoard_win::scanner::{Target, method_for};
@@ -23,6 +24,8 @@ pub struct Freed<O> {
     pub results: Vec<Freeing>,
     pub freed: u64,
     pub stopped: Option<Stop>,
+    /// Why something of an item stayed, as its zip does not have it: where the item was, and that.
+    pub lacking: Vec<(Vec<Vec<u8>>, String)>,
     pub left: O,
 }
 
@@ -49,6 +52,16 @@ pub trait Engine {
     fn save(&self, tree: &Tree, meta: &SnapshotMeta) -> io::Result<()>;
     fn protected_places(&self, tree: &Tree, root: &Path) -> Result<Protected, PlacesError>;
     fn platform(&self, root: &Path, scan: &ScanOutcome) -> io::Result<Self::Platform>;
+
+    /// The expected size of the zip of this folder of the tree.
+    fn estimate(
+        &self,
+        tree: &Tree,
+        node: NodeId,
+        progress: &Progress,
+    ) -> Result<u64, unhoard_archive::Error>;
+    /// The zip made of the item with these names, as in [`Operated::archive`].
+    fn archive(&self, operated: &Self::Operated, item: &[&[u8]]) -> Option<PathBuf>;
 
     fn operate(
         &self,
@@ -130,6 +143,20 @@ impl Engine for Windows {
         WinPlatform::new(root, &scan.tree, scan.meta.volume_id, scan.method)
     }
 
+    fn estimate(
+        &self,
+        tree: &Tree,
+        node: NodeId,
+        progress: &Progress,
+    ) -> Result<u64, unhoard_archive::Error> {
+        let estimate = estimate_zip(&tree.path(node), progress)?;
+        Ok(estimate.archive_bytes)
+    }
+
+    fn archive(&self, operated: &Operated<Receipt>, item: &[&[u8]]) -> Option<PathBuf> {
+        operated.archive(item)
+    }
+
     fn operate(
         &self,
         platform: &WinPlatform,
@@ -156,6 +183,7 @@ impl Engine for Windows {
             results: released.results,
             freed: released.freed,
             stopped: released.stopped,
+            lacking: released.lacking,
             left: released.left,
         }
     }

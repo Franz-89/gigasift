@@ -9,6 +9,7 @@ use crate::cli::args::{Command, parse};
 use pc::{Disk, Pc, Person, Screen};
 
 mod pc;
+mod zip;
 
 const FIRST_QUESTION: &str = "ask Move this";
 const FREE_QUESTION: &str = "ask Delete for good what is listed above as in the Recycle Bin";
@@ -32,8 +33,18 @@ fn delete(pc: &Pc, line: &[&str], answers: Option<&[&'static str]>) -> Ran {
 }
 
 fn delete_seen(pc: &Pc, line: &[&str], answers: Option<&[&'static str]>, out_is_seen: bool) -> Ran {
-    let line = ["delete"].iter().chain(line).map(OsString::from);
-    let Ok(Command::Delete(args)) = parse(line) else {
+    run_command(pc, "delete", line, answers, out_is_seen)
+}
+
+fn run_command(
+    pc: &Pc,
+    command: &str,
+    line: &[&str],
+    answers: Option<&[&'static str]>,
+    out_is_seen: bool,
+) -> Ran {
+    let line = std::iter::once(&command).chain(line).map(OsString::from);
+    let Ok(Command::Delete(args) | Command::Zip(args)) = parse(line) else {
         panic!("a wrong command line");
     };
     let mut person = Person {

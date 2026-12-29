@@ -15,7 +15,9 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::locate::Refusal;
 
 use super::scanned::Trouble;
+use super::zip::{Expected, zip_of};
 use crate::cli::Exit;
+use crate::cli::args::Verb;
 use crate::show::{envelope, joined, size};
 use crate::words::{self, Context};
 
@@ -117,6 +119,18 @@ pub struct Entry {
     was_in_bin: bool,
     /// It cannot be deleted for good either, after the Bin did not take it.
     left_out: bool,
+    pub zip: Option<Zip>,
+}
+
+/// The zip that an item gets before it goes.
+pub struct Zip {
+    /// Where it goes, or went.
+    pub to: String,
+    pub expected: Expected,
+    /// What the folder holds.
+    pub holds: u64,
+    /// Where it is and how large, once it was written.
+    pub made: Option<(String, u64)>,
 }
 
 /// Something that nothing will be done to.
@@ -165,6 +179,7 @@ impl Last {
 
 #[derive(Default)]
 pub struct Report {
+    pub verb: Verb,
     pub items: Vec<Entry>,
     /// By the group and the names of the path, the root first.
     places: HashMap<(usize, Names), usize>,
@@ -186,6 +201,8 @@ pub struct Report {
     sure: HashSet<usize>,
     pub dry_run: bool,
     permanently: bool,
+    /// The volumes that have too little room for the zips, as told to a person.
+    pub short_of_space: Vec<String>,
     stopped: Option<&'static str>,
     cancelled: bool,
     log_failed: bool,
@@ -254,6 +271,7 @@ impl Report {
                 touched: false,
                 was_in_bin: false,
                 left_out: false,
+                zip: None,
             });
         }
         let included = plan.included().iter();
@@ -269,8 +287,48 @@ impl Report {
             let reason = words::refused_name(refused.reason);
             self.refuse(path, reason, words::refused(refused.reason));
         }
-        self.to_bin = self.to_bin.saturating_add(plan.space());
+        // Not `plan.space()`, which has the zips taken off.
+        let items = plan.items().iter().map(|item| item.space);
+        let shared = plan.shared().iter().map(|group| group.allocated);
+        let space = items.chain(shared).fold(0, u64::saturating_add);
+        self.to_bin = self.to_bin.saturating_add(space);
         first..self.items.len()
+    }
+
+    /// Tells what zip each item of the group gets, from the sizes that were estimated.
+    pub fn zips(&mut self, group: &Group, plan: &Plan<'_>, expected: &HashMap<NodeId, Expected>) {
+        let tree = plan.tree();
+        for (at, item) in group.clone().zip(plan.items()) {
+            let Some(expected) = expected.get(&item.node) else {
+                continue;
+            };
+            let entry = &mut self.items[at];
+            entry.zip = Some(Zip {
+                to: zip_of(&entry.path),
+                expected: expected.clone(),
+                holds: tree.totals(item.node).logical,
+                made: None,
+            });
+        }
+    }
+
+    /// The folder and the expected size of each zip that could be estimated.
+    pub fn expected(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.items.iter().filter_map(|item| {
+            let expected = item.zip.as_ref()?.expected.as_ref().ok()?;
+            Some((item.path.as_str(), *expected))
+        })
+    }
+
+    pub fn short_of_space(&mut self, text: String) {
+        self.short_of_space.push(text);
+    }
+
+    /// A zip that was written, whatever then became of its folder.
+    pub fn made(&mut self, at: usize, zip: &Path, size: u64) {
+        if let Some(wanted) = &mut self.items[at].zip {
+            wanted.made = Some((zip.to_string_lossy().into_owned(), size));
+        }
     }
 
     /// The place of an item of the group, which is added if the group does not have it: nothing
@@ -290,6 +348,7 @@ impl Report {
                 touched: false,
                 was_in_bin: false,
                 left_out: false,
+                zip: None,
             });
         }
         at
@@ -336,6 +395,17 @@ impl Report {
         self.in_bin.insert(group.start, in_bin);
         self.add_freed(freed, self.sure.contains(&group.start));
         self.stop(stopped);
+    }
+
+    /// Why something of an item stayed in the Bin after the rest had gone: its zip does not have
+    /// it.
+    pub fn lacking(&mut self, group: &Group, lacking: &[(Names, String)]) {
+        for (path, why) in lacking {
+            let at = self.at(group, path);
+            if let Some(fate) = &mut self.items[at].fate {
+                fate.text = Some(words::lacking(fate.text.as_deref(), why));
+            }
+        }
     }
 
     fn add_freed(&mut self, bytes: u64, sure: bool) {
@@ -569,13 +639,14 @@ impl Report {
         }
     }
 
-    pub fn json(&self, command: &str) -> Value {
+    pub fn json(&self) -> Value {
+        let zips = self.verb == Verb::Zip;
         let path = |&at: &usize| json!(self.items[at].path);
         let items = self.items.iter().map(|entry| {
             let warnings = entry.warnings.iter();
             let warnings: Vec<_> = warnings.map(|&w| words::item_warning_name(w)).collect();
             let fate = entry.fate.as_ref();
-            json!({
+            let mut object = json!({
                 "path": entry.path,
                 "action": entry.action.map(words::action_name),
                 "size": entry.size,
@@ -584,7 +655,16 @@ impl Report {
                 "outcome": fate.map(|fate| fate.outcome),
                 "reason": fate.and_then(|fate| fate.reason),
                 "detail": fate.and_then(|fate| fate.text.as_ref()),
-            })
+            });
+            if zips {
+                let zip = entry.zip.as_ref();
+                let made = zip.and_then(|zip| zip.made.as_ref());
+                object["zip_to"] = json!(zip.map(|zip| &zip.to));
+                object["expected_size"] = json!(zip.and_then(|zip| zip.expected.as_ref().ok()));
+                object["archive"] = json!(made.map(|(path, _)| path));
+                object["archive_size"] = json!(made.map(|(_, size)| size));
+            }
+            object
         });
         let included = self.included.iter();
         let included = included.map(|(held, at)| json!({ "path": held, "inside": path(at) }));
@@ -595,8 +675,8 @@ impl Report {
         let refused = self.refused.iter();
         let refused = refused
             .map(|left| json!({ "path": left.path, "reason": left.reason, "detail": left.text }));
-        envelope(
-            command,
+        let mut object = envelope(
+            self.verb.name(),
             [
                 ("dry_run", json!(self.dry_run)),
                 ("permanently", json!(self.permanently)),
@@ -617,6 +697,10 @@ impl Report {
                 ),
                 ("stopped", json!(self.stopped)),
             ],
-        )
+        );
+        if zips {
+            object["short_of_space"] = json!(self.short_of_space);
+        }
+        object
     }
 }
