@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::{Mount, Pc, PlacesError, Protected, Source, Written, protect, protected_places};
-use crate::act::excluded_from_duplicates;
+use crate::act::{ChosenFolder, LeftOut, excluded_from_chosen_folder, excluded_from_duplicates};
 use crate::junction::junction;
 use crate::walk::WalkScanner;
 
@@ -361,6 +361,91 @@ fn a_scan_inside_app_data_windows_or_a_program_leaves_all_of_it_out() {
         assert_eq!(found, [root], "{folder}");
     }
     assert!(excluded(r"Users\me\Documents").0.is_empty());
+}
+
+/// What a search of the folder `chosen` leaves out, on a PC with a program installed in
+/// `Elsewhere` and another among the app data.
+fn chosen(sim: &Sim, chosen: &str) -> (Tree, Result<ChosenFolder, LeftOut>) {
+    let mut pc = sim.pc_value();
+    pc.installs.push(sim.at(r"Elsewhere\Game").into());
+    pc.installs
+        .push(sim.at(r"Users\me\AppData\Local\Programs\Editor").into());
+    let tree = sim.scan(chosen);
+    let protected = protect(&tree, &sim.at(chosen), &once(pc)).unwrap();
+    let found = excluded_from_chosen_folder(&tree, &protected);
+    (tree, found)
+}
+
+fn sim_with_more_programs() -> Sim {
+    let sim = Sim::new();
+    for folder in [
+        r"Elsewhere\Game\data",
+        r"Users\me\AppData\Local\Programs\Editor\bin",
+        r"Users\me\AppData\Local\Some\cache",
+    ] {
+        fs::create_dir_all(sim.at(folder)).unwrap();
+    }
+    sim
+}
+
+#[test]
+fn a_chosen_folder_of_app_data_is_searched_and_said_to_be_left_out_otherwise() {
+    let sim = sim_with_more_programs();
+    for folder in [
+        r"Users\me\AppData\Local\Some",
+        r"Users\me\AppData\Roaming",
+        r"ProgramData",
+        r"Users\me\AppData\Local\Unhoard\scans",
+    ] {
+        let (_, found) = chosen(&sim, folder);
+        let nothing_left_out = ChosenFolder {
+            excluded: Vec::new(),
+            left_out_place: true,
+        };
+        assert_eq!(found, Ok(nothing_left_out), "{folder}");
+    }
+    let (_, found) = chosen(&sim, r"Users\me\Documents");
+    let usual = ChosenFolder {
+        excluded: Vec::new(),
+        left_out_place: false,
+    };
+    assert_eq!(found, Ok(usual));
+}
+
+#[test]
+fn what_is_left_out_below_a_chosen_folder_stays_left_out() {
+    let sim = sim_with_more_programs();
+
+    let (tree, found) = chosen(&sim, r"Users\me\AppData\Local");
+
+    let found = found.unwrap();
+    assert!(found.left_out_place);
+    assert!(!found.excluded.contains(&tree.root()));
+    let editor = node(&tree, r"Programs\Editor");
+    let own = node(&tree, "Unhoard");
+    assert!(found.excluded.contains(&editor) && found.excluded.contains(&own));
+}
+
+#[test]
+fn a_chosen_folder_of_windows_a_program_another_profile_or_a_bin_is_not_searched() {
+    let sim = sim_with_more_programs();
+    for (folder, why) in [
+        (r"Windows", LeftOut::Software),
+        (r"Windows\Temp\old", LeftOut::Software),
+        (r"Program Files", LeftOut::Software),
+        (r"Program Files\App\bin", LeftOut::Software),
+        (r"Program Files\Vendor\Tool", LeftOut::Software),
+        (r"Elsewhere\Game\data", LeftOut::Software),
+        (
+            r"Users\me\AppData\Local\Programs\Editor\bin",
+            LeftOut::Software,
+        ),
+        (r"Users\other\Desktop", LeftOut::OtherProfile),
+        (r"$Recycle.Bin", LeftOut::System),
+        (r"System Volume Information", LeftOut::System),
+    ] {
+        assert_eq!(chosen(&sim, folder).1, Err(why), "{folder}");
+    }
 }
 
 #[test]
