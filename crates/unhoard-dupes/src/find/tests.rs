@@ -651,16 +651,16 @@ fn members_are_not_looked_for_in_a_tree_that_is_without_them_already() {
     let (mut tree, disk, n) = world(&vec![plain(SMALL); 4]);
     let mut groups = run(&tree, &disk, &[]).groups;
     let before = groups.clone();
-    let [one, two] = [n[0], n[1]].map(|node| Change::Remove {
+    let both = [n[0], n[1]].map(|node| Change::Remove {
         file_id: tree.file_id(node),
     });
-    tree.apply(&[one.clone()]);
+    tree.apply(&both[..1]);
 
-    let late = remove_gone(&mut groups, &tree, &[], &[one.clone()]);
+    let late = remove_gone(&mut groups, &tree, &[], &both[..1]);
     assert_eq!((late, &groups), (Err(AlreadyApplied), &before));
 
     // Somebody else deleted one of the two, which the tree was told.
-    remove_gone(&mut groups, &tree, &[], &[one, two]).unwrap();
+    remove_gone(&mut groups, &tree, &[], &both).unwrap();
     assert!(!groups[0].members.contains(&n[1]));
     // An operation that moved nothing.
     remove_gone(&mut groups, &tree, &[], &[]).unwrap();
