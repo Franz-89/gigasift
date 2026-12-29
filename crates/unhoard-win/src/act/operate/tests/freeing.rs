@@ -665,14 +665,16 @@ fn what_gets_a_stream_at_the_last_moment_stays_and_is_told() {
 }
 
 #[test]
-fn a_log_that_may_lack_its_end_is_told_unless_it_failed_before() {
-    let after = |mut stopped, finished: io::Result<()>| {
-        kept::tell_of_the_log(&mut stopped, finished);
+fn a_log_that_may_lack_its_end_is_told_if_nothing_else_stopped_the_run() {
+    let ran = || vec![Status::Deleted, Status::NotReached];
+    let after_run = |mut stopped, finished: io::Result<()>, statuses: Vec<Status>| {
+        kept::tell_of_the_log(&mut stopped, finished, &statuses);
         match stopped {
             Some(Stop::Ledger { error, unrecorded }) => format!("{error} {unrecorded}"),
             other => format!("{other:?}"),
         }
     };
+    let after = |stopped, finished| after_run(stopped, finished, ran());
     let failed = || Err(io::Error::other("late"));
     let before = || {
         Some(Stop::Ledger {
@@ -683,8 +685,12 @@ fn a_log_that_may_lack_its_end_is_told_unless_it_failed_before() {
     assert_eq!(after(None, Ok(())), "None");
     assert_eq!(after(None, failed()), "late true");
     assert_eq!(after(Some(Stop::Cancelled), Ok(())), "Some(Cancelled)");
-    assert_eq!(after(Some(Stop::Cancelled), failed()), "late true");
+    assert_eq!(after(Some(Stop::Cancelled), failed()), "Some(Cancelled)");
     assert_eq!(after(before(), failed()), "before false");
+    // Nothing was begun, so nothing can be missing.
+    for statuses in [vec![], vec![Status::NotReached]] {
+        assert_eq!(after_run(None, failed(), statuses), "late false");
+    }
 }
 
 #[test]
