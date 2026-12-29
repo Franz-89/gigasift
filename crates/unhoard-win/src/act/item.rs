@@ -84,9 +84,9 @@ pub struct Held {
     /// `None` for what is not in the Bin.
     pub(super) record: Option<File>,
     /// Set by who deletes a folder for which an archive stands, right before: then nothing goes
-    /// that has a stream, as the archive has none. The contract of a platform knows no archives,
-    /// so this is how the deletion is told, and how it tells of what stayed for that after
-    /// something had already gone.
+    /// that has a stream or a reparse point, as the archive has none. The contract of a platform
+    /// knows no archives, so this is how the deletion is told, and how it tells of what stayed for
+    /// that after something had already gone.
     pub(super) bare: OnceCell<Arc<OnceLock<String>>>,
     /// From the root to the folder of the item.
     pub(super) around: Vec<File>,

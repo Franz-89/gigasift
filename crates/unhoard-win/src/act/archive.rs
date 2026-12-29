@@ -1,6 +1,7 @@
 //! What archiving a folder asks of Windows.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
+use std::fmt::Display;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::mem;
@@ -37,7 +38,7 @@ use windows_sys::Win32::System::Time::{
     SystemTimeToTzSpecificLocalTimeEx,
 };
 
-use super::delete::mark;
+use super::delete::mark_surely;
 use super::item::{basic_info, io_error, is_away, probe_writer};
 use crate::relative::{SHARE_ALL, nt_result, rename_into};
 use crate::reparse::is_cloud;
@@ -104,15 +105,14 @@ impl Platform for ArchivePlatform {
     /// The file must have been opened with the right to delete.
     fn remove(&self, file: &File, _: &Path) -> io::Result<()> {
         let _quiet = QuietErrors::new();
-        mark(file).map_err(io_error)
+        mark_surely(file).map_err(io_error)
     }
 
     fn lasting_id(&self, file: &File) -> Option<u64> {
         let _quiet = QuietErrors::new();
         // As a platform for actions has it for what it lists.
         let facts = volume_facts(file).ok()?;
-        let lasting = facts.checked.is_some() && facts.hard_links;
-        let identity = identity_of(file).filter(|_| lasting)?;
+        let identity = identity_of(file).filter(|_| facts.lasting_ids())?;
         narrow_id(identity.id)
     }
 }
@@ -244,7 +244,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
         encrypted,
         cloud: false,
         // A link is refused as one, and need not answer anything more.
-        extra_streams: link || named_streams(&file, tag)?,
+        extra_streams: not_archived(&file, attributes, tag)?.is_some(),
         changed,
     })
 }
@@ -282,18 +282,26 @@ pub(super) fn reparse_holds_data(attributes: u32, tag: u32) -> bool {
         && !(is_cloud(tag) || tag == IO_REPARSE_TAG_DEDUP || tag == IO_REPARSE_TAG_WOF)
 }
 
-/// Fails if an open file or folder has a stream that an archive of it would not have, or does not
+/// What an open file or folder, with these attributes and this reparse tag, has that no archive
+/// has.
+fn not_archived(file: &File, attributes: u32, tag: u32) -> io::Result<Option<&'static str>> {
+    if reparse_holds_data(attributes, tag) {
+        return Ok(Some("a reparse point"));
+    }
+    Ok(named_streams(file, tag)?.then_some("a stream"))
+}
+
+/// Fails if an open file or folder has something that an archive of it would not have, or does not
 /// tell. The survey of a folder goes by the same rule.
-pub(super) fn check_bare(file: &File, name: &OsStr) -> Result<(), Failure> {
-    let name = name.display();
+pub(super) fn check_bare(file: &File, name: impl Display) -> Result<(), Failure> {
     let attributes = basic_info(file).map(|basic| basic.FileAttributes);
-    let streams = attributes.and_then(|attributes| {
+    let more = attributes.and_then(|attributes| {
         let tag = reparse_tag(file, attributes)?;
-        named_streams(file, tag)
+        not_archived(file, attributes, tag)
     });
-    Err(Failure::Other(match streams {
-        Ok(false) => return Ok(()),
-        Ok(true) => format!("{name} has a stream, which its archive does not have"),
+    Err(Failure::Other(match more {
+        Ok(None) => return Ok(()),
+        Ok(Some(what)) => format!("{name} has {what}, which its archive does not have"),
         Err(error) => format!("{name} does not tell whether its archive has all of it: {error}"),
     }))
 }
@@ -498,7 +506,7 @@ mod tests {
     };
     use windows_sys::Win32::System::Time::EnumDynamicTimeZoneInformation;
 
-    use super::super::hooks;
+    use super::super::hooks::{self, Change};
     use super::*;
 
     /// Nothing has this path, so only an answer that opens nothing can be given.
@@ -609,6 +617,39 @@ mod tests {
             .unwrap();
         assert!(made.status.success(), "{made:?}");
         assert!(compressed_in_place(&File::open(&path).unwrap()));
+    }
+
+    /// Whatever Windows answers, what is told is what became of the file.
+    #[test]
+    fn a_removal_is_told_as_it_went() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("partial");
+        let make = || {
+            fs::write(&path, "text").unwrap();
+            let mut options = OpenOptions::new();
+            let options = options.access_mode(DELETE | FILE_GENERIC_READ);
+            options.share_mode(SHARE_ALL).open(&path).unwrap()
+        };
+
+        let file = make();
+        let refused = hooks::refuse(Change::Mark, 9);
+        let refused_too = hooks::refuse(Change::Unmark, 9);
+        assert!(ArchivePlatform.remove(&file, &path).is_err());
+        drop((refused, refused_too, file));
+        assert!(path.exists());
+
+        let file = make();
+        let misreported = hooks::misreport(Change::Mark, 9, ERROR_IO_DEVICE);
+        ArchivePlatform.remove(&file, &path).unwrap();
+        drop((misreported, file));
+        assert!(!path.exists());
+
+        // Without the right to delete.
+        fs::write(&path, "text").unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(ArchivePlatform.remove(&file, &path).is_err());
+        drop(file);
+        assert!(path.exists());
     }
 
     #[test]

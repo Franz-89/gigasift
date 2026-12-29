@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::act::{Step, forget, hooks};
+use crate::reparse_point::set_reparse;
 
 /// Why an item of the Bin was not deleted.
 fn unkept(status: &Status) -> &Unkept {
@@ -588,13 +589,18 @@ fn add_stream(path: &Path, name: &str) {
     }
 }
 
-/// `p/dir` zipped, and a stream added to what is at the path once its archive was made.
+/// [`zipped_and_changed`], by a stream.
 fn zipped_and_added_to(path: &str, stream: &'static str) -> (Disk, Operated<PathBuf>) {
+    zipped_and_changed(path, move |added| add_stream(added, stream))
+}
+
+/// `p/dir` zipped, and what is at the path changed once its archive was made.
+fn zipped_and_changed(path: &str, change: impl Fn(&Path)) -> (Disk, Operated<PathBuf>) {
     let disk = folder();
     let plan = disk.plan(&[], &["p/dir"]);
     let stand = disk.stand(&[], &[]);
     let added = disk.at(path);
-    *stand.moving.borrow_mut() = Some(Box::new(move || add_stream(&added, stream)));
+    *stand.moving.borrow_mut() = Some(Box::new(move || change(&added)));
     let done = disk.operated_on(&plan, &[], &stand, &ArchivePlatform);
     assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
     drop((plan, stand));
@@ -627,6 +633,51 @@ fn a_folder_with_a_stream_that_its_archive_does_not_have_stays_in_the_bin_whole(
     assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
 }
 
+/// One that is no link: the file is listed as any other, and the point may be all there is to it.
+#[test]
+fn a_folder_with_a_reparse_point_that_its_archive_does_not_have_stays_in_the_bin_whole() {
+    for path in ["p/dir/a", "p/dir/sub/b"] {
+        let (disk, done) = zipped_and_changed(path, |file| set_reparse(file, 0x42));
+
+        let freed = disk.free(done);
+
+        let bin = disk.temp.path().join("bin/0");
+        for file in ["a", "sub/b"] {
+            assert!(fs::symlink_metadata(bin.join(file)).is_ok(), "{path}");
+        }
+        match &freed.results[0].status {
+            Status::Failed(Failure::Other(why)) => {
+                assert!(why.contains("has a reparse point"), "{path}: {why}");
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+        assert_eq!(freed.left.outcome().bin.items().len(), 1);
+    }
+}
+
+#[test]
+fn what_gets_a_reparse_point_at_the_last_moment_stays_and_is_told() {
+    let Moved { disk, done, .. } = zipped();
+    let file = disk.temp.path().join("bin/0/sub/b");
+    let changed = file.clone();
+    let stand = disk.stand(&[], &[]);
+    *stand.deleting.borrow_mut() = Some(Box::new(move || {
+        hooks::at(Step::EntryListed, move || set_reparse(&changed, 0x42));
+    }));
+
+    let freed = disk.free_on(done, &stand);
+
+    assert!(!forget(Step::EntryListed));
+    assert!(fs::symlink_metadata(&file).is_ok(), "{:?}", freed.results);
+    let status = &freed.results[0].status;
+    assert!(matches!(status, Status::Partial { left: 3 }), "{status:?}");
+    let [(item, why)] = &freed.lacking[..] else {
+        panic!("{:?}", freed.lacking);
+    };
+    assert_eq!(names_of(item), "p/dir");
+    assert!(why.starts_with("b has a reparse point"), "{why}");
+}
+
 /// While the folder is deleted, once it was found to have none.
 #[test]
 fn what_gets_a_stream_at_the_last_moment_stays_and_is_told() {
@@ -657,7 +708,8 @@ fn what_gets_a_stream_at_the_last_moment_stays_and_is_told() {
         };
         assert_eq!(names_of(item), "p/dir");
         let name = match path {
-            "" => "0",
+            // Its name in the Bin is one that nobody knows.
+            "" => "the folder itself",
             path => path.rsplit('/').next().unwrap(),
         };
         assert!(why.starts_with(&format!("{name} has a stream")), "{why}");

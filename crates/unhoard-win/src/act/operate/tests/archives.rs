@@ -1,7 +1,10 @@
 //! The archive of a folder: made, refused, and what is left when it goes wrong.
 
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+
 use super::*;
-use crate::act::{Step, at, forget};
+use crate::act::{at, forget};
+use crate::walk::identity_of;
 
 #[test]
 fn an_archive_with_no_room_is_not_started() {
@@ -53,6 +56,80 @@ fn a_partial_archive_that_cannot_be_removed_is_told() {
     let why = withheld(&outcome, 0);
     assert!(
         matches!(why, Withheld::Zip(error) if error.leftover.is_some()),
+        "{why}"
+    );
+    let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
+    assert_eq!(left, ["p/dir.zip.0.unhoard-partial"]);
+}
+
+/// As a scanner of new files may, which keeps the file from being renamed and removed.
+#[test]
+fn an_archive_that_somebody_opened_without_sharing_its_deletion_is_told() {
+    let disk = folder();
+    let partial = disk.at("p/dir.zip.0.unhoard-partial");
+    let open = Rc::new(RefCell::new(None));
+    let (path, opened) = (partial.clone(), Rc::clone(&open));
+    at(Step::WriterClosed, move || {
+        let mut options = OpenOptions::new();
+        let sharing = options
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        *opened.borrow_mut() = Some(sharing.open(path).unwrap());
+    });
+    let outcome = disk.zip_with("p/dir", &Archives::default(), &Progress::default());
+
+    assert!(open.borrow().is_some());
+    let why = withheld(&outcome, 0);
+    let leftover = match why {
+        Withheld::Zip(error) => error.leftover.as_ref(),
+        _ => None,
+    };
+    let named = leftover.is_some_and(|file| file.ends_with("dir.zip.0.unhoard-partial"));
+    assert!(named, "{why}");
+    assert!(partial.exists() && !disk.at("p/dir.zip").exists());
+    let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
+    assert!(
+        left.contains(&"p/dir.zip.0.unhoard-partial".to_owned()),
+        "{left:?}"
+    );
+}
+
+/// Whoever may delete it could also rename it, or let others write to it.
+#[test]
+fn an_archive_that_could_not_be_held_does_not_get_its_name() {
+    let disk = folder();
+    let other = Mutex::new(None);
+    let archive = Archives {
+        written: Box::new(|temporary| {
+            let mut options = OpenOptions::new();
+            let deleting = options.access_mode(DELETE).share_mode(SHARE_ALL);
+            *other.lock().unwrap() = Some(deleting.open(temporary)?);
+            Ok(())
+        }),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0).to_string();
+    assert!(why.contains("cannot be held"), "{why}");
+    drop(archive);
+    drop(other);
+    untouched(&disk, false);
+    assert_eq!(outcome.written, 0);
+}
+
+#[test]
+fn an_archive_whose_exchange_of_handles_panics_is_told() {
+    let disk = folder();
+    let archive = Archives {
+        written: Box::new(|_| panic!("while it is exchanged")),
+        ..Archives::default()
+    };
+    let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
+
+    let why = withheld(&outcome, 0);
+    assert!(
+        matches!(why, Withheld::Partial { file, .. } if file.ends_with("dir.zip.0.unhoard-partial")),
         "{why}"
     );
     let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
@@ -413,6 +490,24 @@ fn an_archive_swapped_for_another_right_after_it_got_its_name_is_not_taken() {
     let outcome = disk.zip_with("p/dir", &Archives::default(), &Progress::default());
 
     assert!(!forget(Step::KindAsked));
+    let why = withheld(&outcome, 0).to_string();
+    assert!(why.contains("another file took its name"), "{why}");
+    assert!(disk.at("p/dir/a").exists(), "{why}");
+}
+
+/// The disk gives no ids, and what takes the name is a copy of the archive.
+#[test]
+fn a_copy_of_an_archive_is_not_taken_for_it() {
+    let disk = folder();
+    let (named, aside) = (disk.at("p/dir.zip"), disk.at("p/aside"));
+    at(Step::KindAsked, move || {
+        fs::rename(&named, &aside).unwrap();
+        fs::copy(&aside, &named).unwrap();
+        hooks::forget_ids(100);
+    });
+    let outcome = disk.zip_with("p/dir", &Archives::default(), &Progress::default());
+
+    hooks::forget_ids(0);
     let why = withheld(&outcome, 0).to_string();
     assert!(why.contains("another file took its name"), "{why}");
     assert!(disk.at("p/dir/a").exists(), "{why}");

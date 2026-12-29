@@ -89,6 +89,20 @@ impl Platform for Fake<'_> {
     }
 }
 
+/// Device and inode, which `std` does not tell on Windows.
+fn place(metadata: &Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// `std` tells no number of a file on Windows.
 fn number(metadata: &Metadata) -> Option<u64> {
     #[cfg(unix)]
@@ -102,7 +116,7 @@ fn number(metadata: &Metadata) -> Option<u64> {
 
 /// Fails if another file has the name by now, where that can be told.
 fn check_leads(path: &Path, file: &File) -> io::Result<()> {
-    if number(&fs::symlink_metadata(path)?) == number(&file.metadata()?) {
+    if place(&fs::symlink_metadata(path)?) == place(&file.metadata()?) {
         Ok(())
     } else {
         Err(io::ErrorKind::NotFound.into())

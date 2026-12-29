@@ -3,16 +3,17 @@
 
 #![cfg(windows)]
 
+#[path = "support/reparse.rs"]
+mod reparse;
+
 use std::ffi::OsString;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -30,12 +31,12 @@ use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, list_
 use unhoard_win::volume::volume_of;
 use unhoard_win::walk::WalkScanner;
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, EncryptFileW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, GetCompressedFileSizeW,
+    DELETE, EncryptFileW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_GENERIC_READ,
+    GetCompressedFileSizeW,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_DEDUP};
+
+use crate::reparse::set_reparse;
 
 /// Longer than the 260 characters of the old limit.
 fn deep(root: &Path) -> PathBuf {
@@ -602,40 +603,6 @@ fn what_is_in_the_cloud_or_behind_a_link_is_not_read() {
         .unwrap();
     assert!(made.status.success(), "{made:?}");
     assert!(scanned.source().open(inner).is_err());
-}
-
-/// Gives a file a reparse point of the given tag, with its content left as it is.
-fn set_reparse(path: &Path, tag: u32) {
-    let file = OpenOptions::new()
-        .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .unwrap();
-    let payload = [0u8; 16];
-    let mut data = Vec::new();
-    data.extend(tag.to_le_bytes());
-    data.extend((payload.len() as u16).to_le_bytes());
-    data.extend(0u16.to_le_bytes());
-    // Only the tags of others than Microsoft name their owner.
-    if tag & 0x8000_0000 == 0 {
-        data.extend([7u8; 16]);
-    }
-    data.extend(payload);
-    let mut written = 0;
-    // SAFETY: the handle is open for writing and `data` is readable for its length.
-    let set = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            FSCTL_SET_REPARSE_POINT,
-            data.as_ptr().cast(),
-            data.len() as u32,
-            ptr::null_mut(),
-            0,
-            &mut written,
-            ptr::null_mut(),
-        )
-    };
-    assert_ne!(set, 0, "{}", io::Error::last_os_error());
 }
 
 /// The bytes a file takes on the disk.

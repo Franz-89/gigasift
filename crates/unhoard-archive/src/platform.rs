@@ -48,9 +48,9 @@ pub trait Platform: Sync {
     /// one can be by now, which must be left alone.
     ///
     /// Windows removes through the handle. macOS and Linux remove by path only: look
-    /// there right before that `path` leads to the file of the handle, and fail with
-    /// [`io::ErrorKind::NotFound`] if not. A file put there between the look and
-    /// the call is lost, which no call can rule out.
+    /// there right before that `path` leads to the file of the handle, by device and
+    /// inode, and fail with [`io::ErrorKind::NotFound`] if not. A file put there
+    /// between the look and the call is lost, which no call can rule out.
     fn remove(&self, file: &File, path: &Path) -> io::Result<()>;
 
     /// The number of an open file on its volume. `None` in doubt, and where a

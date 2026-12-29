@@ -8,7 +8,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read, Seek};
+use std::io;
 use std::mem;
 use std::os::windows::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -35,13 +35,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
+use super::hooks::{self, Step};
 use super::item::{Grip, Held, Mark, Same, regrip};
 use super::places::protected_places;
 use super::{ArchivePlatform, DupeSource, Receipt, WinPlatform};
 use crate::relative::{SHARE_ALL, reopen};
 use crate::store::Store;
 use crate::volume::QuietErrors;
-use crate::walk::{identity_of, join, os_name, verbatim};
+use crate::walk::{join, os_name, verbatim};
 
 #[cfg(test)]
 mod tests;
@@ -238,7 +239,9 @@ pub enum Withheld {
     NotHeld(String),
     /// A check that panicked left an unfinished archive.
     Partial { file: PathBuf, why: Box<Withheld> },
-    /// The archive was made and stays, and so does the original.
+    /// The archive was made and stays, and so does the original. The next archive of the folder
+    /// needs the same name, so this one has to go first: after a new scan both can be chosen in
+    /// one plan, this one for the Bin.
     ArchiveStays {
         archive: PathBuf,
         why: Box<Withheld>,
@@ -434,6 +437,11 @@ pub fn operate(
 /// [`Skip::NoReceipt`](unhoard_actions::Skip::NoReceipt) on a disk where an item cannot be found
 /// there again, which the user empties by hand. So does a zipped folder that does not hold the same
 /// as its archive, as when a file was away while the archive was made and back before the move.
+///
+/// A zipped folder also stays if anything in it has a stream or a reparse point, which its archive
+/// lacks, or does not tell. That is a [`Status::Failed`](unhoard_actions::Status::Failed) that
+/// names it, and nothing was deleted. If it came while the folder was being deleted, the item is
+/// [`Status::Partial`](unhoard_actions::Status::Partial), and [`Released::lacking`] tells why.
 ///
 /// A copy that [`operate`] looked at without reading it is looked at again. It may have gone to the
 /// Bin itself, in a folder that was zipped after: then the archive stands for it, if it has that
@@ -1156,9 +1164,8 @@ impl Recorder<'_> {
                 Named::Asked | Named::Done(_) => {
                     let (_, written) = temporary.as_ref()?;
                     let there = read_at(&path).ok()?;
-                    let ours = same_as_written(written.as_ref().ok()?, &there);
-                    ours.unwrap_or(false)
-                        .then(|| Err("the rename did not finish".to_owned()))?
+                    let ours = Same::of(written.as_ref().ok()?).ok()? == Same::of(&there).ok()?;
+                    ours.then(|| Err("the rename did not finish".to_owned()))?
                 }
             };
             Some(Made { path, held })
@@ -1186,7 +1193,8 @@ fn hold_published(
     let held = held.map_err(|why| format!("it cannot be held: {why:?}"))?;
     // From here on it keeps the name it has.
     let there = read_at(to).map_err(|error| text(&error))?;
-    let same = same_as_written(&held, &there).map_err(|error| text(&error))?;
+    let known = |file| Same::of(file).map_err(|error| text(&error));
+    let same = known(&held)? == known(&there)?;
     let now = held.metadata().map_err(|error| text(&error))?.len();
     if !same || now != size {
         return Err("another file took its name".to_owned());
@@ -1214,6 +1222,7 @@ fn keep_written(file: File) -> (File, io::Result<()>) {
     };
     // It writes, and what is still open for that changes its dates when it is closed.
     drop(file);
+    hooks::reached(Step::WriterClosed);
     let alone = Grip {
         access,
         share: FILE_SHARE_READ,
@@ -1225,35 +1234,6 @@ fn keep_written(file: File) -> (File, io::Result<()>) {
             // To be renamed or removed all the same.
             let shared = reopen(&beside, access, SHARE_ALL, FILE_OPEN_NO_RECALL);
             (shared.unwrap_or(beside), Err(why))
-        }
-    }
-}
-
-/// Whether `there` is the file that was written. A disk may give no id: then what is in them
-/// tells.
-fn same_as_written(written: &File, there: &File) -> io::Result<bool> {
-    match (identity_of(written), identity_of(there)) {
-        (Some(written), Some(there)) => Ok(written == there),
-        _ => same_content(written, there),
-    }
-}
-
-fn same_content(mut first: &File, mut second: &File) -> io::Result<bool> {
-    let length = first.metadata()?.len();
-    if second.metadata()?.len() != length {
-        return Ok(false);
-    }
-    first.rewind()?;
-    second.rewind()?;
-    let (mut one, mut other) = (vec![0; 1 << 16], vec![0; 1 << 16]);
-    loop {
-        let read = first.read(&mut one)?;
-        if read == 0 {
-            return Ok(true);
-        }
-        second.read_exact(&mut other[..read])?;
-        if one[..read] != other[..read] {
-            return Ok(false);
         }
     }
 }
@@ -1280,16 +1260,20 @@ impl unhoard_archive::Platform for Recorder<'_> {
     }
 
     fn written(&self, temporary: &Path, file: File) -> File {
+        let note = |held| {
+            let mut slot = self
+                .temporary
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = Some((temporary.to_owned(), held));
+        };
+        // For its name to be known also if this panics.
+        note(Err(io::Error::other("it was not held")));
         let (file, alone) = keep_written(self.inner.written(temporary, file));
         // A handle of its own, which stays when that one is closed.
         let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
         let beside = || reopen(&file, FILE_GENERIC_READ, share, FILE_OPEN_NO_RECALL);
-        let held = alone.and_then(|()| beside());
-        let mut slot = self
-            .temporary
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *slot = Some((temporary.to_owned(), held));
+        note(alone.and_then(|()| beside()));
         file
     }
 
@@ -1298,6 +1282,15 @@ impl unhoard_archive::Platform for Recorder<'_> {
             let mut slot = self.named.lock().unwrap_or_else(PoisonError::into_inner);
             *slot = named;
         };
+        // One that others could have changed since it was checked gets no name.
+        let temporary = self
+            .temporary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, Err(why))) = &*temporary {
+            return Err(io::Error::new(why.kind(), why.to_string()));
+        }
+        drop(temporary);
         note(Some((to.to_owned(), Named::Asked)));
         let renamed = self.inner.rename_new(file, from, to);
         renamed.inspect_err(|_| note(None))?;

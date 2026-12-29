@@ -28,7 +28,8 @@
 //! itself is no longer listed. What is left is counted on the disk, not deduced, and is a minimum:
 //! nobody can count what is in a folder that cannot be listed.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
+use std::fmt::Display;
 use std::fs::File;
 use std::io;
 use std::mem;
@@ -143,7 +144,7 @@ impl WinPlatform {
             // It may have left this disk since it was opened, and listing it would bring it back.
             check_local(&own, around.last(), &place)?;
             if bare.is_some() {
-                self.check_all_bare(&own, &name_at(&place))?;
+                self.check_all_bare(&own)?;
             }
             let mut emptying = Emptying {
                 disk: self,
@@ -163,7 +164,7 @@ impl WinPlatform {
             }
         } else {
             if bare.is_some() {
-                check_bare(&own, &name_at(&place))?;
+                check_bare(&own, "the file itself")?;
             }
             mark(&own)?;
             drop(own);
@@ -182,13 +183,17 @@ impl WinPlatform {
         Ok(Deletion::Whole)
     }
 
-    /// [`check_bare`], of a folder with this name and of everything in it.
-    fn check_all_bare(&self, folder: &File, name: &OsStr) -> Result<(), Failure> {
-        check_bare(folder, name)?;
+    /// [`check_bare`], of the folder of an item and of everything in it.
+    fn check_all_bare(&self, folder: &File) -> Result<(), Failure> {
+        check_bare(folder, ITSELF)?;
         let mut check = |folder: &File, _, entry: &walk::Entry| {
+            // Listing such a folder would bring it back, and it was here when it was archived.
+            if is_away(entry.attributes) {
+                return Err(refused(CLOUD_ONLY));
+            }
             let Grip { access, share } = Grip::ASKING;
             let file = open_at(folder, &entry.name, access, share, FILE_OPEN_NO_RECALL);
-            check_bare(&file.map_err(entry_failure)?, &entry.name)?;
+            check_bare(&file.map_err(entry_failure)?, entry.name.display())?;
             Ok(match listed_kind(entry) {
                 Kind::Directory => Next::Enter(entry.file_id),
                 Kind::File | Kind::Link => Next::Pass,
@@ -211,6 +216,9 @@ impl WinPlatform {
         }
     }
 }
+
+/// How the folder of an item is called.
+const ITSELF: &str = "the folder itself";
 
 /// The name of what is at `place` in its folder.
 fn name_at(place: &[u16]) -> OsString {
@@ -378,7 +386,7 @@ impl Emptying<'_> {
         let deletion = hindered.map_or_else(
             || match link_data(&file, told.kind).map_err(entry_failure)? {
                 now if now == leads => {
-                    self.check_bare(&file, place)?;
+                    self.check_bare(&file, entry.name.display())?;
                     mark(&file)
                 }
                 _ => Err(refused("a link has changed since it was approved")),
@@ -418,7 +426,11 @@ impl Emptying<'_> {
                 || {
                     // What is only in the cloud would go with it, and nobody was asked.
                     check_local(&level.folder, above, place)?;
-                    self.check_bare(&level.folder, place)?;
+                    // The item has a name in the Bin that nobody knows.
+                    match level.number {
+                        0 => self.check_bare(&level.folder, ITSELF)?,
+                        _ => self.check_bare(&level.folder, name_at(place).display())?,
+                    }
                     // Windows refuses if anything is in it, and lets nothing in from then on.
                     mark(&level.folder)
                 },
@@ -436,11 +448,11 @@ impl Emptying<'_> {
     }
 
     /// [`check_bare`], where that was asked for, telling the first that fails it.
-    fn check_bare(&self, file: &File, place: &[u16]) -> Result<(), Failure> {
+    fn check_bare(&self, file: &File, name: impl Display) -> Result<(), Failure> {
         let Some(told) = self.bare else {
             return Ok(());
         };
-        check_bare(file, &name_at(place)).inspect_err(|why| {
+        check_bare(file, name).inspect_err(|why| {
             _ = told.set(io_error(why.clone()).to_string());
         })
     }
@@ -509,6 +521,18 @@ pub(super) fn mark(file: &File) -> Result<(), Failure> {
         Err(why) if set_mark(file, false).is_ok() || holds_something(file) => Err(why),
         _ => Ok(()),
     }
+}
+
+/// [`mark`], where nobody looks at the listing after: what is left in doubt is asked of the file,
+/// and fails unless that says that it is marked.
+pub(super) fn mark_surely(file: &File) -> Result<(), Failure> {
+    try_mark(file).or_else(|why| {
+        if is_deleted(file) {
+            return Ok(());
+        }
+        _ = set_mark(file, false);
+        Err(why)
+    })
 }
 
 /// Whether what is open is a folder that lists an entry: no disk marks such a one.
@@ -794,6 +818,20 @@ mod tests {
         });
         assert_eq!(deleted, Err(refused(CLOUD_ONLY)));
         assert_eq!((shown, there(folder.path()).len()), (0, 4));
+    }
+
+    /// Before anything is deleted, as listing it would bring it back.
+    #[test]
+    fn a_folder_that_left_for_the_cloud_is_not_looked_through_for_streams() {
+        let (folder, disk) = some_items();
+        let root = folder.path();
+        fs::create_dir(root.join(r"folder\sub")).unwrap();
+        let held = with_record(&disk, root, "folder");
+        held.bare.set(Default::default()).unwrap();
+        let _listed = hooks::list_as("sub", FILE_ATTRIBUTE_RECALL_ON_OPEN);
+        let deleted = disk.delete(held, &mut |_| true);
+        assert_eq!(deleted, Err(refused(CLOUD_ONLY)));
+        assert!(root.join(r"folder\inner").exists());
     }
 
     /// Whatever cannot tell that the item is gone does not say so.

@@ -463,12 +463,14 @@ pub struct Released<R> {
     /// What kept an item in the Bin by not being as the operation left it.
     pub rescan: Vec<Vec<Vec<u8>>>,
     /// The items that are [`Status::Partial`](unhoard_actions::Status::Partial) because something
-    /// in them got a stream while they were deleted, which their archive does not have: where each
-    /// was, and what has it. That is still in the Bin, and what had gone by then is in the archive.
+    /// in them got a stream or a reparse point while they were deleted, which their archive does
+    /// not have: where each was, and what has it. That is still in the Bin, and what had gone by
+    /// then is in the archive.
     pub lacking: Vec<(Vec<Vec<u8>>, String)>,
     /// The operation with what is still in the Bin, to try again with a new consent. Of its
-    /// [`outcome`](Operated::outcome) `bin` and `in_bin` tell what is there now; all the rest is
-    /// as the operation left it, `results` with what was in the Bin then.
+    /// [`outcome`](Operated::outcome) `bin` and `in_bin` tell what is there now, where an item
+    /// deleted in part counts with all its space; all the rest is as the operation left it,
+    /// `results` with what was in the Bin then.
     pub left: Operated<R>,
 }
 

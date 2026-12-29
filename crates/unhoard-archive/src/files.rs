@@ -17,7 +17,8 @@ pub(crate) const FILE_SHARE_DELETE: u32 = 0x4;
 pub(crate) fn open_surveyed(path: &Path, entry: &Entry) -> Result<File, Error> {
     let failure = |e| entry_failure(path, e);
     // Before opening: a pipe put in its place would block, a link lead elsewhere.
-    if !fs::symlink_metadata(path).map_err(failure)?.is_file() {
+    let listed = fs::symlink_metadata(path).map_err(failure)?;
+    if !listed.is_file() || is_away(&listed) {
         return Err(ErrorKind::Changed(path.to_owned()).into());
     }
     let file = open_for_reading(path).map_err(failure)?;
