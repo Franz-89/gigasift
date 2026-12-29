@@ -296,6 +296,25 @@ fn a_place_protected_since_refuses_everything() {
 }
 
 #[test]
+fn a_warning_that_the_second_review_did_not_show_refuses_everything() {
+    let (disk, first) = too_large();
+    let plan = review(&disk, &first);
+    let progress = Progress::default();
+    let mut with = with(&disk, &progress);
+    with.places = vec![Place {
+        node: disk.node("q"),
+        kind: PlaceKind::Synced,
+    }];
+
+    let error = delete(&disk, plan, with).unwrap_err();
+
+    let why = NotBegun::of(&error);
+    let warned = matches!(why, Some(NotBegun::Warned { node, .. }) if *node == disk.node("q/x"));
+    assert!(warned, "{error:?}");
+    whole(&disk);
+}
+
+#[test]
 fn a_final_plan_of_another_tree_is_refused() {
     let (disk, first) = too_large();
     let plan = review(&disk, &first);

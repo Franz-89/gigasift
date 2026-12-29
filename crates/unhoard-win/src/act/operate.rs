@@ -18,8 +18,8 @@ use std::thread;
 use std::time::Duration;
 
 use unhoard_actions::{
-    Action, Failure, FinalPlan, Guard, Irrevocable, Item, Ledger, Outcome, Place, Plan, Platform,
-    Prepared, Status, Verdict, run,
+    Action, Failure, FinalPlan, Guard, Irrevocable, Item, ItemWarning, Ledger, Outcome, Place,
+    Plan, Platform, Prepared, Status, Verdict, run,
 };
 use unhoard_archive::{
     ErrorKind, Facts, Options, Survey, check_unchanged, create, estimate, survey,
@@ -45,6 +45,7 @@ use crate::walk::{identity_of, join, os_name, verbatim};
 #[cfg(test)]
 mod tests;
 
+mod begun;
 mod forgood;
 mod kept;
 mod notes;
@@ -54,6 +55,7 @@ mod stays;
 use forgood::delete_checked;
 pub use forgood::{LostCopies, SecondReview, delete_for_good};
 
+pub use begun::NotBegun;
 use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
 use kept::{
@@ -72,7 +74,9 @@ use stays::{Archived, Looked, Stays};
 /// of no known date or with several names. For a folder one such file in it is enough, whatever is
 /// taken.
 ///
-/// `platform` must be the one made for the tree of the plan.
+/// `platform` must be the one made for the tree of the plan. The groups must have been found in
+/// that tree, else this fails with [`NotBegun::OtherSearch`]: after a new scan the duplicates have
+/// to be searched for again.
 ///
 /// The groups can be older than what was read again into the tree, as [`Outcome::rescan`] asks
 /// for. A member stays only if the tree has it as the search saw it, which
@@ -80,12 +84,29 @@ use stays::{Archived, Looked, Stays};
 /// is a folder with any change in it, nor, where ids do not stay with their files, what was moved
 /// or renamed. Copies that came up since are only known after a new search. Written to with size
 /// and date kept, to the second, a member is not told apart.
-pub fn left_without_copy(platform: &WinPlatform, plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
+pub fn left_without_copy(
+    platform: &WinPlatform,
+    plan: &Plan<'_>,
+    groups: &[Group],
+) -> io::Result<Vec<usize>> {
     let tree = plan.tree();
+    check_searched(tree, groups)?;
     let parent_of = |node| tree.parent(node);
     let lasting = |file_id| platform.lasting_id(file_id);
     let mut entries = Entries::new(tree, lasting);
-    lost_groups(tree, plan.items(), groups, parent_of, &mut entries)
+    Ok(lost_groups(
+        tree,
+        plan.items(),
+        groups,
+        parent_of,
+        &mut entries,
+    ))
+}
+
+/// Refuses groups of duplicates that were not found in `tree`.
+fn check_searched(tree: &Tree, groups: &[Group]) -> Result<(), NotBegun> {
+    let of_tree = groups.iter().all(|group| group.tree == tree.number());
+    of_tree.then_some(()).ok_or(NotBegun::OtherSearch)
 }
 
 /// The groups that `items` take from and of which no copy stays once these are gone. The parents
@@ -357,15 +378,17 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// FAT32) no log opens, so nothing is moved.
 ///
 /// The protected places are read anew, and nothing at all is done if one of them no longer
-/// allows an item of the plan. What happened is in
+/// allows an item of the plan, or if an item has a warning by now that the plan did not show. What
+/// happened is in
 /// [`Operated::outcome`]: the reason of [`Skip::Refused`](unhoard_actions::Skip::Refused) is a
 /// [`Withheld`]. The tree is brought up to date with
 /// [`Tree::apply`](unhoard_core::tree::Tree::apply) and by reading again what
 /// [`Outcome::rescan`] names.
 ///
 /// Fails, with nothing done, if `platform` was made for another tree, also one of the same
-/// folder, if an item is now protected or the protected places cannot be read, or if the log
-/// cannot be written or lies in what the plan moves. The log is locked while it runs: another
+/// folder, or the duplicates were found in another one, if an item is now protected or has another
+/// warning, or the protected places cannot be read, or if the log cannot be written or lies in what
+/// the plan moves. [`NotBegun::of`] tells which. The log is locked while it runs: another
 /// operation of the user, in this process or another, fails with [`io::ErrorKind::WouldBlock`].
 ///
 /// ```no_run
@@ -394,7 +417,7 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// let plan = Plan::new(&guard, &requests);
 /// let groups = Vec::new();
 /// // Shown with the plan, before anything is done.
-/// let _lost = left_without_copy(&platform, &plan, &groups);
+/// let _lost = left_without_copy(&platform, &plan, &groups)?;
 ///
 /// let operated = operate(&platform, &plan, &groups, &progress)?;
 /// drop((plan, guard));
@@ -419,7 +442,7 @@ pub fn operate(
     kept_copies: &[Group],
     progress: &Progress,
 ) -> io::Result<Operated<Receipt>> {
-    let folder = log_folder()?;
+    let folder = log_folder().map_err(NotBegun::Log)?;
     let source = DupeSource::new(platform, plan.tree());
     let parts = Parts {
         platform,
@@ -500,12 +523,14 @@ pub(crate) fn operate_checked<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
+    check_searched(plan.tree(), kept_copies)?;
     allowed(parts.platform, plan.tree(), plan.items(), places)?;
     operate_with(plan, parts, kept_copies, folder, progress)
 }
 
 /// Refuses, before anything is done, a tree that the platform was not made for, and items of
-/// which one is no longer allowed by the places as `places` reads them now.
+/// which one is no longer allowed by the places as `places` reads them now, or allowed with
+/// another warning than the one it was shown with.
 fn allowed<P: OnDisk>(
     platform: &P,
     tree: &Tree,
@@ -513,26 +538,36 @@ fn allowed<P: OnDisk>(
     places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
 ) -> io::Result<()> {
     if !platform.made_for(tree) {
-        return Err(refused(
-            "the plan is not of the scan that this platform was made for".to_owned(),
-        ));
+        return Err(NotBegun::OtherScan.into());
     }
     let root = PathBuf::from(os_name(tree.name(tree.root())));
     let places = places(tree, &root)?;
     let guard = Guard::new(tree, &places).map_err(io::Error::other)?;
-    let now_refused = |item: &&Item| matches!(guard.verdict(item.node), Verdict::Refused(_));
-    if let Some(item) = items.iter().find(now_refused) {
-        let path = shown(&owned(&tree.path(item.node)));
-        return Err(refused(format!(
-            "{} is protected now, so the plan must be made again",
-            path.display()
-        )));
+    let mut warned = None;
+    for item in items {
+        let node = item.node;
+        let path = || shown(&owned(&tree.path(node)));
+        match guard.verdict(node) {
+            Verdict::Refused(refusal) => {
+                let path = path();
+                return Err(NotBegun::Protected {
+                    node,
+                    path,
+                    refusal,
+                }
+                .into());
+            }
+            Verdict::Warned(warning) if !item.warnings.contains(&ItemWarning::Guard(warning)) => {
+                warned.get_or_insert_with(|| NotBegun::Warned {
+                    node,
+                    path: path(),
+                    warning,
+                });
+            }
+            _ => {}
+        }
     }
-    Ok(())
-}
-
-fn refused(why: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, why)
+    warned.map_or(Ok(()), |why| Err(why.into()))
 }
 
 /// The protected places as they are now.
@@ -563,7 +598,8 @@ where
     P::Held: AsRef<Held>,
 {
     let (_held, mut journal) =
-        open_journal(folder, |log| check_outside(plan.tree(), plan.items(), log))?;
+        open_journal(folder, |log| check_outside(plan.tree(), plan.items(), log))
+            .map_err(NotBegun::Log)?;
     Ok(carry(plan, parts, kept_copies, &mut journal, progress))
 }
 
@@ -977,6 +1013,7 @@ impl<'a> Copies<'a> {
             let keep = keep.ok_or((Withheld::NoCopyStays, None))?;
             // `verify` reads nothing of the other members, but would go through all of them.
             let pair = Group {
+                tree: group.tree,
                 kind: group.kind,
                 members: vec![keep, node],
                 // The tree was asked about both already.

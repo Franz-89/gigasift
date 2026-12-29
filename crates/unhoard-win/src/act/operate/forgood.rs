@@ -108,9 +108,7 @@ impl<R> Operated<R> {
     ) -> io::Result<SecondReview<'t>> {
         let origin = platform.origin();
         if origin != self.origin {
-            return Err(refused(
-                "the operation was carried out on another disk or folder".to_owned(),
-            ));
+            return Err(NotBegun::OtherDisk.into());
         }
         let chosen: BTreeSet<usize> = chosen.iter().copied().collect();
         let set_aside = &self.outcome.set_aside;
@@ -118,13 +116,13 @@ impl<R> Operated<R> {
             .into_iter()
             .map(|place| set_aside.get(place).cloned());
         let chosen: Option<Vec<_>> = chosen.collect();
-        let chosen = chosen
-            .ok_or_else(|| refused("the operation did not set aside as many items".to_owned()))?;
+        let chosen = chosen.ok_or_else(|| {
+            let why = "the operation did not set aside as many items";
+            io::Error::new(io::ErrorKind::InvalidInput, why)
+        })?;
         let plan = review_set_aside(guard, &chosen, platform);
         if !platform.made_for(plan.tree()) {
-            return Err(refused(
-                "the tree is not that of the scan that this platform was made for".to_owned(),
-            ));
+            return Err(NotBegun::OtherScan.into());
         }
         let lasting = |file_id| platform.lasting_id(file_id);
         let mut entries = Entries::new(plan.tree(), lasting);
@@ -174,7 +172,8 @@ pub struct LostCopies {
 /// [`Operated::review_again`] gives.
 ///
 /// The protected places are read anew, and the log is that of [`operate`]. Nothing at all is
-/// done in the cases in which [`operate`] does nothing, nor if `platform` is another one. What
+/// done in the cases in which [`operate`] does nothing, a warning that the review did not show
+/// among them, nor if `platform` is another one; [`NotBegun::of`] tells which it is. What
 /// happened is in the returned [`Outcome`], of which nothing is in the Bin: the reason of
 /// [`Skip::Refused`](unhoard_actions::Skip::Refused) is a [`Withheld`], and the tree is brought up
 /// to date as after [`operate`].
@@ -214,7 +213,7 @@ pub struct LostCopies {
 /// for item in plan.items() {
 ///     println!("{:?}", tree.path(item.node));
 /// }
-/// for group in left_without_copy(&platform, &plan, &groups) {
+/// for group in left_without_copy(&platform, &plan, &groups)? {
 ///     println!("No copy of the duplicates {group} would stay.");
 /// }
 /// if !yes("Move these to the Bin?")? {
@@ -255,7 +254,7 @@ pub fn delete_for_good(
     consent: Irrevocable,
     progress: &Progress,
 ) -> io::Result<Outcome<Receipt>> {
-    let folder = log_folder()?;
+    let folder = log_folder().map_err(NotBegun::Log)?;
     let source = DupeSource::new(platform, review.plan.tree());
     let parts = Parts {
         platform,
@@ -398,13 +397,12 @@ where
     let tree = plan.tree();
     allowed(parts.platform, tree, plan.items(), places)?;
     if origin != parts.platform.origin() {
-        return Err(refused(
-            "the review was made with a platform of another disk or folder".to_owned(),
-        ));
+        return Err(NotBegun::OtherDisk.into());
     }
     // The plan is given away below, while the folder of the log is still held.
     let items = plan.items().to_vec();
-    let (_held, mut journal) = open_journal(folder, |log| check_outside(tree, &items, log))?;
+    let (_held, mut journal) =
+        open_journal(folder, |log| check_outside(tree, &items, log)).map_err(NotBegun::Log)?;
 
     let untold = taken.into_iter().filter(|group| !group.lost);
     let lasting = |file_id| parts.platform.lasting_id(file_id);

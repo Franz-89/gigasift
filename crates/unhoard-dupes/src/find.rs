@@ -19,6 +19,9 @@ pub enum Kind {
 /// Two or more nodes with the same content.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Group {
+    /// The tree that was searched, by its [`Tree::number`]. The numbers below are those of this
+    /// tree alone: after a new scan the duplicates have to be searched for again.
+    pub tree: u64,
     pub kind: Kind,
     /// In node order. What an operation moved is to be taken out, with [`Group::remove`].
     pub members: Vec<NodeId>,

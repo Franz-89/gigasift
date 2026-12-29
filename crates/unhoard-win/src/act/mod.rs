@@ -32,8 +32,8 @@ pub use archive::ArchivePlatform;
 pub use bin::Receipt;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 pub use operate::{
-    Altered, LostCopies, Operated, Released, SecondReview, Unkept, Withheld, delete_for_good, free,
-    journal_path, left_without_copy, operate,
+    Altered, LostCopies, NotBegun, Operated, Released, SecondReview, Unkept, Withheld,
+    delete_for_good, free, journal_path, left_without_copy, operate,
 };
 
 use bin::{Cards, Shell};

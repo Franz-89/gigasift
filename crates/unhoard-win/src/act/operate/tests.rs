@@ -384,6 +384,7 @@ impl Disk {
         for group in groups {
             let seen = group.members.iter().map(|&member| sums.of(member).unwrap());
             group.seen = seen.collect();
+            group.tree = self.tree.number();
         }
     }
 

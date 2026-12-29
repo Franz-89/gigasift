@@ -464,6 +464,7 @@ impl Noted {
             }
             if let Some(&keep) = members.first() {
                 again.groups.push(Group {
+                    tree: tree.number(),
                     members,
                     seen,
                     keep,

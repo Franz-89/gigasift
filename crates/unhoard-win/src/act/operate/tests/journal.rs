@@ -161,6 +161,9 @@ fn nothing_is_done_while_another_process_has_the_log() {
 
     assert_eq!(operated.kind(), io::ErrorKind::WouldBlock, "{operated}");
     assert_eq!(reviewed.kind(), io::ErrorKind::WouldBlock, "{reviewed}");
+    for error in [operated, reviewed] {
+        assert!(matches!(NotBegun::of(&error), Some(NotBegun::Log(_))));
+    }
     let Some(Stop::Ledger { error, .. }) = &freed.stopped else {
         panic!("{:?}", freed.stopped);
     };

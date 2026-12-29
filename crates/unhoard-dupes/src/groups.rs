@@ -108,6 +108,7 @@ fn settle(tree: &Tree, places: &mut Places<'_>, kind: Kind, alike: Alike) -> Opt
     let (keep, reason) = places.choose(&members);
     let recoverable = recoverable(tree, kind, &members, keep)?;
     Some(Group {
+        tree: tree.number(),
         kind,
         members,
         // Only once all groups are known.

@@ -14,7 +14,7 @@ use crate::act::hooks::{Step, at, forget};
 use crate::act::operate::notes::{Entries, LIKES, Noted};
 
 fn told(disk: &Disk, groups: &[Group], recycle: &[&str]) -> Vec<usize> {
-    left_without_copy(&disk.win, &disk.plan(recycle, &[]), groups)
+    left_without_copy(&disk.win, &disk.plan(recycle, &[]), groups).unwrap()
 }
 
 /// The tree gets a file with the content of the others and their date, which is not on the disk.
@@ -109,7 +109,10 @@ fn a_changed_member_is_not_what_the_look_finds() {
     rewritten(&mut disk);
     fs::remove_file(disk.at("r/dir/x")).unwrap();
     let plan = disk.plan(&["p/dir"], &[]);
-    assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0; 0]);
+    assert_eq!(
+        left_without_copy(&disk.win, &plan, &groups).unwrap(),
+        [0; 0]
+    );
 
     let outcome = disk.operate(&plan, &groups);
 
