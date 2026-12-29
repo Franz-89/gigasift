@@ -138,3 +138,18 @@ fn a_run_without_permanently_says_nothing_of_it() {
     assert_eq!(ran.exit, 0, "{}{}", ran.out, ran.err);
     assert!(!ran.out.contains("found there again"), "{}", ran.out);
 }
+
+#[test]
+fn a_dry_run_exits_as_the_run_that_leaves_it_in_the_bin() {
+    let pc = without_finding();
+
+    let ran = delete(&pc, &[C_OLD, "--permanently", "--dry-run"], None);
+
+    assert_eq!(ran.exit, 3, "{}{}", ran.out, ran.err);
+    assert!(
+        ran.out.contains("cannot be found there again"),
+        "{}",
+        ran.out
+    );
+    untouched(&pc);
+}

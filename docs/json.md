@@ -228,7 +228,10 @@ Each of `items`:
 
 `reason` is null for `deleted`, `partly_deleted`, `not_reached`, and for an `in_bin` that simply
 worked. An item that stays in the Recycle Bin after an attempt to delete it has `outcome` `in_bin`
-and a `reason`: one of those for `skipped`, or the words `skipped` or `not_reached`.
+and a `reason`: one of those for `skipped`, or the words `skipped` or `not_reached`. With
+`permanently`, on a disk where nothing can be found again in the Recycle Bin, such as exFAT, no
+deletion is tried: the item is `in_bin` with `action` `delete_from_bin` and `reason`
+`not_found_in_bin`, and the log has only its move.
 
 ### Reasons with set_aside, and with skipped for zip
 
@@ -269,7 +272,9 @@ and a `reason`: one of those for `skipped`, or the words `skipped` or `not_reach
 - Its disk or folder could not be looked at: `cancelled`, `scan_failed`, `root_unreadable`,
   `places_unknown`, `place_unreadable`, `scan_outdated`, `unsupported_place`.
 - `zip` only: `zip_needs_folder`, `zip_link`, `zip_several_names`, `zip_cloud_only`, `cannot_zip`
-  (it holds something a zip cannot keep), `zip_exists`.
+  (it holds something a zip cannot keep), `zip_exists`, `zip_network_volume` (no zip is made on a
+  network drive), `zip_no_change_time` (nor on a disk that keeps no time of the last change, such
+  as exFAT).
 - `duplicates --delete` only: `last_copy`, or a reason of `not_begun`.
 
 ```json

@@ -445,7 +445,8 @@ fn stopped_by_the_list(args: &RemoveArgs, report: &Report) -> Option<Exit> {
 
 /// As the run would end if all of it went well.
 fn dry_exit(args: &RemoveArgs, report: &Report) -> Exit {
-    stopped_by_the_list(args, report).unwrap_or(match report.leaves_out() {
+    let not_all = report.leaves_out() || !report.not_found_again.is_empty();
+    stopped_by_the_list(args, report).unwrap_or(match not_all {
         true => Exit::Partly,
         false => Exit::Done,
     })
