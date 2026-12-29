@@ -30,6 +30,11 @@ const PATIENCE: Duration = Duration::from_secs(300);
 /// A program throws away what was typed before its question was shown: the answer is typed only
 /// once it has had time to do so.
 const BEFORE_TYPING: Duration = Duration::from_secs(3);
+/// Starts the program named in the first variable, with the arguments that are the lines of the
+/// second, once the console holds a key. It only looks: what was typed stays for the program.
+const ONCE_TYPED: &str = "while (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 20 }; \
+                          $a = $env:UNHOARD_TEST_ARGUMENTS -split [char]10; \
+                          & $env:UNHOARD_TEST_STARTED @a; exit $LASTEXITCODE";
 
 pub struct Console {
     screen: HPCON,
@@ -88,6 +93,27 @@ impl Console {
         }
     }
 
+    /// Starts the program only once the console holds `line`, so that it was typed before the
+    /// program ran, however long anything takes. Keys sent to a console that already runs it
+    /// arrive on the console's own time, which can be after a question that was asked later.
+    #[track_caller]
+    pub fn start_after_typing(
+        program: &Path,
+        arguments: &[&OsStr],
+        variables: &[(&str, &OsStr)],
+        line: &str,
+    ) -> Self {
+        refuse_consent_elsewhere(line);
+        let lines = arguments.join(OsStr::new("\n"));
+        let mut all = variables.to_vec();
+        all.push(("UNHOARD_TEST_STARTED", program.as_os_str()));
+        all.push(("UNHOARD_TEST_ARGUMENTS", &lines));
+        let shell = ["-NoProfile", "-NonInteractive", "-Command", ONCE_TYPED].map(OsStr::new);
+        let mut console = Self::start_with(Path::new("powershell.exe"), &shell, &all);
+        console.send(line);
+        console
+    }
+
     /// All that was written so far, without the sequences that move and paint.
     fn text(&self) -> String {
         plain(&self.shown.lock().unwrap())
@@ -122,19 +148,22 @@ impl Console {
     #[track_caller]
     pub fn type_line(&mut self, line: &str) {
         thread::sleep(BEFORE_TYPING);
-        self.type_ahead(line);
+        refuse_consent_elsewhere(line);
+        self.send(line);
     }
 
-    /// Types without waiting, so also before the program asks anything.
-    #[track_caller]
-    pub fn type_ahead(&mut self, line: &str) {
-        refuse_consent_elsewhere(line);
+    fn send(&mut self, line: &str) {
         self.keys.write_all(format!("{line}\r").as_bytes()).unwrap();
     }
 
-    /// Whether the program has not ended after the time in which it would have acted on an answer.
-    pub fn still_runs(&self) -> bool {
-        !self.has_ended(BEFORE_TYPING)
+    /// Fails if the program ends within the time in which it would have acted on an answer.
+    #[track_caller]
+    pub fn assert_still_runs(&self) {
+        if self.has_ended(BEFORE_TYPING) {
+            // The console may still be writing.
+            thread::sleep(Duration::from_secs(1));
+            panic!("the program has ended:\n{}", self.text());
+        }
     }
 
     pub fn press_ctrl_c(&mut self) {

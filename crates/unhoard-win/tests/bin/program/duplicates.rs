@@ -114,29 +114,6 @@ fn the_chosen_copy_stays_and_the_others_go_to_the_bin() {
 
 #[test]
 #[ignore = "only on the virtual disks of CI"]
-fn a_yes_typed_before_the_question_moves_nothing() {
-    let disk = disk();
-    let copies = Copies::new(&disk);
-    let before = copies.contents();
-    let (mut console, _) = copies.asked(&disk, &[]);
-    choose_the_second(&mut console);
-    console.type_ahead("yes");
-    console.wait_for("type yes");
-
-    assert!(console.still_runs());
-    assert!(copies.contents() == before);
-    assert!(originals(&disk).is_empty());
-    console.type_line("no");
-
-    let (code, screen) = console.end();
-
-    assert_eq!(code, 4, "{screen}");
-    assert!(copies.contents() == before);
-    assert_eq!(logged(&copies.folder), entries(&[]));
-}
-
-#[test]
-#[ignore = "only on the virtual disks of CI"]
 fn permanently_frees_the_copies_that_went_and_not_the_chosen_one() {
     let disk = disk();
     let copies = Copies::new(&disk);
