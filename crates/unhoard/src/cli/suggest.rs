@@ -45,6 +45,12 @@ fn key(question: &Question) -> (u8, NodeId, Vec<NodeId>) {
     }
 }
 
+/// The bytes that asking about the use of `node` may settle, for each entry to be asked about.
+fn worth(tree: &Tree, node: NodeId) -> u64 {
+    let totals = tree.totals(node);
+    totals.allocated / totals.files.saturating_add(totals.dirs).max(1)
+}
+
 /// The entry a question is about.
 fn subject(question: &Question) -> NodeId {
     match *question {
@@ -63,7 +69,8 @@ fn largest_first(tree: &Tree, nodes: &[NodeId]) -> Vec<NodeId> {
 fn settle(
     tree: &Tree,
     suggest: impl Fn(&[Answer]) -> Outcome,
-    mut answer: impl FnMut(&Question, Instant) -> Option<Answer>,
+    mut in_use: impl FnMut(&[NodeId], Instant) -> Vec<Answer>,
+    mut answer: impl FnMut(&Question) -> Option<Answer>,
     now: impl Fn() -> Instant,
     stopped: impl Fn() -> bool,
 ) -> Option<Settled> {
@@ -97,29 +104,33 @@ fn settle(
         }
         batch.sort_by_key(|&question| Reverse(tree.totals(subject(question)).allocated));
         let before = answers.len();
+        let mut used = Vec::new();
         for question in batch {
             if stopped() {
                 return None;
             }
             asked.insert(key(question));
             match *question {
-                Question::InUse(node) => {
-                    let until = *in_use_until.get_or_insert_with(|| now() + IN_USE_TIME);
-                    if now() < until {
-                        answers.extend(answer(question, until));
-                    } else {
-                        answers.push(Answer::InUseUnknown(node));
-                    }
-                }
+                Question::InUse(node) => used.push(node),
                 Question::ZipSaving { .. } => {
                     let until = *zips_until.get_or_insert_with(|| now() + ZIP_TIME);
                     if now() < until {
-                        answers.extend(answer(question, until));
+                        answers.extend(answer(question));
                     } else {
                         not_estimated += 1;
                     }
                 }
-                Question::Versioned(_) => answers.extend(answer(question, now())),
+                Question::Versioned(_) => answers.extend(answer(question)),
+            }
+        }
+        if !used.is_empty() {
+            // So that many small entries do not take the time of a few large ones.
+            used.sort_by_key(|&node| Reverse(worth(tree, node)));
+            let until = *in_use_until.get_or_insert_with(|| now() + IN_USE_TIME);
+            if now() < until {
+                answers.extend(in_use(&used, until));
+            } else {
+                answers.extend(used.into_iter().map(Answer::InUseUnknown));
             }
         }
         // The same answers would only bring the same questions back.
@@ -288,7 +299,7 @@ pub fn run(args: &SuggestArgs, out: &mut impl Write) -> Result<Exit, Failure> {
         opened.save(store);
     }
     if let Some(error) = &opened.save_error {
-        warn(&format!("the scan was not saved: {error}"));
+        warn(&words::scan_not_saved(&error.to_string()));
     }
 
     // Held to the end, so that Ctrl+C stops the command in its own words.
@@ -335,7 +346,7 @@ fn ask(tree: &Tree, known: &Known, stopped: impl Fn() -> bool) -> Option<Settled
             .clone()
     };
     let show = |text: String| *status.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
-    let (checked, estimated, zips) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    let (estimated, zips) = (Cell::new(0), Cell::new(0));
     watch_saying(line, || {
         settle(
             tree,
@@ -346,18 +357,18 @@ fn ask(tree: &Tree, known: &Known, stopped: impl Fn() -> bool) -> Option<Settled
                 zips.set(estimated.get() + open.count());
                 outcome
             },
-            |question, until| {
-                match question {
-                    Question::ZipSaving { .. } => {
-                        estimated.set(estimated.get() + 1);
-                        show(words::estimating(estimated.get(), zips.get()));
-                    }
-                    _ => {
-                        checked.set(checked.get() + 1);
-                        show(words::checking_use(checked.get()));
-                    }
+            |nodes, until| {
+                show(words::checking_use(nodes.len()));
+                known.answers_in_use(tree, nodes, until)
+            },
+            |question| {
+                // Git answers at once: only an estimate takes long enough to be told of.
+                if matches!(question, Question::ZipSaving { .. }) {
+                    estimated.set(estimated.get() + 1);
+                    show(words::estimating(estimated.get(), zips.get()));
                 }
-                known.answer(tree, question, until)
+                // No question of these has a time of its own.
+                known.answer(tree, question, Instant::now())
             },
             Instant::now,
             stopped,

@@ -96,58 +96,78 @@ fn clock(step: Duration) -> impl Fn() -> Instant {
     }
 }
 
+/// Says of each that nobody uses it.
+fn free(nodes: &[NodeId], _: Instant) -> Vec<Answer> {
+    nodes
+        .iter()
+        .map(|&node| Answer::InUse(node, false))
+        .collect()
+}
+
 #[test]
-fn use_is_asked_of_the_largest_first_until_one_time_for_all() {
+fn use_is_asked_at_once_of_the_most_bytes_for_each_entry_first() {
     let tree = built(&[
-        (r"Temp\small", MIB, 30),
+        (r"Temp\job\a", 2 * MIB, 30),
+        (r"Temp\job\b", 2 * MIB, 30),
+        (r"Temp\job\c", 2 * MIB, 30),
         (r"Temp\large", 3 * MIB, 30),
-        (r"Temp\middle", 2 * MIB, 30),
+        (r"Temp\small", MIB, 30),
     ]);
     let places = temporary(&tree);
     let asked = RefCell::new(Vec::new());
     let start = Instant::now();
-    let now = Cell::new(start);
 
-    let settled = settle(
+    settle(
         &tree,
         rules(&tree, &places),
-        |question, until| {
-            let &Question::InUse(node) = question else {
-                panic!("{question:?}");
-            };
-            asked.borrow_mut().push((node, until));
-            // Each answer takes this long.
-            now.set(now.get() + Duration::from_secs(20));
-            Some(Answer::InUse(node, false))
+        |nodes, until| {
+            asked.borrow_mut().push((nodes.to_vec(), until));
+            free(nodes, until)
         },
+        |question| panic!("{question:?}"),
+        || start,
+        || false,
+    )
+    .unwrap();
+
+    // 3 MiB for one entry, then less than 2 MiB for each of the folder, then 1 MiB.
+    let order = [r"Temp\large", r"Temp\job", r"Temp\small"].map(|path| node(&tree, path));
+    assert_eq!(*asked.borrow(), [(order.to_vec(), start + IN_USE_TIME)]);
+}
+
+#[test]
+fn use_that_comes_up_past_the_time_is_not_asked() {
+    let tree = built(&[("a", MIB, 30), ("b", MIB, 30)]);
+    let [a, b] = ["a", "b"].map(|name| node(&tree, name));
+    let asked = RefCell::new(Vec::new());
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let seen = RefCell::new(Vec::new());
+
+    settle(
+        &tree,
+        |answers| {
+            *seen.borrow_mut() = answers.to_vec();
+            match answers.len() {
+                0 => outcome(vec![Question::InUse(a)]),
+                _ => outcome(vec![Question::InUse(b)]),
+            }
+        },
+        |nodes, until| {
+            asked.borrow_mut().extend_from_slice(nodes);
+            now.set(now.get() + IN_USE_TIME);
+            free(nodes, until)
+        },
+        |question| panic!("{question:?}"),
         || now.get(),
         || false,
     )
     .unwrap();
 
-    let until = start + IN_USE_TIME;
-    let at = |path| node(&tree, path);
+    assert_eq!(*asked.borrow(), [a]);
     assert_eq!(
-        *asked.borrow(),
-        [(at(r"Temp\large"), until), (at(r"Temp\middle"), until)]
-    );
-    // The last one is past the time: not asked, and not safe.
-    let told: Vec<_> = settled
-        .outcome
-        .suggestions
-        .iter()
-        .map(|s| (s.level, s.nodes.clone(), s.evidence.use_unchecked))
-        .collect();
-    assert_eq!(
-        told,
-        [
-            (
-                Level::Safe,
-                vec![at(r"Temp\large"), at(r"Temp\middle")],
-                false
-            ),
-            (Level::Review, vec![at(r"Temp\small")], true),
-        ]
+        *seen.borrow(),
+        [Answer::InUse(a, false), Answer::InUseUnknown(b)]
     );
 }
 
@@ -160,11 +180,12 @@ fn a_question_without_an_answer_is_not_asked_again_and_the_asking_ends() {
     let settled = settle(
         &tree,
         rules(&tree, &places),
-        |_, _| {
-            asked.set(asked.get() + 1);
+        |nodes, _| {
+            asked.set(asked.get() + nodes.len());
             assert!(asked.get() <= 2, "asked again");
-            None
+            Vec::new()
         },
+        |question| panic!("{question:?}"),
         Instant::now,
         || false,
     )
@@ -200,7 +221,8 @@ fn zips_are_estimated_last_largest_first_and_not_past_their_time() {
     let settled = settle(
         &tree,
         |_| outcome(questions.clone()),
-        |question, _| {
+        |nodes, _| panic!("{nodes:?}"),
+        |question| {
             asked.borrow_mut().push(question.clone());
             None
         },
@@ -223,6 +245,7 @@ fn nothing_is_asked_once_stopped() {
         &tree,
         rules(&tree, &places),
         |_, _| panic!("asked"),
+        |_| panic!("asked"),
         Instant::now,
         || true,
     );
@@ -467,10 +490,8 @@ fn what_lies_inside_something_suggested_is_not_counted_again() {
     let settled = settle(
         &tree,
         rules(&tree, &places),
-        |question, _| match *question {
-            Question::InUse(node) => Some(Answer::InUse(node, false)),
-            _ => None,
-        },
+        free,
+        |_| None,
         Instant::now,
         || false,
     )

@@ -1035,8 +1035,9 @@ pub fn not_estimated(folders: usize) -> String {
     format!("There was no time to estimate a zip of {folders}.")
 }
 
-pub fn checking_use(done: usize) -> String {
-    format!("Checking what is in use: {done} checked")
+pub fn checking_use(items: usize) -> String {
+    let items = counted(items as u64, "item", "items");
+    format!("Checking what is in use: {items}")
 }
 
 pub fn estimating(done: usize, of: usize) -> String {
