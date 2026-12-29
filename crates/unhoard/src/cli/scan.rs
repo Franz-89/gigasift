@@ -44,9 +44,11 @@ pub fn bench_read(drive: &Path, out: &mut impl Write) -> Result<(), Failure> {
         NtfsScanner::new(&volume).read_only(&progress)
     })
     .map_err(fail)?;
+    let bytes = progress.bytes_done();
+    drop(progress);
     let value = json!({
         "read_seconds": started.elapsed().as_secs_f64(),
-        "bytes": progress.bytes_done(),
+        "bytes": bytes,
         "peak_memory": peak_memory(),
     });
     serde_json::to_writer_pretty(&mut *out, &value).map_err(io::Error::from)?;
@@ -100,10 +102,14 @@ pub fn run(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
         ));
     };
     let scanning = Instant::now();
-    let progress = progress();
-    let opened = watch(&progress, "Scanning", || {
-        open_unsaved(&target, store.as_ref(), args.full, &progress, on_fallback)
-    })
+    // Dropped with the scan: from here on Ctrl+C ends the program, also in a slow save, which
+    // leaves the saved scan of before in place.
+    let opened = {
+        let progress = progress();
+        watch(&progress, "Scanning", || {
+            open_unsaved(&target, store.as_ref(), args.full, &progress, on_fallback)
+        })
+    }
     .map_err(fail)?;
     let mut report = Report {
         opened,
@@ -248,40 +254,52 @@ fn write_report_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         .into_iter()
         .map(|id| json!({ "path": full_path(tree, id), "allocated": tree.totals(id).allocated }))
         .collect();
-    let mut value = json!({
-        "method": match report.opened.outcome.method {
-            Method::FileIndex => "file_index",
-            Method::Walk => "walk",
-        },
-        "full_scan_reason": report.opened.full_scan_reason.map(reason_name),
-        "scan_seconds": report.scan_seconds,
-        "total_seconds": report.started.elapsed().as_secs_f64(),
-        "files": totals.files,
-        "dirs": totals.dirs,
-        "logical": totals.logical,
-        "allocated": totals.allocated,
-        "volume_used": report.volume_used,
-        // Signed: a tree that counts more than the volume uses must show.
-        "unattributed": report.volume_used.map(|used| {
-            let rest = unattributed(used, totals.allocated);
-            rest.clamp(i64::MIN.into(), i64::MAX.into()) as i64
-        }),
-        "unreadable": report.opened.outcome.unreadable,
-        "entries": tree.len(),
-        "tree_bytes": tree.heap_bytes(),
-        "peak_memory": peak_memory(),
-        "top": top,
-        // The save usually comes after this is written.
-        "stage_seconds": {
-            "load": report.opened.seconds.load,
-            "refresh": report.opened.seconds.refresh,
-            "scan": report.opened.seconds.scan,
-        },
+    // The save usually comes after this is written.
+    let mut stages = json!({
+        "load": report.opened.seconds.load,
+        "refresh": report.opened.seconds.refresh,
+        "scan": report.opened.seconds.scan,
     });
     if report.args.bench_store.is_some() {
-        value["stage_seconds"]["save"] = json!(report.opened.seconds.save);
+        stages["save"] = json!(report.opened.seconds.save);
     }
-    serde_json::to_writer_pretty(&mut *out, &envelope("scan", value))?;
+    let method = match report.opened.outcome.method {
+        Method::FileIndex => "file_index",
+        Method::Walk => "walk",
+    };
+    // Signed: a tree that counts more than the volume uses must show.
+    let unattributed = report.volume_used.map(|used| {
+        let rest = unattributed(used, totals.allocated);
+        rest.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+    });
+    let value = envelope(
+        "scan",
+        [
+            ("method", json!(method)),
+            (
+                "full_scan_reason",
+                json!(report.opened.full_scan_reason.map(reason_name)),
+            ),
+            ("scan_seconds", json!(report.scan_seconds)),
+            (
+                "total_seconds",
+                json!(report.started.elapsed().as_secs_f64()),
+            ),
+            ("files", json!(totals.files)),
+            ("dirs", json!(totals.dirs)),
+            ("logical", json!(totals.logical)),
+            ("allocated", json!(totals.allocated)),
+            ("volume_used", json!(report.volume_used)),
+            ("unattributed", json!(unattributed)),
+            ("unreadable", json!(report.opened.outcome.unreadable)),
+            ("entries", json!(tree.len())),
+            ("tree_bytes", json!(tree.heap_bytes())),
+            ("peak_memory", json!(peak_memory())),
+            ("top", Value::Array(top)),
+            ("stage_seconds", stages),
+        ],
+    );
+    serde_json::to_writer_pretty(&mut *out, &value)?;
     writeln!(out)
 }
 

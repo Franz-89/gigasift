@@ -146,3 +146,31 @@ fn complaint(error: lexopt::Error) -> String {
         other => other.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan_of(line: &[&str]) -> ScanArgs {
+        match parse(line.iter().map(OsString::from)) {
+            Ok(Command::Scan(args)) => args,
+            _ => panic!("not a scan: {line:?}"),
+        }
+    }
+
+    #[test]
+    fn a_value_can_be_joined_to_its_option() {
+        let args = scan_of(&["scan", "--top=5", "--bench-store=a=b", "x"]);
+
+        assert_eq!((args.top, args.target), (5, PathBuf::from("x")));
+        assert_eq!(args.bench_store, Some(PathBuf::from("a=b")));
+    }
+
+    #[test]
+    fn options_can_be_repeated_and_come_before_or_after_the_path() {
+        let args = scan_of(&["scan", "--json", "--top", "1", "x", "--json", "--top=2"]);
+
+        assert!(args.json && !args.full && !args.no_save);
+        assert_eq!((args.top, args.target), (2, PathBuf::from("x")));
+    }
+}

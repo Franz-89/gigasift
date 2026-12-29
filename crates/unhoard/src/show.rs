@@ -72,15 +72,16 @@ fn local_time(zone: *const DYNAMIC_TIME_ZONE_INFORMATION, unix_seconds: i64) -> 
         FileTimeToSystemTime(&time, &mut universal) != 0
             && SystemTimeToTzSpecificLocalTimeEx(zone, &universal, &mut local) != 0
     };
-    // A zone behind UTC can put the first day of 1601 before what Windows can say.
-    (converted && local.wYear >= 1601).then_some(local)
+    // Years of four digits. A zone behind UTC can also put the first day of 1601 before what
+    // Windows can say.
+    (converted && (1601..=9999).contains(&local.wYear)).then_some(local)
 }
 
-/// What every command prints as JSON: `value`, an object, with the format and the command.
-pub fn envelope(command: &str, mut value: Value) -> Value {
-    value["format"] = json!(FORMAT);
-    value["command"] = json!(command);
-    value
+/// What every command prints as JSON: an object of `fields`, the format and the command.
+pub fn envelope<'a>(command: &str, fields: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
+    let head = [("format", json!(FORMAT)), ("command", json!(command))];
+    let all = fields.into_iter().chain(head);
+    Value::Object(all.map(|(name, value)| (name.to_string(), value)).collect())
 }
 
 #[cfg(test)]
@@ -125,6 +126,11 @@ mod tests {
             assert_eq!(date_in(&zone("UTC"), seconds), "-", "{seconds}");
             assert_eq!(date(seconds), "-", "{seconds}");
         }
+        // The first moment of the year 10000, and one that Windows itself refuses.
+        for seconds in [253_402_300_800, 1_000_000_000_000] {
+            assert_eq!(date_in(&zone("UTC"), seconds), "-", "{seconds}");
+        }
+        assert_eq!(date_in(&zone("UTC"), 253_402_300_799), "9999-12-31 23:59");
         // Before 1601 in that zone only.
         let behind = zone("Hawaiian Standard Time");
         assert_eq!(date_in(&behind, -11_644_473_600), "-");
@@ -165,7 +171,7 @@ mod tests {
 
     #[test]
     fn every_result_names_its_format_and_command() {
-        let value = envelope("volumes", json!({ "volumes": [] }));
+        let value = envelope("volumes", [("volumes", json!([]))]);
 
         assert_eq!(
             value,

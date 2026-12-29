@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use unhoard_win::volume::{DriveKind, SkipReason, SkippedVolume, Volume, survey_volumes};
 
 use crate::show::{envelope, printable, size};
@@ -57,7 +57,7 @@ fn write_json(volumes: &[Volume], out: &mut impl Write) -> io::Result<()> {
             })
         })
         .collect();
-    let value = envelope("volumes", json!({ "volumes": volumes }));
+    let value = envelope("volumes", [("volumes", Value::Array(volumes))]);
     serde_json::to_writer_pretty(&mut *out, &value)?;
     writeln!(out)
 }
