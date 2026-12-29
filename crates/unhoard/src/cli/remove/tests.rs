@@ -145,6 +145,26 @@ Freed: nothing
     assert!(is_there(&pc, r"C:\dl\keep.txt"));
 }
 
+/// A path that was typed proves nothing about what lies there by now: that is scanned, and shown,
+/// and compared with this scan when it is moved.
+#[test]
+fn what_is_moved_is_what_was_scanned_and_then_shown() {
+    let pc = Pc::new(downloads);
+    pc.on(FIRST_QUESTION, |pc| {
+        let mut disk = pc.disk.borrow_mut();
+        disk.entries.get_mut(SETUP).unwrap().modified = 9;
+    });
+
+    let ran = delete(&pc, &[OLD, SETUP], Some(&["yes"]));
+
+    assert_eq!(ran.exit, 3);
+    assert!(is_in_bin(&pc, OLD) && is_there(&pc, SETUP));
+    let steps = ["scan ", "out To the", "ask ", "answer yes", "operate "];
+    let places = steps.map(|step| pc.place_of(step).unwrap());
+    assert!(places.is_sorted(), "{places:?}");
+    assert_eq!(pc.events("scan ").len(), 1);
+}
+
 #[test]
 fn everything_is_listed_before_the_question() {
     let pc = Pc::new(|disk| {
