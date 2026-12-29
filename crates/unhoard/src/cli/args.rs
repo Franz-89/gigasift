@@ -18,6 +18,8 @@ Usage:
                              zip folders, then move them to the Recycle Bin
   unhoard duplicates <drive or folder> [--min-size N] [--top N] [--delete] [--json]
                              find files and folders with the same content
+  unhoard suggest <drive or folder> [--top N] [--json]
+                             tell what could be removed and why, removes nothing
   unhoard log [--top N] [--json]
                              list what was done, the newest first
   unhoard --help             show this help
@@ -50,6 +52,11 @@ Options of duplicates:
   --dry-run, --permanently
                  with --delete, as in delete
 
+Options of suggest:
+  --json      print the result as JSON
+  --top N     name the N largest paths of each suggestion (default 5); with
+              --json all paths are there
+
 Options of log:
   --json      print the result as JSON
   --top N     list the N newest operations (default 50)
@@ -58,6 +65,7 @@ Options of log:
 const DEFAULT_TOP: usize = 10;
 const DEFAULT_GROUPS: usize = 20;
 const DEFAULT_LOG_TOP: usize = 50;
+const DEFAULT_PATHS: usize = 5;
 
 pub enum Command {
     Help,
@@ -69,12 +77,19 @@ pub enum Command {
     Delete(RemoveArgs),
     Zip(RemoveArgs),
     Duplicates(DuplicatesArgs),
+    Suggest(SuggestArgs),
     Log {
         json: bool,
         top: usize,
     },
     /// Not in the help: part of the benchmarks.
     BenchRead(PathBuf),
+}
+
+pub struct SuggestArgs {
+    pub target: PathBuf,
+    pub json: bool,
+    pub top: usize,
 }
 
 pub struct ScanArgs {
@@ -137,6 +152,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
         Some("delete") => removal(rest, Verb::Delete),
         Some("zip") => removal(rest, Verb::Zip),
         Some("duplicates") => duplicates(rest),
+        Some("suggest") => suggestions(rest),
         Some("log") => log(rest),
         Some("bench-read") => {
             let mut raw = rest.raw_args().map_err(complaint)?;
@@ -161,6 +177,25 @@ fn volumes(mut args: Parser) -> Result<Command, String> {
         }
     }
     Ok(Command::Volumes { json })
+}
+
+fn suggestions(mut args: Parser) -> Result<Command, String> {
+    let (mut target, mut json, mut top) = (None, false, DEFAULT_PATHS);
+    let mut first = true;
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") if first => {
+                return nothing_after(args, Command::Help);
+            }
+            Arg::Long("json") => json = true,
+            Arg::Long("top") => top = number(&mut args)?,
+            Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
+            other => return Err(unexpected(other)),
+        }
+        first = false;
+    }
+    let target = target.ok_or("nothing to look at")?;
+    Ok(Command::Suggest(SuggestArgs { target, json, top }))
 }
 
 fn log(mut args: Parser) -> Result<Command, String> {
@@ -375,6 +410,29 @@ mod tests {
         match parse(line.iter().map(OsString::from)) {
             Ok(Command::Scan(args)) => args,
             _ => panic!("not a scan: {line:?}"),
+        }
+    }
+
+    #[test]
+    fn suggest_names_five_paths_unless_told_otherwise() {
+        let of = |line: &[&str]| match parse(line.iter().map(OsString::from)) {
+            Ok(Command::Suggest(args)) => Ok((args.target, args.top, args.json)),
+            Ok(_) => Err("another command".to_string()),
+            Err(complaint) => Err(complaint),
+        };
+
+        assert_eq!(of(&["suggest", "x"]), Ok((PathBuf::from("x"), 5, false)));
+        assert_eq!(
+            of(&["suggest", "--json", "x", "--top=0"]),
+            Ok((PathBuf::from("x"), 0, true))
+        );
+        for wrong in [
+            &["suggest"][..],
+            &["suggest", "x", "y"],
+            &["suggest", "x", "--all"],
+            &["suggest", "x", "--top"],
+        ] {
+            assert!(of(wrong).is_err(), "{wrong:?}");
         }
     }
 

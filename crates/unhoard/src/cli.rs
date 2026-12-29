@@ -15,6 +15,7 @@ mod duplicates;
 mod log;
 mod remove;
 mod scan;
+mod suggest;
 mod volumes;
 
 /// How a command ended, as the number the program exits with.
@@ -119,6 +120,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<Exit, Failure> {
         Command::Scan(args) => scan::run(&args, out)?,
         Command::Delete(args) | Command::Zip(args) => return remove::run(&args, out),
         Command::Duplicates(args) => return duplicates::run(&args, out),
+        Command::Suggest(args) => return suggest::run(&args, out),
         Command::Log { json, top } => log::run(json, top, out)?,
         Command::BenchRead(drive) => scan::bench_read(&drive, out)?,
     }
