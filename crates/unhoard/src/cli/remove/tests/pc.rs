@@ -9,8 +9,9 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use unhoard_actions::{
-    Binned, Deletion, Ending, Entry, Failure, FinalPlan, Guard, Intent, Irrevocable, Kind, Ledger,
-    NoBin, Outcome, Place, PlaceKind, Plan, Platform, Prepared, RecycleError, Size, State, Ticket,
+    Binned, Deletion, Ending, Entry, Failure, FinalPlan, Guard, Intent, Irrevocable, Item, Kind,
+    Ledger, NoBin, Outcome, Place, PlaceKind, Plan, Platform, Prepared, RecycleError, Size, State,
+    Ticket,
 };
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
@@ -18,7 +19,7 @@ use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{Tree, TreeBuilder};
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, Share};
-use unhoard_win::act::{LostCopies, NotBegun};
+use unhoard_win::act::{LostCopies, NotBegun, Withheld};
 use unhoard_win::locate::{Located, Refusal, node};
 use unhoard_win::scanner::{Target, method_for};
 use unhoard_win::store::{Opened, Stages};
@@ -133,6 +134,8 @@ pub struct Pc {
     /// What cannot be opened in the Bin.
     pub bin_fails: HashMap<String, Failure>,
     pub lost_copies: Vec<Vec<Vec<u8>>>,
+    /// A group with this member loses its last copy by any plan with items.
+    pub loses: Option<&'static str>,
 
     pub out_closed: Cell<bool>,
     pub err_closed: Cell<bool>,
@@ -535,11 +538,33 @@ impl<'a> Engine for &'a Pc {
         Ok(Mounted(self))
     }
 
+    fn left_without_copy_by(
+        &self,
+        _: &Mounted<'a>,
+        plan: &Plan<'_>,
+        groups: &[Group],
+    ) -> io::Result<Vec<usize>> {
+        let tree = plan.tree();
+        let holds = |group: &Group| {
+            let mut members = group.members.iter();
+            members.any(|&node| Some(crate::show::joined(tree.path(node)).as_str()) == self.loses)
+        };
+        let groups = groups.iter().enumerate();
+        let takes = |group: &Group| {
+            let mut items = plan.items().iter();
+            items.any(|item| group.members.contains(&item.node))
+        };
+        let lost = groups.filter(|(_, group)| takes(group) && holds(group));
+        Ok(lost.map(|(at, _)| at).collect())
+    }
+
+    /// As `unhoard-win` does: an item of a group goes only while a copy that the plan leaves
+    /// is as the scan has it.
     fn operate(
         &self,
         platform: &Mounted<'a>,
         plan: &Plan<'_>,
-        _: &[Group],
+        kept_copies: &[Group],
         progress: &Progress,
     ) -> io::Result<Operated> {
         let root = plan.tree().name(plan.tree().root());
@@ -547,7 +572,25 @@ impl<'a> Engine for &'a Pc {
         self.note(format!("operate {root}"));
         self.begins(&root)?;
         let ledger = &mut Paper(self);
-        let outcome = unhoard_actions::run(plan, platform, &mut pass, ledger, progress);
+        let tree = plan.tree();
+        self.note(format!("groups {}", kept_copies.len()));
+        let chosen: Vec<_> = plan.items().iter().map(|item| item.node).collect();
+        let unchanged = |node| {
+            let disk = self.disk.borrow();
+            let now = disk.entries.get(&crate::show::joined(tree.path(node)));
+            now.is_some_and(|state| state.modified == 1)
+        };
+        let mut check = |item: &Item| -> Result<Prepared, Box<dyn Error + Send + Sync>> {
+            let lacks = kept_copies.iter().any(|group| {
+                let mut staying = group.members.iter().filter(|node| !chosen.contains(node));
+                group.members.contains(&item.node) && !staying.any(|&node| unchanged(node))
+            });
+            match lacks {
+                true => Err(Box::new(Withheld::CopyGone)),
+                false => Ok(Prepared::default()),
+            }
+        };
+        let outcome = unhoard_actions::run(plan, platform, &mut check, ledger, progress);
         Ok(Operated { outcome, root })
     }
 

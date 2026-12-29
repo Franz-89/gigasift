@@ -167,6 +167,8 @@ impl Last {
 
 #[derive(Default)]
 pub struct Report {
+    /// As the object names it.
+    pub command: &'static str,
     pub items: Vec<Entry>,
     /// By the group and the names of the path, the root first.
     places: HashMap<(usize, Names), usize>,
@@ -215,6 +217,7 @@ fn path_of(tree: &Tree, node: NodeId) -> String {
 impl Report {
     pub fn new(dry_run: bool, permanently: bool) -> Self {
         Self {
+            command: "delete",
             dry_run,
             permanently,
             ..Self::default()

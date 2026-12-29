@@ -17,6 +17,7 @@ use engine::{Engine, Windows};
 use report::{Group, Last, Now, Report};
 use scanned::{Area, Found, Trouble, scan, scan_around};
 
+pub(super) mod copies;
 mod engine;
 mod report;
 mod scanned;
@@ -148,6 +149,20 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
             }
         }
     }
+    from_list(args, engine, desk, report, found, &[])
+}
+
+/// The sequence from the list on: what is asked for is in `found`, each with its open tree, and
+/// `groups` are the duplicates it was chosen from, if it was. What `report` already tells is left
+/// alone.
+fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
+    args: &RemoveArgs,
+    engine: &E,
+    desk: &mut Desk<'_, T, O, W>,
+    mut report: Report,
+    found: Vec<Found<E::Platform>>,
+    groups: &[unhoard_dupes::Group],
+) -> Result<Exit, Failure> {
     // Each with its place in `found`.
     let mut plans = Vec::new();
     for (place, found) in found.iter().enumerate() {
@@ -170,7 +185,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
         }
         let platform = &found[*place].scanned.platform;
         let done = watch(&work, words::MOVING, || {
-            engine.operate(platform, plan, &[], &work)
+            engine.operate(platform, plan, groups, &work)
         });
         match done {
             Ok(done) => {
@@ -526,7 +541,7 @@ fn finish<T: Talk, O: Write, W: Write>(
     if !desk.json {
         return Ok(exit);
     }
-    let object = format!("{:#}\n", report.json("delete"));
+    let object = format!("{:#}\n", report.json(report.command));
     if let Err(error) = desk.print(&object) {
         if report.dry_run {
             return Err(error.into());

@@ -11,7 +11,8 @@ use unhoard_core::tree::Tree;
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, protected_places};
 use unhoard_win::act::{
-    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, free, operate,
+    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, free,
+    left_without_copy, operate,
 };
 use unhoard_win::locate::{Located, roots};
 use unhoard_win::scanner::{Target, method_for};
@@ -52,6 +53,12 @@ pub trait Engine {
     fn protected_places(&self, tree: &Tree, root: &Path) -> Result<Protected, PlacesError>;
     fn platform(&self, root: &Path, scan: &ScanOutcome) -> io::Result<Self::Platform>;
 
+    fn left_without_copy_by(
+        &self,
+        platform: &Self::Platform,
+        plan: &Plan<'_>,
+        groups: &[Group],
+    ) -> io::Result<Vec<usize>>;
     fn operate(
         &self,
         platform: &Self::Platform,
@@ -130,6 +137,15 @@ impl Engine for Windows {
 
     fn platform(&self, root: &Path, scan: &ScanOutcome) -> io::Result<WinPlatform> {
         WinPlatform::new(root, &scan.tree, scan.meta.volume_id, scan.method)
+    }
+
+    fn left_without_copy_by(
+        &self,
+        platform: &WinPlatform,
+        plan: &Plan<'_>,
+        groups: &[Group],
+    ) -> io::Result<Vec<usize>> {
+        left_without_copy(platform, plan, groups)
     }
 
     fn operate(

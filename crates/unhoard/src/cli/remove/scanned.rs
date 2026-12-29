@@ -28,6 +28,16 @@ pub struct Area {
     walks: bool,
 }
 
+impl Area {
+    /// One that was already scanned, as a whole.
+    pub fn of(target: Target) -> Self {
+        Self {
+            target,
+            walks: true,
+        }
+    }
+}
+
 /// A disk or folder as it was just scanned, with what is needed to act on it.
 pub struct Scanned<P> {
     pub area: Area,

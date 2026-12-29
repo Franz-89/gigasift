@@ -12,7 +12,7 @@ Usage:
                              measure what takes up the space
   unhoard delete <paths> [--dry-run] [--yes] [--permanently] [--json]
                              move files and folders to the Recycle Bin
-  unhoard duplicates <drive or folder> [--min-size N] [--top N] [--json]
+  unhoard duplicates <drive or folder> [--min-size N] [--top N] [--delete] [--json]
                              find files and folders with the same content
   unhoard log [--top N] [--json]
                              list what was done, the newest first
@@ -38,6 +38,10 @@ Options of duplicates:
   --min-size N   leave out smaller files (default 1MB): bytes, or as in 10MB
                  and 1.5GiB; KB, MB and GB count 1024, like the sizes shown
   --top N        show the N groups that give back the most (default 20)
+  --delete       ask which copy of each group shown stays, then list the others
+                 and ask before moving them to the Recycle Bin
+  --dry-run, --permanently
+                 with --delete, as in delete
 
 Options of log:
   --json      print the result as JSON
@@ -77,6 +81,8 @@ pub struct ScanArgs {
 }
 
 pub struct DuplicatesArgs {
+    /// With `--delete`, how what is chosen is taken away; `paths` is empty.
+    pub delete: Option<RemoveArgs>,
     pub target: PathBuf,
     pub json: bool,
     /// `None` for the usual smallest size.
@@ -85,7 +91,7 @@ pub struct DuplicatesArgs {
 }
 
 pub struct RemoveArgs {
-    /// At least one.
+    /// At least one, or none where what goes is chosen from duplicates.
     pub paths: Vec<PathBuf>,
     pub json: bool,
     pub dry_run: bool,
@@ -222,6 +228,7 @@ fn delete(mut args: Parser) -> Result<Command, String> {
 fn duplicates(mut args: Parser) -> Result<Command, String> {
     let (mut target, mut json, mut min_size) = (None, false, None);
     let mut top = DEFAULT_GROUPS;
+    let (mut delete, mut dry_run, mut yes, mut permanently) = (false, false, false, false);
     let mut first = true;
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
@@ -234,13 +241,33 @@ fn duplicates(mut args: Parser) -> Result<Command, String> {
                 min_size = Some(bytes.ok_or("--min-size needs a size above 0, such as 10MB")?);
             }
             Arg::Long("top") => top = number(&mut args)?,
+            Arg::Long("delete") => delete = true,
+            Arg::Long("dry-run") => dry_run = true,
+            Arg::Long("yes") => yes = true,
+            Arg::Long("permanently") => permanently = true,
             Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
             other => return Err(unexpected(other)),
         }
         first = false;
     }
     let target = target.ok_or("nothing to search")?;
+    if delete && yes {
+        return Err(
+            "--yes cannot be used here: a person has to choose which copy stays".to_string(),
+        );
+    }
+    if !delete && (dry_run || yes || permanently) {
+        return Err("--dry-run, --permanently and --yes go with --delete".to_string());
+    }
+    let delete = delete.then(|| RemoveArgs {
+        paths: Vec::new(),
+        json,
+        dry_run,
+        yes: false,
+        permanently,
+    });
     Ok(Command::Duplicates(DuplicatesArgs {
+        delete,
         target,
         json,
         min_size,
@@ -382,11 +409,38 @@ mod tests {
         for wrong in [
             &["duplicates"][..],
             &["duplicates", "x", "--min-size", "0"],
-            &["duplicates", "x", "--delete"],
+            &["duplicates", "x", "--dry-run"],
+            &["duplicates", "x", "--permanently"],
+            &["duplicates", "x", "--yes"],
+            &["duplicates", "x", "--delete", "--yes"],
             &["duplicates", "x", "y"],
         ] {
             assert!(of(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn duplicates_deletes_as_delete_does_but_never_without_asking() {
+        let of = |line: &[&str]| match parse(line.iter().map(OsString::from)) {
+            Ok(Command::Duplicates(args)) => Ok(args.delete),
+            Ok(_) => Err("another command".to_string()),
+            Err(complaint) => Err(complaint),
+        };
+
+        assert!(matches!(of(&["duplicates", "x"]), Ok(None)));
+        let line = [
+            "duplicates",
+            "--permanently",
+            "x",
+            "--delete",
+            "--dry-run",
+            "--json",
+        ];
+        let removal = of(&line).unwrap().expect("a removal");
+        assert!(removal.paths.is_empty() && !removal.yes);
+        assert!(removal.permanently && removal.dry_run && removal.json);
+        let why = of(&["duplicates", "x", "--delete", "--yes"]).err().unwrap();
+        assert!(why.contains("which copy stays"), "{why}");
     }
 
     #[test]

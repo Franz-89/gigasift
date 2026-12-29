@@ -590,6 +590,33 @@ pub fn comparing(files: u64, read: u64, most: u64, size: Sizes) -> String {
     format!("Comparing: {files} files, {read} of at most {most}")
 }
 
+pub const WHICH_STAYS: &str = "Which copy stays? Type its number, Enter to skip this group, or q \
+                               to choose no more.";
+
+pub fn copy_stays(why: &str) -> String {
+    format!("stays: {why}")
+}
+
+pub const OTHER_NAMES: &str =
+    "Some of these have other names too: deleting one name frees nothing.";
+
+pub fn left_for_later(groups: usize) -> String {
+    let lie = match groups {
+        1 => "1 group lies".to_owned(),
+        groups => format!("{groups} groups lie"),
+    };
+    format!("{lie} in or around what was chosen above: left for a further run.")
+}
+
+pub const NOTHING_CHOSEN: &str = "Nothing was chosen to delete: nothing was done.";
+
+pub const LAST_COPY: &str = "it would delete the last copy of its group of duplicates";
+
+pub const LAST_COPY_NAME: &str = "last_copy";
+
+pub const NO_TERMINAL_TO_CHOOSE: &str =
+    "--delete needs a terminal, as a person has to choose which copy stays";
+
 pub const SEARCH_STOPPED: &str = "stopped";
 
 pub const SEARCH_STOPPED_AND_KEPT: &str = "stopped, what was read so far is kept";
