@@ -20,7 +20,6 @@ use windows_sys::core::BOOL;
 use crate::show::size;
 
 /// The person who answers.
-#[allow(dead_code, reason = "for the commands that ask, which come next")]
 pub trait Talk {
     /// The line typed in answer to `question`, without its end; `None` for anything that is
     /// not exactly that.
@@ -29,7 +28,6 @@ pub trait Talk {
 }
 
 /// Where answers are typed.
-#[allow(dead_code, reason = "for the commands that ask, which come next")]
 pub trait Input {
     /// Drops what was typed or pasted and not read yet.
     fn forget(&mut self) -> io::Result<()>;
@@ -71,10 +69,12 @@ impl Interrupts {
         if work.is_empty() && self.asking.load(Ordering::SeqCst) == 0 {
             return false;
         }
-        self.presses.fetch_add(1, Ordering::SeqCst);
+        // Before the press can be seen: a question that ends by it is followed by a look at the
+        // work.
         for work in work {
             work.cancel();
         }
+        self.presses.fetch_add(1, Ordering::SeqCst);
         true
     }
 
@@ -89,10 +89,11 @@ impl Interrupts {
     }
 
     /// Waits for the press that ended a read, which is told on a thread of its own, so that
-    /// it does not come when the question is no longer at stake.
-    fn await_press(&self) {
+    /// it does not come when the question is no longer at stake. `before` are the presses from
+    /// before the question.
+    fn await_press(&self, before: usize) {
         for _ in 0..100 {
-            if self.presses() > 0 {
+            if self.presses() > before {
                 return;
             }
             thread::sleep(Duration::from_millis(10));
@@ -126,6 +127,7 @@ impl<I: Input, W: Write> Talk for Terminal<'_, I, W> {
         }
         // Before the question is shown: what was typed until now answers something else.
         self.input.forget().ok()?;
+        let before = self.interrupts.presses();
         let _asking = self.interrupts.question();
         // Whoever has pressed Ctrl+C has said no to all that comes after.
         let pressed = || self.interrupts.presses() > 0;
@@ -138,7 +140,7 @@ impl<I: Input, W: Write> Talk for Terminal<'_, I, W> {
         if pressed() {
             return None;
         }
-        let answer = self.line().filter(|_| self.interrupts.presses() == 0);
+        let answer = self.line(before).filter(|_| self.interrupts.presses() == 0);
         if answer.is_none() {
             // Or the rest of a paste would be left for the shell to run.
             _ = self.input.forget();
@@ -152,8 +154,9 @@ impl<I: Input, W: Write> Talk for Terminal<'_, I, W> {
 }
 
 impl<I: Input, W: Write> Terminal<'_, I, W> {
-    /// The one line that was typed, if that is what arrived.
-    fn line(&mut self) -> Option<String> {
+    /// The one line that was typed, if that is what arrived. `presses` are those of Ctrl+C from
+    /// before the question.
+    fn line(&mut self, presses: usize) -> Option<String> {
         const END_OF_LINE: u16 = 0x0a;
         const RETURN: u16 = 0x0d;
         /// What Ctrl+Z, the end of input of a console, puts in the line.
@@ -166,7 +169,7 @@ impl<I: Input, W: Write> Terminal<'_, I, W> {
                 Ok(piece) => piece,
                 Err(error) => {
                     if error.kind() == io::ErrorKind::Interrupted {
-                        self.interrupts.await_press();
+                        self.interrupts.await_press(presses);
                     }
                     return None;
                 }
@@ -273,7 +276,6 @@ impl Input for Console {
 
 /// The person at this terminal. Questions are only for a console that takes whole lines and
 /// that shows standard error: anything else cannot tell an answer from what was there already.
-#[allow(dead_code, reason = "for the commands that ask, which come next")]
 pub fn terminal() -> Terminal<'static, Console, io::Stderr> {
     watch_ctrl_c();
     // SAFETY: asking for a standard handle has no requirements.
@@ -685,8 +687,11 @@ mod tests {
         drop(work);
         assert_eq!(handle(&interrupts, CTRL_BREAK_EVENT), 0, "work over");
 
-        // A question that was answered holds nothing either.
-        answer(input(&["yes\n"]), &interrupts);
+        // A question that was answered holds nothing either. Without a press before, or it would
+        // not be asked at all.
+        let interrupts = Interrupts::default();
+        let answered = answer(input(&["yes\n"]), &interrupts);
+        assert_eq!(answered.as_deref(), Some("yes"));
         assert_eq!(handle(&interrupts, CTRL_C_EVENT), 0);
     }
 
