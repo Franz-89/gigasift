@@ -27,15 +27,25 @@ fn program() -> PathBuf {
     PathBuf::from(expected("UNHOARD_TEST_PROGRAM"))
 }
 
-/// The arguments of `delete`: nothing but the test disk is ever named to the program.
-fn delete<'a>(disk: &Disk, paths: &[&'a Path], options: &[&'a str]) -> Vec<&'a OsStr> {
+/// The arguments of a command on these paths: nothing but the test disk is ever named to the
+/// program.
+fn arguments<'a>(
+    disk: &Disk,
+    command: &'a str,
+    paths: &[&'a Path],
+    options: &[&'a str],
+) -> Vec<&'a OsStr> {
     for path in paths {
         assert!(path.starts_with(&disk.root), "{}", path.display());
     }
-    let mut arguments = vec![OsStr::new("delete")];
+    let mut arguments = vec![OsStr::new(command)];
     arguments.extend(paths.iter().map(|path| path.as_os_str()));
     arguments.extend(options.iter().map(|&option| OsStr::new(option)));
     arguments
+}
+
+fn delete<'a>(disk: &Disk, paths: &[&'a Path], options: &[&'a str]) -> Vec<&'a OsStr> {
+    arguments(disk, "delete", paths, options)
 }
 
 /// The program with no console and no input, as a script runs it.

@@ -6,7 +6,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::snapshot::SnapshotMeta;
-use crate::tree::Tree;
+use crate::tree::{NodeId, Tree};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
@@ -30,6 +30,10 @@ pub struct ScanOutcome {
     pub method: Method,
     /// Entries that could not be read.
     pub unreadable: u64,
+    /// Folders that are in the tree without all of their content: they could not be listed,
+    /// or not to the end. Only a walk can name them. An index scan leaves this empty, as a
+    /// record that cannot be read does not say which folder it was in.
+    pub unreadable_folders: Vec<NodeId>,
 }
 
 // By hand: a tree has no `Debug`, and printing millions of nodes would not help.

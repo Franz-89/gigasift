@@ -125,7 +125,7 @@ fn ask(folder: &Path) -> Option<bool> {
     Git::default().tracks(folder)
 }
 
-fn scene(names: &[&str]) -> (TempDir, PathBuf) {
+pub(in crate::facts) fn scene(names: &[&str]) -> (TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("repo");
     repository(&root, &Made::new(names).bytes());

@@ -11,6 +11,7 @@ use crate::show::{path, printable};
 use args::{Command, USAGE};
 
 mod args;
+mod duplicates;
 mod log;
 mod remove;
 mod scan;
@@ -117,6 +118,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<Exit, Failure> {
         Command::Volumes { json } => volumes::run(json, out)?,
         Command::Scan(args) => scan::run(&args, out)?,
         Command::Delete(args) => return remove::run(&args, out),
+        Command::Duplicates(args) => return duplicates::run(&args, out),
         Command::Log { json, top } => log::run(json, top, out)?,
         Command::BenchRead(drive) => scan::bench_read(&drive, out)?,
     }

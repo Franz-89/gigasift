@@ -1,6 +1,6 @@
 //! What a removal is about and what became of it, as it goes on.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::mem;
 use std::ops::Range;
@@ -104,7 +104,7 @@ impl Fate {
 
 pub struct Entry {
     pub path: String,
-    /// What gave its outcome, or was to. `None` for an entry that no plan had.
+    /// What gave its outcome or the reason for it, or was to. `None` for an entry that no plan had.
     action: Option<Action>,
     pub size: u64,
     /// `None` for a link.
@@ -117,6 +117,8 @@ pub struct Entry {
     was_in_bin: bool,
     /// It cannot be deleted for good either, after the Bin did not take it.
     left_out: bool,
+    /// The scan it came from knows every name of its files.
+    sure: bool,
 }
 
 /// Something that nothing will be done to.
@@ -182,8 +184,6 @@ pub struct Report {
     pub freed: u64,
     /// A file of it can have a name that no scan saw, which keeps its space.
     pub freed_at_most: bool,
-    /// The groups, by their first item, whose scan knows every name of the files.
-    sure: HashSet<usize>,
     pub dry_run: bool,
     permanently: bool,
     stopped: Option<&'static str>,
@@ -238,9 +238,6 @@ impl Report {
     pub fn plan(&mut self, plan: &Plan<'_>, sure: bool) -> Group {
         let tree = plan.tree();
         let first = self.items.len();
-        if sure {
-            self.sure.insert(first);
-        }
         for item in plan.items() {
             let place = (first, owned(&tree.path(item.node)));
             self.places.insert(place, self.items.len());
@@ -254,6 +251,7 @@ impl Report {
                 touched: false,
                 was_in_bin: false,
                 left_out: false,
+                sure,
             });
         }
         let included = plan.included().iter();
@@ -290,6 +288,7 @@ impl Report {
                 touched: false,
                 was_in_bin: false,
                 left_out: false,
+                sure: false,
             });
         }
         at
@@ -322,10 +321,7 @@ impl Report {
         for done in results {
             let at = self.at(group, &done.path);
             let fate = Fate::of_freeing(&done.status);
-            if fate.now != Now::InBin {
-                self.items[at].action = Some(Action::DeleteFromBin);
-            }
-            self.settle(at, fate);
+            self.settle_freeing(at, fate);
             self.in_bin_at_most |= !matches!(
                 done.status,
                 Status::Deleted
@@ -334,8 +330,14 @@ impl Report {
             );
         }
         self.in_bin.insert(group.start, in_bin);
-        self.add_freed(freed, self.sure.contains(&group.start));
+        self.add_freed(freed, self.items[group.start].sure);
         self.stop(stopped);
+    }
+
+    /// What became of an entry when it was to be deleted from the Bin.
+    fn settle_freeing(&mut self, at: usize, fate: Fate) {
+        self.items[at].action = Some(Action::DeleteFromBin);
+        self.settle(at, fate);
     }
 
     fn add_freed(&mut self, bytes: u64, sure: bool) {
@@ -346,14 +348,14 @@ impl Report {
     /// Whether emptying what is in the Bin may free less than [`in_bin`](Self::in_bin).
     pub fn frees_at_most(&self) -> bool {
         let mut groups = self.in_bin.iter();
-        groups.any(|(group, &bytes)| bytes > 0 && !self.sure.contains(group))
+        groups.any(|(&first, &bytes)| bytes > 0 && !self.items[first].sure)
     }
 
     /// Ctrl+C came before the deletion of what the group has in the Bin.
     pub fn not_freed(&mut self, group: &Group) {
         for at in group.clone() {
             if self.is_at(at, Now::InBin) {
-                self.settle(at, Fate::of_freeing(&Status::NotReached));
+                self.settle_freeing(at, Fate::of_freeing(&Status::NotReached));
             }
         }
     }

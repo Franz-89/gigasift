@@ -92,8 +92,9 @@ impl<T: Talk, O: Write, W: Write> Desk<'_, T, O, W> {
         !aside || self.print_aside(text).is_ok()
     }
 
-    fn is_answered(&mut self, question: &str, answer: &str) -> bool {
-        self.talk.ask(question).as_deref() == Some(answer)
+    /// An error if nobody was asked.
+    fn is_answered(&mut self, question: &str, answer: &str) -> io::Result<bool> {
+        Ok(self.talk.ask(question)?.as_deref() == Some(answer))
     }
 }
 
@@ -296,7 +297,8 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
     for opened in opened.filter(|opened| opened.save_due) {
         let scan = &opened.outcome;
         if let Err(error) = engine.save(&scan.tree, &scan.meta) {
-            desk.say(&format!("unhoard: {}", words::scan_not_saved(&error)));
+            let why = words::scan_not_saved(&error.to_string());
+            desk.say(&format!("unhoard: warning: {why}"));
         }
     }
 
@@ -319,7 +321,7 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         Exit::Failed
     } else if objects {
         Exit::NotConfirmed
-    } else if args.yes || (asks && desk.is_answered(words::MOVE_QUESTION, YES)) {
+    } else if args.yes || (asks && desk.is_answered(words::MOVE_QUESTION, YES).unwrap_or(false)) {
         return None;
     } else if (desk.progress)().is_cancelled() {
         report.cancel();
@@ -351,11 +353,13 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
     acted: Vec<Done<E>>,
 ) -> Vec<Done<E>> {
     let question = words::free_question(&size(report.in_bin()), report.frees_at_most());
-    let confirmed = desk.is_answered(&question, FOREVER);
+    let answer = desk.is_answered(&question, FOREVER);
     let progress = (desk.progress)();
-    if !confirmed {
+    if !matches!(answer, Ok(true)) {
         if progress.is_cancelled() {
             report.cancel();
+        } else if answer.is_err() {
+            report.not_offered();
         }
         return acted;
     }
@@ -464,12 +468,15 @@ fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
         return;
     }
     let question = words::for_good_question(count, &size(space), at_most);
-    if !desk.is_answered(&question, FOREVER) {
+    let answer = desk.is_answered(&question, FOREVER);
+    if !matches!(answer, Ok(true)) {
         if progress.is_cancelled() {
             return report.cancel();
         }
-        for last in lasts {
-            report.declined(last);
+        if answer.is_ok() {
+            for last in lasts {
+                report.declined(last);
+            }
         }
         return;
     }

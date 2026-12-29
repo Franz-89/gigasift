@@ -658,6 +658,7 @@ impl Source for Windows {
             program_files,
             folders,
             app_data,
+            ..
         } = known_folders(&known_folder)?;
 
         let mut data = vec![local.join("Unhoard")];
@@ -695,17 +696,24 @@ impl Source for Windows {
     }
 }
 
-pub(super) struct KnownFolders {
+pub(crate) struct KnownFolders {
     pub windows: PathBuf,
     pub profile: PathBuf,
     pub local: PathBuf,
+    pub roaming: PathBuf,
+    pub program_data: PathBuf,
+    /// `None`, as for those below, where Windows does not say. `folders` then has the usual one.
+    pub desktop: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
+    /// Documents, pictures, music and videos.
+    pub personal: [Option<PathBuf>; 4],
     pub program_files: Vec<PathBuf>,
     pub folders: Vec<PathBuf>,
     pub app_data: Vec<PathBuf>,
 }
 
 /// The folders Windows is asked for, through `find`.
-pub(super) fn known_folders(
+pub(crate) fn known_folders(
     find: &dyn Fn(&GUID) -> io::Result<Option<PathBuf>>,
 ) -> io::Result<KnownFolders> {
     let required = |id: &GUID| {
@@ -727,29 +735,40 @@ pub(super) fn known_folders(
     let around = profile.join("AppData");
     app_data.push(around.clone());
     let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone(), around];
-    for id in [
+    let [program_data, roaming, local_low] = [
         &FOLDERID_ProgramData,
         &FOLDERID_RoamingAppData,
         &FOLDERID_LocalAppDataLow,
-    ] {
-        let folder = required(id)?;
+    ]
+    .map(required);
+    let (program_data, roaming, local_low) = (program_data?, roaming?, local_low?);
+    for folder in [&program_data, &roaming, &local_low] {
         app_data.push(folder.clone());
-        folders.push(folder);
+        folders.push(folder.clone());
     }
-    for (id, name) in [
-        (&FOLDERID_Desktop, "Desktop"),
-        (&FOLDERID_Documents, "Documents"),
-        (&FOLDERID_Downloads, "Downloads"),
-        (&FOLDERID_Pictures, "Pictures"),
-        (&FOLDERID_Music, "Music"),
-        (&FOLDERID_Videos, "Videos"),
-    ] {
-        folders.push(find(id)?.unwrap_or_else(|| profile.join(name)));
-    }
+    // What Windows says, and what is to be protected: the usual one where it says nothing.
+    let mut shell = |id: &GUID, name: &str| -> io::Result<Option<PathBuf>> {
+        let named = find(id)?;
+        folders.push(named.clone().unwrap_or_else(|| profile.join(name)));
+        Ok(named)
+    };
+    let desktop = shell(&FOLDERID_Desktop, "Desktop")?;
+    let downloads = shell(&FOLDERID_Downloads, "Downloads")?;
+    let personal = [
+        shell(&FOLDERID_Documents, "Documents")?,
+        shell(&FOLDERID_Pictures, "Pictures")?,
+        shell(&FOLDERID_Music, "Music")?,
+        shell(&FOLDERID_Videos, "Videos")?,
+    ];
     Ok(KnownFolders {
         windows,
         profile,
         local,
+        roaming,
+        program_data,
+        desktop,
+        downloads,
+        personal,
         program_files,
         folders,
         app_data,
@@ -757,7 +776,7 @@ pub(super) fn known_folders(
 }
 
 /// `None` if this Windows has no such folder.
-fn known_folder(id: &GUID) -> io::Result<Option<PathBuf>> {
+pub(crate) fn known_folder(id: &GUID) -> io::Result<Option<PathBuf>> {
     let mut text = ptr::null_mut();
     // The folder is wanted even if it is not there, to be told as missing.
     // SAFETY: `id` and `text` are valid, and no token means this user.

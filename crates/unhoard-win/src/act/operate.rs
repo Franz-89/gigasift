@@ -904,8 +904,9 @@ where
         }
         match checked {
             Ok(()) => Ok(Prepared { written }),
-            // `run` then tells it as cancelled, whatever the check made of it.
-            Err(_) if progress.is_cancelled() => Ok(Prepared { written }),
+            // `run` then tells it as cancelled, whatever the check made of it. Not with an
+            // unfinished archive still there: nothing but the refusal would say so.
+            Err(_) if progress.is_cancelled() && partial.is_none() => Ok(Prepared { written }),
             Err(why) => Err(match (archive, unfinished) {
                 (Some(archive), _) => Withheld::ArchiveStays {
                     archive: shown(&archive),
@@ -1406,9 +1407,18 @@ fn mismatch(why: kept::Altered) -> Mismatch {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The progress of the innermost work of this thread, for a test to wait until a cancel
+    /// has reached it.
+    static UNDER_WAY: std::cell::RefCell<std::sync::Weak<Progress>> = Default::default();
+}
+
 /// Runs `work` with a progress of its own, which is cancelled as soon as `outer` is.
 fn cancellable<T>(outer: &Progress, work: impl FnOnce(&Progress) -> T) -> T {
-    let inner = Progress::default();
+    let inner = Arc::new(Progress::default());
+    #[cfg(test)]
+    UNDER_WAY.set(Arc::downgrade(&inner));
     if outer.is_cancelled() {
         inner.cancel();
     }

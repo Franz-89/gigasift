@@ -82,6 +82,7 @@ fn sizes_match_the_files_created() {
 
     assert_eq!(outcome.method, Method::Walk);
     assert_eq!(outcome.unreadable, 0);
+    assert!(outcome.unreadable_folders.is_empty());
     assert_eq!(totals.logical, 100 + 5_000 + (1 << 20));
     assert_eq!((totals.files, totals.dirs), (4, 3));
     assert_eq!(progress.items(), 6);
@@ -319,6 +320,8 @@ fn unreadable_directory_is_counted_not_fatal() {
     let tree = &outcome.tree;
 
     assert_eq!(outcome.unreadable, 1);
+    let closed = child(tree, tree.root(), "closed");
+    assert_eq!(outcome.unreadable_folders, [closed]);
     assert_eq!(tree.totals(tree.root()).logical, 20);
     assert_eq!(tree.children(child(tree, tree.root(), "closed")).count(), 0);
 }

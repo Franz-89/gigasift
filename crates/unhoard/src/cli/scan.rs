@@ -11,7 +11,7 @@ use unhoard_core::scan::{FullScanReason, Method, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::scanner::{NtfsScanner, Target, method_for};
 use unhoard_win::store::{Opened, Store, open_unsaved};
-use unhoard_win::volume::{is_elevated, plain_root, used_space, volume_of};
+use unhoard_win::volume::{Volume, is_elevated, plain_root, used_space, volume_of};
 use unhoard_win::walk::{absolute, peak_memory};
 
 use super::Failure;
@@ -68,23 +68,8 @@ struct Report<'a> {
 
 pub fn run(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
     let started = Instant::now();
-    let fail = |error| Failure::Scan(args.target.clone(), error);
 
-    // Without the facts about the volume the folder can still be scanned.
-    let volume = volume_of(&args.target).ok();
-    let root = absolute(&args.target).map_err(|error| fail(error.into()))?;
-    let whole = volume
-        .as_ref()
-        .filter(|volume| same_folder(&root, &volume.root));
-    let target = match whole {
-        Some(volume) => Target::Volume(volume.clone()),
-        None => Target::Folder(root),
-    };
-    let has_index = method_for(&target, true) == Method::FileIndex;
-    if has_index && !is_elevated() {
-        say("Not elevated: using the slower folder scan");
-    }
-
+    let (target, whole) = target_of(&args.target)?;
     let store = match &args.bench_store {
         // A save closes the access list of its folder: not one that is in other use.
         Some(dir) if !holds_only_saved_scans(dir) => {
@@ -95,30 +80,56 @@ pub fn run(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
         Some(dir) => Some(Store { dir: dir.clone() }),
         None => Store::for_user(),
     };
-    // Told before the long way begins, not after it.
-    let on_fallback = |reason: &ScanError| {
-        let reason = printable(&reason.to_string());
-        say(&words::no_index_for_all(&reason));
-    };
     let scanning = Instant::now();
-    // Dropped with the scan: from here on Ctrl+C ends the program, also in a slow save, which
-    // leaves the saved scan of before in place.
-    let opened = {
-        let progress = progress();
-        watch(&progress, "Scanning", || {
-            open_unsaved(&target, store.as_ref(), args.full, &progress, on_fallback)
-        })
-    }
-    .map_err(fail)?;
+    let opened = open_watched(&args.target, &target, store.as_ref(), args.full)?;
     let mut report = Report {
         opened,
         args,
-        volume_used: whole.map(used_space),
+        volume_used: whole.as_ref().map(used_space),
         scan_seconds: scanning.elapsed().as_secs_f64(),
         started,
     };
     show_and_save(&mut report, store.as_ref(), out, &mut io::stderr())?;
     Ok(())
+}
+
+/// What to scan for `path`: the whole volume if it is its root, which is then returned too,
+/// and the folder otherwise. Says so if the index of the volume is out of reach.
+pub(super) fn target_of(path: &Path) -> Result<(Target, Option<Volume>), Failure> {
+    // Without the facts about the volume the folder can still be scanned.
+    let volume = volume_of(path).ok();
+    let root = absolute(path).map_err(|error| Failure::Scan(path.to_path_buf(), error.into()))?;
+    let whole = volume.filter(|volume| same_folder(&root, &volume.root));
+    let target = match &whole {
+        Some(volume) => Target::Volume(volume.clone()),
+        None => Target::Folder(root),
+    };
+    let has_index = method_for(&target, true) == Method::FileIndex;
+    if has_index && !is_elevated() {
+        say(words::NOT_ELEVATED);
+    }
+    Ok((target, whole))
+}
+
+/// Scans `target`, showing how far it has got, and does not save the scan.
+pub(super) fn open_watched(
+    path: &Path,
+    target: &Target,
+    store: Option<&Store>,
+    full: bool,
+) -> Result<Opened, Failure> {
+    // Told before the long way begins, not after it.
+    let on_fallback = |reason: &ScanError| {
+        let reason = printable(&reason.to_string());
+        say(&words::no_index_for_all(&reason));
+    };
+    // Dropped with the scan: from here on Ctrl+C ends the program, also in a slow save, which
+    // leaves the saved scan of before in place.
+    let progress = progress();
+    watch(&progress, words::SCANNING, || {
+        open_unsaved(target, store, full, &progress, on_fallback)
+    })
+    .map_err(|error| Failure::Scan(path.to_path_buf(), error))
 }
 
 /// Writes the whole result and only then saves, so that nobody waits for the save to see it
@@ -146,7 +157,8 @@ fn show_and_save(
         // The result is out; a warning that cannot be written changes nothing.
         let _ = writeln!(
             warnings,
-            "unhoard: warning: the scan was not saved: {complaint}"
+            "unhoard: warning: {}",
+            words::scan_not_saved(&complaint)
         );
     }
     Ok(shown?)
@@ -165,7 +177,7 @@ fn save(report: &mut Report<'_>, store: Option<&Store>) -> Option<String> {
         None => report
             .opened
             .save_due
-            .then(|| "LOCALAPPDATA does not name a folder".to_string()),
+            .then(|| words::NO_LOCAL_APP_DATA.to_string()),
     }
 }
 
@@ -217,7 +229,7 @@ fn largest(tree: &Tree, count: usize) -> Vec<NodeId> {
         .collect()
 }
 
-fn full_path(tree: &Tree, id: NodeId) -> String {
+pub(super) fn full_path(tree: &Tree, id: NodeId) -> String {
     joined(tree.path(id))
 }
 
@@ -378,6 +390,7 @@ mod tests {
                 },
                 method: Method::FileIndex,
                 unreadable: 0,
+                unreadable_folders: Vec::new(),
             },
             full_scan_reason,
             seconds: Stages {

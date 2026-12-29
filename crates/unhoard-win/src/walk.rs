@@ -1,6 +1,6 @@
 //! Scanning directory by directory, for what the index of a volume cannot be read for.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -145,6 +145,7 @@ impl Scanner for WalkScanner {
                 stopped: false,
                 out_of_ids: false,
                 unreadable: 0,
+                unreadable_folders: Vec::new(),
             }),
             changed: Condvar::new(),
         };
@@ -165,6 +166,7 @@ impl Scanner for WalkScanner {
             ids,
             pending,
             mut unreadable,
+            unreadable_folders,
             out_of_ids,
             ..
         } = walk
@@ -201,6 +203,7 @@ impl Scanner for WalkScanner {
                 &mut unreadable,
             )
         })?;
+        let unreadable_folders = folders_of(&tree, &unreadable_folders);
         Ok(ScanOutcome {
             unreadable: unreadable.saturating_add(tree.skipped()),
             tree,
@@ -209,6 +212,7 @@ impl Scanner for WalkScanner {
                 taken_at,
                 cursor: Vec::new(),
             },
+            unreadable_folders,
             method: Method::Walk,
         })
     }
@@ -247,6 +251,8 @@ struct State {
     /// An entry needed an id and none was left: the tree would be wrong.
     out_of_ids: bool,
     unreadable: u64,
+    /// The tree's ids of the folders that were not listed to the end.
+    unreadable_folders: Vec<u64>,
 }
 
 struct Walk<'a> {
@@ -366,7 +372,9 @@ impl Walk<'_> {
                 self.list(&directory, &path, next.id, &mut buffer)
             });
             if listed.is_err() {
-                self.lock().unreadable += 1;
+                let mut state = self.lock();
+                state.unreadable += 1;
+                state.unreadable_folders.push(next.id);
             }
         }
     }
@@ -395,7 +403,7 @@ impl Walk<'_> {
                 })
             });
             // Also between the reads of a large folder, when another worker has had to stop.
-            if self.add(&entries, path, id, damaged.saturating_add(unmeasured)) {
+            if self.add(&entries, path, id, damaged, unmeasured) {
                 break;
             }
         }
@@ -408,11 +416,18 @@ impl Walk<'_> {
         entries: &[Entry],
         path: &Arc<OsString>,
         parent_id: u64,
-        unreadable: u64,
+        damaged: u64,
+        unmeasured: u64,
     ) -> bool {
         let mut guard = self.lock();
         let state = &mut *guard;
-        state.unreadable = state.unreadable.saturating_add(unreadable);
+        state.unreadable = state
+            .unreadable
+            .saturating_add(damaged.saturating_add(unmeasured));
+        // Named as often as it happens: what names the folders takes each once.
+        if damaged > 0 {
+            state.unreadable_folders.push(parent_id);
+        }
         let waiting = state.pending.len();
         let mut allocated = 0u64;
         for entry in entries {
@@ -444,7 +459,11 @@ impl Walk<'_> {
             // away for another reason is listed: all below it would be missing from the tree
             // otherwise, and a listing fetches the content of no file.
             let remote = entry.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
-            if directory && !flags.contains(Flags::LINK) && !remote {
+            let folder = directory && !flags.contains(Flags::LINK);
+            if folder && remote {
+                // Not listed by choice: no error, but what is in it is not known.
+                state.unreadable_folders.push(id);
+            } else if folder {
                 state.pending.push(Pending {
                     parent: Arc::clone(path),
                     name: entry.name.clone(),
@@ -485,6 +504,22 @@ impl State {
         }
         Some(id)
     }
+}
+
+/// The folders of the tree that have one of the ids.
+fn folders_of(tree: &Tree, ids: &[u64]) -> Vec<NodeId> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let ids: HashSet<u64> = ids.iter().copied().collect();
+    (0..tree.id_limit() as u32)
+        .map(NodeId)
+        .filter(|&node| {
+            tree.contains(node)
+                && tree.flags(node).contains(Flags::DIRECTORY)
+                && ids.contains(&tree.file_id(node))
+        })
+        .collect()
 }
 
 /// The tree's id for an id of the file system, if it has one already: the same number where
@@ -1602,6 +1637,7 @@ mod tests {
                 stopped: false,
                 out_of_ids: false,
                 unreadable: 0,
+                unreadable_folders: Vec::new(),
             }),
             changed: Condvar::new(),
         }
@@ -1620,6 +1656,77 @@ mod tests {
         let state = walk.state.into_inner().unwrap();
         let tree = state.builder.finish();
         (tree.totals(tree.root()).files, state.unreadable)
+    }
+
+    /// Walks to the end and names the folders that stayed unread, `/` between the names.
+    fn unreadable_names(walk: Walk<'_>) -> Vec<String> {
+        walk.run(1).unwrap();
+        let state = walk.state.into_inner().unwrap();
+        let tree = state.builder.finish();
+        folders_of(&tree, &state.unreadable_folders)
+            .into_iter()
+            .map(|node| {
+                let names = tree.path(node).into_iter().skip(1);
+                let names: Vec<_> = names.map(|name| String::from_utf8_lossy(name)).collect();
+                names.join("/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_folder_that_was_not_listed_is_named() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path().join("root");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        let progress = Progress::default();
+        let walk = walk_of(&root, &progress);
+        list_root(&walk, &root);
+        replace_folder(folder.path());
+
+        assert_eq!(unreadable_names(walk), ["a"]);
+    }
+
+    /// As a listing has a folder.
+    fn folder_entry(name: &str, attributes: u32) -> Entry {
+        Entry {
+            name: name.into(),
+            file_id: None,
+            attributes: FILE_ATTRIBUTE_DIRECTORY | attributes,
+            tag: 0,
+            logical: 0,
+            allocated: 0,
+            modified: 0,
+            written: 0,
+            changed: 0,
+        }
+    }
+
+    #[test]
+    fn a_folder_left_to_the_cloud_is_named_and_is_no_error() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let progress = Progress::default();
+        let walk = walk_of(folder.path(), &progress);
+        let path = Arc::new(verbatim(folder.path()));
+        let entry = folder_entry("away", FILE_ATTRIBUTE_RECALL_ON_OPEN);
+        walk.add(&[entry], &path, ROOT_ID, 0, 0);
+        assert_eq!(walk.lock().unreadable, 0);
+
+        assert_eq!(unreadable_names(walk), ["away"]);
+    }
+
+    #[test]
+    fn a_folder_of_which_part_could_not_be_read_is_named_once() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let progress = Progress::default();
+        let walk = walk_of(folder.path(), &progress);
+        let path = Arc::new(verbatim(folder.path()));
+        // Two buffers of one listing, each with something that could not be read.
+        walk.add(&[], &path, ROOT_ID, 1, 0);
+        walk.add(&[], &path, ROOT_ID, 2, 1);
+        assert_eq!(walk.lock().unreadable, 4);
+
+        assert_eq!(unreadable_names(walk), [""]);
     }
 
     /// Lists a root that holds the folder `a`, lets `change` at the disk, and walks on.
@@ -1735,7 +1842,7 @@ mod tests {
         std::fs::rename(root.join("a"), folder.path().join("moved")).unwrap();
         junction(&root.join("a"), &folder.path().join("elsewhere"));
 
-        assert_eq!(files_and_unreadable(walk), (0, 1));
+        assert_eq!(unreadable_names(walk), ["a/b"]);
     }
 
     #[test]
@@ -1797,6 +1904,7 @@ mod tests {
             stopped: false,
             out_of_ids: false,
             unreadable: 0,
+            unreadable_folders: Vec::new(),
         };
         let narrow = |id: u64| Some(u128::from(id).to_le_bytes());
         const LIMIT: u64 = 0xFFFF_FFFF_0000_0000;
@@ -1837,6 +1945,7 @@ mod tests {
                 stopped: false,
                 out_of_ids: false,
                 unreadable: 0,
+                unreadable_folders: Vec::new(),
             }),
             changed: Condvar::new(),
         };
@@ -1845,7 +1954,7 @@ mod tests {
             entry(FILE_ATTRIBUTE_NORMAL, 1, 8),
         ];
 
-        walk.add(&entries, &Arc::new(OsString::from("x")), ROOT_ID, 0);
+        walk.add(&entries, &Arc::new(OsString::from("x")), ROOT_ID, 0, 0);
 
         let mut state = walk.lock();
         assert!(state.out_of_ids && state.stopped);
@@ -1867,6 +1976,7 @@ mod tests {
             stopped: false,
             out_of_ids: false,
             unreadable: 0,
+            unreadable_folders: Vec::new(),
         };
         let mut narrow = [0; 16];
         narrow[0] = 7;

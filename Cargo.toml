@@ -14,6 +14,7 @@ unhoard-actions = { path = "crates/unhoard-actions" }
 unhoard-archive = { path = "crates/unhoard-archive" }
 unhoard-core = { path = "crates/unhoard-core" }
 unhoard-dupes = { path = "crates/unhoard-dupes" }
+unhoard-rules = { path = "crates/unhoard-rules" }
 # `pure` avoids a C compiler.
 blake3 = { version = "1.8", features = ["pure"] }
 # The backend `zip` uses, to measure what it will write.

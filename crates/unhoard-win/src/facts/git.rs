@@ -10,11 +10,6 @@
 //! Every folder on the way is held open and what is in it is opened through that, so that nothing
 //! put in its place afterwards has any effect.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "for the facts told to the suggestions")
-)]
-
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -756,4 +751,4 @@ fn parse(data: &[u8], hash: Hash, most_name_bytes: usize) -> Option<Index> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

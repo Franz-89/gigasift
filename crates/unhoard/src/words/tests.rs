@@ -697,6 +697,7 @@ fn suggestion(rule: RuleId, level: Level) -> Suggestion {
         evidence: Evidence {
             app: Some("Tool"),
             days_still: None,
+            use_unchecked: false,
         },
         synced: false,
     }
@@ -774,6 +775,17 @@ fn reasons_take_their_numbers_from_the_thresholds() {
             assert!(text.contains(number), "{text}");
         }
     }
+}
+
+#[test]
+fn temporary_files_that_were_not_checked_say_so() {
+    let mut temporary = suggestion(RuleId::TempFiles, Level::Review);
+    temporary.evidence.use_unchecked = true;
+    let text = why(&temporary, &Thresholds::default(), size);
+    styled(&text);
+    let said = "could not check whether a program is using them";
+    assert!(text.contains(said), "{text}");
+    assert!(!text.contains("not in use"), "{text}");
 }
 
 #[test]

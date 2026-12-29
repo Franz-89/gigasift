@@ -2760,6 +2760,11 @@ fn the_place_is_asked_twice() {
     set_junction(&writing, Path::new(&back)).unwrap();
     assert!(is_mount(&mounted) && there(&item));
     drop((held, writing));
+    // Written by hand, the mount is not always known to Windows any more: it may have looked while
+    // the folder led elsewhere, and then tells no path for what is behind it. Mount it again.
+    assert!(unmount());
+    let again = Command::new("mountvol").args([mount, &volume]).status();
+    assert!(again.unwrap().success());
 
     // The volume gets its letter back, which is told before any folder: the second time it is
     // the place.

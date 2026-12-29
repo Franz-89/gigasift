@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::{Mount, Pc, PlacesError, Protected, Source, Written, protect, protected_places};
-use crate::act::excluded_from_duplicates;
+use crate::act::{ChosenFolder, LeftOut, excluded_from_chosen_folder, excluded_from_duplicates};
 use crate::junction::junction;
 use crate::walk::WalkScanner;
 
@@ -361,6 +361,122 @@ fn a_scan_inside_app_data_windows_or_a_program_leaves_all_of_it_out() {
         assert_eq!(found, [root], "{folder}");
     }
     assert!(excluded(r"Users\me\Documents").0.is_empty());
+}
+
+/// What a search of the folder `chosen` leaves out, on a PC with a program installed in
+/// `Elsewhere` and another among the app data.
+fn chosen(sim: &Sim, chosen: &str) -> (Tree, Result<ChosenFolder, LeftOut>) {
+    let mut pc = sim.pc_value();
+    pc.installs.push(sim.at(r"Elsewhere\Game").into());
+    pc.installs
+        .push(sim.at(r"Users\me\AppData\Local\Programs\Editor").into());
+    let tree = sim.scan(chosen);
+    let protected = protect(&tree, &sim.at(chosen), &once(pc)).unwrap();
+    let found = excluded_from_chosen_folder(&tree, &protected);
+    (tree, found)
+}
+
+fn sim_with_more_programs() -> Sim {
+    let sim = Sim::new();
+    for folder in [
+        r"Elsewhere\Game\data",
+        r"Users\me\AppData\Local\Programs\Editor\bin",
+        r"Users\me\AppData\Local\Some\cache",
+    ] {
+        fs::create_dir_all(sim.at(folder)).unwrap();
+    }
+    sim
+}
+
+#[test]
+fn a_chosen_folder_of_app_data_is_searched_and_said_to_be_left_out_otherwise() {
+    let sim = sim_with_more_programs();
+    for folder in [
+        r"Users\me\AppData\Local\Some",
+        r"Users\me\AppData\Roaming",
+        r"ProgramData",
+        r"Users\me\AppData\Local\Unhoard\scans",
+    ] {
+        let (_, found) = chosen(&sim, folder);
+        let nothing_left_out = ChosenFolder {
+            excluded: Vec::new(),
+            left_out_place: true,
+        };
+        assert_eq!(found, Ok(nothing_left_out), "{folder}");
+    }
+    let (_, found) = chosen(&sim, r"Users\me\Documents");
+    let usual = ChosenFolder {
+        excluded: Vec::new(),
+        left_out_place: false,
+    };
+    assert_eq!(found, Ok(usual));
+}
+
+#[test]
+fn what_is_left_out_below_a_chosen_folder_stays_left_out() {
+    let sim = sim_with_more_programs();
+
+    let (tree, found) = chosen(&sim, r"Users\me\AppData\Local");
+
+    let found = found.unwrap();
+    assert!(found.left_out_place);
+    assert!(!found.excluded.contains(&tree.root()));
+    let editor = node(&tree, r"Programs\Editor");
+    let own = node(&tree, "Unhoard");
+    assert!(found.excluded.contains(&editor) && found.excluded.contains(&own));
+}
+
+#[test]
+fn a_chosen_folder_above_protected_places_leaves_them_out_and_is_no_such_place() {
+    let sim = sim_with_more_programs();
+    let (tree, result) = sim.with(|_| {});
+    let mut protected = result.unwrap();
+
+    let found = excluded_from_chosen_folder(&tree, &protected).unwrap();
+
+    assert!(!found.left_out_place);
+    assert_eq!(found.excluded, excluded_from_duplicates(&tree, &protected));
+    for below in [
+        "Windows",
+        r"Program Files\App",
+        r"Users\other",
+        r"$Recycle.Bin",
+        r"Users\me\AppData\Local",
+    ] {
+        assert!(found.excluded.contains(&node(&tree, below)), "{below}");
+    }
+    // The same on a share, and nothing at all in a Bin of one.
+    protected.share = super::Share::Yes;
+    let shared = excluded_from_chosen_folder(&tree, &protected).unwrap();
+    assert!(!shared.left_out_place);
+    assert!(shared.excluded.contains(&node(&tree, "$Recycle.Bin")));
+    protected.share = super::Share::InABin;
+    assert_eq!(
+        excluded_from_chosen_folder(&tree, &protected),
+        Err(LeftOut::System)
+    );
+}
+
+#[test]
+fn a_chosen_folder_of_windows_a_program_another_profile_or_a_bin_is_not_searched() {
+    let sim = sim_with_more_programs();
+    for (folder, why) in [
+        (r"Windows", LeftOut::Software),
+        (r"Windows\Temp\old", LeftOut::Software),
+        (r"Program Files", LeftOut::Software),
+        (r"Program Files\App\bin", LeftOut::Software),
+        (r"Program Files\Vendor\Tool", LeftOut::Software),
+        (r"Elsewhere\Game\data", LeftOut::Software),
+        (
+            r"Users\me\AppData\Local\Programs\Editor\bin",
+            LeftOut::Software,
+        ),
+        (r"Users\other\Desktop", LeftOut::OtherProfile),
+        (r"$Recycle.Bin", LeftOut::System),
+        (r"System Volume Information", LeftOut::System),
+    ] {
+        assert_eq!(chosen(&sim, folder).1, Err(why), "{folder}");
+    }
 }
 
 #[test]
@@ -761,6 +877,7 @@ fn a_cloud_drive_is_synced_as_a_whole() {
     let sim = Sim::new();
     let (tree, result) = sim.with(|pc| pc.volumes[0].cloud = true);
     let protected = result.unwrap();
+    assert!(protected.cloud_drive);
     assert_eq!(
         verdict(&tree, &protected, r"Users\me\Downloads\stuff"),
         Verdict::Warned(Warning::InSynced(tree.root()))
@@ -770,6 +887,8 @@ fn a_cloud_drive_is_synced_as_a_whole() {
 #[test]
 fn system_entries_count_only_at_the_root_of_a_volume() {
     let sim = Sim::new();
+    let (_, result) = sim.with(|_| ());
+    assert!(!result.unwrap().cloud_drive);
     fs::write(sim.at(r"Users\me\hidden.sys"), b"x").unwrap();
     set_system(&sim.at(r"Users\me\hidden.sys"));
     let tree = sim.scan(r"Users\me");
