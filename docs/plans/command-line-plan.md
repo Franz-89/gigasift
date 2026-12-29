@@ -63,12 +63,12 @@
 
 **Produce:** `locate::roots(paths: &[PathBuf]) -> (Vec<Located>, Vec<(PathBuf, io::Error)>)`, con un `Located { root: PathBuf, items: Vec<PathBuf> }` per volume e a parte i percorsi non trovati; `locate::node(tree: &Tree, item: &Path) -> Option<NodeId>`, confronto byte per byte sul nome vero.
 
-- [ ] **Passo 1:** test su cartelle temporanee: maiuscole diverse, nome breve (saltato se il volume non ne crea), barra finale, relativo, `..`, collegamento finale e collegamento lungo la strada, percorso mancante, radice di un volume (rifiutata), due elementi in cartelle diverse, uno dentro l'altro, nome con surrogato spaiato.
-- [ ] **Passo 2:** implementazione. Il nome vero viene da un handle aperto senza seguire l'ultimo collegamento.
+- [x] **Passo 1:** test su cartelle temporanee: maiuscole diverse, nome breve (saltato se il volume non ne crea), barra finale, relativo, `..`, collegamento finale e collegamento lungo la strada, percorso mancante, radice di un volume (rifiutata), due elementi in cartelle diverse, uno dentro l'altro, nome con surrogato spaiato.
+- [x] **Passo 2:** implementazione. Il nome vero viene da un handle aperto senza seguire l'ultimo collegamento.
 
 ### Task 1.3: parole
 
-- [ ] **Passo 1:** `words.rs`: un testo per ogni variante di `Status`, `NoBin`, `Failure`, `Skip`, `Stop`, `Ending`, `Action`, `Refusal`, `NoZip`, `ItemWarning`, `Loss`, `KeepReason`, `NotBegun`, `RuleId`, `Level`. `match` senza `_`, così una variante nuova non compila senza il suo testo. `xtask` usa queste parole al posto delle sue.
+- [x] **Passo 1:** `words.rs`: un testo per ogni variante di `Status`, `NoBin`, `Failure`, `Skip`, `Stop`, `Ending`, `Action`, `Refusal`, `NoZip`, `ItemWarning`, `Loss`, `KeepReason`, `NotBegun`, `RuleId`, `Level`. `match` senza `_`, così una variante nuova non compila senza il suo testo. `xtask` usa queste parole al posto delle sue.
 
 ## Fase 2: agire
 

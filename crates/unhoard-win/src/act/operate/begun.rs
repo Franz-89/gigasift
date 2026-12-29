@@ -12,7 +12,6 @@ use unhoard_core::tree::NodeId;
 /// before them return, where [`NotBegun::of`] finds it. An error without one is of something else,
 /// such as protected places that cannot be read.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum NotBegun {
     /// The platform was not made for the tree: both have to come from one scan.
     OtherScan,

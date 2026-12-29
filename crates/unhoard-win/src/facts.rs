@@ -1,6 +1,7 @@
 //! What the rules of `unhoard-rules` need to know of this PC, and the answers to what they ask.
 //! Only reads. Wherever Windows leaves a doubt there is no answer, and the rule stays silent.
 
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -327,7 +328,7 @@ fn real(path: &Path, local_only: bool) -> Option<PathBuf> {
 /// The nodes of `path`, which is at or below `root`.
 fn nodes(tree: &Tree, root: &Path, path: &Path) -> Option<Below> {
     let below = path.strip_prefix(root).ok()?;
-    Some(descend(tree, below))
+    Some(descend(tree, below.iter().map(OsStr::as_encoded_bytes)))
 }
 
 fn passage(tree: &Tree, root: &Path, folders: &Folders) -> Vec<NodeId> {
