@@ -453,7 +453,7 @@ fn open(folder: &File, entry: &walk::Entry) -> Result<Option<Opened>, Failure> {
 /// Marks what is open for deletion, which closing this handle then carries out. If it fails,
 /// nothing is marked. Where Windows leaves it in doubt this is no failure: only the listing tells,
 /// after the handle is closed.
-fn mark(file: &File) -> Result<(), Failure> {
+pub(super) fn mark(file: &File) -> Result<(), Failure> {
     match try_mark(file) {
         // A driver on the way can report an error for what the disk has done.
         Err(why) if set_mark(file, false).is_ok() || holds_something(file) => Err(why),

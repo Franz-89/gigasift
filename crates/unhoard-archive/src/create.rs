@@ -2,7 +2,7 @@
 //! back, compared with a second survey and only then given its name.
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 
@@ -43,6 +43,9 @@ pub struct Archive {
     pub files: u64,
     /// The archived folder included.
     pub directories: u64,
+    /// For each of [`Survey::entries`], the number of the file that its content was
+    /// read from, as [`Platform::lasting_id`] tells it. `None` for folders.
+    pub ids: Vec<Option<u64>>,
 }
 
 /// Archives the surveyed folder beside itself. The originals are only read, and
@@ -88,11 +91,7 @@ pub(crate) trait Hooks {
         Box::new(file)
     }
 
-    fn reached(&self, _stage: Stage, _temporary: &Path) {}
-
-    fn remove(&self, path: &Path) -> io::Result<()> {
-        fs::remove_file(path)
-    }
+    fn reached(&self, _stage: Stage, _temporary: &File) {}
 
     /// Files of this size or more get the 64-bit fields.
     fn large_from(&self) -> u64 {
@@ -126,7 +125,7 @@ fn create_with(
     check_space(estimate, options, folder, platform)?;
     progress.set_bytes_total(survey.bytes().saturating_mul(2));
 
-    let (mut temporary, file) = Temporary::create(folder, &name, hooks)?;
+    let mut temporary = Temporary::create(folder, &name, platform)?;
     let job = Job {
         survey,
         platform,
@@ -135,14 +134,15 @@ fn create_with(
         keep_free: options.keep_free,
         archive: &path,
     };
-    match build(&job, file, &mut temporary) {
-        Ok(bytes) => {
+    match build(&job, &mut temporary) {
+        Ok((bytes, ids)) => {
             sync_folder(folder);
             Ok(Archive {
                 bytes,
                 files: survey.files(),
                 directories: survey.directories(),
                 path,
+                ids,
             })
         }
         Err(mut error) => {
@@ -152,33 +152,31 @@ fn create_with(
     }
 }
 
-/// Returns the size of the archive.
-fn build(job: &Job, file: File, temporary: &mut Temporary) -> Result<u64, Error> {
+/// Returns the size of the archive, and the numbers of the files in it.
+fn build(job: &Job, temporary: &mut Temporary) -> Result<(u64, Vec<Option<u64>>), Error> {
     let failure = |e| io_failure(job.archive, e);
-    let same = file.try_clone().map_err(failure)?;
-    let records = job.write(file)?;
-    let held = job.platform.written(temporary.path(), same);
-    job.hooks.reached(Stage::Written, temporary.path());
-    let checked = match held {
-        Some(file) => file,
-        None => File::open(temporary.path()).map_err(failure)?,
-    };
-    let stamp = |metadata: io::Result<fs::Metadata>| {
-        let metadata = metadata.map_err(failure)?;
+    let writing = temporary.file().and_then(File::try_clone);
+    let records = job.write(writing.map_err(failure)?)?;
+    temporary.written();
+    let file = temporary.file().map_err(failure)?;
+    job.hooks.reached(Stage::Written, file);
+    let stamp = || {
+        let metadata = file.metadata().map_err(failure)?;
         Ok::<_, Error>((metadata.len(), metadata.modified().map_err(failure)?))
     };
-    let verified = stamp(checked.metadata())?;
-    verify(&checked, job.archive, job.survey, &records, job.progress)?;
-    job.hooks.reached(Stage::Verified, temporary.path());
+    let verified = stamp()?;
+    verify(file, job.archive, job.survey, &records, job.progress)?;
+    job.hooks.reached(Stage::Verified, file);
     check_unchanged(job.survey, job.platform, job.progress)?;
-    job.hooks.reached(Stage::Rechecked, temporary.path());
+    job.hooks.reached(Stage::Rechecked, file);
     check_cancelled(job.progress)?;
-    // What gets the name must still be what was verified.
-    if stamp(fs::symlink_metadata(temporary.path()))? != verified {
+    // What gets the name must still be as it was verified.
+    if stamp()? != verified {
         return Err(ErrorKind::Corrupt(job.archive.to_owned()).into());
     }
-    temporary.publish(job.archive, job.platform)?;
-    Ok(verified.0)
+    temporary.publish(job.archive)?;
+    let ids = records.iter().map(|record| record.id).collect();
+    Ok((verified.0, ids))
 }
 
 fn archive_name(survey: &Survey, options: &Options, folder: &Path) -> Result<String, Error> {

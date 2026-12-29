@@ -295,8 +295,8 @@ fn the_archive_of_an_item_can_be_asked_of_what_is_kept() {
     let disk = folder();
     let late = disk.at("p/dir/late");
     let archive = Archives {
-        rename: Box::new(|from, to| {
-            ArchivePlatform.rename_new(from, to)?;
+        rename: Box::new(|file, from, to| {
+            ArchivePlatform.rename_new(file, from, to)?;
             fs::write(&late, "late")
         }),
         ..Archives::default()

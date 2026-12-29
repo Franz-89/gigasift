@@ -30,6 +30,8 @@ pub(crate) struct Record {
     pub(crate) stamps: Stamps,
     /// Whether the entry has the 64-bit fields.
     pub(crate) large: bool,
+    /// Of the file that was read.
+    pub(crate) id: Option<u64>,
 }
 
 pub(crate) struct Job<'a> {
@@ -187,19 +189,25 @@ impl Job<'_> {
             let stamps = Stamps::new(entry.modified(), self.platform);
             let large = !entry.is_dir() && entry.size() >= self.hooks.large_from();
             let options = self.options(stamps, large)?;
-            let crc = if entry.is_dir() {
+            let (crc, id) = if entry.is_dir() {
                 zip.add_directory(entry.archive_name(), options)
                     .map_err(|e| self.zip_failure(&state, e))?;
-                0
+                (0, None)
             } else {
                 let path = self.survey.path(entry);
                 let file = open_surveyed(&path, entry)?;
                 zip.start_file(entry.archive_name(), options)
                     .map_err(|e| self.zip_failure(&state, e))?;
+                let id = self.platform.lasting_id(&file);
                 let source = Source { path, file, entry };
-                self.copy(source, &mut zip, &mut buffer, &state)?
+                (self.copy(source, &mut zip, &mut buffer, &state)?, id)
             };
-            records.push(Record { crc, stamps, large });
+            records.push(Record {
+                crc,
+                stamps,
+                large,
+                id,
+            });
         }
 
         let mut sink = zip.finish().map_err(|e| self.zip_failure(&state, e))?;

@@ -77,13 +77,6 @@ fn options(share: u32, flags: u32) -> OpenOptions {
     options
 }
 
-/// Only asks, of what is at the path itself.
-fn ask_at(path: &Path) -> io::Result<File> {
-    options(SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS)
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .open(path)
-}
-
 /// Fails for what is only in the cloud, a link, or not of the kind expected. `away` is what
 /// the folder of the item said of the cloud.
 fn check_kind(item: &File, away: bool, folder: bool) -> Result<(), Altered> {
@@ -126,12 +119,6 @@ pub(super) fn grip(asking: &File, away: bool, folder: bool) -> Result<File, Alte
     // What it is can change in place until it is held.
     check_kind(&held, away, folder)?;
     Ok(held)
-}
-
-/// The file at the path, held as [`grip`] does.
-pub(super) fn hold_file(path: &Path) -> Result<File, Altered> {
-    let _quiet = QuietErrors::new();
-    grip(&ask_at(path)?, false, false)
 }
 
 /// The entry `name` of a held folder, held as [`grip`] does.

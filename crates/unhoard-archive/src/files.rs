@@ -7,6 +7,11 @@ use std::path::Path;
 use crate::error::{Error, ErrorKind, entry_failure};
 use crate::survey::Entry;
 
+#[cfg(windows)]
+pub(crate) const FILE_SHARE_READ: u32 = 0x1;
+#[cfg(windows)]
+pub(crate) const FILE_SHARE_DELETE: u32 = 0x4;
+
 /// Opens a surveyed file, failing if it is no longer what the survey saw.
 pub(crate) fn open_surveyed(path: &Path, entry: &Entry) -> Result<File, Error> {
     let failure = |e| entry_failure(path, e);
@@ -37,8 +42,6 @@ pub(crate) fn open_for_reading(path: &Path) -> io::Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
 
-        const FILE_SHARE_READ: u32 = 0x1;
-        const FILE_SHARE_DELETE: u32 = 0x4;
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
     }
     options.open(path)
