@@ -437,7 +437,9 @@ fn a_log_that_cannot_be_written_does_not_open() {
 
     fs::create_dir(&log).unwrap();
     assert!(Journal::open(&log, 100).is_err());
+    assert!(Journal::open_exact(&log, 100).is_err());
     assert!(read_journal(&log).is_err());
+    assert!(!log.with_file_name("log.lock").exists());
 
     let log = folder.path().join("fixed");
     fs::write(&log, b"").unwrap();
@@ -1072,6 +1074,15 @@ fn a_relative_path_is_not_taken_as_an_exact_one() {
 fn a_log_that_someone_else_writes_is_not_opened() {
     let (_folder, log) = folder();
     let _journal = open(&log);
+    let writable = fs::metadata(&log).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    // Opening it to write would be refused for that first.
+    fs::set_permissions(&log, read_only).unwrap();
+    let error = Journal::open(&log, u64::MAX).unwrap_err();
+    fs::set_permissions(&log, writable).unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+
     fs::remove_file(&log).unwrap();
 
     let error = Journal::open_exact(&log, u64::MAX).unwrap_err();
@@ -1080,18 +1091,27 @@ fn a_log_that_someone_else_writes_is_not_opened() {
     assert!(!log.exists(), "it was opened, and so made");
 }
 
+/// An entry whose ending waits for the next line, however slow this is.
+fn entry_that_waits(journal: &mut Journal, name: &str) {
+    let ticket = intend(journal, name);
+    journal.synced = Some(Instant::now() + Duration::from_secs(3600));
+    journal.settle(ticket, &Ending::InBin).unwrap();
+    assert!(journal.unsynced);
+}
+
+thread_local!(static FORCED: Cell<u32> = const { Cell::new(0) });
+
+fn count_forced(_: &File) -> io::Result<()> {
+    FORCED.set(FORCED.get() + 1);
+    Ok(())
+}
+
 #[test]
 fn a_log_finished_is_all_on_the_disk() {
     let (_folder, log) = folder();
     let mut journal = open(&log);
-    entry(&mut journal, "a");
-    // The ending waits for the next line.
-    assert!(journal.unsynced);
-    thread_local!(static FORCED: Cell<u32> = const { Cell::new(0) });
-    journal.force_file = |_| {
-        FORCED.set(FORCED.get() + 1);
-        Ok(())
-    };
+    entry_that_waits(&mut journal, "a");
+    journal.force_file = count_forced;
 
     journal.finish().unwrap();
 
@@ -1103,13 +1123,30 @@ fn a_log_finished_is_all_on_the_disk() {
 fn a_log_that_does_not_reach_the_disk_at_the_end_is_told() {
     let (_folder, log) = folder();
     let mut journal = open(&log);
-    entry(&mut journal, "a");
-    journal.force_file = fail_to_force;
+    entry_that_waits(&mut journal, "a");
+    journal.force_file = |file| {
+        count_forced(file)?;
+        Err(io::Error::other("not on the disk"))
+    };
 
     let error = journal.finish().unwrap_err();
 
     assert_eq!(error.to_string(), "not on the disk");
+    assert_eq!(FORCED.get(), 1, "once, and not again when dropped");
     // Whoever comes next can still write.
     entry(&mut open(&log), "b");
     check(&log, &["a", "b"], 0);
+}
+
+#[test]
+fn a_new_log_whose_folder_does_not_reach_the_disk_is_told_too() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    journal.force_file = count_forced;
+    journal.force_folder = |_| Err(io::Error::other("the folder is not on the disk"));
+
+    let error = journal.finish().unwrap_err();
+
+    assert_eq!(error.to_string(), "the folder is not on the disk");
+    assert_eq!(FORCED.get(), 1, "once, and not again when dropped");
 }

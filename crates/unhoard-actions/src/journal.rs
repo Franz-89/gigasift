@@ -118,15 +118,26 @@ impl Journal {
     pub fn open(path: &Path, limit: u64) -> io::Result<Self> {
         // It has to exist to have a canonical path, which keeps the lock and
         // the renaming on the file a link leads to, whatever the current folder
-        // becomes. One that exists is not opened before the lock is taken.
-        let found = match fs::canonicalize(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                appending(path)?;
-                fs::canonicalize(path)?
-            }
-            found => found?,
+        // becomes. One that exists is not opened to write before the lock is taken.
+        let is_missing = |found: &io::Result<PathBuf>| {
+            let error = found.as_ref().err();
+            error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
         };
-        Self::at(found, limit)
+        let mut found = fs::canonicalize(path);
+        if is_missing(&found) {
+            // Another journal may have made it by now.
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
+            found = fs::canonicalize(path);
+        }
+        if is_missing(&found) {
+            // A link to a log that is not there yet.
+            appending(path)?;
+            found = fs::canonicalize(path);
+        }
+        Self::at(found?, limit)
     }
 
     /// As [`open`](Self::open), but `path` is used as given, for the log, its
@@ -151,6 +162,10 @@ impl Journal {
     /// Opens the log at `path`, once it has the lock: a log that is open cannot be
     /// renamed over on some systems, so whoever shortens it would fail.
     fn at(path: PathBuf, limit: u64) -> io::Result<Self> {
+        // Or a lock would be left beside something that is no log.
+        if path.is_dir() {
+            return Err(refused("a folder has the name of the log"));
+        }
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
@@ -189,10 +204,14 @@ impl Journal {
     }
 
     /// Ends the log: forces to the physical disk what is not there yet, and tells
-    /// if that fails. The last endings may then be missing from the log after a
-    /// loss of power, and nothing else is wrong.
+    /// if that fails. The last lines may then be missing from the log after a loss
+    /// of power: endings, and also items moved to the Bin. Nothing else is wrong.
     pub fn finish(mut self) -> io::Result<()> {
-        self.settled()
+        let settled = self.settled();
+        // Dropping it would try again, and tell nobody how that went.
+        self.unsynced = false;
+        self.folder_unsynced = false;
+        settled
     }
 
     /// Forces what is left, if anything.

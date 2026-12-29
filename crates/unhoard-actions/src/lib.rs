@@ -68,6 +68,9 @@
 //! // `log` is where the application keeps its data.
 //! let mut journal = Journal::open(&log, 1 << 20)?;
 //! let outcome = run(&plan, &disk, &mut |_| Ok(Prepared::default()), &mut journal, &Progress::default());
+//! if let Err(error) = journal.finish() {
+//!     println!("the end of the log may be lost if the power fails now: {error}");
+//! }
 //!
 //! for (item, done) in plan.items().iter().zip(&outcome.results) {
 //!     let name = String::from_utf8_lossy(tree.name(item.node));
