@@ -25,7 +25,7 @@ use crate::terminal::{progress, say, watch_saying};
 use crate::words;
 
 /// How long all the questions about use may take together, from the first one.
-const IN_USE_TIME: Duration = Duration::from_secs(60);
+const IN_USE_TIME: Duration = Duration::from_secs(30);
 /// And after how long no further zip is estimated. One that has begun is finished.
 const ZIP_TIME: Duration = Duration::from_secs(60);
 
