@@ -136,6 +136,8 @@ pub struct Pc {
     pub lost_copies: Vec<Vec<Vec<u8>>>,
     /// A group with this member loses its last copy by any plan with items.
     pub loses: Option<&'static str>,
+    /// The members of the groups that the last operation was given.
+    noted: RefCell<Vec<Vec<String>>>,
 
     pub out_closed: Cell<bool>,
     pub err_closed: Cell<bool>,
@@ -397,6 +399,43 @@ fn space(bin: &Binned<u64>) -> u64 {
         .sum()
 }
 
+impl Pc {
+    /// As `unhoard-win` does: the groups that the items take from, of which no other member is
+    /// as the scan of the operation had it.
+    fn lost_since(&self, second: &FinalPlan<'_>) -> Vec<LostCopies> {
+        let tree = second.tree();
+        let items = second.items().iter();
+        let paths: Vec<_> = items.map(|item| tree.path(item.node)).collect();
+        let disk = self.disk.borrow();
+        let noted = self.noted.borrow();
+        let groups = noted.iter().enumerate().filter_map(|(group, members)| {
+            let taken = |member: &String| {
+                paths
+                    .iter()
+                    .any(|path| crate::show::joined(path.clone()) == *member)
+            };
+            let stays = |member: &String| {
+                let now = disk.entries.get(member);
+                !taken(member) && now.is_some_and(|state| state.modified == 1)
+            };
+            if !members.iter().any(taken) || members.iter().any(stays) {
+                return None;
+            }
+            let owned = |path: &Vec<&[u8]>| path.iter().map(|name| name.to_vec()).collect();
+            let items = paths.iter().filter(|path| {
+                let path = crate::show::joined((*path).clone());
+                members.contains(&path)
+            });
+            Some(LostCopies {
+                group,
+                items: items.map(owned).collect(),
+                members: Vec::new(),
+            })
+        });
+        groups.collect()
+    }
+}
+
 impl<'a> Engine for &'a Pc {
     type Platform = Mounted<'a>;
     type Receipt = u64;
@@ -574,6 +613,13 @@ impl<'a> Engine for &'a Pc {
         let ledger = &mut Paper(self);
         let tree = plan.tree();
         self.note(format!("groups {}", kept_copies.len()));
+        let members = |group: &Group| {
+            let paths = group.members.iter();
+            paths
+                .map(|&node| crate::show::joined(tree.path(node)))
+                .collect()
+        };
+        *self.noted.borrow_mut() = kept_copies.iter().map(members).collect();
         let chosen: Vec<_> = plan.items().iter().map(|item| item.node).collect();
         let unchanged = |node| {
             let disk = self.disk.borrow();
@@ -647,9 +693,9 @@ impl<'a> Engine for &'a Pc {
         second
     }
 
-    fn left_without_copy(&self, _: &FinalPlan<'_>) -> Vec<LostCopies> {
+    fn left_without_copy(&self, second: &FinalPlan<'_>) -> Vec<LostCopies> {
         if self.lost_copies.is_empty() {
-            return Vec::new();
+            return self.lost_since(second);
         }
         vec![LostCopies {
             group: 0,

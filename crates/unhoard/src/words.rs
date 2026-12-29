@@ -551,11 +551,21 @@ pub fn group_heading(
     copies: usize,
     each: u64,
     recoverable: u64,
+    at_most: bool,
     size: Sizes,
 ) -> String {
     let kind = group_kind(kind);
+    let at_most = most(at_most, recoverable);
     let (each, recoverable) = (size(each), size(recoverable));
-    format!("{copies} {kind} of {each} each, {recoverable} recoverable")
+    format!("{copies} {kind} of {each} each, {at_most}{recoverable} recoverable")
+}
+
+/// Where a file can have a name that nothing saw, deleting a copy may free less than told.
+fn most(at_most: bool, bytes: u64) -> &'static str {
+    match at_most && bytes > 0 {
+        true => "at most ",
+        false => "",
+    }
 }
 
 pub fn proposed_to_stay(why: KeepReason) -> String {
@@ -563,12 +573,18 @@ pub fn proposed_to_stay(why: KeepReason) -> String {
 }
 
 /// What all the groups together would give back.
-pub fn groups_total(groups: usize, shown: usize, recoverable: u64, size: Sizes) -> String {
+pub fn groups_total(
+    groups: usize,
+    shown: usize,
+    recoverable: u64,
+    at_most: bool,
+    size: Sizes,
+) -> String {
     if groups == 0 {
         return "no duplicates found".to_owned();
     }
     let groups_text = counted(groups as u64, "group", "groups");
-    let recoverable = size(recoverable);
+    let recoverable = format!("{}{}", most(at_most, recoverable), size(recoverable));
     let shown = if shown < groups {
         format!(", {shown} shown")
     } else {
@@ -597,8 +613,16 @@ pub fn copy_stays(why: &str) -> String {
     format!("stays: {why}")
 }
 
-pub const OTHER_NAMES: &str =
-    "Some of these have other names too: deleting one name frees nothing.";
+pub const OTHER_NAMES: &str = "deleting it frees nothing: the file has other names";
+
+pub const OTHER_NAMES_INSIDE: &str = "holds files with other names, which free nothing";
+
+pub const CHOOSE_NOT_YES: &str =
+    "--yes cannot be used here: a person has to choose which copy stays";
+
+/// Why something is not offered for deletion for good.
+pub const LAST_COPY_CHANGED: &str =
+    "the copy that was to stay changed, so this would be its last copy";
 
 pub fn left_for_later(groups: usize) -> String {
     let lie = match groups {

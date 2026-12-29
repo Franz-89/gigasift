@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use lexopt::{Arg, Parser};
 
+use crate::words;
+
 pub const USAGE: &str = "\
 Usage:
   unhoard volumes [--json]   list the drives and how full they are
@@ -251,13 +253,11 @@ fn duplicates(mut args: Parser) -> Result<Command, String> {
         first = false;
     }
     let target = target.ok_or("nothing to search")?;
-    if delete && yes {
-        return Err(
-            "--yes cannot be used here: a person has to choose which copy stays".to_string(),
-        );
+    if yes {
+        return Err(words::CHOOSE_NOT_YES.to_string());
     }
-    if !delete && (dry_run || yes || permanently) {
-        return Err("--dry-run, --permanently and --yes go with --delete".to_string());
+    if !delete && (dry_run || permanently) {
+        return Err("--dry-run and --permanently go with --delete".to_string());
     }
     let delete = delete.then(|| RemoveArgs {
         paths: Vec::new(),
@@ -439,8 +439,13 @@ mod tests {
         let removal = of(&line).unwrap().expect("a removal");
         assert!(removal.paths.is_empty() && !removal.yes);
         assert!(removal.permanently && removal.dry_run && removal.json);
-        let why = of(&["duplicates", "x", "--delete", "--yes"]).err().unwrap();
-        assert!(why.contains("which copy stays"), "{why}");
+        for line in [
+            &["duplicates", "x", "--delete", "--yes"][..],
+            &["duplicates", "x", "--yes"],
+        ] {
+            let why = of(line).err().unwrap();
+            assert!(why.contains("which copy stays"), "{why}");
+        }
     }
 
     #[test]

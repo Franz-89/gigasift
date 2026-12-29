@@ -1,7 +1,7 @@
 //! `duplicates --delete`, from the groups that a search found on the PC in memory.
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
@@ -49,6 +49,12 @@ impl Source for Content<'_> {
 
 /// `unhoard duplicates C:\dl --delete`, followed by `line`.
 fn duplicates(pc: &Pc, line: &[&str], answers: &[&'static str]) -> Ran {
+    let folder = Target::Folder(PathBuf::from(r"C:\dl"));
+    duplicates_of(pc, folder, line, answers)
+}
+
+/// As [`duplicates`], of what `target` names.
+fn duplicates_of(pc: &Pc, target: Target, line: &[&str], answers: &[&'static str]) -> Ran {
     let line = ["duplicates", r"C:\dl", "--delete"].iter().chain(line);
     let Ok(Command::Duplicates(args)) = parse(line.map(OsString::from)) else {
         panic!("a wrong command line");
@@ -67,7 +73,7 @@ fn duplicates(pc: &Pc, line: &[&str], answers: &[&'static str]) -> Ran {
         json: removal.json,
         progress: &|| pc.interrupts.progress(),
     };
-    let area = Area::of(Target::Folder(PathBuf::from(r"C:\dl")));
+    let area = Area::of(target);
     let Ok(scanned) = scan(&engine, &mut desk, area) else {
         panic!("no scan");
     };
@@ -118,11 +124,11 @@ fn a_run_reads_like_this() {
     assert_eq!(ran.exit, 0, "{}", ran.err);
     assert_eq!(
         ran.out,
-        r"1. 2 files of 3.0 MiB each, 3.0 MiB recoverable
+        r"1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
   1  C:\dl\big.iso  (proposed to stay: it lies in the fewest folders, or has the shortest name, or comes first by name)
   2  C:\dl\big copy.iso
 
-2. 2 files of 1.0 MiB each, 1.0 MiB recoverable
+2. 2 files of 1.0 MiB each, at most 1.0 MiB recoverable
   1  C:\dl\song.mp3  (proposed to stay: it lies in the fewest folders, or has the shortest name, or comes first by name)
   2  C:\dl\song2.mp3
 
@@ -410,4 +416,114 @@ fn for_good_is_asked_after_the_move() {
 
     assert_eq!(ran.exit, 0, "{}", ran.err);
     assert_eq!(pc.events("empty "), [BIG_COPY]);
+}
+
+/// Two copies that the Bin does not take.
+fn twins() -> Pc {
+    let mut pc = Pc::new(|disk| {
+        disk.file(r"C:\dl\big.iso", 3 << 20);
+        disk.file(r"C:\dl\big copy.iso", 3 << 20);
+    });
+    pc.no_bin.insert(BIG_COPY.to_owned(), NoBin::TooLarge);
+    pc
+}
+
+#[test]
+fn the_last_copy_is_not_offered_for_deletion_for_good() {
+    let pc = twins();
+    // Once the move is told, before anything is looked at again.
+    pc.on("out \n", |pc| {
+        let mut disk = pc.disk.borrow_mut();
+        disk.entries.get_mut(BIG).unwrap().modified = 9;
+    });
+
+    let ran = duplicates(&pc, &["--permanently"], &["1", "yes"]);
+
+    assert_eq!(ran.exit, 1, "{}{}", ran.out, ran.err);
+    assert!(is_there(&pc, BIG_COPY) && pc.disk.borrow().gone.is_empty());
+    let why = "the copy that was to stay changed, so this would be its last copy";
+    assert!(ran.out.contains(why), "{}", ran.out);
+    assert!(!ran.out.contains("deletes the last copy"), "{}", ran.out);
+}
+
+#[test]
+fn a_copy_that_the_bin_did_not_take_is_offered_while_the_other_stays() {
+    let pc = twins();
+
+    let ran = duplicates(&pc, &["--permanently"], &["1", "yes", "delete forever"]);
+
+    assert_eq!(ran.exit, 0, "{}{}", ran.out, ran.err);
+    assert_eq!(pc.events("delete "), [BIG_COPY]);
+    assert!(is_there(&pc, BIG));
+}
+
+/// Three pairs of folders that all hold one large file, each pair with a file of its own.
+fn three_pairs(disk: &mut Disk) {
+    for (pair, own) in [("a", 1 << 10), ("b", 2 << 10), ("c", 3 << 10)] {
+        for copy in ["1", "2"] {
+            disk.file(&format!(r"C:\dl\{pair}{copy}\data.bin"), 3 << 20);
+            disk.file(&format!(r"C:\dl\{pair}{copy}\own.bin"), own);
+        }
+    }
+}
+
+/// The skipped group of the large file loses all the members it was shown with, as they go with
+/// the folders chosen around them.
+#[test]
+fn a_skipped_group_that_goes_with_chosen_folders_leaves_every_content() {
+    let pc = Pc::new(three_pairs);
+
+    let ran = duplicates(&pc, &[], &["", "2", "2", "2", "yes"]);
+
+    assert_eq!(ran.exit, 0, "{}{}", ran.out, ran.err);
+    assert!(ran.out.starts_with("1. 3 files of"), "{}", ran.out);
+    for folder in ["a1", "b1", "c1"] {
+        assert!(is_in_bin(&pc, &format!(r"C:\dl\{folder}")), "{folder}");
+    }
+    for folder in ["a2", "b2", "c2"] {
+        for file in ["data.bin", "own.bin"] {
+            assert!(
+                is_there(&pc, &format!(r"C:\dl\{folder}\{file}")),
+                "{folder}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_space_is_said_to_be_at_most_unless_every_name_is_known() {
+    let pc = Pc::new(pairs);
+    let ran = duplicates(&pc, &[], &["q"]);
+    assert!(
+        ran.out.contains(", at most 3.0 MiB recoverable"),
+        "{}",
+        ran.out
+    );
+
+    let mut pc = Pc::new(pairs);
+    pc.elevated = true;
+    let volume = Engine::volume_of(&&pc, Path::new(r"C:\dl")).unwrap();
+
+    let ran = duplicates_of(&pc, Target::Volume(volume), &[], &["q"]);
+    assert!(ran.out.contains(", 3.0 MiB recoverable"), "{}", ran.out);
+}
+
+#[test]
+fn a_copy_with_other_names_says_so_on_its_line() {
+    let pc = Pc::new(|disk| {
+        disk.file(r"C:\dl\big.iso", 3 << 20);
+        disk.file(r"C:\dl\other.iso", 3 << 20);
+        disk.name(r"C:\dl\big.iso", r"C:\dl\link of big.iso");
+    });
+
+    let ran = duplicates(&pc, &[], &["q"]);
+
+    let mut rows = ran.out.lines().filter(|row| row.contains("frees nothing"));
+    let row = rows.next().expect("a row");
+    assert!(row.starts_with("  ") && row.contains("big"), "{row}");
+    assert!(
+        rows.next().is_none() && !row.contains("other.iso"),
+        "{}",
+        ran.out
+    );
 }

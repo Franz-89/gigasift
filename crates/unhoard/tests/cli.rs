@@ -524,6 +524,8 @@ fn duplicates_finds_two_copies_and_keeps_what_it_read_for_the_next_time() {
         assert_eq!(output.status.code(), Some(0), "run {run}: {errors}");
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["group_count"], 1, "run {run}: {errors}");
+        // A folder is walked, so not every name of its files is known.
+        assert_eq!(report["recoverable_at_most"], true);
         let members = report["groups"][0]["members"].as_array().unwrap();
         assert_eq!(members.len(), 2);
         assert!(members[0].as_str().unwrap().ends_with("\\one.bin"));

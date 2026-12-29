@@ -65,6 +65,8 @@ struct Choices {
     /// Those of which a copy was named, and for each what then goes.
     chosen: Vec<Group>,
     going: Vec<Vec<Request>>,
+    /// The places in `asked` of those in `chosen`.
+    named: Vec<usize>,
 }
 
 /// How the choice ended.
@@ -90,13 +92,18 @@ pub(super) fn delete<E: Engine, T: Talk, O: Write, W: Write>(
     report.command = "duplicates";
     let groups = shown(search, top);
     if groups.is_empty() {
-        desk.say(&words::groups_total(0, 0, 0, size));
+        desk.say(&words::groups_total(0, 0, 0, false, size));
         return finish(&report, desk, Exit::Done);
     }
 
     let mut choices = Choices::default();
     let guard = scanned.guard().ok();
-    match choose(desk, scanned.tree(), guard.as_ref(), &groups, &mut choices) {
+    let shown_with = Shown {
+        tree: scanned.tree(),
+        guard: guard.as_ref(),
+        at_most: !scanned.has_all_names(),
+    };
+    match choose(desk, &shown_with, &groups, &mut choices) {
         End::Done => {}
         End::Cancelled => {
             report.cancel();
@@ -127,17 +134,26 @@ pub(super) fn delete<E: Engine, T: Talk, O: Write, W: Write>(
         return finish(&report, desk, Exit::Done);
     }
     let found = vec![Found { scanned, items }];
-    from_list(args, engine, desk, report, found, &choices.asked)
+    let Choices { asked, named, .. } = choices;
+    from_list(args, engine, desk, report, found, &asked, &named)
+}
+
+/// What the groups are shown with.
+struct Shown<'a, 't> {
+    tree: &'t Tree,
+    guard: Option<&'a Guard<'t>>,
+    /// A file can have a name that the scan did not see.
+    at_most: bool,
 }
 
 /// Shows each group and asks which of its copies stays.
 fn choose<T: Talk, O: Write, W: Write>(
     desk: &mut Desk<'_, T, O, W>,
-    tree: &Tree,
-    guard: Option<&Guard<'_>>,
+    shown_with: &Shown<'_, '_>,
     groups: &[&Group],
     choices: &mut Choices,
 ) -> End {
+    let &Shown { tree, guard, .. } = shown_with;
     // The members of the groups in which a copy was named, and the folders around them.
     let (mut taken, mut around) = (HashSet::new(), HashSet::new());
     let above = |node| successors(Some(node), |&node| tree.parent(node));
@@ -159,7 +175,7 @@ fn choose<T: Talk, O: Write, W: Write>(
                 _ => None,
             })
             .collect();
-        let text = shown_group(tree, number + 1, group, &copies, &refused);
+        let text = shown_group(shown_with, number + 1, group, &copies, &refused);
         if let Err(error) = desk.list(&text, true) {
             return End::NotShown(error);
         }
@@ -202,6 +218,7 @@ fn choose<T: Talk, O: Write, W: Write>(
         });
         choices.going.push(going.collect());
         choices.chosen.push(group.clone());
+        choices.named.push(choices.asked.len() - 1);
     }
     tell_later(desk, later);
     End::Done
@@ -215,7 +232,7 @@ fn tell_later<T: Talk, O: Write, W: Write>(desk: &mut Desk<'_, T, O, W>, groups:
 
 /// A group as it is shown before its question, the copy proposed to stay first.
 fn shown_group(
-    tree: &Tree,
+    &Shown { tree, at_most, .. }: &Shown<'_, '_>,
     number: usize,
     group: &Group,
     copies: &[(NodeId, String)],
@@ -223,9 +240,10 @@ fn shown_group(
 ) -> String {
     let each = tree.totals(group.keep).logical;
     let members = group.members.len();
-    let heading = words::group_heading(group.kind, members, each, group.recoverable, size);
+    let recoverable = group.recoverable;
+    let heading = words::group_heading(group.kind, members, each, recoverable, at_most, size);
     let mut text = format!("{number}. {heading}\n");
-    for (place, ((_, path), refused)) in copies.iter().zip(refused).enumerate() {
+    for (place, ((node, path), refused)) in copies.iter().zip(refused).enumerate() {
         let mut row = format!("  {}  {}", place + 1, printable(path));
         if place == 0 {
             row.push_str(&format!("  ({})", words::proposed_to_stay(group.reason)));
@@ -233,15 +251,14 @@ fn shown_group(
         if let Some(why) = refused {
             row.push_str(&format!("  ({})", words::copy_stays(why)));
         }
+        if has_other_names(tree, *node) {
+            let why = match tree.flags(*node).contains(Flags::DIRECTORY) {
+                true => words::OTHER_NAMES_INSIDE,
+                false => words::OTHER_NAMES,
+            };
+            row.push_str(&format!("  ({why})"));
+        }
         text.push_str(&row);
-        text.push('\n');
-    }
-    if group
-        .members
-        .iter()
-        .any(|&node| has_other_names(tree, node))
-    {
-        text.push_str(words::OTHER_NAMES);
         text.push('\n');
     }
     text.push('\n');

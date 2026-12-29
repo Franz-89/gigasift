@@ -18,7 +18,7 @@ use unhoard_win::store::Store;
 use unhoard_win::volume::{DriveKind, Volume, volume_of};
 
 use super::args::DuplicatesArgs;
-use super::remove;
+use super::remove::{self, has_all_names};
 use super::scan::{full_path, open_watched, target_of};
 use super::{Exit, Failure};
 use crate::show::{envelope, printable, size};
@@ -119,10 +119,11 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
             removal, target, opened, places, platform, &report, args.top, out,
         );
     }
+    let at_most = !has_all_names(outcome);
     if args.json {
-        write_json(tree, &report, args.top, out)?;
+        write_json(tree, &report, args.top, at_most, out)?;
     } else {
-        write_text(tree, &report, args.top, out)?;
+        write_text(tree, &report, args.top, at_most, out)?;
     }
     out.flush()?;
     Ok(Exit::Done)
@@ -215,7 +216,13 @@ fn paths(tree: &Tree, group: &Group) -> Vec<String> {
     copies.map(|(_, path)| path).collect()
 }
 
-fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) -> io::Result<()> {
+fn write_text(
+    tree: &Tree,
+    report: &Report,
+    top: usize,
+    at_most: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let groups = shown(report, top);
     for (number, group) in groups.iter().enumerate() {
         let heading = words::group_heading(
@@ -223,6 +230,7 @@ fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) ->
             group.members.len(),
             tree.totals(group.keep).logical,
             group.recoverable,
+            at_most,
             size,
         );
         writeln!(out, "{}. {heading}", number + 1)?;
@@ -237,7 +245,8 @@ fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) ->
         }
         writeln!(out)?;
     }
-    let total = words::groups_total(report.groups.len(), groups.len(), report.recoverable, size);
+    let (all, shown) = (report.groups.len(), groups.len());
+    let total = words::groups_total(all, shown, report.recoverable, at_most, size);
     writeln!(out, "{total}")?;
     if !report.unread.is_empty() {
         writeln!(out, "{}", words::unread_files(report.unread.len()))?;
@@ -245,7 +254,13 @@ fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) ->
     Ok(())
 }
 
-fn write_json(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) -> io::Result<()> {
+fn write_json(
+    tree: &Tree,
+    report: &Report,
+    top: usize,
+    at_most: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let groups: Vec<Value> = shown(report, top)
         .into_iter()
         .map(|group| {
@@ -266,6 +281,10 @@ fn write_json(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) ->
         [
             ("groups", Value::Array(groups)),
             ("recoverable", json!(report.recoverable)),
+            (
+                "recoverable_at_most",
+                json!(at_most && report.recoverable > 0),
+            ),
             ("group_count", json!(report.groups.len())),
             ("unread", json!(report.unread.len())),
         ],
@@ -329,14 +348,37 @@ mod tests {
 
     fn text(tree: &Tree, report: &Report, top: usize) -> String {
         let mut out = Vec::new();
-        write_text(tree, report, top, &mut out).unwrap();
+        write_text(tree, report, top, false, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
     fn value(tree: &Tree, report: &Report, top: usize) -> Value {
         let mut out = Vec::new();
-        write_json(tree, report, top, &mut out).unwrap();
+        write_json(tree, report, top, false, &mut out).unwrap();
         serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn what_can_have_unseen_names_is_said_to_give_back_at_most() {
+        let folder = files();
+        let (outcome, report) = found(folder.path());
+        let mut out = Vec::new();
+
+        write_text(&outcome.tree, &report, 20, true, &mut out).unwrap();
+
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            shown.contains("each, at most 3.0 MiB recoverable\n"),
+            "{shown}"
+        );
+        let total = "\n2 groups, at most 5.0 MiB recoverable in all\n";
+        assert!(shown.ends_with(total), "{shown}");
+        let mut out = Vec::new();
+        write_json(&outcome.tree, &report, 20, true, &mut out).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["recoverable_at_most"], true);
+        // A walk, as of any folder.
+        assert!(!has_all_names(&outcome));
     }
 
     #[test]

@@ -416,6 +416,14 @@ impl Report {
         last
     }
 
+    /// What was set aside and stays, as deleting it for good would take the last copy.
+    pub fn keep_last_copy(&mut self, group: &Group, path: &[Vec<u8>]) {
+        let at = self.at(group, &path.to_vec());
+        let why = words::untouched(words::LAST_COPY_CHANGED);
+        let skipped = words::status_name(&Status::Skipped(Skip::Changed));
+        self.leave_out(at, Fate::left(skipped, words::LAST_COPY_NAME, why));
+    }
+
     fn leave_out(&mut self, at: usize, fate: Fate) {
         self.settle_last(at, fate);
         self.items[at].left_out = true;

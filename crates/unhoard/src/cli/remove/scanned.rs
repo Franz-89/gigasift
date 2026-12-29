@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use unhoard_actions::{Choice, Guard, Place, Request, UnknownPlace};
-use unhoard_core::scan::{Method, ScanError};
+use unhoard_core::scan::{Method, ScanError, ScanOutcome};
 use unhoard_core::tree::Tree;
 use unhoard_win::act::places::PlacesError;
 use unhoard_win::locate::{Located, node};
@@ -58,9 +58,13 @@ impl<P> Scanned<P> {
     /// Whether every name of a file here is known, so that what frees no space is not taken for
     /// free: only the index has the names outside the folders that were asked for.
     pub fn has_all_names(&self) -> bool {
-        let outcome = &self.opened.outcome;
-        outcome.method == Method::FileIndex && outcome.unreadable == 0
+        has_all_names(&self.opened.outcome)
     }
+}
+
+/// As [`Scanned::has_all_names`].
+pub fn has_all_names(outcome: &ScanOutcome) -> bool {
+    outcome.method == Method::FileIndex && outcome.unreadable == 0
 }
 
 /// Why nothing can be done with a disk or folder.
