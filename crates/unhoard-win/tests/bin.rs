@@ -2268,9 +2268,25 @@ const NOTHING: Meanwhile = Meanwhile {
 /// Where the held item is, with all the folders around it held as well.
 fn place_held(grip: &File, asked: &dyn Fn()) -> Result<(PathBuf, Vec<File>), No> {
     for _ in 0..3 {
-        let place = real_place(grip).map_err(|_| No::Unknown)?;
+        let started = std::time::Instant::now();
+        let place = real_place(grip);
+        eprintln!("TRACE ask {place:?}");
+        let place = place.map_err(|_| No::Unknown)?;
         asked();
+        eprintln!("TRACE asked after {:?}", started.elapsed());
+        for folder in place.ancestors().skip(1) {
+            if let Err(error) = hold(folder, FILE_LIST_DIRECTORY, NO_DELETE) {
+                eprintln!("TRACE folder {folder:?} {error:?}");
+            }
+        }
         let around = hold_around(&place);
+        eprintln!(
+            "TRACE around {} now {:?} leads {:?} after {:?}",
+            around.is_some(),
+            real_place(grip),
+            hold(&place, FILE_READ_ATTRIBUTES, ALL).map(|found| identity(&found) == identity(grip)),
+            started.elapsed()
+        );
         let same = real_place(grip).is_ok_and(|now| now == place);
         let leads = hold(&place, FILE_READ_ATTRIBUTES, ALL);
         let leads = leads.is_ok_and(|found| identity(&found) == identity(grip));
@@ -2770,6 +2786,40 @@ fn the_place_is_asked_twice() {
         asked: &give_back,
         ..NOTHING
     };
+    let mut failed = 0;
+    for round in 0..150 {
+        if round > 0 {
+            hidden.set(Some(until_dropped(
+                "mountvol",
+                [letter, "/D"],
+                [letter, &volume],
+            )));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        eprintln!("TRACE round {round}");
+        match step_by_step(&item, &format!("UN{round:04}"), &meanwhile) {
+            Ok((_, content)) => assert!(restore(&content)),
+            Err(no) => {
+                failed += 1;
+                eprintln!("TRACE FAILED round {round} {no:?}");
+                let grip = hold(&item, FILE_READ_ATTRIBUTES, ALL);
+                for wait in 0..20 {
+                    let told = grip.as_ref().map(real_place);
+                    eprintln!("TRACE later {wait} {told:?}");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                drop(hidden.take());
+            }
+        }
+        times.set(0);
+    }
+    assert_eq!(failed, 0);
+    hidden.set(Some(until_dropped(
+        "mountvol",
+        [letter, "/D"],
+        [letter, &volume],
+    )));
+    std::thread::sleep(std::time::Duration::from_secs(2));
     let (info, content) = step_by_step(&item, "UNH003", &meanwhile).unwrap();
     let entry = Entry::read(info, content.clone()).unwrap();
     let real = disk.root.join(&below);
