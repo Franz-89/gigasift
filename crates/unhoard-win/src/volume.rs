@@ -506,7 +506,7 @@ impl Drop for VolumeSearch {
 }
 
 /// Every path a volume is mounted at; `name` is its null-terminated `\\?\Volume{...}\` name.
-fn mount_points(name: &[u16]) -> Vec<String> {
+pub(crate) fn mount_points(name: &[u16]) -> Vec<String> {
     let mut paths = vec![0u16; 261];
     loop {
         let mut needed = 0;

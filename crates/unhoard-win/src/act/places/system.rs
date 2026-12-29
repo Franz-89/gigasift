@@ -51,7 +51,7 @@ use crate::volume::volume_of;
 const MOST_LINKS: usize = 63;
 
 /// Where a path really lies.
-pub(super) enum Looked {
+pub(crate) enum Looked {
     /// Every link followed, under the names the disk gives, from the volume.
     Found { real: PathBuf, file: bool },
     /// Nothing is there.
@@ -63,7 +63,7 @@ pub(super) enum Looked {
     Remote,
 }
 
-pub(super) struct Walked {
+pub(crate) struct Walked {
     pub looked: Looked,
     /// The real position of each link followed on the way.
     pub links: Vec<PathBuf>,
@@ -72,7 +72,7 @@ pub(super) struct Walked {
 /// The only place where a spelling becomes a position on the disk. It goes down
 /// one entry at a time and follows the links itself, so that nothing is opened
 /// before it is known where it leads: with `local_only`, never to a server.
-pub(super) fn resolve(path: &Path, local_only: bool) -> Walked {
+pub(crate) fn resolve(path: &Path, local_only: bool) -> Walked {
     let mut links = Vec::new();
     let looked = follow(path, local_only, &mut links);
     Walked { looked, links }
@@ -177,7 +177,7 @@ fn normal(path: &Path) -> Option<PathBuf> {
 
 /// `.` and `..` taken away by the text alone, which Windows does not do for a
 /// `\\?\` path.
-pub(super) fn collapsed(path: &Path) -> PathBuf {
+pub(crate) fn collapsed(path: &Path) -> PathBuf {
     let mut kept: Vec<Component<'_>> = Vec::new();
     for component in path.components() {
         match component {
@@ -194,7 +194,7 @@ pub(super) fn collapsed(path: &Path) -> PathBuf {
 }
 
 /// The path a link in `folder` leads to.
-fn followed(folder: &Path, target: &Path) -> PathBuf {
+pub(crate) fn followed(folder: &Path, target: &Path) -> PathBuf {
     let units: Vec<u16> = target.as_os_str().encode_wide().collect();
     let nt: Vec<u16> = r"\??\".encode_utf16().collect();
     let target = match units.strip_prefix(&nt[..]) {
@@ -243,7 +243,7 @@ fn substituted(path: &Path) -> Option<PathBuf> {
     Some(stands_for)
 }
 
-pub(super) struct Entry {
+pub(crate) struct Entry {
     /// As the disk spells it.
     pub name: OsString,
     pub attributes: u32,
@@ -264,7 +264,7 @@ impl Entry {
 
 /// What is at `path` itself, whose folder is already a real position. The
 /// listing of the folder tells it, or else the entry opened by itself.
-pub(super) fn entry(path: &Path) -> io::Result<Entry> {
+pub(crate) fn entry(path: &Path) -> io::Result<Entry> {
     match listed(path) {
         Err(error) if !is_absence(&error) => opened(path),
         answer => answer,
@@ -354,7 +354,7 @@ fn volume_name_of(root: &Path) -> io::Result<PathBuf> {
         .or_else(|_| name_of(handle.as_raw_handle(), VOLUME_NAME_DOS))
 }
 
-fn is_absence(error: &io::Error) -> bool {
+pub(crate) fn is_absence(error: &io::Error) -> bool {
     let absent = [
         ERROR_FILE_NOT_FOUND,
         ERROR_PATH_NOT_FOUND,
@@ -445,7 +445,7 @@ fn listed(path: &Path) -> io::Result<Entry> {
 }
 
 /// A path of a server, by its spelling or by its drive letter.
-pub(super) fn is_remote(path: &Path) -> bool {
+pub(crate) fn is_remote(path: &Path) -> bool {
     let mut path = path.to_path_buf();
     for _ in 0..=MOST_LINKS {
         path = known_case(path);
