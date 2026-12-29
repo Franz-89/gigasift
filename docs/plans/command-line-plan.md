@@ -55,9 +55,9 @@
 
 **Produce:** `Talk` (`fn ask(&mut self, question: &str) -> Option<String>`, `fn is_interactive(&self) -> bool`), `Exit { Done, Failed, Usage, Partly, NotConfirmed }`, `show::{size, date, path, envelope}`.
 
-- [ ] **Passo 1:** test: ogni comando di oggi dà lo stesso testo di prima; `volumes --json` e `scan --json` hanno `format` e `command`; opzione sconosciuta esce con 2; una risposta senza fine riga, una con due righe già pronte e la fine dell'input danno `None`.
-- [ ] **Passo 2:** divisione di `cli.rs` nei file della tabella e argomenti con `lexopt`. `--` separa i percorsi dalle opzioni.
-- [ ] **Passo 3:** `Terminal` (spostato da `xtask/src/try_actions.rs`, che poi usa questo), avanzamento su stderr solo se è un terminale, Ctrl+C collegato a `Progress::cancel`: il secondo Ctrl+C non interrompe un'operazione a metà.
+- [x] **Passo 1:** test: ogni comando di oggi dà lo stesso testo di prima; `volumes --json` e `scan --json` hanno `format` e `command`; opzione sconosciuta esce con 2; una risposta senza fine riga, una con due righe già pronte e la fine dell'input danno `None`.
+- [x] **Passo 2:** divisione di `cli.rs` nei file della tabella e argomenti con `lexopt`. `--` separa i percorsi dalle opzioni.
+- [x] **Passo 3:** `Terminal` (spostato da `xtask/src/try_actions.rs`, che poi usa questo), avanzamento su stderr solo se è un terminale, Ctrl+C collegato a `Progress::cancel`: il secondo Ctrl+C non interrompe un'operazione a metà.
 
 ### Task 1.2: dal percorso all'elemento
 

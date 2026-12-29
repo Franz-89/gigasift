@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -25,8 +27,12 @@ fn volumes_json_lists_the_system_drive() {
     for line in warnings.lines() {
         assert!(line.starts_with("unhoard: warning: "), "{warnings}");
     }
-    let volumes: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    let system = volumes
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format"], 1);
+    assert_eq!(report["command"], "volumes");
+    let system = report["volumes"]
+        .as_array()
+        .unwrap()
         .iter()
         .find(|volume| volume["root"] == system_root().as_str())
         .expect("the system drive is listed");
@@ -158,6 +164,8 @@ fn scan_folder_json_has_all_fields() {
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stderr.is_empty());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format"], 1);
+    assert_eq!(report["command"], "scan");
     assert_eq!(report["method"], "walk");
     assert_eq!(report["full_scan_reason"], "requested");
     let stages = &report["stage_seconds"];
@@ -329,4 +337,58 @@ fn reading_the_file_table_is_left_out_of_the_help_and_needs_a_drive() {
     let output = unhoard(&["bench-read", folder.path().to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn unknown_options_exit_with_2() {
+    assert_usage_error(&["volumes", "-x"], "unexpected argument '-x'");
+    assert_usage_error(&["volumes", "-hx"], "unexpected argument '-hx'");
+    assert_usage_error(
+        &["volumes", "--json=yes"],
+        "unexpected argument '--json=yes'",
+    );
+    assert_usage_error(&["scan", "a", "--full=1"], "unexpected argument '--full=1'");
+    assert_usage_error(&["scan", "a", "-x"], "unexpected argument '-x'");
+    assert_usage_error(&["scan", "a", "--help"], "unexpected argument '--help'");
+}
+
+#[test]
+fn what_follows_two_dashes_is_a_path_and_not_an_option() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(folder.path().join("--json")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .args(["scan", "--", "--json"])
+        .current_dir(folder.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Scanned "), "{text}");
+    assert!(
+        text.lines().next().unwrap().contains("\\--json in "),
+        "{text}"
+    );
+}
+
+/// NTFS takes names that are not Unicode.
+#[test]
+fn a_folder_whose_name_is_not_unicode_is_scanned() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let odd = OsString::from_wide(&[u16::from(b'a'), 0xd800, u16::from(b'b')]);
+    let odd = folder.path().join(odd);
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("data"), b"1").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .arg("scan")
+        .arg(&odd)
+        .arg("--json")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["files"], 1);
 }
