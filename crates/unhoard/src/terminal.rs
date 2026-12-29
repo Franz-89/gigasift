@@ -141,6 +141,9 @@ impl<I: Input, W: Write> Talk for Terminal<'_, I, W> {
         writeln!(self.output, "{question}")
             .and_then(|()| self.output.flush())
             .ok()?;
+        // Again: what came while it was being written was typed before anyone could read it, and
+        // may be the answer to the question before.
+        self.input.forget().ok()?;
         if pressed() {
             return None;
         }
@@ -498,6 +501,49 @@ mod tests {
         };
 
         assert_eq!(answer(waiting, &Interrupts::default()), None);
+    }
+
+    /// An answer meant for the question before must not be one to this.
+    #[test]
+    fn what_is_typed_while_the_question_is_written_is_dropped() {
+        /// What waits to be read.
+        type Typed = Rc<RefCell<VecDeque<Vec<u16>>>>;
+        struct Queue(Typed);
+        impl Input for Queue {
+            fn forget(&mut self) -> io::Result<()> {
+                self.0.borrow_mut().clear();
+                Ok(())
+            }
+
+            fn read(&mut self) -> io::Result<Vec<u16>> {
+                Ok(self.0.borrow_mut().pop_front().unwrap_or_default())
+            }
+
+            fn more_waiting(&mut self) -> bool {
+                !self.0.borrow().is_empty()
+            }
+        }
+        struct Slow(Typed);
+        impl Write for Slow {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.borrow_mut().push_back(units("delete forever\r\n"));
+                Ok(())
+            }
+        }
+        let typed = Typed::default();
+        let interrupts = Interrupts::default();
+        let mut terminal = Terminal {
+            input: Queue(Rc::clone(&typed)),
+            output: Slow(typed),
+            interactive: true,
+            interrupts: &interrupts,
+        };
+
+        assert_eq!(terminal.ask("Go on?"), None);
     }
 
     #[test]

@@ -20,9 +20,17 @@ use crate::cli::scan::same_folder;
 use crate::terminal::{Talk, watch};
 use crate::words;
 
+/// What is scanned, now and when it is looked at again.
+pub struct Area {
+    pub target: Target,
+    /// Its folders are walked through if its index cannot be used, as nothing smaller holds the
+    /// items.
+    walks: bool,
+}
+
 /// A disk or folder as it was just scanned, with what is needed to act on it.
 pub struct Scanned<P> {
-    pub target: Target,
+    pub area: Area,
     pub opened: Opened,
     pub places: Vec<Place>,
     pub platform: P,
@@ -35,6 +43,13 @@ impl<P> Scanned<P> {
 
     pub fn guard(&self) -> Result<Guard<'_>, Trouble> {
         Guard::new(self.tree(), &self.places).map_err(Trouble::Place)
+    }
+
+    /// Whether every name of a file here is known, so that what frees no space is not taken for
+    /// free: only the index has the names outside the folders that were asked for.
+    pub fn has_all_names(&self) -> bool {
+        let outcome = &self.opened.outcome;
+        outcome.method == Method::FileIndex && outcome.unreadable == 0
     }
 }
 
@@ -53,11 +68,11 @@ pub enum Trouble {
 impl Trouble {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Cancelled => "cancelled",
-            Self::NoIndex(_) | Self::Scan(_) => "scan_failed",
+            Self::Cancelled => words::CANCELLED_NAME,
+            Self::NoIndex(_) | Self::Scan(_) => words::SCAN_FAILED_NAME,
             Self::Places(why) => words::places_error_name(why),
-            Self::Platform(_) => "unsupported_place",
-            Self::Place(_) => "scan_outdated",
+            Self::Platform(_) => words::UNSUPPORTED_PLACE_NAME,
+            Self::Place(_) => words::SCAN_OUTDATED_NAME,
         }
     }
 
@@ -97,27 +112,35 @@ pub fn scan_around<E: Engine, T: Talk, O: Write, W: Write>(
         let items = below(&volume, &items)?;
         Some((volume, items))
     });
+    let folder = |root| Area {
+        target: Target::Folder(root),
+        walks: true,
+    };
     let (scanned, items) = match whole {
         Some((volume, spelled)) => {
             let around = same_folder(&root, &volume.root);
             let target = Target::Volume(volume);
             let indexed = engine.method_for(&target) == Method::FileIndex;
             if !indexed && !around {
-                (scan(engine, desk, Target::Folder(root)), items)
+                (scan(engine, desk, folder(root)), items)
             } else {
                 if !indexed && method_for(&target, true) == Method::FileIndex {
                     desk.say(words::NOT_ELEVATED);
                 }
-                match scan(engine, desk, target) {
+                let whole = Area {
+                    target,
+                    walks: around,
+                };
+                match scan(engine, desk, whole) {
                     Err(Trouble::NoIndex(why)) => {
                         desk.say(&words::no_index(&why));
-                        (scan(engine, desk, Target::Folder(root)), items)
+                        (scan(engine, desk, folder(root)), items)
                     }
                     scanned => (scanned, spelled),
                 }
             }
         }
-        None => (scan(engine, desk, Target::Folder(root)), items),
+        None => (scan(engine, desk, folder(root)), items),
     };
     let scanned = match scanned {
         Ok(scanned) => scanned,
@@ -148,36 +171,20 @@ fn below(volume: &Volume, items: &[PathBuf]) -> Option<Vec<PathBuf>> {
     spelled.collect()
 }
 
-/// Scans `target` as it is now, with its protected places. A volume whose index cannot be used is
-/// not scanned at all.
+/// Scans `area` as it is now, with its protected places. A volume whose index cannot be used is
+/// not scanned at all, unless its folders may be walked through.
 pub fn scan<E: Engine, T: Talk, O: Write, W: Write>(
     engine: &E,
     desk: &mut Desk<'_, T, O, W>,
-    target: Target,
+    area: Area,
 ) -> Result<Scanned<E::Platform>, Trouble> {
-    let progress = (desk.progress)();
-    let no_index = Arc::new(Mutex::new(None));
-    let on_fallback = {
-        let (progress, no_index) = (Arc::clone(&progress), Arc::clone(&no_index));
-        move |why: &ScanError| {
-            *no_index.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.to_string());
-            // Told before the folders are walked through, which can take minutes for a whole
-            // volume while the folder around the items is all that is needed.
-            progress.cancel();
-        }
-    };
-    let opened = watch(&progress, "Scanning", || {
-        engine.open_unsaved(&target, &progress, on_fallback)
-    });
-    let why = no_index.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(why) = why.clone() {
-        return Err(Trouble::NoIndex(why));
+    let mut opened = open(engine, desk, &area.target, false);
+    if let (true, Err(Trouble::NoIndex(why))) = (area.walks, &opened) {
+        desk.say(&words::no_index_for_all(why));
+        opened = open(engine, desk, &area.target, true);
     }
-    let opened = opened.map_err(|error| match error {
-        ScanError::Cancelled => Trouble::Cancelled,
-        error => Trouble::Scan(error),
-    })?;
-    let root = match &target {
+    let opened = opened?;
+    let root = match &area.target {
         Target::Volume(volume) => Path::new(&volume.root),
         Target::Folder(folder) => folder,
     };
@@ -187,9 +194,41 @@ pub fn scan<E: Engine, T: Talk, O: Write, W: Write>(
     let platform = engine.platform(root, &opened.outcome);
     let platform = platform.map_err(Trouble::Platform)?;
     Ok(Scanned {
-        target,
+        area,
         opened,
         places,
         platform,
+    })
+}
+
+/// The scan alone. [`Trouble::NoIndex`] comes before the folders are walked through, which can take
+/// minutes for a whole volume; if it `walks`, they are.
+fn open<E: Engine, T: Talk, O: Write, W: Write>(
+    engine: &E,
+    desk: &mut Desk<'_, T, O, W>,
+    target: &Target,
+    walks: bool,
+) -> Result<Opened, Trouble> {
+    let progress = (desk.progress)();
+    let no_index = Arc::new(Mutex::new(None));
+    let on_fallback = {
+        let (progress, no_index) = (Arc::clone(&progress), Arc::clone(&no_index));
+        move |why: &ScanError| {
+            if !walks {
+                *no_index.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.to_string());
+                progress.cancel();
+            }
+        }
+    };
+    let opened = watch(&progress, words::SCANNING, || {
+        engine.open_unsaved(target, &progress, on_fallback)
+    });
+    let why = no_index.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(why) = why.clone() {
+        return Err(Trouble::NoIndex(why));
+    }
+    opened.map_err(|error| match error {
+        ScanError::Cancelled => Trouble::Cancelled,
+        error => Trouble::Scan(error),
     })
 }

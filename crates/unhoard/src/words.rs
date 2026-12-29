@@ -1203,21 +1203,29 @@ pub const DRY_RUN_FOR_GOOD: &str = "After the move Unhoard would ask, with a que
 
 pub const MOVE_QUESTION: &str = "Move this to the Recycle Bin? Type yes to go on.";
 
-pub fn free_question(bytes: &str) -> String {
+/// A size that is an estimate, or the most that it can be.
+fn estimate(bytes: &str, at_most: bool) -> String {
+    let how = if at_most { "at most" } else { "about" };
+    format!("{how} {bytes}")
+}
+
+pub fn free_question(bytes: &str, at_most: bool) -> String {
+    let bytes = estimate(bytes, at_most);
     format!(
         "Delete for good what is listed above as in the Recycle Bin, and nothing else there? It \
-         frees about {bytes} and cannot be undone.\nType delete forever to go on. Anything else \
+         frees {bytes} and cannot be undone.\nType delete forever to go on. Anything else \
          leaves it in the Recycle Bin."
     )
 }
 
-pub fn for_good_question(items: usize, bytes: &str) -> String {
+pub fn for_good_question(items: usize, bytes: &str, at_most: bool) -> String {
+    let bytes = estimate(bytes, at_most);
     let these = match items {
         1 => "the item",
         _ => "all the items",
     };
     format!(
-        "Delete for good {these} listed above that the Recycle Bin did not take? It frees about \
+        "Delete for good {these} listed above that the Recycle Bin did not take? It frees \
          {bytes} and cannot be undone.\nType delete forever to go on. Anything else leaves \
          everything where it is."
     )
@@ -1227,10 +1235,16 @@ pub fn still_in_bin(bytes: &str) -> String {
     format!("In the Recycle Bin: {bytes}, not free until it is emptied")
 }
 
+/// [`still_in_bin`] if not all of it is known to be there whole.
+pub fn still_in_bin_at_most(bytes: &str) -> String {
+    let whole = still_in_bin(&format!("at most {bytes}"));
+    format!("{whole} (what could not be deleted or checked counts in full)")
+}
+
 pub const NONE_IN_BIN: &str = "In the Recycle Bin: nothing from this command";
 
-pub fn freed(bytes: &str) -> String {
-    format!("Freed: about {bytes}")
+pub fn freed(bytes: &str, at_most: bool) -> String {
+    format!("Freed: {}", estimate(bytes, at_most))
 }
 
 pub const NONE_FREED: &str = "Freed: nothing";
@@ -1261,6 +1275,39 @@ pub fn no_index(why: &str) -> String {
          items"
     )
 }
+
+/// [`no_index`] where there is no folder smaller than the volume to scan.
+pub fn no_index_for_all(why: &str) -> String {
+    format!("The file index of the volume cannot be used ({why}): using the slower folder scan")
+}
+
+pub fn scan_not_saved(why: &io::Error) -> String {
+    format!("warning: the scan was not saved: {why}")
+}
+
+/// What an entry holds, or `None` for a link.
+pub fn files(count: Option<u64>) -> String {
+    count.map_or_else(
+        || "link".to_owned(),
+        |count| counted(count, "file", "files"),
+    )
+}
+
+// Shown beside the progress.
+
+pub const SCANNING: &str = "Scanning";
+pub const MOVING: &str = "Moving to the Recycle Bin";
+pub const DELETING: &str = "Deleting for good";
+
+// Names for JSON of what only a removal can tell.
+
+pub const NOT_BEGUN_NAME: &str = "not_begun";
+pub const NOT_CONFIRMED_NAME: &str = "not_confirmed";
+pub const LIST_NOT_SHOWN_NAME: &str = "list_not_shown";
+pub const CANCELLED_NAME: &str = "cancelled";
+pub const SCAN_FAILED_NAME: &str = "scan_failed";
+pub const UNSUPPORTED_PLACE_NAME: &str = "unsupported_place";
+pub const SCAN_OUTDATED_NAME: &str = "scan_outdated";
 
 /// Why what a disk holds could not be looked at.
 pub fn unscanned(why: &ScanError) -> String {

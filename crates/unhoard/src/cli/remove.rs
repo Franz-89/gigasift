@@ -7,7 +7,6 @@ use std::sync::Arc;
 use unhoard_actions::{Choice, Irrevocable, Plan, Refusal, Request};
 use unhoard_core::scan::Progress;
 use unhoard_win::locate;
-use unhoard_win::scanner::Target;
 
 use super::args::RemoveArgs;
 use super::{Exit, Failure};
@@ -15,8 +14,8 @@ use crate::show::{joined, printable, size};
 use crate::terminal::{self, Talk, terminal, watch};
 use crate::words;
 use engine::{Engine, Windows};
-use report::{Group, Now, Report};
-use scanned::{Found, Trouble, scan, scan_around};
+use report::{Group, Last, Now, Report};
+use scanned::{Area, Found, Trouble, scan, scan_around};
 
 mod engine;
 mod report;
@@ -72,10 +71,11 @@ impl<T: Talk, O: Write, W: Write> Desk<'_, T, O, W> {
     /// Shows what will happen, before anything does. If a question follows, whoever answers it has
     /// to see this.
     fn list(&mut self, text: &str, asks: bool) -> io::Result<()> {
-        if !self.json {
-            self.print(text)?;
+        if self.json {
+            return self.print_aside(text);
         }
-        if asks && (self.json || !self.out_is_seen) {
+        self.print(text)?;
+        if asks && !self.out_is_seen {
             self.print_aside(text)?;
         }
         Ok(())
@@ -100,7 +100,7 @@ impl<T: Talk, O: Write, W: Write> Desk<'_, T, O, W> {
 /// What one operation did, and where.
 struct Acted<P, O> {
     group: Group,
-    target: Target,
+    area: Area,
     platform: P,
     operated: O,
 }
@@ -125,7 +125,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
         desk.say(&format!("unhoard: {}: {error}", typed.display()));
         return Ok(Exit::Usage);
     }
-    let mut report = Report::new(args.dry_run);
+    let mut report = Report::new(args.dry_run, args.permanently);
     for (typed, error) in &failed {
         report.not_located(typed, error);
     }
@@ -168,7 +168,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
             continue;
         }
         let platform = &found[*place].scanned.platform;
-        let done = watch(&work, "Moving to the Recycle Bin", || {
+        let done = watch(&work, words::MOVING, || {
             engine.operate(platform, plan, &[], &work)
         });
         match done {
@@ -195,7 +195,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
         let (group, operated) = operated?;
         Some(Acted {
             group,
-            target: scanned.target,
+            area: scanned.area,
             platform: scanned.platform,
             operated,
         })
@@ -206,12 +206,16 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
     let results = text::results(&report, 0..report.items.len());
     let seen = desk.tell(&format!("\n{results}"), frees);
     complain(desk, &mut report);
-    let acted = match frees && seen {
-        true => free(engine, desk, &mut report, acted),
-        false => acted,
+    let acted = if frees && seen {
+        free(engine, desk, &mut report, acted)
+    } else {
+        if frees {
+            report.not_offered();
+        }
+        acted
     };
     if args.permanently && !report.is_cancelled() {
-        delete_set_aside(engine, desk, &mut report, acted, &work);
+        delete_set_aside(engine, desk, &mut report, acted);
     }
 
     let mut end = text::sums(&report);
@@ -243,7 +247,7 @@ fn planned<'t, P>(report: &mut Report, found: &'t Found<P>) -> Option<(Group, Pl
     match scanned.guard() {
         Ok(guard) => {
             let plan = Plan::new(&guard, &requests);
-            Some((report.plan(&plan), plan))
+            Some((report.plan(&plan, scanned.has_all_names()), plan))
         }
         Err(trouble) => {
             for request in &requests {
@@ -275,11 +279,16 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
     }
     if let Err(error) = desk.list(&list, asks) {
         if args.dry_run {
-            return Some(Err(error.into()));
+            return Some(match desk.json {
+                // The object has all of it.
+                true => finish(report, desk, dry_exit(report)),
+                false => Err(error.into()),
+            });
         }
+        report.list_not_shown();
         let why = words::list_not_shown(&error.to_string());
         desk.say(&format!("unhoard: {why}"));
-        return Some(Ok(Exit::Failed));
+        return Some(finish(report, desk, Exit::Failed));
     }
     // While the list is being read, and before anything changes: the next scan gains from it
     // whatever the answer.
@@ -287,35 +296,35 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
     for opened in opened.filter(|opened| opened.save_due) {
         let scan = &opened.outcome;
         if let Err(error) = engine.save(&scan.tree, &scan.meta) {
-            desk.say(&format!(
-                "unhoard: warning: the scan was not saved: {error}"
-            ));
+            desk.say(&format!("unhoard: {}", words::scan_not_saved(&error)));
         }
     }
 
     let warned = report.items.iter().any(|item| !item.warnings.is_empty());
     let objects = args.yes && (report.leaves_out() || warned);
     if objects {
-        report.not_confirmed();
-        let why = match args.dry_run {
+        desk.say(match args.dry_run {
             true => words::YES_WOULD_STOP,
             false => words::YES_STOPS,
-        };
-        desk.say(why);
+        });
+        if !args.dry_run {
+            report.not_confirmed();
+        }
         // As `say`: what cannot be told changes nothing.
         _ = desk.print_aside(&text::objections(report));
     }
     let exit = if args.dry_run {
-        match report.leaves_out() {
-            true => Exit::Partly,
-            false => Exit::Done,
-        }
+        dry_exit(report)
     } else if nothing || (args.yes && report.leaves_out()) {
         Exit::Failed
     } else if objects {
         Exit::NotConfirmed
     } else if args.yes || (asks && desk.is_answered(words::MOVE_QUESTION, YES)) {
         return None;
+    } else if (desk.progress)().is_cancelled() {
+        report.cancel();
+        desk.say(words::CANCELLED_EARLY);
+        Exit::NotConfirmed
     } else {
         report.not_confirmed();
         desk.say(match asks {
@@ -327,6 +336,13 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
     Some(finish(report, desk, exit))
 }
 
+fn dry_exit(report: &Report) -> Exit {
+    match report.leaves_out() {
+        true => Exit::Partly,
+        false => Exit::Done,
+    }
+}
+
 /// Asks whether to delete for good what is now in the Bin, and does it.
 fn free<E: Engine, T: Talk, O: Write, W: Write>(
     engine: &E,
@@ -334,35 +350,42 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
     report: &mut Report,
     acted: Vec<Done<E>>,
 ) -> Vec<Done<E>> {
-    let question = words::free_question(&size(report.in_bin()));
-    if !desk.is_answered(&question, FOREVER) {
+    let question = words::free_question(&size(report.in_bin()), report.frees_at_most());
+    let confirmed = desk.is_answered(&question, FOREVER);
+    let progress = (desk.progress)();
+    if !confirmed {
+        if progress.is_cancelled() {
+            report.cancel();
+        }
         return acted;
     }
-    let progress = (desk.progress)();
     let mut left = Vec::new();
     for Acted {
         group,
-        target,
+        area,
         platform,
         operated,
     } in acted
     {
-        let operated = match engine.outcome(&operated).bin.items().is_empty() {
-            true => operated,
-            false => {
-                let freed = watch(&progress, "Deleting for good", || {
-                    let consent = Irrevocable::confirmed_by_user();
-                    engine.free(&platform, operated, consent, &progress)
-                });
-                let in_bin = engine.outcome(&freed.left).in_bin;
-                let stopped = freed.stopped.as_ref();
-                report.freed(&group, &freed.results, freed.freed, in_bin, stopped);
-                freed.left
-            }
+        let operated = if engine.outcome(&operated).bin.items().is_empty() {
+            operated
+        } else if progress.is_cancelled() {
+            report.cancel();
+            report.not_freed(&group);
+            operated
+        } else {
+            let freed = watch(&progress, words::DELETING, || {
+                let consent = Irrevocable::confirmed_by_user();
+                engine.free(&platform, operated, consent, &progress)
+            });
+            let in_bin = engine.outcome(&freed.left).in_bin;
+            let stopped = freed.stopped.as_ref();
+            report.freed(&group, &freed.results, freed.freed, in_bin, stopped);
+            freed.left
         };
         left.push(Acted {
             group,
-            target,
+            area,
             platform,
             operated,
         });
@@ -374,19 +397,17 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
     left
 }
 
-/// Looks again at what the Bin did not take, asks whether to delete it for good, and does it. As the
-/// last step it also tells the report if `work`, which Ctrl+C cancels, was stopped at a question.
+/// Looks again at what the Bin did not take, asks whether to delete it for good, and does it.
 fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
     engine: &E,
     desk: &mut Desk<'_, T, O, W>,
     report: &mut Report,
     acted: Vec<Done<E>>,
-    work: &Progress,
 ) {
     let mut again = Vec::new();
     for Acted {
         group,
-        target,
+        area,
         operated,
         ..
     } in acted
@@ -395,7 +416,7 @@ fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
             continue;
         }
         // As it is now, and not as it was before the questions.
-        match scan(engine, desk, target) {
+        match scan(engine, desk, area) {
             Ok(scanned) => again.push((group, operated, scanned)),
             Err(Trouble::Cancelled) => return report.cancel(),
             Err(why) => report.not_reviewed(&group, &why),
@@ -421,40 +442,49 @@ fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
                     let members = members.map(|names| joined(names.iter().map(Vec::as_slice)));
                     members.collect::<Vec<_>>()
                 }));
-                let last = report.review(group, engine.plan(&second));
+                let last = report.review(group, engine.plan(&second), scanned.has_all_names());
                 seconds.push((group, &scanned.platform, second, last));
             }
             Err(_) if progress.is_cancelled() => return report.cancel(),
             Err(error) => report.not_begun(group, &error),
         }
     }
-    let items = seconds.iter().flat_map(|(.., last)| &last.items);
-    let items: Vec<usize> = items.copied().collect();
-    let space = seconds.iter().map(|(.., last)| last.space);
+    let lasts: Vec<&Last> = seconds.iter().map(|(.., last)| last).collect();
+    let count: usize = lasts.iter().map(|last| last.items.len()).sum();
+    let space = lasts.iter().map(|last| last.space);
     let space = space.fold(0, u64::saturating_add);
-    let asks = !items.is_empty();
+    let at_most = lasts.iter().any(|last| last.is_at_most());
     let left_out = report.left_out_of_review();
-    let mut confirmed = false;
-    if asks || !left_out.is_empty() {
-        let list = text::last_chance(report, &items, &left_out, &lost);
-        let seen = desk.tell(&list, asks);
-        let question = words::for_good_question(items.len(), &size(space));
-        confirmed = asks && seen && desk.is_answered(&question, FOREVER);
+    if count == 0 && left_out.is_empty() {
+        return;
     }
-    if !confirmed {
-        if work.is_cancelled() {
+    let list = text::last_chance(report, &lasts, &left_out, &lost);
+    if !desk.tell(&list, count > 0) || count == 0 {
+        // Nobody was asked, so nothing was declined.
+        return;
+    }
+    let question = words::for_good_question(count, &size(space), at_most);
+    if !desk.is_answered(&question, FOREVER) {
+        if progress.is_cancelled() {
             return report.cancel();
         }
-        for (.., last) in &seconds {
+        for last in lasts {
             report.declined(last);
         }
         return;
     }
+    let mut items = Vec::new();
     for (group, platform, second, last) in seconds {
         if last.items.is_empty() {
             continue;
         }
-        let deleted = watch(&progress, "Deleting for good", || {
+        items.extend(last.all());
+        if progress.is_cancelled() {
+            report.cancel();
+            report.not_deleted(&last);
+            continue;
+        }
+        let deleted = watch(&progress, words::DELETING, || {
             let consent = Irrevocable::confirmed_by_user();
             engine.delete_for_good(platform, second, consent, &progress)
         });

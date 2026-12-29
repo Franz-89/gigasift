@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use super::report::{Entry, Now, Report};
+use super::report::{Entry, Last, Now, Report, SharedSpace};
 use crate::show::{printable, size};
 use crate::words;
 
@@ -23,11 +23,7 @@ fn heading(text: &mut String, line: &str) {
 }
 
 fn entry(text: &mut String, entry: &Entry) {
-    let files = match entry.files {
-        None => "link".to_owned(),
-        Some(1) => "1 file".to_owned(),
-        Some(files) => format!("{files} files"),
-    };
+    let files = words::files(entry.files);
     add(
         text,
         &format!("{:>12}  {files:>12}  {}", size(entry.size), entry.path),
@@ -50,6 +46,30 @@ fn told(text: &mut String, path: &str, about: &str) {
     add(text, &format!("      {about}"));
 }
 
+fn shared<'s>(
+    text: &mut String,
+    report: &Report,
+    groups: impl IntoIterator<Item = &'s SharedSpace>,
+) {
+    for shared in groups {
+        heading(text, &words::shared_by(&size(shared.size)));
+        for &at in &shared.items {
+            add(text, &format!("  {}", report.items[at].path));
+        }
+    }
+}
+
+/// The paths that go with an item, with that.
+fn included<'p>(text: &mut String, pairs: impl IntoIterator<Item = (&'p str, &'p str)>) {
+    let mut pairs = pairs.into_iter().peekable();
+    if pairs.peek().is_some() {
+        heading(text, words::INSIDE_ANOTHER);
+    }
+    for (path, item) in pairs {
+        told(text, path, &words::inside(item));
+    }
+}
+
 /// Everything that will happen, before it does.
 pub fn list(report: &Report) -> String {
     let mut text = String::new();
@@ -60,18 +80,12 @@ pub fn list(report: &Report) -> String {
             warnings(&mut text, item);
         }
     }
-    for shared in &report.shared {
-        heading(&mut text, &words::shared_by(&size(shared.size)));
-        for &at in &shared.items {
-            add(&mut text, &format!("  {}", report.items[at].path));
-        }
-    }
-    if !report.included.is_empty() {
-        heading(&mut text, words::INSIDE_ANOTHER);
-        for (path, at) in &report.included {
-            told(&mut text, path, &words::inside(&report.items[*at].path));
-        }
-    }
+    shared(&mut text, report, &report.shared);
+    let inside = report.included.iter();
+    included(
+        &mut text,
+        inside.map(|(path, at)| (path.as_str(), report.items[*at].path.as_str())),
+    );
     if report.leaves_out() {
         heading(&mut text, words::LEFT_ALONE);
         left_out(&mut text, report);
@@ -147,15 +161,15 @@ pub fn results(report: &Report, items: impl IntoIterator<Item = usize> + Clone) 
 /// the entries that no longer can be, and `lost` the groups of duplicates of which no copy stays.
 pub fn last_chance(
     report: &Report,
-    items: &[usize],
+    lasts: &[&Last],
     left_out: &[usize],
     lost: &[Vec<String>],
 ) -> String {
     let mut text = String::from("\n");
-    if !items.is_empty() {
+    if lasts.iter().any(|last| !last.items.is_empty()) {
         add(&mut text, words::ONLY_FOR_GOOD);
     }
-    for &at in items {
+    for &at in lasts.iter().flat_map(|last| &last.items) {
         let item = &report.items[at];
         entry(&mut text, item);
         if let Some(why) = item.fate.as_ref().and_then(|fate| fate.text.as_deref()) {
@@ -163,6 +177,14 @@ pub fn last_chance(
         }
         warnings(&mut text, item);
     }
+    shared(
+        &mut text,
+        report,
+        lasts.iter().flat_map(|last| &last.shared),
+    );
+    let path = |at: usize| report.items[at].path.as_str();
+    let inside = lasts.iter().flat_map(|last| last.inside());
+    included(&mut text, inside.map(|(at, item)| (path(at), path(item))));
     if !lost.is_empty() {
         heading(&mut text, words::NO_COPY_STAYS);
         for path in lost.iter().flatten() {
@@ -182,13 +204,17 @@ pub fn last_chance(
 
 /// Where the space of it all is now. What is in the Bin is never taken for free.
 pub fn sums(report: &Report) -> String {
-    let in_bin = match report.has(Now::InBin) || report.in_bin() > 0 {
-        true => words::still_in_bin(&size(report.in_bin())),
-        false => words::NONE_IN_BIN.to_owned(),
+    let bytes = size(report.in_bin());
+    let in_bin = if report.in_bin_at_most {
+        words::still_in_bin_at_most(&bytes)
+    } else if report.has(Now::InBin) || report.in_bin() > 0 {
+        words::still_in_bin(&bytes)
+    } else {
+        words::NONE_IN_BIN.to_owned()
     };
     let freed = match report.freed {
         0 => words::NONE_FREED.to_owned(),
-        bytes => words::freed(&size(bytes)),
+        bytes => words::freed(&size(bytes), report.freed_at_most),
     };
     format!("\n{in_bin}\n{freed}\n")
 }

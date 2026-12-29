@@ -133,7 +133,7 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "unhoard: warning: D:\\ left out: locked\n\
              unhoard: warning: Z:\\ left out: not responding\n\
-             unhoard: warning: C:\\mnt\\a?\\ left out: unreadable\n"
+             unhoard: warning: C:\\mnt\\a<U+001B>\\ left out: unreadable\n"
         );
     }
 }

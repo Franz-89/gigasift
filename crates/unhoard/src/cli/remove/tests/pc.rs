@@ -113,6 +113,8 @@ pub struct Pc {
     pub save_due: bool,
     pub no_index: bool,
     pub save_fails: bool,
+    /// Entries that no scan can read.
+    pub unreadable: u64,
     pub unscannable: RefCell<HashSet<String>>,
     pub places: RefCell<Vec<(String, PlaceKind)>>,
     pub no_bin: HashMap<String, NoBin>,
@@ -124,6 +126,10 @@ pub struct Pc {
     pub log_locked: HashSet<String>,
     /// How many entries the log takes until the disk is full.
     pub log_room: Cell<Option<usize>>,
+    /// The log takes no ending any more.
+    pub log_broken: Cell<bool>,
+    /// What cannot be opened in the Bin.
+    pub bin_fails: HashMap<String, Failure>,
     pub lost_copies: Vec<Vec<Vec<u8>>>,
 
     pub out_closed: Cell<bool>,
@@ -220,6 +226,9 @@ impl Ledger for Paper<'_> {
     }
 
     fn settle(&mut self, _: Ticket, _: &Ending) -> io::Result<()> {
+        if self.0.log_broken.get() {
+            return Err(io::Error::other("the disk is full"));
+        }
         Ok(())
     }
 }
@@ -321,6 +330,9 @@ impl Platform for Mounted<'_> {
     fn open_recycled(&self, receipt: &u64) -> Result<Held, Failure> {
         let disk = self.0.disk.borrow();
         let (path, _) = disk.bin.get(receipt).ok_or(Failure::Missing)?;
+        if let Some(why) = self.0.bin_fails.get(path) {
+            return Err(why.clone());
+        }
         Ok(Held {
             path: path.clone(),
             receipt: Some(*receipt),
@@ -450,14 +462,17 @@ impl<'a> Engine for &'a Pc {
             Target::Volume(volume) => volume.root.clone(),
             Target::Folder(folder) => folder.to_str().unwrap().to_owned(),
         };
-        if self.no_index && self.method_for(target) == Method::FileIndex {
+        let falls_back = self.no_index && self.method_for(target) == Method::FileIndex;
+        if falls_back {
             on_fallback(&ScanError::AccessDenied);
             // The folders of the volume are walked through instead, unless it is cancelled.
             if progress.is_cancelled() {
                 return Err(ScanError::Cancelled);
             }
+            self.note(format!("walk {root}"));
+        } else {
+            self.note(format!("scan {root}"));
         }
-        self.note(format!("scan {root}"));
         if progress.is_cancelled() {
             return Err(ScanError::Cancelled);
         }
@@ -472,8 +487,11 @@ impl<'a> Engine for &'a Pc {
                     taken_at: 1,
                     cursor: Vec::new(),
                 },
-                method: self.method_for(target),
-                unreadable: 0,
+                method: match falls_back {
+                    true => Method::Walk,
+                    false => self.method_for(target),
+                },
+                unreadable: self.unreadable,
             },
             full_scan_reason: None,
             seconds: Stages::default(),
