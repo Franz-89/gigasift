@@ -106,7 +106,7 @@ pub(super) fn target_of(path: &Path) -> Result<(Target, Option<Volume>), Failure
     };
     let has_index = method_for(&target, true) == Method::FileIndex;
     if has_index && !is_elevated() {
-        say("Not elevated: using the slower folder scan");
+        say(words::NOT_ELEVATED);
     }
     Ok((target, whole))
 }
@@ -121,14 +121,12 @@ pub(super) fn open_watched(
     // Told before the long way begins, not after it.
     let on_fallback = |reason: &ScanError| {
         let reason = printable(&reason.to_string());
-        say(&format!(
-            "The file index of the volume cannot be used ({reason}): using the slower folder scan"
-        ));
+        say(&words::no_index_for_all(&reason));
     };
     // Dropped with the scan: from here on Ctrl+C ends the program, also in a slow save, which
     // leaves the saved scan of before in place.
     let progress = progress();
-    watch(&progress, "Scanning", || {
+    watch(&progress, words::SCANNING, || {
         open_unsaved(target, store, full, &progress, on_fallback)
     })
     .map_err(|error| Failure::Scan(path.to_path_buf(), error))
@@ -203,7 +201,7 @@ fn is_saved_scan(name: &str) -> bool {
 }
 
 /// Whether `path` is the folder `root`, a root as the list of volumes spells it.
-fn same_folder(path: &Path, root: &str) -> bool {
+pub(super) fn same_folder(path: &Path, root: &str) -> bool {
     plain_root(&path.to_string_lossy()).eq_ignore_ascii_case(root)
 }
 

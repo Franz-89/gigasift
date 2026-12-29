@@ -20,16 +20,14 @@ use windows_sys::core::BOOL;
 use crate::show::size;
 
 /// The person who answers.
-#[allow(dead_code, reason = "for the commands that ask, which come next")]
 pub trait Talk {
     /// The line typed in answer to `question`, without its end; `None` for anything that is
-    /// not exactly that.
-    fn ask(&mut self, question: &str) -> Option<String>;
+    /// not exactly that. An error if the question did not reach anyone.
+    fn ask(&mut self, question: &str) -> io::Result<Option<String>>;
     fn is_interactive(&self) -> bool;
 }
 
 /// Where answers are typed.
-#[allow(dead_code, reason = "for the commands that ask, which come next")]
 pub trait Input {
     /// Drops what was typed or pasted and not read yet.
     fn forget(&mut self) -> io::Result<()>;
@@ -89,10 +87,12 @@ impl Interrupts {
     }
 
     fn take(&self, watched: &[Weak<Progress>]) {
-        self.presses.fetch_add(1, Ordering::SeqCst);
+        // Before the press can be seen: a question that ends by it is followed by a look at the
+        // work.
         for work in watched.iter().filter_map(Weak::upgrade) {
             work.cancel();
         }
+        self.presses.fetch_add(1, Ordering::SeqCst);
     }
 
     fn presses(&self) -> usize {
@@ -126,30 +126,32 @@ pub struct Terminal<'a, I, W> {
 }
 
 impl<I: Input, W: Write> Talk for Terminal<'_, I, W> {
-    fn ask(&mut self, question: &str) -> Option<String> {
+    fn ask(&mut self, question: &str) -> io::Result<Option<String>> {
         if !self.interactive {
-            return None;
+            return Ok(None);
         }
         // Before the question is shown: what was typed until now answers something else.
-        self.input.forget().ok()?;
+        self.input.forget()?;
         let _asking = self.interrupts.question();
         // Whoever has pressed Ctrl+C has said no to all that comes after.
         let pressed = || self.interrupts.presses() > 0;
         if pressed() {
-            return None;
+            return Ok(None);
         }
-        writeln!(self.output, "{question}")
-            .and_then(|()| self.output.flush())
-            .ok()?;
+        writeln!(self.output, "{question}")?;
+        self.output.flush()?;
+        // Again: what came while it was being written was typed before anyone could read it, and
+        // may be the answer to the question before.
+        self.input.forget()?;
         if pressed() {
-            return None;
+            return Ok(None);
         }
         let answer = self.line().filter(|_| self.interrupts.presses() == 0);
         if answer.is_none() {
             // Or the rest of a paste would be left for the shell to run.
             _ = self.input.forget();
         }
-        answer
+        Ok(answer)
     }
 
     fn is_interactive(&self) -> bool {
@@ -279,7 +281,6 @@ impl Input for Console {
 
 /// The person at this terminal. Questions are only for a console that takes whole lines and
 /// that shows standard error: anything else cannot tell an answer from what was there already.
-#[allow(dead_code, reason = "for the commands that ask, which come next")]
 pub fn terminal() -> Terminal<'static, Console, io::Stderr> {
     watch_ctrl_c();
     // SAFETY: asking for a standard handle has no requirements.
@@ -478,6 +479,7 @@ mod tests {
             interrupts,
         }
         .ask("Go on?")
+        .unwrap()
     }
 
     #[test]
@@ -508,6 +510,49 @@ mod tests {
         assert_eq!(answer(waiting, &Interrupts::default()), None);
     }
 
+    /// An answer meant for the question before must not be one to this.
+    #[test]
+    fn what_is_typed_while_the_question_is_written_is_dropped() {
+        /// What waits to be read.
+        type Typed = Rc<RefCell<VecDeque<Vec<u16>>>>;
+        struct Queue(Typed);
+        impl Input for Queue {
+            fn forget(&mut self) -> io::Result<()> {
+                self.0.borrow_mut().clear();
+                Ok(())
+            }
+
+            fn read(&mut self) -> io::Result<Vec<u16>> {
+                Ok(self.0.borrow_mut().pop_front().unwrap_or_default())
+            }
+
+            fn more_waiting(&mut self) -> bool {
+                !self.0.borrow().is_empty()
+            }
+        }
+        struct Slow(Typed);
+        impl Write for Slow {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.borrow_mut().push_back(units("delete forever\r\n"));
+                Ok(())
+            }
+        }
+        let typed = Typed::default();
+        let interrupts = Interrupts::default();
+        let mut terminal = Terminal {
+            input: Queue(Rc::clone(&typed)),
+            output: Slow(typed),
+            interactive: true,
+            interrupts: &interrupts,
+        };
+
+        assert_eq!(terminal.ask("Go on?").unwrap(), None);
+    }
+
     #[test]
     fn what_came_before_the_question_is_dropped_before_it_is_shown() {
         let scripted = input(&["yes\n"]);
@@ -520,7 +565,7 @@ mod tests {
             interrupts: &interrupts,
         };
 
-        assert_eq!(terminal.ask("Go on?").as_deref(), Some("yes"));
+        assert_eq!(terminal.ask("Go on?").unwrap().as_deref(), Some("yes"));
 
         let log = log.borrow();
         assert_eq!(log.first().map(String::as_str), Some("forget"), "{log:?}");
@@ -573,7 +618,7 @@ mod tests {
             interrupts: &interrupts,
         };
 
-        assert_eq!(terminal.ask("Go on?"), None);
+        assert_eq!(terminal.ask("Go on?").unwrap(), None);
         assert!(
             !terminal
                 .input
@@ -618,6 +663,7 @@ mod tests {
             interrupts,
         }
         .ask("Go on?")
+        .unwrap()
     }
 
     /// The program is about to end by itself: a press that is still on its way must not end
@@ -694,7 +740,7 @@ mod tests {
             interrupts: &interrupts,
         };
 
-        assert_eq!(terminal.ask("Go on?"), None);
+        assert_eq!(terminal.ask("Go on?").unwrap(), None);
 
         assert!(terminal.input.pieces.is_empty(), "left in the console");
         assert_eq!(log.borrow().last().map(String::as_str), Some("forget"));
@@ -751,7 +797,7 @@ mod tests {
         };
 
         assert!(!terminal.is_interactive());
-        assert_eq!(terminal.ask("Go on?"), None);
+        assert_eq!(terminal.ask("Go on?").unwrap(), None);
         assert!(log.borrow().is_empty());
     }
 
@@ -775,7 +821,7 @@ mod tests {
             interrupts: &interrupts,
         };
 
-        assert_eq!(terminal.ask("Go on?"), None);
+        assert!(terminal.ask("Go on?").is_err());
         assert!(
             terminal
                 .input

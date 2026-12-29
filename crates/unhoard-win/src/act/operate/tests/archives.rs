@@ -723,3 +723,52 @@ fn a_partial_archive_is_named_as_people_write_its_path() {
     };
     assert!(!file.to_string_lossy().starts_with(r"\\?\"), "{file:?}");
 }
+
+/// Files exchanged while the archive is made, and put back before the folder is looked at for the
+/// last time, get a folder moved with an archive that does not have them all. It is not deleted
+/// for good then.
+#[test]
+fn a_folder_whose_archive_has_other_files_than_it_stays_in_the_bin() {
+    let disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let (dir, a, aside) = (disk.at("p/dir"), disk.at("p/dir/a"), disk.at("p/aside"));
+    let other = disk.at("p/dir/other");
+    let stand = disk.stand(&[], &[]);
+    let mut opened = 0;
+    *stand.opening.borrow_mut() = Some(Box::new(|path: &Path| {
+        if !path.ends_with("p/dir") {
+            return;
+        }
+        opened += 1;
+        match opened {
+            // Held to be zipped.
+            2 => {
+                fs::rename(&a, &aside).unwrap();
+                fs::write(&other, "not reviewed").unwrap();
+            }
+            // Looked at once more, before it is moved.
+            3 => {
+                fs::remove_file(&other).unwrap();
+                fs::rename(&aside, &a).unwrap();
+            }
+            _ => {}
+        }
+    }));
+    let done = disk.operated_on(&plan, &[], &stand, &ArchivePlatform);
+    drop((plan, stand));
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+    let zipped = fs::read(dir.with_extension("zip")).unwrap();
+    assert!(zipped.windows(5).any(|name| name == b"other"));
+
+    let freed = disk.free(done);
+
+    let bin = disk.temp.path().join("bin/0");
+    assert!(bin.join("a").exists(), "{:?}", freed.results);
+    assert!(bin.join("sub/b").exists(), "{:?}", freed.results);
+    assert!(
+        matches!(&freed.results[0].status, Status::Failed(Failure::Other(why))
+            if why == "it does not hold the same as its archive"),
+        "{:?}",
+        freed.results
+    );
+}

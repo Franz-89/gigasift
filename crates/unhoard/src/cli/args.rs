@@ -10,6 +10,10 @@ Usage:
   unhoard volumes [--json]   list the drives and how full they are
   unhoard scan <drive or folder> [--json] [--top N] [--full] [--no-save]
                              measure what takes up the space
+  unhoard delete <paths> [--dry-run] [--yes] [--permanently] [--json]
+                             move files and folders to the Recycle Bin
+  unhoard zip <folders> [--dry-run] [--yes] [--permanently] [--json]
+                             zip folders, then move them to the Recycle Bin
   unhoard duplicates <drive or folder> [--min-size N] [--top N] [--json]
                              find files and folders with the same content
   unhoard suggest <drive or folder> [--top N] [--json]
@@ -24,6 +28,17 @@ Options of scan:
   --top N     list the N largest entries, files and folders (default 10)
   --full      scan from the start, ignoring a saved scan
   --no-save   do not save the scan
+
+Options of delete, which first lists what it would move and asks:
+  --dry-run      only show the list
+  --yes          do not ask, and do nothing if a path is missing, refused or
+                 has a warning
+  --permanently  after the move, ask whether to delete for good what was moved
+                 and what the Recycle Bin did not take
+  --json         print the result as JSON
+
+Options of zip are those of delete. Each folder becomes a zip beside it, which
+is checked before the folder goes to the Recycle Bin.
 
 Options of duplicates:
   --json         print the result as JSON
@@ -53,6 +68,8 @@ pub enum Command {
         json: bool,
     },
     Scan(ScanArgs),
+    Delete(RemoveArgs),
+    Zip(RemoveArgs),
     Duplicates(DuplicatesArgs),
     Suggest(SuggestArgs),
     Log {
@@ -88,6 +105,34 @@ pub struct ScanArgs {
     pub bench_store: Option<PathBuf>,
 }
 
+/// Which command takes the paths away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Verb {
+    #[default]
+    Delete,
+    Zip,
+}
+
+impl Verb {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Zip => "zip",
+        }
+    }
+}
+
+pub struct RemoveArgs {
+    pub verb: Verb,
+    /// At least one.
+    pub paths: Vec<PathBuf>,
+    pub json: bool,
+    pub dry_run: bool,
+    pub yes: bool,
+    /// Never with `yes`.
+    pub permanently: bool,
+}
+
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let Some(first) = args.next() else {
         return Err("no command".to_string());
@@ -96,6 +141,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     match first.to_str() {
         Some("volumes") => volumes(rest),
         Some("scan") => scan(rest),
+        Some("delete") => removal(rest, Verb::Delete),
+        Some("zip") => removal(rest, Verb::Zip),
         Some("duplicates") => duplicates(rest),
         Some("suggest") => suggestions(rest),
         Some("log") => log(rest),
@@ -197,6 +244,44 @@ fn scan(mut args: Parser) -> Result<Command, String> {
         no_save,
         bench_store,
     }))
+}
+
+fn removal(mut args: Parser, verb: Verb) -> Result<Command, String> {
+    let mut paths = Vec::new();
+    let (mut json, mut dry_run, mut yes, mut permanently) = (false, false, false, false);
+    let mut first = true;
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") if first => {
+                return nothing_after(args, Command::Help);
+            }
+            Arg::Long("json") => json = true,
+            Arg::Long("dry-run") => dry_run = true,
+            Arg::Long("yes") => yes = true,
+            Arg::Long("permanently") => permanently = true,
+            Arg::Value(path) => paths.push(PathBuf::from(path)),
+            other => return Err(unexpected(other)),
+        }
+        first = false;
+    }
+    if paths.is_empty() {
+        return Err(format!("nothing to {}", verb.name()));
+    }
+    if yes && permanently {
+        return Err("--permanently always asks, so it cannot be used with --yes".to_string());
+    }
+    let args = RemoveArgs {
+        verb,
+        paths,
+        json,
+        dry_run,
+        yes,
+        permanently,
+    };
+    Ok(match verb {
+        Verb::Delete => Command::Delete(args),
+        Verb::Zip => Command::Zip(args),
+    })
 }
 
 fn duplicates(mut args: Parser) -> Result<Command, String> {
@@ -329,6 +414,26 @@ mod tests {
 
         assert_eq!((args.top, args.target), (5, PathBuf::from("x")));
         assert_eq!(args.bench_store, Some(PathBuf::from("a=b")));
+    }
+
+    #[test]
+    fn delete_takes_paths_and_options_in_any_order() {
+        let line = [
+            "delete",
+            "a",
+            "--json",
+            "--yes",
+            "b c",
+            "--dry-run",
+            "--",
+            "--yes",
+        ];
+        let Ok(Command::Delete(args)) = parse(line.iter().map(OsString::from)) else {
+            panic!("not a removal");
+        };
+
+        assert_eq!(args.paths, ["a", "b c", "--yes"].map(PathBuf::from));
+        assert!(args.json && args.yes && args.dry_run && !args.permanently);
     }
 
     #[test]

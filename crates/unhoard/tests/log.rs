@@ -192,7 +192,7 @@ fn text_gives_date_action_size_outcome_and_path() {
         "{text}"
     );
     // A control character of a name does not reach the terminal.
-    assert!(lines[2].ends_with("10 B  C:\\old?name"), "{text}");
+    assert!(lines[2].ends_with("10 B  C:\\old<U+0009>name"), "{text}");
     assert!(lines[4].ends_with("1.0 MiB  C:\\dir\\file"), "{text}");
     assert_eq!(
         lines[5],
@@ -354,7 +354,10 @@ fn a_message_of_the_system_reaches_the_terminal_without_control_characters() {
     let output = log(local.path(), &[]);
 
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.ends_with("a?[2J??b\n"), "{text:?}");
+    assert!(
+        text.ends_with("a<U+001B>[2J<U+000D><U+000A>b\n"),
+        "{text:?}"
+    );
     assert_eq!(text.lines().count(), 2, "{text:?}");
     assert!(!text.contains('\u{1b}'), "{text:?}");
     assert_eq!(
