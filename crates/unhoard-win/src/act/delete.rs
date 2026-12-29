@@ -367,7 +367,7 @@ impl Emptying<'_> {
         }
         check_place(file, place)?;
         // A handle does not tell all of it.
-        told.cloud |= is_away(entry.attributes);
+        told.cloud |= is_away(entry.attributes, entry.tag);
         Ok(told)
     }
 
@@ -413,7 +413,7 @@ fn check_local(folder: &File, above: Option<&File>, place: &[u16]) -> Result<(),
     }
     // Some of it shows only in the listing.
     let listed = listed_at(above, place)?.ok_or_else(changed)?;
-    if told.cloud || is_away(listed.attributes) {
+    if told.cloud || is_away(listed.attributes, listed.tag) {
         return Err(refused(CLOUD_ONLY));
     }
     Ok(())
@@ -428,7 +428,7 @@ fn listed_kind(entry: &walk::Entry) -> Kind {
 fn open(folder: &File, entry: &walk::Entry) -> Result<Option<Opened>, Failure> {
     let grips: &[Grip] = match listed_kind(entry) {
         // It is not going to be listed.
-        Kind::Directory if is_away(entry.attributes) => &[Grip::ASKING],
+        Kind::Directory if is_away(entry.attributes, entry.tag) => &[Grip::ASKING],
         Kind::Directory => &[Grip::EMPTYING, Grip::LISTING, Grip::ASKING],
         Kind::File | Kind::Link => &[Grip::SOLE, Grip::ASKING],
     };

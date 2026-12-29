@@ -1,5 +1,9 @@
 //! What the tag of a reparse point says about an entry, the same for every way of scanning.
 
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
+};
 use windows_sys::Win32::System::SystemServices::{
     IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_DFS, IO_REPARSE_TAG_DFSR,
 };
@@ -16,4 +20,20 @@ pub(crate) fn is_link(tag: u32) -> bool {
 /// Placeholders of files kept in the cloud: each provider has its own variant of the tag.
 pub(crate) fn is_cloud(tag: u32) -> bool {
     tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
+}
+
+/// Whether not all of the content is on this disk: what a scan flags as in the cloud, and what
+/// whoever acts asks again. `tag` is zero where it is not at hand, which leaves the holes untold.
+///
+/// The tag of a cloud alone does not say it, as it stays on a file that has been downloaded. Where
+/// the filter of the cloud does not run, nothing asks for a recall, and what is missing shows only
+/// as holes under that tag.
+pub(crate) fn is_away(attributes: u32, tag: u32) -> bool {
+    let away = FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_OFFLINE;
+    let holes = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && attributes & FILE_ATTRIBUTE_SPARSE_FILE != 0
+        && is_cloud(tag);
+    attributes & away != 0 || holes
 }

@@ -523,6 +523,11 @@ fn a_cloud_file_that_is_wholly_here_is_read() {
     };
     assert!(!cloud("here"));
     assert!(cloud("offline"));
+    // Nothing asks for a recall where the filter of the cloud does not run, as here.
+    assert!(cloud("sparse"));
+    for (name, away) in [("here", false), ("offline", true), ("sparse", true)] {
+        assert_eq!(facts(&temp.path().join(name)).cloud, away, "{name}");
+    }
     assert_eq!(read_through(&scanned, "here"), TEXT);
     let source = scanned.source();
     let file = source.open(scanned.node("here")).unwrap();
@@ -533,6 +538,30 @@ fn a_cloud_file_that_is_wholly_here_is_read() {
     // It can go away between two readings.
     set_attributes(&temp.path().join("here"), FILE_ATTRIBUTE_OFFLINE);
     assert!(source.stamp(&file).is_err());
+}
+
+#[test]
+fn a_file_that_goes_offline_is_not_read_any_further() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["plain", "sparse"] {
+        let path = temp.path().join(name);
+        fs::write(&path, TEXT).unwrap();
+        if name == "sparse" {
+            set_sparse(&path);
+        }
+    }
+    let scanned = Scanned::new(temp.path());
+    let source = scanned.source();
+    for name in ["plain", "sparse"] {
+        let path = temp.path().join(name);
+        let file = source.open(scanned.node(name)).unwrap();
+        source.stamp(&file).unwrap();
+        // Sparse as it was, which is told apart from away.
+        set_attributes(&path, FILE_ATTRIBUTE_OFFLINE);
+        assert!(source.stamp(&file).is_err(), "{name}");
+        assert!(source.open(scanned.node(name)).is_err(), "{name}");
+        assert!(facts(&path).cloud, "{name}");
+    }
 }
 
 fn set_attributes(path: &Path, attributes: u32) {

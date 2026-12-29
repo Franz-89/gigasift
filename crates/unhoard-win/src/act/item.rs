@@ -25,14 +25,13 @@ use windows_sys::Win32::Foundation::{
     ERROR_SHARING_VIOLATION, FILETIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_OFFLINE,
-    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
-    FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, VOLUME_NAME_NONE,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO,
+    FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_READ_FILE_USN_DATA};
@@ -43,6 +42,7 @@ use super::hooks::{self, Step};
 use crate::local::{resolve_local, starts_on_server};
 use crate::ntfs::record;
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, child_name, open_at, reopen, reopen_through};
+pub(super) use crate::reparse::is_away;
 use crate::volume::QuietErrors;
 use crate::walk::{
     self, BUFFER_WORDS, INVENTED_MIN, Identity, Listing, Read, VolumeFacts, flags, identity_of,
@@ -68,11 +68,11 @@ const ONE_ENTRY_WORDS: usize = 128;
 #[derive(Debug)]
 pub struct Held {
     pub(super) item: File,
-    /// Whether the folder of the item told, when this was opened, that its content is elsewhere.
-    /// Some of that shows only there.
+    /// Whether the folder of the item told, when this was opened, that its content is not wholly
+    /// here. Some of that shows only there.
     pub(super) away: bool,
-    /// Whether the item, or anything that [`WinPlatform::contents`] found in it, is one that the
-    /// Bin does not take for being elsewhere: see [`is_elsewhere`].
+    /// Whether the item, or anything that [`WinPlatform::contents`] found in it, is not wholly
+    /// here, which the Bin does not take.
     pub(super) elsewhere: Cell<bool>,
     /// Where the item was opened.
     pub(super) place: Vec<u16>,
@@ -382,8 +382,6 @@ pub(super) struct Told {
     /// Counted in the same way.
     created: i64,
     pub(super) cloud: bool,
-    /// See [`is_elsewhere`].
-    pub(super) elsewhere: bool,
 }
 
 /// What an entry of an open folder is, and the id by which to know it again.
@@ -391,8 +389,6 @@ pub(super) struct Told {
 pub(super) struct Listed {
     pub(super) state: State,
     pub(super) id: Option<[u8; 16]>,
-    /// See [`is_elsewhere`], as the folder says or the entry itself.
-    pub(super) elsewhere: bool,
 }
 
 pub(super) fn ask(file: &File) -> io::Result<Told> {
@@ -414,8 +410,7 @@ pub(super) fn ask(file: &File) -> io::Result<Told> {
         logical: content(attributes, size),
         written: basic.LastWriteTime,
         created: basic.CreationTime,
-        cloud: is_away(attributes),
-        elsewhere: is_elsewhere(attributes),
+        cloud: is_away(attributes, tag),
     })
 }
 
@@ -516,18 +511,6 @@ fn content(attributes: u32, size: u64) -> u64 {
     } else {
         size
     }
-}
-
-/// Whether some of the content would have to be fetched from elsewhere. The tag of a file kept in
-/// the cloud does not say: it stays once the file has been downloaded.
-pub(super) fn is_away(attributes: u32) -> bool {
-    attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
-}
-
-/// What the Bin does not take for being elsewhere: it counts the attribute that archives of old used
-/// too, which anybody can set.
-pub(super) fn is_elsewhere(attributes: u32) -> bool {
-    is_away(attributes) || attributes & FILE_ATTRIBUTE_OFFLINE != 0
 }
 
 /// The same file, folder or link through a handle of its own, wherever it is by now. On a server
@@ -751,7 +734,7 @@ impl WinPlatform {
         Ok(Held {
             item,
             away: told.cloud,
-            elsewhere: Cell::new(told.elsewhere),
+            elsewhere: Cell::new(told.cloud),
             place,
             seen: RefCell::new(None),
             record: None,
@@ -778,8 +761,7 @@ impl WinPlatform {
             return Err(refused("it is not what its folder lists"));
         }
         // A handle does not tell all of it.
-        told.cloud |= is_away(listed.attributes);
-        told.elsewhere |= is_elsewhere(listed.attributes);
+        told.cloud |= is_away(listed.attributes, listed.tag);
         Ok((file, told))
     }
 
@@ -932,7 +914,7 @@ impl WinPlatform {
         let mut take = |folder: &File, number, entry: &walk::Entry| {
             let found = self.entry_state(folder, entry)?;
             let Listed { state, id, .. } = found;
-            if found.elsewhere {
+            if found.state.cloud {
                 held.elsewhere.set(true);
             }
             let flow = visit(&Entry {
@@ -957,7 +939,7 @@ impl WinPlatform {
         let mut take = |_: &File, _, entry: &walk::Entry| {
             count += 1;
             let folder = kind_of(entry.attributes, entry.tag) == Kind::Directory;
-            Ok(if folder && !is_away(entry.attributes) {
+            Ok(if folder && !is_away(entry.attributes, entry.tag) {
                 Next::Enter(entry.file_id)
             } else {
                 Next::Pass
@@ -1059,7 +1041,7 @@ impl WinPlatform {
     ) -> Result<Listed, Failure> {
         hooks::reached(Step::EntryListed);
         let kind = kind_of(entry.attributes, entry.tag);
-        if is_away(entry.attributes) {
+        if is_away(entry.attributes, entry.tag) {
             if self.checked.is_some() && entry.file_id.is_none() {
                 return Err(refused("the listing does not say which file it is"));
             }
@@ -1073,7 +1055,6 @@ impl WinPlatform {
             return Ok(Listed {
                 state,
                 id: entry.file_id,
-                elsewhere: true,
             });
         }
         let file = open_at(
@@ -1091,7 +1072,6 @@ impl WinPlatform {
         Ok(Listed {
             state: self.state_of(&told),
             id: told.identity.map(|identity| identity.id),
-            elsewhere: told.elsewhere || is_elsewhere(entry.attributes),
         })
     }
 
@@ -1187,8 +1167,9 @@ mod tests {
     use unhoard_core::scan::{Progress, Scanner};
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_INFO, FILE_SHARE_WRITE, FileDispositionInfo,
-        SetFileInformationByHandle,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_DISPOSITION_INFO, FILE_SHARE_WRITE,
+        FileDispositionInfo, SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::SystemServices::{
         IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_MOUNT_POINT,
@@ -1352,13 +1333,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_recall_attributes_put_content_in_the_cloud() {
+    fn the_tag_of_a_cloud_alone_does_not_put_content_in_the_cloud() {
         let away = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
         let point = FILE_ATTRIBUTE_REPARSE_POINT;
-        assert!(is_away(away));
-        assert!(is_away(FILE_ATTRIBUTE_RECALL_ON_OPEN | point));
+        assert!(is_away(away, 0));
+        assert!(is_away(FILE_ATTRIBUTE_RECALL_ON_OPEN | point, 0));
+        assert!(is_away(FILE_ATTRIBUTE_OFFLINE, 0));
         // Downloaded: the tag alone is left.
-        assert!(!is_away(point));
+        assert!(!is_away(point, IO_REPARSE_TAG_CLOUD));
 
         assert_eq!(kind_of(away | point, IO_REPARSE_TAG_CLOUD), Kind::File);
         let folder = FILE_ATTRIBUTE_DIRECTORY | point;
@@ -1455,7 +1437,6 @@ mod tests {
             written,
             created: 0,
             cloud: false,
-            elsewhere: false,
         };
         let day_one = 116_444_736_000_000_000;
         for method in [Method::Walk, Method::FileIndex] {
@@ -1687,7 +1668,6 @@ mod tests {
                     written,
                     created: 0,
                     cloud: true,
-                    elsewhere: false,
                 };
                 let listed = disk.entry_state(&root, &entry).unwrap().state;
                 assert_eq!(listed.modified, disk.state_of(&told).modified, "{written}");

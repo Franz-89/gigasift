@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::mem;
 use std::ops::ControlFlow;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,11 +29,11 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    DELETE, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
+    FileBasicInfo, GetFileInformationByHandleEx, SetFileAttributesW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
@@ -404,6 +405,35 @@ fn what_appears_meanwhile_stays() {
 }
 
 /// The state is that of the moment, not of the listing before.
+fn set_offline(path: &Path) {
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `name` is null-terminated.
+    let set = unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_OFFLINE) };
+    assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[test]
+fn a_file_that_went_offline_since_the_review_is_told_as_in_the_cloud() {
+    let disk = Disk::new(|root| fs::write(root.join("file"), "text").unwrap());
+    assert!(!disk.platform.state(&disk.open("file")).unwrap().cloud);
+
+    set_offline(&disk.path("file"));
+
+    // What a deletion for good compares with what was reviewed before it goes on.
+    assert!(disk.platform.state(&disk.open("file")).unwrap().cloud);
+}
+
+#[test]
+fn what_went_offline_since_the_check_is_told_as_it_is_now() {
+    let disk = Disk::new(some_items);
+
+    let happens = || set_offline(&disk.path(r"item\sub\deep\d"));
+    let (_, log) = disk.delete_after("item", happens, |_| true);
+
+    let told = log.calls.iter().find(|(path, _)| path.ends_with(r"\d"));
+    assert!(told.unwrap().1.cloud, "{:?}", log.calls);
+}
+
 #[test]
 fn what_changed_since_the_check_is_told_as_it_is_now() {
     let disk = Disk::new(some_items);
