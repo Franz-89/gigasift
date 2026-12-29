@@ -820,11 +820,19 @@ mod tests {
             root.len()
         });
 
-        let patience = Duration::from_millis(500);
+        let patience = Duration::from_secs(60);
         let roots = strings(&["a", "stuck", "bbb"]);
-        let answers = Probes::start(&PENDING, roots, patience, ask).answers();
+        let mut probes = Probes::start(&PENDING, roots, patience, ask);
+        // The others answer while the stuck one is still out, however long their threads take.
+        for (quick, expected) in [(0, 1), (2, 3)] {
+            let slots = vec![Arc::clone(&probes.slots[quick])];
+            let deadline = probes.deadline;
+            assert_eq!(Probes { slots, deadline }.answers(), [Some(expected)]);
+        }
+        // Out of patience: what has come is told, and the stuck one is not waited for.
+        probes.deadline = Instant::now();
 
-        assert_eq!(answers, [Some(1), None, Some(3)]);
+        assert_eq!(probes.answers(), [Some(1), None, Some(3)]);
         drop(release);
     }
 
