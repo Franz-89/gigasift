@@ -296,7 +296,8 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
     for opened in opened.filter(|opened| opened.save_due) {
         let scan = &opened.outcome;
         if let Err(error) = engine.save(&scan.tree, &scan.meta) {
-            desk.say(&format!("unhoard: {}", words::scan_not_saved(&error)));
+            let why = words::scan_not_saved(&error.to_string());
+            desk.say(&format!("unhoard: warning: {why}"));
         }
     }
 

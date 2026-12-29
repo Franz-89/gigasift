@@ -22,7 +22,7 @@ use crate::walk::{absolute, narrow_id, verbatim};
 mod archive;
 mod bin;
 mod delete;
-mod dupes;
+pub(crate) mod dupes;
 mod hooks;
 pub(crate) mod item;
 mod operate;
@@ -30,7 +30,10 @@ pub mod places;
 
 pub use archive::ArchivePlatform;
 pub use bin::Receipt;
-pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
+pub use dupes::{
+    ChosenFolder, DupeFile, DupeSource, LeftOut, excluded_from_chosen_folder,
+    excluded_from_duplicates,
+};
 pub use operate::{
     Altered, LostCopies, NotBegun, Operated, Released, SecondReview, Unkept, Withheld,
     delete_for_good, free, journal_path, left_without_copy, operate,

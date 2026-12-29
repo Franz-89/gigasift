@@ -98,14 +98,20 @@ impl Store {
     }
 }
 
-/// Opens a file of a private folder such as `scans` for reading, making nothing.
+/// Opens a file of a private folder such as `scans` for reading, making nothing. The folder
+/// above `dir` is taken to be the program's own too.
 pub(crate) fn open_private(dir: &Path, name: &str) -> io::Result<File> {
     let user = private::current_user()?;
     private::open_folder(dir, &user, false)?.open_file(name.as_ref(), &user)
 }
 
 /// Writes `name` of a private folder, making the folder if needed, and puts it in place in one
-/// step: if this fails the old file is intact.
+/// step: if this fails the old file is intact. The folder above `dir` is taken to be the
+/// program's own too.
+///
+/// `name` is one of the program's own, of 64 UTF-16 units at most: a longer one fails only once
+/// the content is written. What a crash leaves behind is removed only for the names that
+/// [`is_provisional`] knows, so a new kind of file is added there.
 pub(crate) fn replace_private(
     dir: &Path,
     name: &str,
@@ -352,6 +358,7 @@ fn refreshed(
     Ok(Ok(Opened {
         outcome: ScanOutcome {
             unreadable: tree.skipped(),
+            unreadable_folders: Vec::new(),
             tree,
             meta,
             method: Method::FileIndex,

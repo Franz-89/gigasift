@@ -492,6 +492,7 @@ impl<'a> Engine for &'a Pc {
                     false => self.method_for(target),
                 },
                 unreadable: self.unreadable,
+                unreadable_folders: Vec::new(),
             },
             full_scan_reason: None,
             seconds: Stages::default(),
@@ -520,6 +521,8 @@ impl<'a> Engine for &'a Pc {
             missing: Vec::new(),
             applications: Vec::new(),
             share: Share::No,
+            cloud_drive: false,
+            in_software: false,
         })
     }
 
