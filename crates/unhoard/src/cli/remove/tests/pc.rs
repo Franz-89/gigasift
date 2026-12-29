@@ -137,6 +137,10 @@ pub struct Pc {
     /// What cannot be opened in the Bin.
     pub bin_fails: HashMap<String, Failure>,
     pub lost_copies: Vec<Vec<Vec<u8>>>,
+    /// A group with this member loses its last copy by any plan with items.
+    pub loses: Option<&'static str>,
+    /// The members of the groups that the last operation was given.
+    noted: RefCell<Vec<Vec<String>>>,
 
     /// Drives with another free space than the rest.
     pub free_on: HashMap<String, u64>,
@@ -428,6 +432,43 @@ fn space(bin: &Binned<u64>) -> u64 {
         .sum()
 }
 
+impl Pc {
+    /// As `unhoard-win` does: the groups that the items take from, of which no other member is
+    /// as the scan of the operation had it.
+    fn lost_since(&self, second: &FinalPlan<'_>) -> Vec<LostCopies> {
+        let tree = second.tree();
+        let items = second.items().iter();
+        let paths: Vec<_> = items.map(|item| tree.path(item.node)).collect();
+        let disk = self.disk.borrow();
+        let noted = self.noted.borrow();
+        let groups = noted.iter().enumerate().filter_map(|(group, members)| {
+            let taken = |member: &String| {
+                paths
+                    .iter()
+                    .any(|path| crate::show::joined(path.clone()) == *member)
+            };
+            let stays = |member: &String| {
+                let now = disk.entries.get(member);
+                !taken(member) && now.is_some_and(|state| state.modified == 1)
+            };
+            if !members.iter().any(taken) || members.iter().any(stays) {
+                return None;
+            }
+            let owned = |path: &Vec<&[u8]>| path.iter().map(|name| name.to_vec()).collect();
+            let items = paths.iter().filter(|path| {
+                let path = crate::show::joined((*path).clone());
+                members.contains(&path)
+            });
+            Some(LostCopies {
+                group,
+                items: items.map(owned).collect(),
+                members: Vec::new(),
+            })
+        });
+        groups.collect()
+    }
+}
+
 impl<'a> Engine for &'a Pc {
     type Platform = Mounted<'a>;
     type Receipt = u64;
@@ -571,6 +612,26 @@ impl<'a> Engine for &'a Pc {
         Ok(Mounted(self))
     }
 
+    fn left_without_copy_by(
+        &self,
+        _: &Mounted<'a>,
+        plan: &Plan<'_>,
+        groups: &[Group],
+    ) -> io::Result<Vec<usize>> {
+        let tree = plan.tree();
+        let holds = |group: &Group| {
+            let mut members = group.members.iter();
+            members.any(|&node| Some(crate::show::joined(tree.path(node)).as_str()) == self.loses)
+        };
+        let groups = groups.iter().enumerate();
+        let takes = |group: &Group| {
+            let mut items = plan.items().iter();
+            items.any(|item| group.members.contains(&item.node))
+        };
+        let lost = groups.filter(|(_, group)| takes(group) && holds(group));
+        Ok(lost.map(|(at, _)| at).collect())
+    }
+
     fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
         path(&tree.path(node)).into()
     }
@@ -608,11 +669,13 @@ impl<'a> Engine for &'a Pc {
         Some(format!("{prefix}{zip}").into())
     }
 
+    /// As `unhoard-win` does: an item of a group goes only while a copy that the plan leaves
+    /// is as the scan has it.
     fn operate(
         &self,
         platform: &Mounted<'a>,
         plan: &Plan<'_>,
-        _: &[Group],
+        kept_copies: &[Group],
         progress: &Progress,
     ) -> io::Result<Operated> {
         let root = plan.tree().name(plan.tree().root());
@@ -621,6 +684,20 @@ impl<'a> Engine for &'a Pc {
         self.begins(&root)?;
         let ledger = &mut Paper(self);
         let tree = plan.tree();
+        self.note(format!("groups {}", kept_copies.len()));
+        let members = |group: &Group| {
+            let paths = group.members.iter();
+            paths
+                .map(|&node| crate::show::joined(tree.path(node)))
+                .collect()
+        };
+        *self.noted.borrow_mut() = kept_copies.iter().map(members).collect();
+        let chosen: Vec<_> = plan.items().iter().map(|item| item.node).collect();
+        let unchanged = |node| {
+            let disk = self.disk.borrow();
+            let now = disk.entries.get(&crate::show::joined(tree.path(node)));
+            now.is_some_and(|state| state.modified == 1)
+        };
         let mut zips = HashMap::new();
         let mut zip = |item: &Item| {
             if !matches!(item.action, Action::Zip { .. }) {
@@ -642,7 +719,17 @@ impl<'a> Engine for &'a Pc {
             self.note(format!("zipped {folder}"));
             Ok(Prepared { written })
         };
-        let outcome = unhoard_actions::run(plan, platform, &mut zip, ledger, progress);
+        let mut check = |item: &Item| -> Result<Prepared, Box<dyn Error + Send + Sync>> {
+            let lacks = kept_copies.iter().any(|group| {
+                let mut staying = group.members.iter().filter(|node| !chosen.contains(node));
+                group.members.contains(&item.node) && !staying.any(|&node| unchanged(node))
+            });
+            match lacks {
+                true => Err(Box::new(Withheld::CopyGone)),
+                false => zip(item),
+            }
+        };
+        let outcome = unhoard_actions::run(plan, platform, &mut check, ledger, progress);
         Ok(Operated {
             outcome,
             root,
@@ -729,9 +816,9 @@ impl<'a> Engine for &'a Pc {
         second
     }
 
-    fn left_without_copy(&self, _: &FinalPlan<'_>) -> Vec<LostCopies> {
+    fn left_without_copy(&self, second: &FinalPlan<'_>) -> Vec<LostCopies> {
         if self.lost_copies.is_empty() {
-            return Vec::new();
+            return self.lost_since(second);
         }
         vec![LostCopies {
             group: 0,

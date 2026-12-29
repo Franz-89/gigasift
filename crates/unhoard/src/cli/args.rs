@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use lexopt::{Arg, Parser};
 
+use crate::words;
+
 pub const USAGE: &str = "\
 Usage:
   unhoard volumes [--json]   list the drives and how full they are
@@ -14,7 +16,7 @@ Usage:
                              move files and folders to the Recycle Bin
   unhoard zip <folders> [--dry-run] [--yes] [--permanently] [--json]
                              zip folders, then move them to the Recycle Bin
-  unhoard duplicates <drive or folder> [--min-size N] [--top N] [--json]
+  unhoard duplicates <drive or folder> [--min-size N] [--top N] [--delete] [--json]
                              find files and folders with the same content
   unhoard suggest <drive or folder> [--top N] [--json]
                              tell what could be removed and why, removes nothing
@@ -45,6 +47,10 @@ Options of duplicates:
   --min-size N   leave out smaller files (default 1MB): bytes, or as in 10MB
                  and 1.5GiB; KB, MB and GB count 1024, like the sizes shown
   --top N        show the N groups that give back the most (default 20)
+  --delete       ask which copy of each group shown stays, then list the others
+                 and ask before moving them to the Recycle Bin
+  --dry-run, --permanently
+                 with --delete, as in delete
 
 Options of suggest:
   --json      print the result as JSON
@@ -80,14 +86,6 @@ pub enum Command {
     BenchRead(PathBuf),
 }
 
-pub struct DuplicatesArgs {
-    pub target: PathBuf,
-    pub json: bool,
-    /// `None` for the usual smallest size.
-    pub min_size: Option<u64>,
-    pub top: usize,
-}
-
 pub struct SuggestArgs {
     pub target: PathBuf,
     pub json: bool,
@@ -103,6 +101,16 @@ pub struct ScanArgs {
     /// Not in the help. The saved scan goes in this folder instead of the user's, and is
     /// written before the result so that the result can say how long it took.
     pub bench_store: Option<PathBuf>,
+}
+
+pub struct DuplicatesArgs {
+    /// With `--delete`, how what is chosen is taken away; `paths` is empty.
+    pub delete: Option<RemoveArgs>,
+    pub target: PathBuf,
+    pub json: bool,
+    /// `None` for the usual smallest size.
+    pub min_size: Option<u64>,
+    pub top: usize,
 }
 
 /// Which command takes the paths away.
@@ -124,7 +132,7 @@ impl Verb {
 
 pub struct RemoveArgs {
     pub verb: Verb,
-    /// At least one.
+    /// At least one, or none where what goes is chosen from duplicates.
     pub paths: Vec<PathBuf>,
     pub json: bool,
     pub dry_run: bool,
@@ -287,6 +295,7 @@ fn removal(mut args: Parser, verb: Verb) -> Result<Command, String> {
 fn duplicates(mut args: Parser) -> Result<Command, String> {
     let (mut target, mut json, mut min_size) = (None, false, None);
     let mut top = DEFAULT_GROUPS;
+    let (mut delete, mut dry_run, mut yes, mut permanently) = (false, false, false, false);
     let mut first = true;
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
@@ -299,13 +308,32 @@ fn duplicates(mut args: Parser) -> Result<Command, String> {
                 min_size = Some(bytes.ok_or("--min-size needs a size above 0, such as 10MB")?);
             }
             Arg::Long("top") => top = number(&mut args)?,
+            Arg::Long("delete") => delete = true,
+            Arg::Long("dry-run") => dry_run = true,
+            Arg::Long("yes") => yes = true,
+            Arg::Long("permanently") => permanently = true,
             Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
             other => return Err(unexpected(other)),
         }
         first = false;
     }
     let target = target.ok_or("nothing to search")?;
+    if yes {
+        return Err(words::CHOOSE_NOT_YES.to_string());
+    }
+    if !delete && (dry_run || permanently) {
+        return Err("--dry-run and --permanently go with --delete".to_string());
+    }
+    let delete = delete.then(|| RemoveArgs {
+        verb: Verb::Delete,
+        paths: Vec::new(),
+        json,
+        dry_run,
+        yes: false,
+        permanently,
+    });
     Ok(Command::Duplicates(DuplicatesArgs {
+        delete,
         target,
         json,
         min_size,
@@ -490,10 +518,42 @@ mod tests {
         for wrong in [
             &["duplicates"][..],
             &["duplicates", "x", "--min-size", "0"],
-            &["duplicates", "x", "--delete"],
+            &["duplicates", "x", "--dry-run"],
+            &["duplicates", "x", "--permanently"],
+            &["duplicates", "x", "--yes"],
+            &["duplicates", "x", "--delete", "--yes"],
             &["duplicates", "x", "y"],
         ] {
             assert!(of(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn duplicates_deletes_as_delete_does_but_never_without_asking() {
+        let of = |line: &[&str]| match parse(line.iter().map(OsString::from)) {
+            Ok(Command::Duplicates(args)) => Ok(args.delete),
+            Ok(_) => Err("another command".to_string()),
+            Err(complaint) => Err(complaint),
+        };
+
+        assert!(matches!(of(&["duplicates", "x"]), Ok(None)));
+        let line = [
+            "duplicates",
+            "--permanently",
+            "x",
+            "--delete",
+            "--dry-run",
+            "--json",
+        ];
+        let removal = of(&line).unwrap().expect("a removal");
+        assert!(removal.paths.is_empty() && !removal.yes);
+        assert!(removal.permanently && removal.dry_run && removal.json);
+        for line in [
+            &["duplicates", "x", "--delete", "--yes"][..],
+            &["duplicates", "x", "--yes"],
+        ] {
+            let why = of(line).err().unwrap();
+            assert!(why.contains("which copy stays"), "{why}");
         }
     }
 
