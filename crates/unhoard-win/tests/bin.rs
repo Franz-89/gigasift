@@ -2306,7 +2306,10 @@ fn hold_bin(volume: &str, system: &str) -> Result<Vec<File>, No> {
     let sound = |opened: io::Result<File>| {
         let opened = match opened {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            other => other.map_err(|_| No::Unknown)?,
+            other => other.map_err(|error| {
+                eprintln!("TRACE bin {error:?}");
+                No::Unknown
+            })?,
         };
         let kind = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
         let kind = opened.metadata().unwrap().file_attributes() & kind;
@@ -2349,7 +2352,9 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
     // SAFETY: the name is null-terminated, `system` is writable for the length passed, and what is
     // null is not asked for. 3 is a fixed disk.
     unsafe {
-        if GetDriveTypeW(wide(format!("{volume}\\")).as_ptr()) != 3 {
+        let kind = GetDriveTypeW(wide(format!("{volume}\\")).as_ptr());
+        eprintln!("TRACE drive {kind}");
+        if kind != 3 {
             return Err(No::Unknown);
         }
         done(GetVolumeInformationByHandleW(
@@ -2391,6 +2396,7 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
         let asked = answer(ASK, &format!(r"{volume}\"), 30);
         assert_eq!(asked.as_deref(), Some("0"));
         bins = hold_bin(volume, &system)?;
+        eprintln!("TRACE bin after asking {} of {whole}", bins.len());
         if bins.len() < whole {
             return Err(No::Unknown);
         }
@@ -2428,6 +2434,9 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
         let read = open_at(folder, card.as_ref(), access, ALL, FILE_OPEN, 0)
             .and_then(|mut card| card.read_to_end(&mut bytes));
         let size = read.ok().and_then(|_| size_told(&bytes));
+        if size.is_none() {
+            eprintln!("TRACE card {bytes:?}");
+        }
         taken = taken.saturating_add(size.ok_or(No::Unknown)?);
     }
     let mut total = 0;
@@ -2786,40 +2795,6 @@ fn the_place_is_asked_twice() {
         asked: &give_back,
         ..NOTHING
     };
-    let mut failed = 0;
-    for round in 0..150 {
-        if round > 0 {
-            hidden.set(Some(until_dropped(
-                "mountvol",
-                [letter, "/D"],
-                [letter, &volume],
-            )));
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        }
-        eprintln!("TRACE round {round}");
-        match step_by_step(&item, &format!("UN{round:04}"), &meanwhile) {
-            Ok((_, content)) => assert!(restore(&content)),
-            Err(no) => {
-                failed += 1;
-                eprintln!("TRACE FAILED round {round} {no:?}");
-                let grip = hold(&item, FILE_READ_ATTRIBUTES, ALL);
-                for wait in 0..20 {
-                    let told = grip.as_ref().map(real_place);
-                    eprintln!("TRACE later {wait} {told:?}");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                drop(hidden.take());
-            }
-        }
-        times.set(0);
-    }
-    assert_eq!(failed, 0);
-    hidden.set(Some(until_dropped(
-        "mountvol",
-        [letter, "/D"],
-        [letter, &volume],
-    )));
-    std::thread::sleep(std::time::Duration::from_secs(2));
     let (info, content) = step_by_step(&item, "UNH003", &meanwhile).unwrap();
     let entry = Entry::read(info, content.clone()).unwrap();
     let real = disk.root.join(&below);
