@@ -470,7 +470,7 @@ fn names_from_the_disk_cannot_steer_the_terminal() {
     let text = text(&report(&tree, &settled));
 
     assert!(!text.contains('\u{1b}'), "{text:?}");
-    assert!(text.contains(r"T:\a?[2J"), "{text}");
+    assert!(text.contains(r"T:\a<U+001B>[2J"), "{text}");
 }
 
 #[test]
@@ -490,12 +490,15 @@ fn the_last_lines_follow_what_was_suggested() {
     for action in [Action::Delete, Action::Choose] {
         let shown = of(action);
         assert!(shown.contains("unhoard delete <path>"), "{shown}");
+        assert!(!shown.contains("unhoard zip"), "{shown}");
     }
-    for action in [Action::Zip, Action::EmptyRecycleBin] {
-        let shown = of(action);
-        assert!(!shown.contains("unhoard delete"), "{shown}");
-        assert!(shown.contains("Nothing was removed."), "{shown}");
-    }
+    let shown = of(Action::Zip);
+    assert!(shown.contains("unhoard zip <path>"), "{shown}");
+    assert!(!shown.contains("unhoard delete"), "{shown}");
+    let shown = of(Action::EmptyRecycleBin);
+    assert!(!shown.contains("unhoard delete"), "{shown}");
+    assert!(!shown.contains("unhoard zip"), "{shown}");
+    assert!(shown.contains("Nothing was removed."), "{shown}");
 }
 
 #[test]

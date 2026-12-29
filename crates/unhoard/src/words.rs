@@ -1054,13 +1054,15 @@ pub const SAFE_HEADING: &str = "Safe to delete";
 pub const REVIEW_HEADING: &str = "For you to judge";
 pub const INFORMATION_HEADING: &str = "For your information";
 pub const NOTHING_REMOVED: &str = "Nothing was removed.";
-pub const TO_DELETE: &[&str] = &[
+pub const HOW_TO_DELETE: &[&str] = &[
     "To delete what is proposed for deletion:",
     "  unhoard delete <path>",
 ];
-/// The line of the command that zips, once there is one: only the commands that exist are named.
-pub const TO_ZIP: &[&str] = &[];
-pub const TO_FIND_COPIES: &[&str] = &[
+pub const HOW_TO_ZIP: &[&str] = &[
+    "To zip what is proposed for zipping:",
+    "  unhoard zip <path>",
+];
+pub const HOW_TO_FIND_COPIES: &[&str] = &[
     "To look for copies of the same content:",
     "  unhoard duplicates <drive or folder>",
 ];

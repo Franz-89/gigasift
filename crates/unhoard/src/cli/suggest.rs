@@ -260,15 +260,18 @@ fn write_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
     }
     if suggestions.iter().any(|s| s.level != Level::Info) {
         writeln!(out)?;
-        let deletes = suggestions
-            .iter()
-            .any(|s| matches!(s.action, Action::Delete | Action::Choose));
         writeln!(out, "{}", words::NOTHING_REMOVED)?;
-        let to_delete = if deletes { words::TO_DELETE } else { &[] };
-        for line in to_delete
+        let proposed = |action| suggestions.iter().any(|s| s.action == action);
+        let deletes = proposed(Action::Delete) || proposed(Action::Choose);
+        let lines = [
+            (deletes, words::HOW_TO_DELETE),
+            (proposed(Action::Zip), words::HOW_TO_ZIP),
+            (true, words::HOW_TO_FIND_COPIES),
+        ];
+        for line in lines
             .iter()
-            .chain(words::TO_ZIP)
-            .chain(words::TO_FIND_COPIES)
+            .filter(|(shown, _)| *shown)
+            .flat_map(|(_, said)| *said)
         {
             writeln!(out, "{line}")?;
         }
