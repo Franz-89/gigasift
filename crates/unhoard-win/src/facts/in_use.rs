@@ -132,6 +132,8 @@ pub(super) fn used(entries: &Entries, deadline: Instant) -> Result<bool, Untold>
     let open = AtomicBool::new(false);
     let doubt = AtomicBool::new(false);
     let late = AtomicBool::new(false);
+    // Looked at again: it can have gone away since its folder was listed.
+    let asked = |file: &File| here(file).and_then(|_| others_use(file));
     let ask = || {
         while ![&open, &doubt, &late]
             .iter()
@@ -147,7 +149,7 @@ pub(super) fn used(entries: &Entries, deadline: Instant) -> Result<bool, Untold>
             }
             // The item itself comes first.
             let answer = match number.checked_sub(1) {
-                None => others_use(&entries.item),
+                None => asked(&entries.item),
                 Some(below) => {
                     let (folder, name) = &entries.below[below];
                     let file = open_at(
@@ -157,7 +159,7 @@ pub(super) fn used(entries: &Entries, deadline: Instant) -> Result<bool, Untold>
                         SHARE_ALL,
                         FILE_OPEN_NO_RECALL,
                     );
-                    file.and_then(|file| others_use(&file))
+                    file.and_then(|file| asked(&file))
                 }
             };
             match answer {

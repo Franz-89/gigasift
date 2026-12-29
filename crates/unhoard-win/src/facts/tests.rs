@@ -957,6 +957,33 @@ fn what_vanishes_is_beyond_the_limit_or_takes_too_long_gets_no_answer() {
     assert_eq!(in_use::used(&entries, later), Err(Untold::Doubt));
 }
 
+#[test]
+fn what_is_away_by_the_time_it_is_asked_about_gets_no_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("log");
+    fs::write(&file, b"x").unwrap();
+    let later = later();
+    let listed = |path: File| in_use::entries(path, 10, later).ok().unwrap();
+    let whole = listed(open_folder(folder.path()));
+    let single = listed(File::open(&file).unwrap());
+
+    set_attributes(&file, FILE_ATTRIBUTE_OFFLINE);
+    let answers = [in_use::used(&whole, later), in_use::used(&single, later)];
+    set_attributes(&file, FILE_ATTRIBUTE_NORMAL);
+
+    assert_eq!(answers, [Err(Untold::Doubt); 2]);
+}
+
+#[test]
+fn a_root_on_a_server_is_not_opened_to_be_asked_about() {
+    let folder = tempfile::tempdir().unwrap();
+    assert!(local_folder(folder.path()).is_some());
+    // A name that no server can have: nothing is to be asked for it.
+    for root in [r"\\unhoard.invalid\share", r"\\?\UNC\unhoard.invalid\share"] {
+        assert_eq!(local_folder(Path::new(root)), None, "{root}");
+    }
+}
+
 /// Not run with the others: it says how long the largest folder that gets an answer takes.
 #[test]
 #[ignore = "a measure"]

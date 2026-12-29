@@ -18,7 +18,7 @@ use unhoard_rules::{Answer, Facts, Place, PlaceKind, Question, Thresholds};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_READ_ATTRIBUTES,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
 
 use crate::act::ArchivePlatform;
@@ -200,10 +200,18 @@ impl Known {
         let mut options = OpenOptions::new();
         options
             .access_mode(in_use::FOLDER_ACCESS)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL);
-        // Followed wherever it leads, as the scanner does.
-        let mut file = options.open(&self.root).ok()?;
+            .share_mode(SHARE_ALL);
+        let mut file = options
+            .custom_flags(
+                FILE_FLAG_BACKUP_SEMANTICS
+                    | FILE_FLAG_OPEN_NO_RECALL
+                    | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+            .open(local_folder(&self.root)?)
+            .ok()?;
+        if !in_use::here(&file).ok()?.contains(Flags::DIRECTORY) {
+            return None;
+        }
         let volume = volume_facts(&file).ok()?;
         // No other file system is known to say who uses a file.
         if volume.remote || !volume.lasting_ids() {
@@ -335,6 +343,12 @@ fn real_root(root: &Path) -> io::Result<PathBuf> {
         Looked::Found { real, .. } => Ok(real),
         _ => Err(io::Error::other("the scanned folder cannot be found")),
     }
+}
+
+/// Where the scanned folder lies, if on this computer. Told without asking anything of a server:
+/// one that does not answer would hold the question up.
+fn local_folder(root: &Path) -> Option<PathBuf> {
+    real(root, true)
 }
 
 /// Where a folder of this PC really lies. With `local_only` no server is asked.
