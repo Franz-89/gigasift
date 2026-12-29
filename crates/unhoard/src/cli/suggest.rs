@@ -5,10 +5,11 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_rules::{Action, Answer, Level, Outcome, Question, Suggestion, Thresholds, suggest};
 use unhoard_win::act::places::protected_places;
@@ -18,7 +19,7 @@ use unhoard_win::store::Store;
 use unhoard_win::volume::is_elevated;
 
 use super::args::SuggestArgs;
-use super::scan::{full_path, open_watched, target_of};
+use super::scan::{full_path, open_watched, save_watched, target_of};
 use super::{Exit, Failure};
 use crate::show::{envelope, printable, size};
 use crate::terminal::{progress, say, watch_saying};
@@ -26,7 +27,8 @@ use crate::words;
 
 /// How long all the questions about use may take together, from the first one.
 const IN_USE_TIME: Duration = Duration::from_secs(30);
-/// And after how long no further zip is estimated. One that has begun is finished.
+/// And how long the estimates of the zips may take together: past it, the one that is running
+/// is given up and no further one begins.
 const ZIP_TIME: Duration = Duration::from_secs(60);
 
 /// What the rules say once nothing more is to be asked.
@@ -94,7 +96,7 @@ fn settle(
     tree: &Tree,
     suggest: impl Fn(&[Answer]) -> Outcome,
     mut in_use: impl FnMut(&[NodeId], Instant) -> Vec<Answer>,
-    mut answer: impl FnMut(&Question) -> Option<Answer>,
+    mut answer: impl FnMut(&Question, Option<Instant>) -> Option<Answer>,
     now: impl Fn() -> Instant,
     stopped: impl Fn() -> bool,
 ) -> Option<Settled> {
@@ -138,13 +140,17 @@ fn settle(
                 Question::InUse(node) => used.push(node),
                 Question::ZipSaving { .. } => {
                     let until = *zips_until.get_or_insert_with(|| now() + ZIP_TIME);
-                    if now() < until {
-                        answers.extend(answer(question));
-                    } else {
+                    let found = (now() < until)
+                        .then(|| answer(question, Some(until)))
+                        .flatten();
+                    // Not begun, or cut short.
+                    if found.is_none() && now() >= until {
                         not_estimated += 1;
                     }
+                    answers.extend(found);
                 }
-                Question::Versioned(_) => answers.extend(answer(question)),
+                // Git has no time of its own.
+                Question::Versioned(_) => answers.extend(answer(question, None)),
             }
         }
         if !used.is_empty() {
@@ -339,26 +345,33 @@ pub fn run(args: &SuggestArgs, out: &mut impl Write) -> Result<Exit, Failure> {
     };
     let store = Store::for_user();
     let mut opened = open_watched(&args.target, &target, store.as_ref(), false)?;
-    if let Some(store) = &store {
-        opened.save(store);
-    }
-    if let Some(error) = &opened.save_error {
-        warn(&words::scan_not_saved(&error.to_string()));
+    if let Some(why) = save_watched(&mut opened, store.as_ref()) {
+        warn(&words::scan_not_saved(&why));
     }
 
     // Held to the end, so that Ctrl+C stops the command in its own words.
     let watched = progress();
     let outcome = &opened.outcome;
     let tree = &outcome.tree;
-    let protected = match protected_places(tree, &root) {
-        Ok(protected) => protected,
-        Err(error) => return Ok(failed(&words::places_error(&error))),
+    let doing = Mutex::new(Doing::Looking(Instant::now()));
+    // One line on the screen from here to the end of the asking.
+    let asked = watch_saying(
+        || Some(lock(&doing).line(Instant::now())),
+        || {
+            let protected =
+                protected_places(tree, &root).map_err(|error| words::places_error(&error))?;
+            let known = Known::of(tree, &root, &protected, &outcome.unreadable_folders)
+                .map_err(|error| error.to_string())?
+                .stopping_with(watched.clone());
+            let settled = ask(tree, &known, &doing, || watched.is_cancelled());
+            Ok::<_, String>((settled, protected.cloud_drive, known.whole_volume()))
+        },
+    );
+    let (settled, cloud_drive, whole_volume) = match asked {
+        Ok(asked) => asked,
+        Err(why) => return Ok(failed(&why)),
     };
-    let known = match Known::of(tree, &root, &protected, &outcome.unreadable_folders) {
-        Ok(known) => known.stopping_with(watched.clone()),
-        Err(error) => return Ok(failed(&error.to_string())),
-    };
-    let Some(settled) = ask(tree, &known, || watched.is_cancelled()) else {
+    let Some(settled) = settled else {
         say(&format!("unhoard: {}", words::SUGGESTING_STOPPED));
         return Ok(Exit::NotConfirmed);
     };
@@ -368,8 +381,8 @@ pub fn run(args: &SuggestArgs, out: &mut impl Write) -> Result<Exit, Failure> {
         settled: &settled,
         unreadable: outcome.unreadable,
         elevated: is_elevated(),
-        cloud_drive: protected.cloud_drive,
-        whole_volume: known.whole_volume(),
+        cloud_drive,
+        whole_volume,
         top: args.top,
     };
     if args.json {
@@ -381,44 +394,82 @@ pub fn run(args: &SuggestArgs, out: &mut impl Write) -> Result<Exit, Failure> {
     Ok(Exit::Done)
 }
 
-/// [`settle`] with the rules and this PC, saying what is being looked at.
-fn ask(tree: &Tree, known: &Known, stopped: impl Fn() -> bool) -> Option<Settled> {
-    let status = Mutex::new(None);
-    let line = || {
-        status
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    };
-    let show = |text: String| *status.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+/// What the asking is busy with, for the line on the screen.
+enum Doing {
+    /// The rules, or what they are to be told of this PC, since the moment they began.
+    Looking(Instant),
+    Saying(String),
+    Estimating {
+        number: usize,
+        of: usize,
+        counted: Arc<Progress>,
+    },
+}
+
+impl Doing {
+    fn line(&self, now: Instant) -> String {
+        match self {
+            Self::Looking(since) => words::looking(now.duration_since(*since).as_secs()),
+            Self::Saying(said) => said.clone(),
+            Self::Estimating {
+                number,
+                of,
+                counted,
+            } => words::estimating_zip(
+                *number,
+                *of,
+                counted.items(),
+                counted.bytes_done(),
+                counted.bytes_total(),
+                size,
+            ),
+        }
+    }
+}
+
+fn lock(doing: &Mutex<Doing>) -> std::sync::MutexGuard<'_, Doing> {
+    doing.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`settle`] with the rules and this PC, telling in `doing` what is being looked at.
+fn ask(
+    tree: &Tree,
+    known: &Known,
+    doing: &Mutex<Doing>,
+    stopped: impl Fn() -> bool,
+) -> Option<Settled> {
+    let show = |now: Doing| *lock(doing) = now;
     let zips = RefCell::new(ZipCount::default());
-    watch_saying(line, || {
-        settle(
-            tree,
-            |answers| {
-                let outcome = known.with_facts(answers, |facts| suggest(tree, facts));
-                zips.borrow_mut().seen(&outcome.questions);
-                outcome
-            },
-            |nodes, until| {
-                show(words::checking_use(nodes.len()));
-                known.answers_in_use(tree, nodes, until)
-            },
-            |question| {
-                show(match question {
-                    Question::ZipSaving { .. } => {
-                        let (number, of) = zips.borrow_mut().begin();
-                        words::estimating(number, of)
-                    }
-                    _ => words::ASKING_GIT.to_string(),
-                });
-                // No question of these has a time of its own.
-                known.answer(tree, question, Instant::now())
-            },
-            Instant::now,
-            stopped,
-        )
-    })
+    settle(
+        tree,
+        |answers| {
+            show(Doing::Looking(Instant::now()));
+            let outcome = known.with_facts(answers, |facts| suggest(tree, facts));
+            zips.borrow_mut().seen(&outcome.questions);
+            outcome
+        },
+        |nodes, until| {
+            show(Doing::Saying(words::checking_use(nodes.len())));
+            known.answers_in_use(tree, nodes, until)
+        },
+        |question, until| {
+            let until = until.unwrap_or_else(Instant::now);
+            if !matches!(question, Question::ZipSaving { .. }) {
+                show(Doing::Saying(words::ASKING_GIT.to_string()));
+                return known.answer(tree, question, until);
+            }
+            let (number, of) = zips.borrow_mut().begin();
+            let counted = Arc::new(Progress::default());
+            show(Doing::Estimating {
+                number,
+                of,
+                counted: Arc::clone(&counted),
+            });
+            known.answer_counted(tree, question, until, &counted)
+        },
+        Instant::now,
+        stopped,
+    )
 }
 
 fn warn(text: &str) {

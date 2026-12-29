@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Options, Report, Source, find};
+use unhoard_rules::project_internals;
 use unhoard_win::act::places::protected_places;
 use unhoard_win::act::{DupeSource, WinPlatform, excluded_from_chosen_folder};
 use unhoard_win::facts::folders_of_passage;
@@ -19,11 +20,21 @@ use unhoard_win::volume::{DriveKind, Volume, volume_of};
 
 use super::args::DuplicatesArgs;
 use super::remove::{self, has_all_names};
-use super::scan::{full_path, open_watched, target_of};
+use super::scan::{full_path, open_watched, save_watched, target_of};
 use super::{Exit, Failure};
 use crate::show::{envelope, printable, size};
 use crate::terminal::{Talk, progress, say, terminal, watch_saying};
 use crate::words;
+
+/// What is told of a search that is running.
+fn search_line(progress: &Progress) -> String {
+    let most = progress.bytes_total();
+    if most == 0 {
+        // Sizes are being grouped and folders compared, which nothing counts.
+        return words::PREPARING_SEARCH.to_owned();
+    }
+    words::comparing(progress.items(), progress.bytes_done(), most, size)
+}
 
 /// Files read at once from a disk that can serve them together.
 const SOLID_STATE_READERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
@@ -40,13 +51,11 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
     };
     let store = Store::for_user();
     let mut opened = open_watched(&args.target, &target, store.as_ref(), false)?;
-    if let Some(store) = &store {
-        opened.save(store);
-    }
+    let unsaved = save_watched(&mut opened, store.as_ref());
     // Once is enough, also if it failed.
     opened.save_due = false;
-    if let Some(error) = &opened.save_error {
-        warn(&words::scan_not_saved(&error.to_string()));
+    if let Some(why) = &unsaved {
+        warn(&words::scan_not_saved(why));
     }
 
     let outcome = &opened.outcome;
@@ -68,8 +77,16 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
         Err(error) => return Ok(failed(&error.to_string())),
     };
     let transient = folders_of_passage(tree, &root);
+    // Copies that tools make inside projects are theirs, not the user's. The chosen folder is
+    // searched whatever it is.
+    let mut internals = project_internals(tree);
+    internals.retain(|&node| node != tree.root());
+    if !internals.is_empty() {
+        warn(words::PROJECT_INTERNALS_LEFT_OUT);
+    }
+    let excluded = [chosen.excluded.as_slice(), &internals].concat();
     let options = Options {
-        excluded: &chosen.excluded,
+        excluded: &excluded,
         unreadable: &outcome.unreadable_folders,
         transient: &transient,
         min_size: args.min_size.unwrap_or(Options::default().min_size),
@@ -81,11 +98,7 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
     let searched = {
         // Kept until the fingerprints are saved, so that Ctrl+C does not end the program.
         let progress = progress();
-        let line = || {
-            let most = progress.bytes_total();
-            (most > 0)
-                .then(|| words::comparing(progress.items(), progress.bytes_done(), most, size))
-        };
+        let line = || Some(search_line(&progress));
         watch_saying(line, || {
             let source = DupeSource::new(&platform, tree);
             search(
@@ -669,5 +682,13 @@ mod tests {
         assert_eq!(of(DriveKind::Fixed, None), 1);
         assert_eq!(of(DriveKind::Network, Some(false)), 1);
         assert_eq!(readers(None).get(), 1);
+    }
+
+    #[test]
+    fn a_search_that_counts_nothing_yet_says_that_it_prepares() {
+        let progress = Progress::default();
+        assert_eq!(search_line(&progress), "Preparing the search");
+        progress.set_bytes_total(2048);
+        assert_ne!(search_line(&progress), "Preparing the search");
     }
 }

@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use unhoard_core::scan::{FullScanReason, Method, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
+use unhoard_win::locate::{Refusal, loses_a_name};
 use unhoard_win::scanner::{NtfsScanner, Target, method_for};
 use unhoard_win::store::{Opened, Store, open_unsaved};
 use unhoard_win::volume::{Volume, is_elevated, plain_root, used_space, volume_of};
@@ -17,7 +18,7 @@ use unhoard_win::walk::{absolute, peak_memory};
 use super::Failure;
 use super::args::ScanArgs;
 use crate::show::{envelope, joined, printable, size};
-use crate::terminal::{progress, say, watch};
+use crate::terminal::{progress, say, watch, watch_saying};
 use crate::words;
 
 /// Times the reads of a full scan of a volume.
@@ -98,7 +99,12 @@ pub fn run(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
 pub(super) fn target_of(path: &Path) -> Result<(Target, Option<Volume>), Failure> {
     // Without the facts about the volume the folder can still be scanned.
     let volume = volume_of(path).ok();
-    let root = absolute(path).map_err(|error| Failure::Scan(path.to_path_buf(), error.into()))?;
+    let fail = |error: io::Error| Failure::Scan(path.to_path_buf(), error.into());
+    // Before anything is looked up: what is scanned must be what was typed.
+    if loses_a_name(path) {
+        return Err(fail(Refusal::DotOrSpace.into()));
+    }
+    let root = absolute(path).map_err(fail)?;
     if root.is_file() {
         return Err(Failure::File(path.to_path_buf()));
     }
@@ -172,13 +178,18 @@ fn save(report: &mut Report<'_>, store: Option<&Store>) -> Option<String> {
     if report.args.no_save {
         return None;
     }
+    save_watched(&mut report.opened, store)
+}
+
+/// Saves the scan in `store`, saying so meanwhile; why it could not be saved, if it was due.
+pub(super) fn save_watched(opened: &mut Opened, store: Option<&Store>) -> Option<String> {
     match store {
         Some(store) => {
-            report.opened.save(store);
-            report.opened.save_error.as_ref().map(ToString::to_string)
+            let saving = || Some(words::SAVING_SCAN.to_string());
+            watch_saying(saving, || opened.save(store));
+            opened.save_error.as_ref().map(ToString::to_string)
         }
-        None => report
-            .opened
+        None => opened
             .save_due
             .then(|| words::NO_LOCAL_APP_DATA.to_string()),
     }
@@ -713,6 +724,18 @@ mod tests {
             );
             assert_eq!(warnings.lines().count(), 1, "{warnings}");
         }
+    }
+
+    /// As `suggest` and `duplicates` save: what was not saved is said, only if it was due.
+    #[test]
+    fn a_scan_with_nowhere_to_be_saved_is_told_of_if_it_was_to_be_saved() {
+        let mut due = opened(None);
+        assert_eq!(
+            save_watched(&mut due, None).as_deref(),
+            Some(words::NO_LOCAL_APP_DATA)
+        );
+        due.save_due = false;
+        assert_eq!(save_watched(&mut due, None), None);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! How sizes, dates, paths and results are written.
 
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 
 use serde_json::{Value, json};
+use unhoard_win::locate::loses_a_name;
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx,
@@ -16,8 +17,17 @@ const FORMAT: u32 = 1;
 /// no two names look the same by them. No name on Windows has a `<` of its own.
 pub fn printable(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() || is_unseen(c) {
+    let mut chars = text.chars().peekable();
+    // The last one that is not a mere variant of the one before it.
+    let mut base = None;
+    while let Some(c) = chars.next() {
+        let joins = c == '\u{200d}'
+            && base.is_some_and(is_pictured)
+            && chars.peek().copied().is_some_and(is_pictured);
+        if !matches!(c, '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}') {
+            base = Some(c);
+        }
+        if (c.is_control() || is_unseen(c)) && !joins {
             shown.push_str(&numbered(u32::from(c)));
         } else {
             shown.push(c);
@@ -32,8 +42,9 @@ fn numbered(c: u32) -> String {
 
 /// Whether `c` leaves no trace on the screen of its own, or looks like a plain space.
 fn is_unseen(c: char) -> bool {
-    // The wide space of Chinese and Japanese text is seen as what it is.
-    let space = c.is_whitespace() && !matches!(c, ' ' | '\u{3000}');
+    // The wide space of Chinese and Japanese text is seen as what it is, and a path copied
+    // without its no-break spaces would name nothing.
+    let space = c.is_whitespace() && !matches!(c, ' ' | '\u{3000}' | '\u{a0}' | '\u{202f}');
     space
         || matches!(
             c,
@@ -47,12 +58,17 @@ fn is_unseen(c: char) -> bool {
                 | '\u{202a}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
                 | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{fe00}'..='\u{fe0e}'
                 | '\u{feff}'
                 | '\u{ffa0}'
                 | '\u{fff0}'..='\u{fffb}'
                 | '\u{e0000}'..='\u{e0fff}'
         )
+}
+
+/// Whether an emoji joiner can hold `c` to another: the blocks of the pictures.
+fn is_pictured(c: char) -> bool {
+    matches!(c, '\u{2194}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}')
 }
 
 /// What Windows gives as a name, in WTF-8. Half of a surrogate pair, which a name can have but
@@ -88,6 +104,36 @@ pub fn spelled(path: &Path) -> String {
     text(path.as_os_str().as_encoded_bytes())
 }
 
+/// A path of the disk, as [`spelled`] and ready to be typed back: see [`as_it_is`].
+pub fn disk(path: &Path) -> String {
+    as_it_is(spelled(path))
+}
+
+/// `path` with `\\?\` in front if Windows would read it as another one without: a name that
+/// ends in a dot or a space, or that of a device. What is typed back is then what is meant.
+fn as_it_is(path: String) -> String {
+    let written = Path::new(&path);
+    let Some(Component::Prefix(prefix)) = written.components().next() else {
+        return path;
+    };
+    let share = match prefix.kind() {
+        Prefix::Disk(_) => false,
+        Prefix::UNC(..) => true,
+        _ => return path,
+    };
+    let device = || {
+        std::path::absolute(written)
+            .is_ok_and(|read| read.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
+    };
+    if !written.is_absolute() || !(loses_a_name(written) || device()) {
+        return path;
+    }
+    match share {
+        true => format!(r"\\?\UNC\{}", &path[2..]),
+        false => format!(r"\\?\{path}"),
+    }
+}
+
 /// A path for the terminal.
 pub fn path(path: &Path) -> String {
     printable(&spelled(path))
@@ -102,7 +148,7 @@ pub fn joined<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> String {
         }
         path.extend_from_slice(name);
     }
-    text(&path)
+    as_it_is(text(&path))
 }
 
 pub fn size(bytes: u64) -> String {
@@ -256,7 +302,6 @@ mod tests {
     #[test]
     fn two_names_do_not_look_the_same_by_what_cannot_be_seen() {
         let unseen = [
-            '\u{a0}',
             '\u{ad}',
             '\u{61c}',
             '\u{200b}',
@@ -264,10 +309,9 @@ mod tests {
             '\u{200e}',
             '\u{202a}',
             '\u{202b}',
-            '\u{202f}',
             '\u{2060}',
             '\u{2066}',
-            '\u{fe0f}',
+            '\u{fe00}',
             '\u{feff}',
             '\u{e0061}',
         ];
@@ -305,5 +349,56 @@ mod tests {
             value,
             json!({ "format": 1, "command": "volumes", "volumes": [] })
         );
+    }
+
+    #[test]
+    fn a_path_that_windows_would_read_as_another_is_written_without_a_length_limit() {
+        for (names, shown) in [
+            (&[r"D:\", "old.", "a.bin"][..], r"\\?\D:\old.\a.bin"),
+            (&[r"D:\", "old ", "a.bin"], r"\\?\D:\old \a.bin"),
+            (&[r"D:\", "a.bin."], r"\\?\D:\a.bin."),
+            (&[r"D:\", "old", "CON"], r"\\?\D:\old\CON"),
+            (&[r"D:\", "nul"], r"\\?\D:\nul"),
+            (
+                &[r"\\server\share", "old.", "a"],
+                r"\\?\UNC\server\share\old.\a",
+            ),
+            // Read as it is written.
+            (&[r"D:\", ".git", "a..b", " c"], r"D:\.git\a..b\ c"),
+            (&[r"\\server.\share", "a"], r"\\server.\share\a"),
+            (&[r"\\?\D:\old.", "a"], r"\\?\D:\old.\a"),
+        ] {
+            assert_eq!(joined(names.iter().map(|name| name.as_bytes())), shown);
+        }
+        assert_eq!(disk(Path::new(r"D:\old.\a")), r"\\?\D:\old.\a");
+        assert_eq!(disk(Path::new(r"D:\old\a")), r"D:\old\a");
+        // What was typed is told as it was typed.
+        assert_eq!(spelled(Path::new(r"D:\old.\a")), r"D:\old.\a");
+    }
+
+    #[test]
+    fn what_a_copied_path_needs_is_printed_as_it_is() {
+        let kept = [
+            "10\u{a0}GB",
+            "10\u{202f}GB",
+            "\u{2764}\u{fe0f}",
+            // A family and a rainbow flag: emoji held together.
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f466}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{2695}\u{fe0f}",
+        ];
+        for name in kept {
+            assert_eq!(printable(name), name);
+        }
+        // The joiner that no emoji needs hides between letters.
+        for (name, shown) in [
+            ("a\u{200d}b", "a<U+200D>b"),
+            ("\u{1f468}\u{200d}b", "\u{1f468}<U+200D>b"),
+            ("a\u{200d}\u{1f468}", "a<U+200D>\u{1f468}"),
+            ("\u{200d}", "<U+200D>"),
+            ("a\u{202e}b\u{fe0e}", "a<U+202E>b<U+FE0E>"),
+        ] {
+            assert_eq!(printable(name), shown);
+        }
     }
 }

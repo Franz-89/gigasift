@@ -53,6 +53,8 @@ pub enum Refusal {
     Nul,
     Wildcard,
     Device,
+    /// A name ends in a dot or a space in a path not written in full.
+    DotOrSpace,
     /// The root of a drive, share or volume.
     Root,
     /// A folder in which a volume is mounted.
@@ -75,9 +77,12 @@ pub enum Refusal {
 impl Refusal {
     fn kind(self) -> io::ErrorKind {
         match self {
-            Self::Nul | Self::Wildcard | Self::Device | Self::Root | Self::MountedVolume => {
-                io::ErrorKind::InvalidInput
-            }
+            Self::Nul
+            | Self::Wildcard
+            | Self::Device
+            | Self::DotOrSpace
+            | Self::Root
+            | Self::MountedVolume => io::ErrorKind::InvalidInput,
             Self::NotAFolder => io::ErrorKind::NotADirectory,
             Self::Nothing => io::ErrorKind::NotFound,
             Self::Unreadable => io::ErrorKind::PermissionDenied,
@@ -99,6 +104,9 @@ impl fmt::Display for Refusal {
                 "Unhoard does not expand * or ?: give each file or folder by its full name"
             }
             Self::Device => "this is the name of a device, not of a file or folder",
+            Self::DotOrSpace => {
+                r"a name ends in a dot or a space, which Windows would leave out: write \\?\ before the whole path to mean the name as it is"
+            }
             Self::Root => "the root of a drive or of a volume cannot be chosen",
             Self::MountedVolume => {
                 "this is the root of a volume mounted in a folder, which cannot be chosen"
@@ -256,6 +264,9 @@ fn spot(typed: &Path) -> io::Result<Spot> {
     if has_wildcard(typed) {
         return Err(Refusal::Wildcard.into());
     }
+    if loses_a_name(typed) {
+        return Err(Refusal::DotOrSpace.into());
+    }
     let full = collapsed(&absolute(typed)?);
     if let Some(Component::Prefix(prefix)) = full.components().next()
         && matches!(prefix.kind(), Prefix::DeviceNS(_))
@@ -272,6 +283,22 @@ fn spot(typed: &Path) -> io::Result<Spot> {
         }
     }
     Ok(spot)
+}
+
+/// Whether Windows would take a name of the typed path for another one, without its last dots
+/// and spaces: not so one written as `\\?\`, which is taken as it is.
+pub fn loses_a_name(typed: &Path) -> bool {
+    let mut components = typed.components();
+    let in_full = matches!(
+        typed.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+            || matches!(prefix.kind(), Prefix::DeviceNS(_))
+    );
+    !in_full
+        && components.any(|component| {
+            matches!(component, Component::Normal(name)
+                if matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')))
+        })
 }
 
 /// What the separators, `.` and `..` at the end of a path are written after: `None` if there are
@@ -586,6 +613,38 @@ mod tests {
         assert!(!same_entry(None, &open(&one), || Ok(open(&other))).unwrap());
         let gone = || Err(io::ErrorKind::PermissionDenied.into());
         assert!(same_entry(None, &open(&one), gone).is_err());
+    }
+
+    #[test]
+    fn a_name_that_ends_in_a_dot_or_a_space_is_taken_only_without_a_length_limit() {
+        let folder = tempfile::tempdir().unwrap();
+        let base = folder.path().display().to_string();
+        let written = format!(r"\\?\{base}\old.");
+        std::fs::create_dir(&written).unwrap();
+        // The folder that Windows would read the other one as.
+        std::fs::create_dir(folder.path().join("old")).unwrap();
+        let refused = |typed: &str| spot(Path::new(typed)).err().and_then(|why| reason(&why));
+
+        for typed in [
+            format!(r"{base}\old."),
+            format!(r"{base}\old "),
+            format!(r"{base}\old.\a"),
+            format!(r"{base}/old./a"),
+            format!(r"{base}\...\old"),
+            r"old.\a".to_owned(),
+            r"\\server\share\a.\b".to_owned(),
+        ] {
+            assert_eq!(refused(&typed), Some(Refusal::DotOrSpace), "{typed}");
+        }
+        for typed in [
+            written,
+            format!(r"{base}\old\."),
+            format!(r"{base}\old\..\old"),
+        ] {
+            assert_eq!(refused(&typed), None, "{typed}");
+        }
+        // What cmd leaves of "D:\folder\" in quotes.
+        assert_eq!(refused(&format!("{base}\\old\"")), Some(Refusal::Nothing));
     }
 
     #[test]

@@ -287,8 +287,8 @@ pub(crate) fn query(root: String) -> io::Result<Volume> {
     };
 
     Ok(Volume {
-        label: text(&label),
-        file_system: text(&file_system),
+        label: told(until_null(&label)),
+        file_system: told(until_null(&file_system)),
         volume_id: long_serial(&root).unwrap_or(u64::from(serial)),
         total,
         free,
@@ -509,7 +509,7 @@ impl Drop for VolumeSearch {
 fn mount_points(name: &[u16]) -> Vec<String> {
     let paths = mount_paths(name).into_iter();
     paths
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| told(&path.encode_wide().collect::<Vec<_>>()))
         .collect()
 }
 
@@ -707,8 +707,22 @@ fn from_wide(path: &[u16]) -> OsString {
 
 /// The text before the first null.
 fn text(buffer: &[u16]) -> String {
+    String::from_utf16_lossy(until_null(buffer))
+}
+
+fn until_null(buffer: &[u16]) -> &[u16] {
     let end = buffer.iter().position(|&unit| unit == 0);
-    String::from_utf16_lossy(&buffer[..end.unwrap_or(buffer.len())])
+    &buffer[..end.unwrap_or(buffer.len())]
+}
+
+/// A name to be shown, with half of a surrogate pair written by its number, as `<U+D800>`.
+fn told(units: &[u16]) -> String {
+    char::decode_utf16(units.iter().copied())
+        .map(|unit| match unit {
+            Ok(c) => c.to_string(),
+            Err(half) => format!("<U+{:04X}>", half.unpaired_surrogate()),
+        })
+        .collect()
 }
 
 /// A list of null-terminated texts, ended by an empty one.
@@ -971,5 +985,7 @@ mod tests {
 
         assert_eq!(texts(&buffer), [r"C:\", "D:\\mnt\\"]);
         assert_eq!(text(&buffer), r"C:\");
+        let half = [u16::from(b'a'), 0xd800, 0xd83d, 0xde00, 0xdc00];
+        assert_eq!(told(&half), "a<U+D800>\u{1f600}<U+DC00>");
     }
 }

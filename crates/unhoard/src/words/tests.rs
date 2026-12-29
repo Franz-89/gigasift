@@ -797,9 +797,9 @@ fn what_a_suggestion_says_of_itself() {
 
     let mut cache = suggestion(RuleId::BrowserCache, Level::Safe);
     assert!(why(&cache, &Thresholds::default(), size).contains("Tool"));
-    assert!(!what_happens(&cache).contains("cloud"));
+    assert!(!what_happens(&cache).contains("other devices"));
     cache.synced = true;
-    assert!(what_happens(&cache).contains("cloud"));
+    assert!(what_happens(&cache).contains("deletes it on your other devices too"));
 
     let mut bin = suggestion(RuleId::RecycleBin, Level::Review);
     bin.action = Proposed::EmptyRecycleBin;

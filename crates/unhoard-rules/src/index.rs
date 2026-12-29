@@ -51,6 +51,10 @@ pub(crate) const HOLDS_PLACE: u32 = 1 << 17;
 /// temporary, recycle bin or other profile place. No place inside opens it.
 pub(crate) const CLOSED: u32 = 1 << 18;
 /// Where no file is the user's to sort out.
+/// Whoever acts would refuse to remove the node. Said of the node alone.
+pub(crate) const KEPT: u32 = 1 << 19;
+/// The name a zip of the folder would take is taken: none would be made.
+pub(crate) const ZIPPED: u32 = 1 << 20;
 pub(crate) const NOT_OWN: u32 = HIDDEN | SYSTEM | PRIVATE | PROGRAM | CLOSED;
 
 #[derive(Clone, Copy, Default)]
@@ -91,6 +95,9 @@ pub(crate) fn marks(tree: &Tree, facts: &Facts<'_>) -> Vec<Mark> {
     for &id in facts.ignored {
         set(tree, &mut marks, id, IGNORED | BARRIER);
     }
+    for &id in facts.kept {
+        set(tree, &mut marks, id, KEPT);
+    }
     for &id in facts.unreadable {
         set(tree, &mut marks, id, UNKNOWN_AGE | UNREAD);
     }
@@ -102,7 +109,27 @@ pub(crate) fn marks(tree: &Tree, facts: &Facts<'_>) -> Vec<Mark> {
     let built: HashSet<NodeId> = project_internals(tree).into_iter().collect();
     let order = walk_down(tree, &built, &mut marks);
     walk_up(tree, &order, &mut marks);
+    mark_zipped(tree, &order, &mut marks);
     marks
+}
+
+/// Names are compared in any spelling, as Windows does. Linear: each folder is listed twice.
+fn mark_zipped(tree: &Tree, folders: &[NodeId], marks: &mut [Mark]) {
+    let lower = |node| String::from_utf8_lossy(tree.name(node)).to_lowercase();
+    for &folder in folders {
+        let zips: HashSet<String> = tree
+            .children(folder)
+            .filter_map(|child| lower(child).strip_suffix(".zip").map(str::to_owned))
+            .collect();
+        if zips.is_empty() {
+            continue;
+        }
+        for child in tree.children(folder) {
+            if tree.flags(child).contains(Flags::DIRECTORY) && zips.contains(&lower(child)) {
+                marks[child.0 as usize].bits |= ZIPPED;
+            }
+        }
+    }
 }
 
 /// The caller's ids may name no node of this tree.

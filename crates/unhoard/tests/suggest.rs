@@ -1,11 +1,15 @@
 #![cfg(windows)]
 
 use std::fs::{File, FileTimes};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
+
+/// `FILE_FLAG_BACKUP_SEMANTICS`.
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 fn unhoard(local: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_unhoard"))
@@ -15,21 +19,35 @@ fn unhoard(local: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// A file written and last changed `days` ago.
-fn aged(path: &Path, days: u64) {
-    std::fs::write(path, vec![7; 64 * 1024]).unwrap();
+/// Dates a file or a folder as last changed `days` ago.
+fn age(path: &Path, days: u64) {
     let then = SystemTime::now() - Duration::from_secs(days * 86_400);
-    let file = File::options().write(true).open(path).unwrap();
+    let mut options = File::options();
+    // Without which no folder is opened.
+    options.write(true).custom_flags(BACKUP_SEMANTICS);
+    let file = options.open(path).unwrap();
     file.set_times(FileTimes::new().set_modified(then)).unwrap();
 }
 
 #[test]
-fn an_old_file_of_a_temporary_folder_is_suggested_and_left_where_it_is() {
+fn the_packages_of_an_old_project_are_suggested_and_left_where_they_are() {
     let local = tempfile::tempdir().unwrap();
-    // Inside the temporary folder of the user, which is a place the rules know.
+    // A temporary folder of its own: what lies this deep is judged as it would be anywhere.
     let folder = tempfile::tempdir().unwrap();
-    let old = folder.path().join("left-behind.bin");
-    aged(&old, 30);
+    let project = folder.path().join("site");
+    let packages = project.join("node_modules");
+    std::fs::create_dir_all(packages.join("left-pad")).unwrap();
+    for file in [
+        "package.json",
+        "package-lock.json",
+        r"node_modules\left-pad\index.js",
+    ] {
+        std::fs::write(project.join(file), vec![7; 64 * 1024]).unwrap();
+        age(&project.join(file), 60);
+    }
+    for folder in [&packages.join("left-pad"), &packages, &project] {
+        age(folder, 60);
+    }
     let target = folder.path().to_str().unwrap();
 
     let output = unhoard(local.path(), &["suggest", target, "--json"]);
@@ -40,19 +58,19 @@ fn an_old_file_of_a_temporary_folder_is_suggested_and_left_where_it_is() {
     assert_eq!(report["command"], "suggest");
     let suggestions = report["suggestions"].as_array().unwrap();
     assert_eq!(suggestions.len(), 1, "{report:#}");
-    assert_eq!(suggestions[0]["rule"], "temp_files");
+    assert_eq!(suggestions[0]["rule"], "regenerable");
     assert_eq!(suggestions[0]["level"], "safe");
     assert_eq!(suggestions[0]["use_unchecked"], false);
     let paths = suggestions[0]["paths"].as_array().unwrap();
     assert_eq!(paths.len(), 1);
-    assert!(paths[0].as_str().unwrap().ends_with("left-behind.bin"));
-    assert!(old.is_file());
+    assert!(paths[0].as_str().unwrap().ends_with(r"\site\node_modules"));
+    assert!(packages.is_dir());
 
     let text = unhoard(local.path(), &["suggest", target]);
     assert_eq!(text.status.code(), Some(0));
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("Safe to delete: "), "{text}");
-    assert!(text.contains("left-behind.bin"), "{text}");
+    assert!(text.contains("node_modules"), "{text}");
     assert!(text.contains("unhoard delete <path>"), "{text}");
 }
 

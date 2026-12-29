@@ -30,6 +30,8 @@ The order of the fields means nothing.
   content.
 - Paths are as they are on disk, not escaped beyond what JSON needs. Half of a surrogate pair,
   which a Windows name can have, is written as `<U+D800>` and the like.
+- A path that Windows would read as another one, as with a name that ends in a dot or a space or is
+  that of a device, has `\\?\` in front (`\\?\UNC\` on a share). It is taken back as it is.
 
 ## volumes
 
@@ -94,7 +96,7 @@ A drive that cannot be read is left out and named on standard error.
 |---|---|---|
 | `suggestions` | list | See below. |
 | `sums` | object | `safe` and `review`: the bytes of the suggestions of that level. |
-| `not_estimated` | number | Folders for which there was no time to estimate a zip. |
+| `not_estimated` | number | Folders for which there was no time to estimate a zip, or to finish estimating it. |
 | `unreadable` | number | What the scan could not read. |
 | `cloud_drive` | boolean | The drive is a cloud drive: nothing is suggested there. |
 | `whole_volume` | boolean | A whole volume was looked at. False for a folder: what lies outside it is not judged. |
@@ -111,7 +113,7 @@ Each suggestion:
 | `why`, `what_happens` | string | Sentences. |
 | `paths` | list of strings | All of them, the largest first. `--top` does not cut them. |
 | `after` | list of strings | For a zip: remove these first. |
-| `synced` | boolean | It is synced, so removing it removes it from the cloud too. |
+| `synced` | boolean | It is synced, so removing it removes it from the cloud too. Its level is never `safe`. |
 | `days_still` | number or null | Days since the last change, where the rule looks at that. |
 | `use_unchecked` | boolean | It could not be checked whether a program is using it. |
 
@@ -265,7 +267,8 @@ deletion is tried: the item is `in_bin` with `action` `delete_from_bin` and `rea
 
 - It may not be removed: `not_in_scan`, `scanned_root`, `no_position`, `protected`,
   `holds_protected`, `listed_twice`, `conflict`.
-- The path cannot be chosen: `null_character`, `device`, `volume_root`, `mounted_volume`,
+- The path cannot be chosen: `null_character`, `device`, `ends_in_dot_or_space` (write `\\?\` before
+  the whole path), `volume_root`, `mounted_volume`,
   `not_a_folder`, `link_to_server`, `link_off_share`, `unreadable`, `unsure`, `changed`,
   `no_mount`, `unknown_volume`, `system_error`. (`wildcard` ends the command with exit 2, and
   `missing` paths are listed in `missing`.)

@@ -235,7 +235,9 @@ impl<'a> Run<'a> {
     pub(crate) fn may_be_zipped(&self, node: NodeId) -> bool {
         let mark = &self.marks[node.0 as usize];
         self.is_users_zone(node)
-            && !mark.has(index::PRIVATE | index::HOLDS_PLACE | index::IN_USE)
+            && !mark.has(
+                index::PRIVATE | index::HOLDS_PLACE | index::IN_USE | index::KEPT | index::ZIPPED,
+            )
             && !self.claims.covers(&mark.span())
     }
 
@@ -307,7 +309,7 @@ impl<'a> Run<'a> {
 
     /// For rules that are not tied to a place; another profile stays closed.
     pub(crate) fn any_zone(&self, node: NodeId) -> Option<Candidate> {
-        self.outside_other_profiles(node, index::PLACE | index::IN_USE)
+        self.outside_other_profiles(node, index::PLACE | index::IN_USE | index::KEPT)
     }
 
     /// For what is only explained, which may well be open.
@@ -423,10 +425,20 @@ impl<'a> Run<'a> {
         let mark = &self.marks[node.0 as usize];
         let synced = mark.has(index::SYNCED);
         self.claims.take(mark.span());
+        // Removed here, it is gone from the other devices too: never chosen in advance.
+        let level = match group.level {
+            Level::Safe if synced => Level::Review,
+            level => level,
+        };
 
         let same = |s: &Suggestion| {
-            (s.rule, s.level, s.evidence.app, s.evidence.use_unchecked)
-                == (group.rule, group.level, group.app, group.unchecked)
+            (
+                s.rule,
+                s.level,
+                s.evidence.app,
+                s.evidence.use_unchecked,
+                s.synced,
+            ) == (group.rule, level, group.app, group.unchecked, synced)
         };
         let found = (!group.apart)
             .then(|| self.outcome.suggestions.iter().position(same))
@@ -434,7 +446,7 @@ impl<'a> Run<'a> {
         let at = found.unwrap_or_else(|| {
             self.outcome.suggestions.push(Suggestion {
                 rule: group.rule,
-                level: group.level,
+                level,
                 action: group.action,
                 nodes: Vec::new(),
                 bytes: 0,
@@ -444,7 +456,7 @@ impl<'a> Run<'a> {
                     days_still: days,
                     use_unchecked: group.unchecked,
                 },
-                synced: false,
+                synced,
             });
             self.outcome.suggestions.len() - 1
         });
@@ -453,7 +465,6 @@ impl<'a> Run<'a> {
         suggestion.bytes = suggestion.bytes.saturating_add(bytes);
         let still = suggestion.evidence.days_still.zip(days);
         suggestion.evidence.days_still = still.map(|(a, b)| a.min(b));
-        suggestion.synced |= synced;
     }
 
     pub(crate) fn finish(mut self) -> Outcome {

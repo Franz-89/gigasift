@@ -62,6 +62,12 @@ Tells what could be removed and why. It removes nothing. For each suggestion it 
 paths, or as many as `--top` says. On a cloud drive nothing is suggested, as deleting there also
 deletes from the cloud; `duplicates` searches such a drive like any other.
 
+What is synced is never proposed as safe, only for you to judge: deleting it here deletes it on your
+other devices too. Nothing is proposed that `delete` or `zip` would refuse, and no zip where one
+with the name of the folder is already there. Of a temporary folder only what lies directly in it
+counts as temporary files: a folder further down that you look at is judged like any other. The
+estimates of the zips have one minute together, and what was not estimated is counted.
+
 ```text
 > unhoard suggest D:\demo
 Only this folder was looked at, not a whole volume: temporary files, the Recycle Bin, caches and the like outside it are not judged.
@@ -83,8 +89,10 @@ To look for copies of the same content:
 ### duplicates
 
 Finds files and folders with the same content. In each group one copy is proposed to stay, marked
-with `*`. Files under 1 MB are left out unless `--min-size` says otherwise, and the 20 groups that
-give back the most are listed unless `--top` does.
+with `*`. Files under 1 MiB are left out unless `--min-size` says otherwise, and the 20 groups that
+give back the most are listed unless `--top` does. What tools keep inside projects, such as
+`node_modules`, build folders and `.git`, is not searched, unless it is the folder you give or one
+inside it.
 
 ```text
 > unhoard duplicates D:\demo
@@ -202,6 +210,13 @@ Synced folders are not protected: you get a warning, as removing there also remo
 
 The handling of the Recycle Bin is tested on Windows Server 2022 and 2025 and on Windows 11 on
 ARM. It has not been tried on Windows 10: see [docs/recycle-bin.md](docs/recycle-bin.md).
+
+## Names that end in a dot or a space
+
+Windows reads `D:\old.` as `D:\old`, so Unhoard takes no name that ends in a dot or a space as it
+is typed: it says so instead of choosing one of the two. To mean the name as it is, write `\\?\`
+before the whole path, as in `\\?\D:\old.`. A path with such a name, or with the name of a device
+such as `CON`, is printed that way, so that it can be copied back.
 
 ## With and without administrator rights
 
