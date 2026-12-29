@@ -923,6 +923,9 @@ fn every_name_is_in_the_description_of_the_json() {
         "not_begun",
         "too_many_changes",
         "removable",
+        "walk",
+        "file_index",
+        "folders",
     ] {
         assert!(names.contains(&known), "{known}");
     }

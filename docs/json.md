@@ -26,9 +26,10 @@ The order of the fields means nothing.
 
 - Sizes are whole numbers of bytes. They can be larger than 2^53.
 - Times in `log` are seconds since 1970, UTC. Times in `scan` are durations in seconds.
+- One name means one thing: `size` is what something takes on disk, `logical` is the size of the
+  content.
 - Paths are as they are on disk, not escaped beyond what JSON needs. Half of a surrogate pair,
-  which a Windows name can have, is written as `<U+D800>` and the like. A path that was only
-  typed (in `missing`, and in some of `refused`) has a replacement character there instead.
+  which a Windows name can have, is written as `<U+D800>` and the like.
 
 ## volumes
 
@@ -96,6 +97,7 @@ A drive that cannot be read is left out and named on standard error.
 | `not_estimated` | number | Folders for which there was no time to estimate a zip. |
 | `unreadable` | number | What the scan could not read. |
 | `cloud_drive` | boolean | The drive is a cloud drive: nothing is suggested there. |
+| `whole_volume` | boolean | A whole volume was looked at. False for a folder: what lies outside it is not judged. |
 
 Each suggestion:
 
@@ -105,7 +107,7 @@ Each suggestion:
 | `level` | string | `safe`, `review` (for you to judge) or `info` (only explained). |
 | `app` | string or null | The program or the kind of project it is about. |
 | `action` | string | `recycle`, `zip`, `empty_bin`, `choose` or `explain`. |
-| `bytes` | number | |
+| `bytes` | number | What it takes on disk, not counted by another suggestion. For a zip, what the zip is expected to save. |
 | `why`, `what_happens` | string | Sentences. |
 | `paths` | list of strings | All of them, the largest first. `--top` does not cut them. |
 | `after` | list of strings | For a zip: remove these first. |
@@ -128,7 +130,7 @@ The rules are `temp_files`, `browser_cache`, `thumbnails`, `graphics_cache`, `cr
       "why": "folders that can be built again, ...", "what_happens": "goes to the Recycle Bin, ..." }
   ],
   "sums": { "safe": 5242880, "review": 0 },
-  "not_estimated": 0, "unreadable": 0, "cloud_drive": false
+  "not_estimated": 0, "unreadable": 0, "cloud_drive": false, "whole_volume": false
 }
 ```
 
@@ -139,7 +141,8 @@ Without `--delete`.
 | Field | Type | Meaning |
 |---|---|---|
 | `groups` | list | Those that give back the most first; `--top` sets how many. |
-| `recoverable` | number | Of all groups, also those not listed. |
+| `recoverable` | number | What all groups would give back on disk, also those not listed. |
+| `recoverable_at_most` | boolean | A file may have a name that the scan did not see, so less may come back. |
 | `group_count` | number | All groups, also those not listed. |
 | `unread` | number | Files that could not be read. |
 
@@ -148,8 +151,8 @@ Each group:
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | string | `files` or `folders`. |
-| `size` | number | The size of one copy. |
-| `recoverable` | number | |
+| `logical` | number | The size of the content of one copy. |
+| `recoverable` | number | What the other copies take on disk, those whose deletion would give something back. |
 | `digest` | string | 64 hexadecimal digits, the same for the same content. |
 | `keep` | string | The path proposed to stay. |
 | `reason` | string | Why that one. |
@@ -162,12 +165,12 @@ Each group:
 {
   "format": 1, "command": "duplicates",
   "groups": [
-    { "kind": "files", "size": 3145728, "recoverable": 3145728,
+    { "kind": "files", "logical": 3145728, "recoverable": 3145728,
       "digest": "8ac7a2172c46720931b260727eda1a36c7015ac3bd4dc779996df0a458159ffb",
       "keep": "D:\\demo\\backup\\holiday.mp4", "reason": "shortest_path",
       "members": [ "D:\\demo\\backup\\holiday.mp4", "D:\\demo\\videos\\holiday.mp4" ] }
   ],
-  "recoverable": 5242880, "group_count": 2, "unread": 0
+  "recoverable": 5242880, "recoverable_at_most": true, "group_count": 2, "unread": 0
 }
 ```
 
@@ -246,8 +249,8 @@ and a `reason`: one of those for `skipped`, or the words `skipped` or `not_reach
   `zip_unverifiable`, `zip_failed`, `program_error`, `zip_unprotected`, `unfinished_zip_left`,
   `zip_left`.
 - Before a deletion from the Recycle Bin: `nothing_stands_for_it`, `zip_altered`, `copy_altered`.
-- At the second look, before deleting for good: any reason of `refused` below, or `not_found`
-  or `changed`.
+- At the second look, before deleting for good: any reason of `refused` below, `not_found`,
+  `changed`, or `last_copy` (`duplicates --delete`: the copy that was to stay changed).
 
 ### Reasons with not_begun
 
@@ -308,7 +311,7 @@ Each entry:
 | `detail` | string | A sentence. |
 | `started` | number | |
 | `ended` | number or null | Null while unfinished. |
-| `size` | number | The size of its files (not what they take on disk). |
+| `logical` | number | The sizes of its files. |
 | `path` | string | |
 
 The log keeps less than the command says at the time: an item that `delete` or `zip` tells as
@@ -321,7 +324,7 @@ Recycle Bin did not take for a zip is `no_bin`, without why.
   "entries": [
     { "action": "zip", "outcome": "skipped", "reason": "changed", "left": null,
       "detail": "skipped: it was written to after the scan, scan again",
-      "started": 1798553200, "ended": 1798553260, "size": 2097152, "path": "D:\\demo\\photos" }
+      "started": 1798553200, "ended": 1798553260, "logical": 2097152, "path": "D:\\demo\\photos" }
   ]
 }
 ```

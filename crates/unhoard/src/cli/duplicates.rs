@@ -266,8 +266,8 @@ fn write_json(
         .map(|group| {
             let digest: String = group.digest.iter().map(|b| format!("{b:02x}")).collect();
             json!({
-                "kind": words::group_kind(group.kind),
-                "size": tree.totals(group.keep).logical,
+                "kind": words::group_kind_name(group.kind),
+                "logical": tree.totals(group.keep).logical,
                 "recoverable": group.recoverable,
                 "digest": digest,
                 "keep": full_path(tree, group.keep),
@@ -442,7 +442,8 @@ mod tests {
         assert_eq!(groups.len(), 1);
         let group = &groups[0];
         assert_eq!(group["kind"], "files");
-        assert_eq!(group["size"], 3 * MIB as u64);
+        assert_eq!(group["logical"], 3 * MIB as u64);
+        assert!(group["size"].is_null());
         assert_eq!(group["recoverable"], 3 * MIB as u64);
         assert_eq!(group["digest"].as_str().unwrap().len(), 64);
         assert_eq!(group["keep"], group["members"][0]);

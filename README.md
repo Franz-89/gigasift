@@ -37,7 +37,8 @@ D:\   Data    NTFS         fixed  HDD     2.0 TiB  800.0 GiB
 ### scan
 
 Measures a drive or a folder and lists what takes the most space. The scan is saved, so that the
-next one of the same drive can be faster; `--no-save` turns that off.
+next one of the same drive can be faster; `--no-save` turns that off, and `--full` ignores what
+was saved. Only `scan` has these two: `suggest` and `duplicates` use a saved scan and save theirs.
 
 ```text
 > unhoard scan D:\demo --top 3
@@ -57,10 +58,13 @@ Largest entries:
 
 ### suggest
 
-Tells what could be removed and why. It removes nothing.
+Tells what could be removed and why. It removes nothing. For each suggestion it names the 5 largest
+paths, or as many as `--top` says. On a cloud drive nothing is suggested, as deleting there also
+deletes from the cloud; `duplicates` searches such a drive like any other.
 
 ```text
 > unhoard suggest D:\demo
+Only this folder was looked at, not a whole volume: temporary files, the Recycle Bin, caches and the like outside it are not judged.
 
 Safe to delete: 5.0 MiB
 
@@ -69,7 +73,8 @@ Safe to delete: 5.0 MiB
     goes to the Recycle Bin, free once you empty it; build or install again before working on the project
       D:\demo\site\node_modules
 
-Nothing was removed. To remove a path listed here:
+Nothing was removed.
+To delete what is proposed for deletion:
   unhoard delete <path>
 To look for copies of the same content:
   unhoard duplicates <drive or folder>
@@ -78,25 +83,28 @@ To look for copies of the same content:
 ### duplicates
 
 Finds files and folders with the same content. In each group one copy is proposed to stay, marked
-with `*`. Files under 1 MB are left out unless `--min-size` says otherwise.
+with `*`. Files under 1 MB are left out unless `--min-size` says otherwise, and the 20 groups that
+give back the most are listed unless `--top` does.
 
 ```text
 > unhoard duplicates D:\demo
-1. 2 files of 3.0 MiB each, 3.0 MiB recoverable
+1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
   * D:\demo\backup\holiday.mp4  (proposed to stay: it lies in the fewest folders, or has the shortest name, or comes first by name)
     D:\demo\videos\holiday.mp4
 
-2 groups, 5.0 MiB recoverable in all
+2 groups, at most 5.0 MiB recoverable in all
 ```
 
 ### duplicates --delete
 
 Asks which copy of each group stays, then lists the others and asks before it moves them to the
-Recycle Bin. It needs a terminal, as a person chooses: `--yes` is refused.
+Recycle Bin. It needs a terminal, as a person chooses: `--yes` is refused. It asks about the groups
+that would be listed. A copy that may not be removed stays, and says why. A group that lies in or
+around what was already chosen is left for a further run.
 
 ```text
 > unhoard duplicates D:\demo --delete
-1. 2 files of 3.0 MiB each, 3.0 MiB recoverable
+1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
   1  D:\demo\backup\holiday.mp4  (proposed to stay: ...)
   2  D:\demo\videos\holiday.mp4
 
@@ -205,7 +213,8 @@ of the drive instead of going folder by folder.
 These numbers come from [docs/bench.md](docs/bench.md), which says how they were measured.
 
 Without the file index, or if something could not be read, Unhoard cannot know every name of a
-file. The question about deleting for good, and the sum of what was freed, then say "at most".
+file. What `duplicates` says can be recovered, the question about deleting for good and the sum
+of what was freed then say "at most".
 
 ## Exit codes
 
@@ -227,12 +236,15 @@ Not every command uses every code:
 
 For `delete`, `zip` and `duplicates --delete`:
 
+A dry run exits as the real run would if all of it went well, so `--dry-run --yes` exits with 1 or
+4 where `--yes` would not go on.
+
 | Code | When |
 |---|---|
-| 0 | All that was asked was done, also if a question about deleting for good was answered with no. A dry run with nothing missing or refused. |
-| 1 | Nothing was done: every item failed, was refused, was not taken by the Recycle Bin or is missing. `--yes` with something missing or refused. |
+| 0 | All that was asked was done, also if a question about deleting for good was answered with no. A dry run of such a run. |
+| 1 | Nothing was done: every item failed, was refused, was not taken by the Recycle Bin or is missing. `--yes` with something missing or refused. A dry run with nothing on its list. |
 | 2 | Also: `--permanently` without a terminal (not with `--dry-run`), `--yes` with `--permanently`, `*` or `?` in a path, `duplicates --delete` without a terminal. |
-| 3 | Some was done and some not, or the log lacks some of it. A dry run with something missing or refused, even if nothing else is listed. |
+| 3 | Some was done and some not, or the log lacks some of it. A dry run that lists something, with something else missing or refused. |
 | 4 | The answer was not `yes`, there is no terminal to answer at, `--yes` met a warning or too little room for the zips, nothing was moved and the question about deleting for good was answered with no, or Ctrl+C left something undone. |
 
 `duplicates` exits with 0 also if some files could not be read; it says how many.
