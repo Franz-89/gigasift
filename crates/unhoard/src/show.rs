@@ -21,6 +21,18 @@ pub fn path(path: &Path) -> String {
     printable(&path.to_string_lossy())
 }
 
+/// The names of a path, the root first, joined as Windows writes them.
+pub fn joined<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> String {
+    let mut path = Vec::new();
+    for name in names {
+        if !path.is_empty() && !path.ends_with(b"\\") {
+            path.push(b'\\');
+        }
+        path.extend_from_slice(name);
+    }
+    String::from_utf8_lossy(&path).into_owned()
+}
+
 pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     if bytes < 1024 {
@@ -37,7 +49,6 @@ pub fn size(bytes: u64) -> String {
 }
 
 /// The local date and time of a moment in Unix seconds, or `-` if it has none.
-#[allow(dead_code, reason = "for the commands that come next")]
 pub fn date(unix_seconds: i64) -> String {
     date_in(std::ptr::null(), unix_seconds)
 }
@@ -160,6 +171,14 @@ mod tests {
         ] {
             assert_eq!(size(bytes), text, "{bytes}");
         }
+    }
+
+    #[test]
+    fn the_names_of_a_path_are_joined_after_a_root_that_ends_in_its_own_backslash() {
+        let names: [&[u8]; 3] = [b"C:\\", b"a", b"b"];
+
+        assert_eq!(joined(names), r"C:\a\b");
+        assert_eq!(joined([&b"T:"[..], b"a"]), r"T:\a");
     }
 
     #[test]

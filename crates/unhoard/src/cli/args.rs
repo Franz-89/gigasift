@@ -10,6 +10,8 @@ Usage:
   unhoard volumes [--json]   list the drives and how full they are
   unhoard scan <drive or folder> [--json] [--top N] [--full] [--no-save]
                              measure what takes up the space
+  unhoard log [--top N] [--json]
+                             list what was done, the newest first
   unhoard --help             show this help
   unhoard --version          show the version
 
@@ -18,9 +20,14 @@ Options of scan:
   --top N     list the N largest entries, files and folders (default 10)
   --full      scan from the start, ignoring a saved scan
   --no-save   do not save the scan
+
+Options of log:
+  --json      print the result as JSON
+  --top N     list the N newest operations (default 50)
 ";
 
 const DEFAULT_TOP: usize = 10;
+const DEFAULT_LOG_TOP: usize = 50;
 
 pub enum Command {
     Help,
@@ -29,6 +36,10 @@ pub enum Command {
         json: bool,
     },
     Scan(ScanArgs),
+    Log {
+        json: bool,
+        top: usize,
+    },
     /// Not in the help: part of the benchmarks.
     BenchRead(PathBuf),
 }
@@ -52,6 +63,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     match first.to_str() {
         Some("volumes") => volumes(rest),
         Some("scan") => scan(rest),
+        Some("log") => log(rest),
         Some("bench-read") => {
             let mut raw = rest.raw_args().map_err(complaint)?;
             match (raw.next(), raw.next()) {
@@ -77,6 +89,27 @@ fn volumes(mut args: Parser) -> Result<Command, String> {
     Ok(Command::Volumes { json })
 }
 
+fn log(mut args: Parser) -> Result<Command, String> {
+    let (mut json, mut top) = (false, DEFAULT_LOG_TOP);
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") => return nothing_after(args, Command::Help),
+            Arg::Long("json") => json = true,
+            Arg::Long("top") => top = number(&mut args)?,
+            other => return Err(unexpected(other)),
+        }
+    }
+    Ok(Command::Log { json, top })
+}
+
+/// The value of `--top`.
+fn number(args: &mut Parser) -> Result<usize, String> {
+    args.value()
+        .ok()
+        .and_then(|number| number.to_str()?.parse().ok())
+        .ok_or_else(|| "--top needs a number".to_string())
+}
+
 fn scan(mut args: Parser) -> Result<Command, String> {
     let mut target = None;
     let (mut json, mut full, mut no_save, mut top) = (false, false, false, DEFAULT_TOP);
@@ -95,13 +128,7 @@ fn scan(mut args: Parser) -> Result<Command, String> {
                 let folder = args.value().map_err(|_| "--bench-store needs a folder")?;
                 bench_store = Some(folder.into());
             }
-            Arg::Long("top") => {
-                top = args
-                    .value()
-                    .ok()
-                    .and_then(|number| number.to_str()?.parse().ok())
-                    .ok_or("--top needs a number")?;
-            }
+            Arg::Long("top") => top = number(&mut args)?,
             Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
             other => return Err(unexpected(other)),
         }
