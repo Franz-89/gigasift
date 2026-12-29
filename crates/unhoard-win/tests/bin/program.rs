@@ -15,6 +15,8 @@ use console::Console;
 
 #[path = "program/console.rs"]
 mod console;
+#[path = "program/duplicates.rs"]
+mod duplicates;
 #[path = "program/zip.rs"]
 mod zip;
 
