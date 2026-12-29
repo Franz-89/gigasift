@@ -414,7 +414,12 @@ fn a_cancelled_search_resumes_without_reading_finished_files_again() {
             .map(|(&node, before)| disk.served(node) - before)
             .collect();
         assert_eq!(read, left, "stopped after {stop_after}");
-        assert_eq!(resumed.groups, uninterrupted.groups);
+        // Each world has a tree of its own.
+        let mut groups = uninterrupted.groups.clone();
+        groups
+            .iter_mut()
+            .for_each(|group| group.tree = tree.number());
+        assert_eq!(resumed.groups, groups);
         assert_eq!(resumed.fingerprints, uninterrupted.fingerprints);
     }
 }
