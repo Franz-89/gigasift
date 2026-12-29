@@ -255,6 +255,7 @@ impl Scanner for Fake {
             meta,
             method: self.method,
             unreadable: self.unreadable,
+            unreadable_folders: Vec::new(),
         })
     }
 

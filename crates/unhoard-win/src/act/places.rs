@@ -22,10 +22,13 @@ use unhoard_core::tree::{NodeId, Tree};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_SYSTEM};
 
 mod system;
+pub(crate) use system::{
+    KnownFolders, Looked, entry, is_remote, known_folder, known_folders, resolve,
+};
 #[cfg(test)]
 mod tests;
 
-use system::{Looked, Walked, is_remote, resolve};
+use system::Walked;
 
 use crate::act::bin::is_taken_for_a_bin;
 use crate::volume::QuietErrors;
@@ -41,6 +44,8 @@ pub struct Protected {
     /// scan is inside one. They say nothing about what may be deleted: copies
     /// in them belong there.
     pub applications: Vec<NodeId>,
+    /// Whether what was scanned is a cloud service shown as a disk.
+    pub cloud_drive: bool,
     /// Which Bins of a share the search for copies has to leave out. Those of a volume of this
     /// computer are among the places.
     pub share: Share,
@@ -716,6 +721,11 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
     applications.dedup();
 
     let share = share_of(&finder);
+    // The one place that marks the scanned folder for what its volume is.
+    let cloud_drive = finder
+        .found
+        .iter()
+        .any(|at| !at.folder && at.kind == PlaceKind::Synced);
     missing.extend(finder.missing);
     missing.sort_unstable();
     missing.dedup();
@@ -723,6 +733,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         places,
         missing,
         applications,
+        cloud_drive,
         share,
     })
 }
@@ -740,15 +751,15 @@ fn covers_content(finder: &Finder, location: &Location) -> bool {
     }
 }
 
-struct Below {
-    nodes: Vec<NodeId>,
+pub(crate) struct Below {
+    pub(crate) nodes: Vec<NodeId>,
     /// A name on the way is that of more than one entry, as in a tree read while a folder was
     /// being replaced.
-    doubled: bool,
+    pub(crate) doubled: bool,
 }
 
 /// The nodes at `below`, whose names are those of the disk, byte for byte.
-fn descend(tree: &Tree, below: &Path) -> Below {
+pub(crate) fn descend(tree: &Tree, below: &Path) -> Below {
     let orphans = tree.orphans();
     let mut nodes = vec![tree.root()];
     let mut doubled = false;

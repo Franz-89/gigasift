@@ -334,6 +334,7 @@ impl NtfsScanner {
             },
             method: Method::FileIndex,
             unreadable,
+            unreadable_folders: Vec::new(),
         })
     }
 }
