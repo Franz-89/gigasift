@@ -178,13 +178,7 @@ fn duplicates(mut args: Parser) -> Result<Command, String> {
                 let bytes = args.value().ok().and_then(|value| size(value.to_str()?));
                 min_size = Some(bytes.ok_or("--min-size needs a size above 0, such as 10MB")?);
             }
-            Arg::Long("top") => {
-                top = args
-                    .value()
-                    .ok()
-                    .and_then(|number| number.to_str()?.parse().ok())
-                    .ok_or("--top needs a number")?;
-            }
+            Arg::Long("top") => top = number(&mut args)?,
             Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
             other => return Err(unexpected(other)),
         }
@@ -200,7 +194,7 @@ fn duplicates(mut args: Parser) -> Result<Command, String> {
 }
 
 /// The bytes of a size such as `10MB` or `1.5GiB`, with units of 1024 as sizes are shown.
-/// `None` for what is no size, or less than a byte.
+/// `None` for what is no size, for no byte at all and for parts of a byte.
 fn size(text: &str) -> Option<u64> {
     let digits = text
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -214,6 +208,16 @@ fn size(text: &str) -> Option<u64> {
         "t" | "tb" | "tib" => 4,
         _ => return None,
     };
+    if !number.contains('.') {
+        // A double would round the large ones.
+        let whole = number.parse::<u64>().ok()?;
+        return whole
+            .checked_mul(1 << (10 * power))
+            .filter(|&bytes| bytes > 0);
+    }
+    if power == 0 {
+        return None;
+    }
     let bytes = number.parse::<f64>().ok()? * 1024_f64.powi(power);
     // Above this a double cannot be told from the largest number of bytes.
     (1.0..u64::MAX as f64)
@@ -282,8 +286,15 @@ mod tests {
         ] {
             assert_eq!(size(text), Some(bytes), "{text}");
         }
+        assert_eq!(size("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(size("9007199254740993B"), Some((1 << 53) + 1));
         for text in [
             "",
+            "1.5",
+            "1.5B",
+            "0.0005KB",
+            "18446744073709551616",
+            "18014398509481984KB",
             "0",
             "0MB",
             "0.1",

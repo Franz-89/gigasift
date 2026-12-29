@@ -554,6 +554,13 @@ pub const SEARCH_STOPPED: &str = "stopped";
 
 pub const SEARCH_STOPPED_AND_KEPT: &str = "stopped, what was read so far is kept";
 
+pub fn scan_not_saved(why: &str) -> String {
+    format!("the scan was not saved: {why}")
+}
+
+/// Why nothing can be kept between runs.
+pub const NO_LOCAL_APP_DATA: &str = "LOCALAPPDATA does not name a folder";
+
 pub fn fingerprints_not_saved(why: &str) -> String {
     format!("what was read is not kept for the next search: {why}")
 }

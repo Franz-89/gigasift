@@ -18,6 +18,7 @@ use super::Failure;
 use super::args::ScanArgs;
 use crate::show::{envelope, joined, printable, size};
 use crate::terminal::{progress, say, watch};
+use crate::words;
 
 /// Times the reads of a full scan of a volume.
 pub fn bench_read(drive: &Path, out: &mut impl Write) -> Result<(), Failure> {
@@ -158,7 +159,8 @@ fn show_and_save(
         // The result is out; a warning that cannot be written changes nothing.
         let _ = writeln!(
             warnings,
-            "unhoard: warning: the scan was not saved: {complaint}"
+            "unhoard: warning: {}",
+            words::scan_not_saved(&complaint)
         );
     }
     Ok(shown?)
@@ -177,7 +179,7 @@ fn save(report: &mut Report<'_>, store: Option<&Store>) -> Option<String> {
         None => report
             .opened
             .save_due
-            .then(|| "LOCALAPPDATA does not name a folder".to_string()),
+            .then(|| words::NO_LOCAL_APP_DATA.to_string()),
     }
 }
 

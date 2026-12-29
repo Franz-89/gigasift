@@ -39,7 +39,7 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
         opened.save(store);
     }
     if let Some(error) = &opened.save_error {
-        warn(&format!("the scan was not saved: {error}"));
+        warn(&words::scan_not_saved(&error.to_string()));
     }
 
     let outcome = &opened.outcome;
@@ -122,7 +122,7 @@ struct Searched {
 }
 
 /// Searches with what earlier searches of the volume learned, and keeps what this one did,
-/// also when it is stopped.
+/// also when it is stopped, if that is anything new.
 fn search<S: Source>(
     tree: &Tree,
     source: &S,
@@ -140,15 +140,17 @@ fn search<S: Source>(
         Err(cancelled) => (None, cancelled.fingerprints),
     };
     let unsaved = match saved {
+        _ if learned == known => None,
         Some(saved) => saved
             .save(volume_id, &learned)
             .err()
             .map(|error| error.to_string()),
-        None => Some("LOCALAPPDATA does not name a folder".to_string()),
+        None => Some(words::NO_LOCAL_APP_DATA.to_string()),
     };
     Searched {
         report,
-        kept: unsaved.is_none() && !learned.is_empty(),
+        // Nothing is saved for a volume without a number.
+        kept: unsaved.is_none() && !learned.is_empty() && volume_id != 0,
         unsaved,
     }
 }
@@ -181,13 +183,14 @@ fn shown(report: &Report, top: usize) -> Vec<&Group> {
     groups
 }
 
-/// The paths of a group, the copy proposed to stay first.
+/// The paths of a group, the copy proposed to stay first and the others in their order: that
+/// of the ids can change from one scan to the next.
 fn paths(tree: &Tree, group: &Group) -> Vec<String> {
     let others = group.members.iter().filter(|&&node| node != group.keep);
-    std::iter::once(&group.keep)
-        .chain(others)
-        .map(|&node| full_path(tree, node))
-        .collect()
+    let mut paths: Vec<String> = others.map(|&node| full_path(tree, node)).collect();
+    paths.sort_unstable();
+    paths.insert(0, full_path(tree, group.keep));
+    paths
 }
 
 fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) -> io::Result<()> {
@@ -503,6 +506,78 @@ mod tests {
         assert!(resumed < from_nothing, "{resumed} of {from_nothing}");
         let (again, _) = read_by(Some(&saved));
         assert_eq!(again, 0);
+    }
+
+    #[test]
+    fn a_search_that_learned_nothing_new_writes_nothing() {
+        let folder = files();
+        let data = tempfile::tempdir().unwrap();
+        let saved = Fingerprints {
+            dir: data.path().join("Unhoard").join("fingerprints"),
+        };
+        let (outcome, platform) = scan(folder.path());
+        let volume_id = outcome.meta.volume_id;
+        let source = DupeSource::new(&platform, &outcome.tree);
+        let run = |min_size, saved: Option<&Fingerprints>| {
+            let options = Options {
+                min_size,
+                ..Options::default()
+            };
+            let progress = Progress::default();
+            search(
+                &outcome.tree,
+                &source,
+                &options,
+                saved,
+                volume_id,
+                &progress,
+            )
+        };
+        let above_every_file = 100 * MIB as u64;
+
+        // Nothing to compare: no file is made, and there is nothing to warn about.
+        for saved in [Some(&saved), None] {
+            let searched = run(above_every_file, saved);
+            assert_eq!((searched.kept, searched.unsaved), (false, None));
+        }
+        assert!(!saved.dir.exists());
+
+        assert!(run(1, Some(&saved)).kept);
+        let file = fs::read_dir(&saved.dir).unwrap().next().unwrap().unwrap();
+        // Held so that it cannot be replaced: writing it again would fail.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(file.path())
+            .unwrap();
+        for min_size in [1, above_every_file] {
+            let searched = run(min_size, Some(&saved));
+            assert_eq!(
+                (searched.kept, searched.unsaved),
+                (true, None),
+                "{min_size}"
+            );
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn the_copies_after_the_one_to_stay_are_in_the_order_of_their_paths() {
+        let folder = files();
+        let (outcome, mut report) = found(folder.path());
+        let three = |report: &Report| {
+            let group = report.groups.iter().find(|g| g.members.len() == 3).unwrap();
+            paths(&outcome.tree, group)
+        };
+        let listed = three(&report);
+
+        for group in &mut report.groups {
+            group.members.reverse();
+        }
+
+        assert_eq!(three(&report), listed);
+        assert!(listed[1].ends_with("\\b.bin"), "{listed:?}");
+        assert!(listed[2].ends_with("\\c.bin"), "{listed:?}");
     }
 
     #[test]

@@ -415,6 +415,11 @@ fn duplicates_finds_two_copies_and_keeps_what_it_read_for_the_next_time() {
         let output = unhoard_keeping_in(data.path(), &["duplicates", folder, "--json"]);
 
         let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        // The temporary folder is application data, which is searched because it was chosen.
+        assert!(
+            errors.contains("warning: a search of a whole disk leaves this folder out"),
+            "{errors}"
+        );
         assert_eq!(output.status.code(), Some(0), "run {run}: {errors}");
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["group_count"], 1, "run {run}: {errors}");

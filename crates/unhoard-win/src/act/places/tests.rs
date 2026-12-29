@@ -427,6 +427,37 @@ fn what_is_left_out_below_a_chosen_folder_stays_left_out() {
 }
 
 #[test]
+fn a_chosen_folder_above_protected_places_leaves_them_out_and_is_no_such_place() {
+    let sim = sim_with_more_programs();
+    let (tree, result) = sim.with(|_| {});
+    let mut protected = result.unwrap();
+
+    let found = excluded_from_chosen_folder(&tree, &protected).unwrap();
+
+    assert!(!found.left_out_place);
+    assert_eq!(found.excluded, excluded_from_duplicates(&tree, &protected));
+    for below in [
+        "Windows",
+        r"Program Files\App",
+        r"Users\other",
+        r"$Recycle.Bin",
+        r"Users\me\AppData\Local",
+    ] {
+        assert!(found.excluded.contains(&node(&tree, below)), "{below}");
+    }
+    // The same on a share, and nothing at all in a Bin of one.
+    protected.share = super::Share::Yes;
+    let shared = excluded_from_chosen_folder(&tree, &protected).unwrap();
+    assert!(!shared.left_out_place);
+    assert!(shared.excluded.contains(&node(&tree, "$Recycle.Bin")));
+    protected.share = super::Share::InABin;
+    assert_eq!(
+        excluded_from_chosen_folder(&tree, &protected),
+        Err(LeftOut::System)
+    );
+}
+
+#[test]
 fn a_chosen_folder_of_windows_a_program_another_profile_or_a_bin_is_not_searched() {
     let sim = sim_with_more_programs();
     for (folder, why) in [
