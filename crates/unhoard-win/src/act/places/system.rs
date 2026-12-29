@@ -17,6 +17,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_NO_MEDIA_IN_DRIVE, ERROR_NO_MORE_ITEMS, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND,
     ERROR_SUCCESS, ERROR_UNRECOGNIZED_VOLUME, FVE_E_LOCKED_VOLUME, HANDLE, INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -150,7 +151,7 @@ fn follow(path: &Path, local_only: bool, one_share: bool, links: &mut Vec<PathBu
 }
 
 /// Whether two paths are of one share of one server, in whatever case.
-fn same_share(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_share(a: &Path, b: &Path) -> bool {
     fn share(path: &Path) -> Option<(&OsStr, &OsStr)> {
         let Some(Component::Prefix(prefix)) = path.components().next() else {
             return None;
@@ -162,8 +163,19 @@ fn same_share(a: &Path, b: &Path) -> bool {
             _ => None,
         }
     }
-    matches!((share(a), share(b)), (Some(a), Some(b))
-        if a.0.eq_ignore_ascii_case(b.0) && a.1.eq_ignore_ascii_case(b.1))
+    matches!((share(a), share(b)), (Some(a), Some(b)) if same_name(a.0, b.0) && same_name(a.1, b.1))
+}
+
+/// Whether Windows takes two names of servers or shares for one: in any case, of any letters.
+pub(crate) fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    let units = |name: &OsStr| name.encode_wide().collect::<Vec<u16>>();
+    let (a, b) = (units(a), units(b));
+    let (Ok(a_length), Ok(b_length)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    // SAFETY: both are readable for the lengths passed.
+    let told = unsafe { CompareStringOrdinal(a.as_ptr(), a_length, b.as_ptr(), b_length, 1) };
+    told == CSTR_EQUAL
 }
 
 /// `\\?\UNC\` in the case the standard library knows it by: Windows takes any.
