@@ -103,8 +103,8 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 
 **Produce:** `Fingerprints::for_user()`, `load(volume_id) -> Vec<Fingerprint>`, `save(volume_id, &[Fingerprint]) -> io::Result<()>`.
 
-- [ ] **Passo 1:** test: andata e ritorno, file tagliato o rovinato (vale come vuoto), scrittura interrotta (resta quello di prima), limite di 64 MiB.
-- [ ] **Passo 2:** un file per volume in `%LOCALAPPDATA%\Unhoard\fingerprints`, con versione e controllo, scritto come le scansioni salvate. Nessun percorso al suo interno.
+- [x] **Passo 1:** test: andata e ritorno, file tagliato o rovinato (vale come vuoto), scrittura interrotta (resta quello di prima), limite di 64 MiB.
+- [x] **Passo 2:** un file per volume in `%LOCALAPPDATA%\Unhoard\fingerprints`, con versione e controllo, scritto come le scansioni salvate. Nessun percorso al suo interno.
 
 ### Task 3.2: `unhoard duplicates`
 
