@@ -9,7 +9,7 @@ use unhoard_win::act::journal_path;
 
 use super::Failure;
 use crate::show::{date, envelope, joined, printable, size};
-use crate::words;
+use crate::words::{self, Context};
 
 pub fn run(json: bool, top: usize, out: &mut impl Write) -> Result<(), Failure> {
     let Some(path) = journal_path() else {
@@ -69,7 +69,7 @@ fn write_json(history: &History, top: usize, out: &mut impl Write) -> io::Result
                 "action": words::action_name(entry.action),
                 "outcome": words::ending_name(ending),
                 "reason": reason(ending),
-                "detail": words::ending(ending, size),
+                "detail": words::ending(ending, Context::of(entry.action), size),
                 "started": entry.started,
                 "ended": entry.ended,
                 "size": entry.size,
@@ -101,7 +101,8 @@ fn write_text(history: &History, top: usize, out: &mut impl Write) -> io::Result
             printable(&path_of(entry))
         )?;
         // What the system said of a failure comes from outside too.
-        let outcome = words::ending(entry.ending.as_ref(), size);
+        let context = Context::of(entry.action);
+        let outcome = words::ending(entry.ending.as_ref(), context, size);
         writeln!(
             out,
             "    {}: {}",

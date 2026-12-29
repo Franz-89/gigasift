@@ -289,3 +289,34 @@ fn log_wrong_usage_exits_with_2() {
         assert!(text.contains("unhoard log [--top N] [--json]"), "{text}");
     }
 }
+
+#[test]
+fn an_entry_of_a_deletion_from_the_bin_speaks_of_the_bin() {
+    let local = written(&[
+        sealed(&[
+            "1",
+            "I",
+            "1",
+            "1798553105",
+            "delete-from-bin",
+            "1",
+            "C:\\/x",
+        ]),
+        sealed(&["1", "E", "1", "1798553106", "skipped:missing", ""]),
+        sealed(&["1", "I", "2", "1798553107", "recycle", "1", "C:\\/x"]),
+        sealed(&["1", "E", "2", "1798553108", "skipped:missing", ""]),
+    ]);
+
+    let report = entries(&log(local.path(), &["--json"]));
+
+    assert_eq!(
+        [
+            &report["entries"][0]["detail"],
+            &report["entries"][1]["detail"]
+        ],
+        [
+            "skipped: it is not there any more",
+            "skipped: it is not in the Recycle Bin any more"
+        ]
+    );
+}
