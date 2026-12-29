@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use unhoard_actions::PlaceKind as Guard;
@@ -55,6 +56,8 @@ pub struct Known {
     unreadable: Vec<NodeId>,
     /// The indexes of the repositories that have been asked about.
     git: RefCell<git::Git>,
+    /// What cancels an estimate that is running.
+    stop: Arc<Progress>,
 }
 
 impl Known {
@@ -102,7 +105,19 @@ impl Known {
             running,
             unreadable: unreadable.to_vec(),
             git: RefCell::default(),
+            stop: Arc::default(),
         })
+    }
+
+    /// Makes cancelling `progress` also cancel the estimate of a zip, which then has no answer.
+    pub fn stopping_with(mut self, progress: Arc<Progress>) -> Self {
+        self.stop = progress;
+        self
+    }
+
+    /// Whether what was scanned is a whole volume of this computer.
+    pub fn whole_volume(&self) -> bool {
+        self.whole_volume
     }
 
     /// Calls `with` with the facts, among which `answers`. Nothing is ignored yet.
@@ -139,26 +154,7 @@ impl Known {
     pub fn answer(&self, tree: &Tree, question: &Question, until: Instant) -> Option<Answer> {
         let _quiet = QuietErrors::new();
         match question {
-            &Question::InUse(node) => {
-                if !tree.contains(node) {
-                    return None;
-                }
-                let item = self.held(tree, node)?;
-                let totals = tree.totals(node);
-                // Told by the tree, without listing anything.
-                let large = totals.files.saturating_add(totals.dirs) > in_use::MOST_ENTRIES;
-                let found = if large {
-                    Err(Untold::TooMuch)
-                } else {
-                    in_use::entries(item, in_use::MOST_ENTRIES, until)
-                        .and_then(|entries| in_use::used(&entries, until))
-                };
-                match found {
-                    Ok(open) => Some(Answer::InUse(node, open)),
-                    Err(Untold::TooMuch) => Some(Answer::InUseUnknown(node)),
-                    Err(Untold::Doubt) => None,
-                }
-            }
+            &Question::InUse(node) => self.answers_in_use(tree, &[node], until).pop(),
             &Question::Versioned(folder) => {
                 let path = self.path(tree, folder)?;
                 let tracked = self.git.borrow_mut().tracks(&path)?;
@@ -168,12 +164,45 @@ impl Known {
         }
     }
 
+    /// [`Known::answer`] to whether each of `nodes` is in use, many at a time: the questions to
+    /// Windows about all of them are under way together. In the order of `nodes`, without those
+    /// that get no answer. The progress of [`Known::stopping_with`] ends the asking too, and what
+    /// was not asked to the end is then not known.
+    pub fn answers_in_use(&self, tree: &Tree, nodes: &[NodeId], until: Instant) -> Vec<Answer> {
+        let _quiet = QuietErrors::new();
+        let mut looked_at = Vec::new();
+        let items = nodes.iter().filter_map(|&node| {
+            if !tree.contains(node) {
+                return None;
+            }
+            let item = self.held(tree, node)?;
+            looked_at.push(node);
+            let totals = tree.totals(node);
+            // Told by the tree, without listing anything.
+            let large = totals.files.saturating_add(totals.dirs) > in_use::MOST_ENTRIES;
+            Some(if large || self.stop.is_cancelled() {
+                Err(Untold::TooMuch)
+            } else {
+                in_use::entries(item, in_use::MOST_ENTRIES, until)
+            })
+        });
+        let found = in_use::used_each(items, until, &self.stop);
+        looked_at
+            .into_iter()
+            .zip(found)
+            .filter_map(|(node, found)| match found {
+                Ok(open) => Some(Answer::InUse(node, open)),
+                Err(Untold::TooMuch) => Some(Answer::InUseUnknown(node)),
+                Err(Untold::Doubt) => None,
+            })
+            .collect()
+    }
+
     fn zip(&self, tree: &Tree, folder: NodeId, without: &[NodeId]) -> Option<Answer> {
         let path = self.path(tree, folder)?;
         let without: Option<Vec<PathBuf>> =
             without.iter().map(|&node| self.path(tree, node)).collect();
-        let progress = Progress::default();
-        match estimate_without(&path, &without?, &ArchivePlatform, &progress) {
+        match estimate_without(&path, &without?, &ArchivePlatform, &self.stop) {
             Ok(estimate) => Some(Answer::ZipSaving {
                 folder,
                 archive_bytes: estimate.archive_bytes,

@@ -131,9 +131,9 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 
 `suggest <disco o cartella> [--json] [--top N]`
 
-- [ ] **Passo 1:** test: tre livelli separati, motivo e conseguenza per ogni regola, spazio delle informazioni mai sommato, `after` detto prima dello zip, nota quando il volume non è intero, nessun suggerimento su un'unità cloud, domande e risposte fino alla fine.
-- [ ] **Passo 2:** il comando. In fondo dice come agire: `unhoard delete <path>`, `unhoard zip <path>`.
-- [ ] **Passo 3:** prova in sola lettura su questo PC: tempi, e controllo che nulla di ciò che è "Safe" sia da tenere. Risultati senza nomi di file.
+- [x] **Passo 1:** test: tre livelli separati, motivo e conseguenza per ogni regola, spazio delle informazioni mai sommato, `after` detto prima dello zip, nota quando il volume non è intero, nessun suggerimento su un'unità cloud, domande e risposte fino alla fine.
+- [x] **Passo 2:** il comando. In fondo dice come agire: `unhoard delete <path>`, `unhoard zip <path>`.
+- [x] **Passo 3:** prova in sola lettura su questo PC: tempi, e controllo che nulla di ciò che è "Safe" sia da tenere. Risultati senza nomi di file.
 
 ## Fase 5: chiusura
 

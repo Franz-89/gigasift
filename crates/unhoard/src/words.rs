@@ -1095,6 +1095,57 @@ pub fn rule_name(rule: RuleId) -> &'static str {
     }
 }
 
+/// What `suggest` says about the run as a whole. Headings and whole lines, unlike the rest.
+pub const NOTHING_SUGGESTED: &str = "Nothing to suggest here.";
+pub const CLOUD_DRIVE: &str = "This is a cloud drive, where deleting also deletes from the \
+                               cloud, so nothing is suggested.";
+pub const REMOVE_FIRST: &str = "first remove these, which are suggested above:";
+pub const THEN_ZIP: &str = "then zip these:";
+pub const SAFE_HEADING: &str = "Safe to delete";
+pub const REVIEW_HEADING: &str = "For you to judge";
+pub const INFORMATION_HEADING: &str = "For your information";
+pub const NOTHING_REMOVED: &str = "Nothing was removed.";
+pub const HOW_TO_DELETE: &[&str] = &[
+    "To delete what is proposed for deletion:",
+    "  unhoard delete <path>",
+];
+pub const HOW_TO_ZIP: &[&str] = &[
+    "To zip what is proposed for zipping:",
+    "  unhoard zip <path>",
+];
+pub const HOW_TO_FIND_COPIES: &[&str] = &[
+    "To look for copies of the same content:",
+    "  unhoard duplicates <drive or folder>",
+];
+pub const ONLY_A_FOLDER: &str = "Only this folder was looked at, not a whole volume: temporary \
+                                 files, the Recycle Bin, caches and the like outside it are not \
+                                 judged.";
+pub const ASKING_GIT: &str = "Asking Git what it tracks";
+pub const SUGGESTING_STOPPED: &str = "stopped";
+
+pub fn not_seen(places: u64, elevated: bool) -> String {
+    let places = counted(places, "place", "places");
+    let hint = match elevated {
+        true => "",
+        false => "; run as administrator to see more",
+    };
+    format!("{places} could not be read, and nothing in them can be suggested{hint}.")
+}
+
+pub fn not_estimated(folders: usize) -> String {
+    let folders = counted(folders as u64, "folder", "folders");
+    format!("There was no time to estimate a zip of {folders}.")
+}
+
+pub fn checking_use(items: usize) -> String {
+    let items = counted(items as u64, "item", "items");
+    format!("Checking what is in use: {items}")
+}
+
+pub fn estimating(done: usize, of: usize) -> String {
+    format!("Estimating zips: {done} of {of}")
+}
+
 /// Why this is proposed.
 pub fn why(suggestion: &Suggestion, thresholds: &Thresholds, size: Sizes) -> String {
     let t = thresholds;
