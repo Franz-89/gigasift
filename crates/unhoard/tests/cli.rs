@@ -212,7 +212,7 @@ fn delete_leaves_everything_on_every_way_that_ends_before_the_move() {
     assert!(err.contains("Nothing was done"), "{err}");
 
     let (code, out, err) = run(&[old, missing, "--dry-run", "--yes"]);
-    assert_eq!(code, Some(3), "{err}");
+    assert_eq!(code, Some(1), "{err}");
     assert!(out.contains("Left as it is:\n"), "{out}");
     assert!(err.contains("typo") && !err.contains(r"\old"), "{err}");
 
@@ -270,17 +270,25 @@ fn wrong_usage_exits_with_2() {
 }
 
 #[test]
-fn help_with_extra_arguments_exits_with_2() {
-    assert_usage_error(&["--help", "--bogus"], "unexpected argument '--bogus'");
-    assert_usage_error(
+fn help_is_given_wherever_it_is_asked_for() {
+    for args in [
+        &["--help", "--bogus"][..],
+        &["--version", "--help"],
+        &["volumes", "--json", "--help"],
         &["volumes", "--help", "--bogus"],
-        "unexpected argument '--bogus'",
-    );
-    assert_usage_error(
-        &["volumes", "--help", "--json"],
-        "unexpected argument '--json'",
-    );
-    assert_usage_error(&["--version", "--help"], "unexpected argument '--help'");
+        &["scan", "a", "--help"],
+        &["scan", "--top", "1", "-h"],
+        &["delete", "a", "--help"],
+        &["zip", "a", "-h"],
+        &["duplicates", "a", "--delete", "--help"],
+        &["suggest", "a", "--help"],
+        &["log", "--top", "--help"],
+    ] {
+        let output = unhoard(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.starts_with("Usage:"), "{args:?}: {text}");
+    }
 }
 
 #[test]
@@ -461,7 +469,7 @@ fn the_reason_a_scan_failed_is_printed_without_control_characters() {
 
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.contains("a<U+009B>b is not a folder"), "{text:?}");
+    assert!(text.contains("a<U+009B>b: it is a file"), "{text:?}");
     assert!(!text.contains('\u{9b}'), "{text:?}");
 }
 
@@ -511,14 +519,13 @@ fn reading_the_file_table_is_left_out_of_the_help_and_needs_a_drive() {
 #[test]
 fn unknown_options_exit_with_2() {
     assert_usage_error(&["volumes", "-x"], "unexpected argument '-x'");
-    assert_usage_error(&["volumes", "-hx"], "unexpected argument '-hx'");
+    assert_usage_error(&["volumes", "-hx"], "unexpected argument '-h'");
     assert_usage_error(
         &["volumes", "--json=yes"],
         "unexpected argument '--json=yes'",
     );
     assert_usage_error(&["scan", "a", "--full=1"], "unexpected argument '--full=1'");
     assert_usage_error(&["scan", "a", "-x"], "unexpected argument '-x'");
-    assert_usage_error(&["scan", "a", "--help"], "unexpected argument '--help'");
 }
 
 #[test]
@@ -641,4 +648,47 @@ fn duplicates_delete_needs_a_terminal_and_searches_nothing_without_one() {
     // No search, and no scan of it, was kept.
     assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
     assert_eq!(std::fs::read_dir(files.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_file_is_told_once_to_be_no_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let file = folder.path().join("one.bin");
+    std::fs::write(&file, b"1").unwrap();
+    let file = file.to_str().unwrap();
+
+    for command in ["scan", "duplicates", "suggest"] {
+        let output = unhoard_keeping_in(data.path(), &[command, file, "--json"]);
+
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        assert!(output.stdout.is_empty(), "{command}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("unhoard: cannot scan {file}: it is a file, scan the folder that holds it\n"),
+            "{command}"
+        );
+    }
+}
+
+/// As the paths of the scan are written, so that one path has one spelling.
+#[test]
+fn a_typed_path_that_is_not_unicode_is_written_as_those_of_the_scan_are() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let odd = OsString::from_wide(&[u16::from(b'a'), 0xd800, u16::from(b'b')]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .arg("delete")
+        .arg(folder.path().join(odd))
+        .args(["--dry-run", "--json"])
+        .env("LOCALAPPDATA", data.path())
+        .output()
+        .unwrap();
+
+    // Nothing at all could be done.
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let missing = report["missing"][0].as_str().unwrap();
+    assert!(missing.ends_with("\\a<U+D800>b"), "{missing}");
 }

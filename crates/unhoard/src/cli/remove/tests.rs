@@ -284,8 +284,9 @@ fn a_dry_run_only_lists() {
         (&[OLD, "--dry-run", "--yes"], 0),
         (&[OLD, "--dry-run", "--permanently"], 0),
         (&[OLD, r"C:\dl\typo", "--dry-run"], 3),
-        (&[OLD, r"C:\dl\typo", "--dry-run", "--yes"], 3),
-        (&[r"C:\dl\typo", "--dry-run"], 3),
+        // With --yes the real run would move nothing at all.
+        (&[OLD, r"C:\dl\typo", "--dry-run", "--yes"], 1),
+        (&[r"C:\dl\typo", "--dry-run"], 1),
     ] {
         for answers in [None, Some(&[][..])] {
             let pc = Pc::new(downloads);
@@ -301,7 +302,7 @@ fn a_dry_run_only_lists() {
             let asks = ran.out.contains("After the move Unhoard would ask");
             assert_eq!(asks, line.contains(&"--permanently"));
             let warns = ran.err.contains("Without --dry-run nothing would be done");
-            assert_eq!(warns, line.contains(&"--yes") && exit == 3, "{}", ran.err);
+            assert_eq!(warns, line.contains(&"--yes") && exit == 1, "{}", ran.err);
             untouched(&pc);
         }
     }
@@ -1226,7 +1227,7 @@ fn json_has_the_action_that_gave_the_outcome() {
 }
 
 #[test]
-fn a_dry_run_with_yes_was_not_stopped_by_a_warning() {
+fn a_dry_run_with_yes_and_a_warning_ends_as_the_run_would_but_nothing_stopped_it() {
     let pc = Pc::new(downloads);
     pc.places
         .borrow_mut()
@@ -1234,7 +1235,7 @@ fn a_dry_run_with_yes_was_not_stopped_by_a_warning() {
 
     let ran = delete(&pc, &[OLD, "--dry-run", "--yes", "--json"], None);
 
-    assert_eq!(ran.exit, 0);
+    assert_eq!(ran.exit, 4);
     assert!(ran.json()["stopped"].is_null());
 }
 
@@ -1503,6 +1504,7 @@ fn exit_1_is_nothing_done() {
         &[
             (&[TYPO, APP], Some(&[]), as_it_is),
             (&[TYPO, APP], None, as_it_is),
+            (&[APP, "--dry-run"], None, as_it_is),
             (&[OLD, TYPO, "--yes"], None, as_it_is),
             (&[OLD, APP, "--yes"], None, as_it_is),
             (&[SETUP], Some(&["yes"]), no_bin_for_setup),
@@ -1535,7 +1537,6 @@ fn exit_3_is_partly_done() {
             (&[OLD, APP], Some(&["yes"]), as_it_is),
             (&[OLD, SETUP], Some(&["yes"]), no_bin_for_setup),
             (&[OLD, TYPO, "--dry-run"], None, as_it_is),
-            (&[APP, "--dry-run"], None, as_it_is),
             // All is in the Bin, and the log does not say so.
             (&[OLD], Some(&["yes"]), |pc| pc.log_broken.set(true)),
         ],

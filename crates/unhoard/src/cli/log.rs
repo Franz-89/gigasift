@@ -81,7 +81,7 @@ fn write_json(history: &History, top: usize, out: &mut impl Write) -> io::Result
                 "detail": words::ending(ending, Context::of(entry.action), size),
                 "started": entry.started,
                 "ended": entry.ended,
-                "size": entry.size,
+                "logical": entry.size,
                 "path": path_of(entry),
             })
         })

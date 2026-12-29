@@ -28,7 +28,7 @@ use unhoard_actions::{
     Status, Stop, Warning,
 };
 use unhoard_archive::{ErrorKind, Reason as ZipReason};
-use unhoard_core::scan::ScanError;
+use unhoard_core::scan::{Method, ScanError};
 use unhoard_dupes::{KeepReason, Kind, Mismatch, UnreadCause, VerifyError};
 use unhoard_rules::{Action as Proposed, Level, RuleId, Suggestion, Thresholds};
 use unhoard_win::act::places::PlacesError;
@@ -538,6 +538,20 @@ pub fn keep_reason_name(why: KeepReason) -> &'static str {
 }
 
 // The search for duplicates.
+
+pub fn group_kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Files => "files",
+        Kind::Folders => "folders",
+    }
+}
+
+pub fn method_name(method: Method) -> &'static str {
+    match method {
+        Method::FileIndex => "file_index",
+        Method::Walk => "walk",
+    }
+}
 
 pub fn group_kind(kind: Kind) -> &'static str {
     match kind {

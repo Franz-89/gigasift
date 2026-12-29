@@ -87,7 +87,7 @@ fn json_lists_every_entry_the_newest_first() {
                     "detail": "not finished: interrupted, or still going on",
                     "started": 1_798_553_300,
                     "ended": null,
-                    "size": 2048,
+                    "logical": 2048,
                     "path": "D:\\folder",
                 },
                 {
@@ -98,7 +98,7 @@ fn json_lists_every_entry_the_newest_first() {
                     "detail": "deleted for good",
                     "started": 1_798_553_200,
                     "ended": 1_798_553_201,
-                    "size": 10,
+                    "logical": 10,
                     "path": "C:\\old\tname",
                 },
                 {
@@ -109,7 +109,7 @@ fn json_lists_every_entry_the_newest_first() {
                     "detail": "moved to the Recycle Bin, its space is not free yet",
                     "started": 1_798_553_105,
                     "ended": 1_798_553_106,
-                    "size": 1_048_576,
+                    "logical": 1_048_576,
                     "path": "C:\\dir\\file",
                 },
             ],
@@ -210,7 +210,7 @@ fn top_keeps_the_newest() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|entry| entry["size"].as_u64().unwrap())
+        .map(|entry| entry["logical"].as_u64().unwrap())
         .collect();
     assert_eq!(sizes, [2048, 10]);
 }
@@ -238,7 +238,7 @@ fn fifty_entries_are_shown_if_no_number_is_given() {
     let entries = report["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 50);
     assert_eq!(
-        (&entries[0]["size"], &entries[49]["size"]),
+        (&entries[0]["logical"], &entries[49]["logical"]),
         (&json!(60), &json!(11))
     );
 }
@@ -386,5 +386,5 @@ fn a_time_with_no_date_keeps_the_columns_and_absurd_sizes_are_written() {
         "{text}"
     );
     assert_eq!(report["entries"][1]["started"], 999_999_999_999_i64);
-    assert_eq!(report["entries"][1]["size"], u64::MAX);
+    assert_eq!(report["entries"][1]["logical"], u64::MAX);
 }

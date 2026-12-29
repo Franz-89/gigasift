@@ -83,9 +83,14 @@ fn text(name: &[u8]) -> String {
     text
 }
 
-/// A path for the terminal. JSON takes paths as they are.
+/// A path for JSON, as those of a scan are written: see [`text`].
+pub fn spelled(path: &Path) -> String {
+    text(path.as_os_str().as_encoded_bytes())
+}
+
+/// A path for the terminal.
 pub fn path(path: &Path) -> String {
-    printable(&text(path.as_os_str().as_encoded_bytes()))
+    printable(&spelled(path))
 }
 
 /// The names of a path, the root first, joined as Windows writes them.
