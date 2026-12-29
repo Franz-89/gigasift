@@ -1213,3 +1213,32 @@ fn a_folder_that_no_zip_would_be_made_of_is_refused_before_it_is_read() {
     assert_eq!(answer, Some(Answer::ZipRefused(folder)));
     assert_eq!(counted.items(), 0);
 }
+
+/// What `delete` would refuse for its name, or for that of a folder it lies in.
+#[test]
+fn nothing_by_a_name_that_cannot_be_opened_is_proposed() {
+    let sim = Sim::new();
+    let full = |below: &str| {
+        let temp = sim.at(r"Users\me\AppData\Local\Temp");
+        format!(r"\\?\{}\{below}", temp.display())
+    };
+    fs::create_dir(full("old.")).unwrap();
+    for below in [r"old.\inside.log", "dotted.log.", "free.log"] {
+        fs::write(full(below), vec![1; 100_000]).unwrap();
+        age(Path::new(&full(below)), 30);
+    }
+    age(Path::new(&full("old.")), 30);
+
+    let (tree, known) = sim.known("", nothing_protected());
+    let asked = known.with_facts(&[], |facts| suggest(&tree, facts));
+    let free = node(&tree, r"Users\me\AppData\Local\Temp\free.log");
+    assert_eq!(asked.questions, [Question::InUse(free)]);
+
+    // Also in all of a scan made inside such a folder.
+    let root = PathBuf::from(full("old."));
+    let tree = scan(&root);
+    let known = sim.gather(&tree, &root, &nothing_protected());
+    known.with_facts(&[], |facts| {
+        assert!(facts.kept.contains(&node(&tree, "inside.log")));
+    });
+}

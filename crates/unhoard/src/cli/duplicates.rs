@@ -14,6 +14,7 @@ use unhoard_win::act::places::protected_places;
 use unhoard_win::act::{DupeSource, WinPlatform, excluded_from_chosen_folder};
 use unhoard_win::facts::folders_of_passage;
 use unhoard_win::fingerprints::Fingerprints;
+use unhoard_win::locate::{Refusal, loses_a_name};
 use unhoard_win::scanner::Target;
 use unhoard_win::store::Store;
 use unhoard_win::volume::{DriveKind, Volume, volume_of};
@@ -22,7 +23,7 @@ use super::args::DuplicatesArgs;
 use super::remove::{self, has_all_names};
 use super::scan::{full_path, open_watched, save_watched, target_of};
 use super::{Exit, Failure};
-use crate::show::{envelope, printable, size};
+use crate::show::{envelope, printable, size, spelled};
 use crate::terminal::{Talk, progress, say, terminal, watch_saying};
 use crate::words;
 
@@ -40,6 +41,11 @@ fn search_line(progress: &Progress) -> String {
 const SOLID_STATE_READERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure> {
+    // What acts gives no advice to write the name in full: it would not act on it then either.
+    if args.delete.is_some() && loses_a_name(&args.target) {
+        let why = io::Error::from(Refusal::DotOrSpace);
+        return Ok(failed(&format!("{}: {why}", spelled(&args.target))));
+    }
     // Before the search, which can take long.
     if args.delete.is_some() && !terminal().is_interactive() {
         return Err(Failure::Usage(words::NO_TERMINAL_TO_CHOOSE));

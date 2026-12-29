@@ -717,6 +717,54 @@ fn a_typed_name_that_ends_in_a_dot_is_refused_by_every_command() {
         "{report:#}"
     );
     assert_eq!(report["refused"][0]["path"], typed.as_str(), "{report:#}");
+
+    // What acts gives no advice that would only lead to the next refusal.
+    for line in [
+        &["delete", &typed, "--dry-run"][..],
+        &["zip", &typed, "--dry-run"],
+        &["duplicates", &typed, "--delete"],
+    ] {
+        let output = unhoard_keeping_in(data.path(), line);
+        let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&output.stderr));
+        assert!(said.contains("does not remove or zip"), "{line:?}: {said}");
+        assert!(!said.contains("write \\\\?\\"), "{line:?}: {said}");
+        assert_eq!(output.status.code(), Some(1), "{line:?}: {said}");
+    }
+}
+
+#[test]
+fn a_name_that_ends_in_a_dot_written_in_full_is_read_and_not_acted_on() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let folder = format!(r"\\?\{}\old.", files.path().display());
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(format!(r"{folder}\{name}"), vec![7_u8; 2 << 20]).unwrap();
+    }
+
+    for command in ["scan", "suggest", "duplicates"] {
+        let output = unhoard_keeping_in(data.path(), &[command, &folder, "--json"]);
+
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{command}: {errors}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        match command {
+            "scan" => assert_eq!(report["files"], 2, "{report:#}"),
+            "duplicates" => assert_eq!(report["group_count"], 1, "{report:#}"),
+            _ => assert_eq!(report["suggestions"].as_array().unwrap().len(), 0),
+        }
+    }
+
+    let file = format!(r"{folder}\one.bin");
+    let output = unhoard_keeping_in(data.path(), &["delete", &file, "--dry-run", "--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["refused"][0]["reason"], "unopenable_name",
+        "{report:#}"
+    );
+    let why = report["refused"][0]["detail"].as_str().unwrap();
+    assert!(why.contains("does not remove or zip"), "{why}");
 }
 
 #[test]

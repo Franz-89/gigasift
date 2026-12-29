@@ -218,9 +218,14 @@ ARM. It has not been tried on Windows 10: see [docs/recycle-bin.md](docs/recycle
 ## Names that end in a dot or a space
 
 Windows reads `D:\old.` as `D:\old`, so Unhoard takes no name that ends in a dot or a space as it
-is typed: it says so instead of choosing one of the two. To mean the name as it is, write `\\?\`
-before the whole path, as in `\\?\D:\old.`. A path with such a name, or with the name of a device
-such as `CON`, is printed that way, so that it can be copied back.
+is typed: it says so instead of choosing one of the two. `scan`, `suggest` and `duplicates` read such
+a name written with `\\?\` before the whole path, as in `\\?\D:\old.`. `delete`, `zip` and
+`duplicates --delete` do not remove or zip anything by such a name, nor what lies in a folder with
+one, however it is written: most of Windows drops the ending and finds another file by it. `suggest`
+proposes none of it, and `duplicates --delete` shows such a copy as one that stays, which cannot be
+the copy that the others are compared with. A path that the Windows Unhoard runs on would read as
+another one, as with such a name or, in some versions, that of a device such as `CON`, is printed with
+`\\?\` in front.
 
 ## With and without administrator rights
 

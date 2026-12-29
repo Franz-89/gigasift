@@ -53,7 +53,8 @@ pub enum Refusal {
     Nul,
     Wildcard,
     Device,
-    /// A name ends in a dot or a space in a path not written in full.
+    /// A name ends in a dot or a space in a path not written in full. What acts says this: it
+    /// would not act on the name written in full either.
     DotOrSpace,
     /// The root of a drive, share or volume.
     Root,
@@ -105,7 +106,8 @@ impl fmt::Display for Refusal {
             }
             Self::Device => "this is the name of a device, not of a file or folder",
             Self::DotOrSpace => {
-                r"a name ends in a dot or a space, which Windows would leave out: write \\?\ before the whole path to mean the name as it is"
+                "a name ends in a dot or a space, which most of Windows drops and so finds another \
+                 file: Unhoard does not remove or zip anything by such a name"
             }
             Self::Root => "the root of a drive or of a volume cannot be chosen",
             Self::MountedVolume => {

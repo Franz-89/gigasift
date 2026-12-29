@@ -13,13 +13,14 @@ use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use unhoard_actions::{Entry, Failure, Kind, State};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Method;
+use unhoard_core::tree::{NodeId, Tree};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND,
@@ -613,7 +614,10 @@ fn exact_name(bytes: &[u8]) -> Result<OsString, Failure> {
     // Such a name can be on the disk, but most of Windows drops the ending and finds another
     // file by it.
     if matches!(bytes.last(), Some(b'.' | b' ')) {
-        return Err(refused("the name ends in a dot or a space"));
+        return Err(refused(
+            "a name in its path ends in a dot or a space, which most of Windows drops and so finds \
+             another file",
+        ));
     }
     // In a listing these stand for other characters, and no program of Windows can use them.
     if bytes.iter().any(|byte| b"*?<>\"".contains(byte)) {
@@ -629,6 +633,19 @@ pub fn unopenable(name: &[u8]) -> Option<String> {
         Failure::Other(why) => why,
         other => format!("{other:?}"),
     })
+}
+
+/// [`unopenable`] of the entry and of every folder it lies in, also of those above the scanned one:
+/// a scan of the whole volume and one of a folder of it must not answer differently.
+pub fn unopenable_in(tree: &Tree, node: NodeId) -> Option<String> {
+    let path = tree.path(node);
+    let (root, below) = path.split_first()?;
+    let root = os_name(root);
+    let above = Path::new(&root).components().filter_map(|part| match part {
+        Component::Normal(name) => Some(name.as_encoded_bytes()),
+        _ => None,
+    });
+    above.chain(below.iter().copied()).find_map(unopenable)
 }
 
 pub(super) const CLOUD_ONLY: &str =

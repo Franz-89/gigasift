@@ -114,7 +114,7 @@ fn a_name_that_cannot_be_opened_is_refused_in_the_list() {
     let ran = delete(&pc, &[OLD, r"C:\dl\notes.", "--dry-run"], None);
 
     assert_eq!(ran.exit, 3, "{}{}", ran.out, ran.err);
-    let told = "  \\\\?\\C:\\dl\\notes.\n      the name ends in a dot or a space\n";
+    let told = "  \\\\?\\C:\\dl\\notes.\n      Unhoard does not remove or zip it: a name in its path ends in a dot or a space, which most of Windows drops and so finds another file\n";
     assert!(ran.out.contains(told), "{}", ran.out);
     assert!(ran.out.contains("1 item, 4.0 MiB"), "{}", ran.out);
 }
@@ -165,4 +165,23 @@ fn a_run_without_a_terminal_advises_yes_only_where_it_would_help() {
 
     assert!(ran.err.contains("no terminal"), "{}", ran.err);
     assert!(!ran.err.contains("--yes"), "{}", ran.err);
+}
+
+/// A scan of the whole volume and one of the folder around the item must not answer differently.
+#[test]
+fn nothing_in_a_folder_that_cannot_be_opened_by_its_name_is_acted_on() {
+    for elevated in [false, true] {
+        let mut pc = Pc::new(|disk| disk.file(r"C:\dl\old.\a.bin", 1 << 20));
+        pc.elevated = elevated;
+
+        let ran = delete(&pc, &[r"C:\dl\old.\a.bin", "--dry-run", "--json"], None);
+
+        let refused = &ran.json()["refused"][0];
+        assert_eq!(
+            refused["reason"], "unopenable_name",
+            "{}{}",
+            ran.out, ran.err
+        );
+        untouched(&pc);
+    }
 }

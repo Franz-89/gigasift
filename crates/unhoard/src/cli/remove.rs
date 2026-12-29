@@ -8,8 +8,7 @@ use std::sync::Arc;
 
 use unhoard_actions::{Choice, Irrevocable, Plan, Refusal, Request};
 use unhoard_core::scan::Progress;
-use unhoard_core::tree::{NodeId, Tree};
-use unhoard_win::act::unopenable;
+use unhoard_win::act::unopenable_in;
 use unhoard_win::locate;
 
 use super::args::{RemoveArgs, Verb};
@@ -315,7 +314,7 @@ fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
             Ok(request) => match unopenable_in(scanned.tree(), request.node) {
                 Some(why) => {
                     let path = joined(scanned.tree().path(request.node));
-                    report.refuse(path, words::UNOPENABLE_NAME, why);
+                    report.refuse(path, words::UNOPENABLE_NAME, words::not_acted_on(&why));
                 }
                 None => requests.push(*request),
             },
@@ -350,11 +349,6 @@ fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
             Ok(None)
         }
     }
-}
-
-/// Why an entry, or a folder on the way to it below the root, cannot be opened by its name.
-fn unopenable_in(tree: &Tree, node: NodeId) -> Option<String> {
-    tree.path(node).into_iter().skip(1).find_map(unopenable)
 }
 
 /// Shows the list and asks. `None` if the move is to begin, or else how the command ends with

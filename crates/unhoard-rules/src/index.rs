@@ -50,11 +50,11 @@ pub(crate) const HOLDS_PLACE: u32 = 1 << 17;
 /// Inherited: the node is or is below a system, program, application data,
 /// temporary, recycle bin or other profile place. No place inside opens it.
 pub(crate) const CLOSED: u32 = 1 << 18;
-/// Where no file is the user's to sort out.
 /// Whoever acts would refuse to remove the node. Said of the node alone.
 pub(crate) const KEPT: u32 = 1 << 19;
 /// The name a zip of the folder would take is taken: none would be made.
 pub(crate) const ZIPPED: u32 = 1 << 20;
+/// Where no file is the user's to sort out.
 pub(crate) const NOT_OWN: u32 = HIDDEN | SYSTEM | PRIVATE | PROGRAM | CLOSED;
 
 #[derive(Clone, Copy, Default)]

@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use unhoard_core::scan::{FullScanReason, Method, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_win::locate::{Refusal, has_wildcard, loses_a_name};
+use unhoard_win::locate::{has_wildcard, loses_a_name};
 use unhoard_win::scanner::{NtfsScanner, Target, method_for};
 use unhoard_win::store::{Opened, Store, open_unsaved};
 use unhoard_win::volume::{Volume, is_elevated, plain_root, used_space, volume_of};
@@ -105,7 +105,7 @@ pub(super) fn target_of(path: &Path) -> Result<(Target, Option<Volume>), Failure
     let fail = |error: io::Error| Failure::Scan(path.to_path_buf(), error.into());
     // Before anything is looked up: what is scanned must be what was typed.
     if loses_a_name(path) {
-        return Err(fail(Refusal::DotOrSpace.into()));
+        return Err(fail(io::Error::other(words::WRITE_IN_FULL)));
     }
     let root = absolute(path).map_err(fail)?;
     if root.is_file() {

@@ -1535,6 +1535,18 @@ pub fn not_asked(why: &str) -> String {
 
 pub const NOT_ASKED_NAME: &str = "not_asked";
 /// Of an entry that was refused for its name.
+/// What reading commands say of a typed name that Windows would take for another one.
+pub const WRITE_IN_FULL: &str = r"a name ends in a dot or a space, which Windows would leave out: write \\?\ before the whole path to mean the name as it is";
+
+/// Why an entry is left for its name.
+pub fn not_acted_on(why: &str) -> String {
+    format!("Unhoard does not remove or zip it: {why}")
+}
+
+/// Of a copy that can be neither removed nor relied on.
+pub const UNOPENABLE_STAYS: &str =
+    "that one cannot be the copy that stays: Unhoard cannot read it by its name";
+
 pub const UNOPENABLE_NAME: &str = "unopenable_name";
 
 /// `advise` is whether `--yes` would go on with the list.

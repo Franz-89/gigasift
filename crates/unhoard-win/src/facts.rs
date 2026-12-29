@@ -29,7 +29,7 @@ use crate::act::places::{
     Below, KnownFolders, Looked, Protected, Share, descend, entry, is_remote, known_folder,
     known_folders, resolve,
 };
-use crate::act::{ArchivePlatform, no_archive};
+use crate::act::{ArchivePlatform, no_archive, unopenable, unopenable_in};
 use crate::relative::{SHARE_ALL, open_at};
 use crate::store::current_user;
 use crate::volume::QuietErrors;
@@ -54,7 +54,7 @@ pub struct Known {
     cloud_drive: bool,
     whole_volume: bool,
     places: Vec<Place>,
-    /// What the guard of the actions refuses to remove.
+    /// What the actions would refuse to remove.
     kept: Vec<NodeId>,
     running: Option<Vec<String>>,
     unreadable: Vec<NodeId>,
@@ -103,11 +103,7 @@ impl Known {
         let root = PathBuf::from(verbatim(&absolute(root)?));
         // The very judge that whoever acts asks, so that the two cannot drift apart.
         let guard = Guard::new(tree, &protected.places).map_err(io::Error::other)?;
-        let kept = (0..tree.id_limit() as u32)
-            .map(NodeId)
-            .filter(|&node| tree.contains(node))
-            .filter(|&node| matches!(guard.verdict(node), Verdict::Refused(_)))
-            .collect();
+        let kept = kept(tree, &guard);
         Ok(Self {
             root,
             now: unix_now(),
@@ -358,6 +354,22 @@ impl Known {
         });
         Some(path.into())
     }
+}
+
+/// What the actions would not remove: what `guard` refuses, and what is or lies in a name that
+/// nothing can be opened by.
+fn kept(tree: &Tree, guard: &Guard<'_>) -> Vec<NodeId> {
+    let mut kept = Vec::new();
+    let root = tree.root();
+    let mut stack = vec![(root, unopenable_in(tree, root).is_some())];
+    while let Some((node, above)) = stack.pop() {
+        let unopenable = above || (node != root && unopenable(tree.name(node)).is_some());
+        if unopenable || matches!(guard.verdict(node), Verdict::Refused(_)) {
+            kept.push(node);
+        }
+        stack.extend(tree.children(node).map(|child| (child, unopenable)));
+    }
+    kept
 }
 
 /// Downloads, the desktop and the temporary folders of the tree, for

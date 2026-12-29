@@ -357,7 +357,7 @@ mod tests {
             (&[r"D:\", "old.", "a.bin"][..], r"\\?\D:\old.\a.bin"),
             (&[r"D:\", "old ", "a.bin"], r"\\?\D:\old \a.bin"),
             (&[r"D:\", "a.bin."], r"\\?\D:\a.bin."),
-            (&[r"D:\", "old", "CON"], r"\\?\D:\old\CON"),
+            // A device on every version of Windows.
             (&[r"D:\", "nul"], r"\\?\D:\nul"),
             (
                 &[r"\\server\share", "old.", "a"],
@@ -370,6 +370,14 @@ mod tests {
         ] {
             assert_eq!(joined(names.iter().map(|name| name.as_bytes())), shown);
         }
+        // Whether this one is depends on the version, which is asked and not assumed.
+        let plain = r"D:\old\CON";
+        let read = std::path::absolute(plain).unwrap();
+        let shown = match read.as_os_str() == plain {
+            true => plain.to_owned(),
+            false => format!(r"\\?\{plain}"),
+        };
+        assert_eq!(joined([&br"D:\"[..], b"old", b"CON"]), shown);
         assert_eq!(disk(Path::new(r"D:\old.\a")), r"\\?\D:\old.\a");
         assert_eq!(disk(Path::new(r"D:\old\a")), r"D:\old\a");
         // What was typed is told as it was typed.
