@@ -440,7 +440,9 @@ impl Walk<'_> {
                 modified: entry.modified,
                 flags,
             });
-            // Opening a folder that is all in the cloud would fetch it.
+            // Opening a folder that is all in the cloud would fetch it. One that is flagged as
+            // away for another reason is listed: all below it would be missing from the tree
+            // otherwise, and a listing fetches the content of no file.
             let remote = entry.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
             if directory && !flags.contains(Flags::LINK) && !remote {
                 state.pending.push(Pending {

@@ -26,8 +26,9 @@ pub(crate) fn is_cloud(tag: u32) -> bool {
 /// whoever acts asks again. `tag` is zero where it is not at hand, which leaves the holes untold.
 ///
 /// The tag of a cloud alone does not say it, as it stays on a file that has been downloaded. Where
-/// the filter of the cloud does not run, nothing asks for a recall, and what is missing shows only
-/// as holes under that tag.
+/// the filter of the cloud does not run, nothing asks for a recall, and all that tells of what is
+/// missing is that the file is marked as sparse. A file can be marked so and have no hole: it
+/// counts too, which is the safe side.
 pub(crate) fn is_away(attributes: u32, tag: u32) -> bool {
     let away = FILE_ATTRIBUTE_RECALL_ON_OPEN
         | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS

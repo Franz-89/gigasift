@@ -2797,7 +2797,8 @@ fn names_that_differ_only_in_case_are_never_taken_for_one_another() {
     let system = &volume.file_system;
     println!("{system}: fsutil {told}, two files {two}");
     assert_eq!(two, told.success());
-    assert!(two || system != "NTFS");
+    // Where the property is kept, it was really set.
+    assert!(two || !matches!(system.as_str(), "NTFS" | "ReFS"));
     if !two {
         fs::remove_dir_all(&folder).unwrap();
         return;
@@ -2806,7 +2807,7 @@ fn names_that_differ_only_in_case_are_never_taken_for_one_another() {
     let made = Alias::new(
         "net",
         &["share", &format!("{name}={}", folder.display())],
-        ["share", name, "/delete"],
+        ["share", name, "/delete", "/y"],
     );
     let share = PathBuf::from(format!(r"\\localhost\{name}"));
     for (way, path, exact) in [
@@ -2823,8 +2824,14 @@ fn names_that_differ_only_in_case_are_never_taken_for_one_another() {
                 .and_then(|held| platform.state(&held));
             println!("{system}, {way}, {name}: {found:?}");
             match found {
-                Ok(state) => assert_eq!(state.logical, content.len() as u64, "{way}, {name}"),
-                Err(_) => assert!(!exact, "{way}, {name}"),
+                Ok(state) if exact => {
+                    assert_eq!(state.logical, content.len() as u64, "{way}, {name}")
+                }
+                // Windows refuses to say through a share which of the two is meant.
+                Err(Failure::Other(why)) if !exact => {
+                    assert!(why.contains("os error 442"), "{way}, {name}: {why}")
+                }
+                other => panic!("{way}, {name}: {other:?}"),
             }
         }
     }
