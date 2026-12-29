@@ -12,12 +12,17 @@ holds. How the Recycle Bin behaves, and how an item is moved into it, is in
   copies are worked out from the scan; before anything moves or goes, the item is opened, held and
   checked again, and a copy that must stay is looked for on the disk (A118).
 - A program acts only through `operate`, `free` and `delete_for_good` (A93, A131).
-- **Never deleted:** what is protected (Windows, the folders around programs and profiles,
-  installed programs, other profiles, the program's own data, system entries at the root of a
-  volume), what is only in the cloud, what a program has open, the target of a link, and anything
-  that was not shown for approval.
-- **Last copies:** a plan of the members of a group alone never takes all of them; taking the last
-  copy in any other way is told first (A66, A132).
+- **Never touched:** what is protected (Windows but for some temporary and crash-dump files,
+  installed programs, other profiles, the program's own data and file, system folders; of the
+  folders around these and of the user only the folder itself), what holds a protected place, the
+  root of the scan, a folder listed twice, an entry without a place, and the target of a link.
+- **Never moved to the Bin:** what is only in the cloud and what another program has open for
+  writing. A file added to a folder during its listing goes with the folder (A12).
+- **Never deleted for good:** a folder in the cloud, a file that a program has open (but see A49),
+  and what was not shown for approval. A file only in the cloud can be, after the second review has
+  warned of it.
+- **Last copies:** while the tree has another member as the search saw it, a plan of the members of
+  a group alone never takes all of them; a last copy that goes is told first (A66, A132).
 - **What lies in a Bin is no copy**, whether it is Windows' own or that of a NAS (A142, A143).
 - **Looked at again before `free`:** the entry in the Bin is the one that was moved, and the archive
   or the copy that stands for it is still there, unchanged and held (A64, A121). Else it stays in
@@ -81,12 +86,13 @@ holds. How the Recycle Bin behaves, and how an item is moved into it, is in
 
 ### Opening an item and knowing it again
 
-- **A11, A124** where a volume gives no lasting id (exFAT, and ReFS where an id does not fit 64
-  bits), an item is known by path, kind, size and date to the second. The duplicate search tells a
-  file with a lasting id by size, date and id, any other by size, date and whole path; a folder by
-  names, structure and files — only a replacement made on purpose has all of them equal — cost: such
-  a replacement goes to the Bin, or for good after the second confirmation; on FAT and exFAT a
-  renamed or moved copy does not count until a new search.
+- **A11, A124, A115** where a volume gives no lasting id (exFAT, and ReFS where an id does not fit
+  64 bits), an item is known by path, kind, size and date to the second. The duplicate search tells a
+  file with a lasting id by size, date and id, and a folder by one sum over the names, structure and
+  files of all it holds, with its path if one of these files has no lasting id. The ids of folders
+  are left out, as a scan may make them up — only a replacement made on purpose has all of them
+  equal — cost: such a replacement goes to the Bin, or for good after the second confirmation; on
+  FAT and exFAT a renamed or moved copy does not count until a new search.
 - **A12** a file added to a folder already listed, while the listing goes on, goes to the Bin with
   the folder, and `delete` never removes what was not approved — it is the same case as one added
   right after the listing — cost: the user finds that file in the Bin.
@@ -110,12 +116,13 @@ holds. How the Recycle Bin behaves, and how an item is moved into it, is in
 ### Duplicates and archives: what is read
 
 - **A35** files compressed for programs (WOF) and deduplicated files are read through their filter,
-  so with their real content; any other reparse point that is not a link is refused as a duplicate —
-  cost: files of rare storage systems are never called duplicates.
+  so with their real content, and so is a file synced with a cloud that is wholly here; any other
+  reparse point that is not a link is refused as a duplicate — cost: files of rare storage systems
+  are never called duplicates.
 - **A36** a file that somebody has open for writing is in use; duplicates are compared byte by byte
-  right before the move, and are only moved to the Bin — a program that wrote through a mapping
-  after closing the file is told by nobody — cost: the file in the Bin can be newer than the copy
-  that stays.
+  right before the move, and again before a deletion for good (A108) — a program that wrote through
+  a mapping after closing the file is told by nobody — cost: the copy that goes can be newer than
+  the one that stays.
 - **A37, A39, A68** nothing is zipped where the volume keeps no time of the last change (FAT, exFAT)
   or is a network one, as minutes pass between reading and check; duplicates are allowed, being read
   again right before the move. Where there is no such time, `free` keeps in the Bin what a copy or
@@ -156,9 +163,6 @@ holds. How the Recycle Bin behaves, and how an item is moved into it, is in
   no junction, while the open card does — cost: none known.
 - **A60** "too large" is what would not fit even in an empty Bin; shares and removable drives are
   "not supported" — "full" would make people empty the Bin for nothing — cost: none.
-- **A70, A81** the public functions take no path for the log: it is always in the program's own
-  folder, in a folder of its own, so that the folder above may be a link or a volume root — cost:
-  none.
 - **A75, A101, A80** the call that makes the Bin of a volume can answer success with the folder of
   the user missing; it is asked again after 100 ms, 300 ms and 1 s, and no folder of the Bin is ever
   made by us. It was seen with volumes mounted a moment before, where a refusal that changes nothing
@@ -231,6 +235,9 @@ holds. How the Recycle Bin behaves, and how an item is moved into it, is in
   in the held private folder a log that is a link, not a plain file or has more than one name is
   refused. Nothing is guessed from the content — a swap needs somebody who can write in the program's
   folder — cost: lines added to a file that the user put there on purpose.
+- **A70, A81** the public functions take no path for the log: it is always in the program's own
+  folder, in a folder of its own, so that the folder above may be a link or a volume root — cost:
+  none.
 - **A71** the log does not name an archive whose original stayed, and it exceeds its limit when it
   cannot be compacted — the intent names the folder, beside which the archive is; an operation is not
   refused for that — cost: a log above 8 MiB.
@@ -242,18 +249,19 @@ holds. How the Recycle Bin behaves, and how an item is moved into it, is in
   that a program uses only `operate`, `free` and `delete_for_good` — the trait belongs to another
   crate, tests need it, and such code can call Windows directly — cost: the compiler does not stop a
   mistake in our own interface.
-- **A94, A139** `operate` reads the protected places anew at the start and once more after the
-  preparation, and does nothing at all if an item is no longer allowed or has a warning that was not
-  shown; the groups given must be those shown at the review. Places are not read for each item — it
-  would cost time on every operation and some instant would stay — cost: a folder that becomes synced
-  while an operation runs is not noticed.
+- **A94, A139** `operate` and `delete_for_good` read the protected places anew at the start and once
+  more after the preparation, and do nothing at all if an item is no longer allowed or has a warning
+  that was not shown; the groups given to `operate` must be those shown at the review. Places are not
+  read for each item — it would cost time on every operation and some instant would stay — cost: a
+  folder that becomes synced while an operation runs is not noticed.
 - **A95, A105** `delete_for_good` is public, with log, places and copy checks, for what the Bin does
   not take, and returns a plain outcome — otherwise every program would build it — cost: none known.
 - **A96** `Journal::open_exact` takes a path as given, for a caller that resolved and holds the
   folder, and a reviewed final plan gives its tree — cost: two more public functions.
 - **A102, A103** every tree gets a number when built or loaded, kept by updates and clones, not saved;
-  `operate` refuses another tree. `free` does not: the scan is refreshed after every operation, and
-  `free` is guarded by volume, folder and receipts — cost: a new scan needs a new platform.
+  `operate` refuses another tree, and `delete_for_good` takes only a review made for the tree of its
+  platform. `free` does not ask: the scan is refreshed after every operation, and `free` is guarded
+  by volume, folder and receipts — cost: a new scan needs a new platform.
 - **A108, A112** for a duplicate file, what was seen through the handle that read it must be what the
   deleting handle sees. Where the volume tells no change (FAT, exFAT), and inside a duplicate folder,
   the check of the scan stands — cost: a write that hides itself there.
@@ -266,8 +274,6 @@ holds. How the Recycle Bin behaves, and how an item is moved into it, is in
   number in the tree. A member counts as taken by path alone, and as staying only if found as noted
   and untouched by the plan — a wrong "first operation" cannot then be written — cost: members
   renamed since count as gone, a warning too many.
-- **A115** a folder that is to stay is compared by one sum over relative path, kind, size, date and id
-  of every entry; a file with several names by id and date — cost: one walk over the noted folders.
 - **A118** before an item is touched, for every group it takes from and that was not told as lost,
   one copy that stays must be found on the disk as noted, else the item stays. This replaces counting
   updates of the tree and records of earlier operations and reviews (**A107, A116, A117**): stale
@@ -313,10 +319,10 @@ holds. How the Recycle Bin behaves, and how an item is moved into it, is in
   again right before the first item. A second synced folder inside an item already shown as holding
   one does not stop the operation — the user was told that the deletion reaches the cloud — cost: it
   reaches one more folder than the text named.
-- **A140** an index scan flags every folder synced with OneDrive as cloud: warning, no zip, no
-  duplicate as a whole. A folder marked offline by hand is not deleted for good — what such a folder
-  lacks cannot be told from the index — cost: an OneDrive user who scans as administrator cannot zip
-  a synced folder.
+- **A140** an index scan flags as cloud every folder synced through the cloud files of Windows
+  (OneDrive and the like): warning, no zip, no duplicate as a whole. A folder marked offline by hand
+  is not deleted for good — what such a folder lacks cannot be told from the index — cost: who scans
+  as administrator cannot zip a synced folder.
 - **A142** what lies in a Bin is never a copy that stays, neither another name of a file nor a member,
   in any folder with that name — it goes when the Bin is emptied — cost: a warning too many for
   whoever keeps files there on purpose.
@@ -345,7 +351,7 @@ Cloud:
 
 - A folder that becomes synced while an operation runs goes unnoticed (A139); a second synced folder
   in an item already told is not named (A137).
-- After an index scan OneDrive folders count as cloud (A140). A downloaded file that stays marked
+- After an index scan all synced folders count as cloud (A140). A downloaded file that stays marked
   sparse under a cloud tag stays flagged.
 - A scan of a share waits for servers of registered places that are off (A138).
 
@@ -359,7 +365,8 @@ Copies and space:
 - A file that lost one of its two names counts as freeing nothing until the next search.
 - A copy that is not read can be changed between the look and the move (A122).
 - An item deleted only in part counts with all its space as still in the Bin.
-- A hard link made after the search can give a warning too many.
+- A hard link made after the search is counted only while the name that the search noted is there;
+  else it can give a warning too many.
 
 The Recycle Bin and the log:
 
@@ -419,16 +426,18 @@ Cost and tidiness:
 
 Tests:
 
-- No test holds: that a file is looked up once per id and ways up are remembered when copies are
-  noted; that sums over member folders are made once; that the end of the log is forced by the three
-  operations; that places are read again after the preparation and not before; the scan of a share
-  or a mounted volume with a Bin in it; the real index scan with the real Bin; freeing only one of two
-  folders that share a file first.
-- Two tests of the mounted volume failed once each for a cause not proven. One test of the journal
-  counts on each test having its own thread. The disk tests of `operate` share one log and need a
-  process each.
+- No test holds: that the size of a file with several names is looked up once, or that ways up are
+  remembered when the copies are noted for an operation; that the three operations force the end of
+  the log; that the second reading of the places comes after the preparation and not only after the
+  log is opened; the scan of a share or a mounted volume with a Bin in it; the real index scan with
+  the real Bin; freeing only one of two folders that share a file first.
+- With a volume mounted in a folder, one test refused once on exFAT for a cause not proven (it now
+  tells the paths) and was once denied its own rename on ARM (it now waits, and no run has shown
+  that wait at work). Another, which asks the place twice, failed once on exFAT.
+- Three tests of the journal count on each having its own thread. The disk tests of `operate` share
+  one log and need a process each.
 - One test of encrypted files runs wherever `GITHUB_ACTIONS` is set although it makes a key for the
-  user; one of the places needs `USERNAME`.
+  user; the tests that close a folder need `USERNAME`.
 
 What a program misses or finds awkward:
 
