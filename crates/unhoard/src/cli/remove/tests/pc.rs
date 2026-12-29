@@ -9,16 +9,18 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use unhoard_actions::{
-    Binned, Deletion, Ending, Entry, Failure, FinalPlan, Guard, Intent, Irrevocable, Kind, Ledger,
-    NoBin, Outcome, Place, PlaceKind, Plan, Platform, Prepared, RecycleError, Size, State, Ticket,
+    Action, Binned, Deletion, Ending, Entry, Failure, FinalPlan, Guard, InBin, Intent, Irrevocable,
+    Item, Kind, Ledger, NoBin, Outcome, Place, PlaceKind, Plan, Platform, Prepared, RecycleError,
+    Size, State, Ticket,
 };
+use unhoard_archive::ErrorKind;
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::{Tree, TreeBuilder};
+use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, Share};
-use unhoard_win::act::{LostCopies, NotBegun};
+use unhoard_win::act::{Altered, LostCopies, NotBegun, Unkept, Withheld};
 use unhoard_win::locate::{Located, Refusal, node};
 use unhoard_win::scanner::{Target, method_for};
 use unhoard_win::store::{Opened, Stages};
@@ -31,6 +33,8 @@ type Entries = BTreeMap<String, State>;
 
 #[derive(Default)]
 pub struct Disk {
+    /// What files take on the disk, where that is not what they hold.
+    pub allocated: HashMap<String, u64>,
     pub entries: Entries,
     /// By the receipt: where it was, and the entries with their old paths.
     pub bin: BTreeMap<u64, (String, Entries)>,
@@ -134,6 +138,23 @@ pub struct Pc {
     pub bin_fails: HashMap<String, Failure>,
     pub lost_copies: Vec<Vec<Vec<u8>>>,
 
+    /// Drives with another free space than the rest.
+    pub free_on: HashMap<String, u64>,
+    /// What the Bin turns out not to take only when it is moved.
+    pub late_no_bin: HashMap<String, NoBin>,
+    /// Its zips are told with the prefix that keeps a long path as it is.
+    pub verbatim_archive: bool,
+    /// Folders whose zip no estimate can be made of.
+    pub untold: HashSet<String>,
+    /// Folders that hold what a zip would not keep, as only reading them tells.
+    pub unfit: HashSet<String>,
+    /// Folders whose zip leaves an unfinished file behind.
+    pub unfinished: HashSet<String>,
+    /// Folders in the Bin of which something turns out not to be in the zip.
+    pub lacking: HashSet<String>,
+    /// The free space of each drive, if not half of it.
+    pub free_space: Option<u64>,
+
     pub out_closed: Cell<bool>,
     pub err_closed: Cell<bool>,
     /// The terminal is gone when a question is to be written.
@@ -188,6 +209,7 @@ impl Pc {
         for (path, state) in disk.entries.iter().filter(|(path, _)| is_below(path, root)) {
             let (folder, name) = path.rsplit_once('\\').unwrap();
             ids.insert(path, state.file_id);
+            let allocated = disk.allocated.get(path).copied();
             builder.add(&Record {
                 file_id: state.file_id,
                 links: &[Link {
@@ -195,7 +217,7 @@ impl Pc {
                     name: name.as_bytes(),
                 }],
                 logical: state.logical,
-                allocated: state.logical,
+                allocated: allocated.unwrap_or(state.logical),
                 modified: state.modified,
                 flags: match state.kind {
                     Kind::File => Flags::default(),
@@ -205,6 +227,13 @@ impl Pc {
             });
         }
         builder.finish()
+    }
+
+    /// All the files below a folder.
+    fn holds(&self, folder: &str) -> u64 {
+        let disk = self.disk.borrow();
+        let below = disk.entries.iter().filter(|(at, _)| is_below(at, folder));
+        below.map(|(_, state)| state.logical).sum()
     }
 
     fn begins(&self, plan_root: &str) -> io::Result<()> {
@@ -320,6 +349,9 @@ impl Platform for Mounted<'_> {
     }
 
     fn recycle(&self, held: Held) -> Result<Option<u64>, RecycleError> {
+        if let Some(&why) = self.0.late_no_bin.get(&held.path) {
+            return Err(RecycleError::NoBin(why));
+        }
         if let Some(why) = self.0.fails.borrow_mut().remove(&held.path) {
             return Err(RecycleError::Failed(why));
         }
@@ -379,6 +411,8 @@ impl Platform for Mounted<'_> {
 pub struct Operated {
     outcome: Outcome<u64>,
     root: String,
+    /// By the folder, where its zip is.
+    zips: HashMap<String, String>,
 }
 
 fn pass<T>(_: &T) -> Result<Prepared, Box<dyn Error + Send + Sync>> {
@@ -440,13 +474,15 @@ impl<'a> Engine for &'a Pc {
     }
 
     fn volume_of(&self, path: &Path) -> Result<Volume, ScanError> {
+        let root = path.to_str().unwrap()[..3].to_owned();
+        let free = self.free_on.get(&root).copied().or(self.free_space);
         Ok(Volume {
-            root: path.to_str().unwrap()[..3].to_owned(),
+            root,
             label: String::new(),
             file_system: "NTFS".to_owned(),
             volume_id: 7,
             total: 1 << 40,
-            free: 1 << 39,
+            free: free.unwrap_or(1 << 39),
             kind: DriveKind::Fixed,
             rotational: None,
         })
@@ -535,6 +571,43 @@ impl<'a> Engine for &'a Pc {
         Ok(Mounted(self))
     }
 
+    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
+        path(&tree.path(node)).into()
+    }
+
+    fn is_there(&self, path: &Path) -> bool {
+        let path = path.to_str().unwrap();
+        let disk = self.disk.borrow();
+        disk.entries.keys().any(|at| at.eq_ignore_ascii_case(path))
+    }
+
+    /// Half of what the folder holds.
+    fn estimate(
+        &self,
+        tree: &Tree,
+        node: NodeId,
+        progress: &Progress,
+    ) -> Result<u64, unhoard_archive::Error> {
+        let folder = path(&tree.path(node));
+        self.note(format!("estimate {folder}"));
+        if progress.is_cancelled() {
+            return Err(ErrorKind::Cancelled.into());
+        }
+        if self.unfit.contains(&folder) {
+            return Err(ErrorKind::Refused(Default::default()).into());
+        }
+        if self.untold.contains(&folder) {
+            return Err(ErrorKind::InUse(folder.into()).into());
+        }
+        Ok(self.holds(&folder) / 2)
+    }
+
+    fn archive(&self, operated: &Operated, item: &[&[u8]]) -> Option<PathBuf> {
+        let zip = operated.zips.get(&path(item))?;
+        let prefix = if self.verbatim_archive { r"\\?\" } else { "" };
+        Some(format!("{prefix}{zip}").into())
+    }
+
     fn operate(
         &self,
         platform: &Mounted<'a>,
@@ -547,8 +620,34 @@ impl<'a> Engine for &'a Pc {
         self.note(format!("operate {root}"));
         self.begins(&root)?;
         let ledger = &mut Paper(self);
-        let outcome = unhoard_actions::run(plan, platform, &mut pass, ledger, progress);
-        Ok(Operated { outcome, root })
+        let tree = plan.tree();
+        let mut zips = HashMap::new();
+        let mut zip = |item: &Item| {
+            if !matches!(item.action, Action::Zip { .. }) {
+                return Ok(Prepared::default());
+            }
+            let folder = path(&tree.path(item.node));
+            let zip = format!("{folder}.zip");
+            if self.unfinished.contains(&folder) {
+                self.note(format!("unfinished {folder}"));
+                return Err(Withheld::Partial {
+                    file: format!("{zip}.part").into(),
+                    why: Box::new(Withheld::Panicked("boom".to_owned())),
+                }
+                .into());
+            }
+            let written = self.holds(&folder) / 2;
+            self.disk.borrow_mut().file(&zip, written);
+            zips.insert(folder.clone(), zip);
+            self.note(format!("zipped {folder}"));
+            Ok(Prepared { written })
+        };
+        let outcome = unhoard_actions::run(plan, platform, &mut zip, ledger, progress);
+        Ok(Operated {
+            outcome,
+            root,
+            zips,
+        })
     }
 
     fn outcome<'o>(&self, operated: &'o Operated) -> &'o Outcome<u64> {
@@ -563,16 +662,41 @@ impl<'a> Engine for &'a Pc {
         progress: &Progress,
     ) -> Freed<Operated> {
         self.note(format!("free {}", operated.root));
-        let Operated { outcome, root } = operated;
+        let Operated {
+            outcome,
+            root,
+            zips,
+        } = operated;
+        let mut lacking = Vec::new();
+        // As the library does: only while the zip that stands for it is there.
+        let mut check = |item: &InBin<u64>| {
+            let names: Vec<&[u8]> = item.path().iter().map(Vec::as_slice).collect();
+            let folder = path(&names);
+            let Some(zip) = zips.get(&folder) else {
+                return Ok(());
+            };
+            if self.lacking.contains(&folder) {
+                lacking.push((item.path().to_vec(), format!("{folder} got a link")));
+            }
+            match self.disk.borrow().entries.contains_key(zip) {
+                true => Ok(()),
+                false => Err(Unkept::Archive {
+                    path: zip.into(),
+                    why: Altered::Missing,
+                }
+                .into()),
+            }
+        };
         let freed = unhoard_actions::free_now(
             outcome.bin,
             consent,
             platform,
-            &mut |_| Ok(()),
+            &mut check,
             &mut Paper(self),
             progress,
         );
         Freed {
+            lacking,
             results: freed.results,
             freed: freed.freed,
             stopped: freed.stopped,
@@ -583,6 +707,7 @@ impl<'a> Engine for &'a Pc {
                     ..outcome
                 },
                 root,
+                zips,
             },
         }
     }

@@ -19,6 +19,7 @@
     )
 )]
 
+use std::cmp::Ordering;
 use std::io;
 use std::path::Path;
 
@@ -1297,6 +1298,85 @@ pub const DRY_RUN_FOR_GOOD: &str = "After the move Unhoard would ask, with a que
 
 pub const MOVE_QUESTION: &str = "Move this to the Recycle Bin? Type yes to go on.";
 
+// Zips that are to be made, and were.
+
+pub const TO_ZIP: &str =
+    "To zip. Each folder goes to the Recycle Bin after its zip has been checked:";
+pub const ZIP_QUESTION: &str = "Zip these folders and move them to the Recycle Bin? Type yes to \
+     go on.";
+pub const NOTHING_TO_ZIP: &str = "Nothing to zip.";
+pub const ZIPS_WRITTEN: &str = "Zips written:";
+pub const BOTH_ARE_THERE: &str = "the folder stays where it is: both are there now";
+
+pub const ZIP_DOES_NOT_KEEP: &str =
+    "A zip does not keep owners, permissions, or whether a file is read-only or hidden.";
+
+/// How the zip is expected to compare with what the folder takes on the disk, which is `takes` to
+/// the zip.
+pub fn zip_change(takes: Ordering, apart: &str) -> String {
+    match takes {
+        Ordering::Greater => format!("saves about {apart}"),
+        Ordering::Less => format!("about {apart} larger than what the folder takes"),
+        Ordering::Equal => "about as much as the folder takes".to_owned(),
+    }
+}
+
+pub fn zip_to(to: &str, expected: &str, change: &str) -> String {
+    format!("zip: {to}, about {expected}, {change}")
+}
+
+pub fn how_to_remove(folder: &str) -> String {
+    format!("to remove the folder: unhoard delete \"{folder}\"")
+}
+
+pub fn zip_untold(to: &str, why: &str) -> String {
+    format!("zip: {to}, its size cannot be told beforehand: {why}")
+}
+
+/// `written` is `None` if no size could be told, and `untold` whether some zip is not in it.
+pub fn to_zip_in_all(items: usize, bytes: &str, written: Option<&str>, untold: bool) -> String {
+    let items = counted(items as u64, "item", "items");
+    let but = if untold {
+        ", not counting those whose size cannot be told"
+    } else {
+        ""
+    };
+    let written = match written {
+        Some(written) => format!("About {written} of zips will be written{but}."),
+        None => "The size of the zips cannot be told beforehand.".to_owned(),
+    };
+    format!(
+        "{items}, {bytes}. {written} The folders go to the Recycle Bin, so their space is free \
+         only once it is emptied."
+    )
+}
+
+pub fn short_of_space(root: &str, free: &str, needed: &str) -> String {
+    format!(
+        "{root} has {free} free, and zipping needs about {needed} while the folders are still in \
+         the Recycle Bin"
+    )
+}
+
+pub const DRY_RUN_FOR_GOOD_ZIP: &str = "After the move Unhoard would ask whether to delete for \
+     good the folders that are then in the Recycle Bin, which leaves each zip as the only copy.";
+
+/// [`free_question`] for folders that have a zip.
+pub fn free_zipped_question(bytes: &str, at_most: bool) -> String {
+    let question = free_question(bytes, at_most);
+    let only = "Each zip is then the only copy of its folder.";
+    question.replacen('\n', &format!(" {only}\n"), 1)
+}
+
+/// Why part of an item stayed in the Bin: `why` is what was found in it that its zip lacks.
+pub fn lacking(told: Option<&str>, why: &str) -> String {
+    let why = format!("{why}, which its zip does not have");
+    match told {
+        Some(told) => format!("{told}: {why}"),
+        None => why,
+    }
+}
+
 /// A size that is an estimate, or the most that it can be.
 fn estimate(bytes: &str, at_most: bool) -> String {
     let how = if at_most { "at most" } else { "about" };
@@ -1387,6 +1467,8 @@ pub fn files(count: Option<u64>) -> String {
 
 pub const SCANNING: &str = "Scanning";
 pub const MOVING: &str = "Moving to the Recycle Bin";
+pub const ESTIMATING: &str = "Estimating the zips";
+pub const ZIPPING: &str = "Zipping";
 pub const DELETING: &str = "Deleting for good";
 
 // Names for JSON of what only a removal can tell.
