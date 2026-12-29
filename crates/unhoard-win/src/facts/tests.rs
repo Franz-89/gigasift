@@ -400,11 +400,20 @@ fn an_old_temporary_file_is_proposed_once_known_to_be_closed() {
 }
 
 #[test]
-fn git_is_not_answered_yet() {
+fn git_tells_what_it_tracks_of_a_scanned_folder() {
+    let (temp, repository) = super::git::tests::scene(&["src/main.rs"]);
+    for folder in ["src", "built"] {
+        fs::create_dir_all(repository.join(folder)).unwrap();
+    }
     let sim = Sim::new();
-    let (tree, known) = sim.known("", nothing_protected());
-    let question = Question::Versioned(node(&tree, "Windows"));
-    assert_eq!(known.answer(&tree, &question, later()), None);
+    let tree = scan(temp.path());
+    let known = sim.gather(&tree, temp.path(), &nothing_protected());
+
+    for (folder, tracked) in [(r"repo\src", true), (r"repo\built", false)] {
+        let node = node(&tree, folder);
+        let answer = known.answer(&tree, &Question::Versioned(node), later());
+        assert_eq!(answer, Some(Answer::Versioned(node, tracked)), "{folder}");
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! What the rules of `unhoard-rules` need to know of this PC, and the answers to what they ask.
 //! Only reads. Wherever Windows leaves a doubt there is no answer, and the rule stays silent.
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -33,6 +34,7 @@ use crate::walk::{
     INVENTED_MIN, absolute, identity_of, join, narrow_id, os_name, unix_now, verbatim, volume_facts,
 };
 
+mod git;
 mod in_use;
 mod running;
 #[cfg(test)]
@@ -51,6 +53,8 @@ pub struct Known {
     places: Vec<Place>,
     running: Option<Vec<String>>,
     unreadable: Vec<NodeId>,
+    /// The indexes of the repositories that have been asked about.
+    git: RefCell<git::Git>,
 }
 
 impl Known {
@@ -97,6 +101,7 @@ impl Known {
             places: places(tree, &real, volume, protected, folders),
             running,
             unreadable: unreadable.to_vec(),
+            git: RefCell::default(),
         })
     }
 
@@ -154,8 +159,11 @@ impl Known {
                     Err(Untold::Doubt) => None,
                 }
             }
-            // Reading the index of a repository is not done yet.
-            Question::Versioned(_) => None,
+            &Question::Versioned(folder) => {
+                let path = self.path(tree, folder)?;
+                let tracked = self.git.borrow_mut().tracks(&path)?;
+                Some(Answer::Versioned(folder, tracked))
+            }
             Question::ZipSaving { folder, without } => self.zip(tree, *folder, without),
         }
     }
