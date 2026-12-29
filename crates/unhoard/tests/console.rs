@@ -54,14 +54,20 @@ impl Files {
 
     /// The program on the folder of these files, with its data away from that of the person.
     fn start(&self, command: &str, options: &[&str]) -> Console {
+        self.started(command, options, None)
+    }
+
+    /// The same, with a line typed before the program runs.
+    fn started(&self, command: &str, options: &[&str], typed: Option<&str>) -> Console {
         let folder = self.folder();
         let mut arguments = vec![OsStr::new(command), folder.as_os_str()];
         arguments.extend(options.iter().map(OsStr::new));
-        Console::start_with(
-            Path::new(env!("CARGO_BIN_EXE_unhoard")),
-            &arguments,
-            &[("LOCALAPPDATA", self.data.path().as_os_str())],
-        )
+        let program = Path::new(env!("CARGO_BIN_EXE_unhoard"));
+        let variables = [("LOCALAPPDATA", self.data.path().as_os_str())];
+        match typed {
+            Some(line) => Console::start_after_typing(program, &arguments, &variables, line),
+            None => Console::start_with(program, &arguments, &variables),
+        }
     }
 
     /// All that was made is there as it was, and nothing else, such as a zip.
@@ -119,27 +125,22 @@ fn ctrl_c_at_the_question_does_nothing() {
 #[test]
 fn an_answer_typed_before_the_question_does_not_count() {
     let files = Files::new();
-    let mut console = files.start("delete", &[]);
-
-    console.type_ahead("no");
+    let mut console = files.started("delete", &[], Some("no"));
     console.wait_for("type yes");
 
     // It would have ended the run, had it been taken for the answer.
-    assert!(console.still_runs());
-    console.press_ctrl_c();
+    console.assert_still_runs();
+    console.type_line("no");
     assert_declined(console, &files);
 }
 
-/// What the test above rests on: a console keeps what is typed before it is read, so that only
-/// the program can have thrown it away.
+/// What the test above rests on: what is typed before a program runs waits in the console for it,
+/// so that only the program can have thrown it away.
 #[test]
-fn a_console_keeps_what_is_typed_ahead() {
+fn what_is_typed_before_a_program_runs_reaches_it() {
     let shell = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    let mut console = Console::start(&shell, &[]);
-    console.wait_for(">");
-    console.type_line("ping -n 6 127.0.0.1");
 
-    console.type_ahead("exit 7");
+    let console = Console::start_after_typing(&shell, &[], &[], "exit 7");
 
     assert_eq!(console.end().0, 7);
 }
@@ -213,7 +214,7 @@ fn a_dry_run_with_a_choice_lists_and_does_nothing() {
 #[should_panic(expected = "virtual disks of CI")]
 fn the_helper_types_no_yes_here() {
     let shell = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    Console::start(&shell, &[]).type_ahead(" YES ");
+    Console::start_after_typing(&shell, &[], &[], " YES ");
 }
 
 #[test]
