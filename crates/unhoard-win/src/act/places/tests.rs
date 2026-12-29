@@ -18,9 +18,6 @@ use crate::act::excluded_from_duplicates;
 use crate::walk::WalkScanner;
 
 /// A PC simulated in a temporary folder, which stands for the system volume.
-/// No server is asked, as for a scan of a local disk.
-const LOCAL: super::Reach = super::Reach::Servers(Vec::new());
-
 struct Sim {
     _temp: TempDir,
     root: PathBuf,
@@ -1016,13 +1013,13 @@ fn a_system_folder_of_the_volume_stays_locked_when_scanned_alone() {
 fn a_blocked_place_of_unknown_position_is_never_dropped() {
     let sim = Sim::new();
     let tree = sim.scan(r"Windows\System32");
-    let root = match super::resolve(&sim.at(r"Windows\System32"), &LOCAL).looked {
+    let root = match super::resolve(&sim.at(r"Windows\System32"), true).looked {
         super::Looked::Found { real, .. } => real,
         _ => panic!("not found"),
     };
     let finder = super::Finder {
         root,
-        reach: LOCAL,
+        local_only: true,
         found: Vec::new(),
         hidden: vec![super::Hidden {
             spelled: PathBuf::from(r"C:\Windows"),
@@ -1454,7 +1451,7 @@ fn a_program_whose_way_is_lost_needs_a_certain_protection_there() {
 #[test]
 fn a_folder_written_with_the_name_of_its_volume_is_found() {
     let sim = Sim::new();
-    let real = match super::resolve(&sim.at(r"Users\other"), &LOCAL).looked {
+    let real = match super::resolve(&sim.at(r"Users\other"), true).looked {
         super::Looked::Found { real, .. } => real,
         _ => panic!("not found"),
     };
@@ -1526,7 +1523,7 @@ fn a_value_of_the_registry_that_is_not_text_is_not_silence() {
 
 #[test]
 fn a_path_that_cannot_be_made_whole_is_not_taken_for_absent() {
-    let looked = super::resolve(Path::new(""), &LOCAL).looked;
+    let looked = super::resolve(Path::new(""), true).looked;
     assert!(matches!(looked, super::Looked::Blocked { above: None }));
 }
 
@@ -1565,14 +1562,14 @@ fn a_lock_from_the_way_takes_no_program_away() {
 #[test]
 fn prefixes_are_read_in_any_case() {
     let sim = Sim::new();
-    let real = match super::resolve(&sim.at(r"Users\other"), &LOCAL).looked {
+    let real = match super::resolve(&sim.at(r"Users\other"), true).looked {
         super::Looked::Found { real, .. } => real,
         _ => panic!("not found"),
     };
     let lower = real.to_str().unwrap().replacen("Volume{", "volume{", 1);
     assert_ne!(Path::new(&lower), real);
     assert!(matches!(
-        super::resolve(Path::new(&lower), &LOCAL).looked,
+        super::resolve(Path::new(&lower), true).looked,
         super::Looked::Found { .. }
     ));
     let (tree, result) = sim.with(|pc| pc.profiles = vec![plain(lower.clone())]);
@@ -1583,7 +1580,7 @@ fn prefixes_are_read_in_any_case() {
     // A name no server can have: it is not asked either way.
     let share = r"\\?\unc\server.invalid\share\folder";
     assert!(matches!(
-        super::resolve(Path::new(share), &LOCAL).looked,
+        super::resolve(Path::new(share), true).looked,
         super::Looked::Remote
     ));
     let (_, result) = sim.with(|pc| pc.synced.push(plain(share)));
@@ -1715,7 +1712,7 @@ fn the_places_of_this_pc_are_found() {
     assert!(count(PlaceKind::Locked) > 0);
     assert!(count(PlaceKind::RootOnly) >= 8);
     // Nothing is free in a Windows folder that a link leads to.
-    if super::resolve(&pc.windows, &LOCAL).links.is_empty() {
+    if super::resolve(&pc.windows, true).links.is_empty() {
         assert!(count(PlaceKind::FreeInside) >= 1);
     }
     assert!(Guard::new(&tree, &protected.places).is_ok());
@@ -1731,7 +1728,7 @@ fn listed_tree(volume: &Path, paths: &[PathBuf]) -> Tree {
 
     let mut folders: BTreeSet<PathBuf> = BTreeSet::from([volume.to_path_buf()]);
     for path in paths {
-        if let super::Looked::Found { .. } = super::resolve(path, &LOCAL).looked {
+        if let super::Looked::Found { .. } = super::resolve(path, true).looked {
             // The real names, to list what is really on the way.
             let real = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             for spelled in [path.as_path(), real.as_path()] {
@@ -1984,13 +1981,13 @@ fn an_entry_without_a_reparse_point_is_not_asked_for_its_tag() {
     assert!(super::system::opened_asking(&sim.at("Link"), &refuses).is_err());
 }
 
-/// A scan of a share asks only the servers on the way to it: another one may take long to say
-/// nothing, and what it holds is not in the tree.
+/// A place on another server can lead back into the scanned share through a link there, so a
+/// scan of a share asks every server, at the price of waiting for one that is off.
 #[test]
-fn a_scan_of_a_share_asks_no_other_server() {
+fn a_scan_of_a_share_asks_the_other_servers_too() {
     let root = PathBuf::from(r"\\?\UNC\nas.invalid\share\folder");
     let mut finder = super::Finder {
-        reach: super::Reach::of([root.as_path()]),
+        local_only: false,
         root,
         found: Vec::new(),
         hidden: Vec::new(),
@@ -1999,18 +1996,7 @@ fn a_scan_of_a_share_asks_no_other_server() {
     };
     // A share that answers, and not with "there is nothing here".
     finder.place(Path::new(r"\\localhost\IPC$\x"), PlaceKind::Synced);
-    assert!(finder.hidden.is_empty(), "the other server was asked");
-    assert_eq!(finder.missing, [PathBuf::from(r"\\localhost\IPC$\x")]);
-}
-
-#[test]
-fn the_server_of_a_mapped_drive_is_told_by_its_device() {
-    let server = |device: &str| super::system::mapped_server(OsStr::new(device));
-    assert_eq!(
-        server(r"\Device\LanmanRedirector\;Z:000000000001e2d3\nas\share"),
-        Some("nas".into())
-    );
-    assert_eq!(server(r"\Device\HarddiskVolume3"), None);
+    assert!(!finder.hidden.is_empty(), "the other server was not asked");
 }
 
 #[test]

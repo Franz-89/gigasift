@@ -69,106 +69,23 @@ pub(super) struct Walked {
     pub links: Vec<PathBuf>,
 }
 
-/// The servers that may be asked about a path.
-#[derive(Clone)]
-pub(super) enum Reach {
-    /// Whichever it leads to.
-    Any,
-    /// Only these, and none for a scan of a local disk. What another one holds is not in the
-    /// tree, and one that is off takes long to say nothing.
-    Servers(Vec<OsString>),
-}
-
-impl Reach {
-    /// The servers on the way to a scanned folder, by its spelling, the links followed and
-    /// where it lies.
-    pub(super) fn of<'a>(way: impl IntoIterator<Item = &'a Path>) -> Self {
-        let mut servers = Vec::new();
-        for path in way.into_iter().filter(|path| is_remote(path)) {
-            match server_of(path) {
-                Some(server) => servers.push(server),
-                // Which one cannot be told, so none can be left out.
-                None => return Self::Any,
-            }
-        }
-        Self::Servers(servers)
-    }
-
-    fn allows(&self, path: &Path) -> bool {
-        let Self::Servers(servers) = self else {
-            return true;
-        };
-        if !is_remote(path) {
-            return true;
-        }
-        match server_of(path) {
-            Some(server) => servers.iter().any(|one| one.eq_ignore_ascii_case(&server)),
-            None => !servers.is_empty(),
-        }
-    }
-}
-
-/// The server of a path of one, asked of nothing but this PC.
-fn server_of(path: &Path) -> Option<OsString> {
-    let mut path = path.to_path_buf();
-    for _ in 0..=MOST_LINKS {
-        path = known_case(path);
-        let Some(Component::Prefix(prefix)) = path.components().next() else {
-            return None;
-        };
-        match prefix.kind() {
-            Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
-                return Some(server.to_os_string());
-            }
-            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => match substituted(&path) {
-                Some(target) => path = target,
-                None => return mapped_server(&device_of(letter)?),
-            },
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// The server in the device of a mapped drive, which reads
-/// `\Device\LanmanRedirector\;Z:0000000000012345\server\share`.
-pub(super) fn mapped_server(device: &OsStr) -> Option<OsString> {
-    let units: Vec<u16> = device.encode_wide().collect();
-    let mut parts = units.split(|&unit| unit == u16::from(b'\\'));
-    parts.find(|part| part.first() == Some(&u16::from(b';')))?;
-    let server = parts.next().filter(|server| !server.is_empty())?;
-    Some(OsString::from_wide(server))
-}
-
-/// What a drive letter stands for, as Windows keeps it.
-fn device_of(letter: u8) -> Option<OsString> {
-    let drive = [u16::from(letter), u16::from(b':'), 0];
-    let mut target = vec![0u16; 32 * 1024];
-    // SAFETY: `drive` is null-terminated and `target` is writable for the length passed.
-    let length =
-        unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) }
-            as usize;
-    let end = target[..length].iter().position(|&unit| unit == 0)?;
-    Some(OsString::from_wide(&target[..end]))
-}
-
 /// The only place where a spelling becomes a position on the disk. It goes down
 /// one entry at a time and follows the links itself, so that nothing is opened
-/// before it is known where it leads: never to a server out of `reach`.
-pub(super) fn resolve(path: &Path, reach: &Reach) -> Walked {
+/// before it is known where it leads: with `local_only`, never to a server.
+pub(super) fn resolve(path: &Path, local_only: bool) -> Walked {
     let mut links = Vec::new();
-    let looked = follow(path, reach, &mut links);
+    let looked = follow(path, local_only, &mut links);
     Walked { looked, links }
 }
 
-fn follow(path: &Path, reach: &Reach, links: &mut Vec<PathBuf>) -> Looked {
+fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
     let unknown = Looked::Blocked { above: None };
     let Some(mut path) = normal(path) else {
         return unknown;
     };
     'link: for _ in 0..=MOST_LINKS {
         path = known_case(path);
-        if !reach.allows(&path) {
+        if local_only && is_remote(&path) {
             return Looked::Remote;
         }
         if let Some(target) = substituted(&path) {
@@ -300,10 +217,16 @@ fn substituted(path: &Path) -> Option<PathBuf> {
     let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
         return None;
     };
-    let device: Vec<u16> = device_of(letter)?.encode_wide().collect();
+    let drive = [u16::from(letter), u16::from(b':'), 0];
+    let mut target = vec![0u16; 32 * 1024];
+    // SAFETY: `drive` is null-terminated and `target` is writable for the length passed.
+    let length =
+        unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) }
+            as usize;
+    let end = target[..length].iter().position(|&unit| unit == 0)?;
     // A volume leads to a device, a substituted drive to another path.
     let nt: Vec<u16> = r"\??\".encode_utf16().collect();
-    let target = device.strip_prefix(&nt[..])?;
+    let target = target[..end].strip_prefix(&nt[..])?;
     let share = target
         .get(..4)
         .filter(|start| OsString::from_wide(start).eq_ignore_ascii_case(r"UNC\"));

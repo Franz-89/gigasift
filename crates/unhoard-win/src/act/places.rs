@@ -25,7 +25,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-use system::{Looked, Reach, Walked, resolve};
+use system::{Looked, Walked, is_remote, resolve};
 
 use crate::volume::QuietErrors;
 use crate::walk::absolute;
@@ -87,6 +87,10 @@ impl Error for PlacesError {
 
 /// The places of this PC that lie in the scanned tree. An error if one that
 /// exists cannot be found in it.
+///
+/// A scan of a local disk asks no server. A scan of a share asks the server of
+/// every registered place, as one may lead back into the share through a link
+/// there: a server that is off makes such a scan wait.
 pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesError> {
     protect(tree, root, &system::Windows)
 }
@@ -173,8 +177,8 @@ struct Hidden {
 
 struct Finder {
     root: PathBuf,
-    /// The servers that are asked about places: those of the scan.
-    reach: Reach,
+    /// The scan is of a local disk, so no server is asked about anything.
+    local_only: bool,
     found: Vec<Location>,
     hidden: Vec<Hidden>,
     missing: Vec<PathBuf>,
@@ -190,7 +194,7 @@ impl Finder {
     /// Every position that protecting `path` covers: where it leads, and each
     /// link on the way there. `false` if there is nothing at the path.
     fn add(&mut self, path: &Path, kind: PlaceKind) -> bool {
-        let Walked { looked, links } = resolve(path, &self.reach);
+        let Walked { looked, links } = resolve(path, self.local_only);
         let followed = !links.is_empty();
         self.found.extend(links.into_iter().map(|link| Location {
             path: link,
@@ -217,7 +221,7 @@ impl Finder {
 
     /// Where `path` really lies, and whether it is a file.
     fn real(&self, path: &Path) -> Option<(PathBuf, bool)> {
-        match resolve(path, &self.reach).looked {
+        match resolve(path, self.local_only).looked {
             Looked::Found { real, file } => Some((real, file)),
             _ => None,
         }
@@ -248,7 +252,7 @@ impl Finder {
 
     /// Where a folder of Windows, of programs or of their data leads.
     fn application(&mut self, path: &Path) {
-        let Walked { looked, links } = resolve(path, &self.reach);
+        let Walked { looked, links } = resolve(path, self.local_only);
         self.applications.extend(links);
         if let Looked::Found { real, .. } = looked {
             self.applications.push(real);
@@ -316,7 +320,7 @@ fn protect(tree: &Tree, root: &Path, source: &dyn Source) -> Result<Protected, P
     // As the scanner reads it.
     let root = absolute(root).map_err(PlacesError::Root)?;
     // The user chose it: it is followed wherever it leads, as the scanner does.
-    let Walked { looked, links } = resolve(&root, &Reach::Any);
+    let Walked { looked, links } = resolve(&root, false);
     let real_root = match looked {
         Looked::Found { real, .. } => real,
         Looked::Absent | Looked::Remote => {
@@ -330,7 +334,7 @@ fn protect(tree: &Tree, root: &Path, source: &dyn Source) -> Result<Protected, P
     hops.push(real_root.clone());
     let pc = source.pc(&hops).map_err(PlacesError::System)?;
     let mut finder = Finder {
-        reach: Reach::of(hops.iter().chain([&root]).map(PathBuf::as_path)),
+        local_only: !is_remote(&real_root),
         root: real_root,
         found: Vec::new(),
         hidden: Vec::new(),
@@ -352,7 +356,7 @@ fn fixed_places(finder: &mut Finder, pc: &Pc) {
     // Only an entry that is itself there frees anything, in a folder of Windows
     // that no link leads to: through a link an exception would reach what no
     // rule proposes.
-    let Walked { looked, links } = resolve(&pc.windows, &finder.reach);
+    let Walked { looked, links } = resolve(&pc.windows, finder.local_only);
     if links.is_empty()
         && let Looked::Found { real: windows, .. } = looked
     {
@@ -495,7 +499,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
 
     let mut own = Finder {
         root: finder.root.clone(),
-        reach: finder.reach.clone(),
+        local_only: finder.local_only,
         found: Vec::new(),
         hidden: Vec::new(),
         missing: Vec::new(),
