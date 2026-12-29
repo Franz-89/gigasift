@@ -412,6 +412,7 @@ dependencies = [
 name = "unhoard-win"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "tempfile",
  "unhoard-actions",
  "unhoard-archive",
