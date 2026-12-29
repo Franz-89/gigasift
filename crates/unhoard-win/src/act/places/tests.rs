@@ -18,6 +18,9 @@ use crate::act::excluded_from_duplicates;
 use crate::walk::WalkScanner;
 
 /// A PC simulated in a temporary folder, which stands for the system volume.
+/// No server is asked, as for a scan of a local disk.
+const LOCAL: super::Reach = super::Reach::Servers(Vec::new());
+
 struct Sim {
     _temp: TempDir,
     root: PathBuf,
@@ -1013,13 +1016,13 @@ fn a_system_folder_of_the_volume_stays_locked_when_scanned_alone() {
 fn a_blocked_place_of_unknown_position_is_never_dropped() {
     let sim = Sim::new();
     let tree = sim.scan(r"Windows\System32");
-    let root = match super::resolve(&sim.at(r"Windows\System32"), true).looked {
+    let root = match super::resolve(&sim.at(r"Windows\System32"), &LOCAL).looked {
         super::Looked::Found { real, .. } => real,
         _ => panic!("not found"),
     };
     let finder = super::Finder {
         root,
-        local_only: true,
+        reach: LOCAL,
         found: Vec::new(),
         hidden: vec![super::Hidden {
             spelled: PathBuf::from(r"C:\Windows"),
@@ -1451,7 +1454,7 @@ fn a_program_whose_way_is_lost_needs_a_certain_protection_there() {
 #[test]
 fn a_folder_written_with_the_name_of_its_volume_is_found() {
     let sim = Sim::new();
-    let real = match super::resolve(&sim.at(r"Users\other"), true).looked {
+    let real = match super::resolve(&sim.at(r"Users\other"), &LOCAL).looked {
         super::Looked::Found { real, .. } => real,
         _ => panic!("not found"),
     };
@@ -1523,7 +1526,7 @@ fn a_value_of_the_registry_that_is_not_text_is_not_silence() {
 
 #[test]
 fn a_path_that_cannot_be_made_whole_is_not_taken_for_absent() {
-    let looked = super::resolve(Path::new(""), true).looked;
+    let looked = super::resolve(Path::new(""), &LOCAL).looked;
     assert!(matches!(looked, super::Looked::Blocked { above: None }));
 }
 
@@ -1562,14 +1565,14 @@ fn a_lock_from_the_way_takes_no_program_away() {
 #[test]
 fn prefixes_are_read_in_any_case() {
     let sim = Sim::new();
-    let real = match super::resolve(&sim.at(r"Users\other"), true).looked {
+    let real = match super::resolve(&sim.at(r"Users\other"), &LOCAL).looked {
         super::Looked::Found { real, .. } => real,
         _ => panic!("not found"),
     };
     let lower = real.to_str().unwrap().replacen("Volume{", "volume{", 1);
     assert_ne!(Path::new(&lower), real);
     assert!(matches!(
-        super::resolve(Path::new(&lower), true).looked,
+        super::resolve(Path::new(&lower), &LOCAL).looked,
         super::Looked::Found { .. }
     ));
     let (tree, result) = sim.with(|pc| pc.profiles = vec![plain(lower.clone())]);
@@ -1580,7 +1583,7 @@ fn prefixes_are_read_in_any_case() {
     // A name no server can have: it is not asked either way.
     let share = r"\\?\unc\server.invalid\share\folder";
     assert!(matches!(
-        super::resolve(Path::new(share), true).looked,
+        super::resolve(Path::new(share), &LOCAL).looked,
         super::Looked::Remote
     ));
     let (_, result) = sim.with(|pc| pc.synced.push(plain(share)));
@@ -1712,7 +1715,7 @@ fn the_places_of_this_pc_are_found() {
     assert!(count(PlaceKind::Locked) > 0);
     assert!(count(PlaceKind::RootOnly) >= 8);
     // Nothing is free in a Windows folder that a link leads to.
-    if super::resolve(&pc.windows, true).links.is_empty() {
+    if super::resolve(&pc.windows, &LOCAL).links.is_empty() {
         assert!(count(PlaceKind::FreeInside) >= 1);
     }
     assert!(Guard::new(&tree, &protected.places).is_ok());
@@ -1728,7 +1731,7 @@ fn listed_tree(volume: &Path, paths: &[PathBuf]) -> Tree {
 
     let mut folders: BTreeSet<PathBuf> = BTreeSet::from([volume.to_path_buf()]);
     for path in paths {
-        if let super::Looked::Found { .. } = super::resolve(path, true).looked {
+        if let super::Looked::Found { .. } = super::resolve(path, &LOCAL).looked {
             // The real names, to list what is really on the way.
             let real = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             for spelled in [path.as_path(), real.as_path()] {
@@ -1806,4 +1809,226 @@ fn the_appdata_around_local_counts_as_app_data_only_under_that_name() {
     assert!(usual.contains(&PathBuf::from(r"C:\Users\me\AppData")));
     // Moved out of it, what is around is not of programs.
     assert!(!app_data(r"D:\Local").contains(&PathBuf::from(r"D:\")));
+}
+
+#[test]
+fn a_profile_lost_inside_windows_stops_no_scan_of_what_is_free_there() {
+    let sim = Sim::new();
+    let profile = sim.at(r"Windows\System32\config\systemprofile");
+    fs::create_dir_all(&profile).unwrap();
+    let scans = [
+        r"Windows\Temp",
+        r"Windows\Minidump",
+        r"Windows\LiveKernelReports",
+    ]
+    .map(|scanned| (scanned, sim.scan(scanned)));
+    let Some(_shut) = Closed::unopened(sim.at(r"Windows\System32\config"), profile.clone()) else {
+        return;
+    };
+    for (scanned, tree) in &scans {
+        let mut pc = sim.pc_value();
+        pc.profiles.push(plain(profile.clone()));
+        let result = protect(tree, &sim.at(scanned), &once(pc));
+        assert!(result.is_ok(), "refused: {scanned:?}");
+    }
+}
+
+/// A registered program counts only where the registered path is inside `Program Files`.
+#[test]
+fn a_program_registered_elsewhere_that_cannot_be_followed_stops_nothing() {
+    let sim = Sim::new();
+    let circle = sim.at(r"Tools\circle");
+    junction(&circle, &circle);
+    let inner = sim.at(r"Program Files\circle");
+    junction(&inner, &inner);
+    let tree = scan(&sim.root);
+    let protect_with = |install: PathBuf| {
+        let mut pc = sim.pc_value();
+        pc.installs = vec![install.into()];
+        protect(&tree, &sim.root, &once(pc)).map(|_| ())
+    };
+
+    let elsewhere = protect_with(circle.join("App"));
+    assert!(elsewhere.is_ok(), "{elsewhere:?}");
+    for install in [inner.join("App"), sim.at(r"PROGRAM FILES\circle\App")] {
+        let result = protect_with(install);
+        assert!(
+            matches!(result, Err(PlacesError::Unreadable(_))),
+            "not refused: {result:?}"
+        );
+    }
+
+    // Lost at the root of the volume, which is around `Program Files`.
+    fs::create_dir_all(sim.at(r"Shut\App")).unwrap();
+    let tree = scan(&sim.root);
+    let Some(_shut) = Closed::new(sim.at("Shut")) else {
+        return;
+    };
+    let mut pc = sim.pc_value();
+    pc.installs = vec![sim.at(r"Shut\App").into()];
+    let result = protect(&tree, &sim.root, &once(pc)).map(|_| ());
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// The tree of everything below `root`, and further entries, each by the folder it is in.
+fn built(root: &Path, extra: &[(&str, &str, bool)]) -> Tree {
+    use std::collections::HashMap;
+    use unhoard_core::record::{Flags, Link, Record};
+    use unhoard_core::tree::TreeBuilder;
+
+    let mut builder = TreeBuilder::new(1, b"volume");
+    let mut ids = HashMap::from([(PathBuf::new(), 1u64)]);
+    let mut next = 2;
+    let mut add = |builder: &mut TreeBuilder, parent: u64, name: &OsStr, folder: bool| {
+        builder.add(&Record {
+            file_id: next,
+            links: &[Link {
+                parent_id: parent,
+                name: name.as_encoded_bytes(),
+            }],
+            logical: 0,
+            allocated: 0,
+            modified: 0,
+            flags: if folder {
+                Flags::DIRECTORY
+            } else {
+                Flags::default()
+            },
+        });
+        next += 1;
+        next - 1
+    };
+    let mut pending = vec![PathBuf::new()];
+    while let Some(below) = pending.pop() {
+        for entry in fs::read_dir(root.join(&below)).unwrap() {
+            let entry = entry.unwrap();
+            let folder = entry.file_type().unwrap().is_dir();
+            let path = below.join(entry.file_name());
+            let id = add(&mut builder, ids[&below], &entry.file_name(), folder);
+            if folder {
+                ids.insert(path.clone(), id);
+                pending.push(path);
+            }
+        }
+    }
+    for &(parent, name, folder) in extra {
+        add(&mut builder, ids[Path::new(parent)], name.as_ref(), folder);
+    }
+    builder.finish()
+}
+
+fn nodes(tree: &Tree, path: &str) -> Vec<NodeId> {
+    path.split('\\').fold(vec![tree.root()], |folders, name| {
+        folders
+            .into_iter()
+            .flat_map(|folder| tree.children(folder))
+            .filter(|&child| tree.name(child) == name.as_bytes())
+            .collect()
+    })
+}
+
+/// A scan made while a folder was being replaced can give its name to two nodes.
+#[test]
+fn every_node_that_has_the_name_of_a_place_is_protected() {
+    use PlaceKind::{FreeInside, Locked, OtherProfile, Synced};
+
+    let sim = Sim::new();
+    let tree = built(
+        &sim.root,
+        &[
+            ("Users", "other", true),
+            (r"Users\me", "OneDrive", true),
+            ("", "Windows", true),
+            (r"Windows", "Minidump", true),
+        ],
+    );
+    let protected = protect(&tree, &sim.root, &once(sim.pc_value())).unwrap();
+    let kinds_of = |node| -> Vec<PlaceKind> {
+        let places = protected.places.iter().filter(|place| place.node == node);
+        places.map(|place| place.kind).collect()
+    };
+    for (path, kind) in [
+        (r"Users\other", OtherProfile),
+        (r"Users\me\OneDrive", Synced),
+        ("Windows", Locked),
+    ] {
+        let found = nodes(&tree, path);
+        assert_eq!(found.len(), 2, "{path}");
+        for node in found {
+            assert_eq!(kinds_of(node), [kind], "{path}");
+        }
+    }
+    // What frees something needs one place to free.
+    for path in [r"Windows\Temp", r"Windows\Minidump"] {
+        for node in nodes(&tree, path) {
+            assert!(!kinds_of(node).contains(&FreeInside), "{path}");
+        }
+    }
+    let left_out = excluded_from_duplicates(&tree, &protected);
+    for node in nodes(&tree, r"Users\other") {
+        assert!(left_out.contains(&node));
+    }
+}
+
+#[test]
+fn an_entry_without_a_reparse_point_is_not_asked_for_its_tag() {
+    let sim = Sim::new();
+    // As a file system without reparse points answers.
+    let refuses = |_: &std::os::windows::io::OwnedHandle| -> io::Result<
+        windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO,
+    > { Err(io::ErrorKind::Unsupported.into()) };
+    let entry = super::system::opened_asking(&sim.at("Tools"), &refuses).unwrap();
+    assert_eq!(entry.name, "Tools");
+    assert!(!entry.link);
+    junction(&sim.at("Link"), &sim.at("Tools"));
+    assert!(super::system::opened_asking(&sim.at("Link"), &refuses).is_err());
+}
+
+/// A scan of a share asks only the servers on the way to it: another one may take long to say
+/// nothing, and what it holds is not in the tree.
+#[test]
+fn a_scan_of_a_share_asks_no_other_server() {
+    let root = PathBuf::from(r"\\?\UNC\nas.invalid\share\folder");
+    let mut finder = super::Finder {
+        reach: super::Reach::of([root.as_path()]),
+        root,
+        found: Vec::new(),
+        hidden: Vec::new(),
+        missing: Vec::new(),
+        applications: Vec::new(),
+    };
+    // A share that answers, and not with "there is nothing here".
+    finder.place(Path::new(r"\\localhost\IPC$\x"), PlaceKind::Synced);
+    assert!(finder.hidden.is_empty(), "the other server was asked");
+    assert_eq!(finder.missing, [PathBuf::from(r"\\localhost\IPC$\x")]);
+}
+
+#[test]
+fn the_server_of_a_mapped_drive_is_told_by_its_device() {
+    let server = |device: &str| super::system::mapped_server(OsStr::new(device));
+    assert_eq!(
+        server(r"\Device\LanmanRedirector\;Z:000000000001e2d3\nas\share"),
+        Some("nas".into())
+    );
+    assert_eq!(server(r"\Device\HarddiskVolume3"), None);
+}
+
+#[test]
+fn what_is_around_a_moved_local_app_data_is_not_a_folder_that_stays() {
+    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
+
+    let folders = |local: &str| {
+        super::system::known_folders(&|id| {
+            let named =
+                (id.data1, id.data4) == (FOLDERID_LocalAppData.data1, FOLDERID_LocalAppData.data4);
+            Ok(Some(PathBuf::from(if named { local } else { r"C:\known" })))
+        })
+        .unwrap()
+        .folders
+    };
+    let usual = folders(r"C:\Users\me\AppData\Local");
+    assert!(usual.contains(&PathBuf::from(r"C:\Users\me\AppData")));
+    let moved = folders(r"D:\Work\Local");
+    assert!(moved.contains(&PathBuf::from(r"D:\Work\Local")));
+    assert!(!moved.contains(&PathBuf::from(r"D:\Work")));
 }
