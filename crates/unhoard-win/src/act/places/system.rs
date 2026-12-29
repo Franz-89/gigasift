@@ -702,10 +702,11 @@ pub(crate) struct KnownFolders {
     pub local: PathBuf,
     pub roaming: PathBuf,
     pub program_data: PathBuf,
-    pub desktop: PathBuf,
-    pub downloads: PathBuf,
+    /// `None`, as for those below, where Windows does not say. `folders` then has the usual one.
+    pub desktop: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
     /// Documents, pictures, music and videos.
-    pub personal: [PathBuf; 4],
+    pub personal: [Option<PathBuf>; 4],
     pub program_files: Vec<PathBuf>,
     pub folders: Vec<PathBuf>,
     pub app_data: Vec<PathBuf>,
@@ -745,8 +746,11 @@ pub(crate) fn known_folders(
         app_data.push(folder.clone());
         folders.push(folder.clone());
     }
-    let shell = |id: &GUID, name: &str| -> io::Result<PathBuf> {
-        Ok(find(id)?.unwrap_or_else(|| profile.join(name)))
+    // What Windows says, and what is to be protected: the usual one where it says nothing.
+    let mut shell = |id: &GUID, name: &str| -> io::Result<Option<PathBuf>> {
+        let named = find(id)?;
+        folders.push(named.clone().unwrap_or_else(|| profile.join(name)));
+        Ok(named)
     };
     let desktop = shell(&FOLDERID_Desktop, "Desktop")?;
     let downloads = shell(&FOLDERID_Downloads, "Downloads")?;
@@ -756,7 +760,6 @@ pub(crate) fn known_folders(
         shell(&FOLDERID_Music, "Music")?,
         shell(&FOLDERID_Videos, "Videos")?,
     ];
-    folders.extend([&desktop, &downloads].into_iter().chain(&personal).cloned());
     Ok(KnownFolders {
         windows,
         profile,

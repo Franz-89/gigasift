@@ -1,16 +1,23 @@
 //! What the rules of `unhoard-rules` need to know of this PC, and the answers to what they ask.
 //! Only reads. Wherever Windows leaves a doubt there is no answer, and the rule stays silent.
 
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use unhoard_actions::PlaceKind as Guard;
-use unhoard_archive::{ErrorKind, estimate_without};
+use unhoard_archive::{ErrorKind, Reason, estimate_without};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_rules::{Answer, Facts, Place, PlaceKind, Question, Thresholds};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_READ_ATTRIBUTES,
+};
 
 use crate::act::ArchivePlatform;
 use crate::act::dupes::bins_below_the_root;
@@ -18,9 +25,12 @@ use crate::act::places::{
     Below, KnownFolders, Looked, Protected, Share, descend, entry, is_remote, known_folder,
     known_folders, names_of, resolve,
 };
+use crate::relative::{SHARE_ALL, open_at};
 use crate::store::current_user;
 use crate::volume::QuietErrors;
-use crate::walk::{absolute, join, os_name, unix_now, verbatim};
+use crate::walk::{
+    INVENTED_MIN, absolute, identity_of, join, narrow_id, os_name, unix_now, verbatim, volume_facts,
+};
 
 mod in_use;
 mod running;
@@ -110,22 +120,26 @@ impl Known {
     /// that cannot be told for certain: the rules then propose nothing that depends on it, and
     /// the question, which they go on asking, is not to be answered again.
     ///
-    /// A file counts as open if it cannot be opened for deletion, which is tried while sharing
-    /// everything, so that other programs go on as before. Not seen is a program that lets
-    /// others delete what it has open, as well as a program that only runs from a file or has
-    /// mapped one without keeping it open. A folder with more than 20,000 entries gets no
-    /// answer.
+    /// In use is what another program has open, runs or has mapped, or works in, as Windows
+    /// tells it of each entry on NTFS and ReFS of this computer. Elsewhere there is no answer,
+    /// nor for a folder with more than 500 entries or one that takes more than 20 seconds,
+    /// nor if what the scan found is not what is there now.
     pub fn answer(&self, tree: &Tree, question: &Question) -> Option<Answer> {
         let _quiet = QuietErrors::new();
         match question {
             &Question::InUse(node) => {
-                let path = self.path(tree, node)?;
-                // Told by the tree, without opening anything.
-                if tree.totals(node).files > in_use::MOST_ENTRIES {
+                if !tree.contains(node) {
                     return None;
                 }
-                let open = in_use::in_use(&path, in_use::MOST_ENTRIES)?;
-                Some(Answer::InUse(node, open))
+                // Told by the tree, without opening anything.
+                let totals = tree.totals(node);
+                if totals.files.saturating_add(totals.dirs) > in_use::MOST_ENTRIES {
+                    return None;
+                }
+                let deadline = Instant::now() + in_use::MOST_TIME;
+                let item = self.held(tree, node)?;
+                let entries = in_use::entries(item, in_use::MOST_ENTRIES, deadline)?;
+                Some(Answer::InUse(node, in_use::used(&entries, deadline)?))
             }
             // Reading the index of a repository is not done yet.
             Question::Versioned(_) => None,
@@ -144,10 +158,68 @@ impl Known {
                 archive_bytes: estimate.archive_bytes,
             }),
             Err(error) => match error.kind {
-                ErrorKind::Refused(_) => Some(Answer::ZipRefused(folder)),
+                // What is only in the cloud can be fetched, and the folder archived then.
+                ErrorKind::Refused(refusals) => {
+                    let mut listed = refusals.listed().iter();
+                    let lasting = listed.any(|refusal| refusal.reason != Reason::Cloud);
+                    lasting.then_some(Answer::ZipRefused(folder))
+                }
                 _ => None,
             },
         }
+    }
+
+    /// The scanned item itself, opened one name at a time below the folders above it, none of
+    /// which may be a link now. Where the tree has ids that stay with their files, each must
+    /// still have its own.
+    fn held(&self, tree: &Tree, node: NodeId) -> Option<File> {
+        if tree.is_unplaced(node) {
+            return None;
+        }
+        let mut options = OpenOptions::new();
+        options
+            .access_mode(in_use::FOLDER_ACCESS)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL);
+        // Followed wherever it leads, as the scanner does.
+        let mut file = options.open(&self.root).ok()?;
+        let volume = volume_facts(&file).ok()?;
+        // No other file system is known to say who uses a file.
+        if volume.remote || !volume.lasting_ids() {
+            return None;
+        }
+        let same = |file: &File, node: NodeId| {
+            let id = tree.file_id(node);
+            id >= INVENTED_MIN
+                || identity_of(file).and_then(|found| narrow_id(found.id)) == Some(id)
+        };
+        if !same(&file, tree.root()) {
+            return None;
+        }
+        let mut names: Vec<NodeId> =
+            std::iter::successors(Some(node), |&node| tree.parent(node)).collect();
+        // The root is open already.
+        names.pop();
+        for node in names.into_iter().rev() {
+            let kind = |flags: Flags| {
+                (
+                    flags.contains(Flags::DIRECTORY),
+                    flags.contains(Flags::LINK),
+                )
+            };
+            let scanned = kind(tree.flags(node));
+            let access = if scanned == (true, false) {
+                in_use::FOLDER_ACCESS
+            } else {
+                FILE_READ_ATTRIBUTES
+            };
+            let name = os_name(tree.name(node));
+            file = open_at(&file, &name, access, SHARE_ALL, FILE_OPEN_NO_RECALL).ok()?;
+            if kind(in_use::here(&file).ok()?) != scanned || !same(&file, node) {
+                return None;
+            }
+        }
+        Some(file)
     }
 
     /// Where the node is on the disk, if it has a place there.
@@ -182,14 +254,19 @@ struct Folders {
     roaming: PathBuf,
     program_data: PathBuf,
     program_files: Vec<PathBuf>,
-    desktop: PathBuf,
-    downloads: PathBuf,
-    personal: [PathBuf; 4],
+    /// `None`, as for those below, where Windows does not say: the usual one may hold anything.
+    desktop: Option<PathBuf>,
+    downloads: Option<PathBuf>,
+    personal: [Option<PathBuf>; 4],
     user: String,
 }
 
 impl Folders {
     fn ask() -> io::Result<Self> {
+        Ok(Self::from(known_folders(&known_folder)?, current_user()?))
+    }
+
+    fn from(known: KnownFolders, user: String) -> Self {
         let KnownFolders {
             windows,
             profile,
@@ -201,8 +278,8 @@ impl Folders {
             downloads,
             personal,
             ..
-        } = known_folders(&known_folder)?;
-        Ok(Self {
+        } = known;
+        Self {
             windows,
             profile,
             local,
@@ -212,12 +289,13 @@ impl Folders {
             desktop,
             downloads,
             personal,
-            user: current_user()?,
-        })
+            user,
+        }
     }
 
-    /// The temporary folders of the user and of Windows. Not what `TEMP` says, which can be any
-    /// folder, and not one that is a link, which could lead to what nobody means to lose.
+    /// The default temporary folders of the user and of Windows, which stay so where `TEMP` says
+    /// another, as programs go on using them. What `TEMP` says can be any folder. Not one that
+    /// is a link, which could lead to what nobody means to lose.
     fn temporary(&self, local_only: bool) -> impl Iterator<Item = PathBuf> {
         [&self.local, &self.windows]
             .into_iter()
@@ -256,7 +334,8 @@ fn passage(tree: &Tree, root: &Path, folders: &Folders) -> Vec<NodeId> {
     // A scan of a local disk asks no server.
     let local_only = !is_remote(root);
     let known = [&folders.downloads, &folders.desktop];
-    let known = known.into_iter().filter_map(|path| real(path, local_only));
+    let known = known.into_iter().flatten();
+    let known = known.filter_map(|path| real(path, local_only));
     let mut found = Vec::new();
     for path in known.chain(folders.temporary(local_only)) {
         if root.starts_with(&path) {
@@ -295,9 +374,10 @@ impl Role {
 /// The places of the tree, whose root is at `root`.
 ///
 /// The paths of the rules start at their place, so a root further down cannot be called by the
-/// name of the place around it. It is said to be closed instead where that place is, as shared
-/// data, which of all closed places has the fewest rules of its own. Temporary files are the
-/// exception: what is further down in a temporary folder is temporary too.
+/// name of the place around it. Where that place is closed, the root is called another
+/// profile, which alone starts no rule of any kind: nothing proposed there is better than a
+/// wrong "safe". Temporary files are the exception: what is further down in a temporary folder
+/// is temporary too.
 fn places(
     tree: &Tree,
     root: &Path,
@@ -319,12 +399,16 @@ fn places(
     add(&folders.local, LocalData);
     add(&folders.roaming, RoamingData);
     add(&folders.program_data, SharedData);
-    add(&folders.desktop, Desktop);
-    add(&folders.downloads, Downloads);
+    if let Some(folder) = &folders.desktop {
+        add(folder, Desktop);
+    }
+    if let Some(folder) = &folders.downloads {
+        add(folder, Downloads);
+    }
     for folder in &folders.program_files {
         add(folder, Programs);
     }
-    for folder in &folders.personal {
+    for folder in folders.personal.iter().flatten() {
         add(folder, Personal);
     }
     roles.extend(
@@ -341,7 +425,12 @@ fn places(
     let mut add = |nodes: Vec<NodeId>, kind: PlaceKind| {
         places.extend(nodes.into_iter().map(|node| Place { node, kind }));
     };
-    let bin = real(&volume.join("$Recycle.Bin"), local_only);
+    // The Bin of this volume itself, never one that a link puts in its place.
+    let bin = volume.join("$Recycle.Bin");
+    let bin = entry(&bin).ok().and_then(|found| {
+        let folder = found.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        (folder && !found.link).then(|| volume.join(found.name))
+    });
     if let Some(bin) = &bin {
         let kind = |name: &[u8]| {
             let own = name.eq_ignore_ascii_case(folders.user.as_bytes());
@@ -360,7 +449,8 @@ fn places(
             None => {
                 for node in nodes(tree, root, bin).map_or_else(Vec::new, |found| found.nodes) {
                     for child in tree.children(node) {
-                        if tree.flags(child).contains(Flags::DIRECTORY) {
+                        let flags = tree.flags(child);
+                        if flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::LINK) {
                             add(vec![child], kind(tree.name(child)));
                         }
                     }
@@ -406,7 +496,7 @@ fn places(
         } else if around.iter().any(|&(_, role)| role.closes())
             || role == Role::Place(Profile) && root.strip_prefix(path).is_ok_and(private)
         {
-            add(vec![tree.root()], SharedData);
+            add(vec![tree.root()], OtherProfile);
         }
     }
 

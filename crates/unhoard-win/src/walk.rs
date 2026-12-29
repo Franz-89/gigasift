@@ -397,16 +397,13 @@ impl Walk<'_> {
                 }
                 Read::End => break,
             };
-            if damaged > 0 {
-                self.lock().unreadable_folders.push(id);
-            }
             let unmeasured = measure(&mut entries, |entry| {
                 real_size(&join(path, &entry.name), |file| {
                     self.as_listed(file, entry.file_id)
                 })
             });
             // Also between the reads of a large folder, when another worker has had to stop.
-            if self.add(&entries, path, id, damaged.saturating_add(unmeasured)) {
+            if self.add(&entries, path, id, damaged, unmeasured) {
                 break;
             }
         }
@@ -419,11 +416,18 @@ impl Walk<'_> {
         entries: &[Entry],
         path: &Arc<OsString>,
         parent_id: u64,
-        unreadable: u64,
+        damaged: u64,
+        unmeasured: u64,
     ) -> bool {
         let mut guard = self.lock();
         let state = &mut *guard;
-        state.unreadable = state.unreadable.saturating_add(unreadable);
+        state.unreadable = state
+            .unreadable
+            .saturating_add(damaged.saturating_add(unmeasured));
+        // Named as often as it happens: what names the folders takes each once.
+        if damaged > 0 {
+            state.unreadable_folders.push(parent_id);
+        }
         let waiting = state.pending.len();
         let mut allocated = 0u64;
         for entry in entries {
@@ -455,7 +459,11 @@ impl Walk<'_> {
             // away for another reason is listed: all below it would be missing from the tree
             // otherwise, and a listing fetches the content of no file.
             let remote = entry.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
-            if directory && !flags.contains(Flags::LINK) && !remote {
+            let folder = directory && !flags.contains(Flags::LINK);
+            if folder && remote {
+                // Not listed by choice: no error, but what is in it is not known.
+                state.unreadable_folders.push(id);
+            } else if folder {
                 state.pending.push(Pending {
                     parent: Arc::clone(path),
                     name: entry.name.clone(),
@@ -1679,6 +1687,48 @@ mod tests {
         assert_eq!(unreadable_names(walk), ["a"]);
     }
 
+    /// As a listing has a folder.
+    fn folder_entry(name: &str, attributes: u32) -> Entry {
+        Entry {
+            name: name.into(),
+            file_id: None,
+            attributes: FILE_ATTRIBUTE_DIRECTORY | attributes,
+            tag: 0,
+            logical: 0,
+            allocated: 0,
+            modified: 0,
+            written: 0,
+            changed: 0,
+        }
+    }
+
+    #[test]
+    fn a_folder_left_to_the_cloud_is_named_and_is_no_error() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let progress = Progress::default();
+        let walk = walk_of(folder.path(), &progress);
+        let path = Arc::new(verbatim(folder.path()));
+        let entry = folder_entry("away", FILE_ATTRIBUTE_RECALL_ON_OPEN);
+        walk.add(&[entry], &path, ROOT_ID, 0, 0);
+        assert_eq!(walk.lock().unreadable, 0);
+
+        assert_eq!(unreadable_names(walk), ["away"]);
+    }
+
+    #[test]
+    fn a_folder_of_which_part_could_not_be_read_is_named_once() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let progress = Progress::default();
+        let walk = walk_of(folder.path(), &progress);
+        let path = Arc::new(verbatim(folder.path()));
+        // Two buffers of one listing, each with something that could not be read.
+        walk.add(&[], &path, ROOT_ID, 1, 0);
+        walk.add(&[], &path, ROOT_ID, 2, 1);
+        assert_eq!(walk.lock().unreadable, 4);
+
+        assert_eq!(unreadable_names(walk), [""]);
+    }
+
     /// Lists a root that holds the folder `a`, lets `change` at the disk, and walks on.
     fn walked_after(change: impl FnOnce(&Path), adjust: impl FnOnce(&mut Walk<'_>)) -> (u64, u64) {
         let folder = tempfile::TempDir::new().unwrap();
@@ -1904,7 +1954,7 @@ mod tests {
             entry(FILE_ATTRIBUTE_NORMAL, 1, 8),
         ];
 
-        walk.add(&entries, &Arc::new(OsString::from("x")), ROOT_ID, 0);
+        walk.add(&entries, &Arc::new(OsString::from("x")), ROOT_ID, 0, 0);
 
         let mut state = walk.lock();
         assert!(state.out_of_ids && state.stopped);
