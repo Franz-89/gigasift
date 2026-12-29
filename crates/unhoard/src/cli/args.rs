@@ -10,6 +10,8 @@ Usage:
   unhoard volumes [--json]   list the drives and how full they are
   unhoard scan <drive or folder> [--json] [--top N] [--full] [--no-save]
                              measure what takes up the space
+  unhoard delete <paths> [--dry-run] [--yes] [--permanently] [--json]
+                             move files and folders to the Recycle Bin
   unhoard --help             show this help
   unhoard --version          show the version
 
@@ -18,6 +20,14 @@ Options of scan:
   --top N     list the N largest entries, files and folders (default 10)
   --full      scan from the start, ignoring a saved scan
   --no-save   do not save the scan
+
+Options of delete, which first lists what it would move and asks:
+  --dry-run      only show the list
+  --yes          do not ask, and do nothing if a path is missing, refused or
+                 has a warning
+  --permanently  after the move, ask whether to delete for good what was moved
+                 and what the Recycle Bin did not take
+  --json         print the result as JSON
 ";
 
 const DEFAULT_TOP: usize = 10;
@@ -29,6 +39,7 @@ pub enum Command {
         json: bool,
     },
     Scan(ScanArgs),
+    Delete(RemoveArgs),
     /// Not in the help: part of the benchmarks.
     BenchRead(PathBuf),
 }
@@ -44,6 +55,16 @@ pub struct ScanArgs {
     pub bench_store: Option<PathBuf>,
 }
 
+pub struct RemoveArgs {
+    /// At least one.
+    pub paths: Vec<PathBuf>,
+    pub json: bool,
+    pub dry_run: bool,
+    pub yes: bool,
+    /// Never with `yes`.
+    pub permanently: bool,
+}
+
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let Some(first) = args.next() else {
         return Err("no command".to_string());
@@ -52,6 +73,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     match first.to_str() {
         Some("volumes") => volumes(rest),
         Some("scan") => scan(rest),
+        Some("delete") => delete(rest),
         Some("bench-read") => {
             let mut raw = rest.raw_args().map_err(complaint)?;
             match (raw.next(), raw.next()) {
@@ -118,6 +140,39 @@ fn scan(mut args: Parser) -> Result<Command, String> {
     }))
 }
 
+fn delete(mut args: Parser) -> Result<Command, String> {
+    let mut paths = Vec::new();
+    let (mut json, mut dry_run, mut yes, mut permanently) = (false, false, false, false);
+    let mut first = true;
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") if first => {
+                return nothing_after(args, Command::Help);
+            }
+            Arg::Long("json") => json = true,
+            Arg::Long("dry-run") => dry_run = true,
+            Arg::Long("yes") => yes = true,
+            Arg::Long("permanently") => permanently = true,
+            Arg::Value(path) => paths.push(PathBuf::from(path)),
+            other => return Err(unexpected(other)),
+        }
+        first = false;
+    }
+    if paths.is_empty() {
+        return Err("nothing to delete".to_string());
+    }
+    if yes && permanently {
+        return Err("--permanently always asks, so it cannot be used with --yes".to_string());
+    }
+    Ok(Command::Delete(RemoveArgs {
+        paths,
+        json,
+        dry_run,
+        yes,
+        permanently,
+    }))
+}
+
 /// `command`, if nothing else was written.
 fn nothing_after(mut args: Parser, command: Command) -> Result<Command, String> {
     match args.raw_args().map_err(complaint)?.next() {
@@ -164,6 +219,26 @@ mod tests {
 
         assert_eq!((args.top, args.target), (5, PathBuf::from("x")));
         assert_eq!(args.bench_store, Some(PathBuf::from("a=b")));
+    }
+
+    #[test]
+    fn delete_takes_paths_and_options_in_any_order() {
+        let line = [
+            "delete",
+            "a",
+            "--json",
+            "--yes",
+            "b c",
+            "--dry-run",
+            "--",
+            "--yes",
+        ];
+        let Ok(Command::Delete(args)) = parse(line.iter().map(OsString::from)) else {
+            panic!("not a removal");
+        };
+
+        assert_eq!(args.paths, ["a", "b c", "--yes"].map(PathBuf::from));
+        assert!(args.json && args.yes && args.dry_run && !args.permanently);
     }
 
     #[test]

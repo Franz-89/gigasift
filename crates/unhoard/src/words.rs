@@ -3,9 +3,10 @@
 //! Each state has a text for a person and, beside it, a `_name` for JSON. The names are a promise
 //! to other programs: once published they do not change. The texts may.
 //!
-//! Texts start in lower case and have no full stop, so that they can follow a path or a label. Some
-//! carry paths or messages of the system, which come from the disk: pass the whole text through
-//! `printable` before it reaches the terminal. Sizes are written by the [`Sizes`] of the caller.
+//! Texts start in lower case and have no full stop, so that they can follow a path or a label, but
+//! for the headings, questions and notes at the end, which stand alone. Some carry paths or
+//! messages of the system, which come from the disk: pass the whole text through `printable`
+//! before it reaches the terminal. Sizes are written by the [`Sizes`] of the caller.
 
 // Every match here names all the variants, so that a new one does not compile until it has its
 // words.
@@ -14,7 +15,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "goes with the first command that tells an outcome, a refusal or a suggestion"
+        reason = "for the commands that zip, show the log, find duplicates and suggest"
     )
 )]
 
@@ -26,10 +27,12 @@ use unhoard_actions::{
     Status, Stop, Warning,
 };
 use unhoard_archive::{ErrorKind, Reason as ZipReason};
+use unhoard_core::scan::ScanError;
 use unhoard_dupes::{KeepReason, Mismatch, UnreadCause, VerifyError};
 use unhoard_rules::{Action as Proposed, Level, RuleId, Suggestion, Thresholds};
 use unhoard_win::act::places::PlacesError;
 use unhoard_win::act::{Altered, NotBegun, Unkept, Withheld};
+use unhoard_win::locate;
 
 #[cfg(test)]
 mod tests;
@@ -88,6 +91,42 @@ pub fn status_name(status: &Status) -> &'static str {
         Status::Skipped(_) => "skipped",
         Status::Failed(_) => "failed",
         Status::NotReached => "not_reached",
+    }
+}
+
+/// Why it became of an item what [`status`] tells, where there is more to say than its name.
+pub fn status_reason_name(status: &Status) -> Option<&'static str> {
+    match status {
+        Status::InBin | Status::Deleted | Status::Partial { .. } | Status::NotReached => None,
+        Status::SetAside(why) => Some(no_bin_name(*why)),
+        Status::Skipped(why) => Some(skip_reason_name(why)),
+        Status::Failed(why) => Some(failure_name(why)),
+    }
+}
+
+/// [`skip_name`], or that of the reason inside it.
+fn skip_reason_name(why: &Skip) -> &'static str {
+    match why {
+        Skip::Refused(inside) => {
+            if let Some(why) = inside.downcast_ref::<Withheld>() {
+                withheld_name(why)
+            } else if let Some(why) = inside.downcast_ref::<Unkept>() {
+                unkept_name(why)
+            } else {
+                skip_name(why)
+            }
+        }
+        Skip::NoBin(why) => no_bin_name(*why),
+        Skip::Unreadable(_)
+        | Skip::Missing
+        | Skip::Replaced
+        | Skip::Changed
+        | Skip::Unexpected
+        | Skip::ContentChanged
+        | Skip::Ambiguous
+        | Skip::NotCleared
+        | Skip::Cancelled
+        | Skip::NoReceipt => skip_name(why),
     }
 }
 
@@ -1096,4 +1135,165 @@ pub fn what_happens(suggestion: &Suggestion) -> String {
         true => format!("{text}; it is synced, so it is removed from the cloud too"),
         false => text,
     }
+}
+
+// Paths that a person typed.
+
+/// Why a path names nothing that can be chosen. The error itself has the text.
+pub fn unlocated_name(error: &io::Error) -> &'static str {
+    let Some(why) = locate_refusal(error) else {
+        return "system_error";
+    };
+    match why {
+        locate::Refusal::Nul => "null_character",
+        locate::Refusal::Wildcard => "wildcard",
+        locate::Refusal::Device => "device",
+        locate::Refusal::Root => "volume_root",
+        locate::Refusal::MountedVolume => "mounted_volume",
+        locate::Refusal::NotAFolder => "not_a_folder",
+        locate::Refusal::Nothing => "missing",
+        locate::Refusal::LinkToServer => "link_to_server",
+        locate::Refusal::LinkOffShare => "link_off_share",
+        locate::Refusal::Unreadable => "unreadable",
+        locate::Refusal::Unsure => "unsure",
+        locate::Refusal::Changed => "changed",
+        locate::Refusal::NoMount => "no_mount",
+        locate::Refusal::UnknownVolume => "unknown_volume",
+    }
+}
+
+pub fn locate_refusal(error: &io::Error) -> Option<locate::Refusal> {
+    error.get_ref()?.downcast_ref().copied()
+}
+
+// Removals: headings, questions and notes.
+
+pub const TO_BIN: &str = "To the Recycle Bin:";
+pub const INSIDE_ANOTHER: &str = "Inside one of these, so it goes with it:";
+pub const LEFT_ALONE: &str = "Left as it is:";
+pub const IN_BIN_NOW: &str = "In the Recycle Bin now:";
+pub const DELETED_NOW: &str = "Deleted for good:";
+pub const NOT_DONE: &str = "Not done:";
+pub const ONLY_FOR_GOOD: &str = "Not taken by the Recycle Bin:";
+pub const NO_COPY_STAYS: &str = "Duplicates of which this deletes the last copy:";
+
+pub fn shared_by(bytes: &str) -> String {
+    format!("These share {bytes}, free only once all of them are gone for good:")
+}
+
+pub fn inside(item: &str) -> String {
+    format!("inside {item}")
+}
+
+pub fn warned(text: &str) -> String {
+    format!("warning: {text}")
+}
+
+pub fn to_bin_in_all(items: usize, bytes: &str) -> String {
+    let items = counted(items as u64, "item", "items");
+    format!(
+        "{items}, {bytes} to the Recycle Bin. This frees no space until the Recycle Bin is emptied."
+    )
+}
+
+pub const NOTHING_TO_MOVE: &str = "Nothing to move to the Recycle Bin.";
+pub const DRY_RUN: &str = "Dry run: nothing was done.";
+pub const DRY_RUN_FOR_GOOD: &str = "After the move Unhoard would ask, with a question for each, \
+     whether to delete for good what is then in the Recycle Bin and what it did not take.";
+
+pub const MOVE_QUESTION: &str = "Move this to the Recycle Bin? Type yes to go on.";
+
+pub fn free_question(bytes: &str) -> String {
+    format!(
+        "Delete for good what is listed above as in the Recycle Bin, and nothing else there? It \
+         frees about {bytes} and cannot be undone.\nType delete forever to go on. Anything else \
+         leaves it in the Recycle Bin."
+    )
+}
+
+pub fn for_good_question(items: usize, bytes: &str) -> String {
+    let these = match items {
+        1 => "the item",
+        _ => "all the items",
+    };
+    format!(
+        "Delete for good {these} listed above that the Recycle Bin did not take? It frees about \
+         {bytes} and cannot be undone.\nType delete forever to go on. Anything else leaves \
+         everything where it is."
+    )
+}
+
+pub fn still_in_bin(bytes: &str) -> String {
+    format!("In the Recycle Bin: {bytes}, not free until it is emptied")
+}
+
+pub const NONE_IN_BIN: &str = "In the Recycle Bin: nothing from this command";
+
+pub fn freed(bytes: &str) -> String {
+    format!("Freed: about {bytes}")
+}
+
+pub const NONE_FREED: &str = "Freed: nothing";
+
+pub const HOW_FOR_GOOD: &str = "Nothing happened to what the Recycle Bin did not take. To delete \
+     it for good, run the command again with --permanently: it asks first.";
+
+pub const NOTHING_DONE: &str = "Nothing was done.";
+pub const NO_TERMINAL: &str = "Nothing was done, as there is no terminal to answer at. With --yes \
+     no question is asked.";
+pub const NO_TERMINAL_FOR_GOOD: &str =
+    "--permanently needs a terminal, as it asks before it deletes anything for good";
+pub const YES_STOPS: &str = "Nothing was done: with --yes every path must be there, be allowed and \
+     have no warning. These are not:";
+pub const YES_WOULD_STOP: &str = "Without --dry-run nothing would be done: with --yes every path \
+     must be there, be allowed and have no warning. These are not:";
+pub const CANCELLED: &str = "Cancelled. What is told above as done stays done.";
+pub const CANCELLED_EARLY: &str = "Cancelled, nothing was done.";
+pub const NOT_ELEVATED: &str = "Not elevated: using the slower folder scan";
+
+pub fn list_not_shown(error: &str) -> String {
+    format!("nothing was done, as the list could not be shown: {error}")
+}
+
+pub fn no_index(why: &str) -> String {
+    format!(
+        "The file index of the volume cannot be used ({why}): scanning only the folder around the \
+         items"
+    )
+}
+
+/// Why what a disk holds could not be looked at.
+pub fn unscanned(why: &ScanError) -> String {
+    format!("its disk or folder could not be scanned: {why}")
+}
+
+pub fn no_platform(why: &io::Error) -> String {
+    format!("nothing can be done where it is: {why}")
+}
+
+pub fn not_reviewed(why: &str) -> String {
+    format!("it could not be looked at again: {why}")
+}
+
+pub fn untouched(why: &str) -> String {
+    format!("not touched: {why}")
+}
+
+/// What stopped an operation before it began, of any kind.
+pub fn not_begun_error(error: &io::Error) -> String {
+    if let Some(why) = NotBegun::of(error) {
+        return not_begun(why);
+    }
+    match error.get_ref().and_then(|why| why.downcast_ref()) {
+        Some(why) => places_error(why),
+        None => error.to_string(),
+    }
+}
+
+pub fn not_begun_error_name(error: &io::Error) -> &'static str {
+    if let Some(why) = NotBegun::of(error) {
+        return not_begun_name(why);
+    }
+    let places = error.get_ref().and_then(|why| why.downcast_ref());
+    places.map_or("system_error", places_error_name)
 }

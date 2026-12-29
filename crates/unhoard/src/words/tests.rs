@@ -97,6 +97,82 @@ fn skips() -> Vec<Skip> {
 }
 
 #[test]
+fn the_reason_of_an_outcome_is_the_innermost_one() {
+    let named = [
+        Status::SetAside(NoBin::TooLarge),
+        Status::Skipped(Skip::Changed),
+        Status::Skipped(Skip::NoBin(NoBin::Full)),
+        Status::Skipped(Skip::Refused(Arc::new(Withheld::CopyGone))),
+        Status::Skipped(Skip::Refused(Arc::new(io::Error::other("odd")))),
+        Status::Failed(Failure::InUse),
+    ];
+    let names = named.iter().filter_map(status_reason_name).collect();
+    let copy_gone = withheld_name(&Withheld::CopyGone);
+    check(
+        names,
+        &format!("too_large changed bin_full {copy_gone} check_failed in_use"),
+    );
+    for plain in [
+        Status::InBin,
+        Status::Deleted,
+        Status::Partial { left: 1 },
+        Status::NotReached,
+    ] {
+        assert_eq!(status_reason_name(&plain), None);
+    }
+}
+
+#[test]
+fn a_path_that_names_nothing_has_a_name_for_why() {
+    use locate::Refusal::*;
+    let all = [
+        Nul,
+        Wildcard,
+        Device,
+        Root,
+        MountedVolume,
+        NotAFolder,
+        Nothing,
+        LinkToServer,
+        LinkOffShare,
+        Unreadable,
+        Unsure,
+        Changed,
+        NoMount,
+        UnknownVolume,
+    ];
+    check(
+        all.map(|why| unlocated_name(&why.into())).to_vec(),
+        "null_character wildcard device volume_root mounted_volume not_a_folder missing \
+         link_to_server link_off_share unreadable unsure changed no_mount unknown_volume",
+    );
+    assert_eq!(unlocated_name(&io::Error::other("odd")), "system_error");
+}
+
+#[test]
+fn an_operation_that_did_not_begin_tells_why_whatever_kind_it_is() {
+    let busy = NotBegun::Log(io::ErrorKind::WouldBlock.into());
+    let expected = (not_begun(&busy), not_begun_name(&busy));
+    let error = io::Error::new(io::ErrorKind::WouldBlock, busy);
+    assert_eq!(
+        (not_begun_error(&error), not_begun_error_name(&error)),
+        expected
+    );
+
+    let gone = PlacesError::NotInTree(PathBuf::from("C:\\x"));
+    let expected = (places_error(&gone), places_error_name(&gone));
+    let error = io::Error::other(gone);
+    assert_eq!(
+        (not_begun_error(&error), not_begun_error_name(&error)),
+        expected
+    );
+
+    let odd = io::Error::other("odd");
+    assert_eq!(not_begun_error(&odd), "odd");
+    assert_eq!(not_begun_error_name(&odd), "system_error");
+}
+
+#[test]
 fn outcomes_have_a_text_and_a_name() {
     let statuses = [
         Status::InBin,

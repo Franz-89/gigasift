@@ -11,14 +11,28 @@ use windows_sys::Win32::System::Time::{
 /// The version of the JSON that the commands print.
 const FORMAT: u32 = 1;
 
-/// Names come from the disk: control characters must not reach the terminal.
+/// Names come from the disk: control characters must not reach the terminal, nor those that turn
+/// the direction of the text, with which a name can be made to look like another one.
 pub fn printable(text: &str) -> String {
-    text.replace(char::is_control, "?")
+    let turns = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.replace(|c: char| c.is_control() || turns(c), "?")
 }
 
 /// A path for the terminal. JSON takes paths as they are.
 pub fn path(path: &Path) -> String {
     printable(&path.to_string_lossy())
+}
+
+/// The names of a path of a tree, the root first, as one path.
+pub fn joined<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> String {
+    let mut path = Vec::new();
+    for name in names {
+        if !path.is_empty() && !path.ends_with(b"\\") {
+            path.push(b'\\');
+        }
+        path.extend_from_slice(name);
+    }
+    String::from_utf8_lossy(&path).into_owned()
 }
 
 pub fn size(bytes: u64) -> String {
@@ -166,6 +180,7 @@ mod tests {
     fn control_characters_in_names_are_not_printed() {
         assert_eq!(printable("a\x1b[2Jb\r\n"), "a?[2Jb??");
         assert_eq!(printable("Dati é 東京"), "Dati é 東京");
+        assert_eq!(printable("a\u{202e}txt.exe\u{2066}"), "a?txt.exe?");
         assert_eq!(path(Path::new("C:\\a\u{9b}b")), "C:\\a?b");
     }
 
