@@ -27,6 +27,7 @@ mod tests;
 
 use system::{Looked, Walked, is_remote, resolve};
 
+use crate::act::bin::is_taken_for_a_bin;
 use crate::volume::QuietErrors;
 use crate::walk::absolute;
 
@@ -40,6 +41,20 @@ pub struct Protected {
     /// scan is inside one. They say nothing about what may be deleted: copies
     /// in them belong there.
     pub applications: Vec<NodeId>,
+    /// Which Bins of a share the search for copies has to leave out. Those of a volume of this
+    /// computer are among the places.
+    pub share: Share,
+}
+
+/// What a scan has to do with a share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Share {
+    /// The scan is of a disk of this computer.
+    No,
+    /// The scan is of a share.
+    Yes,
+    /// The scan is of a share, and lies in a Bin of it as a whole.
+    InABin,
 }
 
 #[derive(Debug)]
@@ -612,6 +627,25 @@ fn is_short(name: &OsStr) -> bool {
         .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
+fn share_of(finder: &Finder) -> Share {
+    if finder.local_only {
+        return Share::No;
+    }
+    // The name of the share is that of a folder on its server, the name of the server is not.
+    let inside = finder.root.components().any(|part| {
+        let name = match part {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => share,
+                _ => return false,
+            },
+            Component::Normal(name) => name,
+            _ => return false,
+        };
+        is_taken_for_a_bin(name.as_encoded_bytes(), true)
+    });
+    if inside { Share::InABin } else { Share::Yes }
+}
+
 /// The nodes of the positions found.
 fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, PlacesError> {
     let mut places = Vec::new();
@@ -681,6 +715,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
     applications.sort_unstable_by_key(|node| node.0);
     applications.dedup();
 
+    let share = share_of(&finder);
     missing.extend(finder.missing);
     missing.sort_unstable();
     missing.dedup();
@@ -688,6 +723,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         places,
         missing,
         applications,
+        share,
     })
 }
 
