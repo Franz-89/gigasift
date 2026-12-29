@@ -19,7 +19,9 @@ use unhoard_win::act::{
     journal_path, left_without_copy, misreport, operate, refuse_with, use_the_bin,
 };
 use unhoard_win::walk::WalkScanner;
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
+};
 
 use super::*;
 use crate::ci_disk::{expected, volume_name, windows_volume};
@@ -554,6 +556,99 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
         false => &[b_kept, "changed.txt", "zipped.zip"],
     };
     scanned.assert_agrees(outcome, unsure);
+}
+
+/// What a file system still writes of an archive after it was noted would keep its folder in the
+/// Bin.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn an_archive_is_known_again_when_its_folder_is_freed() {
+    const FOLDERS: usize = 20;
+    const ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let disk = Disk::new();
+    if disk.file_system == "exFAT" {
+        // No archive is made there.
+        return;
+    }
+    let folder = disk.folder();
+    let mut moved = [0; 3];
+    for number in 0..FOLDERS {
+        let from = folder.join(format!("{number}.partial"));
+        let writer = OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .create_new(true)
+            .open(&from);
+        let mut writer = writer.unwrap();
+        writer.write_all(&[7; 100_000]).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let renaming = hold(&from, GENERIC_READ | DELETE, FILE_SHARE_READ).unwrap();
+        let to = folder.join(format!("{number}.named"));
+        let platform = unhoard_win::act::ArchivePlatform;
+        unhoard_archive::Platform::rename_new(&platform, &renaming, &from, &to).unwrap();
+        let dates = |file: &File| {
+            let mut info = FILE_BASIC_INFO::default();
+            let size = size_of_val(&info) as u32;
+            // SAFETY: the handle is open, and the class fills this type.
+            let told = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    (&raw mut info).cast(),
+                    size,
+                )
+            };
+            assert_ne!(told, 0, "{}", io::Error::last_os_error());
+            (info.LastWriteTime, info.ChangeTime)
+        };
+        let by_renaming = dates(&renaming);
+        let beside = hold(&to, FILE_READ_ATTRIBUTES, ALL).unwrap();
+        let by_another = dates(&beside);
+        drop(renaming);
+        let once_closed = dates(&beside);
+        drop(beside);
+        let opened_again = dates(&hold(&to, FILE_READ_ATTRIBUTES, ALL).unwrap());
+        let seen = [by_renaming, by_another, once_closed, opened_again];
+        for (count, pair) in moved.iter_mut().zip(seen.windows(2)) {
+            *count += usize::from(pair[0] != pair[1]);
+        }
+    }
+    disk.fact(format!(
+        "dates of a renamed file, of {FOLDERS} told differently by another handle, once the \
+         renaming one is closed, when opened again: {moved:?}"
+    ));
+
+    let folder = disk.folder();
+    let names: Vec<_> = (0..FOLDERS).map(|number| number.to_string()).collect();
+    for name in &names {
+        written(directory(folder.join(name)).join("a.txt"), 10_000);
+    }
+    let scanned = Scanned::new(&disk, &folder);
+    let request = |name: &String| Request {
+        node: scanned.node(name),
+        choice: Choice::Zip { archive: 1_000 },
+    };
+    let requests: Vec<_> = names.iter().map(request).collect();
+    let guard = Guard::new(&scanned.tree, &[]).unwrap();
+    let plan = Plan::new(&guard, &requests);
+    let progress = Progress::default();
+    let operated = operate(&scanned.platform, &plan, &[], &progress).unwrap();
+    assert_eq!(operated.outcome().bin.items().len(), FOLDERS);
+
+    let consent = Irrevocable::confirmed_by_user();
+    let released = free(&scanned.platform, operated, consent, &progress);
+
+    let stayed: Vec<_> = released
+        .results
+        .iter()
+        .filter(|freeing| !matches!(freeing.status, Status::Deleted))
+        .collect();
+    assert!(
+        stayed.is_empty(),
+        "{} of {FOLDERS}: {stayed:?}",
+        stayed.len()
+    );
 }
 
 /// One item of each kind, moved by `operate` and restored by Windows, is as it was.
