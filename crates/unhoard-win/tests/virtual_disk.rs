@@ -40,7 +40,8 @@ use unhoard_core::scan::{
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
 use unhoard_dupes::{Options, Source, Sums, find, verify};
 use unhoard_win::act::{
-    ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, misreport,
+    ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, freeze_clock,
+    misreport,
 };
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
@@ -85,7 +86,7 @@ mod view;
 
 use junction::turn_into_junction;
 use scanned::scanned_state;
-use setup::{make_old, new_folder};
+use setup::{dates, make_old, new_folder, put_back};
 use view::View;
 
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -2634,25 +2635,25 @@ impl Doomed {
         !forget(Step::ReadOnlyLifted)
     }
 
-    /// Two writes to a file with a look at it between them, until both had the same date. Tells
-    /// whether they ever had: through a share they may take too long.
+    /// Two writes to a file with a look at it between them, the second with the dates of the
+    /// first. Tells whether the disk took them: through a share it may not.
     fn write_twice(&self) -> bool {
         let path = self.root.join("twice");
-        let date = || fs::metadata(&path).unwrap().modified().unwrap();
-        (0..200).any(|_| {
-            fs::write(&path, "1").unwrap();
-            let held = self.checked("twice");
-            let before = date();
-            fs::write(&path, "2").unwrap();
-            let same = before == date();
-            let deletion = self.platform.delete(held, &mut |_| true);
-            assert!(
-                matches!(deletion, Err(Failure::Other(_))),
-                "{deletion:?}, with the same date: {same}"
-            );
-            assert_eq!(fs::read(&path).unwrap(), b"2");
-            same
-        })
+        fs::write(&path, "1").unwrap();
+        let first = dates(&path);
+        // Where only the dates tell, the file is one written a moment ago, however long it takes.
+        let _now = freeze_clock(first.written);
+        let held = self.checked("twice");
+        fs::write(&path, "2").unwrap();
+        put_back(&path, first);
+        let same = dates(&path).written == first.written;
+        let deletion = self.platform.delete(held, &mut |_| true);
+        assert!(
+            matches!(deletion, Err(Failure::Other(_))),
+            "{deletion:?}, with the same date: {same}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"2");
+        same
     }
 }
 

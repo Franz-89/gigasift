@@ -20,8 +20,8 @@ use tempfile::TempDir;
 use unhoard_actions::{Deletion, Entry, Failure, Kind, State};
 use unhoard_core::scan::{Progress, Scanner};
 use unhoard_win::act::{
-    Change, Held, OldDisk, Step, WinPlatform, at, forget, forget_ids, list_as, misreport,
-    no_journal, old_disk, refuse,
+    Change, Held, OldDisk, Step, WinPlatform, at, forget, forget_ids, freeze_clock, list_as,
+    misreport, no_journal, old_disk, refuse,
 };
 use unhoard_win::walk::WalkScanner;
 use windows_sys::Win32::Foundation::{
@@ -44,7 +44,7 @@ mod setup;
 mod view;
 
 use junction::turn_into_junction;
-use setup::{Closed, make_old, mklink, new_folder, plain_name, verbatim};
+use setup::{Closed, dates, make_old, mklink, new_folder, plain_name, put_back, verbatim};
 use view::View;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -979,28 +979,31 @@ fn an_item_that_changed_since_it_was_looked_at_is_not_deleted() {
 #[test]
 fn an_item_written_twice_in_an_instant_is_not_deleted() {
     let disk = Disk::new(some_items);
-    write_twice(&disk);
+    write_twice(&disk, "it was changed since it was looked at");
     make_old(&disk.path(r"item\a"));
     let held = disk.checked(r"item\a");
     assert_eq!(disk.platform.delete(held, &mut |_| true), WHOLE);
 }
 
-/// Until two writes to `item\a` had the same date, with a look at it between them.
-fn write_twice(disk: &Disk) {
+/// Writes `item\a` twice with the same dates, with a look at it between the two, and asks to
+/// delete it: it is refused for `why`.
+fn write_twice(disk: &Disk, why: &str) {
     let path = disk.path(r"item\a");
-    let date = || fs::metadata(&path).unwrap().last_write_time();
-    let tried = (0..200).any(|_| {
-        fs::write(&path, "1").unwrap();
-        let held = disk.checked(r"item\a");
-        let before = date();
-        fs::write(&path, "2").unwrap();
-        let same = before == date();
-        let mut none = |_: &Entry<'_>| -> bool { panic!("asked about a file") };
-        assert_other(disk.platform.delete(held, &mut none));
-        assert_eq!(fs::read(&path).unwrap(), b"2");
-        same
-    });
-    assert!(tried, "never two writes in the same instant");
+    fs::write(&path, "1").unwrap();
+    let first = dates(&path);
+    // The clock stands where the file was written, however long all this takes.
+    let _now = freeze_clock(first.written);
+    let held = disk.checked(r"item\a");
+    fs::write(&path, "2").unwrap();
+    put_back(&path, first);
+    assert_eq!(dates(&path), first);
+    let mut none = |_: &Entry<'_>| -> bool { panic!("asked about a file") };
+    let refused = disk.platform.delete(held, &mut none);
+    assert!(
+        matches!(&refused, Err(Failure::Other(said)) if said.starts_with(why)),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"2");
 }
 
 /// Nothing tells it from one written again right after it was looked at.
@@ -1008,13 +1011,17 @@ fn write_twice(disk: &Disk) {
 fn without_a_journal_a_file_just_written_is_not_deleted() {
     let _none = no_journal();
     let disk = Disk::new(some_items);
-    write_twice(&disk);
+    write_twice(&disk, "it was written a moment ago");
     let path = disk.path(r"item\a");
     let mut yes = |_: &Entry<'_>| true;
     fs::write(&path, "3").unwrap();
+    let written = dates(&path).written;
+    let now = freeze_clock(written);
     assert_other(disk.platform.delete(disk.checked(r"item\a"), &mut yes));
     assert_eq!(fs::read(&path).unwrap(), b"3");
-    next_instant();
+    drop(now);
+    // Longer after it than a file counts as just written.
+    let _later = freeze_clock(written + 10_000_000);
     let deletion = disk.platform.delete(disk.checked(r"item\a"), &mut yes);
     assert_eq!(deletion, WHOLE);
     // What is in a folder is held from the moment its state is read.

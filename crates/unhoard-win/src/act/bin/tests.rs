@@ -4,6 +4,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use unhoard_actions::{Deletion, Entry, Platform};
 use unhoard_core::scan::{Progress, Scanner};
@@ -699,10 +700,15 @@ fn a_shell_that_does_not_answer_is_not_asked_again() {
     let hold = || hold_folders(path, Some("S-1-5-21-1-2-3-1002"));
     let shell = Shell::default();
     let soon = Duration::from_millis(50);
+    let long = Duration::from_secs(60);
     let (never, waiting) = mpsc::channel::<()>();
     let mut waiting = Some(waiting);
     let asked = Arc::new(AtomicU32::new(0));
-    for _ in 0..2 {
+    for turn in 0..2 {
+        // Reached only where the Shell is about to be asked.
+        if turn == 1 {
+            hooks::at(Step::BinMissing, || {});
+        }
         let (mut waiting, asked) = (waiting.take(), asked.clone());
         let ask = || {
             let (waiting, asked) = (waiting.take(), asked.clone());
@@ -713,13 +719,19 @@ fn a_shell_that_does_not_answer_is_not_asked_again() {
         };
         let result = complete(hold().unwrap(), ask, hold, |_| panic!("no answer"));
         assert_eq!(result.unwrap_err(), NoBin::Unknown);
+        // The thread that asks can start after the wait for its answer is over.
+        let started = Instant::now();
+        while asked.load(Ordering::Relaxed) == 0 {
+            assert!(started.elapsed() < long, "the question was never asked");
+            thread::yield_now();
+        }
         assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
+    assert!(hooks::forget(Step::BinMissing), "asked a second time");
     drop(never);
 
     // An answer, and a thread that ended without one.
     let shell = Shell::default();
-    let long = Duration::from_secs(60);
     assert_eq!(shell.ask(long, || true), Some(true));
     assert_eq!(shell.ask(long, || panic!("as a fault would")), Some(false));
     assert_eq!(shell.ask(long, || false), Some(false));

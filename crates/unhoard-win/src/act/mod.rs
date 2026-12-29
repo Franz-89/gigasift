@@ -40,8 +40,9 @@ use bin::{Cards, Shell};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use hooks::{
-    Change, Listed, Muted, NoJournal, OldDisk, Refused, Step, at, forget, forget_ids, list_as,
-    misreport, mute_shell, no_journal, old_disk, refuse, refuse_with, reopen_as, use_the_bin,
+    Change, Frozen, Listed, Muted, NoJournal, OldDisk, Refused, Step, at, forget, forget_ids,
+    freeze_clock, list_as, misreport, mute_shell, no_journal, old_disk, refuse, refuse_with,
+    refused_places, reopen_as, use_the_bin,
 };
 pub use item::Held;
 use item::Mark;
