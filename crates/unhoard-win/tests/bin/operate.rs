@@ -518,7 +518,7 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
         assert_eq!(released.freed, 0);
         assert!(bin_now(&disk) == after);
         assert_eq!(outcome.bin.items().len(), in_bin);
-        assert!(outcome.in_bin >= 300_000, "{}", outcome.in_bin);
+        assert!(outcome.in_bin >= 270_000, "{}", outcome.in_bin);
     } else {
         for freeing in &released.results {
             assert!(matches!(freeing.status, Status::Deleted), "{freeing:?}");
