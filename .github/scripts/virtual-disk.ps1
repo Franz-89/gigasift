@@ -123,6 +123,8 @@ try {
     # One run for each name, so that a test that is not there cannot pass unnoticed.
     $failed = foreach ($name in $Tests -split ',') {
         $env:LOCALAPPDATA = $name -like 'operate::*' ? $env:UNHOARD_TEST_DATA : $profileData
+        # Temporary: a test that is run again needs the disk as it found it.
+        if (Test-Path -LiteralPath "${letter}:\doomed") { cmd /d /c rd /s /q "${letter}:\doomed" }
         cargo test -p unhoard-win --test $Binary -- --ignored --exact --nocapture $name |
             Tee-Object -Variable output | Out-Host
         if ($LASTEXITCODE -ne 0 -or
