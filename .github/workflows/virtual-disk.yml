@@ -20,40 +20,89 @@ permissions:
   contents: read
 
 jobs:
-  # Temporary: the two disk tests that failed now and then, 100 times each beside a full build.
-  repeat:
-    name: ${{ matrix.binary }}, ${{ matrix.file-system }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+  test:
+    if: inputs.only != 'bin'
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - name: NTFS, 4 KB clusters
             file-system: NTFS
             cluster: 4096
-            binary: virtual_disk
-            test: deletes_for_good_on_every_file_system
-          - os: windows-latest
+            tests: index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system
+          - name: NTFS, 64 KB clusters
+            file-system: NTFS
+            cluster: 65536
+            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,deletes_for_good_on_every_file_system
+          - name: NTFS, 512 byte clusters
+            file-system: NTFS
+            cluster: 512
+            tests: index_and_walk_agree_on_ntfs,refresh_equals_full_scan_after_10000_changes,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,deletes_for_good_on_every_file_system
+          - name: exFAT
             file-system: exFAT
             cluster: 32768
-            binary: virtual_disk
-            test: deletes_for_good_on_every_file_system
+            tests: exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system
+          - name: FAT32
+            file-system: FAT32
+            cluster: 4096
+            tests: no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system
+          - name: ReFS
+            file-system: ReFS
+            cluster: 4096
+            tests: exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          cache-shared-key: repeat
+          cache-shared-key: virtual-disk
 
-      - name: A hundred runs beside a full build
+      - name: Tests on a virtual disk
         shell: pwsh
         env:
           FILE_SYSTEM: ${{ matrix.file-system }}
           CLUSTER: ${{ matrix.cluster }}
-          BINARY: ${{ matrix.binary }}
-          TEST: ${{ matrix.test }}
-        run: |
-          cargo test -p unhoard-win --test $env:BINARY --no-run
-          Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'while ($true) { cargo clean --target-dir $env:RUNNER_TEMP\load; cargo build --workspace --all-targets --target-dir $env:RUNNER_TEMP\load }' -RedirectStandardOutput "$env:RUNNER_TEMP\load.log" -RedirectStandardError "$env:RUNNER_TEMP\load.err"
-          ./.github/scripts/virtual-disk.ps1 -Binary $env:BINARY -FileSystem $env:FILE_SYSTEM -Cluster $env:CLUSTER -Tests ((@($env:TEST) * 100) -join ',')
+          TESTS: ${{ matrix.tests }}
+        run: >-
+          ./.github/scripts/virtual-disk.ps1
+          -FileSystem $env:FILE_SYSTEM -Cluster $env:CLUSTER -Tests $env:TESTS
+
+  # What docs/recycle-bin.md says about Windows, on every version GitHub offers.
+  bin:
+    if: inputs.only != 'scan'
+    name: Bin, ${{ matrix.file-system }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+        file-system: [NTFS, ReFS, exFAT]
+        include:
+          - tests: ours::mounted::the_same_file_of_another_volume_is_not_it,first_use,what_is_lost,what_changes_meanwhile,what_arrives,when_the_bin_is_full,where_the_settings_are,with_things_held,moved_by_handle,names_that_are_taken,all_the_steps_in_order,the_place_is_asked_twice,the_folders_of_the_bin_stay,a_letter_changes_hands,a_card_is_taken_back,an_entry_of_our_own,cards_of_other_kinds,a_bin_of_our_own,something_in_the_place_of_the_bin,without_rights,other_ways_to_the_disk,who_makes_room,ours::moved::whatever_it_is_it_goes_and_comes_back,ours::made::the_bin_is_made_if_it_is_not_there,ours::made::the_bin_is_made_every_time,ours::made::who_waited_for_the_bin_looks_afresh,ours::mounted::right_after_mounting_it_is_whole_or_refused,ours::refused::what_the_bin_does_not_take_stays,ours::refused::the_settings_are_of_whoever_owns_the_bin,ours::meanwhile::what_changes_a_moment_before_is_noticed,ours::meanwhile::nobody_comes_between,ours::meanwhile::a_failed_move_leaves_all_as_it_was,ours::mounted::mounted_only_in_a_folder,ours::moved::only_what_was_moved_is_freed,ours::refused::a_bin_that_is_not_sound_takes_nothing,ours::moved::a_standard_user_too,ours::meanwhile::two_at_once_do_not_share_the_same_room,ours::made::a_file_in_place_of_the_bin_is_seen,operate::a_mixed_selection_is_carried_out_logged_and_freed,operate::what_is_restored_is_as_it_was,operate::cancelled_halfway_the_rest_stays,operate::what_the_bin_is_off_for_is_set_aside_and_deleted_for_good,operate::too_large_for_the_bin_is_deleted_and_the_rest_stays_in_it,operate::a_move_that_was_carried_out_is_never_told_as_in_use_or_denied,operate::of_two_operations_the_second_does_not_delete_the_last_copy
+            size: 4096
+          - os: windows-2025
+            file-system: NTFS, large
+            tests: what_the_size_gives
+            size: 102400
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: bin
+
+      - name: Tests on a virtual disk
+        shell: pwsh
+        env:
+          FILE_SYSTEM: ${{ matrix.file-system }}
+          TESTS: ${{ matrix.tests }}
+          SIZE: ${{ matrix.size }}
+        run: >-
+          ./.github/scripts/virtual-disk.ps1 -Binary bin
+          -FileSystem ($env:FILE_SYSTEM -split ',')[0]
+          -Cluster ($env:FILE_SYSTEM -eq 'exFAT' ? 32768 : 4096)
+          -Tests $env:TESTS -SizeMB $env:SIZE
