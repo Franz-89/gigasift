@@ -547,7 +547,7 @@ fn regrip_by(
 
 /// Where an open file is on its volume, spelled as on the disk: with the case each name has, and
 /// long names for short ones. For a file with several names, the one it was opened by.
-pub(super) fn place_of(file: &File) -> io::Result<Vec<u16>> {
+pub(crate) fn place_of(file: &File) -> io::Result<Vec<u16>> {
     path_of(file, VOLUME_NAME_NONE)
 }
 

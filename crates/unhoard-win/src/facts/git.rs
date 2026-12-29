@@ -1,7 +1,14 @@
 //! Whether Git tracks anything in a folder, read from the index of its repository. `git` is never
 //! started: a repository can hold settings that make it run commands.
 //!
-//! All that is read is untrusted. What cannot be looked at or is not understood gives no answer.
+//! All that is read is untrusted. What cannot be looked at or is not understood gives no answer:
+//! that nothing is tracked is said only where it is certain.
+//!
+//! What the environment of a shell says, such as `GIT_INDEX_FILE`, `GIT_DIR` or `GIT_WORK_TREE`,
+//! is not looked at: it is not that of whoever works in the repository.
+//!
+//! Every folder on the way is held open and what is in it is opened through that, so that nothing
+//! put in its place afterwards has any effect.
 
 #![cfg_attr(
     not(test),
@@ -9,9 +16,10 @@
 )]
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
@@ -22,14 +30,15 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
     FILE_READ_ATTRIBUTES, FileAttributeTagInfo,
 };
 
-use crate::local::{joined, resolve_local};
-use crate::relative::{SHARE_ALL, reopen_through};
+use crate::act::item::place_of;
+use crate::local::{MOST_LINKS, Root, joined, local_root, target_of};
+use crate::relative::{SHARE_ALL, open_at, reopen, reopen_through};
 use crate::reparse::{is_away, is_link};
-use crate::walk::query;
+use crate::walk::{Listing, Read as Listed, identity_of, query};
 
 /// Room for some millions of files, which very few repositories have. The index is held in
 /// memory as a whole, and one that is larger gives no answer.
@@ -38,6 +47,8 @@ const MOST_INDEX_BYTES: u64 = 256 << 20;
 /// small index could stand for far more than memory holds.
 const MOST_NAME_BYTES: usize = 256 << 20;
 /// For the other files of a repository, which hold some lines.
+/// What the indexes that have been read may take together before they are let go.
+const MOST_KEPT_BYTES: usize = 512 << 20;
 const MOST_TEXT_BYTES: u64 = 1 << 20;
 
 /// The ten numbers that describe the file, before its hash.
@@ -52,71 +63,272 @@ const FOLDER: u32 = 0o040_000;
 const GITLINK: u32 = 0o160_000;
 
 /// The indexes that have been read, for whoever asks about many folders of one repository.
-#[derive(Default)]
 pub(crate) struct Git {
-    /// By the folder of the repository; `None` for one that gave no answer.
-    read: HashMap<PathBuf, Option<Index>>,
+    /// By the folder of the repository, with what its index was when it was read; `None` for one
+    /// that gave no answer.
+    read: HashMap<PathBuf, (Stamp, Option<Index>)>,
+    /// What `read` takes, and the most it may.
+    kept: usize,
+    room: usize,
 }
 
-impl Git {
-    /// Whether the index of the repository around `folder` names it or anything below it.
-    /// A folder that is a repository itself counts as tracked. `None` where that is not known.
-    pub(crate) fn tracks(&mut self, folder: &Path) -> Option<bool> {
-        // Links are followed only to this computer, and the names taken as the disk has them:
-        // a short name or one in another case would not be found in the index.
-        let folder = fs::canonicalize(resolve_local(folder).ok()?).ok()?;
-        if look(&folder.join(".git")).ok()?.is_some() {
-            return Some(true);
+impl Default for Git {
+    fn default() -> Self {
+        Self {
+            read: HashMap::new(),
+            kept: 0,
+            room: MOST_KEPT_BYTES,
         }
-        for root in folder.ancestors().skip(1) {
-            let dot_git = root.join(".git");
-            let Some(found) = look(&dot_git).ok()? else {
-                continue;
-            };
-            let git = repository(root, dot_git, found)?;
-            let inside = folder.strip_prefix(root).ok()?;
-            let names: Option<Vec<&str>> = inside
-                .components()
-                .map(|name| name.as_os_str().to_str())
-                .collect();
-            let inside = fold(&names?.join("/"));
-            let index = self
-                .read
-                .entry(git)
-                .or_insert_with_key(|git| read_index(git));
-            return index.as_ref().map(|index| index.tracks(&inside));
-        }
-        Some(false)
     }
 }
 
-/// What is at `path`, without following it; `None` if nothing is.
-fn look(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(found) => Ok(Some(found)),
+/// What tells that an index is the one that was read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    written: u64,
+    /// `None` where the file system tells none.
+    id: Option<[u8; 16]>,
+}
+
+/// The folder of a repository, held open.
+struct Repository {
+    folder: File,
+    path: PathBuf,
+}
+
+/// The folders from the root of a volume to what a path leads to, all held open.
+struct Chain {
+    root: PathBuf,
+    /// The root first, and last what the path leads to, which may be a file.
+    items: Vec<File>,
+}
+
+impl Git {
+    /// Whether the index of any repository around `folder` names it or anything below it.
+    /// A folder that is a repository itself counts as tracked. `Some(false)` only where every
+    /// repository on the way up says so; `None` where that is not known.
+    pub(crate) fn tracks(&mut self, folder: &Path) -> Option<bool> {
+        let chain = hold(folder).ok()?;
+        let asked = chain.items.last()?;
+        if !is_folder(asked) {
+            return None;
+        }
+        // Names as the disk has them: a short name or one in another case would not be found in
+        // an index.
+        let names: Vec<OsString> = place_of(asked)
+            .ok()?
+            .split(|&unit| unit == u16::from(b'\\'))
+            .filter(|name| !name.is_empty())
+            .map(OsString::from_wide)
+            .collect();
+        let last = chain.items.len() - 1;
+        if names.len() != last {
+            return None;
+        }
+        if child(asked, ".git".as_ref()).ok()?.is_some() {
+            return Some(true);
+        }
+
+        let mut known = true;
+        // Where repositories lie between the folder and the one being asked.
+        let mut nearer = Vec::new();
+        for at in (0..last).rev() {
+            let answer = match child(&chain.items[at], ".git".as_ref()) {
+                Ok(None) => continue,
+                Ok(Some(dot_git)) => {
+                    let mut path = chain.root.clone();
+                    path.extend(&names[..at]);
+                    repository(&chain.items[at], &path, dot_git).and_then(|git| {
+                        let inside = from_root(&names[at..])?;
+                        let own: Option<Vec<String>> = nearer
+                            .iter()
+                            .map(|&deeper| from_root(&names[at..deeper]))
+                            .collect();
+                        self.ask(git, &inside, &own?)
+                    })
+                }
+                Err(_) => None,
+            };
+            match answer {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => known = false,
+            }
+            nearer.push(at);
+        }
+        known.then_some(false)
+    }
+
+    /// What one repository says of `inside`, a folded path from the root of its work tree. `own`
+    /// are those of the repositories in between.
+    fn ask(&mut self, git: Repository, inside: &str, own: &[String]) -> Option<bool> {
+        let entry = child(&git.folder, "index".as_ref()).ok()?;
+        // Looked for after the index is open: whoever writes one has locked it before.
+        if child(&git.folder, "index.lock".as_ref()).ok()?.is_some() {
+            return None;
+        }
+        let Some(entry) = entry else {
+            return never_committed(&git.folder).then_some(false);
+        };
+        let found = entry.metadata().ok()?;
+        let stamp = Stamp {
+            size: found.file_size(),
+            written: found.last_write_time(),
+            id: identity_of(&entry).map(|identity| identity.id),
+        };
+        if let Some((was, index)) = self.read.get(&git.path)
+            && *was == stamp
+        {
+            return index.as_ref()?.tracks(inside, own);
+        }
+        let index = read_index(&git, &entry);
+        let answer = index.as_ref().and_then(|index| index.tracks(inside, own));
+        self.keep(git.path, stamp, index);
+        answer
+    }
+
+    /// Keeps an index for the next question. When there is no more room all the others are let
+    /// go, to be read again if they are asked for.
+    fn keep(&mut self, path: PathBuf, stamp: Stamp, index: Option<Index>) {
+        let cost = |path: &Path, index: &Option<Index>| {
+            path.as_os_str().len() + index.as_ref().map_or(0, Index::bytes) + 128
+        };
+        if let Some((_, old)) = self.read.remove(&path) {
+            self.kept -= cost(&path, &old);
+        }
+        let added = cost(&path, &index);
+        if added > self.room {
+            return;
+        }
+        if self.kept + added > self.room {
+            self.read.clear();
+            self.kept = 0;
+        }
+        self.kept += added;
+        self.read.insert(path, (stamp, index));
+    }
+}
+
+/// Names from the root of a work tree as an index has them, folded.
+fn from_root(names: &[OsString]) -> Option<String> {
+    let names: Option<Vec<&str>> = names.iter().map(|name| name.to_str()).collect();
+    Some(fold(&names?.join("/")))
+}
+
+/// Opens what `path` leads to and every folder on the way, following links only to this
+/// computer. Fails at a folder that would be fetched from the cloud, before anything in it.
+fn hold(path: &Path) -> io::Result<Chain> {
+    let mut path = path.to_path_buf();
+    let mut links = 0;
+    'link: loop {
+        let mut components = path.components();
+        let root = match local_root(components.next())? {
+            Root::Folder(root) => root,
+            Root::Network => return Err(io::ErrorKind::Unsupported.into()),
+            Root::Substitute(target) => {
+                links += 1;
+                if links > MOST_LINKS {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                path = target.join(components.skip(1).collect::<PathBuf>());
+                continue;
+            }
+        };
+        let top = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL)
+            .open(&root)?;
+        let mut here = root.clone();
+        let mut items = vec![top];
+        while let Some(component) = components.next() {
+            let name = match component {
+                Component::RootDir | Component::CurDir => continue,
+                Component::Normal(name) => name,
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
+            };
+            let parent = &items[items.len() - 1];
+            // Nothing is opened in a folder that is not wholly here.
+            here_as_folder(parent)?;
+            let item = child(parent, name)?.ok_or(io::ErrorKind::NotFound)?;
+            let next = here.join(name);
+            if let Some(target) = target_of(&item, &here, &next)? {
+                links += 1;
+                if links > MOST_LINKS {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                path = target.join(components.collect::<PathBuf>());
+                continue 'link;
+            }
+            here = next;
+            items.push(item);
+        }
+        let last = &items[items.len() - 1];
+        if is_folder(last) {
+            here_as_folder(last)?;
+        }
+        return Ok(Chain { root, items });
+    }
+}
+
+fn is_folder(item: &File) -> bool {
+    item.metadata().is_ok_and(|found| found.is_dir())
+}
+
+/// Fails for a folder whose content is not on this disk.
+fn here_as_folder(folder: &File) -> io::Result<()> {
+    if is_away(folder.metadata()?.file_attributes(), 0) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
+/// Opens what is called `name` in an open folder, without following it; `None` if nothing is.
+fn child(folder: &File, name: &OsStr) -> io::Result<Option<File>> {
+    match open_at(
+        folder,
+        name,
+        FILE_READ_ATTRIBUTES,
+        SHARE_ALL,
+        FILE_OPEN_NO_RECALL,
+    ) {
+        Ok(item) => Ok(Some(item)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-/// The folder of the repository that `dot_git`, found in `root`, is or names.
-fn repository(root: &Path, dot_git: PathBuf, found: fs::Metadata) -> Option<PathBuf> {
-    let (dot_git, found) = if found.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        (dot_git, found)
-    } else {
-        let target = resolve_local(&dot_git).ok()?;
-        let found = fs::symlink_metadata(&target).ok()?;
-        (target, found)
+/// The repository that `dot_git`, found in the folder `parent` at `path`, is or names.
+fn repository(parent: &File, path: &Path, dot_git: File) -> Option<Repository> {
+    here_as_folder(parent).ok()?;
+    let own = path.join(".git");
+    let text = match target_of(&dot_git, path, &own).ok()? {
+        Some(target) => {
+            let mut chain = hold(&target).ok()?;
+            let item = chain.items.pop()?;
+            if is_folder(&item) {
+                return Some(Repository {
+                    folder: item,
+                    path: target,
+                });
+            }
+            read_open(&item, MOST_TEXT_BYTES).ok()?
+        }
+        None if is_folder(&dot_git) => {
+            here_as_folder(&dot_git).ok()?;
+            return Some(Repository {
+                folder: dot_git,
+                path: own,
+            });
+        }
+        None => read_open(&dot_git, MOST_TEXT_BYTES).ok()?,
     };
-    if found.is_dir() {
-        return Some(dot_git);
-    }
-    let text = read_text(&dot_git).ok()??;
-    named_folder(root, text.strip_prefix("gitdir: ")?)
+    let text = String::from_utf8(text).ok()?;
+    named_repository(path, text.strip_prefix("gitdir: ")?)
 }
 
 /// The folder that a file of Git names, relative to `base` or whole, if it is on this computer.
-fn named_folder(base: &Path, text: &str) -> Option<PathBuf> {
+fn named_repository(base: &Path, text: &str) -> Option<Repository> {
     let text = text.trim_end_matches(['\r', '\n']).replace('/', r"\");
     let path = Path::new(&text);
     let mut parts = path.components();
@@ -134,33 +346,28 @@ fn named_folder(base: &Path, text: &str) -> Option<PathBuf> {
         // The units of a name that came from text are those of the text.
         _ => joined(base, &text.encode_utf16().collect::<Vec<_>>()),
     };
-    resolve_local(&target).ok()
+    let folder = hold(&target).ok()?.items.pop()?;
+    is_folder(&folder).then_some(Repository {
+        folder,
+        path: target,
+    })
 }
 
-/// The whole of a file of at most `most` bytes, `None` if there is none. Nothing is downloaded
-/// for it, and no link is followed.
-fn read_file(path: &Path, most: u64) -> io::Result<Option<Vec<u8>>> {
-    let entry = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
-        .open(path);
-    let entry = match entry {
-        Ok(entry) => entry,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let size = readable_size(&entry)?;
+/// The whole of an open file of at most `most` bytes. Nothing is downloaded for it, and what
+/// stands for another is not read.
+fn read_open(item: &File, most: u64) -> io::Result<Vec<u8>> {
+    let size = readable_size(item)?;
     if size > most {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    let file = reopen_through(&entry, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN_NO_RECALL)?;
+    let file = reopen_through(item, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN_NO_RECALL)?;
     let mut data = Vec::new();
     data.try_reserve_exact(size as usize)?;
     file.take(most + 1).read_to_end(&mut data)?;
     if data.len() as u64 > most {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    Ok(Some(data))
+    Ok(data)
 }
 
 /// The size of what can be read from this disk as the file it seems to be.
@@ -180,54 +387,94 @@ fn readable_size(file: &File) -> io::Result<u64> {
     Ok(found.file_size())
 }
 
-/// [`read_file`] for a file of text.
-fn read_text(path: &Path) -> io::Result<Option<String>> {
-    let Some(data) = read_file(path, MOST_TEXT_BYTES)? else {
+/// The text of the file `name` of an open folder, `None` if there is none.
+fn read_text(folder: &File, name: &str) -> io::Result<Option<String>> {
+    let Some(item) = child(folder, name.as_ref())? else {
         return Ok(None);
     };
-    String::from_utf8(data)
+    String::from_utf8(read_open(&item, MOST_TEXT_BYTES)?)
         .map(Some)
         .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-/// The index of the repository kept in `git`; `None` where it cannot tell.
-fn read_index(git: &Path) -> Option<Index> {
+/// The index of a repository, open as `entry`; `None` where it cannot tell.
+fn read_index(git: &Repository, entry: &File) -> Option<Index> {
     // A linked worktree has its own index and the settings of its repository.
-    let shared = read_text(&git.join("commondir")).ok()?;
-    let common = match &shared {
-        Some(named) => named_folder(git, named)?,
-        None => git.to_path_buf(),
+    let shared = read_text(&git.folder, "commondir").ok()?;
+    let config = match &shared {
+        Some(named) => read_text(&named_repository(&git.path, named)?.folder, "config"),
+        None => read_text(&git.folder, "config"),
     };
-    let config = read_text(&common.join("config")).ok()?;
-    let hash = object_format(config.as_deref().unwrap_or_default())?;
-    match read_file(&git.join("index"), MOST_INDEX_BYTES).ok()? {
-        Some(data) => parse(&data, hash, MOST_NAME_BYTES),
-        None if shared.is_none() && never_committed(git) => Some(Index::default()),
-        None => None,
-    }
+    let hash = object_format(config.ok()?.as_deref().unwrap_or_default())?;
+    parse(
+        &read_open(entry, MOST_INDEX_BYTES).ok()?,
+        hash,
+        MOST_NAME_BYTES,
+    )
 }
 
 /// Whether a repository has no commit yet, which without an index means that nothing was added
 /// either. With commits, Git always leaves an index behind: a missing one has been deleted, is
-/// being made anew or is kept elsewhere, and the files may well be tracked.
-fn never_committed(git: &Path) -> bool {
-    let absent = |name: &str| matches!(look(&git.join(name)), Ok(None));
-    let no_refs = |name: &str| match fs::read_dir(git.join(name)) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(error) => error.kind() == io::ErrorKind::NotFound,
-    };
-    let on_a_branch = read_text(&git.join("HEAD"))
+/// being made anew or is kept elsewhere, and the files may well be tracked. So does a split
+/// index without its own part, whose shared part is still there.
+fn never_committed(git: &File) -> bool {
+    let absent = |name: &str| matches!(child(git, name.as_ref()), Ok(None));
+    // A linked worktree shares the commits of its repository, and is not asked further.
+    let on_a_branch = read_text(git, "HEAD")
         .ok()
         .flatten()
         .is_some_and(|head| head.starts_with("ref: "));
+    let no_refs = |name: &str| {
+        let Ok(Some(refs)) = child(git, "refs".as_ref()) else {
+            return absent("refs");
+        };
+        if here_as_folder(&refs).is_err() {
+            return false;
+        }
+        match child(&refs, name.as_ref()) {
+            Ok(Some(folder)) => matches!(any_name(&folder, |_| true), Ok(false)),
+            found => matches!(found, Ok(None)),
+        }
+    };
     on_a_branch
-        && ["index.lock", "packed-refs", "reftable"]
+        && ["commondir", "packed-refs", "reftable"]
             .into_iter()
             .all(absent)
-        && ["refs/heads", "refs/remotes"].into_iter().all(no_refs)
+        && ["heads", "remotes"].into_iter().all(no_refs)
+        && matches!(
+            any_name(git, |name| name
+                .as_encoded_bytes()
+                .to_ascii_lowercase()
+                .starts_with(b"sharedindex.")),
+            Ok(false)
+        )
 }
 
-/// The hash of a repository by its `config`; `None` for one that is not known.
+/// Whether an open folder has an entry whose name is `wanted`.
+fn any_name(folder: &File, wanted: impl Fn(&OsStr) -> bool) -> io::Result<bool> {
+    here_as_folder(folder)?;
+    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+    let folder = reopen(folder, access, SHARE_ALL, FILE_OPEN_NO_RECALL)?;
+    let mut listing = Listing::new(false);
+    let mut buffer = vec![0u64; 8 * 1024];
+    loop {
+        match listing.read(&folder, &mut buffer)? {
+            Listed::Entries(entries, damaged) => {
+                if entries.iter().any(|entry| wanted(&entry.name)) {
+                    return Ok(true);
+                }
+                if damaged > 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            Listed::IdsRefused => {}
+            Listed::End => return Ok(false),
+        }
+    }
+}
+
+/// The hash of a repository by its `config`; `None` for one that is not known. A value that goes
+/// on on the next line is not put together, and counts as not known.
 fn object_format(config: &str) -> Option<Hash> {
     let mut hash = Some(Hash::Sha1);
     let mut extensions = false;
@@ -294,29 +541,78 @@ impl Hash {
     }
 }
 
-/// The names of an index, folded and sorted. One that ends in `/` stands for all below it.
+/// The names of an index, folded.
 #[derive(Default)]
 struct Index {
+    /// Sorted. One that ends in `/` stands for all below it.
     names: Vec<String>,
+    /// Those of them that are submodules, sorted too.
+    submodules: Vec<String>,
+    /// Those that have a part which may be a short name.
+    short: Vec<String>,
 }
 
 impl Index {
     /// Whether anything is at `folder`, a folded path from the root of the work tree, or below.
-    fn tracks(&self, folder: &str) -> bool {
-        let has = |name: &str| {
-            self.names
+    /// A submodule above it that is in `own` answers for itself and does not count. `None` if a
+    /// short name among the entries may stand for the folder.
+    fn tracks(&self, folder: &str, own: &[String]) -> Option<bool> {
+        let among = |names: &[String], name: &str| {
+            names
                 .binary_search_by(|other| other.as_str().cmp(name))
                 .is_ok()
         };
         let below = format!("{folder}/");
         let first = self.names.partition_point(|name| name < &below);
-        has(folder)
+        let found = among(&self.names, folder)
             || self
                 .names
                 .get(first)
                 .is_some_and(|name| name.starts_with(&below))
-            || below.match_indices('/').any(|(at, _)| has(&below[..=at]))
+            || below.match_indices('/').any(|(at, _)| {
+                let above = &below[..at];
+                among(&self.names, &below[..=at])
+                    || (at < folder.len()
+                        && among(&self.submodules, above)
+                        && !own.iter().any(|own| own == above))
+            });
+        if found {
+            return Some(true);
+        }
+        let may_be_meant = self.short.iter().any(|name| {
+            let covers = name.ends_with('/') || among(&self.submodules, name);
+            let parts = name.trim_end_matches('/').split('/');
+            let mut pairs = parts.clone().zip(folder.split('/'));
+            (covers || parts.count() >= folder.split('/').count())
+                && pairs
+                    .clone()
+                    .all(|(entry, asked)| entry == asked || is_short_name(entry))
+                // Where all are the same, what was found above has had its say.
+                && pairs.any(|(entry, asked)| entry != asked)
+        });
+        (!may_be_meant).then_some(false)
     }
+
+    /// What it takes in memory, or thereabouts.
+    fn bytes(&self) -> usize {
+        [&self.names, &self.submodules, &self.short]
+            .into_iter()
+            .flatten()
+            .map(|name| name.len() + size_of::<String>())
+            .sum()
+    }
+}
+
+/// Whether a name has the shape of the short names that Windows gives beside long ones: at most
+/// eight characters ending in `~` and a number, and at most three after a dot.
+fn is_short_name(name: &str) -> bool {
+    let (base, extension) = name.split_once('.').unwrap_or((name, ""));
+    let stem = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    stem.len() < base.len()
+        && stem.ends_with('~')
+        && base.chars().count() <= 8
+        && extension.chars().count() <= 3
+        && !extension.contains('.')
 }
 
 /// The same for two names that Windows takes as equal. It takes some more as equal than Windows
@@ -394,6 +690,8 @@ fn parse(data: &[u8], hash: Hash, most_name_bytes: usize) -> Option<Index> {
 
     // The count is not trusted with memory: each entry is taken from the data as it comes.
     let mut names = Vec::new();
+    let mut submodules = Vec::new();
+    let mut short = Vec::new();
     let mut name_bytes = 0;
     let mut name = Vec::new();
     let mut stage = 0;
@@ -438,7 +736,7 @@ fn parse(data: &[u8], hash: Hash, most_name_bytes: usize) -> Option<Index> {
         let whole = std::str::from_utf8(&name).ok()?;
         let plain = whole.strip_suffix('/');
         folders |= plain.is_some();
-        if (plain.is_some() && kind != FOLDER)
+        if plain.is_some() != (kind == FOLDER)
             || plain
                 .unwrap_or(whole)
                 .split('/')
@@ -446,13 +744,16 @@ fn parse(data: &[u8], hash: Hash, most_name_bytes: usize) -> Option<Index> {
         {
             return None;
         }
-        let mut folded = fold(whole);
-        if kind == GITLINK {
-            folded.push('/');
-        }
+        let folded = fold(whole);
         name_bytes += folded.len();
         if name_bytes > most_name_bytes {
             return None;
+        }
+        if kind == GITLINK {
+            submodules.push(folded.clone());
+        }
+        if folded.split('/').any(is_short_name) {
+            short.push(folded.clone());
         }
         names.push(folded);
     }
@@ -474,7 +775,12 @@ fn parse(data: &[u8], hash: Hash, most_name_bytes: usize) -> Option<Index> {
         return None;
     }
     names.sort_unstable();
-    Some(Index { names })
+    submodules.sort_unstable();
+    Some(Index {
+        names,
+        submodules,
+        short,
+    })
 }
 
 #[cfg(test)]

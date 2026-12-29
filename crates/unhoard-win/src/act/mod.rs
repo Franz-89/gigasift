@@ -24,7 +24,7 @@ mod bin;
 mod delete;
 mod dupes;
 mod hooks;
-mod item;
+pub(crate) mod item;
 mod operate;
 pub mod places;
 

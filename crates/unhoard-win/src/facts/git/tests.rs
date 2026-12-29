@@ -1,6 +1,6 @@
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -191,10 +191,10 @@ fn every_version_and_both_hashes_are_read() {
             }
             let index = made.read().expect("a sound index");
             for folder in ["a", "a/b", "a/b/two", "long", "z"] {
-                assert!(index.tracks(folder), "{version} {folder}");
+                assert_eq!(index.tracks(folder, &[]), Some(true), "{version} {folder}");
             }
             for folder in ["b", "a/b/t", "lon", "y"] {
-                assert!(!index.tracks(folder), "{version} {folder}");
+                assert_eq!(index.tracks(folder, &[]), Some(false), "{version} {folder}");
             }
         }
     }
@@ -233,9 +233,9 @@ fn a_folder_that_stands_in_the_index_covers_all_below_it() {
     made.extensions.push((*b"sdir", Vec::new()));
     let index = made.read().unwrap();
     for folder in ["sparse", "sparse/a/b", "sub", "sub/inner"] {
-        assert!(index.tracks(folder), "{folder}");
+        assert_eq!(index.tracks(folder, &[]), Some(true), "{folder}");
     }
-    assert!(!index.tracks("sparser"));
+    assert_eq!(index.tracks("sparser", &[]), Some(false));
 }
 
 #[test]
@@ -260,6 +260,16 @@ fn the_checksum_is_compared_unless_it_was_left_out() {
     assert!(parse(&data, Hash::Sha1, MOST_NAME_BYTES).is_none());
     made.skip_sum = true;
     assert!(made.read().is_some());
+}
+
+#[test]
+fn a_folder_entry_and_the_slash_go_together() {
+    for (name, mode) in [("node_moduleso", SPARSE_DIR), ("node_modules/", FILE)] {
+        let mut made = Made::new(&[name]);
+        made.entries[0].1 = mode;
+        made.extensions.push((*b"sdir", Vec::new()));
+        assert!(made.read().is_none(), "{name}");
+    }
 }
 
 /// One of each thing the reader has to take apart.
@@ -390,6 +400,11 @@ fn a_git_file_names_the_folder_of_the_repository() {
         assert_eq!(ask(&work.join("b")), Some(false), "{named}");
     }
     assert_eq!(ask(&work), Some(true));
+    fs::remove_file(work.join(".git")).unwrap();
+    junction(&work.join(".git"), &kept);
+    assert_eq!(ask(&work.join("a")), Some(true), "a junction");
+    assert_eq!(ask(&work.join("b")), Some(false), "a junction");
+    fs::remove_dir(work.join(".git")).unwrap();
     for named in [
         "gitdir: ../missing",
         r"gitdir: \\server.invalid\share\x",
@@ -432,12 +447,129 @@ fn a_linked_worktree_has_the_configuration_of_its_repository() {
 }
 
 #[test]
-fn the_nearest_repository_is_the_one_asked() {
-    let (_temp, root) = scene(&["inner/a/x"]);
-    repository(&root.join("inner"), &Made::new(&["b/x"]).bytes());
-    folders(&root, &["inner/a", "inner/b"]);
-    assert_eq!(ask(&root.join("inner/a")), Some(false));
-    assert_eq!(ask(&root.join("inner/b")), Some(true));
+fn every_repository_on_the_way_up_is_asked() {
+    let (_temp, root) = scene(&["inner/node_modules/local.js"]);
+    let inner = root.join("inner");
+    repository(&inner, &Made::new(&["b/x"]).bytes());
+    folders(&inner, &["node_modules", "b", "c"]);
+    for (folder, tracked) in [("node_modules", true), ("b", true), ("c", false)] {
+        assert_eq!(ask(&inner.join(folder)), Some(tracked), "{folder}");
+    }
+    // One that cannot tell leaves it open, unless another tracks something there.
+    fs::write(root.join(".git/index"), "damaged").unwrap();
+    assert_eq!(ask(&inner.join("c")), None);
+    assert_eq!(ask(&inner.join("b")), Some(true));
+}
+
+#[test]
+fn a_submodule_is_left_to_its_own_index() {
+    let mut outer = Made::new(&["sub"]);
+    outer.entries[0].1 = GITLINK;
+    let temp = tempfile::tempdir().unwrap();
+    repository(temp.path(), &outer.bytes());
+    let sub = temp.path().join("sub");
+    folders(&sub, &["build"]);
+    // Its own repository is gone: what is there counts for the one around it.
+    assert_eq!(ask(&sub.join("build")), Some(true));
+    repository(&sub, &Made::new(&["source"]).bytes());
+    assert_eq!(ask(&sub.join("build")), Some(false));
+}
+
+/// Writes other names into an index without changing its size, date or id.
+fn rewrite(index: &Path, names: &[&str]) {
+    let written = fs::metadata(index).unwrap().modified().unwrap();
+    let data = Made::new(names).bytes();
+    assert_eq!(data.len() as u64, fs::metadata(index).unwrap().len());
+    fs::write(index, data).unwrap();
+    let file = fs::File::options().write(true).open(index).unwrap();
+    file.set_modified(written).unwrap();
+}
+
+#[test]
+fn a_locked_index_is_not_believed() {
+    let (_temp, root) = scene(&["a/x"]);
+    folders(&root, &["a", "b"]);
+    let mut git = Git::default();
+    assert_eq!(git.tracks(&root.join("b")), Some(false));
+    fs::write(root.join(".git/index.lock"), "").unwrap();
+    for folder in ["a", "b"] {
+        assert_eq!(git.tracks(&root.join(folder)), None, "{folder}");
+        assert_eq!(ask(&root.join(folder)), None, "{folder}");
+    }
+}
+
+#[test]
+fn a_cached_index_is_used_only_while_its_file_is_the_same() {
+    let (_temp, root) = scene(&["a/x"]);
+    folders(&root, &["a", "b"]);
+    let index = root.join(".git/index");
+    let mut git = Git::default();
+    assert_eq!(git.tracks(&root.join("b")), Some(false));
+
+    // Another size.
+    fs::write(&index, Made::new(&["b/longer"]).bytes()).unwrap();
+    assert_eq!(git.tracks(&root.join("b")), Some(true));
+
+    // Another file of the same size and date, as Git puts it in place.
+    let written = fs::metadata(&index).unwrap().modified().unwrap();
+    let new = root.join(".git/new");
+    fs::write(&new, Made::new(&["a/longer"]).bytes()).unwrap();
+    let file = fs::File::options().write(true).open(&new).unwrap();
+    file.set_modified(written).unwrap();
+    drop(file);
+    fs::rename(&new, &index).unwrap();
+    assert_eq!(git.tracks(&root.join("b")), Some(false));
+
+    // Another date.
+    let file = fs::File::options().write(true).open(&index).unwrap();
+    fs::write(&index, Made::new(&["b/longer"]).bytes()).unwrap();
+    file.set_modified(written + Duration::from_secs(5)).unwrap();
+    assert_eq!(git.tracks(&root.join("b")), Some(true));
+
+    fs::remove_file(&index).unwrap();
+    fs::write(root.join(".git/packed-refs"), "").unwrap();
+    assert_eq!(git.tracks(&root.join("b")), None);
+}
+
+#[test]
+fn an_index_is_read_once_while_there_is_room_to_keep_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let [one, two] = ["one", "two"].map(|name| temp.path().join(name));
+    for root in [&one, &two] {
+        repository(root, &Made::new(&["a/x"]).bytes());
+        folders(root, &["a", "b"]);
+    }
+    for (room, kept) in [(MOST_KEPT_BYTES, true), (400, false)] {
+        rewrite(&one.join(".git/index"), &["a/x"]);
+        let mut git = Git {
+            room,
+            ..Git::default()
+        };
+        assert_eq!(git.tracks(&one.join("a")), Some(true));
+        assert_eq!(git.tracks(&two.join("a")), Some(true));
+        rewrite(&one.join(".git/index"), &["b/x"]);
+        assert_eq!(git.tracks(&one.join("a")), Some(kept), "{room}");
+    }
+}
+
+#[test]
+fn an_entry_under_a_short_name_may_mean_the_folder() {
+    let (_temp, root) = scene(&["NODE_M~1/local.js", "deep/LONGFO~2.DIR/x"]);
+    folders(
+        &root,
+        &["node_modules", "deep/longfolder.directory/y", "other/b"],
+    );
+    for folder in ["node_modules", "deep/longfolder.directory"] {
+        assert_eq!(ask(&root.join(folder)), None, "{folder}");
+    }
+    // Below the folder no entry under a short name can be.
+    assert_eq!(ask(&root.join("other/b")), Some(false));
+    assert_eq!(ask(&root.join("deep")), Some(true));
+
+    // Names that only hold the sign are not short names.
+    let (_temp, root) = scene(&["backup~old/x", "file.txt~1/x", "quitelongname~1/x"]);
+    folders(&root, &["target"]);
+    assert_eq!(ask(&root.join("target")), Some(false));
 }
 
 #[test]
@@ -456,6 +588,7 @@ fn a_missing_index_tracks_nothing_only_where_nothing_was_ever_committed() {
         ("refs/remotes/origin", "0123"),
         ("reftable", ""),
         ("commondir", "."),
+        ("sharedindex.0123456789012345678901234567890123456789", ""),
         ("HEAD", "0123456789012345678901234567890123456789\n"),
     ] {
         let path = git.join(name);
@@ -487,15 +620,26 @@ fn an_index_that_is_not_on_the_disk_is_not_downloaded() {
     assert_eq!(answer, None);
 }
 
+fn set_attributes(path: &Path, attributes: u32) {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is null-terminated.
+    assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0);
+}
+
 #[test]
-fn an_index_is_read_once_for_all_the_folders_asked() {
-    let (_temp, root) = scene(&["a/x"]);
-    folders(&root, &["a", "b"]);
-    let mut git = Git::default();
-    assert_eq!(git.tracks(&root.join("a")), Some(true));
-    fs::remove_file(root.join(".git/index")).unwrap();
-    assert_eq!(git.tracks(&root.join("a")), Some(true));
-    assert_eq!(git.tracks(&root.join("b")), Some(false));
+fn nothing_is_opened_in_a_folder_that_is_not_on_the_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("above/repo");
+    repository(&root, &Made::new(&["a/x"]).bytes());
+    folders(&root, &["a", ".git/refs"]);
+    for away in ["above", "above/repo", "above/repo/.git", "above/repo/a"] {
+        let away = temp.path().join(away);
+        set_attributes(&away, FILE_ATTRIBUTE_OFFLINE);
+        let answer = ask(&root.join("a"));
+        set_attributes(&away, FILE_ATTRIBUTE_NORMAL);
+        assert_eq!(answer, None, "{}", away.display());
+    }
+    assert_eq!(ask(&root.join("a")), Some(true));
 }
 
 #[test]
@@ -504,14 +648,19 @@ fn a_hundred_thousand_entries_are_quickly_read() {
         .map(|i| format!("source/Folder{:03}/a_file_of_it_{i:06}.rs", i / 100))
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let data = Made::new(&names).bytes();
+    let (_temp, root) = scene(&names);
+    folders(&root, &["source/folder999", "target"]);
+    let mut git = Git::default();
     let start = Instant::now();
-    let index = parse(&data, Hash::Sha1, MOST_NAME_BYTES).unwrap();
-    assert!(index.tracks("source/folder999"));
-    let took = start.elapsed();
-    println!("{} bytes read in {took:?}", data.len());
+    assert_eq!(git.tracks(&root.join("source/folder999")), Some(true));
+    let first = start.elapsed();
+    let start = Instant::now();
+    assert_eq!(git.tracks(&root.join("target")), Some(false));
+    let cached = start.elapsed();
+    println!("first {first:?}, cached {cached:?}");
     // Unoptimized and on a busy computer.
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(first < Duration::from_secs(1), "{first:?}");
+    assert!(cached < Duration::from_millis(100), "{cached:?}");
 }
 
 /// Git as it is installed, with no settings but those given here.
