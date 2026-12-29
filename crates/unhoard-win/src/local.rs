@@ -214,7 +214,7 @@ fn substitute_name(tag: u32, data: &[u8]) -> Option<(Vec<u16>, bool)> {
 }
 
 /// A relative link followed from the folder that holds it.
-fn joined(parent: &Path, name: &[u16]) -> PathBuf {
+pub(crate) fn joined(parent: &Path, name: &[u16]) -> PathBuf {
     let separator = u16::from(b'\\');
     let mut path = parent.to_path_buf();
     if name.first() == Some(&separator) {
