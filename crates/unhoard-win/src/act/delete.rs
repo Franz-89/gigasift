@@ -136,6 +136,8 @@ impl WinPlatform {
             if found.state.cloud {
                 return Err(refused(CLOUD_ONLY));
             }
+            // It may have left this disk since it was opened, and listing it would bring it back.
+            check_local(&own, around.last(), &place)?;
             let mut emptying = Emptying {
                 disk: self,
                 approve,
@@ -729,6 +731,21 @@ mod tests {
             assert!(cut.is_err());
             assert_eq!(there(folder.path()).len(), 4);
         }
+    }
+
+    /// What was asked of the item before does not tell it, only the folder it is in.
+    #[test]
+    fn a_folder_that_left_for_the_cloud_since_it_was_looked_at_is_not_listed() {
+        let (folder, disk) = some_items();
+        let held = with_record(&disk, folder.path(), "folder");
+        let _listed = hooks::list_as("folder", FILE_ATTRIBUTE_RECALL_ON_OPEN);
+        let mut shown = 0;
+        let deleted = disk.delete(held, &mut |_| {
+            shown += 1;
+            true
+        });
+        assert_eq!(deleted, Err(refused(CLOUD_ONLY)));
+        assert_eq!((shown, there(folder.path()).len()), (0, 4));
     }
 
     /// Whatever cannot tell that the item is gone does not say so.

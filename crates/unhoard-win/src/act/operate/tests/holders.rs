@@ -454,6 +454,41 @@ fn nothing_is_freed_once_the_archive_with_the_last_copy_is_gone() {
     assert_eq!(rescanned(&freed.rescan), ["q/dir.zip", "q/dir.zip"]);
 }
 
+#[test]
+fn an_archive_with_many_copies_is_held_once_for_each_item() {
+    const FILES: usize = 20;
+    let mut files = vec![("p/own".to_owned(), "own".to_owned())];
+    for number in 0..FILES {
+        let content = format!("the content of number {number}");
+        files.push((format!("p/{number}"), content.clone()));
+        files.push((format!("q/dir/{number}/copy"), content));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    let disk = Disk::new(&files);
+    let groups = disk.groups();
+    assert_eq!(groups.len(), FILES);
+    let plan = disk.plan(&["p"], &["q/dir"]);
+    let done = disk.operated(&plan, &groups);
+    assert_eq!(in_bin(done.outcome()), 2, "{:?}", done.outcome().results);
+
+    let held = Cell::new(0);
+    let stand = disk.stand(&[], &[]);
+    *stand.opening.borrow_mut() = Some(Box::new(|path| {
+        held.set(held.get() + usize::from(path.ends_with("dir.zip")));
+    }));
+    let freed = disk.free_on(done, &stand);
+
+    assert_eq!(deleted(&freed), 2, "{:?}", freed.results);
+    assert_eq!(
+        held.get(),
+        2,
+        "once for the copies and once for its own folder"
+    );
+}
+
 /// Has something done right before the folder whose path ends so is opened for the time given: a
 /// folder to be zipped is opened for the first check, for the archive, and for the check right
 /// before the move.

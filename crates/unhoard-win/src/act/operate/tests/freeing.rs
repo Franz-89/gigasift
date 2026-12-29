@@ -522,6 +522,59 @@ fn a_folder_that_stayed_must_have_its_folders_when_its_twin_is_freed() {
     }
 }
 
+/// Also of a file with a name in two items, whose space goes with the last of them.
+#[test]
+fn what_is_left_tells_the_space_that_is_still_in_the_bin() {
+    let long = "z".repeat(5000);
+    let mut disk = Disk::new(&[("one", &long), ("two", &long), ("p/a", &long), ("q/b", "b")]);
+    fs::hard_link(disk.at("p/a"), disk.at("q/a")).unwrap();
+    (disk.tree, disk.win) = disk.scanned_again();
+    let plan = disk.plan(&["one", "two", "p", "q"], &[]);
+    let done = disk.operated(&plan, &[]);
+    let space = |path| {
+        plan.items()
+            .iter()
+            .find(|item| item.node == disk.node(path))
+            .unwrap()
+            .space
+    };
+    let [shared] = plan.shared() else {
+        panic!("{:?}", plan.shared());
+    };
+    let folders = space("p") + space("q") + shared.allocated;
+    assert!(shared.allocated > 0 && space("one") > 0);
+    assert_eq!(done.outcome().in_bin, space("one") + space("two") + folders);
+    let in_use = |number: usize| {
+        let items = done.outcome().bin.items();
+        fs::File::open(items[number].receipt().unwrap()).unwrap()
+    };
+    let place = |path| {
+        plan.items()
+            .iter()
+            .position(|item| item.node == disk.node(path))
+            .unwrap()
+    };
+    let two = in_use(place("two"));
+
+    let freed = disk.free(done);
+
+    assert_eq!(freed.freed, space("one") + folders, "{:?}", freed.results);
+    assert_eq!(freed.left.outcome().in_bin, space("two"));
+    let freed = disk.free(freed.left);
+    assert_eq!(
+        (freed.freed, freed.left.outcome().in_bin),
+        (0, space("two"))
+    );
+    drop(two);
+    let freed = disk.free(freed.left);
+    assert_eq!(
+        (freed.freed, freed.left.outcome().in_bin),
+        (space("two"), 0)
+    );
+    let freed = disk.free(freed.left);
+    assert_eq!((freed.results.len(), freed.left.outcome().in_bin), (0, 0));
+}
+
 #[test]
 fn nothing_that_needs_standing_for_is_freed_where_no_change_can_be_ruled_out() {
     for Moved { disk, done, .. } in [zipped(), deduplicated()] {

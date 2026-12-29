@@ -223,6 +223,10 @@ impl WinPlatform {
     /// If the card cannot be opened as the only one who has it open, it stays in the Bin when the
     /// item is deleted. Without its content Windows does not show it.
     pub fn open_recycled(&self, receipt: &Receipt) -> Result<Held, Failure> {
+        // What is known of ids and dates here is that of the volume this was made for.
+        if receipt.mark.volume != self.mark.volume {
+            return Err(refused("it is in the Bin of another volume"));
+        }
         let _quiet = QuietErrors::new();
         // Not the item is missing, but what could tell.
         let unreachable = |why| match why {

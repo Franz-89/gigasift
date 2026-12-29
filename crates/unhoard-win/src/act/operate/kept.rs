@@ -2,7 +2,7 @@
 //! held, so that nothing changes it, while the original is moved and while it is deleted for
 //! good, and it has to be as it was.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -28,13 +28,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::forgood::Unchanged;
 use super::stays::{Looked, Sum, look};
-use super::{JOURNAL_LIMIT, LOG_NAME, Noted, OnDisk, Origin, disk_path};
+use super::{JOURNAL_LIMIT, LOG_NAME, Names, Noted, OnDisk, Origin, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
 };
 use crate::act::hooks::{self, Step};
 use crate::act::item::{
-    FOLDER_ACCESS, Grip, Held, Same, basic_info, is_away, list, listed, regrip,
+    FOLDER_ACCESS, Grip, Held, Same, basic_info, io_error, is_away, list, listed, regrip,
 };
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
 use crate::store::{find_private, hold_private, owned_by_user};
@@ -316,6 +316,8 @@ impl Kept {
     {
         let zip = matches!(item.action(), Action::Zip { .. });
         let mut holding = Vec::new();
+        // One archive can stand for any number of copies.
+        let mut archives: HashSet<&Names> = HashSet::new();
         match self.items.get(item.path()) {
             Some(Standing::Plain) if !zip => {}
             Some(Standing::Archive {
@@ -334,7 +336,9 @@ impl Kept {
                 let Some(Standing::Archive { file, .. }) = self.items.get(&**folder) else {
                     return Err((Unkept::Unknown, None));
                 };
-                holding.push(held_archive(platform, file, progress)?);
+                if archives.insert(folder) {
+                    holding.push(held_archive(platform, file, progress)?);
+                }
                 continue;
             }
             let now = look(platform, &then.names, &self.hasher, progress, |_, _| true);
@@ -451,7 +455,9 @@ pub struct Released<R> {
     pub stopped: Option<Stop>,
     /// What kept an item in the Bin by not being as the operation left it.
     pub rescan: Vec<Vec<Vec<u8>>>,
-    /// The operation with what is still in the Bin, to try again with a new consent.
+    /// The operation with what is still in the Bin, to try again with a new consent. Of its
+    /// [`outcome`](Operated::outcome) `bin` and `in_bin` tell what is there now; all the rest is
+    /// as the operation left it, `results` with what was in the Bin then.
     pub left: Operated<R>,
 }
 
@@ -591,6 +597,9 @@ where
         Err(error) => free(&mut Unwritten(Some(error))),
     };
     outcome.bin = freed.bin;
+    let items = outcome.bin.items().iter().map(InBin::space);
+    let shared = outcome.bin.shared().iter().map(|shared| shared.allocated);
+    outcome.in_bin = items.chain(shared).fold(0, u64::saturating_add);
     Released {
         results: freed.results,
         freed: freed.freed,
@@ -647,6 +656,12 @@ fn check_own(path: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let attributes = basic_info(&found)?.FileAttributes;
+    if is_away(attributes) || is_listed_away(path)? {
+        return Err(io::Error::other(format!(
+            "{} is only in the cloud, so no log is written",
+            plain(path).display()
+        )));
+    }
     let tag = reparse_tag(&found, attributes)?;
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
         || reparse_holds_data(attributes, tag)
@@ -664,6 +679,21 @@ fn check_own(path: &Path) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// What the folder of the file says of the cloud, as a handle does not tell all of it.
+fn is_listed_away(path: &Path) -> io::Result<bool> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(false);
+    };
+    let folder = options(SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS)
+        .access_mode(FOLDER_ACCESS)
+        .open(folder)?;
+    match listed(&folder, name) {
+        Ok(entry) => Ok(is_away(entry.attributes)),
+        Err(Failure::Missing) => Ok(false),
+        Err(why) => Err(io_error(why)),
+    }
 }
 
 /// The ledger of a log that could not be opened: it says why, and so nothing is touched.
