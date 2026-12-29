@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// Gives a folder around the mounted volume another name, and tells how many ms that took.
+/// Right after the volume was used, something of Windows can still have the folder of the mount
+/// open, and until it lets go the new name is denied.
+fn rename_once_let_go(from: &Path, to: &Path) -> u128 {
+    let start = Instant::now();
+    loop {
+        let Err(error) = fs::rename(from, to) else {
+            return start.elapsed().as_millis();
+        };
+        let held = error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        assert!(
+            held && start.elapsed() < Duration::from_secs(120),
+            "{}: {error}",
+            from.display()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn mounted_only_in_a_folder() {
@@ -76,7 +95,10 @@ fn mounted_only_in_a_folder() {
     let hidden = hide();
     let strange = OsString::from_wide(&[0xd800, u16::from(b'o')]);
     let strange = temporary.path().join(strange);
-    fs::rename(&outer, &strange).unwrap();
+    let waited = rename_once_let_go(&outer, &strange);
+    disk.fact(format!(
+        "ours: the folder around got its new name after {waited} ms"
+    ));
     let below = strange.join("mounted").join(name);
     let item_there = below.join("a.txt");
     let all = || {
@@ -116,7 +138,7 @@ fn mounted_only_in_a_folder() {
         "ours: a new name for a folder around it, {moved:?} at try {tries} after {took} ms, told \
          {told:?}, not gone by {refused:?}"
     ));
-    fs::rename(&strange, &outer).unwrap();
+    rename_once_let_go(&strange, &outer);
     drop(hidden);
     if moved.is_ok() {
         // The path by which the test knows it, whatever Windows told a moment before.
