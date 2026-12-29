@@ -50,7 +50,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::ntfs::reader::discard;
 use crate::relative::list_named;
-use crate::reparse::{is_cloud, is_link};
+use crate::reparse::{is_away, is_link};
 use crate::volume::{DriveKind, QuietErrors, Volume};
 
 /// Ids from here up are the scanner's to give. NTFS does not reach them, and a system that does
@@ -440,7 +440,9 @@ impl Walk<'_> {
                 modified: entry.modified,
                 flags,
             });
-            // Opening a folder that is all in the cloud would fetch it.
+            // Opening a folder that is all in the cloud would fetch it. One that is flagged as
+            // away for another reason is listed: all below it would be missing from the tree
+            // otherwise, and a listing fetches the content of no file.
             let remote = entry.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
             if directory && !flags.contains(Flags::LINK) && !remote {
                 state.pending.push(Pending {
@@ -654,14 +656,10 @@ fn measure(entries: &mut [Entry], ask: impl Fn(&Entry) -> Option<u64>) -> u64 {
 
 pub(crate) fn flags(attributes: u32, tag: u32) -> Flags {
     let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    let recall = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     [
         (attributes & FILE_ATTRIBUTE_DIRECTORY != 0, Flags::DIRECTORY),
         (reparse && is_link(tag), Flags::LINK),
-        (
-            reparse && is_cloud(tag) || attributes & recall != 0,
-            Flags::CLOUD,
-        ),
+        (is_away(attributes, tag), Flags::CLOUD),
         (
             attributes & FILE_ATTRIBUTE_COMPRESSED != 0,
             Flags::COMPRESSED,
@@ -1191,7 +1189,7 @@ pub(crate) fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SPARSE_FILE,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_SPARSE_FILE,
     };
     use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 
@@ -1356,9 +1354,27 @@ mod tests {
         // The cloud tags differ in one nibble.
         for tag in [IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD | 0x7000] {
             assert!(!flags(point, tag).contains(Flags::LINK));
-            assert!(flags(point, tag).contains(Flags::CLOUD));
         }
         assert_eq!(flags(point, 0x8000_0017), Flags::DIRECTORY);
+    }
+
+    #[test]
+    fn what_is_wholly_on_the_disk_is_not_cloud_whatever_its_tag() {
+        let point = FILE_ATTRIBUTE_REPARSE_POINT;
+        for tag in [IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD | 0x7000] {
+            assert_eq!(flags(point, tag), Flags::default(), "{tag:x}");
+            // Holes under the tag of a cloud are what is missing.
+            let holes = flags(point | FILE_ATTRIBUTE_SPARSE_FILE, tag);
+            assert_eq!(holes, Flags::CLOUD, "{tag:x}");
+        }
+        assert_eq!(flags(FILE_ATTRIBUTE_SPARSE_FILE, 0), Flags::default());
+        for away in [
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_OFFLINE,
+        ] {
+            assert!(flags(away, 0).contains(Flags::CLOUD), "{away:x}");
+        }
     }
 
     fn entry(attributes: u32, logical: u64, allocated: u64) -> Entry {

@@ -332,7 +332,10 @@ fn a_log_that_is_only_in_the_cloud_is_not_fetched_to_write_to_it() {
             let error = open_journal(&disk.data(), |_| Ok(()))
                 .map(drop)
                 .unwrap_err();
-            assert!(error.to_string().contains("only in the cloud"), "{error}");
+            assert!(
+                error.to_string().contains("not all on this disk"),
+                "{error}"
+            );
         }
     }
     let _listed = hooks::list_as("operations.log", FILE_ATTRIBUTE_RECALL_ON_OPEN);

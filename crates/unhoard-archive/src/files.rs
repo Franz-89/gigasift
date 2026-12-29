@@ -29,7 +29,7 @@ pub(crate) fn open_surveyed(path: &Path, entry: &Entry) -> Result<File, Error> {
     Ok(file)
 }
 
-/// Whether reading the file would fetch it from elsewhere, as far as its metadata tell.
+/// Whether not all of the file is on this disk, as far as its metadata tell.
 fn is_away(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     return recalls(std::os::windows::fs::MetadataExt::file_attributes(metadata));
@@ -44,9 +44,14 @@ fn is_away(metadata: &Metadata) -> bool {
 
 #[cfg(windows)]
 fn recalls(attributes: u32) -> bool {
+    // As old storage software marks what it took away, and anybody can.
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
-    attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+    let away = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    attributes & away != 0
 }
 
 #[cfg(target_os = "macos")]
@@ -98,11 +103,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_file_that_opening_or_reading_would_fetch_is_away() {
-        // Archive, offline, and synced but kept on the disk.
-        for here in [0x20, 0x1000, 0x8_0020] {
+        // The same as `unhoard-win` is tested with: the two go by the same bits.
+        // Archive, and synced but kept on the disk.
+        for here in [0x20, 0x8_0020] {
             assert!(!recalls(here), "{here:x}");
         }
-        for away in [0x4_0020, 0x40_0020, 0x50_0420] {
+        // Offline, and what asks for a recall.
+        for away in [0x1000, 0x4_0020, 0x40_0020, 0x50_0420] {
             assert!(recalls(away), "{away:x}");
         }
     }

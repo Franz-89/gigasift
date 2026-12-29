@@ -52,10 +52,10 @@ use windows_sys::Win32::Foundation::{
     ERROR_GEN_FAILURE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO,
+    DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileStandardInfo,
-    GetFileInformationByHandleEx, SetVolumeMountPointW, WofIsExternalFile,
+    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+    FileStandardInfo, GetFileInformationByHandleEx, SetVolumeMountPointW, WofIsExternalFile,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -2772,4 +2772,97 @@ fn deletes_for_good_on_every_file_system() {
     assert!(is_read_only(&other));
     assert_eq!(fs::read(&other).unwrap(), b"read-only");
     println!("{system}, shared: read-only was lifted: {lifted}");
+}
+
+/// Two names that differ only in case, where the file system lets a folder keep both: what is
+/// opened for one is never the other. Told in the log of the job, for each file system.
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn names_that_differ_only_in_case_are_never_taken_for_one_another() {
+    let (root, volume) = drive();
+    let folder = root.join("names by case");
+    let cs = folder.join("cs");
+    fs::create_dir_all(&cs).unwrap();
+    let told = Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&cs)
+        .arg("enable")
+        .status()
+        .unwrap();
+    let files = [("Makefile", "upper"), ("makefile", "the lower one")];
+    for (name, content) in files {
+        fs::write(cs.join(name), content).unwrap();
+    }
+    let two = fs::read_dir(&cs).unwrap().count() == 2;
+    let system = &volume.file_system;
+    println!("{system}: fsutil {told}, two files {two}");
+    assert_eq!(two, told.success());
+    // Where the property is kept, it was really set.
+    assert!(two || !matches!(system.as_str(), "NTFS" | "ReFS"));
+    if !two {
+        fs::remove_dir_all(&folder).unwrap();
+        return;
+    }
+    let name = "unhoard-case";
+    let made = Alias::new(
+        "net",
+        &["share", &format!("{name}={}", folder.display())],
+        ["share", name, "/delete", "/y"],
+    );
+    let share = PathBuf::from(format!(r"\\localhost\{name}"));
+    for (way, path, exact) in [
+        ("directly", &folder, true),
+        ("through a share", &share, false),
+    ] {
+        let scan = walk(path, &volume);
+        let platform =
+            WinPlatform::new(path, &scan.tree, scan.meta.volume_id, scan.method).unwrap();
+        let root_name = scan.tree.name(scan.tree.root());
+        for (name, content) in files {
+            let found = platform
+                .open(&[root_name, b"cs", name.as_bytes()])
+                .and_then(|held| platform.state(&held));
+            println!("{system}, {way}, {name}: {found:?}");
+            match found {
+                Ok(state) if exact => {
+                    assert_eq!(state.logical, content.len() as u64, "{way}, {name}")
+                }
+                // Windows refuses to say through a share which of the two is meant.
+                Err(Failure::Other(why)) if !exact => {
+                    assert!(why.contains("os error 442"), "{way}, {name}: {why}")
+                }
+                other => panic!("{way}, {name}: {other:?}"),
+            }
+        }
+    }
+    drop(made);
+    // The disk is that of the other tests too, which know what is on it.
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Why the tag of an entry is asked only where its attributes show a reparse point.
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn exfat_refuses_to_tell_the_tag_of_a_reparse_point() {
+    let (root, volume) = drive();
+    assert_eq!(volume.file_system, "exFAT");
+    let path = root.join("no reparse point");
+    fs::write(&path, "x").unwrap();
+    let file = open_to_ask(&path);
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the handle is open and `tag` is writable for the size passed.
+    let told = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut tag).cast(),
+            size_of_val(&tag) as u32,
+        )
+    };
+    let error = io::Error::last_os_error();
+    println!("asked for the tag: {told}, {error}");
+    drop(file);
+    // The disk is that of the other tests too, which know what is on it.
+    fs::remove_file(&path).unwrap();
+    assert_eq!(told, 0);
 }

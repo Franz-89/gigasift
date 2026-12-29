@@ -194,7 +194,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
         changed: 0,
     };
     let path = OsString::from_wide(&wide_absolute(path)?);
-    if is_away(listed) {
+    if is_away(listed, 0) {
         return Ok(placeholder(listed));
     }
     let _quiet = QuietErrors::new();
@@ -216,7 +216,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
     }
     let basic = basic_info(&file)?;
     let attributes = basic.FileAttributes;
-    if is_away(attributes) {
+    if is_away(attributes, 0) {
         return Ok(placeholder(attributes));
     }
     let standard = standard_info(&file)?;
@@ -224,6 +224,9 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
         return Err(io::Error::other("the file is being deleted"));
     }
     let tag = reparse_tag(&file, attributes)?;
+    if is_away(attributes, tag) {
+        return Ok(placeholder(attributes));
+    }
     let link = reparse_holds_data(attributes, tag);
     let encrypted = (attributes | listed) & FILE_ATTRIBUTE_ENCRYPTED != 0;
     // What is encrypted is refused anyway, and its content may be closed to this user.

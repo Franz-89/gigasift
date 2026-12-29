@@ -51,7 +51,7 @@ use super::WinPlatform;
 use super::hooks::{self, Step};
 use super::item::{
     FOLDER_ACCESS, Grip, Held, Listed, Mark, Next, Same, ask, basic_info, check_place, descend,
-    failure, is_deleted, is_elsewhere, kind_of, now, path_of, place_of, refused, regrip,
+    failure, is_away, is_deleted, kind_of, now, path_of, place_of, refused, regrip,
 };
 use crate::relative::{SHARE_FOLDER, open_at};
 use crate::store::current_user;
@@ -135,7 +135,7 @@ impl WinPlatform {
         let content = Content {
             size: size.logical,
             longest: size.longest,
-            cloud: size.cloud || held.elsewhere.get() || is_elsewhere(attributes.FileAttributes),
+            cloud: size.cloud || held.elsewhere.get() || is_away(attributes.FileAttributes, 0),
         };
         judge(bin.capacity, taken, bin.path, &content)
     }
@@ -261,7 +261,7 @@ impl WinPlatform {
         Ok(Held {
             item,
             away: told.cloud,
-            elsewhere: Cell::new(told.elsewhere),
+            elsewhere: Cell::new(told.cloud),
             place,
             seen: Default::default(),
             record: card,
@@ -289,7 +289,7 @@ impl WinPlatform {
             ..Content::default()
         };
         let told = ask(item).map_err(unknown)?;
-        if elsewhere || told.elsewhere {
+        if elsewhere || told.cloud {
             return Ok(cloud);
         }
         let mut content = Content::default();
@@ -310,13 +310,13 @@ impl WinPlatform {
             &mut |folder, number, entry| {
                 count += 1;
                 // Before it is opened, which it may not let us do.
-                if is_elsewhere(entry.attributes) {
+                if is_away(entry.attributes, entry.tag) {
                     content = cloud;
                     return Ok(Next::End);
                 }
                 let found = self.entry_state(folder, entry)?;
                 let Listed { state, id, .. } = found;
-                if found.elsewhere {
+                if state.cloud {
                     content = cloud;
                     return Ok(Next::End);
                 }

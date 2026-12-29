@@ -199,7 +199,8 @@ pub struct State {
     /// would download it.
     ///
     /// This is not the scan's [`Flags::CLOUD`](unhoard_core::record::Flags),
-    /// which some scanners also set on files already downloaded. So a file that
+    /// which a scanner also sets where it cannot tell that all is here, and
+    /// which may have been true only when the scan was made. So a file that
     /// was local and no longer is counts as changed only if the scan had not
     /// flagged it; otherwise [`Platform::bin_accepts`] is what stops it. For a
     /// deletion for good `bin_accepts` is not asked: there the warning in the
