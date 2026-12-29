@@ -352,6 +352,7 @@ fn refreshed(
     Ok(Ok(Opened {
         outcome: ScanOutcome {
             unreadable: tree.skipped(),
+            unreadable_folders: Vec::new(),
             tree,
             meta,
             method: Method::FileIndex,

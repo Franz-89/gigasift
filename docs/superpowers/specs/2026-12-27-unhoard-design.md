@@ -143,6 +143,8 @@ Regole fisse in `core`. Ogni suggerimento mostra **perché** è proposto, **cosa
 - **Da valutare:** mai preselezionati.
 - **Solo informazione:** spiega la pulizia corretta, senza pulsante di eliminazione.
 
+Se non si riesce a controllare se un file temporaneo è in uso, perché la cartella è troppo grande o il tempo è finito, è proposto come "Da valutare" e il motivo lo dice.
+
 Le soglie sono valori iniziali, modificabili nelle impostazioni.
 
 **Per tutti**
