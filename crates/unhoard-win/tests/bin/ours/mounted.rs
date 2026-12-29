@@ -93,13 +93,13 @@ fn mounted_only_in_a_folder() {
         _ = refused_places();
         let moved = ours.put(&item_there).map(drop);
         let refused = refused_places();
-        // It gives up after three paths, and each is one that Windows cannot tell or that leads
-        // nowhere now: the refusal of any other path would be a refusal for something else.
+        // It gives up after three paths, and each is the old one, which leads nowhere now. A try
+        // for which Windows told none is printed, and counts as another refusal.
         let by_path = refused.len() == 3
-            && refused
-                .iter()
-                .flatten()
-                .all(|path| old.as_deref().is_some_and(|old| old.as_os_str() == path));
+            && refused.iter().all(|path| {
+                path.as_deref()
+                    .is_some_and(|path| old.as_deref().is_some_and(|old| old.as_os_str() == path))
+            });
         let same = all() == before;
         let unknown = moved == Err(RecycleError::NoBin(NoBin::Unknown));
         let expected = unknown && by_path && same && told == old;
