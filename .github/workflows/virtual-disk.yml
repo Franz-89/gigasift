@@ -82,7 +82,7 @@ jobs:
         os: [windows-11-arm]
         file-system: [exFAT]
         include:
-          - tests: the_place_is_asked_twice
+          - tests: ours::mounted::the_same_file_of_another_volume_is_not_it,first_use,what_is_lost,what_changes_meanwhile,what_arrives,when_the_bin_is_full,where_the_settings_are,with_things_held,moved_by_handle,names_that_are_taken,all_the_steps_in_order,the_place_is_asked_twice
             size: 4096
     steps:
       - uses: actions/checkout@v7
