@@ -2107,3 +2107,53 @@ fn on_this_computer_a_folder_of_a_network_disk_is_an_ordinary_one() {
     assert!(bins_left_out(&WITH_BINS, "", true).is_empty());
     assert!(bins_left_out(&[r"#recycle\a"], r"#recycle\a", true).is_empty());
 }
+
+/// The kinds of a share a scan can be of, without asking any server.
+fn left_out_of_the_share(real_root: &str) -> Vec<String> {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("sub")).unwrap();
+    let tree = scan(temp.path());
+    let finder = super::Finder {
+        local_only: false,
+        root: PathBuf::from(real_root),
+        found: Vec::new(),
+        hidden: Vec::new(),
+        missing: Vec::new(),
+        applications: Vec::new(),
+    };
+    left_out(&tree, &super::map(&tree, finder, false).unwrap())
+}
+
+/// The path of a mapped drive is told by Windows in the same form.
+#[test]
+fn the_name_of_a_share_counts_as_that_of_a_folder() {
+    for root in [
+        r"\\?\UNC\nas.invalid\@Recycle",
+        r"\\?\UNC\nas.invalid\#recycle\sub",
+        r"\\nas.invalid\trashbox\sub",
+    ] {
+        assert_eq!(left_out_of_the_share(root), [""], "{root}");
+    }
+    // The name of a server is that of no folder.
+    for root in [r"\\?\UNC\trashbox\work", r"\\trashbox\work\sub"] {
+        assert!(left_out_of_the_share(root).is_empty(), "{root}");
+    }
+}
+
+/// The guard asks for the places each time it is made, and needs no walk through the tree for it.
+#[test]
+fn the_bins_of_a_share_are_looked_for_when_the_search_asks() {
+    let temp = tempfile::tempdir().unwrap();
+    let finder = super::Finder {
+        local_only: false,
+        root: temp.path().to_path_buf(),
+        found: Vec::new(),
+        hidden: Vec::new(),
+        missing: Vec::new(),
+        applications: Vec::new(),
+    };
+    let protected = super::map(&scan(temp.path()), finder, false).unwrap();
+    fs::create_dir(temp.path().join("#recycle")).unwrap();
+
+    assert_eq!(left_out(&scan(temp.path()), &protected), ["#recycle"]);
+}

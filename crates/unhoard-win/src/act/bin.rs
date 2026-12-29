@@ -553,7 +553,8 @@ pub(super) fn is_a_bin(name: &[u8]) -> bool {
 const OF_NETWORK_DISKS: [&str; 4] = ["#recycle", "@Recycle", ".recycle", "trashbox"];
 
 /// Whether a folder with this name is taken for a Bin: that of Windows anywhere, and on a share
-/// also those of network disks. On this computer they are ordinary folders.
+/// also those of network disks. On this computer they are ordinary folders. A folder inside a
+/// recycle folder that a server shares under another name cannot be told.
 pub(super) fn is_taken_for_a_bin(name: &[u8], shared: bool) -> bool {
     let of_network_disks = || {
         OF_NETWORK_DISKS
@@ -563,9 +564,13 @@ pub(super) fn is_taken_for_a_bin(name: &[u8], shared: bool) -> bool {
     is_a_bin(name) || (shared && of_network_disks())
 }
 
-/// Whether one of the folders on the way to a place, or what is there, is taken for a Bin.
+/// Whether one of the folders on the way to a place, or what is there, is taken for a Bin. On a
+/// share a place starts with the name of the server, which is no folder, and then that of the share.
 pub(super) fn is_below_a_bin(place: &[u16], shared: bool) -> bool {
-    let mut names = place.split(|&unit| unit == u16::from(b'\\'));
+    let names = place.split(|&unit| unit == u16::from(b'\\'));
+    let mut names = names
+        .filter(|name| !name.is_empty())
+        .skip(usize::from(shared));
     names.any(|name| is_taken_for_a_bin(OsString::from_wide(name).as_encoded_bytes(), shared))
 }
 

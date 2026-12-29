@@ -133,6 +133,21 @@ fn the_folders_of_a_network_disk_are_bins_on_a_share_only() {
 }
 
 #[test]
+fn on_a_share_the_server_is_no_folder_and_the_share_is_one() {
+    let is = |place: &str| is_below_a_bin(&place.encode_utf16().collect::<Vec<_>>(), true);
+    for place in [
+        r"\nas\@Recycle",
+        r"\nas\trashbox\sub",
+        r"\nas\work\#recycle",
+    ] {
+        assert!(is(place), "{place}");
+    }
+    for place in [r"\trashbox\work", r"\trashbox\work\sub", r"\nas\work", ""] {
+        assert!(!is(place), "{place}");
+    }
+}
+
+#[test]
 fn each_refusal_says_the_right_thing() {
     let capacity = 1_000 * MEGABYTE;
     let of = |megabytes: u64| Content {

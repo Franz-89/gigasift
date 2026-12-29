@@ -41,9 +41,20 @@ pub struct Protected {
     /// scan is inside one. They say nothing about what may be deleted: copies
     /// in them belong there.
     pub applications: Vec<NodeId>,
-    /// The Bins of a share, or the root where the scan is inside one: the search for copies
-    /// leaves them out. Those of a volume of this computer are among the places.
-    pub bins: Vec<NodeId>,
+    /// Which Bins of a share the search for copies has to leave out. Those of a volume of this
+    /// computer are among the places.
+    pub share: Share,
+}
+
+/// What a scan has to do with a share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Share {
+    /// The scan is of a disk of this computer.
+    No,
+    /// The scan is of a share.
+    Yes,
+    /// The scan is of a share, and lies in a Bin of it as a whole.
+    InABin,
 }
 
 #[derive(Debug)]
@@ -616,33 +627,23 @@ fn is_short(name: &OsStr) -> bool {
         .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
-fn bins_of_a_share(tree: &Tree, finder: &Finder) -> Vec<NodeId> {
-    // Windows says which folder is the Bin of a volume of its own.
+fn share_of(finder: &Finder) -> Share {
     if finder.local_only {
-        return Vec::new();
+        return Share::No;
     }
-    let inside = finder.root.components().any(|part| match part {
-        Component::Normal(name) => is_taken_for_a_bin(name.as_encoded_bytes(), true),
-        _ => false,
+    // The name of the share is that of a folder on its server, the name of the server is not.
+    let inside = finder.root.components().any(|part| {
+        let name = match part {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => share,
+                _ => return false,
+            },
+            Component::Normal(name) => name,
+            _ => return false,
+        };
+        is_taken_for_a_bin(name.as_encoded_bytes(), true)
     });
-    if inside {
-        return vec![tree.root()];
-    }
-    let mut bins = Vec::new();
-    let mut folders = vec![tree.root()];
-    while let Some(folder) = folders.pop() {
-        for child in tree.children(folder) {
-            if !tree.flags(child).contains(Flags::DIRECTORY) {
-                continue;
-            }
-            if is_taken_for_a_bin(tree.name(child), true) {
-                bins.push(child);
-            } else {
-                folders.push(child);
-            }
-        }
-    }
-    bins
+    if inside { Share::InABin } else { Share::Yes }
 }
 
 /// The nodes of the positions found.
@@ -714,7 +715,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
     applications.sort_unstable_by_key(|node| node.0);
     applications.dedup();
 
-    let bins = bins_of_a_share(tree, &finder);
+    let share = share_of(&finder);
     missing.extend(finder.missing);
     missing.sort_unstable();
     missing.dedup();
@@ -722,7 +723,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         places,
         missing,
         applications,
-        bins,
+        share,
     })
 }
 

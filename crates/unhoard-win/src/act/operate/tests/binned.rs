@@ -107,6 +107,39 @@ fn on_a_share_what_a_network_disk_recycled_is_no_copy() {
     }
 }
 
+/// This computer asked through its own administrative share, which stands for a server here.
+#[test]
+fn a_share_is_told_from_what_its_folder_is_opened_as() {
+    let temp = TempDir::new().unwrap();
+    fs::create_dir_all(temp.path().join("@Recycle/a")).unwrap();
+    fs::create_dir(temp.path().join("work")).unwrap();
+    let spelled = temp.path().to_str().unwrap();
+    let (drive, rest) = spelled.split_once(r":\").unwrap();
+    let shared = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+    // Administrative shares are closed to unelevated users on a normal setup.
+    if fs::metadata(&shared).is_err() {
+        eprintln!("skipped: {} is not accessible", shared.display());
+        return;
+    }
+    for (folder, binned) in [(r"@Recycle\a", true), ("work", false)] {
+        let root = shared.join(folder);
+        let scanner = WalkScanner {
+            root: root.clone(),
+            threads: 1,
+        };
+        let scan = scanner.scan(&Progress::default()).unwrap();
+
+        let win = WinPlatform::new(&root, &scan.tree, scan.meta.volume_id, scan.method).unwrap();
+
+        assert!(win.shared, "{folder}");
+        assert_eq!(win.binned, binned, "{folder}");
+        let (opened, _) = crate::act::item::open_root(&crate::walk::verbatim(&root)).unwrap();
+        let place = String::from_utf16(&crate::act::item::place_of(&opened).unwrap()).unwrap();
+        let start = format!(r"\localhost\{drive}$\").to_lowercase();
+        assert!(place.to_lowercase().starts_with(&start), "{place}");
+    }
+}
+
 #[test]
 fn a_name_in_the_bin_is_no_copy() {
     for bin in BINS {
