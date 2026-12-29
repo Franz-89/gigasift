@@ -13,6 +13,7 @@ use args::{Command, USAGE};
 mod args;
 mod log;
 mod scan;
+mod suggest;
 mod volumes;
 
 /// How a command ended, as the number the program exits with.
@@ -116,6 +117,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<Exit, Failure> {
         Command::Version => writeln!(out, "unhoard {}", env!("CARGO_PKG_VERSION"))?,
         Command::Volumes { json } => volumes::run(json, out)?,
         Command::Scan(args) => scan::run(&args, out)?,
+        Command::Suggest(args) => return suggest::run(&args, out),
         Command::Log { json, top } => log::run(json, top, out)?,
         Command::BenchRead(drive) => scan::bench_read(&drive, out)?,
     }

@@ -914,6 +914,44 @@ pub fn rule_name(rule: RuleId) -> &'static str {
     }
 }
 
+/// What `suggest` says about the run as a whole. Headings and whole lines, unlike the rest.
+pub const NOTHING_SUGGESTED: &str = "Nothing to suggest here.";
+pub const CLOUD_DRIVE: &str = "This is a cloud drive, where deleting also deletes from the \
+                               cloud, so nothing is suggested.";
+pub const REMOVE_FIRST: &str = "first remove these, which are suggested above:";
+pub const THEN_ZIP: &str = "then zip these:";
+pub const SAFE_HEADING: &str = "Safe to delete";
+pub const REVIEW_HEADING: &str = "For you to judge";
+pub const INFORMATION_HEADING: &str = "For your information";
+/// Only the commands that exist.
+pub const HOW_TO_ACT: &[&str] = &[
+    "Nothing was removed. To remove a path listed here:",
+    "  unhoard delete <path>",
+];
+pub const SUGGESTING_STOPPED: &str = "stopped";
+
+pub fn not_seen(places: u64, elevated: bool) -> String {
+    let places = counted(places, "place", "places");
+    let hint = match elevated {
+        true => "",
+        false => "; run as administrator to see more",
+    };
+    format!("{places} could not be read, and nothing in them can be suggested{hint}.")
+}
+
+pub fn not_estimated(folders: usize) -> String {
+    let folders = counted(folders as u64, "folder", "folders");
+    format!("There was no time to estimate a zip of {folders}.")
+}
+
+pub fn checking_use(done: usize) -> String {
+    format!("Checking what is in use: {done} checked")
+}
+
+pub fn estimating(done: usize, of: usize) -> String {
+    format!("Estimating zips: {done} of {of}")
+}
+
 /// Why this is proposed.
 pub fn why(suggestion: &Suggestion, thresholds: &Thresholds, size: Sizes) -> String {
     let t = thresholds;

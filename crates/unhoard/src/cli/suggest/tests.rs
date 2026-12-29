@@ -1,0 +1,494 @@
+use std::cell::RefCell;
+
+use unhoard_core::record::{Flags, Link, Record};
+use unhoard_core::tree::TreeBuilder;
+use unhoard_rules::{Action, Evidence, Facts, Place, PlaceKind, RuleId};
+
+use super::*;
+
+const NOW: i64 = 1_800_000_000;
+const DAY: i64 = 86_400;
+const MIB: u64 = 1 << 20;
+
+/// A tree built from paths with `\`, under the root `T:\`. A file has a size and an age in days.
+fn built(files: &[(&str, u64, i64)]) -> Tree {
+    let mut builder = TreeBuilder::new(1, b"T:\\");
+    let mut folders: Vec<(String, u64)> = Vec::new();
+    let mut next = 2;
+    for &(path, bytes, age) in files {
+        let mut parent = 1;
+        let mut names = path.split('\\').peekable();
+        let mut so_far = String::new();
+        while let Some(name) = names.next() {
+            so_far.push('\\');
+            so_far.push_str(name);
+            let last = names.peek().is_none();
+            if let Some(&(_, id)) = folders.iter().find(|(known, _)| *known == so_far) {
+                parent = id;
+                continue;
+            }
+            next += 1;
+            builder.add(&Record {
+                file_id: next,
+                links: &[Link {
+                    parent_id: parent,
+                    name: name.as_bytes(),
+                }],
+                logical: if last { bytes } else { 0 },
+                allocated: if last { bytes } else { 0 },
+                modified: NOW - age * DAY,
+                flags: if last {
+                    Flags::default()
+                } else {
+                    Flags::DIRECTORY
+                },
+            });
+            if !last {
+                folders.push((so_far.clone(), next));
+            }
+            parent = next;
+        }
+    }
+    builder.finish()
+}
+
+fn node(tree: &Tree, path: &str) -> NodeId {
+    path.split('\\').fold(tree.root(), |folder, name| {
+        tree.children(folder)
+            .find(|&child| tree.name(child) == name.as_bytes())
+            .unwrap_or_else(|| panic!("{path} is not in the tree"))
+    })
+}
+
+fn rules<'a>(tree: &'a Tree, places: &'a [Place]) -> impl Fn(&[Answer]) -> Outcome + 'a {
+    move |answers| {
+        suggest(
+            tree,
+            &Facts {
+                now: NOW,
+                thresholds: Thresholds::default(),
+                cloud_drive: false,
+                places,
+                running: Some(&[]),
+                ignored: &[],
+                answers,
+                unreadable: &[],
+                whole_volume: true,
+            },
+        )
+    }
+}
+
+fn temporary(tree: &Tree) -> [Place; 1] {
+    [Place {
+        node: node(tree, "Temp"),
+        kind: PlaceKind::Temp,
+    }]
+}
+
+/// A clock that each look moves on by `step`.
+fn clock(step: Duration) -> impl Fn() -> Instant {
+    let start = Instant::now();
+    let looked = Cell::new(0);
+    move || {
+        looked.set(looked.get() + 1);
+        start + step * looked.get()
+    }
+}
+
+#[test]
+fn use_is_asked_of_the_largest_first_until_one_time_for_all() {
+    let tree = built(&[
+        (r"Temp\small", MIB, 30),
+        (r"Temp\large", 3 * MIB, 30),
+        (r"Temp\middle", 2 * MIB, 30),
+    ]);
+    let places = temporary(&tree);
+    let asked = RefCell::new(Vec::new());
+    let start = Instant::now();
+    let now = Cell::new(start);
+
+    let settled = settle(
+        &tree,
+        rules(&tree, &places),
+        |question, until| {
+            let &Question::InUse(node) = question else {
+                panic!("{question:?}");
+            };
+            asked.borrow_mut().push((node, until));
+            // Each answer takes this long.
+            now.set(now.get() + Duration::from_secs(20));
+            Some(Answer::InUse(node, false))
+        },
+        || now.get(),
+        || false,
+    )
+    .unwrap();
+
+    let until = start + IN_USE_TIME;
+    let at = |path| node(&tree, path);
+    assert_eq!(
+        *asked.borrow(),
+        [(at(r"Temp\large"), until), (at(r"Temp\middle"), until)]
+    );
+    // The last one is past the time: not asked, and not safe.
+    let told: Vec<_> = settled
+        .outcome
+        .suggestions
+        .iter()
+        .map(|s| (s.level, s.nodes.clone(), s.evidence.use_unchecked))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (
+                Level::Safe,
+                vec![at(r"Temp\large"), at(r"Temp\middle")],
+                false
+            ),
+            (Level::Review, vec![at(r"Temp\small")], true),
+        ]
+    );
+}
+
+#[test]
+fn a_question_without_an_answer_is_not_asked_again_and_the_asking_ends() {
+    let tree = built(&[(r"Temp\a", MIB, 30), (r"Temp\b", MIB, 30)]);
+    let places = temporary(&tree);
+    let asked = Cell::new(0);
+
+    let settled = settle(
+        &tree,
+        rules(&tree, &places),
+        |_, _| {
+            asked.set(asked.get() + 1);
+            assert!(asked.get() <= 2, "asked again");
+            None
+        },
+        Instant::now,
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(asked.get(), 2);
+    assert!(settled.outcome.suggestions.is_empty());
+}
+
+fn outcome(questions: Vec<Question>) -> Outcome {
+    Outcome {
+        suggestions: Vec::new(),
+        questions,
+    }
+}
+
+#[test]
+fn zips_are_estimated_last_largest_first_and_not_past_their_time() {
+    let tree = built(&[
+        (r"one\f", MIB, 400),
+        (r"two\f", 3 * MIB, 400),
+        (r"three\f", 2 * MIB, 400),
+        (r"other\f", MIB, 400),
+    ]);
+    let zip = |path| Question::ZipSaving {
+        folder: node(&tree, path),
+        without: Vec::new(),
+    };
+    let versioned = Question::Versioned(node(&tree, "other"));
+    let questions = vec![zip("one"), zip("two"), versioned.clone(), zip("three")];
+    let asked = RefCell::new(Vec::new());
+
+    let settled = settle(
+        &tree,
+        |_| outcome(questions.clone()),
+        |question, _| {
+            asked.borrow_mut().push(question.clone());
+            None
+        },
+        // Three looks at the clock fit in the time of the zips.
+        clock(ZIP_TIME / 3),
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(*asked.borrow(), [versioned, zip("two"), zip("three")]);
+    assert_eq!(settled.not_estimated, 1);
+}
+
+#[test]
+fn nothing_is_asked_once_stopped() {
+    let tree = built(&[(r"Temp\a", MIB, 30)]);
+    let places = temporary(&tree);
+
+    let settled = settle(
+        &tree,
+        rules(&tree, &places),
+        |_, _| panic!("asked"),
+        Instant::now,
+        || true,
+    );
+
+    assert!(settled.is_none());
+}
+
+fn suggestion(rule: RuleId, level: Level, bytes: u64, nodes: Vec<NodeId>) -> Suggestion {
+    Suggestion {
+        rule,
+        level,
+        action: Action::Delete,
+        nodes,
+        bytes,
+        after: Vec::new(),
+        evidence: Evidence {
+            app: None,
+            days_still: Some(40),
+            use_unchecked: false,
+        },
+        synced: false,
+    }
+}
+
+fn report<'a>(tree: &'a Tree, settled: &'a Settled) -> Report<'a> {
+    Report {
+        tree,
+        settled,
+        unreadable: 0,
+        elevated: true,
+        cloud_drive: false,
+        top: 5,
+    }
+}
+
+fn text(report: &Report<'_>) -> String {
+    let mut out = Vec::new();
+    write_text(report, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn said(suggestions: Vec<Suggestion>) -> Settled {
+    Settled {
+        outcome: Outcome {
+            suggestions,
+            questions: Vec::new(),
+        },
+        not_estimated: 0,
+    }
+}
+
+fn places_in(text: &str, parts: &[&str]) {
+    let at: Vec<_> = parts
+        .iter()
+        .map(|part| {
+            text.find(part)
+                .unwrap_or_else(|| panic!("no {part}:\n{text}"))
+        })
+        .collect();
+    assert!(at.is_sorted(), "{at:?}:\n{text}");
+}
+
+#[test]
+fn three_parts_each_with_its_sum_and_information_is_never_added() {
+    let tree = built(&[("a", MIB, 30), ("b", MIB, 30), ("c", MIB, 30), ("d", 1, 30)]);
+    let one = |name| vec![node(&tree, name)];
+    let settled = said(vec![
+        suggestion(RuleId::TempFiles, Level::Safe, 3 * MIB, one("a")),
+        suggestion(RuleId::Installers, Level::Review, 5 * MIB, one("b")),
+        suggestion(RuleId::Thumbnails, Level::Safe, 4 * MIB, one("d")),
+        suggestion(RuleId::Hibernation, Level::Info, 9 * MIB, one("c")),
+    ]);
+    let text = text(&report(&tree, &settled));
+
+    places_in(
+        &text,
+        &[
+            "Safe to delete: 7.0 MiB",
+            "temporary files, 3.0 MiB",
+            r"T:\a",
+            "thumbnails, 4.0 MiB",
+            "For you to judge: 5.0 MiB",
+            "downloaded installers, 5.0 MiB",
+            "For your information",
+            "hibernation file, 9.0 MiB",
+            "unhoard delete <path>",
+        ],
+    );
+    assert!(
+        !text.contains("21.0 MiB") && !text.contains("16.0 MiB"),
+        "{text}"
+    );
+    for suggestion in &settled.outcome.suggestions {
+        let why = words::why(suggestion, &Thresholds::default(), size);
+        assert!(text.contains(&why), "{text}");
+        assert!(text.contains(&words::what_happens(suggestion)), "{text}");
+    }
+}
+
+#[test]
+fn five_paths_the_largest_first_and_the_rest_counted() {
+    let names = ["n1", "n2", "n3", "n4", "n5", "n6", "n7"];
+    let files: Vec<_> = (1..)
+        .zip(names)
+        .map(|(n, name)| (name, n * MIB, 30))
+        .collect();
+    let tree = built(&files);
+    let nodes = names.map(|name| node(&tree, name)).to_vec();
+    let settled = said(vec![suggestion(RuleId::TempFiles, Level::Safe, MIB, nodes)]);
+
+    let shown = text(&report(&tree, &settled));
+    places_in(&shown, &["n7", "n6", "n5", "n4", "n3", "and 2 more"]);
+    assert!(!shown.contains(r"T:\n2"), "{shown}");
+
+    let mut two = report(&tree, &settled);
+    two.top = 2;
+    let shown = text(&two);
+    places_in(&shown, &["n7", "n6", "and 5 more"]);
+    assert!(!shown.contains(r"T:\n5"), "{shown}");
+}
+
+#[test]
+fn what_is_to_be_removed_before_a_zip_is_said_before_it() {
+    let tree = built(&[(r"project\target\f", MIB, 400), (r"project\f", MIB, 400)]);
+    let mut zip = suggestion(
+        RuleId::StillFolders,
+        Level::Review,
+        MIB,
+        vec![node(&tree, "project")],
+    );
+    zip.action = Action::Zip;
+    zip.after = vec![node(&tree, r"project\target")];
+    zip.synced = true;
+    let settled = said(vec![zip]);
+
+    let text = text(&report(&tree, &settled));
+
+    places_in(
+        &text,
+        &[
+            words::REMOVE_FIRST,
+            r"T:\project\target",
+            "then zip these:\n      T:\\project\n",
+        ],
+    );
+    assert!(text.contains("cloud"), "{text}");
+}
+
+#[test]
+fn names_from_the_disk_cannot_steer_the_terminal() {
+    let tree = built(&[("a\u{1b}[2J", MIB, 30)]);
+    let nodes = vec![node(&tree, "a\u{1b}[2J")];
+    let settled = said(vec![suggestion(RuleId::TempFiles, Level::Safe, MIB, nodes)]);
+
+    let text = text(&report(&tree, &settled));
+
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert!(text.contains(r"T:\a?[2J"), "{text}");
+}
+
+#[test]
+fn what_could_not_be_seen_or_estimated_is_said() {
+    let tree = built(&[("a", MIB, 30)]);
+    let mut settled = said(Vec::new());
+    let shown = text(&report(&tree, &settled));
+    assert!(shown.contains(words::NOTHING_SUGGESTED), "{shown}");
+    assert!(!shown.contains("unhoard delete"), "{shown}");
+
+    settled.not_estimated = 2;
+    let mut partial = report(&tree, &settled);
+    partial.unreadable = 3;
+    partial.elevated = false;
+    let shown = text(&partial);
+    places_in(&shown, &["3 places", "administrator"]);
+    assert!(shown.contains("2 folders"), "{shown}");
+
+    let mut cloud = report(&tree, &settled);
+    cloud.cloud_drive = true;
+    let shown = text(&cloud);
+    assert!(shown.contains(words::CLOUD_DRIVE), "{shown}");
+    assert!(!shown.contains(words::NOTHING_SUGGESTED), "{shown}");
+}
+
+#[test]
+fn json_has_every_path_and_the_sums() {
+    let tree = built(&[("a", MIB, 30), ("b", 2 * MIB, 30), ("c", MIB, 30)]);
+    let at = |name| node(&tree, name);
+    let mut review = suggestion(
+        RuleId::TempFiles,
+        Level::Review,
+        3 * MIB,
+        vec![at("a"), at("b")],
+    );
+    review.evidence.use_unchecked = true;
+    let information = suggestion(RuleId::Hibernation, Level::Info, MIB, vec![at("c")]);
+    let settled = said(vec![review, information]);
+    let mut shown = report(&tree, &settled);
+    shown.top = 1;
+
+    let mut out = Vec::new();
+    write_json(&shown, &mut out).unwrap();
+    let value: Value = serde_json::from_slice(&out).unwrap();
+
+    assert_eq!(value["format"], 1);
+    assert_eq!(value["command"], "suggest");
+    assert_eq!(value["sums"], json!({ "safe": 0, "review": 3 * MIB }));
+    assert_eq!(value["not_estimated"], 0);
+    assert_eq!(value["unreadable"], 0);
+    assert_eq!(value["cloud_drive"], false);
+    let first = &value["suggestions"][0];
+    assert_eq!(first["rule"], "temp_files");
+    assert_eq!(first["level"], "review");
+    assert_eq!(first["app"], Value::Null);
+    assert_eq!(first["action"], "recycle");
+    assert_eq!(first["bytes"], 3 * MIB);
+    assert_eq!(first["paths"], json!([r"T:\b", r"T:\a"]));
+    assert_eq!(first["after"], json!([]));
+    assert_eq!(first["synced"], false);
+    assert_eq!(first["days_still"], 40);
+    assert_eq!(first["use_unchecked"], true);
+    for field in ["why", "what_happens"] {
+        assert!(first[field].as_str().unwrap().len() > 10, "{field}");
+    }
+}
+
+#[test]
+fn what_lies_inside_something_suggested_is_not_counted_again() {
+    let tree = built(&[(r"Temp\job\inner\f", 2 * MIB, 30), (r"Temp\job\g", MIB, 30)]);
+    // A temporary folder inside another one.
+    let places = [
+        Place {
+            node: node(&tree, "Temp"),
+            kind: PlaceKind::Temp,
+        },
+        Place {
+            node: node(&tree, r"Temp\job"),
+            kind: PlaceKind::Temp,
+        },
+    ];
+
+    let settled = settle(
+        &tree,
+        rules(&tree, &places),
+        |question, _| match *question {
+            Question::InUse(node) => Some(Answer::InUse(node, false)),
+            _ => None,
+        },
+        Instant::now,
+        || false,
+    )
+    .unwrap();
+
+    let shown = text(&report(&tree, &settled));
+    assert!(shown.contains("Safe to delete: 3.0 MiB"), "{shown}");
+    let listed: Vec<_> = settled
+        .outcome
+        .suggestions
+        .iter()
+        .flat_map(|suggestion| &suggestion.nodes)
+        .map(|&node| PathBuf::from(full_path(&tree, node)))
+        .collect();
+    for path in &listed {
+        let holders = listed
+            .iter()
+            .filter(|other| path.starts_with(other))
+            .count();
+        assert_eq!(holders, 1, "{listed:?}");
+    }
+}
