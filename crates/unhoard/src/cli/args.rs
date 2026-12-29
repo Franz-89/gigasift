@@ -37,6 +37,8 @@ Options of delete, which first lists what it would move and asks:
 
 Options of zip are those of delete. Each folder becomes a zip beside it, which
 is checked before the folder goes to the Recycle Bin.
+With --permanently, a folder that the Recycle Bin does not take is not asked
+about: it stays. With --yes, nothing is done if a drive lacks room for the zips.
 
 Options of duplicates:
   --json         print the result as JSON

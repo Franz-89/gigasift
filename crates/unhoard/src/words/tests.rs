@@ -886,3 +886,49 @@ fn a_change_today_is_not_zero_days_ago() {
         "{text}"
     );
 }
+
+/// Every word that a `_name` function or constant of these sources can give. Read from the
+/// text, so that a new one cannot be left out of the list by hand.
+fn names_in(source: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut inside = false;
+    for line in source.lines() {
+        let start = line.strip_prefix("pub ").unwrap_or(line);
+        let header = start
+            .strip_prefix("fn ")
+            .and_then(|rest| rest.split_once('('));
+        inside |= header.is_some_and(|(name, _)| name.ends_with("_name"));
+        if inside || start.starts_with("const ") && start.contains("_NAME:") {
+            names.extend(line.split('"').skip(1).step_by(2));
+        }
+        inside &= line != "}";
+    }
+    names
+}
+
+#[test]
+fn every_name_is_in_the_description_of_the_json() {
+    let document = include_str!("../../../../docs/json.md");
+    let sources = [
+        include_str!("../words.rs"),
+        include_str!("../cli/scan.rs"),
+        include_str!("../cli/volumes.rs"),
+    ];
+    let names: Vec<&str> = sources.iter().flat_map(|source| names_in(source)).collect();
+
+    // One from each way of writing them, so that the reading itself cannot fail silently.
+    for known in [
+        "in_bin",
+        "too_large",
+        "not_begun",
+        "too_many_changes",
+        "removable",
+    ] {
+        assert!(names.contains(&known), "{known}");
+    }
+    let missing: Vec<&&str> = names
+        .iter()
+        .filter(|name| !document.contains(&format!("`{name}`")))
+        .collect();
+    assert!(missing.is_empty(), "not in docs/json.md: {missing:?}");
+}
