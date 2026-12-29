@@ -3,9 +3,12 @@
 
 #![cfg(windows)]
 
+#[path = "support/junction.rs"]
+mod junction;
 #[path = "support/reparse.rs"]
 mod reparse;
 
+use junction::junction;
 use std::ffi::OsString;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
@@ -143,12 +146,7 @@ fn names_and_streams_are_told_of_files_and_folders() {
 fn a_junction_is_a_link() {
     let (temp, folder) = to_archive();
     let link = folder.join("link");
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .args([&link, &temp.path().to_path_buf()])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    junction(&link, temp.path());
     assert!(facts(&link).link);
     assert_eq!(refusals(&folder), [(link, Reason::Link)]);
 }
@@ -599,12 +597,7 @@ fn what_is_in_the_cloud_or_behind_a_link_is_not_read() {
     let scanned = Scanned::new(temp.path());
     let inner = scanned.node(r"folder\inner");
     fs::rename(temp.path().join("folder"), temp.path().join("moved")).unwrap();
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .args([scanned.root.join("folder"), scanned.root.join("moved")])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    junction(&scanned.root.join("folder"), &scanned.root.join("moved"));
     assert!(scanned.source().open(inner).is_err());
 }
 
@@ -873,7 +866,7 @@ fn a_tag_that_comes_before_the_file_is_opened_to_be_read_is_seen() {
 /// Through the share that Windows makes of a drive for its administrators.
 #[test]
 fn nothing_on_a_network_volume_is_to_be_zipped() {
-    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+    if std::env::var_os("RUNNER_ENVIRONMENT").is_none_or(|is| is != "github-hosted") {
         eprintln!("skipped: asks a share of this PC, only on GitHub's machines");
         return;
     }
@@ -924,12 +917,7 @@ fn a_new_name_is_not_taken_from_a_link() {
     let temp = tempfile::tempdir().unwrap();
     let (from, link) = (temp.path().join("from"), temp.path().join("link"));
     fs::write(&from, "new").unwrap();
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .args([&link, &temp.path().join("nowhere")])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    junction(&link, &temp.path().join("nowhere"));
     let taken = ArchivePlatform
         .rename_new(&to_rename(&from), &from, &link)
         .unwrap_err();

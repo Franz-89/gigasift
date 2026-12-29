@@ -38,8 +38,15 @@ impl RealPlace {
     }
 
     fn try_hold(item: &File) -> Option<Self> {
-        let full = path_of(item, VOLUME_NAME_DOS).ok()?;
-        let path = with_letter(&full)?.to_vec();
+        let told = path_of(item, VOLUME_NAME_DOS).ok();
+        // Windows can fail to tell a path, or tell one with no letter, for a moment.
+        let Some((full, path)) = told.and_then(|full| {
+            let path = with_letter(&full)?.to_vec();
+            Some((full, path))
+        }) else {
+            hooks::refused_place(None);
+            return None;
+        };
         hooks::reached(Step::PathTold);
         let opened = OsString::from_wide(&full);
         let around = hold_around(opened.as_ref()).filter(|_| {
@@ -47,7 +54,7 @@ impl RealPlace {
             again.is_ok_and(|again| again == full) && leads_to(opened.as_ref(), item)
         });
         if around.is_none() {
-            hooks::reached(Step::PlaceRefused);
+            hooks::refused_place(Some(&full));
         }
         Some(Self {
             path,
@@ -125,7 +132,8 @@ mod tests {
 
     use super::super::folders::tests::TempDir;
     use super::*;
-    use crate::setup::{mklink, verbatim};
+    use crate::junction::junction;
+    use crate::setup::verbatim;
 
     fn ask_only(path: &Path) -> File {
         open(path, Grip::ASKING.access, Grip::ASKING.share).unwrap()
@@ -166,7 +174,7 @@ mod tests {
         let (_root, outer) = nested();
         let link = outer.with_extension("link");
         let plain = |path: &Path| path.to_str().unwrap()[4..].to_string();
-        mklink("/J", plain(&link).as_ref(), plain(&outer).as_ref());
+        junction(plain(&link).as_ref(), plain(&outer).as_ref());
         let item = ask_only(&link.join(r"INNER\item"));
         let place = RealPlace::hold(&item).unwrap();
         assert_eq!(text(&place), plain(&outer.join(r"inner\item")));
@@ -217,8 +225,12 @@ mod tests {
         for _ in 0..3 {
             hooks::at(Step::PlaceRefused, || {});
         }
+        _ = hooks::refused_places();
         assert!(RealPlace::hold(&item).is_none());
         assert_eq!(times.get(), 3);
+        // Each try tells which path it did not go by.
+        let told: Vec<_> = [&path, &away, &path].map(|told| Some(told.into())).into();
+        assert_eq!(hooks::refused_places(), told);
         assert!(hooks::forget(Step::PathTold));
         assert!(!hooks::forget(Step::PlaceRefused));
         assert!(RealPlace::hold(&item).is_some());

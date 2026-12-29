@@ -31,9 +31,10 @@ mod scanned;
 #[path = "support/setup.rs"]
 mod setup;
 
+use junction::junction;
 use junction::turn_into_junction;
 use scanned::scanned_state;
-use setup::{Closed, mklink, verbatim};
+use setup::{Closed, verbatim};
 
 /// A path below the root, one name per component.
 type Key = Vec<Vec<u8>>;
@@ -319,7 +320,7 @@ fn a_name_that_is_not_unicode_is_opened() {
 fn a_link_is_opened_itself_and_never_gone_through() {
     let folder = some_files();
     let root = folder.path();
-    mklink("/J", &root.join("junction"), &root.join("sub"));
+    junction(&root.join("junction"), &root.join("sub"));
     let disk = Scanned::new(root);
 
     let link = disk.state(&["junction"]);
@@ -338,7 +339,7 @@ fn a_link_is_opened_itself_and_never_gone_through() {
 fn a_link_closed_to_everyone_is_still_nothing_to_go_through() {
     let folder = some_files();
     let link = folder.path().join("closed");
-    mklink("/J", &link, &folder.path().join("sub"));
+    junction(&link, &folder.path().join("sub"));
     // As Windows does with the junctions it keeps for old programs.
     let _closed = Closed::new(link);
     let disk = Scanned::new(folder.path());
@@ -381,11 +382,11 @@ fn another_folder_in_place_of_the_root_is_refused() {
     assert_other(disk.open(&["file"]), &"another root");
 
     fs::remove_dir_all(&root).unwrap();
-    mklink("/J", &root, &folder.path().join("away"));
+    junction(&root, &folder.path().join("away"));
     assert!(disk.open(&["file"]).is_ok(), "the same folder, elsewhere");
     fs::remove_dir(&root).unwrap();
     fs::create_dir(folder.path().join("other")).unwrap();
-    mklink("/J", &root, &folder.path().join("other"));
+    junction(&root, &folder.path().join("other"));
     assert_other(disk.open(&["file"]), &"a link to another");
 }
 
@@ -492,7 +493,7 @@ fn mixed() -> TempDir {
     fs::create_dir(sub.join("empty folder")).unwrap();
     fs::create_dir(folder.path().join("away")).unwrap();
     write(&folder.path().join(r"away\far"), 1);
-    mklink("/J", &sub.join("junction"), &folder.path().join("away"));
+    junction(&sub.join("junction"), &folder.path().join("away"));
     write(&sub.join("large"), 1 << 20);
     // Shown by Windows as if it were not compressed, as it does its own programs.
     write(&sub.join("program.exe"), 1 << 20);
@@ -727,11 +728,7 @@ fn a_replaced_file_has_another_id() {
 #[test]
 fn a_refused_name_is_refused_behind_one_that_is_missing() {
     let folder = some_files();
-    mklink(
-        "/J",
-        &folder.path().join("junction"),
-        &folder.path().join("sub"),
-    );
+    junction(&folder.path().join("junction"), &folder.path().join("sub"));
     let disk = Scanned::new(folder.path());
 
     for name in [r"a\b", "a/b", "x:stream", "a\0b", "", ".", "..", "a.", "a "] {
@@ -863,6 +860,19 @@ fn a_local_path_never_leads_to_a_server() {
         Ok(()) => refused("a symbolic link"),
         Err(error) => skipped(&format!("no symbolic link to a server: {error}")),
     }
+}
+
+/// A name of NTFS need not be text, and a junction keeps it all the same.
+#[test]
+fn a_junction_of_the_tests_leads_to_a_name_that_is_not_text() {
+    let folder = some_files();
+    let name = OsString::from_wide(&[0xd800, u16::from(b'o')]);
+    let target = verbatim(folder.path()).join(name);
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("inside"), "text").unwrap();
+    let link = folder.path().join("to it");
+    junction(&link, &target);
+    assert_eq!(fs::read_to_string(link.join("inside")).unwrap(), "text");
 }
 
 /// In a folder that tells names apart by their case, as those that WSL and many tools make,

@@ -89,7 +89,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::ci_disk::{done, drive, expected, text, wide};
-use crate::junction::set_junction;
+use crate::junction::{junction, set_junction};
 use crate::standard_user::{restricted_token, run_with_token};
 use crate::view::View;
 
@@ -449,9 +449,9 @@ fn remove(path: &Path) {
     }
     let folder = kind.is_dir();
     let args: &[&str] = if folder {
-        &["/c", "rd", "/s", "/q"]
+        &["/d", "/c", "rd", "/s", "/q"]
     } else {
-        &["/c", "del", "/f", "/q", "/a"]
+        &["/d", "/c", "del", "/f", "/q", "/a"]
     };
     Command::new("cmd").args(args).arg(&text).output().unwrap();
     if there(path) {
@@ -1433,12 +1433,6 @@ fn cases(disk: &Disk) -> Vec<(&'static str, Shell, Prepare)> {
 fn attributes(path: &Path, change: &str) {
     let mut command = Command::new("attrib");
     command.args(change.split(' ')).arg(path);
-    assert!(command.output().unwrap().status.success());
-}
-
-fn junction(link: &Path, target: &Path) {
-    let mut command = Command::new("cmd");
-    command.args(["/c", "mklink", "/J"]).arg(link).arg(target);
     assert!(command.output().unwrap().status.success());
 }
 
@@ -3116,7 +3110,7 @@ fn a_letter_changes_hands() {
 
 fn link(link: &Path, target: &Path) {
     let mut command = Command::new("cmd");
-    command.args(["/c", "mklink"]).arg(link).arg(target);
+    command.args(["/d", "/c", "mklink"]).arg(link).arg(target);
     assert!(command.output().unwrap().status.success());
 }
 
@@ -3239,11 +3233,14 @@ fn something_in_the_place_of_the_bin() {
                 let inner = directory(elsewhere.join(user.file_name().unwrap()));
                 set_access(&inner, &rights[1]);
             }
-            let option = if kind == "link" { "/D" } else { "/J" };
-            let mut command = Command::new("cmd");
-            command.args(["/c", "mklink", option]);
-            let output = command.arg(&place).arg(&elsewhere).output();
-            assert!(output.unwrap().status.success(), "{what}");
+            if kind == "link" {
+                let mut command = Command::new("cmd");
+                command.args(["/d", "/c", "mklink", "/D"]);
+                let output = command.arg(&place).arg(&elsewhere).output();
+                assert!(output.unwrap().status.success(), "{what}");
+            } else {
+                junction(&place, &elsewhere);
+            }
         }
         // Opened itself, it tells what it is.
         assert!(real_folder(&place).is_none(), "{what}");

@@ -2,6 +2,12 @@
 
 #![cfg(windows)]
 
+#[path = "support/junction.rs"]
+mod junction;
+#[path = "support/setup.rs"]
+mod setup;
+
+use junction::junction;
 use std::ffi::OsString;
 use std::fs::File;
 use std::fs::{self, OpenOptions};
@@ -56,16 +62,6 @@ fn run(program: &str, args: &[&str], path: &Path) {
         "{program} {args:?}: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-}
-
-fn junction(link: &Path, target: &Path) {
-    let output = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "mklink /J failed");
 }
 
 #[test]
@@ -209,7 +205,7 @@ fn unpaired_surrogate_name_is_counted() {
 #[test]
 fn names_ending_in_a_dot_or_space_are_listed() {
     let folder = TempDir::new().unwrap();
-    let verbatim = fs::canonicalize(folder.path()).unwrap();
+    let verbatim = setup::verbatim(folder.path());
     for name in ["dot.", "space "] {
         fs::create_dir(verbatim.join(name)).unwrap();
         write(&verbatim.join(name).join("file"), 7);

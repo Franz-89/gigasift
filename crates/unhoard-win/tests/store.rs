@@ -10,14 +10,18 @@ mod record_builder;
 #[path = "support/test_volume.rs"]
 mod test_volume;
 
+#[path = "support/junction.rs"]
+mod junction;
+#[path = "support/setup.rs"]
+mod setup;
+
+use junction::junction;
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -926,13 +930,6 @@ fn file_is_private_to_the_user() {
     assert_private(&saved_file(&store));
 }
 
-fn junction(at: &Path, to: &Path) {
-    let mut command = Command::new("cmd");
-    command.args([OsString::from("/c"), "mklink".into(), "/J".into()]);
-    let status = command.arg(at).arg(to).output().unwrap().status;
-    assert!(status.success());
-}
-
 /// Whether a symbolic link could be made: that takes a right that not every account has.
 fn symlink(made: io::Result<()>) -> bool {
     // ERROR_PRIVILEGE_NOT_HELD
@@ -1057,7 +1054,7 @@ fn a_file_made_just_now_is_kept_whatever_its_name_says() {
 fn a_name_that_is_not_a_plain_entry_is_refused() {
     let folder = tempfile::TempDir::new().unwrap();
     // Only this spelling keeps `..` and `/` as the name of an entry.
-    let verbatim = fs::canonicalize(folder.path()).unwrap();
+    let verbatim = setup::verbatim(folder.path());
     let verbatim = verbatim.to_str().unwrap();
 
     for dir in [
