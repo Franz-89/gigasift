@@ -206,6 +206,10 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
                 return None;
             }
             for child in tree.children(node).filter(placed) {
+                // One folder can hold millions of files itself.
+                if !go_on() {
+                    return None;
+                }
                 let flags = tree.flags(child);
                 if flags.contains(Flags::DIRECTORY) && !self.folders.contains_key(&child) {
                     order.push(child);
@@ -219,6 +223,9 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
             }
             let mut count = Some(0u64);
             for child in tree.children(node).filter(placed) {
+                if !go_on() {
+                    return None;
+                }
                 if self.is_away(child) {
                     self.away.insert(node);
                 }
@@ -253,8 +260,9 @@ pub(super) struct Again {
 }
 
 /// How many files of a copy an item in a changed folder needs one by one at most: of more, it needs
-/// the whole copy. What was found of each is kept for each item, a few bytes as it is shared, and
-/// where thousands of files have one size and are all chosen even these would fill the memory.
+/// the whole copy. It bounds the memory too, for each item and group and not for all items together:
+/// at most this many references to lists of names until the item goes, and to what was found until
+/// the operation is let go. The names and the finds themselves are there once for all.
 pub(super) const LIKES: usize = 100;
 
 pub(super) struct TakenGroup {

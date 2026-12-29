@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -521,4 +522,47 @@ fn the_next_one_to_keep_is_chosen_as_the_first_was() {
     group.remove(&tree, &transient, |member| member == nodes[0]);
     assert_eq!(group.keep, nodes[2]);
     assert_eq!(group.reason, KeepReason::OutsideTransient);
+}
+
+/// Whoever calls decides what the predicate says, and how often it says the same.
+#[test]
+fn a_member_and_its_sum_go_together_whatever_the_predicate_says_next() {
+    let (tree, disk, n) = world(&vec![plain(SMALL); 3]);
+    let group = run(&tree, &disk, &[]).groups.remove(0);
+    for (first, left) in [(true, vec![n[0], n[2]]), (false, n.clone())] {
+        let mut group = group.clone();
+        let asked = Cell::new(0);
+        group.remove(&tree, &[], |member| {
+            if member != n[1] {
+                return false;
+            }
+            asked.set(asked.get() + 1);
+            (asked.get() == 1) == first
+        });
+        assert_eq!(asked.get(), 1);
+        assert_eq!(group.members, left);
+        assert_eq!(group.seen.len(), left.len());
+        let mut sums = Sums::new(&tree, |_| true);
+        assert!((0..left.len()).all(|place| group.is_as_seen(place, &mut sums)));
+    }
+}
+
+/// Somebody else deleted it, which the tree knows and the one who calls does not say.
+#[test]
+fn a_keeper_that_the_tree_no_longer_has_does_not_stay_the_one_to_keep() {
+    let (mut tree, disk, n) = world(&vec![plain(SMALL); 4]);
+    let group = run(&tree, &disk, &[]).groups.remove(0);
+    let size = tree.totals(n[0]).allocated;
+    let others: Vec<NodeId> = n.into_iter().filter(|&node| node != group.keep).collect();
+    let file_id = tree.file_id(group.keep);
+    tree.apply(&[Change::Remove { file_id }]);
+
+    let mut two = group.clone();
+    two.remove(&tree, &[], |member| member == others[0]);
+    assert!(others[1..].contains(&two.keep));
+    assert_eq!(two.recoverable, size);
+
+    let mut one = group.clone();
+    one.remove(&tree, &[], |member| others[..2].contains(&member));
+    assert_eq!((one.keep, one.recoverable), (others[2], 0));
 }

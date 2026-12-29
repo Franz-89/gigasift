@@ -2,6 +2,7 @@
 //! counted twice, each group has a copy to keep, and the order is safe.
 
 use std::cmp::Reverse;
+use std::mem;
 
 use unhoard_core::tree::{NodeId, Tree};
 
@@ -63,17 +64,26 @@ impl Group {
     /// members that changed.
     ///
     /// The group is to be kept also with one member left: only by it the user is told that the
-    /// last copy goes. If the one to keep is gone, another is suggested, with `transient` as in
-    /// [`Options`](crate::Options); what the search kept or not around it does not count any more.
-    /// `tree` is that of the group, brought up to date or not.
-    pub fn remove(&mut self, tree: &Tree, transient: &[NodeId], gone: impl Fn(NodeId) -> bool) {
-        let mut members = self.members.iter();
-        self.seen
-            .retain(|_| members.next().is_some_and(|&member| !gone(member)));
-        self.members.retain(|&member| !gone(member));
+    /// last copy goes. If the one to keep is taken out, or `tree` no longer has it, another of
+    /// those that it has is suggested, with `transient` as in [`Options`](crate::Options); what the
+    /// search kept or not around it does not count any more. `tree` is that of the group, brought
+    /// up to date or not. `gone` is asked once about each member.
+    pub fn remove(
+        &mut self,
+        tree: &Tree,
+        transient: &[NodeId],
+        mut gone: impl FnMut(NodeId) -> bool,
+    ) {
+        let mut sums = mem::take(&mut self.seen).into_iter();
+        self.members.retain(|&member| {
+            let sum = sums.next();
+            let stays = !gone(member);
+            self.seen.extend(sum.filter(|_| stays));
+            stays
+        });
         let there = self.members.iter().copied();
         let there: Vec<NodeId> = there.filter(|&member| tree.contains(member)).collect();
-        if gone(self.keep) && !there.is_empty() {
+        if !there.contains(&self.keep) && !there.is_empty() {
             (self.keep, self.reason) = Places::new(tree, transient).choose(&there);
         }
         self.recoverable = recoverable(tree, self.kind, &there, self.keep).unwrap_or(0);

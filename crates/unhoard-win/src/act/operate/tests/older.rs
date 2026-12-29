@@ -852,17 +852,17 @@ fn what_a_folder_holds_is_counted_until_it_is_stopped() {
     let (disk, _) = many_of_one_size(10);
     let folder = disk.node("p");
     let (progress, asked) = (Progress::default(), Cell::new(0));
-    // First about `p`, then about what is in `one`, and then about what is beside that.
+    // First about `p`, and then about each file in `one`.
     let mut entries = Entries::new(&disk.tree, |_| {
         asked.set(asked.get() + 1);
-        if asked.get() == 2 {
+        if asked.get() == 4 {
             progress.cancel();
         }
         true
     });
     entries.stop_with(Some(&progress));
     assert_eq!(entries.below(folder), None);
-    assert_eq!(asked.get(), 1 + 11);
+    assert_eq!(asked.get(), 4);
     entries.stop_with(None);
     // The file beside it, the folder, and the new one in there.
     assert_eq!(entries.below(folder), Some(10 + 3));

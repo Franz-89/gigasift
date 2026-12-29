@@ -161,22 +161,27 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
             if self.folders.contains_key(&node) {
                 continue;
             }
-            order.extend(
-                tree.children(node)
-                    .filter(|&child| kind(tree, child) == FOLDER),
-            );
+            // One folder can hold millions of files itself, so each entry asks.
+            for child in tree.children(node) {
+                if self.is_stopped() {
+                    return None;
+                }
+                if kind(tree, child) == FOLDER {
+                    order.push(child);
+                }
+            }
         }
         let mut entries: Vec<(&[u8], u8, u64)> = Vec::new();
         for &node in order.iter().rev() {
-            if self.is_stopped() {
-                return None;
-            }
             if self.folders.contains_key(&node) {
                 continue;
             }
             entries.clear();
             let mut by_path = false;
             for child in tree.children(node) {
+                if self.is_stopped() {
+                    return None;
+                }
                 let kind = kind(tree, child);
                 let sum = match kind {
                     FOLDER => self.folders[&child],
@@ -185,6 +190,9 @@ impl<'a, L: Fn(u64) -> bool> Sums<'a, L> {
                 };
                 by_path |= sum.by_path;
                 entries.push((tree.name(child), kind, sum.value));
+            }
+            if self.is_stopped() {
+                return None;
             }
             entries.sort_unstable();
             let value = digest(FOLDER, |hasher| {

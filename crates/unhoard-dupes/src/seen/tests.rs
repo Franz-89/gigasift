@@ -455,5 +455,32 @@ fn a_sum_is_stopped_in_the_middle_of_a_folder_and_can_be_asked_again() {
     assert_eq!(sums.of(tree.nodes_of(1000)[0]), None);
     sums.stop_with(None);
     assert_eq!(sums.of(top), whole);
-    assert_eq!(asked.get(), 100);
+    // Only the folder that it was stopped in is gone through again.
+    assert_eq!(asked.get(), 100 + 1);
+}
+
+/// It can hold them all itself, and has to sort them.
+#[test]
+fn a_sum_is_stopped_among_the_files_of_one_folder() {
+    const FILES: u64 = 10_000;
+    let records: Vec<OwnedRecord> = (0..FILES)
+        .map(|number| record(1000 + number, P, &format!("f{number}"), Some(SAME)))
+        .chain([record(P, ROOT_FILE_ID, "p", None)])
+        .collect();
+    let tree = build(&records);
+    let top = tree.nodes_of(P)[0];
+    // The last one is right before they are sorted.
+    for stop in [3, FILES] {
+        let (progress, asked) = (Progress::default(), Cell::new(0));
+        let mut sums = Sums::new(&tree, |_| {
+            asked.set(asked.get() + 1);
+            if asked.get() == stop {
+                progress.cancel();
+            }
+            true
+        });
+        sums.stop_with(Some(&progress));
+        assert_eq!(sums.of(top), None, "{stop}");
+        assert_eq!(asked.get(), stop);
+    }
 }
