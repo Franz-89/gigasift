@@ -38,6 +38,8 @@ mod running;
 #[cfg(test)]
 mod tests;
 
+use in_use::Untold;
+
 /// What this PC says of one scanned tree. The ids in it are those of that tree: after
 /// [`Tree::apply`] it must be made again.
 pub struct Known {
@@ -121,26 +123,36 @@ impl Known {
     /// that cannot be told for certain: the rules then propose nothing that depends on it, and
     /// the question, which they go on asking, is not to be answered again.
     ///
+    /// `until` is when to stop asking about use: one time for all the questions of a run, so
+    /// that they cannot add up without end. The estimate of a zip does not stop for it.
+    ///
     /// In use is what another program has open, runs or has mapped, or works in, as Windows
-    /// tells it of each entry on NTFS and ReFS of this computer. Elsewhere there is no answer,
-    /// nor for a folder with more than 500 entries or one that takes more than 20 seconds,
-    /// nor if what the scan found is not what is there now.
-    pub fn answer(&self, tree: &Tree, question: &Question) -> Option<Answer> {
+    /// tells it of each entry on NTFS and ReFS of this computer. For a folder with more than
+    /// 500 entries, and past `until`, the answer is that it is not known. There is none
+    /// elsewhere, nor if it cannot be looked at, nor if what the scan found is not what is
+    /// there now.
+    pub fn answer(&self, tree: &Tree, question: &Question, until: Instant) -> Option<Answer> {
         let _quiet = QuietErrors::new();
         match question {
             &Question::InUse(node) => {
                 if !tree.contains(node) {
                     return None;
                 }
-                // Told by the tree, without opening anything.
-                let totals = tree.totals(node);
-                if totals.files.saturating_add(totals.dirs) > in_use::MOST_ENTRIES {
-                    return None;
-                }
-                let deadline = Instant::now() + in_use::MOST_TIME;
                 let item = self.held(tree, node)?;
-                let entries = in_use::entries(item, in_use::MOST_ENTRIES, deadline)?;
-                Some(Answer::InUse(node, in_use::used(&entries, deadline)?))
+                let totals = tree.totals(node);
+                // Told by the tree, without listing anything.
+                let large = totals.files.saturating_add(totals.dirs) > in_use::MOST_ENTRIES;
+                let found = if large {
+                    Err(Untold::TooMuch)
+                } else {
+                    in_use::entries(item, in_use::MOST_ENTRIES, until)
+                        .and_then(|entries| in_use::used(&entries, until))
+                };
+                match found {
+                    Ok(open) => Some(Answer::InUse(node, open)),
+                    Err(Untold::TooMuch) => Some(Answer::InUseUnknown(node)),
+                    Err(Untold::Doubt) => None,
+                }
             }
             // Reading the index of a repository is not done yet.
             Question::Versioned(_) => None,

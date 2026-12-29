@@ -7,7 +7,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use unhoard_core::record::Flags;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -30,11 +30,17 @@ use crate::walk::{BUFFER_WORDS, Listing, Read, flags, query};
 /// where many programs run, so a folder with more gets no answer.
 pub(super) const MOST_ENTRIES: u64 = 500;
 
-/// And no answer is waited for longer than this.
-pub(super) const MOST_TIME: Duration = Duration::from_secs(20);
-
 /// Windows answers each question on its own, and several at a time.
 const THREADS: usize = 8;
+
+/// Why there is no telling.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Untold {
+    /// More than is looked through, or the time is up.
+    TooMuch,
+    /// It could not be looked at, or is not as it was.
+    Doubt,
+}
 
 /// What a folder is opened with to be listed.
 pub(super) const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
@@ -64,33 +70,36 @@ pub(super) fn here(file: &File) -> io::Result<Flags> {
 }
 
 /// Lists `item`, a folder of which was opened with [`FOLDER_ACCESS`]. No link is followed, and
-/// nothing that is away is listed. `None` if it cannot all be listed, has more than `most`
-/// entries, itself included, or the time is up.
-pub(super) fn entries(item: File, most: u64, deadline: Instant) -> Option<Entries> {
+/// nothing that is away is listed. Too much is more than `most` entries, itself included.
+pub(super) fn entries(item: File, most: u64, deadline: Instant) -> Result<Entries, Untold> {
+    let doubt = |_| Untold::Doubt;
     let listable = |found: Flags| found.contains(Flags::DIRECTORY) && !found.contains(Flags::LINK);
     let mut below = Vec::new();
     let mut folders = Vec::new();
-    if listable(here(&item).ok()?) {
+    if listable(here(&item).map_err(doubt)?) {
         // Its own handle, as the listing moves along with it.
         let folder = crate::relative::reopen(&item, FOLDER_ACCESS, SHARE_ALL, FILE_OPEN_NO_RECALL);
-        folders.push(Arc::new(folder.ok()?));
+        folders.push(Arc::new(folder.map_err(doubt)?));
     }
     let mut buffer = vec![0u64; BUFFER_WORDS];
     while let Some(folder) = folders.pop() {
         let mut listing = Listing::new(true);
         loop {
             if Instant::now() >= deadline {
-                return None;
+                return Err(Untold::TooMuch);
             }
-            let listed = match listing.read(&folder, &mut buffer).ok()? {
+            let listed = match listing.read(&folder, &mut buffer).map_err(doubt)? {
                 Read::Entries(listed, 0) => listed,
-                Read::Entries(..) => return None,
+                Read::Entries(..) => return Err(Untold::Doubt),
                 Read::IdsRefused => continue,
                 Read::End => break,
             };
             for entry in listed {
-                if below.len() as u64 + 2 > most || is_away(entry.attributes, entry.tag) {
-                    return None;
+                if is_away(entry.attributes, entry.tag) {
+                    return Err(Untold::Doubt);
+                }
+                if below.len() as u64 + 2 > most {
+                    return Err(Untold::TooMuch);
                 }
                 if listable(flags(entry.attributes, entry.tag)) {
                     let inner = open_at(
@@ -100,9 +109,9 @@ pub(super) fn entries(item: File, most: u64, deadline: Instant) -> Option<Entrie
                         SHARE_ALL,
                         FILE_OPEN_NO_RECALL,
                     )
-                    .ok()?;
-                    if !listable(here(&inner).ok()?) {
-                        return None;
+                    .map_err(doubt)?;
+                    if !listable(here(&inner).map_err(doubt)?) {
+                        return Err(Untold::Doubt);
                     }
                     folders.push(Arc::new(inner));
                 }
@@ -110,26 +119,30 @@ pub(super) fn entries(item: File, most: u64, deadline: Instant) -> Option<Entrie
             }
         }
     }
-    Some(Entries { item, below })
+    Ok(Entries { item, below })
 }
 
-/// Whether another program has one of the entries open, or runs or maps one. `None` if that
-/// cannot be told of each of them in time. Stops at the first that is open.
+/// Whether another program has one of the entries open, or runs or maps one. Stops at the first
+/// that is open.
 ///
 /// Windows is asked who uses each, through a handle that asks for nothing of the content: it
 /// keeps no other program out, whatever that one shares.
-pub(super) fn used(entries: &Entries, deadline: Instant) -> Option<bool> {
+pub(super) fn used(entries: &Entries, deadline: Instant) -> Result<bool, Untold> {
     let next = AtomicUsize::new(0);
     let open = AtomicBool::new(false);
     let doubt = AtomicBool::new(false);
+    let late = AtomicBool::new(false);
     let ask = || {
-        while !open.load(Ordering::Relaxed) && !doubt.load(Ordering::Relaxed) {
+        while ![&open, &doubt, &late]
+            .iter()
+            .any(|end| end.load(Ordering::Relaxed))
+        {
             let number = next.fetch_add(1, Ordering::Relaxed);
             if number > entries.below.len() {
                 break;
             }
             if Instant::now() >= deadline {
-                doubt.store(true, Ordering::Relaxed);
+                late.store(true, Ordering::Relaxed);
                 break;
             }
             // The item itself comes first.
@@ -161,9 +174,16 @@ pub(super) fn used(entries: &Entries, deadline: Instant) -> Option<bool> {
         ask();
     });
     if open.into_inner() {
-        return Some(true);
+        return Ok(true);
     }
-    (!doubt.into_inner()).then_some(false)
+    // A doubt is one however much time there had been.
+    if doubt.into_inner() {
+        return Err(Untold::Doubt);
+    }
+    if late.into_inner() {
+        return Err(Untold::TooMuch);
+    }
+    Ok(false)
 }
 
 /// Whether a process other than this one has the file open with access to its content, or has

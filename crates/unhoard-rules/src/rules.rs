@@ -7,7 +7,7 @@
 use unhoard_core::record::Flags;
 use unhoard_core::tree::NodeId;
 
-use crate::engine::{Group, Run};
+use crate::engine::{Group, Run, Use};
 use crate::pattern::matches;
 use crate::types::PlaceKind::{
     self, LocalData, Profile, Programs, RoamingData, SharedData, Temp, Windows,
@@ -417,8 +417,12 @@ fn temporary_files(run: &mut Run<'_>) {
             let Some(candidate) = run.candidate(node, Temp) else {
                 continue;
             };
-            if run.unused(node) {
-                let group = Group::new(RuleId::TempFiles, level, Action::Delete);
+            if let Some(found) = run.use_of(node) {
+                // What was not checked is never selected in advance.
+                let unchecked = found == Use::Unchecked;
+                let level = if unchecked { Level::Review } else { level };
+                let mut group = Group::new(RuleId::TempFiles, level, Action::Delete);
+                group.unchecked = unchecked;
                 run.propose(group, candidate);
             }
         }
