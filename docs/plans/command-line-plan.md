@@ -83,15 +83,15 @@
 
 La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le chiamate a `unhoard-win`, così i test provano ogni strada senza Cestino.
 
-- [ ] **Passo 1:** test della sequenza con `Engine` finto: elenco prima di ogni domanda; solo `yes` conferma, altro esce con 4 senza toccare nulla; senza terminale e senza `--yes` esce con 4; `--dry-run` non chiama mai `operate`; i casi di `--yes` e `--permanently` delle Decisioni; esito misto esce con 3; due volumi, una conferma, due operazioni; stdout chiuso a metà.
-- [ ] **Passo 2:** elenco: percorso, dimensione, numero di file, avvisi, elementi rifiutati con il motivo, totale "in the Recycle Bin" distinto da "freed".
-- [ ] **Passo 3:** esecuzione, risultato per elemento, `free` e `delete_for_good` dopo le loro domande. Le copie perse e gli avvisi della seconda revisione stanno nell'elenco che precede la domanda.
-- [ ] **Passo 4:** test del programma intero in `tests/cli.rs`, su cartelle temporanee, solo per le strade che non arrivano al Cestino.
+- [x] **Passo 1:** test della sequenza con `Engine` finto: elenco prima di ogni domanda; solo `yes` conferma, altro esce con 4 senza toccare nulla; senza terminale e senza `--yes` esce con 4; `--dry-run` non chiama mai `operate`; i casi di `--yes` e `--permanently` delle Decisioni; esito misto esce con 3; due volumi, una conferma, due operazioni; stdout chiuso a metà.
+- [x] **Passo 2:** elenco: percorso, dimensione, numero di file, avvisi, elementi rifiutati con il motivo, totale "in the Recycle Bin" distinto da "freed".
+- [x] **Passo 3:** esecuzione, risultato per elemento, `free` e `delete_for_good` dopo le loro domande. Le copie perse e gli avvisi della seconda revisione stanno nell'elenco che precede la domanda.
+- [x] **Passo 4:** test del programma intero in `tests/cli.rs`, su cartelle temporanee, solo per le strade che non arrivano al Cestino.
 
 ### Task 2.3: `unhoard zip`
 
-- [ ] **Passo 1:** test: stima mostrata prima della conferma, cartella non adatta rifiutata con il motivo, nome dell'archivio nel risultato, originali nel Cestino, `--permanently` libera solo se l'archivio è ancora valido.
-- [ ] **Passo 2:** `zip` riusa la sequenza di `delete` con `Choice::Zip` e la stima di `unhoard_archive::{survey, estimate}`.
+- [x] **Passo 1:** test: stima mostrata prima della conferma, cartella non adatta rifiutata con il motivo, nome dell'archivio nel risultato, originali nel Cestino, `--permanently` libera solo se l'archivio è ancora valido.
+- [x] **Passo 2:** `zip` riusa la sequenza di `delete` con `Choice::Zip` e la stima di `unhoard_archive::{survey, estimate}`.
 
 ### Task 2.4: prova con il Cestino vero
 
