@@ -839,3 +839,29 @@ fn the_actions_get_what_the_disk_says() {
     let recycled = Platform::recycle(&disk, held).map(drop);
     assert_eq!(recycled, Err(RecycleError::Failed(Failure::InUse)));
 }
+
+/// The folder stands in for a volume: nothing is asked of a real one.
+#[test]
+fn what_is_in_the_bin_of_another_volume_is_not_looked_for() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("file"), "text").unwrap();
+    let mut disk = disk(folder.path());
+    let root = open_folder(folder.path());
+    let mark = Mark::of(&root, &volume_facts(&root).unwrap()).unwrap();
+    let file = Same::of(&fs::File::open(folder.path().join("file")).unwrap()).unwrap();
+    let receipt = Receipt {
+        root: folder.path().into(),
+        mark,
+        user: Some(USER.to_owned()),
+        names: Names::new("file".as_ref()),
+        content: file,
+        card: file,
+    };
+    let refusal = |disk: &WinPlatform| match disk.open_recycled(&receipt) {
+        Err(Failure::Other(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    assert!(refusal(&disk).contains("cannot be reached"));
+    disk.mark.volume += 1;
+    assert_eq!(refusal(&disk), "it is in the Bin of another volume");
+}

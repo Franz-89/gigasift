@@ -3,8 +3,13 @@
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+};
+
 use super::super::kept::open_journal;
 use super::*;
+use crate::act::hooks;
 use crate::act::{Step, at, forget};
 use crate::junction::turn_into_junction;
 use crate::store::hold_private;
@@ -316,6 +321,27 @@ fn nothing_is_freed_with_a_log_that_is_not_a_file_of_its_own() {
 }
 
 #[test]
+fn a_log_that_is_only_in_the_cloud_is_not_fetched_to_write_to_it() {
+    let Moved { disk, done, .. } = zipped();
+    for name in ["operations.log", "operations.log.lock"] {
+        for away in [
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        ] {
+            let _listed = hooks::list_as(name, away);
+            let error = open_journal(&disk.data(), |_| Ok(()))
+                .map(drop)
+                .unwrap_err();
+            assert!(error.to_string().contains("only in the cloud"), "{error}");
+        }
+    }
+    let _listed = hooks::list_as("operations.log", FILE_ATTRIBUTE_RECALL_ON_OPEN);
+    let freed = disk.free(done);
+    assert!(matches!(freed.stopped, Some(Stop::Ledger { .. })));
+    assert_eq!(freed.left.outcome().bin.items().len(), 1);
+}
+
+#[test]
 fn the_log_is_that_of_the_folder_that_was_held() {
     let disk = folder();
     let temp = disk.temp.path();
@@ -454,28 +480,4 @@ fn the_log_is_reached_by_the_name_of_its_volume_not_by_the_letter() {
     let kept = format!("path: {:?}", by_volume.join(LOG_NAME));
     let told = format!("{journal:?}");
     assert!(told.contains(&kept), "{told}");
-}
-
-#[test]
-fn a_log_that_may_lack_its_end_is_told_unless_something_worse_is() {
-    let failed = || Err(io::Error::other("the end"));
-    let worse = Stop::Ledger {
-        error: io::Error::other("worse"),
-        unrecorded: false,
-    };
-    for (stopped, told) in [
-        (None, "the end"),
-        (Some(Stop::Cancelled), "the end"),
-        (Some(worse), "worse"),
-    ] {
-        let mut stopped = stopped;
-        tell_of_the_log(&mut stopped, failed());
-        let Some(Stop::Ledger { error, .. }) = stopped else {
-            panic!("{stopped:?}");
-        };
-        assert_eq!(error.to_string(), told);
-    }
-    let mut stopped = Some(Stop::Cancelled);
-    tell_of_the_log(&mut stopped, Ok(()));
-    assert!(matches!(stopped, Some(Stop::Cancelled)));
 }

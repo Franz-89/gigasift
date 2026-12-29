@@ -7,7 +7,7 @@ use unhoard_core::record::Flags;
 
 use super::*;
 use crate::testing::{Call, Disk, Faults, Fixture, TOP};
-use crate::{UnreadCause, remove_gone};
+use crate::{AlreadyApplied, UnreadCause, remove_gone};
 
 const EDGE: usize = 64 << 10;
 pub(super) const SMALL: usize = 1000;
@@ -637,11 +637,31 @@ fn only_what_the_changes_take_away_is_taken_out() {
     other.tree += 1;
     let mut groups = [group, other.clone()];
 
-    remove_gone(&mut groups, &tree, &[], &changes);
+    remove_gone(&mut groups, &tree, &[], &changes).unwrap();
 
     let [group, untouched] = groups;
     assert_eq!(group.members, [n[1], n[3], n[4]]);
     assert_eq!(group.seen.len(), 3);
     assert!(group.members.contains(&group.keep));
     assert_eq!(untouched, other);
+}
+
+#[test]
+fn members_are_not_looked_for_in_a_tree_that_is_without_them_already() {
+    let (mut tree, disk, n) = world(&vec![plain(SMALL); 4]);
+    let mut groups = run(&tree, &disk, &[]).groups;
+    let before = groups.clone();
+    let [one, two] = [n[0], n[1]].map(|node| Change::Remove {
+        file_id: tree.file_id(node),
+    });
+    tree.apply(&[one.clone()]);
+
+    let late = remove_gone(&mut groups, &tree, &[], &[one.clone()]);
+    assert_eq!((late, &groups), (Err(AlreadyApplied), &before));
+
+    // Somebody else deleted one of the two, which the tree was told.
+    remove_gone(&mut groups, &tree, &[], &[one, two]).unwrap();
+    assert!(!groups[0].members.contains(&n[1]));
+    // An operation that moved nothing.
+    remove_gone(&mut groups, &tree, &[], &[]).unwrap();
 }

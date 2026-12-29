@@ -3,7 +3,8 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::mem;
+use std::error::Error;
+use std::{fmt, mem};
 
 use unhoard_core::change::Change;
 use unhoard_core::tree::{NodeId, Tree};
@@ -60,10 +61,29 @@ pub(crate) fn arrange(
         .collect()
 }
 
+/// Why [`remove_gone`] did nothing: the tree is without what the changes take away already.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AlreadyApplied;
+
+impl fmt::Display for AlreadyApplied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the tree was brought up to date before the groups: search for duplicates again",
+        )
+    }
+}
+
+impl Error for AlreadyApplied {}
+
 /// Takes out of the `groups` the members that `changes` take away, with what the search saw of
-/// them, once an operation moved them. `changes` are those that the tree is brought up to date with,
-/// and `tree` is that of the groups before it is: after that the numbers of what is gone can be those
-/// of other entries, which would then be taken for members that changed.
+/// them, once an operation moved them. `changes` are all that the operation returned.
+///
+/// Call it before [`Tree::apply`] is given these changes, with the tree as the operation had it.
+/// The other way round the tree no longer tells which members they were: what is gone would stay in
+/// its group, and once its number went to a new entry that would be taken for a member that
+/// changed. If the tree has nothing any more of what the changes take away, this fails and leaves
+/// the groups as they are. They are of no use then, and the duplicates have to be searched for
+/// again.
 ///
 /// What was in a folder that was moved is gone with it. A file of which a name stays is not gone,
 /// and its member stays: once the changes are applied, its number is that of the first name left.
@@ -73,7 +93,12 @@ pub(crate) fn arrange(
 /// goes. If the one to keep is taken out, or `tree` no longer has it, another of those that it has is
 /// suggested, with `transient` as in [`Options`](crate::Options); what the search kept or not around
 /// it does not count any more. Groups of another tree are left as they are.
-pub fn remove_gone(groups: &mut [Group], tree: &Tree, transient: &[NodeId], changes: &[Change]) {
+pub fn remove_gone(
+    groups: &mut [Group],
+    tree: &Tree,
+    transient: &[NodeId],
+    changes: &[Change],
+) -> Result<(), AlreadyApplied> {
     // Of several changes of a file the last one counts, as for the tree.
     let gone: HashMap<u64, bool> = changes
         .iter()
@@ -82,12 +107,18 @@ pub fn remove_gone(groups: &mut [Group], tree: &Tree, transient: &[NodeId], chan
             Change::Remove { file_id } => (*file_id, true),
         })
         .collect();
+    let mut away = gone.iter().filter(|&(_, &gone)| gone).map(|(&id, _)| id);
+    let there = |file_id| !tree.nodes_of(file_id).is_empty();
+    if away.clone().next().is_some() && !away.any(there) {
+        return Err(AlreadyApplied);
+    }
     let gone = |member| tree.contains(member) && gone.get(&tree.file_id(member)) == Some(&true);
     for group in groups {
         if group.tree == tree.number() {
             group.remove(tree, transient, gone);
         }
     }
+    Ok(())
 }
 
 impl Group {

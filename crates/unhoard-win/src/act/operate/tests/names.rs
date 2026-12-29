@@ -185,7 +185,7 @@ fn a_last_member_whose_other_name_is_gone_stays() {
     fs::remove_file(disk.at("r/c")).unwrap();
     let file_id = disk.tree.file_id(copy);
     let change = Change::Remove { file_id };
-    remove_gone(&mut groups, &disk.tree, &[], slice::from_ref(&change));
+    remove_gone(&mut groups, &disk.tree, &[], slice::from_ref(&change)).unwrap();
     disk.tree.apply(&[change]);
     assert_eq!(left_without(&disk, &groups, &[told]), [0; 0]);
     let plan = disk.plan(&[told], &[]);
@@ -338,7 +338,7 @@ fn in_a_second_review_a_member_goes_while_another_name_of_it_stays() {
 fn recycled(disk: &mut Disk, groups: &mut [Group], path: &str) {
     let done = disk.operated(&disk.plan(&[path], &[]), groups);
     assert_eq!(in_bin(done.outcome()), 1, "{:?}", done.outcome().results);
-    remove_gone(groups, &disk.tree, &[], &done.outcome().changes);
+    remove_gone(groups, &disk.tree, &[], &done.outcome().changes).unwrap();
     disk.tree.apply(&done.outcome().changes);
 }
 
@@ -444,4 +444,82 @@ fn a_second_review_counts_a_name_that_is_new() {
 
     assert!(!disk.at("p/a").exists(), "{done:?}");
     assert!(disk.at("s/new").exists());
+}
+
+/// What is in the Bin is still a name of its file, and no such file is zipped.
+fn empty_bin(disk: &Disk) {
+    let bin = disk.temp.path().join("bin");
+    fs::remove_dir_all(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
+}
+
+/// Its folder can be zipped once the file has only this name. The archive then stands for the other
+/// copy, and has to be of the very file that was looked at.
+#[test]
+fn the_name_that_is_left_stands_for_a_copy_from_the_archive_of_its_folder() {
+    for archive_stays in [true, false] {
+        let Named {
+            mut disk,
+            mut groups,
+            told,
+            other,
+        } = named();
+        let zipped = Named::folder(other);
+        let both = disk.plan(&["r"], &[zipped]);
+        assert_eq!(both.items().len(), 1, "a file with two names is not zipped");
+        recycled(&mut disk, &mut groups, told);
+        empty_bin(&disk);
+        let plan = disk.plan(&["r"], &[zipped]);
+        assert_eq!(plan.items().len(), 2);
+        assert_eq!(
+            left_without_copy(&disk.win, &plan, &groups).unwrap(),
+            [0; 0]
+        );
+
+        let done = disk.operated(&plan, &groups);
+
+        assert_eq!(in_bin(done.outcome()), 2, "{:?}", done.outcome().results);
+        let archive = disk.at(&format!("{zipped}.zip"));
+        if !archive_stays {
+            fs::remove_file(archive).unwrap();
+        }
+        let freed = disk.free(done);
+        let all = if archive_stays { 2 } else { 0 };
+        assert_eq!(deleted(&freed), all, "{:?}", freed.results);
+    }
+}
+
+/// A zip needs no copy, and the member in it is none for one that is chosen itself.
+#[test]
+fn a_member_in_a_folder_to_be_zipped_keeps_a_chosen_one_only_by_another_name() {
+    for name_stays in [true, false] {
+        let Named {
+            mut disk,
+            mut groups,
+            told,
+            other,
+        } = named();
+        if !name_stays {
+            recycled(&mut disk, &mut groups, other);
+            empty_bin(&disk);
+        }
+        let item = if name_stays { told } else { "r/c" };
+        let zip = if name_stays { "r" } else { Named::folder(told) };
+        let plan = disk.plan(&[item], &[zip]);
+        assert_eq!(plan.items().len(), 2);
+
+        let outcome = disk.operate(&plan, &groups);
+
+        assert_eq!(!disk.at(item).exists(), name_stays, "{:?}", outcome.results);
+        assert!(
+            !disk.at(zip).exists(),
+            "{name_stays}: {:?}",
+            outcome.results
+        );
+        if !name_stays {
+            let index = plan.items().iter().position(|i| i.node == disk.node(item));
+            let why = withheld(&outcome, index.unwrap());
+            assert!(matches!(why, Withheld::NoCopyStays), "{why}");
+        }
+    }
 }

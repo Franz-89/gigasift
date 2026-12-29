@@ -1,6 +1,8 @@
 //! Deleting for good what was moved.
 
 use super::*;
+use crate::act::{Step, forget, hooks};
+use crate::reparse_point::set_reparse;
 
 /// Why an item of the Bin was not deleted.
 fn unkept(status: &Status) -> &Unkept {
@@ -295,8 +297,8 @@ fn the_archive_of_an_item_can_be_asked_of_what_is_kept() {
     let disk = folder();
     let late = disk.at("p/dir/late");
     let archive = Archives {
-        rename: Box::new(|from, to| {
-            ArchivePlatform.rename_new(from, to)?;
+        rename: Box::new(|file, from, to| {
+            ArchivePlatform.rename_new(file, from, to)?;
             fs::write(&late, "late")
         }),
         ..Archives::default()
@@ -519,6 +521,227 @@ fn a_folder_that_stayed_must_have_its_folders_when_its_twin_is_freed() {
 
         assert_eq!(deleted(&freed), 0, "{name}");
         assert!(disk.temp.path().join("bin/0/data").exists(), "{name}");
+    }
+}
+
+/// Also of a file with a name in two items, whose space goes with the last of them.
+#[test]
+fn what_is_left_tells_the_space_that_is_still_in_the_bin() {
+    let long = "z".repeat(5000);
+    let mut disk = Disk::new(&[("one", &long), ("two", &long), ("p/a", &long), ("q/b", "b")]);
+    fs::hard_link(disk.at("p/a"), disk.at("q/a")).unwrap();
+    (disk.tree, disk.win) = disk.scanned_again();
+    let plan = disk.plan(&["one", "two", "p", "q"], &[]);
+    let done = disk.operated(&plan, &[]);
+    let space = |path| {
+        plan.items()
+            .iter()
+            .find(|item| item.node == disk.node(path))
+            .unwrap()
+            .space
+    };
+    let [shared] = plan.shared() else {
+        panic!("{:?}", plan.shared());
+    };
+    let folders = space("p") + space("q") + shared.allocated;
+    assert!(shared.allocated > 0 && space("one") > 0);
+    assert_eq!(done.outcome().in_bin, space("one") + space("two") + folders);
+    let in_use = |number: usize| {
+        let items = done.outcome().bin.items();
+        fs::File::open(items[number].receipt().unwrap()).unwrap()
+    };
+    let place = |path| {
+        plan.items()
+            .iter()
+            .position(|item| item.node == disk.node(path))
+            .unwrap()
+    };
+    let two = in_use(place("two"));
+
+    let freed = disk.free(done);
+
+    assert_eq!(freed.freed, space("one") + folders, "{:?}", freed.results);
+    assert_eq!(freed.left.outcome().in_bin, space("two"));
+    let freed = disk.free(freed.left);
+    assert_eq!(
+        (freed.freed, freed.left.outcome().in_bin),
+        (0, space("two"))
+    );
+    drop(two);
+    let freed = disk.free(freed.left);
+    assert_eq!(
+        (freed.freed, freed.left.outcome().in_bin),
+        (space("two"), 0)
+    );
+    let freed = disk.free(freed.left);
+    assert_eq!((freed.results.len(), freed.left.outcome().in_bin), (0, 0));
+}
+
+/// Writes a stream beside the content of a file or folder, and puts the date of a file back.
+fn add_stream(path: &Path, name: &str) {
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(name);
+    fs::write(PathBuf::from(stream), "kept nowhere else").unwrap();
+    if path.is_file() {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+}
+
+/// [`zipped_and_changed`], by a stream.
+fn zipped_and_added_to(path: &str, stream: &'static str) -> (Disk, Operated<PathBuf>) {
+    zipped_and_changed(path, move |added| add_stream(added, stream))
+}
+
+/// `p/dir` zipped, and what is at the path changed once its archive was made.
+fn zipped_and_changed(path: &str, change: impl Fn(&Path)) -> (Disk, Operated<PathBuf>) {
+    let disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let stand = disk.stand(&[], &[]);
+    let added = disk.at(path);
+    *stand.moving.borrow_mut() = Some(Box::new(move || change(&added)));
+    let done = disk.operated_on(&plan, &[], &stand, &ArchivePlatform);
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+    drop((plan, stand));
+    (disk, done)
+}
+
+#[test]
+fn a_folder_with_a_stream_that_its_archive_does_not_have_stays_in_the_bin_whole() {
+    for path in ["p/dir", "p/dir/a", "p/dir/sub", "p/dir/sub/b"] {
+        let (disk, done) = zipped_and_added_to(path, ":notes");
+
+        let freed = disk.free(done);
+
+        let bin = disk.temp.path().join("bin/0");
+        assert!(
+            bin.join("a").exists() && bin.join("sub/b").exists(),
+            "{path}"
+        );
+        match &freed.results[0].status {
+            Status::Failed(Failure::Other(why)) => {
+                assert!(why.contains("archive"), "{path}: {why}");
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+        assert_eq!(freed.left.outcome().bin.items().len(), 1);
+    }
+    // The survey passes over this one too.
+    let (disk, done) = zipped_and_added_to("p/dir/sub/b", ":Zone.Identifier");
+    let freed = disk.free(done);
+    assert_eq!(deleted(&freed), 1, "{:?}", freed.results);
+}
+
+/// One that is no link: the file is listed as any other, and the point may be all there is to it.
+#[test]
+fn a_folder_with_a_reparse_point_that_its_archive_does_not_have_stays_in_the_bin_whole() {
+    for path in ["p/dir/a", "p/dir/sub/b"] {
+        let (disk, done) = zipped_and_changed(path, |file| set_reparse(file, 0x42));
+
+        let freed = disk.free(done);
+
+        let bin = disk.temp.path().join("bin/0");
+        for file in ["a", "sub/b"] {
+            assert!(fs::symlink_metadata(bin.join(file)).is_ok(), "{path}");
+        }
+        match &freed.results[0].status {
+            Status::Failed(Failure::Other(why)) => {
+                assert!(why.contains("has a reparse point"), "{path}: {why}");
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+        assert_eq!(freed.left.outcome().bin.items().len(), 1);
+    }
+}
+
+#[test]
+fn what_gets_a_reparse_point_at_the_last_moment_stays_and_is_told() {
+    let Moved { disk, done, .. } = zipped();
+    let file = disk.temp.path().join("bin/0/sub/b");
+    let changed = file.clone();
+    let stand = disk.stand(&[], &[]);
+    *stand.deleting.borrow_mut() = Some(Box::new(move || {
+        hooks::at(Step::EntryListed, move || set_reparse(&changed, 0x42));
+    }));
+
+    let freed = disk.free_on(done, &stand);
+
+    assert!(!forget(Step::EntryListed));
+    assert!(fs::symlink_metadata(&file).is_ok(), "{:?}", freed.results);
+    let status = &freed.results[0].status;
+    assert!(matches!(status, Status::Partial { left: 3 }), "{status:?}");
+    let [(item, why)] = &freed.lacking[..] else {
+        panic!("{:?}", freed.lacking);
+    };
+    assert_eq!(names_of(item), "p/dir");
+    assert!(why.starts_with("b has a reparse point"), "{why}");
+}
+
+/// While the folder is deleted, once it was found to have none.
+#[test]
+fn what_gets_a_stream_at_the_last_moment_stays_and_is_told() {
+    for (path, left) in [("sub/b", 3), ("sub", 2), ("", 1)] {
+        let Moved { disk, done, .. } = zipped();
+        let bin = disk.temp.path().join("bin/0");
+        let added = bin.join(path);
+        let stand = disk.stand(&[], &[]);
+        *stand.deleting.borrow_mut() = Some(Box::new(move || {
+            hooks::at(Step::EntryListed, move || {
+                let added = added.to_str().unwrap().trim_end_matches(['/', '\\']);
+                add_stream(Path::new(added), ":notes");
+            });
+        }));
+
+        let freed = disk.free_on(done, &stand);
+
+        assert!(!forget(Step::EntryListed));
+        assert!(!bin.join("a").exists(), "{path}");
+        assert!(bin.join(path).exists(), "{path}: {:?}", freed.results);
+        let status = &freed.results[0].status;
+        assert!(
+            matches!(status, Status::Partial { left: found } if *found == left),
+            "{status:?}"
+        );
+        let [(item, why)] = &freed.lacking[..] else {
+            panic!("{path}: {:?}", freed.lacking);
+        };
+        assert_eq!(names_of(item), "p/dir");
+        let name = match path {
+            // Its name in the Bin is one that nobody knows.
+            "" => "the folder itself",
+            path => path.rsplit('/').next().unwrap(),
+        };
+        assert!(why.starts_with(&format!("{name} has a stream")), "{why}");
+    }
+}
+
+#[test]
+fn a_log_that_may_lack_its_end_is_told_if_nothing_else_stopped_the_run() {
+    let ran = || vec![Status::Deleted, Status::NotReached];
+    let after_run = |mut stopped, finished: io::Result<()>, statuses: Vec<Status>| {
+        kept::tell_of_the_log(&mut stopped, finished, &statuses);
+        match stopped {
+            Some(Stop::Ledger { error, unrecorded }) => format!("{error} {unrecorded}"),
+            other => format!("{other:?}"),
+        }
+    };
+    let after = |stopped, finished| after_run(stopped, finished, ran());
+    let failed = || Err(io::Error::other("late"));
+    let before = || {
+        Some(Stop::Ledger {
+            error: io::Error::other("before"),
+            unrecorded: false,
+        })
+    };
+    assert_eq!(after(None, Ok(())), "None");
+    assert_eq!(after(None, failed()), "late true");
+    assert_eq!(after(Some(Stop::Cancelled), Ok(())), "Some(Cancelled)");
+    assert_eq!(after(Some(Stop::Cancelled), failed()), "Some(Cancelled)");
+    assert_eq!(after(before(), failed()), "before false");
+    // Nothing was begun, so nothing can be missing.
+    for statuses in [vec![], vec![Status::NotReached]] {
+        assert_eq!(after_run(None, failed(), statuses), "late false");
     }
 }
 

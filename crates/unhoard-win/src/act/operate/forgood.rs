@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::hash::RandomState;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use unhoard_actions::{Deletion, Entry, NoBin, RecycleError, Size, State, review_set_aside};
 
@@ -182,8 +183,9 @@ pub struct LostCopies {
 /// review, that has to be with the same kind of scanner as for the operation, for the reason that
 /// [`Operated::review_again`] gives.
 ///
-/// The protected places are read anew, and the log is that of [`operate`]. Nothing at all is
-/// done in the cases in which [`operate`] does nothing, a warning that the review did not show
+/// The protected places are read anew at the start and once more after the preparation, but not for
+/// each item: a folder that becomes synced while this runs is not noticed, and what is deleted in
+/// it goes in the cloud too. The log is that of [`operate`]. Nothing at all is done in the cases in which [`operate`] does nothing, a warning that the review did not show
 /// among them, nor if `platform` is another one; [`NotBegun::of`] tells which it is. What
 /// happened is in the returned [`Outcome`], of which nothing is in the Bin: the reason of
 /// [`Skip::Refused`](unhoard_actions::Skip::Refused) is a [`Withheld`], and the tree is brought up
@@ -288,6 +290,8 @@ pub(super) struct Unchanged<'a, P> {
     /// move.
     archived: Cell<Option<Sum>>,
     listed: Cell<Option<Sum>>,
+    /// Why the last item was deleted only in part, if that is for what its archive does not have.
+    lacking: RefCell<Option<String>>,
     hasher: &'a RandomState,
 }
 
@@ -299,6 +303,7 @@ impl<'a, P> Unchanged<'a, P> {
             read: RefCell::new(None),
             archived: Cell::new(None),
             listed: Cell::new(None),
+            lacking: RefCell::new(None),
             hasher,
         }
     }
@@ -307,6 +312,12 @@ impl<'a, P> Unchanged<'a, P> {
     pub(super) fn expect(&self, archived: Option<Sum>) {
         self.archived.set(archived);
         self.listed.set(None);
+    }
+
+    /// Why something of the item of the last [`expect`](Self::expect) stayed after the rest had
+    /// gone, if that is for what its archive does not have.
+    pub(super) fn lacking(&self) -> Option<String> {
+        self.lacking.take()
     }
 }
 
@@ -348,7 +359,7 @@ where
         }
         let mut found = Summing::new(self.hasher);
         self.platform.contents(held, &mut |entry| {
-            found.add(entry);
+            found.add(self.platform, entry);
             visit(entry)
         })?;
         self.listed.set(Some(found.sum));
@@ -378,7 +389,14 @@ where
                 "it does not hold the same as its archive".to_owned(),
             ));
         }
-        self.platform.delete(held, approve)
+        if self.archived.get().is_none() {
+            return self.platform.delete(held, approve);
+        }
+        let lacking = Arc::default();
+        _ = held.as_ref().bare.set(Arc::clone(&lacking));
+        let done = self.platform.delete(held, approve)?;
+        self.lacking.replace(lacking.get().cloned());
+        Ok(done)
     }
 }
 
@@ -472,6 +490,7 @@ where
     );
     drop(holding);
     outcome.rescan.append(&mut unsure);
-    tell_of_the_log(&mut outcome.stopped, journal.finish());
+    let statuses = outcome.results.iter().map(|done| &done.status);
+    tell_of_the_log(&mut outcome.stopped, journal.finish(), statuses);
     Ok(outcome)
 }
