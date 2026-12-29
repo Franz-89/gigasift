@@ -233,7 +233,7 @@ For `delete`, `zip` and `duplicates --delete`:
 | 1 | Nothing was done: every item failed, was refused, was not taken by the Recycle Bin or is missing. `--yes` with something missing or refused. |
 | 2 | Also: `--permanently` without a terminal (not with `--dry-run`), `--yes` with `--permanently`, `*` or `?` in a path, `duplicates --delete` without a terminal. |
 | 3 | Some was done and some not, or the log lacks some of it. A dry run with something missing or refused, even if nothing else is listed. |
-| 4 | The answer was not `yes`, there is no terminal to answer at, `--yes` met a warning, or Ctrl+C left something undone. |
+| 4 | The answer was not `yes`, there is no terminal to answer at, `--yes` met a warning or too little room for the zips, nothing was moved and the question about deleting for good was answered with no, or Ctrl+C left something undone. |
 
 `duplicates` exits with 0 also if some files could not be read; it says how many.
 
