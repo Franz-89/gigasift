@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use unhoard_core::scan::Progress;
-use unhoard_core::tree::Tree;
+use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Options, Report, Source, find};
 use unhoard_win::act::places::protected_places;
 use unhoard_win::act::{DupeSource, WinPlatform, excluded_from_chosen_folder};
@@ -18,16 +18,21 @@ use unhoard_win::store::Store;
 use unhoard_win::volume::{DriveKind, Volume, volume_of};
 
 use super::args::DuplicatesArgs;
+use super::remove::{self, has_all_names};
 use super::scan::{full_path, open_watched, target_of};
 use super::{Exit, Failure};
 use crate::show::{envelope, printable, size};
-use crate::terminal::{progress, say, watch_saying};
+use crate::terminal::{Talk, progress, say, terminal, watch_saying};
 use crate::words;
 
 /// Files read at once from a disk that can serve them together.
 const SOLID_STATE_READERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure> {
+    // Before the search, which can take long.
+    if args.delete.is_some() && !terminal().is_interactive() {
+        return Err(Failure::Usage(words::NO_TERMINAL_TO_CHOOSE));
+    }
     let (target, _) = target_of(&args.target)?;
     let root = match &target {
         Target::Volume(volume) => PathBuf::from(&volume.root),
@@ -38,6 +43,8 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
     if let Some(store) = &store {
         opened.save(store);
     }
+    // Once is enough, also if it failed.
+    opened.save_due = false;
     if let Some(error) = &opened.save_error {
         warn(&words::scan_not_saved(&error.to_string()));
     }
@@ -103,10 +110,20 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
         say(&format!("unhoard: {stopped}"));
         return Ok(Exit::NotConfirmed);
     };
+    if let Some(removal) = &args.delete {
+        if !report.unread.is_empty() {
+            say(&words::unread_files(report.unread.len()));
+        }
+        let places = protected.places;
+        return remove::copies::run(
+            removal, target, opened, places, platform, &report, args.top, out,
+        );
+    }
+    let at_most = !has_all_names(outcome);
     if args.json {
-        write_json(tree, &report, args.top, out)?;
+        write_json(tree, &report, args.top, at_most, out)?;
     } else {
-        write_text(tree, &report, args.top, out)?;
+        write_text(tree, &report, args.top, at_most, out)?;
     }
     out.flush()?;
     Ok(Exit::Done)
@@ -176,7 +193,7 @@ fn failed(why: &str) -> Exit {
 
 /// The groups to show, those that give back the most first. The order of the report is the
 /// one in which copies can be deleted, so it is left as it is.
-fn shown(report: &Report, top: usize) -> Vec<&Group> {
+pub(super) fn shown(report: &Report, top: usize) -> Vec<&Group> {
     let mut groups: Vec<&Group> = report.groups.iter().collect();
     groups.sort_by_key(|group| Reverse(group.recoverable));
     groups.truncate(top);
@@ -185,15 +202,27 @@ fn shown(report: &Report, top: usize) -> Vec<&Group> {
 
 /// The paths of a group, the copy proposed to stay first and the others in their order: that
 /// of the ids can change from one scan to the next.
-fn paths(tree: &Tree, group: &Group) -> Vec<String> {
+pub(super) fn ordered(tree: &Tree, group: &Group) -> Vec<(NodeId, String)> {
     let others = group.members.iter().filter(|&&node| node != group.keep);
-    let mut paths: Vec<String> = others.map(|&node| full_path(tree, node)).collect();
-    paths.sort_unstable();
-    paths.insert(0, full_path(tree, group.keep));
-    paths
+    let mut copies: Vec<(NodeId, String)> =
+        others.map(|&node| (node, full_path(tree, node))).collect();
+    copies.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    copies.insert(0, (group.keep, full_path(tree, group.keep)));
+    copies
 }
 
-fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) -> io::Result<()> {
+fn paths(tree: &Tree, group: &Group) -> Vec<String> {
+    let copies = ordered(tree, group).into_iter();
+    copies.map(|(_, path)| path).collect()
+}
+
+fn write_text(
+    tree: &Tree,
+    report: &Report,
+    top: usize,
+    at_most: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let groups = shown(report, top);
     for (number, group) in groups.iter().enumerate() {
         let heading = words::group_heading(
@@ -201,6 +230,7 @@ fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) ->
             group.members.len(),
             tree.totals(group.keep).logical,
             group.recoverable,
+            at_most,
             size,
         );
         writeln!(out, "{}. {heading}", number + 1)?;
@@ -215,7 +245,8 @@ fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) ->
         }
         writeln!(out)?;
     }
-    let total = words::groups_total(report.groups.len(), groups.len(), report.recoverable, size);
+    let (all, shown) = (report.groups.len(), groups.len());
+    let total = words::groups_total(all, shown, report.recoverable, at_most, size);
     writeln!(out, "{total}")?;
     if !report.unread.is_empty() {
         writeln!(out, "{}", words::unread_files(report.unread.len()))?;
@@ -223,7 +254,13 @@ fn write_text(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) ->
     Ok(())
 }
 
-fn write_json(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) -> io::Result<()> {
+fn write_json(
+    tree: &Tree,
+    report: &Report,
+    top: usize,
+    at_most: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let groups: Vec<Value> = shown(report, top)
         .into_iter()
         .map(|group| {
@@ -244,6 +281,10 @@ fn write_json(tree: &Tree, report: &Report, top: usize, out: &mut impl Write) ->
         [
             ("groups", Value::Array(groups)),
             ("recoverable", json!(report.recoverable)),
+            (
+                "recoverable_at_most",
+                json!(at_most && report.recoverable > 0),
+            ),
             ("group_count", json!(report.groups.len())),
             ("unread", json!(report.unread.len())),
         ],
@@ -261,7 +302,6 @@ mod tests {
 
     use tempfile::TempDir;
     use unhoard_core::scan::{ScanOutcome, Scanner};
-    use unhoard_core::tree::NodeId;
     use unhoard_dupes::Stamp;
     use unhoard_win::act::DupeFile;
     use unhoard_win::walk::WalkScanner;
@@ -308,14 +348,37 @@ mod tests {
 
     fn text(tree: &Tree, report: &Report, top: usize) -> String {
         let mut out = Vec::new();
-        write_text(tree, report, top, &mut out).unwrap();
+        write_text(tree, report, top, false, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
     fn value(tree: &Tree, report: &Report, top: usize) -> Value {
         let mut out = Vec::new();
-        write_json(tree, report, top, &mut out).unwrap();
+        write_json(tree, report, top, false, &mut out).unwrap();
         serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn what_can_have_unseen_names_is_said_to_give_back_at_most() {
+        let folder = files();
+        let (outcome, report) = found(folder.path());
+        let mut out = Vec::new();
+
+        write_text(&outcome.tree, &report, 20, true, &mut out).unwrap();
+
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            shown.contains("each, at most 3.0 MiB recoverable\n"),
+            "{shown}"
+        );
+        let total = "\n2 groups, at most 5.0 MiB recoverable in all\n";
+        assert!(shown.ends_with(total), "{shown}");
+        let mut out = Vec::new();
+        write_json(&outcome.tree, &report, 20, true, &mut out).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["recoverable_at_most"], true);
+        // A walk, as of any folder.
+        assert!(!has_all_names(&outcome));
     }
 
     #[test]

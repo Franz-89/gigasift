@@ -552,11 +552,21 @@ pub fn group_heading(
     copies: usize,
     each: u64,
     recoverable: u64,
+    at_most: bool,
     size: Sizes,
 ) -> String {
     let kind = group_kind(kind);
+    let at_most = most(at_most, recoverable);
     let (each, recoverable) = (size(each), size(recoverable));
-    format!("{copies} {kind} of {each} each, {recoverable} recoverable")
+    format!("{copies} {kind} of {each} each, {at_most}{recoverable} recoverable")
+}
+
+/// Where a file can have a name that nothing saw, deleting a copy may free less than told.
+fn most(at_most: bool, bytes: u64) -> &'static str {
+    match at_most && bytes > 0 {
+        true => "at most ",
+        false => "",
+    }
 }
 
 pub fn proposed_to_stay(why: KeepReason) -> String {
@@ -564,12 +574,18 @@ pub fn proposed_to_stay(why: KeepReason) -> String {
 }
 
 /// What all the groups together would give back.
-pub fn groups_total(groups: usize, shown: usize, recoverable: u64, size: Sizes) -> String {
+pub fn groups_total(
+    groups: usize,
+    shown: usize,
+    recoverable: u64,
+    at_most: bool,
+    size: Sizes,
+) -> String {
     if groups == 0 {
         return "no duplicates found".to_owned();
     }
     let groups_text = counted(groups as u64, "group", "groups");
-    let recoverable = size(recoverable);
+    let recoverable = format!("{}{}", most(at_most, recoverable), size(recoverable));
     let shown = if shown < groups {
         format!(", {shown} shown")
     } else {
@@ -590,6 +606,41 @@ pub fn comparing(files: u64, read: u64, most: u64, size: Sizes) -> String {
     let (read, most) = (size(read), size(most));
     format!("Comparing: {files} files, {read} of at most {most}")
 }
+
+pub const WHICH_STAYS: &str = "Which copy stays? Type its number, Enter to skip this group, or q \
+                               to choose no more.";
+
+pub fn copy_stays(why: &str) -> String {
+    format!("stays: {why}")
+}
+
+pub const OTHER_NAMES: &str = "deleting it frees nothing: the file has other names";
+
+pub const OTHER_NAMES_INSIDE: &str = "holds files with other names, which free nothing";
+
+pub const CHOOSE_NOT_YES: &str =
+    "--yes cannot be used here: a person has to choose which copy stays";
+
+/// Why something is not offered for deletion for good.
+pub const LAST_COPY_CHANGED: &str =
+    "the copy that was to stay changed, so this would be its last copy";
+
+pub fn left_for_later(groups: usize) -> String {
+    let lie = match groups {
+        1 => "1 group lies".to_owned(),
+        groups => format!("{groups} groups lie"),
+    };
+    format!("{lie} in or around what was chosen above: left for a further run.")
+}
+
+pub const NOTHING_CHOSEN: &str = "Nothing was chosen to delete: nothing was done.";
+
+pub const LAST_COPY: &str = "it would delete the last copy of its group of duplicates";
+
+pub const LAST_COPY_NAME: &str = "last_copy";
+
+pub const NO_TERMINAL_TO_CHOOSE: &str =
+    "--delete needs a terminal, as a person has to choose which copy stays";
 
 pub const SEARCH_STOPPED: &str = "stopped";
 

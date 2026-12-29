@@ -8,6 +8,7 @@ use super::*;
 use crate::cli::args::{Command, parse};
 use pc::{Disk, Pc, Person, Screen};
 
+mod of_copies;
 mod pc;
 mod zip;
 

@@ -1,7 +1,9 @@
 //! `unhoard delete`: what is shown, asked and told, and in which order. What may go, and whether
 //! it is still what was shown, is for `unhoard-win` to say.
 
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
+use std::mem;
 use std::sync::Arc;
 
 use unhoard_actions::{Choice, Irrevocable, Plan, Refusal, Request};
@@ -15,8 +17,10 @@ use crate::terminal::{self, Talk, terminal, watch};
 use crate::words;
 use engine::{Engine, Windows};
 use report::{Group, Last, Now, Report};
+pub(super) use scanned::has_all_names;
 use scanned::{Area, Found, Trouble, scan, scan_around};
 
+pub(super) mod copies;
 mod engine;
 mod report;
 mod scanned;
@@ -150,6 +154,21 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
             }
         }
     }
+    from_list(args, engine, desk, report, found, &[], &[])
+}
+
+/// The sequence from the list on: what is asked for is in `found`, each with its open tree, and
+/// `groups` are the duplicates it was chosen from, if it was. In those at the places `named` a
+/// person said which copy stays. What `report` already tells is left alone.
+fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
+    args: &RemoveArgs,
+    engine: &E,
+    desk: &mut Desk<'_, T, O, W>,
+    mut report: Report,
+    found: Vec<Found<E::Platform>>,
+    groups: &[unhoard_dupes::Group],
+    named: &[usize],
+) -> Result<Exit, Failure> {
     // Each with its place in `found`.
     let mut plans = Vec::new();
     for (place, found) in found.iter().enumerate() {
@@ -182,7 +201,9 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
             Verb::Delete => words::MOVING,
             Verb::Zip => words::ZIPPING,
         };
-        let done = watch(&work, doing, || engine.operate(platform, plan, &[], &work));
+        let done = watch(&work, doing, || {
+            engine.operate(platform, plan, groups, &work)
+        });
         match done {
             Ok(done) => {
                 let outcome = engine.outcome(&done);
@@ -241,7 +262,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
         acted
     };
     if args.permanently && !report.is_cancelled() {
-        delete_set_aside(engine, desk, &mut report, acted);
+        delete_set_aside(engine, desk, &mut report, acted, named);
     }
 
     let mut end = text::sums(&report);
@@ -465,11 +486,13 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
 }
 
 /// Looks again at what the Bin did not take, asks whether to delete it for good, and does it.
+/// What would by now take the last copy of a group at the places `named` is not offered.
 fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
     engine: &E,
     desk: &mut Desk<'_, T, O, W>,
     report: &mut Report,
     acted: Vec<Done<E>>,
+    named: &[usize],
 ) {
     let mut again = Vec::new();
     for Acted {
@@ -500,11 +523,34 @@ fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
                 continue;
             }
         };
-        let all: Vec<usize> = (0..engine.outcome(operated).set_aside.len()).collect();
-        match engine.review_again(operated, &guard, &scanned.platform, &all, &progress) {
-            Ok(second) => {
-                let copies = engine.left_without_copy(&second).into_iter();
-                lost.extend(copies.map(|copies| {
+        let set_aside = &engine.outcome(operated).set_aside;
+        let mut chosen: Vec<usize> = (0..set_aside.len()).collect();
+        let reviewed = loop {
+            let second =
+                engine.review_again(operated, &guard, &scanned.platform, &chosen, &progress);
+            let Ok(second) = second else {
+                break second.map(|second| (second, Vec::new()));
+            };
+            let copies = engine.left_without_copy(&second);
+            let of_named = copies.iter().filter(|lost| named.contains(&lost.group));
+            let last: HashSet<_> = of_named.flat_map(|lost| &lost.items).collect();
+            if last.is_empty() {
+                break Ok((second, copies));
+            }
+            let is_last = |&at: &usize| last.iter().any(|path| set_aside[at].path() == **path);
+            let (mut out, mut stay): (Vec<_>, Vec<_>) = chosen.iter().copied().partition(is_last);
+            // In doubt nothing goes.
+            if out.is_empty() {
+                mem::swap(&mut out, &mut stay);
+            }
+            chosen = stay;
+            for at in out {
+                report.keep_last_copy(group, set_aside[at].path());
+            }
+        };
+        match reviewed {
+            Ok((second, copies)) => {
+                lost.extend(copies.into_iter().map(|copies| {
                     let members = copies.members.iter();
                     let members = members.map(|names| joined(names.iter().map(Vec::as_slice)));
                     members.collect::<Vec<_>>()
