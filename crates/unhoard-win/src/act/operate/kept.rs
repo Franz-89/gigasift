@@ -452,6 +452,7 @@ pub struct Released<R> {
     pub results: Vec<Freeing>,
     /// Disk space freed, estimated from the scan.
     pub freed: u64,
+    /// [`Stop::Ledger`] also if all was done and only the end of the log may be missing.
     pub stopped: Option<Stop>,
     /// What kept an item in the Bin by not being as the operation left it.
     pub rescan: Vec<Vec<Vec<u8>>>,
@@ -592,8 +593,12 @@ where
     };
     let free =
         |ledger: &mut dyn Ledger| free_now(bin, consent, &checked, &mut check, ledger, progress);
-    let freed = match opened {
-        Ok((_held, mut journal)) => free(&mut journal),
+    let mut freed = match opened {
+        Ok((_held, mut journal)) => {
+            let mut freed = free(&mut journal);
+            tell_of_the_log(&mut freed.stopped, journal.finish());
+            freed
+        }
         Err(error) => free(&mut Unwritten(Some(error))),
     };
     outcome.bin = freed.bin;
@@ -611,6 +616,18 @@ where
             origin,
             noted,
         },
+    }
+}
+
+/// Has a log that may lack its last lines after a loss of power told, unless a worse thing about
+/// it is. That it was cancelled the results tell too.
+pub(super) fn tell_of_the_log(stopped: &mut Option<Stop>, finished: io::Result<()>) {
+    let Err(error) = finished else { return };
+    if !matches!(stopped, Some(Stop::Ledger { .. })) {
+        *stopped = Some(Stop::Ledger {
+            error,
+            unrecorded: true,
+        });
     }
 }
 

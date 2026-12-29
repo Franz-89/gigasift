@@ -576,6 +576,29 @@ fn what_is_left_tells_the_space_that_is_still_in_the_bin() {
 }
 
 #[test]
+fn a_log_that_may_lack_its_end_is_told_unless_it_failed_before() {
+    let after = |mut stopped, finished: io::Result<()>| {
+        kept::tell_of_the_log(&mut stopped, finished);
+        match stopped {
+            Some(Stop::Ledger { error, unrecorded }) => format!("{error} {unrecorded}"),
+            other => format!("{other:?}"),
+        }
+    };
+    let failed = || Err(io::Error::other("late"));
+    let before = || {
+        Some(Stop::Ledger {
+            error: io::Error::other("before"),
+            unrecorded: false,
+        })
+    };
+    assert_eq!(after(None, Ok(())), "None");
+    assert_eq!(after(None, failed()), "late true");
+    assert_eq!(after(Some(Stop::Cancelled), Ok(())), "Some(Cancelled)");
+    assert_eq!(after(Some(Stop::Cancelled), failed()), "late true");
+    assert_eq!(after(before(), failed()), "before false");
+}
+
+#[test]
 fn nothing_that_needs_standing_for_is_freed_where_no_change_can_be_ruled_out() {
     for Moved { disk, done, .. } in [zipped(), deduplicated()] {
         let without = kept::fault::no_change_time();
