@@ -77,7 +77,12 @@ fn file_name(volume_id: u64) -> String {
 /// The bytes of the saved file, never more than one past the limit.
 fn read(dir: &Path, volume_id: u64) -> io::Result<Vec<u8>> {
     let file = open_private(dir, &file_name(volume_id))?;
-    let mut bytes = Vec::new();
+    let length = file.metadata()?.len();
+    if length > LIMIT as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    // The file can grow while it is read.
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }

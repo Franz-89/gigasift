@@ -561,3 +561,61 @@ fn a_folder_whose_name_is_not_unicode_is_scanned() {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["files"], 1);
 }
+
+/// The program with its saved scans and fingerprints in a folder of the test.
+fn unhoard_keeping_in(data: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .args(args)
+        .env("LOCALAPPDATA", data)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn duplicates_finds_two_copies_and_keeps_what_it_read_for_the_next_time() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(files.path().join(name), vec![7_u8; 2 << 20]).unwrap();
+    }
+    let folder = files.path().to_str().unwrap();
+
+    for run in 1..=2 {
+        let output = unhoard_keeping_in(data.path(), &["duplicates", folder, "--json"]);
+
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        // The temporary folder is application data, which is searched because it was chosen.
+        assert!(
+            errors.contains("warning: a search of a whole disk leaves this folder out"),
+            "{errors}"
+        );
+        assert_eq!(output.status.code(), Some(0), "run {run}: {errors}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["group_count"], 1, "run {run}: {errors}");
+        let members = report["groups"][0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(members[0].as_str().unwrap().ends_with("\\one.bin"));
+    }
+    let saved = data.path().join("Unhoard").join("fingerprints");
+    assert_eq!(std::fs::read_dir(saved).unwrap().count(), 1);
+
+    let larger = unhoard_keeping_in(data.path(), &["duplicates", folder, "--min-size", "3MB"]);
+    assert_eq!(larger.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(larger.stdout).unwrap(),
+        "no duplicates found\n"
+    );
+}
+
+#[test]
+fn duplicates_says_why_it_does_not_search_a_folder_of_windows() {
+    let data = tempfile::tempdir().unwrap();
+    let cursors = format!("{}\\Cursors", std::env::var("SystemRoot").unwrap());
+
+    let output = unhoard_keeping_in(data.path(), &["duplicates", &cursors]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(errors.contains("nothing is searched here"), "{errors}");
+}

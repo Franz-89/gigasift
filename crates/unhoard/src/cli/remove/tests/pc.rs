@@ -544,6 +544,7 @@ impl<'a> Engine for &'a Pc {
             applications: Vec::new(),
             share: Share::No,
             cloud_drive: false,
+            in_software: false,
         })
     }
 

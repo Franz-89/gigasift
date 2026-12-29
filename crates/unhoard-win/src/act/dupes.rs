@@ -314,6 +314,55 @@ pub fn excluded_from_duplicates(tree: &Tree, protected: &Protected) -> Vec<NodeI
     excluded
 }
 
+/// What a search of a folder that a person chose leaves out.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ChosenFolder {
+    pub excluded: Vec<NodeId>,
+    /// A search of a whole disk leaves this folder out, as programs keep their data there:
+    /// whoever searches it must be told.
+    pub left_out_place: bool,
+}
+
+/// Why a chosen folder is not searched at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftOut {
+    /// Windows, or a program.
+    Software,
+    /// A folder that Windows keeps for itself, such as a Recycle Bin.
+    System,
+    OtherProfile,
+}
+
+/// [`excluded_from_duplicates`] for a search of the folder that was scanned because a person
+/// chose it: the places that hold the folder itself do not count, unless they are Windows,
+/// programs, other profiles or Bins. Those below it count as always.
+pub fn excluded_from_chosen_folder(
+    tree: &Tree,
+    protected: &Protected,
+) -> Result<ChosenFolder, LeftOut> {
+    let root = tree.root();
+    let holds = |kind| {
+        let mut places = protected.places.iter();
+        places.any(|place| place.node == root && place.kind == kind)
+    };
+    if holds(PlaceKind::OtherProfile) {
+        return Err(LeftOut::OtherProfile);
+    }
+    if protected.in_software || holds(PlaceKind::Program) {
+        return Err(LeftOut::Software);
+    }
+    if protected.share == Share::InABin || holds(PlaceKind::Locked) {
+        return Err(LeftOut::System);
+    }
+    let mut excluded = excluded_from_duplicates(tree, protected);
+    let all = excluded.len();
+    excluded.retain(|&node| node != root);
+    Ok(ChosenFolder {
+        left_out_place: excluded.len() < all,
+        excluded,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
