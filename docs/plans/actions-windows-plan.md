@@ -200,7 +200,7 @@ pub fn operate(plan: &Plan<'_>, operation: &Operation<'_>, progress: &Progress) 
 
 - `cargo xtask try-actions <cartella nuova>` crea da sé la cartella e i file di prova, li mette nel Cestino vero e dice che cosa controllare. Rifiuta una cartella che esiste già e non accetta altri elementi.
 
-- [ ] **Passo 1:** revisione finale di tutta la parte con Codex e Gemini, un solo giro di correzioni, una nuova revisione.
+- [x] **Passo 1:** revisione finale di tutta la parte con Codex e Gemini, un solo giro di correzioni, una nuova revisione.
 - [x] **Passo 2:** comando di prova con test su cartelle temporanee e Cestino finto.
 - [ ] **Passo 3:** con l'utente, su Windows 10, da amministratore e da utente normale: elementi visibili nel Cestino, ripristino riuscito, `Libera subito` che toglie solo quelli. Sul NAS, in sola lettura: `WinPlatform::new` riesce o rifiuta con un motivo chiaro.
 - [ ] **Passo 4:** decisioni in `docs/windows-actions-decisions.md`, piano in `docs/plans/archivio/`.
