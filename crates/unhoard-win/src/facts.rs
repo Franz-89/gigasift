@@ -33,6 +33,7 @@ use crate::walk::{
     INVENTED_MIN, absolute, identity_of, join, narrow_id, os_name, unix_now, verbatim, volume_facts,
 };
 
+mod git;
 mod in_use;
 mod running;
 #[cfg(test)]
