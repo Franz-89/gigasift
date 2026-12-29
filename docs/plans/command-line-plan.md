@@ -68,7 +68,7 @@
 
 ### Task 1.3: parole
 
-- [ ] **Passo 1:** `words.rs`: un testo per ogni variante di `Status`, `NoBin`, `Failure`, `Skip`, `Stop`, `Ending`, `Action`, `Refusal`, `NoZip`, `ItemWarning`, `Loss`, `KeepReason`, `NotBegun`, `RuleId`, `Level`. `match` senza `_`, così una variante nuova non compila senza il suo testo. `xtask` usa queste parole al posto delle sue.
+- [x] **Passo 1:** `words.rs`: un testo per ogni variante di `Status`, `NoBin`, `Failure`, `Skip`, `Stop`, `Ending`, `Action`, `Refusal`, `NoZip`, `ItemWarning`, `Loss`, `KeepReason`, `NotBegun`, `RuleId`, `Level`. `match` senza `_`, così una variante nuova non compila senza il suo testo. `xtask` usa queste parole al posto delle sue.
 
 ## Fase 2: agire
 
