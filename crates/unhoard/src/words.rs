@@ -7,8 +7,8 @@
 //! carry paths or messages of the system, which come from the disk: pass the whole text through
 //! `printable` before it reaches the terminal. Sizes are written by the [`Sizes`] of the caller.
 
-// `NotBegun` aside, which is non_exhaustive, every match here names all the variants, so that a new
-// one does not compile until it has its words.
+// Every match here names all the variants, so that a new one does not compile until it has its
+// words.
 
 #![cfg_attr(
     not(test),
@@ -19,6 +19,7 @@
 )]
 
 use std::io;
+use std::path::Path;
 
 use unhoard_actions::{
     Action, Ending, Failure, ItemWarning, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip,
@@ -41,19 +42,38 @@ fn counted(count: u64, one: &str, many: &str) -> String {
     format!("{count} {noun}")
 }
 
+/// Where an item was looked at, which decides what helps when it is not as it should be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Context {
+    /// On the disk, against the scan.
+    Scan,
+    /// In the Recycle Bin, against what was moved there.
+    Bin,
+}
+
+impl Context {
+    /// That of an action, as an entry of the log has it.
+    pub fn of(action: Action) -> Self {
+        match action {
+            Action::DeleteFromBin => Self::Bin,
+            Action::Recycle | Action::Zip { .. } | Action::DeleteForGood => Self::Scan,
+        }
+    }
+}
+
 fn days(count: u32) -> String {
     counted(count.into(), "day", "days")
 }
 
 // What became of an item.
 
-pub fn status(status: &Status, size: Sizes) -> String {
+pub fn status(status: &Status, context: Context, size: Sizes) -> String {
     match status {
         Status::InBin => in_bin(),
         Status::Deleted => deleted(),
         Status::Partial { left } => partial(*left),
         Status::SetAside(why) => set_aside(*why),
-        Status::Skipped(why) => skipped(why, size),
+        Status::Skipped(why) => skipped(why, context, size),
         Status::Failed(why) => failed(why),
         Status::NotReached => "not reached, the operation stopped before it".to_owned(),
     }
@@ -72,7 +92,7 @@ pub fn status_name(status: &Status) -> &'static str {
 }
 
 /// An entry of the log. One with no ending was interrupted, or is still going on.
-pub fn ending(ending: Option<&Ending>, size: Sizes) -> String {
+pub fn ending(ending: Option<&Ending>, context: Context, size: Sizes) -> String {
     let Some(ending) = ending else {
         return "not finished: interrupted, or still going on".to_owned();
     };
@@ -81,7 +101,7 @@ pub fn ending(ending: Option<&Ending>, size: Sizes) -> String {
         Ending::Deleted => deleted(),
         Ending::Partial { left } => partial(*left),
         Ending::SetAside(why) => set_aside(*why),
-        Ending::Skipped(why) => skipped(why, size),
+        Ending::Skipped(why) => skipped(why, context, size),
         Ending::Failed(why) => failed(why),
     }
 }
@@ -118,8 +138,8 @@ fn set_aside(why: NoBin) -> String {
     format!("not moved: {}", no_bin(why))
 }
 
-fn skipped(why: &Skip, size: Sizes) -> String {
-    format!("skipped: {}", skip(why, size))
+fn skipped(why: &Skip, context: Context, size: Sizes) -> String {
+    format!("skipped: {}", skip(why, context, size))
 }
 
 /// The system may have acted before it gave the error.
@@ -174,12 +194,23 @@ pub fn failure_name(why: &Failure) -> &'static str {
 }
 
 /// Why an item was left alone. A zip made for it may be there all the same.
-pub fn skip(why: &Skip, size: Sizes) -> String {
+pub fn skip(why: &Skip, context: Context, size: Sizes) -> String {
+    let in_bin = context == Context::Bin;
     let text = match why {
+        Skip::Missing if in_bin => "it is not in the Recycle Bin any more",
         Skip::Missing => "it is not there any more",
+        Skip::Replaced if in_bin => {
+            "something else is in its place in the Recycle Bin, check there"
+        }
         Skip::Replaced => "something else is in its place now, scan again",
+        Skip::Changed if in_bin => {
+            "it was written to after it went to the Recycle Bin, check it there"
+        }
         Skip::Changed => "it was written to after the scan, scan again",
         Skip::Unexpected => "the folder holds something that the scan did not see, scan again",
+        Skip::ContentChanged if in_bin => {
+            "something in it changed after it went to the Recycle Bin, check it there"
+        }
         Skip::ContentChanged => "something in the folder changed after the scan, scan again",
         Skip::Ambiguous => "two entries have the same path and cannot be told apart",
         Skip::Unreadable(why) => {
@@ -239,7 +270,12 @@ pub fn stop(why: &Stop) -> String {
 pub fn stop_name(why: &Stop) -> &'static str {
     match why {
         Stop::Cancelled => "cancelled",
-        Stop::Ledger { .. } => "log_failed",
+        Stop::Ledger {
+            unrecorded: true, ..
+        } => "last_not_logged",
+        Stop::Ledger {
+            unrecorded: false, ..
+        } => "log_failed",
     }
 }
 
@@ -291,15 +327,15 @@ pub fn proposed_action_name(action: Proposed) -> &'static str {
 /// What a protected place is.
 pub fn place_text(kind: PlaceKind) -> &'static str {
     match kind {
-        PlaceKind::Locked => "a folder that is protected",
+        PlaceKind::Locked => "a protected system file or folder",
         PlaceKind::RootOnly | PlaceKind::FreeInside => {
             "a folder that must stay, though what is in it may go"
         }
         PlaceKind::Program => "an installed program, which its uninstaller removes",
         PlaceKind::OtherProfile => "the folder of another user",
-        PlaceKind::OwnData => "the data of Unhoard",
+        PlaceKind::OwnData => "Unhoard or its data",
         PlaceKind::Synced => "a synced folder",
-        PlaceKind::Free => "a folder that may be removed",
+        PlaceKind::Free => "something that may be removed",
     }
 }
 
@@ -311,8 +347,8 @@ pub fn place_name(kind: PlaceKind) -> &'static str {
         PlaceKind::OtherProfile => "other_profile",
         PlaceKind::OwnData => "own_data",
         PlaceKind::Synced => "synced",
-        PlaceKind::FreeInside => "free_inside",
-        PlaceKind::Free => "free",
+        PlaceKind::FreeInside => "contents_only_in_protected",
+        PlaceKind::Free => "removable_in_protected",
     }
 }
 
@@ -641,17 +677,23 @@ pub fn altered_name(why: &Altered) -> &'static str {
 
 // Zips.
 
+fn cannot_keep(total: u64, first: Option<(&Path, ZipReason)>) -> String {
+    let text = format!("a zip cannot keep {}", counted(total, "item", "items"));
+    let Some((path, why)) = first else {
+        return text;
+    };
+    // With one, it is that one; with more, it stands for the others.
+    let join = if total == 1 { ":" } else { ", such as" };
+    format!("{text}{join} {} ({})", path.display(), zip_reason(why))
+}
+
 /// Why a zip was not made. Of the entries that cannot be kept only the first is told.
 pub fn archive_error(error: &unhoard_archive::Error, size: Sizes) -> String {
     let text = match &error.kind {
         ErrorKind::Refused(refusals) => {
-            let total = counted(refusals.total(), "item", "items");
-            let mut text = format!("a zip cannot keep {total}");
-            if let Some(first) = refusals.listed().first() {
-                let why = zip_reason(first.reason);
-                text = format!("{text}, such as {} ({why})", first.path.display());
-            }
-            text
+            let first = refusals.listed().first();
+            let first = first.map(|first| (first.path.as_path(), first.reason));
+            cannot_keep(refusals.total(), first)
         }
         ErrorKind::Cancelled => "cancelled".to_owned(),
         ErrorKind::InUse(path) => format!(
@@ -761,8 +803,6 @@ pub fn not_begun(why: &NotBegun) -> String {
         NotBegun::Log(error) => {
             format!("nothing was done, as the log cannot be written: {error}")
         }
-        // Forced by non_exhaustive: a test tells of a variant that gets here.
-        _ => why.to_string(),
     }
 }
 
@@ -773,8 +813,8 @@ pub fn not_begun_name(why: &NotBegun) -> &'static str {
         NotBegun::OtherDisk => "other_disk",
         NotBegun::Protected { .. } => "now_protected",
         NotBegun::Warned { .. } => "new_warning",
+        NotBegun::Log(error) if error.kind() == io::ErrorKind::WouldBlock => "operation_running",
         NotBegun::Log(_) => "log_unavailable",
-        _ => "not_begun",
     }
 }
 
@@ -912,7 +952,7 @@ pub fn why(suggestion: &Suggestion, thresholds: &Thresholds, size: Sizes) -> Str
         RuleId::RecycleBin => "what is in the Recycle Bin still takes space".to_owned(),
         RuleId::Regenerable if safe => format!(
             "folders that can be built again, not in Git, of a {} project unchanged for more \
-             than {} with its versions pinned",
+             than {}, with its versions pinned or needing none",
             app.unwrap_or("known"),
             days(t.project_still_days)
         ),
@@ -934,10 +974,10 @@ pub fn why(suggestion: &Suggestion, thresholds: &Thresholds, size: Sizes) -> Str
             size(t.large_file_bytes),
             days(t.large_file_days)
         ),
-        RuleId::VirtualMemory => "Windows uses this file as extra memory".to_owned(),
+        RuleId::VirtualMemory => "what Windows uses as extra memory".to_owned(),
         RuleId::Hibernation => "Windows saves the memory here when the PC hibernates".to_owned(),
         RuleId::PreviousWindows => {
-            "what is left of the version of Windows from before an upgrade".to_owned()
+            "an earlier installation of Windows, kept in Windows.old".to_owned()
         }
         RuleId::WindowsComponents => {
             "Windows keeps its own parts and their updates here".to_owned()
@@ -961,7 +1001,10 @@ pub fn why(suggestion: &Suggestion, thresholds: &Thresholds, size: Sizes) -> Str
     );
     match suggestion.evidence.days_still.filter(|_| dated) {
         Some(still) => {
-            let still = counted(still, "day", "days");
+            let still = match still {
+                0 => "less than a day".to_owned(),
+                _ => counted(still, "day", "days"),
+            };
             format!("{text}, last changed {still} ago")
         }
         None => text,
@@ -1001,21 +1044,19 @@ pub fn what_happens(suggestion: &Suggestion) -> String {
             format!("{named} downloads them again when needed, close it first or run it again")
         }
         RuleId::StillFolders => {
-            let first = match suggestion.after.is_empty() {
-                true => "",
-                false => ", and remove the folders inside that can be built again first",
-            };
-            format!("unzip it when you need it again, a zip does not keep permissions{first}")
+            "unzip it when you need it again, a zip does not keep permissions".to_owned()
         }
         RuleId::LargeFiles => "keep or remove each one, you decide".to_owned(),
         RuleId::VirtualMemory => {
-            "do not delete it, change its size in the virtual memory settings of Windows".to_owned()
+            "do not delete by hand, change the size in the virtual memory settings of Windows"
+                .to_owned()
         }
         RuleId::Hibernation => "`powercfg /h off`, run as administrator, removes it and turns \
                                 off hibernation and fast startup"
             .to_owned(),
-        RuleId::PreviousWindows => "remove it with Disk Cleanup, then you cannot go back to \
-                                    that version"
+        RuleId::PreviousWindows => "remove it with Disk Cleanup, under Clean up system files: \
+                                    all that is in Windows.old is deleted, old personal files \
+                                    too, and you cannot go back to that version"
             .to_owned(),
         RuleId::WindowsComponents => "do not delete it, run `Dism /Online /Cleanup-Image \
                                       /StartComponentCleanup` as administrator"
@@ -1024,21 +1065,29 @@ pub fn what_happens(suggestion: &Suggestion) -> String {
             "remove them with Disk Cleanup, under Clean up system files".to_owned()
         }
         RuleId::VirtualDisk => match suggestion.evidence.app {
-            Some("Docker") => "`docker system prune` removes unused data, the file shrinks only \
-                               once it is compacted"
+            Some("Docker") => "`docker system prune` removes stopped containers, unused \
+                               networks, dangling images and build cache, and the file shrinks \
+                               only once compacted; deleting the file deletes all of Docker's data"
                 .to_owned(),
             Some(_) => "free space inside it and compact it, deleting the file deletes all that \
                         is in it"
                 .to_owned(),
-            None => "if you no longer use that virtual machine, remove it from the program that \
-                     made it"
+            None => "deleting it deletes all that is in it, do so only if you need none of it, \
+                     from the program that uses it"
                 .to_owned(),
         },
     };
     let text = match suggestion.action {
         Proposed::Delete => format!("goes to the Recycle Bin, free once you empty it; {after}"),
         Proposed::Zip => {
-            format!("zipped and checked, the original goes to the Recycle Bin; {after}")
+            let first = match suggestion.after.is_empty() {
+                true => "",
+                false => "remove the folders inside that can be built again first; then it is ",
+            };
+            format!(
+                "{first}zipped and checked, the original goes to the Recycle Bin, free once you \
+                 empty it; {after}"
+            )
         }
         Proposed::EmptyRecycleBin | Proposed::Choose | Proposed::Explain => after,
     };

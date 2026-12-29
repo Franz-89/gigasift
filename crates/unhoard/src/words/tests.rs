@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use unhoard_actions::{
@@ -37,7 +37,7 @@ fn styled(text: &str) {
     assert!(!text.is_empty() && !text.ends_with('.'), "{text:?}");
     let first = text.chars().next().unwrap();
     assert!(
-        !first.is_uppercase() || text.starts_with("Windows"),
+        !first.is_uppercase() || text.starts_with("Windows") || text.starts_with("Unhoard"),
         "{text:?}"
     );
 }
@@ -111,25 +111,29 @@ fn outcomes_have_a_text_and_a_name() {
         statuses.iter().map(status_name).collect(),
         "in_bin deleted partly_deleted set_aside skipped failed not_reached",
     );
-    statuses.iter().for_each(|s| styled(&status(s, size)));
+    for context in [Context::Scan, Context::Bin] {
+        statuses
+            .iter()
+            .for_each(|s| styled(&status(s, context, size)));
+    }
     assert_eq!(
-        status(&statuses[0], size),
+        status(&statuses[0], Context::Scan, size),
         "moved to the Recycle Bin, its space is not free yet"
     );
     assert_eq!(
-        status(&statuses[2], size),
+        status(&statuses[2], Context::Scan, size),
         "only partly deleted, at least 3 items are left"
     );
     assert_eq!(
-        status(&Status::Partial { left: 1 }, size),
+        status(&Status::Partial { left: 1 }, Context::Scan, size),
         "only partly deleted, at least 1 item is left"
     );
     assert_eq!(
-        status(&statuses[3], size),
+        status(&statuses[3], Context::Scan, size),
         "not moved: it is too large for the Recycle Bin"
     );
     assert_eq!(
-        status(&statuses[5], size),
+        status(&statuses[5], Context::Scan, size),
         "failed, check whether it is still there: another program is using it, close it and try again"
     );
 
@@ -148,9 +152,14 @@ fn outcomes_have_a_text_and_a_name() {
         "in_bin deleted partly_deleted set_aside skipped failed unfinished",
     );
     for (logged, live) in endings.iter().zip(&statuses) {
-        assert_eq!(ending(Some(logged), size), status(live, size));
+        for context in [Context::Scan, Context::Bin] {
+            assert_eq!(
+                ending(Some(logged), context, size),
+                status(live, context, size)
+            );
+        }
     }
-    styled(&ending(None, size));
+    styled(&ending(None, Context::Scan, size));
 }
 
 #[test]
@@ -174,14 +183,50 @@ fn why_something_stayed_has_a_text_and_a_name() {
         "missing replaced changed new_content content_changed ambiguous unreadable \
          not_cleared check_failed no_bin cancelled not_found_in_bin",
     );
-    skips.iter().for_each(|why| styled(&skip(why, size)));
-    assert_eq!(skip(&skips[8], size), withheld(&Withheld::CopyGone, size));
+    for context in [Context::Scan, Context::Bin] {
+        skips
+            .iter()
+            .for_each(|why| styled(&skip(why, context, size)));
+    }
+    assert_eq!(
+        skip(&skips[8], Context::Scan, size),
+        withheld(&Withheld::CopyGone, size)
+    );
     let logged = Skip::Refused(Arc::from(Box::<dyn std::error::Error + Send + Sync>::from(
         "as written",
     )));
-    assert_eq!(skip(&logged, size), "as written");
+    assert_eq!(skip(&logged, Context::Scan, size), "as written");
     let unkept = Skip::Refused(Arc::new(Unkept::Unknown));
-    assert_eq!(skip(&unkept, size), super::unkept(&Unkept::Unknown));
+    assert_eq!(
+        skip(&unkept, Context::Scan, size),
+        super::unkept(&Unkept::Unknown)
+    );
+}
+
+#[test]
+fn a_skip_tells_what_helps_where_it_happened() {
+    assert_eq!(Context::of(Action::DeleteFromBin), Context::Bin);
+    for action in [
+        Action::Recycle,
+        Action::Zip { archive: 1 },
+        Action::DeleteForGood,
+    ] {
+        assert_eq!(Context::of(action), Context::Scan);
+    }
+    let found_otherwise = [
+        Skip::Missing,
+        Skip::Replaced,
+        Skip::Changed,
+        Skip::ContentChanged,
+    ];
+    for why in &found_otherwise {
+        let in_bin = skip(why, Context::Bin, size);
+        assert!(
+            in_bin.contains("Recycle Bin") && !in_bin.contains("scan"),
+            "{in_bin}"
+        );
+        assert_ne!(in_bin, skip(why, Context::Scan, size));
+    }
 }
 
 #[test]
@@ -196,6 +241,7 @@ fn stops_and_actions() {
         "cancelled log_failed",
     );
     stops.iter().for_each(|s| styled(&stop(s)));
+    assert_eq!(stop_name(&log(true)), "last_not_logged");
     assert_eq!(
         stop(&log(true)),
         "the log could not be written (full), and the last item acted on is not in it"
@@ -232,7 +278,8 @@ fn stops_and_actions() {
 fn refusals_and_warnings() {
     check(
         PLACES.map(place_name).to_vec(),
-        "locked contents_only program other_profile own_data synced free_inside free",
+        "locked contents_only program other_profile own_data synced \
+         contents_only_in_protected removable_in_protected",
     );
     PLACES.iter().for_each(|&kind| styled(place_text(kind)));
 
@@ -252,6 +299,12 @@ fn refusals_and_warnings() {
     assert!(refusal(guard[3]).contains("uninstall"));
     let only_itself = refusal(Refusal::Protected(place(PlaceKind::RootOnly)));
     assert!(!only_itself.contains("inside a"), "{only_itself}");
+    // These may be files.
+    for kind in [PlaceKind::Locked, PlaceKind::Free, PlaceKind::OwnData] {
+        let text = place_text(kind);
+        assert!(!text.starts_with("a folder"), "{text}");
+    }
+    assert_eq!(place_text(PlaceKind::OwnData), "Unhoard or its data");
 
     let zips = [
         NoZip::NotAFolder,
@@ -445,7 +498,7 @@ fn zips() {
         errors.iter().map(archive_error_name).collect(),
         "cannot_zip cancelled in_use changed no_space disk_full zip_exists zip_corrupt io_error",
     );
-    let mut told = errors.map(|kind| {
+    let told = errors.map(|kind| {
         let error = unhoard_archive::Error {
             kind,
             leftover: None,
@@ -457,7 +510,6 @@ fn zips() {
         told[4],
         "not enough free space for the zip: <2> needed, <1> free"
     );
-    told.sort();
     let leftover = unhoard_archive::Error {
         kind: ErrorKind::DiskFull,
         leftover: Some("T".into()),
@@ -504,9 +556,13 @@ fn why_nothing_was_done() {
     ];
     check(
         all.iter().map(not_begun_name).collect(),
-        "other_scan other_search other_disk now_protected new_warning log_unavailable",
+        "other_scan other_search other_disk now_protected new_warning operation_running",
     );
     all.iter().for_each(|why| styled(&not_begun(why)));
+    assert_eq!(not_begun_name(&all[5]), "operation_running");
+    let unwritable = NotBegun::Log(io::ErrorKind::PermissionDenied.into());
+    assert_eq!(not_begun_name(&unwritable), "log_unavailable");
+    styled(&not_begun(&unwritable));
     assert_eq!(
         not_begun(&all[5]),
         "another Unhoard operation is running, wait for it to end"
@@ -523,32 +579,6 @@ fn why_nothing_was_done() {
         "root_unreadable places_unknown place_unreadable scan_outdated",
     );
     places.iter().for_each(|why| styled(&places_error(why)));
-}
-
-/// `NotBegun` is non_exhaustive, so the compiler cannot tell of a new variant.
-#[test]
-fn every_reason_for_not_beginning_has_words() {
-    let source = include_str!("../../../unhoard-win/src/act/operate/begun.rs");
-    let variants: Vec<&str> = source
-        .lines()
-        .skip_while(|line| *line != "pub enum NotBegun {")
-        .skip(1)
-        .take_while(|line| *line != "}")
-        .filter_map(|line| line.strip_prefix("    "))
-        .filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
-        .map(|line| line.split(['(', ' ', ',']).next().unwrap())
-        .collect();
-    assert_eq!(
-        variants,
-        [
-            "OtherScan",
-            "OtherSearch",
-            "OtherDisk",
-            "Protected",
-            "Warned",
-            "Log"
-        ]
-    );
 }
 
 const RULES: [RuleId; 20] = [
@@ -606,6 +636,18 @@ fn rules_and_levels() {
         styled(rule_title(rule));
         for level in levels {
             let proposed = suggestion(rule, level);
+            styled(&why(&proposed, &Thresholds::default(), size));
+            styled(&what_happens(&proposed));
+        }
+        for action in [
+            Proposed::Zip,
+            Proposed::EmptyRecycleBin,
+            Proposed::Choose,
+            Proposed::Explain,
+        ] {
+            let mut proposed = suggestion(rule, Level::Info);
+            proposed.action = action;
+            proposed.evidence.app = None;
             styled(&why(&proposed, &Thresholds::default(), size));
             styled(&what_happens(&proposed));
         }
@@ -674,4 +716,79 @@ fn what_a_suggestion_says_of_itself() {
     assert!(!what_happens(&zip).contains("first"));
     zip.after = vec![NodeId(2)];
     assert!(what_happens(&zip).contains("first"));
+}
+
+/// What one is told of a suggestion that is only explained, or of a zip.
+fn told_of(rule: RuleId, action: Proposed, app: Option<&'static str>) -> String {
+    let mut proposed = suggestion(rule, Level::Info);
+    proposed.action = action;
+    proposed.evidence.app = app;
+    what_happens(&proposed)
+}
+
+#[test]
+fn advice_tells_what_is_lost() {
+    let disk = |app| told_of(RuleId::VirtualDisk, Proposed::Explain, app);
+    let docker = disk(Some("Docker"));
+    for lost in [
+        "stopped containers",
+        "unused networks",
+        "dangling images",
+        "build cache",
+        "deletes all of Docker's data",
+    ] {
+        assert!(docker.contains(lost), "{docker}");
+    }
+    let unknown = disk(None);
+    assert!(
+        unknown.contains("deletes all that is in it") && !unknown.contains("machine"),
+        "{unknown}"
+    );
+
+    let old = told_of(RuleId::PreviousWindows, Proposed::Explain, None);
+    assert!(
+        old.contains("Clean up system files") && old.contains("all that is in Windows.old"),
+        "{old}"
+    );
+
+    let regenerable = why(
+        &suggestion(RuleId::Regenerable, Level::Safe),
+        &Thresholds::default(),
+        size,
+    );
+    assert!(regenerable.contains("or needing none"), "{regenerable}");
+
+    let paging = told_of(RuleId::VirtualMemory, Proposed::Explain, None);
+    assert!(!paging.contains("delete it,"), "{paging}");
+}
+
+#[test]
+fn zips_say_when_space_is_free_and_what_comes_first() {
+    let mut zip = suggestion(RuleId::StillFolders, Level::Review);
+    zip.action = Proposed::Zip;
+    zip.after = vec![NodeId(2)];
+    let text = what_happens(&zip);
+    assert!(text.contains("free once you empty it"), "{text}");
+    assert!(
+        text.find("first").unwrap() < text.find("unzip").unwrap(),
+        "{text}"
+    );
+
+    let path = Path::new("P");
+    let reason = ZipReason::Link;
+    let single = cannot_keep(1, Some((path, reason)));
+    assert_eq!(single, "a zip cannot keep 1 item: P (a link)");
+    let more = cannot_keep(2, Some((path, reason)));
+    assert_eq!(more, "a zip cannot keep 2 items, such as P (a link)");
+}
+
+#[test]
+fn a_change_today_is_not_zero_days_ago() {
+    let mut backup = suggestion(RuleId::PhoneBackup, Level::Review);
+    backup.evidence.days_still = Some(0);
+    let text = why(&backup, &Thresholds::default(), size);
+    assert!(
+        text.ends_with(", last changed less than a day ago"),
+        "{text}"
+    );
 }
