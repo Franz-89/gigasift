@@ -260,7 +260,7 @@ impl Grip {
 
 /// What tells an open file, folder or link from any other, also from one at the same path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Same {
+pub(crate) struct Same {
     /// `None` where the file system tells none.
     identity: Option<Identity>,
     /// Without an identity, the place of its entry on the disk. The date alone is not enough:
@@ -273,7 +273,7 @@ pub(super) struct Same {
 impl Same {
     /// Fails where nothing can tell: a server that gives no ids may give another place each
     /// time, or the same one for something else.
-    pub(super) fn of(file: &File) -> io::Result<Self> {
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
         let told = ask(file)?;
         let place = match told.identity {
             Some(_) => None,

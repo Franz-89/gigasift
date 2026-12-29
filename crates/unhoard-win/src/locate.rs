@@ -26,7 +26,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 
-use crate::act::item::{self, FOLDER_ACCESS, ask, link_data, place_of};
+use crate::act::item::{self, FOLDER_ACCESS, Same, ask, link_data, place_of};
 use crate::act::places::descend;
 use crate::act::places::system::{
     Looked, collapsed, followed, is_absence, is_remote, names_volume, resolve_typed,
@@ -34,9 +34,7 @@ use crate::act::places::system::{
 use crate::local::substitute_name;
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
 use crate::volume::{QuietErrors, mount_paths, volume_name};
-use crate::walk::{
-    Identity, Listing, Read, absolute, identity_of, os_name, verbatim, volume_facts,
-};
+use crate::walk::{Listing, Read, absolute, identity_of, os_name, verbatim, volume_facts};
 
 /// Room for the listing of one entry, whose name has at most 255 characters.
 const ONE_ENTRY_WORDS: usize = 128;
@@ -59,7 +57,7 @@ pub enum Refusal {
     /// A link on a share that leads to another server or share, or to this computer.
     LinkOffShare,
     Unreadable,
-    /// What was opened and what its folder lists cannot be told to be one, as on FAT.
+    /// What was opened and what its folder lists cannot be told to be one.
     Unsure,
     /// A folder on the way was exchanged or moved while it was being read.
     Changed,
@@ -337,21 +335,21 @@ fn find(full: &Path) -> io::Result<Spot> {
         .hard_links;
     let mut place = place_of(&folder)?;
     item::descend(&mut place, &listed.name);
-    // A share may list no ids: then the name that is listed is asked who it is, too.
-    let listed_id = match listed.file_id {
-        Some(id) => Some(id),
-        None => open_at(
+    // A share lists no ids, and those of FAT do not stay with their files.
+    let listed_id = listed.file_id.filter(|_| hard_links);
+    let named = || {
+        let access = FILE_READ_ATTRIBUTES;
+        open_at(
             &folder,
             &listed.name,
-            FILE_READ_ATTRIBUTES,
+            access,
             SHARE_ALL,
             FILE_OPEN_NO_RECALL,
         )
-        .map(|named| identity_of(&named).map(|identity| identity.id))
-        .map_err(absent)?,
+        .map_err(absent)
     };
     // The place is by the name that was opened: of a file with several, the one that was typed.
-    if !same_file(hard_links, listed_id, identity_of(&entry)) || place_of(&entry)? != place {
+    if !same_entry(listed_id, &entry, named)? || place_of(&entry)? != place {
         return Err(Refusal::Unsure.into());
     }
 
@@ -428,10 +426,18 @@ fn listed(folder: &File, name: &OsStr) -> io::Result<crate::walk::Entry> {
     }
 }
 
-/// Whether the entry listed is the one opened, as far as their ids tell. Where a file cannot
-/// have several names, as on FAT, an id is only a place and tells nothing for certain.
-fn same_file(hard_links: bool, listed: Option<[u8; 16]>, opened: Option<Identity>) -> bool {
-    hard_links && matches!((listed, opened), (Some(listed), Some(opened)) if listed == opened.id)
+/// Whether what was opened is the entry listed: by the id the listing gave, or else by opening
+/// what is listed while the first handle is still open. Within that moment even an id that does
+/// not last tells one file from another.
+fn same_entry(
+    listed_id: Option<[u8; 16]>,
+    opened: &File,
+    named: impl FnOnce() -> io::Result<File>,
+) -> io::Result<bool> {
+    Ok(match listed_id {
+        Some(id) => identity_of(opened).is_some_and(|found| found.id == id),
+        None => Same::of(&named()?)? == Same::of(opened)?,
+    })
 }
 
 fn absent(error: io::Error) -> io::Error {
@@ -553,13 +559,22 @@ mod tests {
     }
 
     #[test]
-    fn entries_are_one_only_by_an_id_that_both_have_and_that_lasts() {
-        let opened = |id| Some(Identity { serial: 1, id });
-        assert!(same_file(true, Some([1; 16]), opened([1; 16])));
-        assert!(!same_file(true, Some([1; 16]), opened([2; 16])));
-        assert!(!same_file(true, None, opened([1; 16])));
-        assert!(!same_file(true, Some([1; 16]), None));
-        assert!(!same_file(false, Some([1; 16]), opened([1; 16])));
+    fn an_entry_is_the_one_opened_by_its_listed_id_or_else_by_opening_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let [one, other] = ["one", "other"].map(|name| {
+            let path = folder.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            path
+        });
+        let open = |path: &Path| File::open(path).unwrap();
+        let id = |path: &Path| identity_of(&open(path)).unwrap().id;
+        let unasked = || -> io::Result<File> { panic!("the listing told an id") };
+        assert!(same_entry(Some(id(&one)), &open(&one), unasked).unwrap());
+        assert!(!same_entry(Some(id(&other)), &open(&one), unasked).unwrap());
+        assert!(same_entry(None, &open(&one), || Ok(open(&one))).unwrap());
+        assert!(!same_entry(None, &open(&one), || Ok(open(&other))).unwrap());
+        let gone = || Err(io::ErrorKind::PermissionDenied.into());
+        assert!(same_entry(None, &open(&one), gone).is_err());
     }
 
     #[test]
