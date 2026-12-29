@@ -89,10 +89,11 @@ impl Interrupts {
     }
 
     /// Waits for the press that ended a read, which is told on a thread of its own, so that
-    /// it does not come when the question is no longer at stake.
-    fn await_press(&self) {
+    /// it does not come when the question is no longer at stake. `before` is the count of the
+    /// presses when the read returned: an earlier one did not end it.
+    fn await_press(&self, before: usize) {
         for _ in 0..100 {
-            if self.presses() > 0 {
+            if self.presses() > before {
                 return;
             }
             thread::sleep(Duration::from_millis(10));
@@ -166,7 +167,7 @@ impl<I: Input, W: Write> Terminal<'_, I, W> {
                 Ok(piece) => piece,
                 Err(error) => {
                     if error.kind() == io::ErrorKind::Interrupted {
-                        self.interrupts.await_press();
+                        self.interrupts.await_press(self.interrupts.presses());
                     }
                     return None;
                 }
@@ -608,6 +609,43 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_press_is_not_taken_for_the_one_that_cut_the_read() {
+        /// A press that leaves the read waiting, as Ctrl+Break does, then one that ends it.
+        struct PressedThenCutShort<'a>(&'a Interrupts);
+        impl Input for PressedThenCutShort<'_> {
+            fn forget(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn read(&mut self) -> io::Result<Vec<u16>> {
+                assert!(self.0.pressed());
+                Err(io::ErrorKind::Interrupted.into())
+            }
+
+            fn more_waiting(&mut self) -> bool {
+                false
+            }
+        }
+        let interrupts = Interrupts::default();
+
+        thread::scope(|scope| {
+            let press = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                interrupts.pressed()
+            });
+            let mut terminal = Terminal {
+                input: PressedThenCutShort(&interrupts),
+                output: Vec::new(),
+                interactive: true,
+                interrupts: &interrupts,
+            };
+
+            assert_eq!(terminal.ask("Go on?"), None);
+            assert!(press.join().unwrap(), "the press found the question gone");
+        });
+    }
+
+    #[test]
     fn a_line_is_put_together_before_it_is_read_as_text() {
         let whole = units("a\u{1f525}b\u{1a}yes\r\n");
         // Cut inside the pair, and before the character that ends input at a line's start.
@@ -685,8 +723,10 @@ mod tests {
         drop(work);
         assert_eq!(handle(&interrupts, CTRL_BREAK_EVENT), 0, "work over");
 
-        // A question that was answered holds nothing either.
-        answer(input(&["yes\n"]), &interrupts);
+        // A question that was answered holds nothing either. None was pressed there yet.
+        let interrupts = Interrupts::default();
+        let answered = answer(input(&["yes\n"]), &interrupts);
+        assert_eq!(answered.as_deref(), Some("yes"));
         assert_eq!(handle(&interrupts, CTRL_C_EVENT), 0);
     }
 
