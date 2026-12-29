@@ -218,6 +218,29 @@ fn the_list_comes_before_the_question_and_only_yes_moves() {
 
 #[test]
 #[ignore = "only on the virtual disks of CI"]
+fn a_yes_typed_before_the_question_moves_nothing() {
+    let disk = disk();
+    let folder = disk.folder();
+    let (single, full) = a_file_and_a_folder(&folder);
+    let items: [&Path; 2] = [&single, &full];
+    let before = items.map(snapshot);
+    let arguments = delete(&disk, &items, &[]);
+    let mut console = Console::start_after_typing(&program(), &arguments, &[], "yes");
+    wait_for_the_question(&mut console, &disk, &items);
+
+    console.assert_still_runs();
+    console.type_line("no");
+
+    let (code, screen) = console.end();
+
+    assert_eq!(code, 4, "{screen}");
+    assert!(items.map(snapshot) == before, "{screen}");
+    assert!(originals(&disk).is_empty(), "{screen}");
+    assert_eq!(logged(&folder), entries(&[]), "{screen}");
+}
+
+#[test]
+#[ignore = "only on the virtual disks of CI"]
 fn permanently_frees_only_what_this_run_moved() {
     let disk = disk();
     let folder = disk.folder();
