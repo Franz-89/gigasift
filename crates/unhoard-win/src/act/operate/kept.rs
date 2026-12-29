@@ -82,10 +82,13 @@ fn options(share: u32, flags: u32) -> OpenOptions {
 /// the folder of the item said of the cloud.
 fn check_kind(item: &File, away: bool, folder: bool) -> Result<(), Altered> {
     let attributes = basic_info(item)?.FileAttributes;
-    if away || is_away(attributes) {
+    if away || is_away(attributes, 0) {
         return Err(cloud_only());
     }
     let tag = reparse_tag(item, attributes)?;
+    if is_away(attributes, tag) {
+        return Err(cloud_only());
+    }
     let is_folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     if is_folder != folder || reparse_holds_data(attributes, tag) {
         return Err(Altered::Changed);
@@ -94,7 +97,7 @@ fn check_kind(item: &File, away: bool, folder: bool) -> Result<(), Altered> {
 }
 
 fn cloud_only() -> Altered {
-    Altered::Unreadable("it is only in the cloud".to_owned())
+    Altered::Unreadable("it is not all on this disk: in the cloud, or marked as offline".to_owned())
 }
 
 /// Opens once more what `asking` is a handle of, to keep it as it is until dropped. A file is
@@ -126,7 +129,8 @@ pub(super) fn grip(asking: &File, away: bool, folder: bool) -> Result<File, Alte
 fn entry_in(folder: &File, name: &[u8], is_folder: bool) -> Result<File, Altered> {
     let name = os_name(name);
     // Asked first, as only the folder tells all about the cloud.
-    if is_away(listed(&anew(folder)?, &name)?.attributes) {
+    let told = listed(&anew(folder)?, &name)?;
+    if is_away(told.attributes, told.tag) {
         return Err(cloud_only());
     }
     let asking = open_at(
@@ -699,13 +703,13 @@ fn check_own(path: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let attributes = basic_info(&found)?.FileAttributes;
-    if is_away(attributes) || is_listed_away(path)? {
+    let tag = reparse_tag(&found, attributes)?;
+    if is_away(attributes, tag) || is_listed_away(path)? {
         return Err(io::Error::other(format!(
-            "{} is only in the cloud, so no log is written",
+            "{} is not all on this disk, so no log is written",
             plain(path).display()
         )));
     }
-    let tag = reparse_tag(&found, attributes)?;
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
         || reparse_holds_data(attributes, tag)
         || standard_info(&found)?.NumberOfLinks != 1
@@ -733,7 +737,7 @@ fn is_listed_away(path: &Path) -> io::Result<bool> {
         .access_mode(FOLDER_ACCESS)
         .open(folder)?;
     match listed(&folder, name) {
-        Ok(entry) => Ok(is_away(entry.attributes)),
+        Ok(entry) => Ok(is_away(entry.attributes, entry.tag)),
         Err(Failure::Missing) => Ok(false),
         Err(why) => Err(io_error(why)),
     }

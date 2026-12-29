@@ -181,16 +181,59 @@ fn junction_and_symlink_are_links() {
     }
 }
 
+/// A cloud file with these attributes, `ARCHIVE` and a reparse point among them.
+fn cloud_file(attributes: u32, tag: u32) -> ParsedRecord {
+    let record = RecordBuilder::new()
+        .standard_information(FILETIME, 0x20 | REPARSE | attributes)
+        .file_name(root(), "a.bin", WIN32)
+        .reparse_point(tag);
+    parse(record.build(), 40)
+}
+
+/// The tag stays on a file once it has been downloaded, so it takes more to say that the
+/// content is away: what the index surely keeps is that it has holes, or is offline.
 #[test]
-fn cloud_placeholder_is_cloud() {
+fn a_cloud_placeholder_that_is_wholly_here_is_not_cloud() {
+    const SPARSE_FILE: u32 = 0x200;
+    const OFFLINE: u32 = 0x1000;
     for variant in 0..=0xF {
         let tag = 0x9000_001A | variant << 12;
-        let record = parse(file().reparse_point(tag).build(), 40);
-        assert_eq!(record.flags, Flags::CLOUD, "tag {tag:#x}");
+        assert_eq!(cloud_file(0, tag).flags, Flags::default(), "tag {tag:#x}");
+        for attributes in [SPARSE_FILE, OFFLINE, 0x0040_0000, SPARSE_FILE | OFFLINE] {
+            let flags = cloud_file(attributes, tag).flags;
+            assert_eq!(flags, Flags::CLOUD, "tag {tag:#x}, {attributes:#x}");
+        }
     }
-    let record = parse(file().reparse_point(0x9001_001A).build(), 40);
-    assert_eq!(record.flags, Flags::default());
+    // Neither holes nor the tag of another say anything by themselves.
+    assert_eq!(cloud_file(SPARSE_FILE, 0x9001_001A).flags, Flags::default());
+    let sparse = RecordBuilder::new()
+        .standard_information(FILETIME, 0x20 | SPARSE_FILE)
+        .file_name(root(), "a.bin", WIN32);
+    assert_eq!(parse(sparse.build(), 40).flags, Flags::default());
+    assert_eq!(cloud_file(OFFLINE, 0x9001_001A).flags, Flags::CLOUD);
+}
 
+/// What cannot be told from the index keeps the flag: whether a folder has all its entries,
+/// and a record that has the reparse point without the attributes of the file.
+#[test]
+fn a_cloud_folder_and_a_record_without_attributes_stay_cloud() {
+    let folder = RecordBuilder::new()
+        .directory()
+        .standard_information(FILETIME, REPARSE)
+        .file_name(root(), "folder", WIN32)
+        .reparse_point(0x9000_001A);
+    assert_eq!(
+        parse(folder.build(), 40).flags,
+        Flags::DIRECTORY | Flags::CLOUD
+    );
+    let extension = RecordBuilder::new()
+        .base(reference(40, 1))
+        .reparse_point(0x9000_001A);
+    assert_eq!(parse(extension.build(), 41).flags, Flags::CLOUD);
+}
+
+#[test]
+fn what_says_that_reading_recalls_is_cloud() {
     // Others only say that reading the file, or opening it, brings it back.
     for recall in [0x0004_0000, 0x0040_0000] {
         for (attributes, flags) in [

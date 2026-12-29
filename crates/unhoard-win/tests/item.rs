@@ -864,3 +864,49 @@ fn a_local_path_never_leads_to_a_server() {
         Err(error) => skipped(&format!("no symbolic link to a server: {error}")),
     }
 }
+
+/// In a folder that tells names apart by their case, as those that WSL and many tools make,
+/// Windows matches each name exactly, whatever is asked of it.
+#[test]
+fn names_that_differ_only_in_case_are_two_items() {
+    let folder = TempDir::new().unwrap();
+    let cs = folder.path().join("cs");
+    fs::create_dir(&cs).unwrap();
+    let told = Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&cs)
+        .arg("enable")
+        .output()
+        .unwrap();
+    if !told.status.success() {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "{told:?}");
+        return skipped("this PC makes no folder that tells case apart");
+    }
+    write(&cs.join("Makefile"), 3);
+    write(&cs.join("makefile"), 7);
+    fs::create_dir(cs.join("Sub")).unwrap();
+    fs::create_dir(cs.join("sub")).unwrap();
+    write(&cs.join(r"sub\file"), 1);
+    let disk = Scanned::new(folder.path());
+
+    for (name, size) in [("Makefile", 3), ("makefile", 7)] {
+        assert_eq!(disk.state(&["cs", name]).logical, size, "{name}");
+    }
+    assert_ne!(
+        disk.state(&["cs", "Sub"]).file_id,
+        disk.state(&["cs", "sub"]).file_id
+    );
+    assert_eq!(disk.contents(&["cs", "Sub"]), Ok(BTreeMap::new()));
+    let node = disk.node(&["cs"]);
+    let listed = disk.contents(&["cs"]).unwrap();
+    let scanned = scanned_below(&disk.tree, node);
+    assert!(listed.keys().eq(scanned.keys()), "{listed:?}");
+    assert_eq!(listed.len(), 5);
+    for (path, state) in &listed {
+        let scanned = &scanned[path];
+        assert!(
+            compared(&disk.platform, scanned, state) == compared(&disk.platform, scanned, scanned),
+            "{path:?}"
+        );
+    }
+}
