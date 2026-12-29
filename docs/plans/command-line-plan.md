@@ -95,7 +95,7 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 
 ### Task 2.4: prova con il Cestino vero
 
-- [ ] **Passo 1:** test `#[ignore]` sul programma compilato, nel lavoro `bin` dei dischi virtuali: `delete --yes`, `zip --yes`, elemento che il Cestino rifiuta, `log` dopo ognuno. Tutti i dischi una volta alla fine della fase.
+- [x] **Passo 1:** test `#[ignore]` sul programma compilato, nel lavoro `bin` dei dischi virtuali: `delete --yes`, `zip --yes`, elemento che il Cestino rifiuta, `log` dopo ognuno. Tutti i dischi una volta alla fine della fase.
 
 ## Fase 3: duplicati
 
