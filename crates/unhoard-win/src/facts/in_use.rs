@@ -1,81 +1,197 @@
-//! Whether anything has a file, or something in a folder, open.
+//! Whether another program has a file, or something in a folder, open.
 
-use std::fs::{self, Metadata, OpenOptions};
+use std::ffi::OsString;
+use std::fs::File;
 use std::io;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+use unhoard_core::record::Flags;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_OPEN_NO_RECALL, FileProcessIdsUsingFileInformation, NtQueryInformationFile,
 };
+use windows_sys::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FileAttributeTagInfo,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::core::NTSTATUS;
 
-use crate::relative::SHARE_ALL;
+use crate::relative::{SHARE_ALL, nt_result, open_at};
 use crate::reparse::is_away;
+use crate::walk::{BUFFER_WORDS, Listing, Read, flags, query};
 
-/// Each entry is opened on its own, so a folder with more gets no answer.
-pub(super) const MOST_ENTRIES: u64 = 20_000;
+/// Each entry is asked about on its own, and one question takes Windows tens of milliseconds
+/// where many programs run, so a folder with more gets no answer.
+pub(super) const MOST_ENTRIES: u64 = 500;
 
-/// Whether `path`, or anything below it, cannot be opened for deletion because something has it
-/// open. `None` if that cannot be told of everything, or there are more than `most` entries.
-/// Stops at the first that is open. No link is followed, and nothing that is away is opened.
-pub(super) fn in_use(path: &Path, most: u64) -> Option<bool> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    let mut folders = Vec::new();
-    let mut doubt = false;
-    let mut seen = 1;
-    match look(path, &metadata, &mut folders) {
-        Ok(true) => return Some(true),
-        Ok(false) => {}
-        Err(_) => return None,
-    }
-    while let Some(folder) = folders.pop() {
-        let Ok(listing) = fs::read_dir(&folder) else {
-            doubt = true;
-            continue;
-        };
-        for child in listing {
-            seen += 1;
-            if seen > most {
-                return None;
-            }
-            // From the listing, which opens nothing.
-            let looked = child.and_then(|child| Ok((child.path(), child.metadata()?)));
-            match looked.and_then(|(path, metadata)| look(&path, &metadata, &mut folders)) {
-                Ok(true) => return Some(true),
-                Ok(false) => {}
-                // Gone since it was listed, so nothing has it open.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => doubt = true,
-            }
-        }
-    }
-    (!doubt).then_some(false)
+/// And no answer is waited for longer than this.
+pub(super) const MOST_TIME: Duration = Duration::from_secs(20);
+
+/// Windows answers each question on its own, and several at a time.
+const THREADS: usize = 8;
+
+/// What a folder is opened with to be listed.
+pub(super) const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+
+/// An item and, if it is a folder, all that is in it. Every folder is held open, so that what is
+/// asked about is what was listed, whatever takes its path meanwhile.
+pub(super) struct Entries {
+    item: File,
+    /// Each with the folder that lists it.
+    below: Vec<(Arc<File>, OsString)>,
 }
 
-/// Whether the entry is open. A folder that is to be listed is added to `folders`.
-fn look(path: &Path, metadata: &Metadata, folders: &mut Vec<PathBuf>) -> io::Result<bool> {
-    if is_away(metadata.file_attributes(), 0) {
+/// What an open entry is, as the flags of a scan say it. Fails where not all of it is on this disk.
+pub(super) fn here(file: &File) -> io::Result<Flags> {
+    let attributes = file.metadata()?.file_attributes();
+    let tag = if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        0
+    } else {
+        // SAFETY: the information class fills this type, which is made of integers only.
+        let info: Option<FILE_ATTRIBUTE_TAG_INFO> = unsafe { query(file, FileAttributeTagInfo) };
+        info.ok_or_else(io::Error::last_os_error)?.ReparseTag
+    };
+    if is_away(attributes, tag) {
         return Err(io::Error::other("not all of it is on this disk"));
     }
-    // Held for this instant alone, and nothing is asked of the content.
-    let opened = OpenOptions::new()
-        .access_mode(DELETE)
-        .share_mode(SHARE_ALL)
-        .custom_flags(
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
-        )
-        .open(path);
-    match opened {
-        Ok(_) => {
-            if metadata.is_dir() && !metadata.is_symlink() {
-                folders.push(path.to_path_buf());
-            }
-            Ok(false)
-        }
-        Err(error) => match error.raw_os_error().map(|code| code as u32) {
-            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Ok(true),
-            _ => Err(error),
-        },
+    Ok(flags(attributes, tag))
+}
+
+/// Lists `item`, a folder of which was opened with [`FOLDER_ACCESS`]. No link is followed, and
+/// nothing that is away is listed. `None` if it cannot all be listed, has more than `most`
+/// entries, itself included, or the time is up.
+pub(super) fn entries(item: File, most: u64, deadline: Instant) -> Option<Entries> {
+    let listable = |found: Flags| found.contains(Flags::DIRECTORY) && !found.contains(Flags::LINK);
+    let mut below = Vec::new();
+    let mut folders = Vec::new();
+    if listable(here(&item).ok()?) {
+        // Its own handle, as the listing moves along with it.
+        let folder = crate::relative::reopen(&item, FOLDER_ACCESS, SHARE_ALL, FILE_OPEN_NO_RECALL);
+        folders.push(Arc::new(folder.ok()?));
     }
+    let mut buffer = vec![0u64; BUFFER_WORDS];
+    while let Some(folder) = folders.pop() {
+        let mut listing = Listing::new(true);
+        loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let listed = match listing.read(&folder, &mut buffer).ok()? {
+                Read::Entries(listed, 0) => listed,
+                Read::Entries(..) => return None,
+                Read::IdsRefused => continue,
+                Read::End => break,
+            };
+            for entry in listed {
+                if below.len() as u64 + 2 > most || is_away(entry.attributes, entry.tag) {
+                    return None;
+                }
+                if listable(flags(entry.attributes, entry.tag)) {
+                    let inner = open_at(
+                        &folder,
+                        &entry.name,
+                        FOLDER_ACCESS,
+                        SHARE_ALL,
+                        FILE_OPEN_NO_RECALL,
+                    )
+                    .ok()?;
+                    if !listable(here(&inner).ok()?) {
+                        return None;
+                    }
+                    folders.push(Arc::new(inner));
+                }
+                below.push((Arc::clone(&folder), entry.name));
+            }
+        }
+    }
+    Some(Entries { item, below })
+}
+
+/// Whether another program has one of the entries open, or runs or maps one. `None` if that
+/// cannot be told of each of them in time. Stops at the first that is open.
+///
+/// Windows is asked who uses each, through a handle that asks for nothing of the content: it
+/// keeps no other program out, whatever that one shares.
+pub(super) fn used(entries: &Entries, deadline: Instant) -> Option<bool> {
+    let next = AtomicUsize::new(0);
+    let open = AtomicBool::new(false);
+    let doubt = AtomicBool::new(false);
+    let ask = || {
+        while !open.load(Ordering::Relaxed) && !doubt.load(Ordering::Relaxed) {
+            let number = next.fetch_add(1, Ordering::Relaxed);
+            if number > entries.below.len() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                doubt.store(true, Ordering::Relaxed);
+                break;
+            }
+            // The item itself comes first.
+            let answer = match number.checked_sub(1) {
+                None => others_use(&entries.item),
+                Some(below) => {
+                    let (folder, name) = &entries.below[below];
+                    let file = open_at(
+                        folder,
+                        name,
+                        FILE_READ_ATTRIBUTES,
+                        SHARE_ALL,
+                        FILE_OPEN_NO_RECALL,
+                    );
+                    file.and_then(|file| others_use(&file))
+                }
+            };
+            match answer {
+                Ok(true) => open.store(true, Ordering::Relaxed),
+                Ok(false) => {}
+                Err(_) => doubt.store(true, Ordering::Relaxed),
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..THREADS.min(entries.below.len() + 1) {
+            scope.spawn(ask);
+        }
+        ask();
+    });
+    if open.into_inner() {
+        return Some(true);
+    }
+    (!doubt.into_inner()).then_some(false)
+}
+
+/// Whether a process other than this one has the file open with access to its content, or has
+/// mapped it, or works in it. Only NTFS and ReFS on this computer are known to answer truly: a
+/// server says that nobody has, whoever does.
+fn others_use(file: &File) -> io::Result<bool> {
+    // The count, and after it the ids of the processes.
+    let mut answer = [0usize; 64];
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is open and synchronous, and both outputs are writable, the second for
+    // the size passed.
+    let result: NTSTATUS = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            answer.as_mut_ptr().cast(),
+            size_of_val(&answer) as u32,
+            FileProcessIdsUsingFileInformation,
+        )
+    };
+    // More than fit, so more than this one alone.
+    if result == STATUS_INFO_LENGTH_MISMATCH {
+        return Ok(true);
+    }
+    nt_result(result)?;
+    // SAFETY: takes nothing and cannot fail.
+    let own = unsafe { GetCurrentProcessId() } as usize;
+    let count = answer[0] as u32 as usize;
+    let ids = answer[1..].get(..count).ok_or(io::ErrorKind::InvalidData)?;
+    Ok(ids.iter().any(|&id| id != own))
 }

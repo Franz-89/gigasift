@@ -2,8 +2,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use tempfile::TempDir;
@@ -11,14 +13,24 @@ use unhoard_actions::{Place as Guarded, PlaceKind as Guard};
 use unhoard_core::scan::{Progress, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_rules::{Answer, PlaceKind, Question, RuleId, suggest};
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, SetFileAttributesW,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    SetFileAttributesW,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+};
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
+use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Profile};
+use windows_sys::core::GUID;
 
-use super::in_use::{MOST_ENTRIES, in_use};
 use super::*;
 use crate::junction::junction;
+use crate::reparse_point::set_reparse;
 use crate::walk::WalkScanner;
 
 const USER: &str = "S-1-5-21-1-2-3-1001";
@@ -71,10 +83,10 @@ impl Sim {
             roaming: me.join(r"AppData\Roaming"),
             program_data: self.at("ProgramData"),
             program_files: vec![self.at("Program Files"), self.at("Program Files (x86)")],
-            desktop: me.join("Desktop"),
-            downloads: me.join("Downloads"),
+            desktop: Some(me.join("Desktop")),
+            downloads: Some(me.join("Downloads")),
             // The videos folder is not there.
-            personal: ["Documents", "Pictures", "Music", "Videos"].map(|name| me.join(name)),
+            personal: ["Documents", "Pictures", "Music", "Videos"].map(|name| Some(me.join(name))),
             user: USER.to_string(),
         }
     }
@@ -132,6 +144,25 @@ fn kinds(tree: &Tree, known: &Known, path: &str) -> Vec<PlaceKind> {
     found.map(|place| place.kind).collect()
 }
 
+fn make_sparse(path: &Path) {
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    let mut written = 0;
+    // SAFETY: the handle is open for writing; no input and no output.
+    let set = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
 fn set_attributes(path: &Path, attributes: u32) {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: `wide` is null-terminated.
@@ -140,15 +171,11 @@ fn set_attributes(path: &Path, attributes: u32) {
 
 fn age(path: &Path, days: u64) {
     let then = SystemTime::now() - Duration::from_secs(days * 86_400);
-    let file = OpenOptions::new().write(true).open(path).unwrap();
-    file.set_modified(then).unwrap();
-}
-
-/// A handle that does not let others delete what it holds.
-fn hold(path: &Path) -> File {
     let mut options = OpenOptions::new();
-    options.read(true).share_mode(FILE_SHARE_READ);
-    options.open(path).unwrap()
+    options.access_mode(FILE_WRITE_ATTRIBUTES);
+    // Folders have dates too.
+    options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    options.open(path).unwrap().set_modified(then).unwrap();
 }
 
 #[test]
@@ -249,14 +276,14 @@ fn a_scan_inside_a_place_has_its_root_marked() {
         (r"Users\me\AppData\Local\Temp", vec![Temp]),
         (r"Users\me\AppData\Local", vec![LocalData]),
         // Below a closed place its own rows would read from the wrong start.
-        (r"Users\me\AppData\Local\Vendor", vec![SharedData]),
-        (r"Users\me\AppData\LocalLow", vec![SharedData]),
-        (r"Users\me\AppData", vec![SharedData]),
-        (r"Users\me\.tool\packages", vec![SharedData]),
-        (r"Windows.old\Users", vec![SharedData]),
-        (r"Windows.old", vec![SharedData]),
+        (r"Users\me\AppData\Local\Vendor", vec![OtherProfile]),
+        (r"Users\me\AppData\LocalLow", vec![OtherProfile]),
+        (r"Users\me\AppData", vec![OtherProfile]),
+        (r"Users\me\.tool\packages", vec![OtherProfile]),
+        (r"Windows.old\Users", vec![OtherProfile]),
+        (r"Windows.old", vec![OtherProfile]),
         (mine.as_str(), vec![RecycleBin]),
-        (mine_deep.as_str(), vec![SharedData]),
+        (mine_deep.as_str(), vec![OtherProfile]),
         (theirs.as_str(), vec![OtherProfile]),
         // The first level of Downloads is not found further down.
         (r"Users\me\Downloads\sub", vec![]),
@@ -266,6 +293,87 @@ fn a_scan_inside_a_place_has_its_root_marked() {
         assert_eq!(kinds(&tree, &known, ""), expected, "{root}");
         assert!(!known.whole_volume, "{root}");
     }
+}
+
+#[test]
+fn nothing_is_proposed_from_a_root_inside_a_closed_place() {
+    let sim = Sim::new();
+    // Ordinary data under a name that, in the shared data of Windows, holds crash reports.
+    let report = r"Users\me\AppData\Local\Vendor\Microsoft\Windows\WER\ReportArchive\AppCrash_x";
+    fs::create_dir_all(sim.at(report)).unwrap();
+    let file = sim.at(report).join("export");
+    fs::write(&file, vec![1; 100_000]).unwrap();
+    age(&file, 40);
+    age(&sim.at(report), 40);
+
+    let (tree, known) = sim.known(r"Users\me\AppData\Local\Vendor", nothing_protected());
+    let outcome = known.with_facts(&[], |facts| suggest(&tree, facts));
+
+    assert!(outcome.suggestions.is_empty(), "{:?}", outcome.suggestions);
+    assert!(outcome.questions.is_empty(), "{:?}", outcome.questions);
+}
+
+#[test]
+fn a_recycle_bin_that_is_a_link_is_none() {
+    let sim = Sim::new();
+    let exports = sim.at("Exports");
+    fs::create_dir_all(exports.join(USER)).unwrap();
+    fs::remove_dir_all(sim.at("$Recycle.Bin")).unwrap();
+    junction(&sim.at("$Recycle.Bin"), &exports);
+
+    let (tree, known) = sim.known("", nothing_protected());
+    assert_eq!(kinds(&tree, &known, &format!(r"Exports\{USER}")), []);
+    let (tree, known) = sim.known(&format!(r"Exports\{USER}"), nothing_protected());
+    assert_eq!(kinds(&tree, &known, ""), []);
+}
+
+#[test]
+fn the_folder_of_a_user_in_the_bin_that_is_a_link_is_none() {
+    let sim = Sim::new();
+    let mine = sim.at("$Recycle.Bin").join(USER);
+    fs::remove_dir_all(&mine).unwrap();
+    junction(&mine, &sim.at(r"Users\me\Documents"));
+
+    let (tree, known) = sim.known("", nothing_protected());
+
+    assert_eq!(kinds(&tree, &known, &format!(r"$Recycle.Bin\{USER}")), []);
+}
+
+#[test]
+fn a_folder_that_windows_cannot_name_is_left_out() {
+    let sim = Sim::new();
+    let me = sim.at(r"Users\me");
+    let unnamed =
+        |id: &GUID| (id.data1, id.data4) == (FOLDERID_Downloads.data1, FOLDERID_Downloads.data4);
+    let found = known_folders(&|id| {
+        let profile = (id.data1, id.data4) == (FOLDERID_Profile.data1, FOLDERID_Profile.data4);
+        let path = if profile {
+            me.clone()
+        } else {
+            sim.at("elsewhere")
+        };
+        Ok((!unnamed(id)).then_some(path))
+    })
+    .unwrap();
+    // What protects the places still takes the usual one.
+    assert!(found.folders.contains(&me.join("Downloads")));
+    let folders = Folders::from(found, USER.to_string());
+    let tree = scan(sim.temp.path());
+    let volume = real_of(sim.temp.path());
+    let known = Known::gather(
+        &tree,
+        sim.temp.path(),
+        &volume,
+        &nothing_protected(),
+        &[],
+        &folders,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(kinds(&tree, &known, r"Users\me\Downloads"), []);
+    let passing = passage(&tree, &volume, &folders);
+    assert!(!passing.contains(&node(&tree, r"Users\me\Downloads")));
 }
 
 #[test]
@@ -329,62 +437,165 @@ fn the_folders_of_passage_are_downloads_desktop_and_temporary_ones() {
     );
 }
 
+/// What is said of `node` being in use.
+fn answered(known: &Known, tree: &Tree, node: NodeId) -> Option<bool> {
+    match known.answer(tree, &Question::InUse(node)) {
+        Some(Answer::InUse(of, open)) => {
+            assert_eq!(of, node);
+            Some(open)
+        }
+        None => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A scan of `folder` and what tells of it, ready to be asked.
+struct Scanned {
+    sim: Sim,
+    tree: Tree,
+    root: PathBuf,
+}
+
+impl Scanned {
+    fn of(folder: &Path) -> Self {
+        Self {
+            sim: Sim::new(),
+            tree: scan(folder),
+            root: folder.to_path_buf(),
+        }
+    }
+
+    fn in_use(&self, path: &str) -> Option<bool> {
+        let known = self
+            .sim
+            .gather(&self.tree, &self.root, &nothing_protected());
+        answered(&known, &self.tree, node(&self.tree, path))
+    }
+}
+
 #[test]
 fn files_that_nobody_holds_are_not_in_use() {
     let folder = tempfile::tempdir().unwrap();
-    fs::create_dir_all(folder.path().join(r"a\b")).unwrap();
-    fs::write(folder.path().join(r"a\b\file"), b"x").unwrap();
-    let fixed = folder.path().join(r"a\read-only");
+    fs::create_dir_all(folder.path().join(r"job\a\b")).unwrap();
+    fs::write(folder.path().join(r"job\a\b\file"), b"x").unwrap();
+    let fixed = folder.path().join(r"job\fixed");
     fs::write(&fixed, b"x").unwrap();
     set_attributes(&fixed, FILE_ATTRIBUTE_READONLY);
 
-    let answer = in_use(folder.path(), MOST_ENTRIES);
+    let scanned = Scanned::of(folder.path());
+    let answers = [scanned.in_use("job"), scanned.in_use(r"job\fixed")];
     set_attributes(&fixed, FILE_ATTRIBUTE_NORMAL);
 
-    assert_eq!(answer, Some(false));
+    assert_eq!(answers, [Some(false), Some(false)]);
 }
 
 #[test]
-fn a_file_held_anywhere_inside_is_in_use() {
+fn a_file_held_by_another_program_anywhere_inside_is_in_use() {
     let folder = tempfile::tempdir().unwrap();
-    fs::create_dir_all(folder.path().join(r"a\b")).unwrap();
-    let file = folder.path().join(r"a\b\file");
+    fs::create_dir_all(folder.path().join(r"job\a\b")).unwrap();
+    let file = folder.path().join(r"job\a\b\file");
     fs::write(&file, b"x").unwrap();
-    let held = hold(&file);
+    let scanned = Scanned::of(folder.path());
 
-    assert_eq!(in_use(folder.path(), MOST_ENTRIES), Some(true));
-    assert_eq!(in_use(&file, MOST_ENTRIES), Some(true));
-    drop(held);
-    assert_eq!(in_use(folder.path(), MOST_ENTRIES), Some(false));
+    // As `File::open` shares: others may read, write and delete meanwhile.
+    let holder = Probe::holding(&file);
+    assert_eq!(scanned.in_use("job"), Some(true));
+    assert_eq!(scanned.in_use(r"job\a\b\file"), Some(true));
+    holder.stop();
+    assert_eq!(scanned.in_use("job"), Some(false));
 }
 
 #[test]
-fn a_program_that_shares_deletion_is_not_seen() {
+fn a_mapped_file_is_in_use_after_its_handle_is_closed() {
     let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("file");
+    fs::create_dir_all(folder.path().join("job")).unwrap();
+    let file = folder.path().join(r"job\mapped");
     fs::write(&file, b"x").unwrap();
+    let scanned = Scanned::of(folder.path());
+
+    let mapper = Probe::mapping(&file);
+    assert_eq!(scanned.in_use("job"), Some(true));
+    mapper.stop();
+}
+
+#[test]
+fn what_this_program_holds_does_not_count() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir_all(folder.path().join("job")).unwrap();
+    let file = folder.path().join(r"job\file");
+    fs::write(&file, b"x").unwrap();
+    let scanned = Scanned::of(folder.path());
     let mut options = OpenOptions::new();
-    options.read(true);
-    options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    options.read(true).share_mode(FILE_SHARE_READ);
     let _held = options.open(&file).unwrap();
 
-    assert_eq!(in_use(folder.path(), MOST_ENTRIES), Some(false));
+    assert_eq!(scanned.in_use("job"), Some(false));
+}
+
+#[test]
+fn asking_never_keeps_another_program_out() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir_all(folder.path().join("job")).unwrap();
+    let file = folder.path().join(r"job\file");
+    fs::write(&file, b"x").unwrap();
+    let scanned = Scanned::of(folder.path());
+    let known = scanned
+        .sim
+        .gather(&scanned.tree, &scanned.root, &nothing_protected());
+    let job = node(&scanned.tree, "job");
+    let stop = AtomicBool::new(false);
+    // Lets others read and write, not delete, as programs often do.
+    let refused = std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            let mut refused = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let violation = |error: std::io::Error| error.raw_os_error() == Some(32);
+                refused += u32::from(options.open(&file).is_err_and(violation));
+            }
+            refused
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            answered(&known, &scanned.tree, job);
+        }
+        stop.store(true, Ordering::Relaxed);
+        other.join().unwrap()
+    });
+
+    assert_eq!(refused, 0);
 }
 
 #[test]
 fn a_file_that_is_away_is_not_opened_and_leaves_no_answer() {
     let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("away");
+    fs::create_dir_all(folder.path().join("job")).unwrap();
+    let file = folder.path().join(r"job\away");
     fs::write(&file, b"x").unwrap();
-    // Held, so that opening it would say that it is in use.
-    let held = hold(&file);
     set_attributes(&file, FILE_ATTRIBUTE_OFFLINE);
+    let scanned = Scanned::of(folder.path());
 
-    let answer = in_use(folder.path(), MOST_ENTRIES);
+    let answer = scanned.in_use("job");
     set_attributes(&file, FILE_ATTRIBUTE_NORMAL);
-    drop(held);
 
     assert_eq!(answer, None);
+}
+
+#[test]
+fn a_placeholder_that_only_its_tag_tells_is_not_opened() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir_all(folder.path().join("job")).unwrap();
+    let file = folder.path().join(r"job\placeholder");
+    fs::write(&file, b"x").unwrap();
+    make_sparse(&file);
+    set_reparse(&file, IO_REPARSE_TAG_CLOUD);
+    let scanned = Scanned::of(folder.path());
+
+    assert_eq!(scanned.in_use("job"), None);
 }
 
 #[test]
@@ -396,21 +607,45 @@ fn links_are_not_followed() {
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("file"), b"x").unwrap();
     junction(&inside.join("link"), &outside);
-    let _held = hold(&outside.join("file"));
+    let scanned = Scanned::of(folder.path());
+    let holder = Probe::holding(&outside.join("file"));
 
-    assert_eq!(in_use(&inside, MOST_ENTRIES), Some(false));
+    assert_eq!(scanned.in_use("inside"), Some(false));
+    holder.stop();
 }
 
 #[test]
-fn what_is_gone_or_beyond_the_limit_gets_no_answer() {
+fn another_item_in_the_place_of_the_scanned_one_gets_no_answer() {
     let folder = tempfile::tempdir().unwrap();
-    for name in ["one", "two", "three"] {
+    for name in ["job", "idle"] {
+        fs::create_dir_all(folder.path().join(name)).unwrap();
+    }
+    for name in ["gone", "replaced"] {
         fs::write(folder.path().join(name), b"x").unwrap();
     }
-    assert_eq!(in_use(&folder.path().join("gone"), MOST_ENTRIES), None);
-    // The folder and its three files.
-    assert_eq!(in_use(folder.path(), 4), Some(false));
-    assert_eq!(in_use(folder.path(), 3), None);
+    let scanned = Scanned::of(folder.path());
+
+    fs::remove_file(folder.path().join("gone")).unwrap();
+    assert_eq!(scanned.in_use("gone"), None);
+
+    fs::rename(folder.path().join("replaced"), folder.path().join("moved")).unwrap();
+    fs::write(folder.path().join("replaced"), b"x").unwrap();
+    assert_eq!(scanned.in_use("replaced"), None);
+
+    fs::rename(folder.path().join("job"), folder.path().join("job-old")).unwrap();
+    junction(&folder.path().join("job"), &folder.path().join("idle"));
+    assert_eq!(scanned.in_use("job"), None);
+}
+
+#[test]
+fn a_folder_with_too_many_entries_gets_no_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    // Folders count as files do: each is asked about.
+    for number in 0..in_use::MOST_ENTRIES {
+        fs::create_dir_all(folder.path().join("job").join(number.to_string())).unwrap();
+    }
+
+    assert_eq!(Scanned::of(folder.path()).in_use("job"), None);
 }
 
 #[test]
@@ -458,6 +693,35 @@ fn a_zip_is_estimated_without_the_folders_to_be_removed() {
 }
 
 #[test]
+fn a_file_that_is_only_away_for_now_gets_no_answer_for_its_zip() {
+    let folder = tempfile::tempdir().unwrap();
+    let project = folder.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let file = project.join("away");
+    fs::write(&file, b"x").unwrap();
+    set_attributes(&file, FILE_ATTRIBUTE_OFFLINE);
+    let sim = Sim::new();
+    let tree = scan(folder.path());
+    let known = sim.gather(&tree, folder.path(), &nothing_protected());
+    let chosen = node(&tree, "project");
+    let question = Question::ZipSaving {
+        folder: chosen,
+        without: Vec::new(),
+    };
+
+    let away = known.answer(&tree, &question);
+    // With something that stays as it is, the folder cannot be archived either way.
+    fs::hard_link(&file, folder.path().join("second-name")).unwrap();
+    fs::write(project.join("other"), b"x").unwrap();
+    fs::hard_link(project.join("other"), folder.path().join("third-name")).unwrap();
+    let kept = known.answer(&tree, &question);
+    set_attributes(&file, FILE_ATTRIBUTE_NORMAL);
+
+    assert_eq!(away, None);
+    assert_eq!(kept, Some(Answer::ZipRefused(chosen)));
+}
+
+#[test]
 fn a_folder_with_a_file_being_written_gets_no_answer_for_its_zip() {
     let folder = tempfile::tempdir().unwrap();
     let project = folder.path().join("project");
@@ -496,15 +760,44 @@ fn the_facts_of_this_pc_can_be_read() {
 }
 
 const PROBE: &str = "UNHOARD_FACTS_PROBE";
+const HOLD: &str = "UNHOARD_FACTS_HOLD";
+const MAP: &str = "UNHOARD_FACTS_MAP";
 
-/// The other side of the tests that need a second process: it says that it runs, and waits for
-/// its input to end.
+/// The other side of the tests that need a second process: it opens or maps what it is told,
+/// says that it runs, and waits for its input to end.
 #[test]
 fn probe_waits_when_asked() {
-    if std::env::var_os(PROBE).is_some() {
-        println!("running");
-        let _ = std::io::stdin().read(&mut [0]);
+    if std::env::var_os(PROBE).is_none() {
+        return;
     }
+    let _held = std::env::var_os(HOLD).map(|path| File::open(path).unwrap());
+    if let Some(path) = std::env::var_os(MAP) {
+        map(Path::new(&path));
+    }
+    println!("running");
+    let _ = std::io::stdin().read(&mut [0]);
+}
+
+/// Maps the file for as long as this process lives, and keeps no handle of it.
+fn map(path: &Path) {
+    let file = File::open(path).unwrap();
+    // SAFETY: the handle is open, with no descriptor and no name.
+    let mapping = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert!(!mapping.is_null());
+    // SAFETY: the mapping was just made; the view keeps it until the process ends.
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+    assert!(!view.Value.is_null());
+    // SAFETY: closed once.
+    unsafe { CloseHandle(mapping) };
 }
 
 struct Probe(Child);
@@ -515,11 +808,28 @@ impl Probe {
         let name = format!("unhoard-probe-{}.exe", std::process::id());
         let program = folder.join(&name);
         fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
-        let mut child = Command::new(&program)
+        let mut command = Command::new(&program);
+        command.current_dir(cwd);
+        (Self::run(command), name)
+    }
+
+    fn holding(path: &Path) -> Self {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(HOLD, path);
+        Self::run(command)
+    }
+
+    fn mapping(path: &Path) -> Self {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(MAP, path);
+        Self::run(command)
+    }
+
+    fn run(mut command: Command) -> Self {
+        let mut child = command
             .args(["facts::tests::probe_waits_when_asked", "--exact"])
             .args(["--nocapture", "--quiet"])
             .env(PROBE, "1")
-            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // It may find its output closed when it ends.
@@ -528,7 +838,7 @@ impl Probe {
             .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         assert!(lines.any(|line| line.unwrap().ends_with("running")));
-        (Self(child), name)
+        Self(child)
     }
 
     fn stop(mut self) {
@@ -546,17 +856,20 @@ impl Drop for Probe {
 }
 
 #[test]
-fn a_started_program_is_among_those_running_and_holds_its_folder() {
+fn a_running_program_is_listed_and_holds_its_file_and_its_folder() {
     let folder = tempfile::tempdir().unwrap();
     let programs = folder.path().join("programs");
     let work = folder.path().join("work");
     fs::create_dir_all(&programs).unwrap();
     fs::create_dir_all(work.join("current")).unwrap();
     let (probe, name) = Probe::start(&programs, &work.join("current"));
+    let scanned = Scanned::of(folder.path());
 
     let running = running::running().unwrap();
     assert!(running.contains(&name), "{name}");
-    assert_eq!(in_use(&work, MOST_ENTRIES), Some(true));
+    // It runs from the one, and works in the other.
+    assert_eq!(scanned.in_use("programs"), Some(true));
+    assert_eq!(scanned.in_use("work"), Some(true));
     probe.stop();
 
     let start = Instant::now();
@@ -564,7 +877,33 @@ fn a_started_program_is_among_those_running_and_holds_its_folder() {
         assert!(start.elapsed() < Duration::from_secs(10), "still listed");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(in_use(&work, MOST_ENTRIES), Some(false));
+    assert_eq!(scanned.in_use("work"), Some(false));
+}
+
+fn open_folder(path: &Path) -> File {
+    let mut options = OpenOptions::new();
+    options.access_mode(in_use::FOLDER_ACCESS);
+    options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    options.open(path).unwrap()
+}
+
+#[test]
+fn what_vanishes_is_beyond_the_limit_or_takes_too_long_gets_no_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    for name in ["one", "two", "three"] {
+        fs::write(folder.path().join(name), b"x").unwrap();
+    }
+    let later = Instant::now() + Duration::from_secs(60);
+    let listed = |most, deadline| in_use::entries(open_folder(folder.path()), most, deadline);
+
+    // The folder and its three files.
+    assert!(listed(3, later).is_none());
+    assert!(listed(4, Instant::now()).is_none());
+    let entries = listed(4, later).unwrap();
+    assert_eq!(in_use::used(&entries, later), Some(false));
+    assert_eq!(in_use::used(&entries, Instant::now()), None);
+    fs::remove_file(folder.path().join("two")).unwrap();
+    assert_eq!(in_use::used(&entries, later), None);
 }
 
 /// Not run with the others: it says how long the largest folder that gets an answer takes.
@@ -572,13 +911,15 @@ fn a_started_program_is_among_those_running_and_holds_its_folder() {
 #[ignore = "a measure"]
 fn measure_the_search_for_open_files() {
     let folder = tempfile::tempdir().unwrap();
-    let count = MOST_ENTRIES - 1;
+    let count = in_use::MOST_ENTRIES - 1;
     for number in 0..count {
         fs::write(folder.path().join(number.to_string()), b"x").unwrap();
     }
     for round in ["first", "second"] {
         let start = Instant::now();
-        assert_eq!(in_use(folder.path(), MOST_ENTRIES), Some(false));
+        let later = start + Duration::from_secs(600);
+        let entries = in_use::entries(open_folder(folder.path()), in_use::MOST_ENTRIES, later);
+        assert_eq!(in_use::used(&entries.unwrap(), later), Some(false));
         println!("{round}: {count} files in {:?}", start.elapsed());
     }
 }
