@@ -15,7 +15,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "for the commands that zip, show the log, find duplicates and suggest"
+        reason = "for the commands that zip, find duplicates and suggest"
     )
 )]
 
