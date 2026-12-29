@@ -2799,10 +2799,11 @@ fn names_that_differ_only_in_case_are_never_taken_for_one_another() {
     assert_eq!(two, told.success());
     assert!(two || system != "NTFS");
     if !two {
+        fs::remove_dir_all(&folder).unwrap();
         return;
     }
     let name = "unhoard-case";
-    let _share = Alias::new(
+    let made = Alias::new(
         "net",
         &["share", &format!("{name}={}", folder.display())],
         ["share", name, "/delete"],
@@ -2827,6 +2828,9 @@ fn names_that_differ_only_in_case_are_never_taken_for_one_another() {
             }
         }
     }
+    drop(made);
+    // The disk is that of the other tests too, which know what is on it.
+    fs::remove_dir_all(&folder).unwrap();
 }
 
 /// Why the tag of an entry is asked only where its attributes show a reparse point.
@@ -2850,5 +2854,8 @@ fn exfat_refuses_to_tell_the_tag_of_a_reparse_point() {
     };
     let error = io::Error::last_os_error();
     println!("asked for the tag: {told}, {error}");
+    drop(file);
+    // The disk is that of the other tests too, which know what is on it.
+    fs::remove_file(&path).unwrap();
     assert_eq!(told, 0);
 }
