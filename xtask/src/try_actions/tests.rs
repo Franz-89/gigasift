@@ -638,6 +638,25 @@ fn a_drive_that_a_link_leads_to_is_asked_about_before_it_is_touched() {
     assert!(asked.borrow().is_empty());
 }
 
+/// It may be a link to a server: only that it is not there says that there is nothing to follow.
+#[test]
+fn what_cannot_be_looked_at_on_the_way_is_a_refusal_before_any_volume_is_asked() {
+    let temp = tempfile::tempdir().unwrap();
+    // Windows answers for such a name with an error that is not that nothing is there.
+    let folder = temp.path().join("a<b").join("below");
+    assert!(!leads_to_server(&temp.path().join("absent"), &|_| true));
+
+    let made = on_its_volume(
+        &folder,
+        1,
+        || panic!("the volume was asked for"),
+        |_| Err::<(), _>(io::Error::other("cannot be looked at")),
+        |_| true,
+    );
+
+    assert!(made.is_err());
+}
+
 /// What another program does to the folder of the trial.
 #[derive(Clone, Copy, Debug)]
 enum Meddling {
