@@ -28,7 +28,7 @@ use crate::ci_disk::{expected, volume_name, windows_volume};
 use crate::setup::make_old;
 
 /// Refuses to go on if the log would be that of the person or of the runner.
-fn log_on_a_virtual_disk(disk: &Disk) {
+pub(super) fn log_on_a_virtual_disk(disk: &Disk) {
     let data = PathBuf::from(expected("UNHOARD_TEST_DATA"));
     // On exFAT the log is on a disk of its own, which the script names too.
     let mount: PathBuf = data.components().take(2).collect();
@@ -229,7 +229,7 @@ fn listing(tree: &Tree) -> BTreeMap<Vec<String>, (u16, u64, i64)> {
 
 /// Of what is at a path and below it, by the rest of the path: content, and when it was made and
 /// last written.
-fn snapshot(path: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime, SystemTime)> {
+pub(super) fn snapshot(path: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime, SystemTime)> {
     let mut found = BTreeMap::new();
     let mut to_do = vec![PathBuf::new()];
     while let Some(below) = to_do.pop() {
@@ -269,7 +269,7 @@ fn bin_now(disk: &Disk) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// Writes a file of `size` bytes made of its own name, written an hour ago.
-fn written(path: PathBuf, size: usize) -> PathBuf {
+pub(super) fn written(path: PathBuf, size: usize) -> PathBuf {
     let name = path.file_name().unwrap().to_str().unwrap();
     let bytes: Vec<u8> = name.bytes().cycle().take(size).collect();
     fs::write(&path, bytes).unwrap();

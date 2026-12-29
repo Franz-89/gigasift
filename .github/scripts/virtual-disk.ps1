@@ -19,6 +19,12 @@ if (-not $env:RUNNER_TEMP -or -not (Test-Path -LiteralPath $env:RUNNER_TEMP)) {
 # Built first, so that the disk is attached only while the tests run.
 cargo test -p unhoard-win --test $Binary --no-run
 if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
+# The program as it is shipped, for the tests that run it.
+if ($Tests -split ',' -like 'program::*') {
+    cargo build -p unhoard
+    if ($LASTEXITCODE -ne 0) { throw 'the program does not build' }
+    $env:UNHOARD_TEST_PROGRAM = (Resolve-Path -LiteralPath 'target\debug\unhoard.exe').Path
+}
 
 # A folder of this run alone, for the image and the commands of diskpart. Fails if it exists.
 $work = Join-Path $env:RUNNER_TEMP "unhoard-$([guid]::NewGuid().ToString('N'))"
@@ -91,8 +97,9 @@ try {
         if ($name.Count -ne 1) { throw 'no single name for the second volume' }
         $env:UNHOARD_TEST_TWIN = $name[0]
     }
-    # Where the tests of `operate` have their log: on the disk under test, or on one of NTFS
-    # beside exFAT, which keeps no owner of a file and so takes no log.
+    # Where the tests of `operate` and of the program have their log: on the disk under
+    # test, or on one of NTFS beside exFAT, which keeps no owner of a file and so takes no
+    # log.
     $profileData = $env:LOCALAPPDATA
     if ($Binary -eq 'bin') {
         $dataLetter = $letter
@@ -122,7 +129,8 @@ try {
     }
     # One run for each name, so that a test that is not there cannot pass unnoticed.
     $failed = foreach ($name in $Tests -split ',') {
-        $env:LOCALAPPDATA = $name -like 'operate::*' ? $env:UNHOARD_TEST_DATA : $profileData
+        $logs = $name -like 'operate::*' -or $name -like 'program::*'
+        $env:LOCALAPPDATA = $logs ? $env:UNHOARD_TEST_DATA : $profileData
         cargo test -p unhoard-win --test $Binary -- --ignored --exact --nocapture $name |
             Tee-Object -Variable output | Out-Host
         if ($LASTEXITCODE -ne 0 -or
