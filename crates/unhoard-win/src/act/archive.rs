@@ -206,13 +206,8 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
         )
         .open(path)?;
-    // A server may answer the time of the last change with that of the last write, and has no
-    // Bin for the original either.
     if is_remote(&file) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "it is, or may be, on a network volume, where no change could be ruled out",
-        ));
+        return Err(unfit(NoArchive::Network));
     }
     let basic = basic_info(&file)?;
     let attributes = basic.FileAttributes;
@@ -235,12 +230,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
     }
     // Minutes can pass before the folder is looked at again, and size and date can be put back.
     let changed = recorded_change(basic.ChangeTime, &volume_of_file(&file)?.name);
-    let changed = changed.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the disk keeps no time of the last change, so no change could be ruled out",
-        )
-    })?;
+    let changed = changed.ok_or_else(|| unfit(NoArchive::NoChangeTime))?;
     Ok(Facts {
         names: u64::from(standard.NumberOfLinks),
         link,
@@ -250,6 +240,46 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
         extra_streams: not_archived(&file, attributes, tag)?.is_some(),
         changed,
     })
+}
+
+/// Why no archive is made of anything on a volume.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoArchive {
+    /// It is, or may be, on another computer: a server may answer the time of the last change
+    /// with that of the last write, and has no Bin for the original either.
+    Network,
+    /// The disk keeps no time of the last change.
+    NoChangeTime,
+}
+
+fn unfit(why: NoArchive) -> io::Error {
+    let why = match why {
+        NoArchive::Network => {
+            "it is, or may be, on a network volume, where no change could be ruled out"
+        }
+        NoArchive::NoChangeTime => {
+            "the disk keeps no time of the last change, so no change could be ruled out"
+        }
+    };
+    io::Error::new(io::ErrorKind::Unsupported, why)
+}
+
+/// Why no archive would be made of this folder, as making one would find out only once asked to.
+/// It reads nothing but what the folder and its volume say of themselves.
+pub fn no_archive(folder: &Path) -> io::Result<Option<NoArchive>> {
+    let _quiet = QuietErrors::new();
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+        )
+        .open(folder)?;
+    if is_remote(&file) {
+        return Ok(Some(NoArchive::Network));
+    }
+    let changed = recorded_change(basic_info(&file)?.ChangeTime, &volume_of_file(&file)?.name);
+    Ok(changed.is_none().then_some(NoArchive::NoChangeTime))
 }
 
 /// The time of the last change, if it is one. FAT and exFAT keep none, whatever is answered for
@@ -786,6 +816,14 @@ mod tests {
         let told = ArchivePlatform.lasting_id(&File::open(&path).unwrap());
         assert!(told.is_some());
         assert_eq!(told, listed.file_id.and_then(narrow_id));
+    }
+
+    #[test]
+    fn nothing_keeps_a_zip_from_the_disk_of_the_tests() {
+        let folder = tempfile::tempdir().unwrap();
+
+        assert_eq!(no_archive(folder.path()).unwrap(), None);
+        assert!(no_archive(&folder.path().join("missing")).is_err());
     }
 
     #[test]

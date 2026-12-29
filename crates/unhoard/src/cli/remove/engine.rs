@@ -11,8 +11,8 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, protected_places};
 use unhoard_win::act::{
-    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, disk_path,
-    estimate_zip, free, left_without_copy, operate,
+    LostCopies, NoArchive, Operated, Receipt, SecondReview, WinPlatform, delete_for_good,
+    disk_path, estimate_zip, free, left_without_copy, no_archive, operate,
 };
 use unhoard_win::locate::{Located, roots};
 use unhoard_win::scanner::{Target, method_for};
@@ -65,6 +65,10 @@ pub trait Engine {
     fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf;
     /// Whether something is at the path now.
     fn is_there(&self, path: &Path) -> bool;
+    /// Why no zip is made of anything on the volume of this folder.
+    fn no_archive(&self, folder: &Path) -> Option<NoArchive>;
+    /// Whether what goes to the Bin from this disk can be found there again, to delete it.
+    fn finds_again(&self, platform: &Self::Platform) -> bool;
     /// The expected size of the zip of this folder of the tree.
     fn estimate(
         &self,
@@ -170,6 +174,15 @@ impl Engine for Windows {
 
     fn is_there(&self, path: &Path) -> bool {
         path.symlink_metadata().is_ok()
+    }
+
+    fn no_archive(&self, folder: &Path) -> Option<NoArchive> {
+        // What cannot be looked at fails where it is read, which tells why.
+        no_archive(folder).ok().flatten()
+    }
+
+    fn finds_again(&self, platform: &WinPlatform) -> bool {
+        platform.finds_again_in_bin()
     }
 
     fn estimate(

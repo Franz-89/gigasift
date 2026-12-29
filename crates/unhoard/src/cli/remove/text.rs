@@ -105,6 +105,18 @@ pub fn zips(report: &Report) -> String {
     text
 }
 
+/// What was to be deleted from the Bin and cannot be.
+pub fn kept_in_bin(report: &Report, items: &[usize]) -> String {
+    let mut text = String::new();
+    if !items.is_empty() {
+        heading(&mut text, words::STAYS_IN_BIN);
+    }
+    for &at in items {
+        add(&mut text, &format!("  {}", report.items[at].path));
+    }
+    text
+}
+
 /// Everything that will happen, before it does.
 pub fn list(report: &Report) -> String {
     let mut text = String::new();
@@ -134,6 +146,12 @@ pub fn list(report: &Report) -> String {
     }
     for short in &report.short_of_space {
         heading(&mut text, &words::warned(short));
+    }
+    if !report.not_found_again.is_empty() {
+        heading(&mut text, words::WILL_STAY_IN_BIN);
+        for &at in &report.not_found_again {
+            add(&mut text, &format!("  {}", report.items[at].path));
+        }
     }
     let sum = match (report.verb, report.items.len()) {
         (Verb::Delete, 0) => words::NOTHING_TO_MOVE.to_owned(),

@@ -299,6 +299,7 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
 
     use tempfile::TempDir;
     use unhoard_core::scan::{ScanOutcome, Scanner};
@@ -316,7 +317,11 @@ mod tests {
         let write = |name: &str, byte: u8, length: usize| {
             let path = folder.path().join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, vec![byte; length]).unwrap();
+            fs::write(&path, vec![byte; length]).unwrap();
+            // One date for all, so that age never says which copy to keep.
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1 << 30))
+                .unwrap();
         };
         write("big.bin", 1, 3 * MIB);
         write(r"deeper\big copy.bin", 1, 3 * MIB);

@@ -233,13 +233,16 @@ fn permanently_frees_only_what_this_run_moved() {
     let mut first = console(&delete(&disk, &[&single, &full], &["--permanently"]));
     first.wait_for("type yes");
     first.type_line("yes");
-    first.wait_for("type delete forever");
-    assert!(!there(&single) && !there(&full));
-    first.type_line("yes");
+    // Without lasting ids nothing is found again in the Bin, so nothing is asked about it.
+    if has_users(&disk) {
+        first.wait_for("type delete forever");
+        first.type_line("yes");
+    }
 
     let (code, screen) = first.end();
 
-    assert_eq!(code, 0, "{screen}");
+    assert!(!there(&single) && !there(&full), "{screen}");
+    assert_eq!(code, if has_users(&disk) { 0 } else { 3 }, "{screen}");
     assert_eq!(originals(&disk), names(&[&older, &single, &full]));
     let declined = [
         ["folder", "recycle", "in_bin", ""],
@@ -251,35 +254,31 @@ fn permanently_frees_only_what_this_run_moved() {
     let mut second = console(&delete(&disk, &[&other], &["--permanently"]));
     second.wait_for("type yes");
     second.type_line("yes");
-    second.wait_for("type delete forever");
-    second.type_line("delete forever");
+    if has_users(&disk) {
+        second.wait_for("type delete forever");
+        second.type_line("delete forever");
+    }
 
     let (code, screen) = second.end();
 
     assert!(!there(&other), "{screen}");
+    assert_eq!(code, if has_users(&disk) { 0 } else { 3 }, "{screen}");
     // Neither what was in the Bin before nor what an earlier run left there.
     let mut kept = vec![older.as_path(), single.as_path(), full.as_path()];
-    let freed = match has_users(&disk) {
-        true => ["other.txt", "delete_from_bin", "deleted", ""],
-        // Without lasting ids nothing is found again in the Bin, and so nothing is freed.
-        false => {
-            kept.push(&other);
-            [
-                "other.txt",
-                "delete_from_bin",
-                "skipped",
-                "not_found_in_bin",
-            ]
-        }
-    };
-    assert_eq!(code, if has_users(&disk) { 0 } else { 3 }, "{screen}");
+    let mut log = declined.to_vec();
+    log.push(["other.txt", "recycle", "in_bin", ""]);
+    if has_users(&disk) {
+        log.push(["other.txt", "delete_from_bin", "deleted", ""]);
+    } else {
+        assert!(!screen.contains("delete forever"), "{screen}");
+        assert!(screen.contains("Stays in the Recycle Bin"), "{screen}");
+        kept.push(&other);
+    }
     assert_eq!(originals(&disk), names(&kept));
     assert_eq!(
         older_files.map(|path| fs::read(path).unwrap()),
         older_before
     );
-    let mut log = declined.to_vec();
-    log.extend([["other.txt", "recycle", "in_bin", ""], freed]);
     assert_eq!(logged(&folder), entries(&log));
 }
 
@@ -373,16 +372,18 @@ fn what_is_too_large_for_the_bin_stays_unless_deleted_for_good() {
     let mut console = console(&delete(&disk, &[&next, &big], &["--permanently"]));
     console.wait_for("type yes");
     console.type_line("yes");
-    // What is in the Bin stays there.
-    console.wait_for("type delete forever");
-    console.type_line("no");
+    // What is in the Bin stays there, and is not asked about where it could not be found.
+    if has_users(&disk) {
+        console.wait_for("type delete forever");
+        console.type_line("no");
+    }
     console.wait_for("type delete forever");
     assert_eq!(fs::metadata(&big).unwrap().len(), 30 * MB);
     console.type_line("delete forever");
 
     let (code, screen) = console.end();
 
-    assert_eq!(code, 0, "{screen}");
+    assert_eq!(code, if has_users(&disk) { 0 } else { 3 }, "{screen}");
     assert!(!there(&next) && !there(&big), "{screen}");
     assert_eq!(originals(&disk), names(&[&small, &next]));
     let mut log = first.to_vec();

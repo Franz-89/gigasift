@@ -57,14 +57,15 @@ fn yes_zips_checks_and_moves_the_folder_to_the_bin() {
 
     let ran = run(&zip(&disk, &[&full], &["--yes", "--json"]));
 
-    // Without the time of the last change the folder cannot be checked against its zip.
+    // Without the time of the last change the folder cannot be checked against its zip, which
+    // is told with the list: nothing is begun.
     if disk.file_system == "exFAT" {
         assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
         assert!(snapshot(&full) == before);
         assert_eq!(listing(&folder), ["folder"]);
         assert!(originals(&disk).is_empty());
-        let log = entries(&[["folder", "zip", "skipped", "check_failed"]]);
-        assert_eq!(logged(&folder), log);
+        assert!(ran.out.contains("zip_no_change_time"), "{}", ran.out);
+        assert_eq!(logged(&folder), entries(&[]));
         return;
     }
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
@@ -124,6 +125,15 @@ fn a_folder_too_large_for_the_bin_is_neither_zipped_nor_moved() {
         assert!(originals(&disk).is_empty());
     };
     let skipped = ["big", "zip", "skipped", "no_bin"];
+    // A disk that takes no zip says so before the Bin is asked about anything.
+    if disk.file_system == "exFAT" {
+        let ran = run(&zip(&disk, &[&full], &["--yes"]));
+        assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
+        assert!(ran.out.contains("no zip is made here"), "{}", ran.out);
+        unchanged();
+        assert_eq!(logged(&folder), entries(&[]));
+        return;
+    }
 
     let ran = run(&zip(&disk, &[&full], &["--yes"]));
 

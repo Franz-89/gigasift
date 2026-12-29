@@ -136,7 +136,8 @@ Dry run: nothing was done.
 Makes a zip beside each folder, checks it, and only then moves the folder to the Recycle Bin. A
 file that already has the name of the zip is never replaced. A zip does not keep owners,
 permissions, or whether a file is read-only or hidden. A folder with something a zip cannot keep
-is refused.
+is refused. So is every folder on a network drive, and on a disk that keeps no time of the last
+change of a file, such as exFAT or FAT32: there a folder cannot be checked against its zip.
 
 ```text
 > unhoard zip D:\demo\backup --dry-run
@@ -173,6 +174,9 @@ Lists what Unhoard did, the newest first.
 - **`--permanently`** moves to the Recycle Bin first. Then it asks whether to delete for good what
   is there from this command, and, but for `zip`, what the Recycle Bin did not take. Each answer
   must be `delete forever`. It needs a terminal.
+  On some disks, such as exFAT, what goes to the Recycle Bin cannot be found there again. It does
+  not ask about that: the list and the results say that it stays there, and emptying the Recycle
+  Bin frees it. The command then exits with 3, and so does its dry run.
 - **`--dry-run`** shows the list and does nothing.
 - **`--yes`** asks nothing. It does nothing at all if a path is missing or refused, if something
   has a warning (a synced folder, content that may be only in the cloud), or if a drive lacks room

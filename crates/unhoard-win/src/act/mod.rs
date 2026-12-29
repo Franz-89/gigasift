@@ -28,7 +28,7 @@ pub(crate) mod item;
 mod operate;
 pub mod places;
 
-pub use archive::ArchivePlatform;
+pub use archive::{ArchivePlatform, NoArchive, no_archive};
 pub use bin::Receipt;
 pub use dupes::{
     ChosenFolder, DupeFile, DupeSource, LeftOut, excluded_from_chosen_folder,

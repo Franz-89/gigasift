@@ -527,3 +527,17 @@ fn a_copy_with_other_names_says_so_on_its_line() {
         ran.out
     );
 }
+
+#[test]
+fn copies_that_cannot_be_found_in_the_bin_again_are_not_asked_about() {
+    let mut pc = Pc::new(|disk| {
+        disk.file(r"C:\dl\a\one.bin", 1 << 20);
+        disk.file(r"C:\dl\b\one.bin", 1 << 20);
+    });
+    pc.no_finding.insert(r"C:\".to_owned());
+
+    let ran = duplicates(&pc, &["--permanently"], &["1", "yes"]);
+
+    assert_eq!(ran.exit, 3, "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("Stays in the Recycle Bin"), "{}", ran.out);
+}

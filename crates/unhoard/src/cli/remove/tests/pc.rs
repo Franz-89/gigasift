@@ -20,7 +20,7 @@ use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, Share};
-use unhoard_win::act::{Altered, LostCopies, NotBegun, Unkept, Withheld};
+use unhoard_win::act::{Altered, LostCopies, NoArchive, NotBegun, Unkept, Withheld};
 use unhoard_win::locate::{Located, Refusal, node};
 use unhoard_win::scanner::{Target, method_for};
 use unhoard_win::store::{Opened, Stages};
@@ -142,6 +142,9 @@ pub struct Pc {
     /// The members of the groups that the last operation was given.
     noted: RefCell<Vec<Vec<String>>>,
 
+    /// Drives of which nothing is found again in the Bin, and those that take no zip.
+    pub no_finding: HashSet<String>,
+    pub no_zips: HashMap<String, NoArchive>,
     /// Drives with another free space than the rest.
     pub free_on: HashMap<String, u64>,
     /// What the Bin turns out not to take only when it is moved.
@@ -282,7 +285,11 @@ fn path(names: &[&[u8]]) -> String {
 
 /// The disk that a scan was made of.
 #[derive(Clone, Copy)]
-pub struct Mounted<'a>(&'a Pc);
+pub struct Mounted<'a>(
+    &'a Pc,
+    /// Whether what goes to the Bin is found there again.
+    bool,
+);
 
 impl Mounted<'_> {
     fn entries(&self, held: &Held) -> Entries {
@@ -364,7 +371,8 @@ impl Platform for Mounted<'_> {
         let receipt = disk.put(&held.path, taken);
         drop(disk);
         self.0.note(format!("recycle {}", held.path));
-        Ok((!self.0.no_receipt.contains(&held.path)).then_some(receipt))
+        let found = self.1 && !self.0.no_receipt.contains(&held.path);
+        Ok(found.then_some(receipt))
     }
 
     fn open_recycled(&self, receipt: &u64) -> Result<Held, Failure> {
@@ -608,8 +616,8 @@ impl<'a> Engine for &'a Pc {
         })
     }
 
-    fn platform(&self, _: &Path, _: &ScanOutcome) -> io::Result<Mounted<'a>> {
-        Ok(Mounted(self))
+    fn platform(&self, root: &Path, _: &ScanOutcome) -> io::Result<Mounted<'a>> {
+        Ok(Mounted(self, !self.no_finding.contains(&drive(root))))
     }
 
     fn left_without_copy_by(
@@ -640,6 +648,14 @@ impl<'a> Engine for &'a Pc {
         let path = path.to_str().unwrap();
         let disk = self.disk.borrow();
         disk.entries.keys().any(|at| at.eq_ignore_ascii_case(path))
+    }
+
+    fn no_archive(&self, folder: &Path) -> Option<NoArchive> {
+        self.no_zips.get(&drive(folder)).copied()
+    }
+
+    fn finds_again(&self, platform: &Mounted<'a>) -> bool {
+        platform.1
     }
 
     /// Half of what the folder holds.
@@ -898,4 +914,10 @@ impl Write for Screen<'_> {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// As `C:\`.
+fn drive(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    path.get(..3).unwrap_or(path).to_owned()
 }
