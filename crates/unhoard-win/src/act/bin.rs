@@ -16,7 +16,7 @@ mod place;
 mod settings;
 mod user;
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -265,6 +265,7 @@ impl WinPlatform {
             place,
             seen: Default::default(),
             record: card,
+            bare: OnceCell::new(),
             around: folders.into_around(),
         })
     }

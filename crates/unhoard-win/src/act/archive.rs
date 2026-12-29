@@ -1,6 +1,6 @@
 //! What archiving a folder asks of Windows.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::mem;
@@ -280,6 +280,22 @@ pub(super) fn reparse_tag(file: &File, attributes: u32) -> io::Result<u32> {
 pub(super) fn reparse_holds_data(attributes: u32, tag: u32) -> bool {
     attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         && !(is_cloud(tag) || tag == IO_REPARSE_TAG_DEDUP || tag == IO_REPARSE_TAG_WOF)
+}
+
+/// Fails if an open file or folder has a stream that an archive of it would not have, or does not
+/// tell. The survey of a folder goes by the same rule.
+pub(super) fn check_bare(file: &File, name: &OsStr) -> Result<(), Failure> {
+    let name = name.display();
+    let attributes = basic_info(file).map(|basic| basic.FileAttributes);
+    let streams = attributes.and_then(|attributes| {
+        let tag = reparse_tag(file, attributes)?;
+        named_streams(file, tag)
+    });
+    Err(Failure::Other(match streams {
+        Ok(false) => return Ok(()),
+        Ok(true) => format!("{name} has a stream, which its archive does not have"),
+        Err(error) => format!("{name} does not tell whether its archive has all of it: {error}"),
+    }))
 }
 
 /// Whether an open file or folder, whose reparse point has `tag`, has a stream other than its

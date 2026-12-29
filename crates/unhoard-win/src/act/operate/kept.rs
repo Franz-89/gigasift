@@ -8,6 +8,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::RandomState;
 use std::io;
+use std::mem;
 use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -456,6 +457,10 @@ pub struct Released<R> {
     pub stopped: Option<Stop>,
     /// What kept an item in the Bin by not being as the operation left it.
     pub rescan: Vec<Vec<Vec<u8>>>,
+    /// The items that are [`Status::Partial`](unhoard_actions::Status::Partial) because something
+    /// in them got a stream while they were deleted, which their archive does not have: where each
+    /// was, and what has it. That is still in the Bin, and what had gone by then is in the archive.
+    pub lacking: Vec<(Vec<Vec<u8>>, String)>,
     /// The operation with what is still in the Bin, to try again with a new consent. Of its
     /// [`outcome`](Operated::outcome) `bin` and `in_bin` tell what is there now; all the rest is
     /// as the operation left it, `results` with what was in the Bin then.
@@ -575,10 +580,15 @@ where
     let opened = folder.and_then(|folder| open_journal(&folder, |_| Ok(())));
     let mut holding = Vec::new();
     let mut rescan = Vec::new();
+    let mut lacking = Vec::new();
+    // The item at hand.
+    let mut path = Vec::new();
     let checked = Unchanged::new(platform, &kept.hasher);
     let mut check = |item: &InBin<P::Receipt>| {
         // What was held for the last item is let go.
         holding.clear();
+        lacking.extend(checked.lacking().map(|why| (mem::take(&mut path), why)));
+        path = item.path().to_vec();
         checked.expect(kept.in_archive(item.path()));
         match kept.check(item, platform, progress) {
             Ok(hold) => {
@@ -593,7 +603,7 @@ where
     };
     let free =
         |ledger: &mut dyn Ledger| free_now(bin, consent, &checked, &mut check, ledger, progress);
-    let mut freed = match opened {
+    let freed = match opened {
         Ok((_held, mut journal)) => {
             let mut freed = free(&mut journal);
             tell_of_the_log(&mut freed.stopped, journal.finish());
@@ -601,6 +611,7 @@ where
         }
         Err(error) => free(&mut Unwritten(Some(error))),
     };
+    lacking.extend(checked.lacking().map(|why| (path, why)));
     outcome.bin = freed.bin;
     let items = outcome.bin.items().iter().map(InBin::space);
     let shared = outcome.bin.shared().iter().map(|shared| shared.allocated);
@@ -610,6 +621,7 @@ where
         freed: freed.freed,
         stopped: freed.stopped,
         rescan,
+        lacking,
         left: Operated {
             outcome,
             kept,

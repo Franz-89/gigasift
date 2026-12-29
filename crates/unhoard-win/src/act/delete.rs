@@ -28,13 +28,14 @@
 //! itself is no longer listed. What is left is counted on the disk, not deduced, and is a minimum:
 //! nobody can count what is in a folder that cannot be listed.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::mem;
 use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
+use std::sync::OnceLock;
 use std::vec;
 
 use unhoard_actions::{Deletion, Entry, Failure, Kind};
@@ -52,11 +53,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::WinPlatform;
+use super::archive::check_bare;
 use super::hooks::{self, Change, Step};
 use super::item::{
-    CLOUD_ONLY, Grip, Held, Told, ask, basic_info, changed, check_place, descend, entry_failure,
-    failure, is_away, is_deleted, kind_of, link_data, list, listed, next_entries, now, refused,
-    regrip,
+    CLOUD_ONLY, Grip, Held, Next, Told, ask, basic_info, changed, check_place, descend,
+    entry_failure, failure, io_error, is_away, is_deleted, kind_of, link_data, list, listed,
+    next_entries, now, refused, regrip,
 };
 use crate::relative::open_at;
 use crate::volume::QuietErrors;
@@ -91,8 +93,10 @@ impl WinPlatform {
             place,
             seen,
             record,
+            bare,
             around,
         } = held;
+        let bare = bare.into_inner();
         let seen = seen.into_inner();
         let (seen, asked) = seen.ok_or_else(|| refused("nobody has looked at what it is"))?;
         let is_folder = seen.state.kind == Kind::Directory;
@@ -138,9 +142,13 @@ impl WinPlatform {
             }
             // It may have left this disk since it was opened, and listing it would bring it back.
             check_local(&own, around.last(), &place)?;
+            if bare.is_some() {
+                self.check_all_bare(&own, &name_at(&place))?;
+            }
             let mut emptying = Emptying {
                 disk: self,
                 approve,
+                bare: bare.as_deref(),
                 calls: 0,
                 deleted: false,
                 failure: None,
@@ -154,6 +162,9 @@ impl WinPlatform {
                 },
             }
         } else {
+            if bare.is_some() {
+                check_bare(&own, &name_at(&place))?;
+            }
             mark(&own)?;
             drop(own);
             0
@@ -171,6 +182,21 @@ impl WinPlatform {
         Ok(Deletion::Whole)
     }
 
+    /// [`check_bare`], of a folder with this name and of everything in it.
+    fn check_all_bare(&self, folder: &File, name: &OsStr) -> Result<(), Failure> {
+        check_bare(folder, name)?;
+        let mut check = |folder: &File, _, entry: &walk::Entry| {
+            let Grip { access, share } = Grip::ASKING;
+            let file = open_at(folder, &entry.name, access, share, FILE_OPEN_NO_RECALL);
+            check_bare(&file.map_err(entry_failure)?, &entry.name)?;
+            Ok(match listed_kind(entry) {
+                Kind::Directory => Next::Enter(entry.file_id),
+                Kind::File | Kind::Link => Next::Pass,
+            })
+        };
+        self.go_through(regrip(folder, Grip::LISTING)?, &mut check, &mut Err)
+    }
+
     /// Whether the item with this id, deleted a moment ago from this place, is no longer listed
     /// there. If that cannot be told, it is not.
     fn is_gone(&self, folder: Option<&File>, place: &[u16], id: Option<[u8; 16]>) -> bool {
@@ -186,10 +212,15 @@ impl WinPlatform {
     }
 }
 
+/// The name of what is at `place` in its folder.
+fn name_at(place: &[u16]) -> OsString {
+    let name = place.rsplit(|&unit| unit == u16::from(b'\\')).next();
+    OsString::from_wide(name.unwrap_or_default())
+}
+
 /// What the folder that holds `place` lists there now.
 fn listed_at(folder: Option<&File>, place: &[u16]) -> Result<Option<walk::Entry>, Failure> {
-    let name = place.rsplit(|&unit| unit == u16::from(b'\\')).next();
-    let name = OsString::from_wide(name.unwrap_or_default());
+    let name = name_at(place);
     let folder = folder.ok_or_else(|| refused("nothing holds its folder"))?;
     // One that has not been listed by any other name.
     let folder = regrip(folder, Grip::LISTING)?;
@@ -204,6 +235,9 @@ fn listed_at(folder: Option<&File>, place: &[u16]) -> Result<Option<walk::Entry>
 struct Emptying<'a> {
     disk: &'a WinPlatform,
     approve: &'a mut dyn FnMut(&Entry<'_>) -> bool,
+    /// See [`Held::bare`]. All was looked at before the first deletion, and each entry is once
+    /// more by the handle that deletes it.
+    bare: Option<&'a OnceLock<String>>,
     /// Those of `approve`, which number the folders.
     calls: u64,
     /// Whether anything was.
@@ -343,7 +377,10 @@ impl Emptying<'_> {
         // No way of sharing a link keeps anyone from changing where it leads.
         let deletion = hindered.map_or_else(
             || match link_data(&file, told.kind).map_err(entry_failure)? {
-                now if now == leads => mark(&file),
+                now if now == leads => {
+                    self.check_bare(&file, place)?;
+                    mark(&file)
+                }
                 _ => Err(refused("a link has changed since it was approved")),
             },
             Err,
@@ -381,6 +418,7 @@ impl Emptying<'_> {
                 || {
                     // What is only in the cloud would go with it, and nobody was asked.
                     check_local(&level.folder, above, place)?;
+                    self.check_bare(&level.folder, place)?;
                     // Windows refuses if anything is in it, and lets nothing in from then on.
                     mark(&level.folder)
                 },
@@ -395,6 +433,16 @@ impl Emptying<'_> {
             }
         }
         Some(level.folder)
+    }
+
+    /// [`check_bare`], where that was asked for, telling the first that fails it.
+    fn check_bare(&self, file: &File, place: &[u16]) -> Result<(), Failure> {
+        let Some(told) = self.bare else {
+            return Ok(());
+        };
+        check_bare(file, &name_at(place)).inspect_err(|why| {
+            _ = told.set(io_error(why.clone()).to_string());
+        })
     }
 
     fn keep(&mut self, why: Failure) -> Fate {
