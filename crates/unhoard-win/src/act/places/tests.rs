@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::{Mount, Pc, PlacesError, Protected, Source, Written, protect, protected_places};
 use crate::act::excluded_from_duplicates;
+use crate::junction::junction;
 use crate::walk::WalkScanner;
 
 /// A PC simulated in a temporary folder, which stands for the system volume.
@@ -175,16 +176,6 @@ fn set_system(path: &Path) {
         unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_SYSTEM) },
         0
     );
-}
-
-fn junction(link: &Path, target: &Path) {
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "mklink failed");
 }
 
 fn node(tree: &Tree, path: &str) -> NodeId {
@@ -1619,8 +1610,8 @@ fn a_variable_that_is_not_set_leaves_a_place_untold() {
 fn a_text_that_is_not_to_be_expanded_is_the_name_of_a_folder() {
     let sim = Sim::new();
     // The variable is set, and is part of the name all the same.
-    assert!(std::env::var_os("USERNAME").is_some());
-    let name = r"Users\%USERNAME%\Alice";
+    assert!(std::env::var_os("SystemRoot").is_some());
+    let name = r"Users\%SystemRoot%\Alice";
     fs::create_dir_all(sim.at(name)).unwrap();
     let (tree, result) = sim.with(|pc| pc.profiles.push(plain(sim.at(name))));
     assert_eq!(

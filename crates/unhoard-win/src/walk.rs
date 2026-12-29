@@ -1188,6 +1188,7 @@ pub(crate) fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::junction::junction;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_SPARSE_FILE,
     };
@@ -1732,12 +1733,7 @@ mod tests {
         walk.list(&open_below(&path).unwrap(), &path, a.id, &mut buffer)
             .unwrap();
         std::fs::rename(root.join("a"), folder.path().join("moved")).unwrap();
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .args([root.join("a"), folder.path().join("elsewhere")])
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        junction(&root.join("a"), &folder.path().join("elsewhere"));
 
         assert_eq!(files_and_unreadable(walk), (0, 1));
     }

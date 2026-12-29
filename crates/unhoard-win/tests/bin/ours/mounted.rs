@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// Gives a folder around the mounted volume another name, and tells how many ms that took.
+/// Right after the volume was used, something of Windows can still have the folder of the mount
+/// open, and until it lets go the new name is denied.
+fn rename_once_let_go(from: &Path, to: &Path) -> u128 {
+    let start = Instant::now();
+    loop {
+        let Err(error) = fs::rename(from, to) else {
+            return start.elapsed().as_millis();
+        };
+        let held = error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        assert!(
+            held && start.elapsed() < Duration::from_secs(120),
+            "{}: {error}",
+            from.display()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 #[ignore = "only on the virtual disks of CI"]
 fn mounted_only_in_a_folder() {
@@ -76,7 +95,10 @@ fn mounted_only_in_a_folder() {
     let hidden = hide();
     let strange = OsString::from_wide(&[0xd800, u16::from(b'o')]);
     let strange = temporary.path().join(strange);
-    fs::rename(&outer, &strange).unwrap();
+    let waited = rename_once_let_go(&outer, &strange);
+    disk.fact(format!(
+        "ours: the folder around got its new name after {waited} ms"
+    ));
     let below = strange.join("mounted").join(name);
     let item_there = below.join("a.txt");
     let all = || {
@@ -87,20 +109,24 @@ fn mounted_only_in_a_folder() {
     let (start, mut tries) = (Instant::now(), 0);
     // For a while Windows can tell the old path, which leads nowhere now: then the item is refused,
     // and only then it is tried again.
-    let (told, moved, same, by_path) = loop {
+    let (told, moved, same, by_path, refused) = loop {
         tries += 1;
         let (told, before) = (fs::canonicalize(&item_there).ok(), all());
-        // As often as it asks for the path before it gives up.
-        for _ in 0..3 {
-            at(Step::PlaceRefused, || {});
-        }
+        _ = refused_places();
         let moved = ours.put(&item_there).map(drop);
-        let by_path = !forget(Step::PlaceRefused);
+        let refused = refused_places();
+        // It gives up after three paths, and each is the old one, which leads nowhere now. A try
+        // for which Windows told none is printed, and counts as another refusal.
+        let by_path = refused.len() == 3
+            && refused.iter().all(|path| {
+                path.as_deref()
+                    .is_some_and(|path| old.as_deref().is_some_and(|old| old.as_os_str() == path))
+            });
         let same = all() == before;
         let unknown = moved == Err(RecycleError::NoBin(NoBin::Unknown));
         let expected = unknown && by_path && same && told == old;
         if !expected || start.elapsed() > Duration::from_secs(30) {
-            break (told, moved, same, by_path);
+            break (told, moved, same, by_path, refused);
         }
         thread::sleep(Duration::from_millis(100));
     };
@@ -110,9 +136,10 @@ fn mounted_only_in_a_folder() {
     let cards: Vec<_> = cards.map(|entry| fs::read(&entry.card).unwrap()).collect();
     disk.fact(format!(
         "ours: a new name for a folder around it, {moved:?} at try {tries} after {took} ms, told \
-         {told:?}"
+         {told:?}, not gone by {refused:?}"
     ));
-    fs::rename(&strange, &outer).unwrap();
+    let waited = rename_once_let_go(&strange, &outer);
+    disk.fact(format!("ours: and its old name back after {waited} ms"));
     drop(hidden);
     if moved.is_ok() {
         // The path by which the test knows it, whatever Windows told a moment before.
@@ -130,7 +157,10 @@ fn mounted_only_in_a_folder() {
     } else {
         // With the old path, which may last, the item could not come back: it stays.
         assert_eq!(moved, Err(RecycleError::NoBin(NoBin::Unknown)));
-        assert!(by_path, "refused for another reason than its path");
+        assert!(
+            by_path,
+            "refused for another reason than its path: {refused:?}"
+        );
         assert_eq!(told, old);
         assert!(same && cards.is_empty(), "something changed");
     }

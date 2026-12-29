@@ -137,7 +137,10 @@ try {
     # Each is detached even if another cannot be, or cannot even be asked about.
     $attached = foreach ($file in $dataImage, $image) {
         try {
-            if ((Test-Path -LiteralPath $file) -and (Get-DiskImage -ImagePath $file).Attached) {
+            if (-not (Test-Path -LiteralPath $file)) { continue }
+            # One that cannot be asked about is detached all the same.
+            $there = try { (Get-DiskImage -ImagePath $file).Attached } catch { $true }
+            if ($there) {
                 $code = Invoke-DiskPart @("select vdisk file=`"$file`"", 'detach vdisk')
                 if ($code -ne 0 -or (Get-DiskImage -ImagePath $file).Attached) {
                     "$file ($code)"

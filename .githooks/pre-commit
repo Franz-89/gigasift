@@ -2,20 +2,90 @@
 # Refuses a commit whose staged Rust is not formatted. It checks what is staged, not the
 # working tree, and never edits or stages files.
 # Enable once per clone with: git config core.hooksPath .githooks
+#
+# One shell and one rustfmt: with a shell for xargs and another below it, shells were left
+# spinning on a busy Windows PC.
 
 PATH="$HOME/.cargo/bin:$PATH"
-git diff --cached --name-only --diff-filter=ACMR -z -- '*.rs' |
-    xargs -0 sh -c '
-        status=0
-        for file do
-            # On standard input rustfmt exits 0 on a difference and only prints it.
-            diff=$(git show ":0:$file" | rustfmt --edition 2024 --check) && [ -z "$diff" ] || {
-                echo "pre-commit: not formatted as staged: $file" >&2
-                status=1
-            }
-        done
-        exit $status
-    ' sh || {
+
+refuse() {
     echo "pre-commit: commit refused. Run cargo fmt --all, stage the changes and commit again." >&2
     exit 1
 }
+
+# One staged file per line, spaces and all.
+IFS='
+'
+set -f
+
+staged=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR -- '*.rs') ||
+    refuse
+[ -n "$staged" ] || exit 0
+
+# The whole index, as it is staged: rustfmt follows `mod` to files that may not be staged.
+tree=$(mktemp -d) || refuse
+trap 'rm -rf "$tree"' EXIT
+# Broken off, a shell need not run what it does on EXIT: each of these makes it end by itself.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+git -c core.autocrlf=false checkout-index --all --prefix="$tree/" || refuse
+
+differ=
+failed=
+# Adds to `differ` the files among these that are not formatted. Inside the checkout, the names
+# stay short.
+check() {
+    found=$(cd "$tree" && rustfmt --edition 2024 --check --files-with-diff -- "$@" \
+        2>>.rustfmt-errors)
+    status=$?
+    if [ "$status" != 0 ] && [ -z "$found" ]; then failed=yes; fi
+    differ="$differ$found
+"
+}
+
+# In portions: Windows starts no program with more than 32767 characters of arguments.
+set --
+length=0
+for file in $staged; do
+    set -- "$@" "$file"
+    length=$((length + ${#file} + 3))
+    if [ "$length" -ge 16000 ]; then
+        check "$@"
+        set --
+        length=0
+    fi
+done
+[ "$#" = 0 ] || check "$@"
+
+# A file that cannot be read as Rust is told here, and not among those that differ.
+if [ -s "$tree/.rustfmt-errors" ] || [ -n "$failed" ]; then
+    cat "$tree/.rustfmt-errors" >&2
+    refuse
+fi
+
+listed=
+for line in $differ; do
+    # Windows answers with backslashes.
+    while :; do
+        case $line in
+            *\\*) line=${line%%\\*}/${line#*\\} ;;
+            *) break ;;
+        esac
+    done
+    listed="$listed$line
+"
+done
+
+# Only the staged files count: a module that one of them leads to is listed too.
+unformatted=
+for file in $staged; do
+    case $listed in
+        */"${tree##*/}/$file
+"*)
+            echo "pre-commit: not formatted as staged: $file" >&2
+            unformatted=yes
+            ;;
+    esac
+done
+[ -z "$unformatted" ] || refuse

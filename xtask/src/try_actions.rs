@@ -812,7 +812,7 @@ fn on_its_volume<P>(
 }
 
 /// Whether a link on the way to `folder` leads to a server, or to what cannot be told to be
-/// on this computer. Each link is read, not followed, and a drive that one leads to is touched
+/// on this computer, as what cannot be looked at. Each link is read, not followed, and a drive that one leads to is touched
 /// only if `local` says it is of this computer. The drive of `folder` itself was named by the
 /// user.
 fn leads_to_server(folder: &Path, local: &dyn Fn(char) -> bool) -> bool {
@@ -827,8 +827,10 @@ fn leads_to_server(folder: &Path, local: &dyn Fn(char) -> bool) -> bool {
     let mut path = folder.to_owned();
     // As many links in a row as Windows itself follows, and more.
     for _ in 0..64 {
-        let Some(link) = first_link(&path) else {
-            return false;
+        let link = match first_link(&path) {
+            Ok(Some(link)) => link,
+            Ok(None) => return false,
+            Err(_) => return true,
         };
         let (Ok(target), Some(parent), Ok(rest)) = (
             fs::read_link(&link),
@@ -851,12 +853,17 @@ fn leads_to_server(folder: &Path, local: &dyn Fn(char) -> bool) -> bool {
 
 /// The first link from the top of `path`. A mounted volume is none: it leads to a volume of
 /// this computer.
-fn first_link(path: &Path) -> Option<PathBuf> {
+fn first_link(path: &Path) -> io::Result<Option<PathBuf>> {
     let mut above: Vec<&Path> = path.ancestors().collect();
     above.reverse();
     for folder in above {
-        // Nothing below what cannot be looked at is looked at.
-        let found = fs::symlink_metadata(folder).ok()?;
+        let found = match fs::symlink_metadata(folder) {
+            Ok(found) => found,
+            // Nothing is below what is not there.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // Nothing below what cannot be looked at is looked at.
+            Err(error) => return Err(error),
+        };
         let mounted = || {
             fs::read_link(folder).is_ok_and(|target| {
                 let target = target.to_string_lossy().into_owned();
@@ -864,10 +871,10 @@ fn first_link(path: &Path) -> Option<PathBuf> {
             })
         };
         if found.file_type().is_symlink() && !mounted() {
-            return Some(folder.to_owned());
+            return Ok(Some(folder.to_owned()));
         }
     }
-    None
+    Ok(None)
 }
 
 fn accepted<T: Talk, A: Actions>(

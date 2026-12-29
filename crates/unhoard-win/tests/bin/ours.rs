@@ -18,10 +18,10 @@ use unhoard_core::scan::{Progress, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::act::{
     Change, Held, Receipt, Step, WinPlatform, at, forget, misreport, mute_shell, refuse,
-    use_the_bin,
+    refused_places, use_the_bin,
 };
 use unhoard_win::walk::WalkScanner;
-use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE};
 use windows_sys::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
 
 use super::*;

@@ -284,8 +284,8 @@ mod tests {
     use super::super::folders::tests::{TempDir, open_folder};
     use super::*;
     use crate::act::item::{Grip, regrip};
+    use crate::junction::junction;
     use crate::junction::turn_into_junction;
-    use crate::setup::mklink;
 
     /// `item.txt`, and `bin`, a folder that stands for the one of the Bin.
     struct Place {
@@ -368,7 +368,7 @@ mod tests {
         let place = Place::new();
         fs::create_dir_all(place.path(r"folder.d\inner")).unwrap();
         fs::write(place.path(r"folder.d\inner\a"), "text").unwrap();
-        mklink("/J", &place.path("link"), &place.path("folder.d"));
+        junction(&place.path("link"), &place.path("folder.d"));
         for (name, extension) in [("item.txt", ".txt"), ("link", ""), ("folder.d", ".d")] {
             let Entered { names, card } = place.enter(name).unwrap();
             let [info, content] = [&names.card, &names.content].map(|name| {

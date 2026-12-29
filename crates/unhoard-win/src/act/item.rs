@@ -173,7 +173,7 @@ pub(super) fn now() -> i64 {
     let mut now = FILETIME::default();
     // SAFETY: the output is writable.
     unsafe { GetSystemTimeAsFileTime(&mut now) };
-    (i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime)
+    hooks::clock((i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime))
 }
 
 impl Held {

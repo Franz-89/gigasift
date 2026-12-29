@@ -4,6 +4,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use unhoard_actions::{Deletion, Entry, Platform};
 use unhoard_core::scan::{Progress, Scanner};
@@ -16,8 +17,8 @@ use super::card::tests::card;
 use super::folders::tests::{TempDir, open_folder, set_access, with_folders};
 use super::*;
 use crate::act::hooks;
-use crate::junction::turn_into_junction;
-use crate::setup::{Closed, make_old, mklink, verbatim};
+use crate::junction::{junction, turn_into_junction};
+use crate::setup::{Closed, make_old, verbatim};
 use crate::walk::WalkScanner;
 
 const MEGABYTE: u64 = 1 << 20;
@@ -183,7 +184,7 @@ fn an_item_is_counted_as_it_is_now() {
     fs::write(&item, "12345").unwrap();
     assert_eq!(content_of(root.path()), is(5, 0));
     fs::remove_file(&item).unwrap();
-    mklink("/J", &item, &elsewhere);
+    junction(&item, &elsewhere);
     assert_eq!(content_of(root.path()), is(0, 0));
     fs::remove_dir(&item).unwrap();
 
@@ -195,7 +196,7 @@ fn an_item_is_counted_as_it_is_now() {
     fs::write(item.join(r"three\😀.txt"), "4444").unwrap();
     // In characters of UTF-16, two for the face.
     assert_eq!(content_of(root.path()), is(7, 12));
-    mklink("/J", &item.join(r"three\junction"), &elsewhere);
+    junction(&item.join(r"three\junction"), &elsewhere);
     assert_eq!(content_of(root.path()), is(7, 14));
     // The folder still lists the size it had by this name.
     let other = root.path().join("other name");
@@ -494,7 +495,7 @@ fn a_folder_of_the_bin_goes_with_its_card_once_it_is_empty() {
 fn a_link_in_the_bin_is_opened_itself() {
     let target = TempDir::new().unwrap();
     fs::write(target.path().join("a"), "text").unwrap();
-    let moved = Moved::new(Some(USER), |path| mklink("/J", path, target.path()));
+    let moved = Moved::new(Some(USER), |path| junction(path, target.path()));
     let held = moved.open().unwrap();
     assert_eq!(moved.disk.state(&held).unwrap().kind, Kind::Link);
     drop(held);
@@ -540,7 +541,7 @@ fn a_bin_that_cannot_be_reached_is_not_a_missing_item() {
         fs::rename(folder, &away).unwrap();
         moved.assert_other();
         // A link to the very same folder is not it.
-        mklink("/J", folder, &away);
+        junction(folder, &away);
         moved.assert_other();
         fs::remove_dir(folder).unwrap();
         fs::rename(&away, folder).unwrap();
@@ -699,10 +700,15 @@ fn a_shell_that_does_not_answer_is_not_asked_again() {
     let hold = || hold_folders(path, Some("S-1-5-21-1-2-3-1002"));
     let shell = Shell::default();
     let soon = Duration::from_millis(50);
+    let long = Duration::from_secs(60);
     let (never, waiting) = mpsc::channel::<()>();
     let mut waiting = Some(waiting);
     let asked = Arc::new(AtomicU32::new(0));
-    for _ in 0..2 {
+    for turn in 0..2 {
+        // Reached only where the Shell is about to be asked.
+        if turn == 1 {
+            hooks::at(Step::BinMissing, || {});
+        }
         let (mut waiting, asked) = (waiting.take(), asked.clone());
         let ask = || {
             let (waiting, asked) = (waiting.take(), asked.clone());
@@ -713,13 +719,19 @@ fn a_shell_that_does_not_answer_is_not_asked_again() {
         };
         let result = complete(hold().unwrap(), ask, hold, |_| panic!("no answer"));
         assert_eq!(result.unwrap_err(), NoBin::Unknown);
+        // The thread that asks can start after the wait for its answer is over.
+        let started = Instant::now();
+        while asked.load(Ordering::Relaxed) == 0 {
+            assert!(started.elapsed() < long, "the question was never asked");
+            thread::yield_now();
+        }
         assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
+    assert!(hooks::forget(Step::BinMissing), "asked a second time");
     drop(never);
 
     // An answer, and a thread that ended without one.
     let shell = Shell::default();
-    let long = Duration::from_secs(60);
     assert_eq!(shell.ask(long, || true), Some(true));
     assert_eq!(shell.ask(long, || panic!("as a fault would")), Some(false));
     assert_eq!(shell.ask(long, || false), Some(false));

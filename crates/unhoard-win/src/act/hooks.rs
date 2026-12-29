@@ -4,12 +4,14 @@
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use set::{
-    Listed, Muted, NoJournal, OldDisk, Refused, at, forget, forget_ids, list_as, misreport,
-    mute_shell, no_journal, old_disk, refuse, refuse_with, reopen_as, use_the_bin,
+    Frozen, Listed, Muted, NoJournal, OldDisk, Refused, at, forget, forget_ids, freeze_clock,
+    list_as, misreport, mute_shell, no_journal, old_disk, refuse, refuse_with, refused_places,
+    reopen_as, use_the_bin,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub(super) use set::{
-    asked, identified, journaled, knows_flags, listed, may_use_the_bin, muted, reached, reopened,
+    asked, clock, identified, journaled, knows_flags, listed, may_use_the_bin, muted, reached,
+    refused_place, reopened,
 };
 
 /// What has just been done, and nothing after it.
@@ -98,6 +100,16 @@ mod unset {
     }
 
     #[inline]
+    pub fn clock(real: i64) -> i64 {
+        real
+    }
+
+    #[inline]
+    pub fn refused_place(_: Option<&[u16]>) {
+        reached(Step::PlaceRefused);
+    }
+
+    #[inline]
     pub fn knows_flags() -> bool {
         true
     }
@@ -132,7 +144,8 @@ mod unset {
 }
 #[cfg(not(any(test, feature = "test-hooks")))]
 pub(super) use unset::{
-    asked, identified, journaled, knows_flags, listed, may_use_the_bin, muted, reached, reopened,
+    asked, clock, identified, journaled, knows_flags, listed, may_use_the_bin, muted, reached,
+    refused_place, reopened,
 };
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -141,6 +154,7 @@ mod set {
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io;
+    use std::os::windows::ffi::OsStringExt;
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
@@ -167,6 +181,8 @@ mod set {
         static OLD_DISK: Cell<bool> = const { Cell::new(false) };
         static MUTED: Cell<Option<Duration>> = const { Cell::new(None) };
         static NO_JOURNAL: Cell<bool> = const { Cell::new(false) };
+        static CLOCK: Cell<Option<i64>> = const { Cell::new(None) };
+        static PLACES: RefCell<Vec<Option<OsString>>> = const { RefCell::new(Vec::new()) };
         static REFUSED: RefCell<Vec<Refusal>> = const { RefCell::new(Vec::new()) };
         static FORGOTTEN: Cell<u32> = const { Cell::new(0) };
         static REOPENED: RefCell<Option<File>> = const { RefCell::new(None) };
@@ -265,6 +281,36 @@ mod set {
         fn drop(&mut self) {
             NO_JOURNAL.set(false);
         }
+    }
+
+    /// To this thread it is `time`, as Windows counts, until what is returned is dropped.
+    #[must_use]
+    pub fn freeze_clock(time: i64) -> Frozen {
+        CLOCK.set(Some(time));
+        Frozen(())
+    }
+
+    pub struct Frozen(());
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            CLOCK.set(None);
+        }
+    }
+
+    pub fn clock(real: i64) -> i64 {
+        CLOCK.get().unwrap_or(real)
+    }
+
+    /// The paths that this thread was told and did not go by since the last call, `None` where
+    /// Windows told no path with a letter.
+    pub fn refused_places() -> Vec<Option<OsString>> {
+        PLACES.take()
+    }
+
+    pub fn refused_place(told: Option<&[u16]>) {
+        PLACES.with_borrow_mut(|places| places.push(told.map(OsString::from_wide)));
+        reached(Step::PlaceRefused);
     }
 
     pub fn journaled(entry: i64) -> i64 {

@@ -638,6 +638,84 @@ fn a_drive_that_a_link_leads_to_is_asked_about_before_it_is_touched() {
     assert!(asked.borrow().is_empty());
 }
 
+/// It may be a link to a server: only that it is not there says that there is nothing to follow.
+#[test]
+fn what_cannot_be_looked_at_on_the_way_is_a_refusal_before_any_volume_is_asked() {
+    let temp = tempfile::tempdir().unwrap();
+    // Windows answers for such a name with an error that is not that nothing is there.
+    let folder = temp.path().join("a<b").join("below");
+    assert!(!leads_to_server(&temp.path().join("absent"), &|_| true));
+
+    let made = on_its_volume(
+        &folder,
+        1,
+        || panic!("the volume was asked for"),
+        |_| Err::<(), _>(io::Error::other("cannot be looked at")),
+        |_| true,
+    );
+
+    assert!(made.is_err());
+}
+
+/// Takes rights away from everyone, as `icacls` writes them, until dropped.
+struct Denied<'a>(&'a Path);
+
+impl<'a> Denied<'a> {
+    fn new(path: &'a Path, rights: &str) -> Self {
+        icacls(path, &["/deny", &format!("*S-1-1-0:{rights}"), "/L"]);
+        Self(path)
+    }
+}
+
+impl Drop for Denied<'_> {
+    fn drop(&mut self) {
+        icacls(self.0, &["/remove:d", "*S-1-1-0", "/L"]);
+    }
+}
+
+fn icacls(path: &Path, arguments: &[&str]) {
+    let output = std::process::Command::new("icacls")
+        .arg(path)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "icacls {arguments:?}");
+}
+
+/// Where it leads cannot be known, so it may be to a server.
+#[test]
+fn a_link_that_may_not_be_read_is_a_refusal_before_any_volume_is_asked() {
+    let temp = tempfile::tempdir().unwrap();
+    let plain = temp.path().join("plain");
+    let closed = temp.path().join("closed");
+    fs::create_dir(&plain).unwrap();
+    fs::create_dir(&closed).unwrap();
+    let link = closed.join("link");
+    junction(&link, &plain);
+    // The attributes of the link can also be read by whoever may list the folder around it.
+    let _link = Denied::new(&link, "(S,RA)");
+    let _around = Denied::new(&closed, "(RD)");
+    if fs::symlink_metadata(&link).is_ok() {
+        // As with the backup privilege of an elevated shell.
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "rights were not enforced"
+        );
+        eprintln!("skipped: rights do not stop this process");
+        return;
+    }
+
+    let made = on_its_volume(
+        &link.join("below"),
+        1,
+        || panic!("the volume was asked for"),
+        |_| Err::<(), _>(io::Error::other("cannot be looked at")),
+        |_| true,
+    );
+
+    assert!(made.is_err());
+}
+
 /// What another program does to the folder of the trial.
 #[derive(Clone, Copy, Debug)]
 enum Meddling {

@@ -40,7 +40,8 @@ use unhoard_core::scan::{
 use unhoard_core::tree::{NodeId, Own, Totals, Tree};
 use unhoard_dupes::{Options, Source, Sums, find, verify};
 use unhoard_win::act::{
-    ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, misreport,
+    ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, freeze_clock,
+    misreport,
 };
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
@@ -83,9 +84,9 @@ mod setup;
 #[path = "support/view.rs"]
 mod view;
 
-use junction::turn_into_junction;
+use junction::{junction, turn_into_junction};
 use scanned::scanned_state;
-use setup::{make_old, new_folder};
+use setup::{dates, make_old, new_folder, put_back};
 use view::View;
 
 const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -122,7 +123,7 @@ fn run(program: &str, args: &[&str], path: &Path) {
 
 fn mklink(kind: &[&str], link: &Path, target: &Path) {
     let output = Command::new("cmd")
-        .args(["/c", "mklink"])
+        .args(["/d", "/c", "mklink"])
         .args(kind)
         .arg(link)
         .arg(target)
@@ -320,7 +321,7 @@ fn populate(fixture: &mut Fixture, cluster: u64) -> Made {
     fixture.file(special.join(surrogate), 3_000);
 
     let junction = special.join("junction");
-    mklink(&["/J"], &junction, &base.join("folder 0"));
+    junction::junction(&junction, &base.join("folder 0"));
     fixture.add(&junction, true, true, 0);
     let file_link = special.join("file link");
     mklink(&[], &file_link, &sparse);
@@ -1144,7 +1145,7 @@ fn a_volume_is_walked_however_it_is_reached_but_not_once_gone() {
     let _share = Alias::new(
         "net",
         &["share", &format!("{name}={}", folder.display())],
-        ["share", name, "/delete"],
+        ["share", name, "/delete", "/y"],
     );
     let share = format!(r"\\localhost\{name}");
     walk_volume_at(&format!("{share}\\"), &from_folder).unwrap();
@@ -1152,7 +1153,7 @@ fn a_volume_is_walked_however_it_is_reached_but_not_once_gone() {
     let _mapped = Alias::new(
         "net",
         &["use", &mapped, &share, "/persistent:no"],
-        ["use", &mapped, "/delete"],
+        ["use", &mapped, "/delete", "/y"],
     );
     walk_volume_at(&format!("{mapped}\\"), &from_folder).unwrap();
 
@@ -2257,7 +2258,7 @@ impl TwoVolumes {
     fn new(root: &Path, volume: &Volume) -> Self {
         let folder = tempfile::TempDir::new().unwrap();
         // Without short names, and as people write it.
-        let real = fs::canonicalize(folder.path()).unwrap();
+        let real = setup::verbatim(folder.path());
         let here = PathBuf::from(real.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let there = root.join(here.to_str().unwrap().get(3..).unwrap());
         for place in [&here, &there] {
@@ -2344,7 +2345,7 @@ fn a_chosen_share_is_opened_like_a_folder() {
     let _share = Alias::new(
         "net",
         &["share", &format!("{name}={}", folder.display())],
-        ["share", name, "/delete"],
+        ["share", name, "/delete", "/y"],
     );
     let root = PathBuf::from(format!(r"\\localhost\{name}"));
     let scan = walk(&root, &volume);
@@ -2634,25 +2635,25 @@ impl Doomed {
         !forget(Step::ReadOnlyLifted)
     }
 
-    /// Two writes to a file with a look at it between them, until both had the same date. Tells
-    /// whether they ever had: through a share they may take too long.
+    /// Two writes to a file with a look at it between them, the second with the dates of the
+    /// first. Tells whether the disk took them: through a share it may not.
     fn write_twice(&self) -> bool {
         let path = self.root.join("twice");
-        let date = || fs::metadata(&path).unwrap().modified().unwrap();
-        (0..200).any(|_| {
-            fs::write(&path, "1").unwrap();
-            let held = self.checked("twice");
-            let before = date();
-            fs::write(&path, "2").unwrap();
-            let same = before == date();
-            let deletion = self.platform.delete(held, &mut |_| true);
-            assert!(
-                matches!(deletion, Err(Failure::Other(_))),
-                "{deletion:?}, with the same date: {same}"
-            );
-            assert_eq!(fs::read(&path).unwrap(), b"2");
-            same
-        })
+        fs::write(&path, "1").unwrap();
+        let first = dates(&path);
+        // Where only the dates tell, the file is one written a moment ago, however long it takes.
+        let _now = freeze_clock(first.written);
+        let held = self.checked("twice");
+        fs::write(&path, "2").unwrap();
+        put_back(&path, first);
+        let same = dates(&path) == first;
+        let deletion = self.platform.delete(held, &mut |_| true);
+        assert!(
+            matches!(deletion, Err(Failure::Other(_))),
+            "{deletion:?}, with the same date: {same}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"2");
+        same
     }
 }
 
@@ -2703,11 +2704,7 @@ fn deletes_for_good_on_every_file_system() {
         fs::hard_link(folder.join(r"item\read-only"), base.join("other name")).unwrap();
         new_folder(&base.join("target"));
         fs::write(base.join(r"target\file"), "kept").unwrap();
-        mklink(
-            &["/J"],
-            &folder.join(r"item\sub\link"),
-            &base.join("target"),
-        );
+        junction(&folder.join(r"item\sub\link"), &base.join("target"));
     }
     let lifted = doomed.check(true);
     println!("{system}: read-only was lifted: {lifted}");

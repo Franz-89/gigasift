@@ -852,8 +852,18 @@ mod tests {
 
         let first = Probes::start(&PENDING, strings(&["share"]), short, ask.clone());
         let second = Probes::start(&PENDING, strings(&["share"]), short, ask.clone());
+        // Both wait on the same question, whenever its thread gets to run.
+        assert!(Arc::ptr_eq(&first.slots[0], &second.slots[0]));
         assert_eq!(first.answers(), [None]);
         assert_eq!(second.answers(), [None]);
+        let started = Instant::now();
+        while runs.load(Ordering::SeqCst) == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the probe did not start"
+            );
+            thread::yield_now();
+        }
         assert_eq!(runs.load(Ordering::SeqCst), 1);
 
         drop(release);
