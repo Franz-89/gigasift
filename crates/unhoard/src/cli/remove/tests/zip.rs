@@ -529,3 +529,87 @@ fn zip_takes_the_options_of_delete() {
     assert!(parsed(&["zip", "a", "--yes", "--permanently"]).is_err());
     assert_eq!(parsed(&["zip"]).err().unwrap(), "nothing to zip");
 }
+
+/// Runs `zip` of the folder `OLD`, which is left beside its zip, and gives what is said of that.
+fn left_beside(pc: &Pc) -> Ran {
+    let ran = zip(pc, &[OLD], Some(&["yes"]));
+    assert!(is_there(pc, OLD) && is_there(pc, OLD_ZIP));
+    assert!(!ran.out.contains("unhoard delete"), "{}", ran.out);
+    assert!(!ran.out.contains("both are there"), "{}", ran.out);
+    ran
+}
+
+#[test]
+fn no_command_removes_a_folder_that_changed_after_its_zip() {
+    let pc = Pc::new(folders);
+    pc.on("zipped ", |pc| {
+        pc.disk.borrow_mut().file(r"C:\dl\old\new.txt", 9)
+    });
+
+    let ran = left_beside(&pc);
+
+    let note = "it changed after the zip was made, do not rely on the zip";
+    assert!(ran.out.contains(note), "{}", ran.out);
+}
+
+#[test]
+fn no_command_removes_a_folder_whose_zip_failed_its_check() {
+    let mut pc = Pc::new(folders);
+    pc.zip_fails.insert(OLD.to_owned(), false);
+
+    let ran = left_beside(&pc);
+
+    let note = "do not rely on the zip, its check failed";
+    assert!(ran.out.contains(note), "{}", ran.out);
+}
+
+#[test]
+fn a_check_cut_short_by_ctrl_c_is_told_as_that() {
+    let mut pc = Pc::new(folders);
+    pc.zip_fails.insert(OLD.to_owned(), true);
+    pc.on("zipped ", Pc::press);
+
+    let ran = left_beside(&pc);
+
+    assert_eq!(ran.exit, 4);
+    let note = "the zip was not checked to the end, do not rely on it";
+    assert!(ran.out.contains(note), "{}", ran.out);
+    assert!(!ran.out.contains("no zip was made"), "{}", ran.out);
+}
+
+#[test]
+fn a_ctrl_c_after_the_check_gives_no_command_either() {
+    let pc = Pc::new(folders);
+    pc.on("zipped ", Pc::press);
+
+    let ran = left_beside(&pc);
+
+    let note = "the zip was checked before Ctrl+C";
+    assert!(ran.out.contains(note), "{}", ran.out);
+}
+
+/// What a program can go by: only a reason of the Bin beside an archive says that the zip was checked and
+/// the folder stayed for the Bin alone.
+#[test]
+fn json_tells_a_checked_zip_from_one_not_to_be_relied_on() {
+    let item = |pc: &Pc| zip(pc, &[OLD, "--yes", "--json"], None).json()["items"][0].clone();
+
+    let mut checked = Pc::new(folders);
+    checked.late_no_bin.insert(OLD.to_owned(), NoBin::TooLarge);
+    let checked = item(&checked);
+    let changed = Pc::new(folders);
+    changed.on("zipped ", |pc| {
+        pc.disk.borrow_mut().file(r"C:\dl\old\new.txt", 9)
+    });
+    let changed = item(&changed);
+    let mut failed = Pc::new(folders);
+    failed.zip_fails.insert(OLD.to_owned(), false);
+    let failed = item(&failed);
+
+    assert_eq!(checked["reason"], "too_large");
+    assert_eq!(changed["reason"], "new_content");
+    assert_eq!(failed["reason"], "zip_left");
+    for item in [checked, changed, failed] {
+        assert_eq!(item["archive"], OLD_ZIP);
+    }
+}

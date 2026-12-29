@@ -541,3 +541,44 @@ fn copies_that_cannot_be_found_in_the_bin_again_are_not_asked_about() {
     assert_eq!(ran.exit, 3, "{}{}", ran.out, ran.err);
     assert!(ran.out.contains("Stays in the Recycle Bin"), "{}", ran.out);
 }
+
+#[test]
+fn with_no_group_listed_it_is_not_said_that_there_is_none() {
+    let pc = Pc::new(pairs);
+
+    let ran = duplicates(&pc, &["--top", "0"], &[]);
+
+    assert_eq!(ran.exit, 0, "{}", ran.err);
+    assert!(ran.err.contains("2 groups,"), "{}", ran.err);
+    assert!(ran.err.contains("0 shown"), "{}", ran.err);
+}
+
+#[test]
+fn a_group_from_which_nothing_can_go_puts_no_other_off() {
+    let pc = Pc::new(|disk| {
+        for folder in [r"C:\dl\set", r"C:\dl\app\set"] {
+            disk.file(&format!(r"{folder}\a.bin"), 3 << 20);
+            disk.file(&format!(r"{folder}\b.bin"), 2 << 20);
+        }
+        disk.file(r"C:\dl\other.bin", 3 << 20);
+    });
+    let app = (r"C:\dl\app".to_owned(), PlaceKind::Program);
+    pc.places.borrow_mut().push(app);
+
+    let ran = duplicates(&pc, &[], &["1", ""]);
+
+    assert_eq!(pc.events(WHICH).len(), 2, "{}{}", ran.out, ran.err);
+    assert!(!ran.err.contains("further run"), "{}", ran.err);
+}
+
+#[test]
+fn a_choice_that_could_not_be_asked_says_so() {
+    let pc = Pc::new(pairs);
+    pc.question_fails.set(true);
+
+    let ran = duplicates(&pc, &["--json"], &[]);
+
+    assert_eq!(ran.exit, 4, "{}{}", ran.out, ran.err);
+    assert_eq!(ran.json()["stopped"], "not_asked");
+    untouched(&pc);
+}

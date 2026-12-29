@@ -8,6 +8,7 @@ use super::*;
 use crate::cli::args::{Command, parse};
 use pc::{Disk, Pc, Person, Screen};
 
+mod ending;
 mod of_copies;
 mod pc;
 mod unable;
@@ -460,7 +461,7 @@ In the Recycle Bin now:
 In the Recycle Bin: 4.0 MiB, not free until it is emptied
 Freed: nothing
 
-Nothing happened to what the Recycle Bin did not take. To delete it for good, run the command again with --permanently: it asks first.
+Nothing happened to what the Recycle Bin did not take. To delete it for good, run the command again with --permanently and without --yes: it asks first.
 "
     );
 }
@@ -1228,7 +1229,7 @@ fn json_has_the_action_that_gave_the_outcome() {
 }
 
 #[test]
-fn a_dry_run_with_yes_and_a_warning_ends_as_the_run_would_but_nothing_stopped_it() {
+fn a_dry_run_with_yes_and_a_warning_ends_and_says_as_the_run_would() {
     let pc = Pc::new(downloads);
     pc.places
         .borrow_mut()
@@ -1237,7 +1238,7 @@ fn a_dry_run_with_yes_and_a_warning_ends_as_the_run_would_but_nothing_stopped_it
     let ran = delete(&pc, &[OLD, "--dry-run", "--yes", "--json"], None);
 
     assert_eq!(ran.exit, 4);
-    assert!(ran.json()["stopped"].is_null());
+    assert_eq!(ran.json()["stopped"], "not_confirmed");
 }
 
 // How sure the sums are.
