@@ -2,7 +2,8 @@
 //! were and no temporary file is left.
 
 use std::cell::Cell;
-use std::fs::Metadata;
+use std::fs::{self, Metadata};
+use std::io::Read;
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -109,11 +110,11 @@ impl Case {
     }
 }
 
-/// Runs an action when the given stage is reached.
-struct At<F: Fn(&Path)>(Stage, F);
+/// Runs an action on the archive when the given stage is reached.
+struct At<F: Fn(&File)>(Stage, F);
 
-impl<F: Fn(&Path)> Hooks for At<F> {
-    fn reached(&self, stage: Stage, temporary: &Path) {
+impl<F: Fn(&File)> Hooks for At<F> {
+    fn reached(&self, stage: Stage, temporary: &File) {
         if stage == self.0 {
             (self.1)(temporary);
         }
@@ -259,8 +260,16 @@ impl<F: Fn() -> u64 + Sync> Platform for Asked<F> {
         0
     }
 
-    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-        Plain.rename_new(from, to)
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
+        Plain.rename_new(file, from, to)
+    }
+
+    fn remove(&self, file: &File, path: &Path) -> io::Result<()> {
+        Plain.remove(file, path)
+    }
+
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        Plain.lasting_id(file)
     }
 }
 
@@ -366,7 +375,7 @@ fn a_folder_altered_before_the_second_look_stops_the_archive() {
         let case = Case::new();
         let data = case.path("data");
 
-        let kind = case.fail(&At(Stage::Verified, |_: &Path| alter(&data)));
+        let kind = case.fail(&At(Stage::Verified, |_: &File| alter(&data)));
 
         // The folder's own date may tell first.
         assert!(
@@ -383,7 +392,7 @@ fn a_folder_that_disappears_is_a_change() {
     let case = Case::new();
     let (data, moved) = (case.path("data"), case.path("moved"));
 
-    let kind = case.fail(&At(Stage::Verified, |_: &Path| {
+    let kind = case.fail(&At(Stage::Verified, |_: &File| {
         fs::rename(&data, &moved).unwrap();
     }));
 
@@ -405,11 +414,15 @@ fn finds_the_first_difference() {
     assert!(found == data || found == data.join("zz"), "{found:?}");
 }
 
-fn flip(path: &Path, at: impl Fn(&[u8]) -> usize) {
-    let mut bytes = fs::read(path).unwrap();
-    let at = at(&bytes);
-    bytes[at] ^= 0x20;
-    fs::write(path, bytes).unwrap();
+/// Through the handle of the archive: on Windows nobody else can write to it.
+fn rewrite(mut file: &File, alter: impl Fn(&mut Vec<u8>)) {
+    let mut bytes = Vec::new();
+    file.rewind().unwrap();
+    file.read_to_end(&mut bytes).unwrap();
+    alter(&mut bytes);
+    file.set_len(0).unwrap();
+    file.rewind().unwrap();
+    file.write_all(&bytes).unwrap();
 }
 
 fn position(bytes: &[u8], what: &[u8], last: bool) -> usize {
@@ -447,8 +460,11 @@ fn a_damaged_archive_is_refused() {
     for (what, damage) in cases {
         let case = Case::new();
 
-        let kind = case.fail(&At(Stage::Written, |temporary: &Path| {
-            flip(temporary, damage);
+        let kind = case.fail(&At(Stage::Written, |temporary: &File| {
+            rewrite(temporary, |bytes| {
+                let at = damage(bytes);
+                bytes[at] ^= 0x20;
+            });
         }));
 
         assert!(
@@ -477,7 +493,7 @@ fn can_be_cancelled_at_every_stage() {
     // While verifying, during the second look and before publishing.
     for stage in [Stage::Written, Stage::Verified, Stage::Rechecked] {
         let progress = Progress::default();
-        let hooks = At(stage, |_: &Path| progress.cancel());
+        let hooks = At(stage, |_: &File| progress.cancel());
         let kind = case.fail_on(&Plain, &progress, &hooks);
         assert!(matches!(kind, ErrorKind::Cancelled), "{stage:?}");
         case.assert_nothing_left();
@@ -501,9 +517,17 @@ impl<F: Fn() -> io::Result<()> + Sync> Platform for Renaming<F> {
         0
     }
 
-    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
         (self.0)()?;
-        Plain.rename_new(from, to)
+        Plain.rename_new(file, from, to)
+    }
+
+    fn remove(&self, file: &File, path: &Path) -> io::Result<()> {
+        Plain.remove(file, path)
+    }
+
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        Plain.lasting_id(file)
     }
 }
 
@@ -513,7 +537,7 @@ fn a_name_that_appears_meanwhile_is_left_alone() {
     let name = case.path("data.zip");
 
     for stage in [Stage::Written, Stage::Rechecked] {
-        let kind = case.fail(&At(stage, |_: &Path| fs::write(&name, "theirs").unwrap()));
+        let kind = case.fail(&At(stage, |_: &File| fs::write(&name, "theirs").unwrap()));
 
         assert!(
             matches!(&kind, ErrorKind::Exists(path) if *path == name),
@@ -539,16 +563,13 @@ fn a_failed_rename_leaves_nothing() {
 
 #[test]
 fn an_archive_altered_after_verification_is_not_published() {
-    type Alter = fn(&Path);
+    type Alter = fn(&File);
     let cases: [Alter; 2] = [
-        |temporary| {
-            let mut file = File::options().append(true).open(temporary).unwrap();
-            file.write_all(b"more").unwrap();
+        |mut temporary| {
+            temporary.seek(io::SeekFrom::End(0)).unwrap();
+            temporary.write_all(b"more").unwrap();
         },
-        |temporary| {
-            let file = File::options().write(true).open(temporary).unwrap();
-            file.set_modified(std::time::UNIX_EPOCH).unwrap();
-        },
+        |temporary| temporary.set_modified(std::time::UNIX_EPOCH).unwrap(),
     ];
     for alter in cases {
         for stage in [Stage::Verified, Stage::Rechecked] {
@@ -577,16 +598,56 @@ fn leaves_alone_a_temporary_name_of_another() {
     );
 }
 
-/// A temporary file that cannot be removed.
-struct Stuck(u64);
+/// A platform that cannot remove the temporary file.
+struct Stuck;
 
-impl Hooks for Stuck {
-    fn output(&self, file: File) -> Box<dyn Output> {
-        Full::after(self.0).output(file)
+impl Platform for Stuck {
+    fn facts(&self, path: &Path, metadata: &Metadata) -> io::Result<Facts> {
+        Plain.facts(path, metadata)
     }
 
-    fn remove(&self, _: &Path) -> io::Result<()> {
+    fn free_space(&self, folder: &Path) -> io::Result<u64> {
+        Plain.free_space(folder)
+    }
+
+    fn utc_offset(&self, _: i64) -> i32 {
+        0
+    }
+
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
+        Plain.rename_new(file, from, to)
+    }
+
+    fn remove(&self, _: &File, _: &Path) -> io::Result<()> {
         Err(io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        Plain.lasting_id(file)
+    }
+}
+
+/// Elsewhere what stands in for the platform cannot tell one file from another.
+#[cfg(unix)]
+#[test]
+fn a_file_put_at_the_temporary_name_is_left_alone() {
+    for cancelled in [true, false] {
+        let case = Case::new();
+        let (temporary, aside) = (case.path("data.zip.0.unhoard-partial"), case.path("aside"));
+        let progress = Progress::default();
+        let hooks = At(Stage::Rechecked, |_: &File| {
+            fs::rename(&temporary, &aside).unwrap();
+            fs::write(&temporary, "theirs").unwrap();
+            if cancelled {
+                progress.cancel();
+            }
+        });
+
+        let kind = case.fail_on(&Plain, &progress, &hooks);
+
+        assert_eq!(matches!(kind, ErrorKind::Cancelled), cancelled, "{kind:?}");
+        assert_eq!(fs::read(&temporary).unwrap(), b"theirs");
+        assert!(!case.path("data.zip").exists());
     }
 }
 
@@ -596,7 +657,7 @@ fn reports_what_it_cannot_remove() {
     let temporary = case.path("data.zip.0.unhoard-partial");
 
     let error = case
-        .run(&Plain, &Progress::default(), &Stuck(10))
+        .run(&Stuck, &Progress::default(), &Full::after(10))
         .unwrap_err();
 
     assert!(matches!(error.kind, ErrorKind::DiskFull));
@@ -703,10 +764,8 @@ fn what_is_not_accounted_for_is_refused() {
         },
     ];
     for alter in cases {
-        let kind = case.fail(&At(Stage::Written, |temporary: &Path| {
-            let mut bytes = fs::read(temporary).unwrap();
-            alter(&mut bytes);
-            fs::write(temporary, bytes).unwrap();
+        let kind = case.fail(&At(Stage::Written, |temporary: &File| {
+            rewrite(temporary, alter);
         }));
 
         assert!(matches!(kind, ErrorKind::Corrupt(_)), "{kind:?}");

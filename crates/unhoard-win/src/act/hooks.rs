@@ -53,6 +53,8 @@ pub enum Step {
     /// A move to the Bin was answered with an error, not that the name is taken, and the item is
     /// about to be asked where it is.
     MoveRefused,
+    /// Whoever wrote an archive has closed it, and nobody holds it alone yet.
+    WriterClosed,
     /// What stands for an original was asked what it is, and is not held yet.
     KindAsked,
     /// The folder of the log is held, and nothing in it has been looked at.

@@ -16,6 +16,9 @@ mod local;
 pub mod ntfs;
 mod relative;
 mod reparse;
+#[cfg(test)]
+#[path = "../tests/support/reparse.rs"]
+mod reparse_point;
 pub mod scanner;
 #[cfg(test)]
 #[path = "../tests/support/setup.rs"]

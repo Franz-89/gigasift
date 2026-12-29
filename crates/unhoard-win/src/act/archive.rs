@@ -1,17 +1,22 @@
 //! What archiving a folder asks of Windows.
 
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use unhoard_actions::Failure;
 use unhoard_archive::{Facts, Platform};
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_MODE_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, FileModeInformation,
+    NtSetInformationFile,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
     ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, FILETIME, SYSTEMTIME,
@@ -21,9 +26,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileAttributeTagInfo,
     FileStandardInfo, FileStreamInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW, WOF_PROVIDER_FILE,
+    GetVolumeInformationByHandleW, WOF_PROVIDER_FILE,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_EXTERNAL_BACKING, WOF_CURRENT_VERSION};
 use windows_sys::Win32::System::SystemServices::{
     FILE_NAMED_STREAMS, IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF,
@@ -33,11 +38,12 @@ use windows_sys::Win32::System::Time::{
     SystemTimeToTzSpecificLocalTimeEx,
 };
 
+use super::delete::mark_surely;
 use super::item::{basic_info, io_error, is_away, probe_writer};
-use crate::relative::SHARE_ALL;
+use crate::relative::{SHARE_ALL, nt_result, rename_into};
 use crate::reparse::is_cloud;
 use crate::volume::QuietErrors;
-use crate::walk::{is_remote, query, verbatim};
+use crate::walk::{identity_of, is_remote, narrow_id, query, verbatim, volume_facts};
 
 /// Where a name of `FILE_STREAM_INFO` starts, after its two lengths and two sizes.
 const STREAM_HEADER: usize = 24;
@@ -79,19 +85,56 @@ impl Platform for ArchivePlatform {
         offset_at(ptr::null(), unix_seconds).unwrap_or(0)
     }
 
-    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+    /// The file must have been opened with the right to delete.
+    fn rename_new(&self, file: &File, _: &Path, to: &Path) -> io::Result<()> {
         let _quiet = QuietErrors::new();
-        let (mut from, mut to) = (wide_absolute(from)?, wide_absolute(to)?);
-        from.push(0);
-        to.push(0);
-        // Neither replacing nor copying is asked for. The originals leave after this, so the
-        // name must be on the disk.
-        // SAFETY: both names are null-terminated.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        let to = PathBuf::from(OsString::from_wide(&wide_absolute(to)?));
+        let (Some(folder), Some(name)) = (to.parent(), to.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let folder = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL)
+            .open(folder)?;
+        // The originals leave after this, so the name must be on the disk.
+        write_through(file)?;
+        rename_into(file, &folder, name)
     }
+
+    /// The file must have been opened with the right to delete.
+    fn remove(&self, file: &File, _: &Path) -> io::Result<()> {
+        let _quiet = QuietErrors::new();
+        mark_surely(file).map_err(io_error)
+    }
+
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        let _quiet = QuietErrors::new();
+        // As a platform for actions has it for what it lists.
+        let facts = volume_facts(file).ok()?;
+        let identity = identity_of(file).filter(|_| facts.lasting_ids())?;
+        narrow_id(identity.id)
+    }
+}
+
+/// From here on what is done through the handle is on the disk before the answer.
+fn write_through(file: &File) -> io::Result<()> {
+    let mode = FILE_MODE_INFORMATION {
+        // The second says how the handle was opened, which has to be said again.
+        Mode: FILE_WRITE_THROUGH | FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is open, and the information class takes this type.
+    let result = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            (&raw const mode).cast(),
+            mem::size_of_val(&mode) as u32,
+            FileModeInformation,
+        )
+    };
+    nt_result(result)
 }
 
 /// The path with no length limit and every name as it is, for every function that takes one.
@@ -201,7 +244,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
         encrypted,
         cloud: false,
         // A link is refused as one, and need not answer anything more.
-        extra_streams: link || named_streams(&file, tag)?,
+        extra_streams: not_archived(&file, attributes, tag)?.is_some(),
         changed,
     })
 }
@@ -237,6 +280,30 @@ pub(super) fn reparse_tag(file: &File, attributes: u32) -> io::Result<u32> {
 pub(super) fn reparse_holds_data(attributes: u32, tag: u32) -> bool {
     attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         && !(is_cloud(tag) || tag == IO_REPARSE_TAG_DEDUP || tag == IO_REPARSE_TAG_WOF)
+}
+
+/// What an open file or folder, with these attributes and this reparse tag, has that no archive
+/// has.
+fn not_archived(file: &File, attributes: u32, tag: u32) -> io::Result<Option<&'static str>> {
+    if reparse_holds_data(attributes, tag) {
+        return Ok(Some("a reparse point"));
+    }
+    Ok(named_streams(file, tag)?.then_some("a stream"))
+}
+
+/// Fails if an open file or folder has something that an archive of it would not have, or does not
+/// tell. The survey of a folder goes by the same rule.
+pub(super) fn check_bare(file: &File, name: impl Display) -> Result<(), Failure> {
+    let attributes = basic_info(file).map(|basic| basic.FileAttributes);
+    let more = attributes.and_then(|attributes| {
+        let tag = reparse_tag(file, attributes)?;
+        not_archived(file, attributes, tag)
+    });
+    Err(Failure::Other(match more {
+        Ok(None) => return Ok(()),
+        Ok(Some(what)) => format!("{name} has {what}, which its archive does not have"),
+        Err(error) => format!("{name} does not tell whether its archive has all of it: {error}"),
+    }))
 }
 
 /// Whether an open file or folder, whose reparse point has `tag`, has a stream other than its
@@ -424,13 +491,14 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
+    use windows_sys::Wdk::Storage::FileSystem::NtQueryInformationFile;
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
         ERROR_IO_DEVICE, ERROR_NOT_SUPPORTED,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
-        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_GENERIC_READ,
     };
     use windows_sys::Win32::System::SystemServices::{
         IO_REPARSE_TAG_APPEXECLINK, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_DEDUP,
@@ -438,7 +506,7 @@ mod tests {
     };
     use windows_sys::Win32::System::Time::EnumDynamicTimeZoneInformation;
 
-    use super::super::hooks;
+    use super::super::hooks::{self, Change};
     use super::*;
 
     /// Nothing has this path, so only an answer that opens nothing can be given.
@@ -551,6 +619,39 @@ mod tests {
         assert!(compressed_in_place(&File::open(&path).unwrap()));
     }
 
+    /// Whatever Windows answers, what is told is what became of the file.
+    #[test]
+    fn a_removal_is_told_as_it_went() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("partial");
+        let make = || {
+            fs::write(&path, "text").unwrap();
+            let mut options = OpenOptions::new();
+            let options = options.access_mode(DELETE | FILE_GENERIC_READ);
+            options.share_mode(SHARE_ALL).open(&path).unwrap()
+        };
+
+        let file = make();
+        let refused = hooks::refuse(Change::Mark, 9);
+        let refused_too = hooks::refuse(Change::Unmark, 9);
+        assert!(ArchivePlatform.remove(&file, &path).is_err());
+        drop((refused, refused_too, file));
+        assert!(path.exists());
+
+        let file = make();
+        let misreported = hooks::misreport(Change::Mark, 9, ERROR_IO_DEVICE);
+        ArchivePlatform.remove(&file, &path).unwrap();
+        drop((misreported, file));
+        assert!(!path.exists());
+
+        // Without the right to delete.
+        fs::write(&path, "text").unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(ArchivePlatform.remove(&file, &path).is_err());
+        drop(file);
+        assert!(path.exists());
+    }
+
     #[test]
     fn a_name_cut_in_half_or_run_over_is_damage() {
         let mut odd = streams(&["::$DATA"]);
@@ -634,6 +735,54 @@ mod tests {
             let facts = facts_of(Path::new(path), FILE_ATTRIBUTE_RECALL_ON_OPEN);
             assert!(facts.is_err(), "{path:?}");
         }
+    }
+
+    #[test]
+    fn a_name_is_given_through_a_handle_that_waits_for_the_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+        fs::write(&from, "text").unwrap();
+        let file = OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .open(&from)
+            .unwrap();
+        let mode = || {
+            let mut mode = FILE_MODE_INFORMATION::default();
+            let mut status = IO_STATUS_BLOCK::default();
+            // SAFETY: the handle is open, and `mode` is writable and of the type of the class.
+            let result = unsafe {
+                NtQueryInformationFile(
+                    file.as_raw_handle(),
+                    &mut status,
+                    (&raw mut mode).cast(),
+                    mem::size_of_val(&mode) as u32,
+                    FileModeInformation,
+                )
+            };
+            nt_result(result).unwrap();
+            mode.Mode & FILE_WRITE_THROUGH
+        };
+        assert_eq!(mode(), 0);
+        ArchivePlatform.rename_new(&file, &from, &to).unwrap();
+        assert_eq!(mode(), FILE_WRITE_THROUGH);
+        assert_eq!(fs::read(&to).unwrap(), b"text");
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn the_number_of_a_file_is_the_one_the_disk_lists() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        fs::write(&path, "text").unwrap();
+        let folder = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(temp.path())
+            .unwrap();
+        let listed = super::super::item::listed(&folder, "file".as_ref()).unwrap();
+        let told = ArchivePlatform.lasting_id(&File::open(&path).unwrap());
+        assert!(told.is_some());
+        assert_eq!(told, listed.file_id.and_then(narrow_id));
     }
 
     #[test]

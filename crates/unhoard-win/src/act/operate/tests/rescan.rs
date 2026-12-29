@@ -91,8 +91,8 @@ fn what_is_refused_for_not_being_as_scanned_is_to_be_read_again() {
     let mut disk = folder();
     let late = disk.at("p/dir/late");
     let archive = Archives {
-        rename: Box::new(|from, to| {
-            ArchivePlatform.rename_new(from, to)?;
+        rename: Box::new(|file, from, to| {
+            ArchivePlatform.rename_new(file, from, to)?;
             fs::write(&late, "late")
         }),
         ..Archives::default()
@@ -137,7 +137,7 @@ fn a_difference_found_is_not_forgotten_when_the_operation_is_cancelled() {
     let disk = folder();
     let progress = Progress::default();
     let archive = Archives {
-        rename: Box::new(|_, _| {
+        rename: Box::new(|_, _, _| {
             progress.cancel();
             Err(io::Error::other("the disk went away"))
         }),

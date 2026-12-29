@@ -3,13 +3,14 @@ mod common;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Answer, Fake, PLAIN};
 use tempfile::TempDir;
 use unhoard_archive::{
-    Archive, Error, ErrorKind, Facts, Options, Platform, Survey, check_unchanged, create, estimate,
-    survey,
+    Archive, Entry, Error, ErrorKind, Facts, Options, Platform, Survey, check_unchanged, create,
+    estimate, survey,
 };
 use unhoard_core::scan::Progress;
 use zip::extra_fields::ExtraField;
@@ -371,12 +372,21 @@ impl Platform for Handing<'_> {
         self.0.utc_offset(unix_seconds)
     }
 
-    fn written(&self, _: &Path, _: File) -> Option<File> {
-        Some(File::open(&self.1).unwrap())
+    fn written(&self, _: &Path, _: File) -> File {
+        File::open(&self.1).unwrap()
     }
 
-    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.0.rename_new(from, to)
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename_new(file, from, to)
+    }
+
+    fn remove(&self, _: &File, path: &Path) -> io::Result<()> {
+        // What it hands out is not the file it is asked about.
+        fs::remove_file(path)
+    }
+
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        self.0.lasting_id(file)
     }
 }
 
@@ -402,8 +412,9 @@ fn the_archive_is_checked_through_the_handle_the_platform_gives() {
     assert_eq!(names_in(temp.path()), ["data", "other"]);
 }
 
-/// A platform that puts another file at the temporary name, and hands out the one written.
-struct Swapping<'a>(Fake<'a>);
+/// A platform that puts another file at the temporary name, hands out the one written, and
+/// notes what is in the one that is to get its name.
+struct Swapping<'a>(Fake<'a>, Mutex<Vec<u8>>);
 
 impl Platform for Swapping<'_> {
     fn facts(&self, path: &Path, metadata: &fs::Metadata) -> io::Result<Facts> {
@@ -418,33 +429,110 @@ impl Platform for Swapping<'_> {
         self.0.utc_offset(unix_seconds)
     }
 
-    fn written(&self, temporary: &Path, _: File) -> Option<File> {
+    fn written(&self, temporary: &Path, _: File) -> File {
         let aside = temporary.with_extension("aside");
         fs::rename(temporary, &aside).unwrap();
         fs::write(temporary, "other").unwrap();
-        Some(File::open(aside).unwrap())
+        File::open(aside).unwrap()
     }
 
-    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.0.rename_new(from, to)
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
+        let mut file = file;
+        file.rewind()?;
+        file.read_to_end(&mut self.1.lock().unwrap())?;
+        assert_eq!(fs::read(from)?, b"other", "{to:?}");
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn remove(&self, file: &File, path: &Path) -> io::Result<()> {
+        self.0.remove(file, path)
+    }
+
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        self.0.lasting_id(file)
     }
 }
 
 #[test]
 fn what_gets_the_name_is_what_was_checked_through_the_handle() {
-    let (temp, data) = folder();
+    let (_temp, data) = folder();
     fs::write(data.join("file"), "text").unwrap();
     let survey = surveyed(&data);
     let expected = estimate(&survey, &Progress::default()).unwrap();
 
-    let result = create(
+    let platform = Swapping(Fake::default(), Mutex::default());
+    let error = create(
         &survey,
         &expected,
         &Options::default(),
-        &Swapping(Fake::default()),
+        &platform,
         &Progress::default(),
-    );
+    )
+    .unwrap_err();
 
-    assert!(!temp.path().join("data.zip").exists(), "{result:?}");
-    assert!(matches!(result.unwrap_err().kind, ErrorKind::Corrupt(_)));
+    assert!(matches!(error.kind, ErrorKind::Io { .. }), "{error}");
+    let named = platform.1.into_inner().unwrap();
+    assert!(named.starts_with(b"PK"), "{named:?}");
+}
+
+/// A platform where the number of a file is its size.
+struct Numbering<'a>(Fake<'a>);
+
+impl Platform for Numbering<'_> {
+    fn facts(&self, path: &Path, metadata: &fs::Metadata) -> io::Result<Facts> {
+        self.0.facts(path, metadata)
+    }
+
+    fn free_space(&self, folder: &Path) -> io::Result<u64> {
+        self.0.free_space(folder)
+    }
+
+    fn utc_offset(&self, unix_seconds: i64) -> i32 {
+        self.0.utc_offset(unix_seconds)
+    }
+
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename_new(file, from, to)
+    }
+
+    fn remove(&self, file: &File, path: &Path) -> io::Result<()> {
+        self.0.remove(file, path)
+    }
+
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        file.metadata().ok().map(|metadata| metadata.len())
+    }
+}
+
+#[test]
+fn the_archive_says_which_file_each_content_is_from() {
+    let (_temp, data) = folder();
+    fs::create_dir(data.join("b")).unwrap();
+    fs::write(data.join("a"), "one").unwrap();
+    fs::write(data.join("b").join("c"), "three").unwrap();
+    fs::write(data.join("d"), "").unwrap();
+    let survey = surveyed(&data);
+    let expected = estimate(&survey, &Progress::default()).unwrap();
+
+    let made = create(
+        &survey,
+        &expected,
+        &Options::default(),
+        &Numbering(Fake::default()),
+        &Progress::default(),
+    )
+    .unwrap();
+
+    let entries = survey.entries().iter();
+    let ids: Vec<_> = entries.map(Entry::archive_name).zip(made.ids).collect();
+    assert_eq!(
+        ids,
+        [
+            ("data/", None),
+            ("data/a", Some(3)),
+            ("data/b/", None),
+            ("data/b/c", Some(5)),
+            ("data/d", Some(0)),
+        ]
+    );
 }

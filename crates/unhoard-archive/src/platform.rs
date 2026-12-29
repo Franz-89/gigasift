@@ -18,20 +18,44 @@ pub trait Platform: Sync {
     /// Seconds to add to UTC to get the local time at that moment: zip dates are local.
     fn utc_offset(&self, unix_seconds: i64) -> i32;
 
-    /// The archive is written under its temporary name and is about to be checked. `file` is
-    /// the handle it was written through, still open, which tells which file it is whatever
-    /// has the name by now. A caller that has to know the archive stays as checked closes it,
-    /// keeps the same file from being written to, and returns a handle to check it through;
-    /// with none, what has the name is checked. It must stay free to be renamed and removed.
-    fn written(&self, _temporary: &Path, _file: File) -> Option<File> {
-        None
+    /// The archive is all written, under its temporary name, and is about to be
+    /// checked. `file` is the handle it was made with. The one returned must be of
+    /// the same file, whatever has the name by now: the archive is checked,
+    /// renamed and removed through it.
+    ///
+    /// A caller that has to know that the archive stays as checked exchanges the
+    /// handle for one that keeps others from writing. If that fails, any handle of
+    /// the file will do.
+    fn written(&self, _temporary: &Path, file: File) -> File {
+        file
     }
 
-    /// Renames a file to a name that must be free, in one atomic system call that
-    /// fails with [`io::ErrorKind::AlreadyExists`] if `to` exists: `MoveFileExW`
-    /// without `MOVEFILE_REPLACE_EXISTING` on Windows, `renamex_np` with
-    /// `RENAME_EXCL` on macOS.
-    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Gives the file that `file` is a handle of the name `to`, which must be free,
+    /// in one atomic system call that fails with [`io::ErrorKind::AlreadyExists`]
+    /// if `to` exists. The file was made as `from`, but somebody else may have put
+    /// another one there, which must be left alone.
+    ///
+    /// Windows renames through the handle. macOS and Linux rename by path only,
+    /// with `renamex_np` and `RENAME_EXCL` or `renameat2` and `RENAME_NOREPLACE`.
+    /// Look there right before that `from` leads to the file of the handle, by
+    /// device and inode, and fail if not. Look right after that `to` does: if not,
+    /// give what is there its old name back with the same call, and fail; if that
+    /// call fails too, leave it, with both paths in the error. A file put there
+    /// between the look and the call has the other name for that moment.
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Removes the file that `file` is a handle of, made as `path`, where another
+    /// one can be by now, which must be left alone.
+    ///
+    /// Windows removes through the handle. macOS and Linux remove by path only: look
+    /// there right before that `path` leads to the file of the handle, by device and
+    /// inode, and fail with [`io::ErrorKind::NotFound`] if not. A file put there
+    /// between the look and the call is lost, which no call can rule out.
+    fn remove(&self, file: &File, path: &Path) -> io::Result<()>;
+
+    /// The number of an open file on its volume. `None` in doubt, and where a
+    /// number does not stay with its file.
+    fn lasting_id(&self, file: &File) -> Option<u64>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
