@@ -548,9 +548,9 @@ pub fn comparing(files: u64, read: u64, most: u64, size: Sizes) -> String {
     format!("Comparing: {files} files, {read} of at most {most}")
 }
 
-pub const SEARCH_STOPPED: &str = "stopped, what was read so far is kept";
+pub const SEARCH_STOPPED: &str = "stopped";
 
-pub const SEARCH_STOPPED_AND_LOST: &str = "stopped";
+pub const SEARCH_STOPPED_AND_KEPT: &str = "stopped, what was read so far is kept";
 
 pub fn fingerprints_not_saved(why: &str) -> String {
     format!("what was read is not kept for the next search: {why}")

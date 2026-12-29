@@ -71,7 +71,7 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
     };
 
     let saved = Fingerprints::for_user();
-    let (report, unsaved) = {
+    let searched = {
         // Kept until the fingerprints are saved, so that Ctrl+C does not end the program.
         let progress = progress();
         let line = || {
@@ -91,13 +91,14 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
             )
         })
     };
-    if let Some(why) = &unsaved {
+    if let Some(why) = &searched.unsaved {
         warn(&words::fingerprints_not_saved(why));
     }
-    let Some(report) = report else {
-        let stopped = match unsaved {
-            None => words::SEARCH_STOPPED,
-            Some(_) => words::SEARCH_STOPPED_AND_LOST,
+    let Some(report) = searched.report else {
+        let stopped = if searched.kept {
+            words::SEARCH_STOPPED_AND_KEPT
+        } else {
+            words::SEARCH_STOPPED
         };
         say(&format!("unhoard: {stopped}"));
         return Ok(Exit::NotConfirmed);
@@ -111,8 +112,17 @@ pub fn run(args: &DuplicatesArgs, out: &mut impl Write) -> Result<Exit, Failure>
     Ok(Exit::Done)
 }
 
+struct Searched {
+    /// `None` if the search was stopped.
+    report: Option<Report>,
+    /// Whether there is something for the next search. Not on a disk whose file ids do not last.
+    kept: bool,
+    /// Why what was learned could not be saved.
+    unsaved: Option<String>,
+}
+
 /// Searches with what earlier searches of the volume learned, and keeps what this one did,
-/// also when it is stopped. `None` if it was, and why the keeping failed, if it did.
+/// also when it is stopped.
 fn search<S: Source>(
     tree: &Tree,
     source: &S,
@@ -120,7 +130,7 @@ fn search<S: Source>(
     saved: Option<&Fingerprints>,
     volume_id: u64,
     progress: &Progress,
-) -> (Option<Report>, Option<String>) {
+) -> Searched {
     let known = saved.map_or_else(Vec::new, |saved| saved.load(volume_id));
     let (report, learned) = match find(tree, source, options, &known, progress) {
         Ok(mut report) => {
@@ -136,7 +146,11 @@ fn search<S: Source>(
             .map(|error| error.to_string()),
         None => Some("LOCALAPPDATA does not name a folder".to_string()),
     };
-    (report, unsaved)
+    Searched {
+        report,
+        kept: unsaved.is_none() && !learned.is_empty(),
+        unsaved,
+    }
 }
 
 /// One file at a time unless the disk is known to serve several as fast.
@@ -384,7 +398,7 @@ mod tests {
             .unwrap();
         let source = DupeSource::new(&platform, &outcome.tree);
 
-        let (report, _) = search(
+        let searched = search(
             &outcome.tree,
             &source,
             &Options::default(),
@@ -394,7 +408,7 @@ mod tests {
         );
 
         drop(held);
-        let report = report.unwrap();
+        let report = searched.report.unwrap();
         assert_eq!(report.unread.len(), 1);
         let shown = text(&outcome.tree, &report, 20);
         assert!(shown.ends_with("\n1 file could not be read\n"), "{shown}");
@@ -452,7 +466,7 @@ mod tests {
         let read_by = |saved: Option<&Fingerprints>| {
             let progress = Progress::default();
             let source = DupeSource::new(&platform, &outcome.tree);
-            let (report, unsaved) = search(
+            let searched = search(
                 &outcome.tree,
                 &source,
                 &options,
@@ -460,8 +474,8 @@ mod tests {
                 volume_id,
                 &progress,
             );
-            assert_eq!(report.unwrap().groups.len(), 2);
-            (progress.bytes_done(), unsaved)
+            assert_eq!(searched.report.unwrap().groups.len(), 2);
+            (progress.bytes_done(), searched.kept)
         };
         let (from_nothing, _) = read_by(None);
 
@@ -472,7 +486,7 @@ mod tests {
             stop_at: 4,
             progress: &progress,
         };
-        let (report, unsaved) = search(
+        let searched = search(
             &outcome.tree,
             &stopping,
             &options,
@@ -481,8 +495,9 @@ mod tests {
             &progress,
         );
 
-        assert!(report.is_none());
-        assert_eq!(unsaved, None);
+        assert!(searched.report.is_none());
+        assert!(searched.kept);
+        assert_eq!(searched.unsaved, None);
         assert!(!saved.load(volume_id).is_empty());
         let (resumed, _) = read_by(Some(&saved));
         assert!(resumed < from_nothing, "{resumed} of {from_nothing}");
