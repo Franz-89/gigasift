@@ -16,7 +16,7 @@ use crate::act::ArchivePlatform;
 use crate::act::dupes::bins_below_the_root;
 use crate::act::places::{
     Below, KnownFolders, Looked, Protected, Share, descend, entry, is_remote, known_folder,
-    known_folders, resolve,
+    known_folders, names_of, resolve,
 };
 use crate::store::current_user;
 use crate::volume::QuietErrors;
@@ -249,7 +249,7 @@ fn real(path: &Path, local_only: bool) -> Option<PathBuf> {
 /// The nodes of `path`, which is at or below `root`.
 fn nodes(tree: &Tree, root: &Path, path: &Path) -> Option<Below> {
     let below = path.strip_prefix(root).ok()?;
-    Some(descend(tree, below))
+    Some(descend(tree, names_of(below)))
 }
 
 fn passage(tree: &Tree, root: &Path, folders: &Folders) -> Vec<NodeId> {

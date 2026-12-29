@@ -15,6 +15,7 @@ pub mod fingerprints;
 #[path = "../tests/support/junction.rs"]
 mod junction;
 mod local;
+pub mod locate;
 pub mod ntfs;
 mod relative;
 mod reparse;
