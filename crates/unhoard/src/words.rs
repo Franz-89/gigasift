@@ -552,11 +552,21 @@ pub fn group_heading(
     copies: usize,
     each: u64,
     recoverable: u64,
+    at_most: bool,
     size: Sizes,
 ) -> String {
     let kind = group_kind(kind);
+    let at_most = most(at_most, recoverable);
     let (each, recoverable) = (size(each), size(recoverable));
-    format!("{copies} {kind} of {each} each, {recoverable} recoverable")
+    format!("{copies} {kind} of {each} each, {at_most}{recoverable} recoverable")
+}
+
+/// Where a file can have a name that nothing saw, deleting a copy may free less than told.
+fn most(at_most: bool, bytes: u64) -> &'static str {
+    match at_most && bytes > 0 {
+        true => "at most ",
+        false => "",
+    }
 }
 
 pub fn proposed_to_stay(why: KeepReason) -> String {
@@ -564,12 +574,18 @@ pub fn proposed_to_stay(why: KeepReason) -> String {
 }
 
 /// What all the groups together would give back.
-pub fn groups_total(groups: usize, shown: usize, recoverable: u64, size: Sizes) -> String {
+pub fn groups_total(
+    groups: usize,
+    shown: usize,
+    recoverable: u64,
+    at_most: bool,
+    size: Sizes,
+) -> String {
     if groups == 0 {
         return "no duplicates found".to_owned();
     }
     let groups_text = counted(groups as u64, "group", "groups");
-    let recoverable = size(recoverable);
+    let recoverable = format!("{}{}", most(at_most, recoverable), size(recoverable));
     let shown = if shown < groups {
         format!(", {shown} shown")
     } else {
@@ -590,6 +606,41 @@ pub fn comparing(files: u64, read: u64, most: u64, size: Sizes) -> String {
     let (read, most) = (size(read), size(most));
     format!("Comparing: {files} files, {read} of at most {most}")
 }
+
+pub const WHICH_STAYS: &str = "Which copy stays? Type its number, Enter to skip this group, or q \
+                               to choose no more.";
+
+pub fn copy_stays(why: &str) -> String {
+    format!("stays: {why}")
+}
+
+pub const OTHER_NAMES: &str = "deleting it frees nothing: the file has other names";
+
+pub const OTHER_NAMES_INSIDE: &str = "holds files with other names, which free nothing";
+
+pub const CHOOSE_NOT_YES: &str =
+    "--yes cannot be used here: a person has to choose which copy stays";
+
+/// Why something is not offered for deletion for good.
+pub const LAST_COPY_CHANGED: &str =
+    "the copy that was to stay changed, so this would be its last copy";
+
+pub fn left_for_later(groups: usize) -> String {
+    let lie = match groups {
+        1 => "1 group lies".to_owned(),
+        groups => format!("{groups} groups lie"),
+    };
+    format!("{lie} in or around what was chosen above: left for a further run.")
+}
+
+pub const NOTHING_CHOSEN: &str = "Nothing was chosen to delete: nothing was done.";
+
+pub const LAST_COPY: &str = "it would delete the last copy of its group of duplicates";
+
+pub const LAST_COPY_NAME: &str = "last_copy";
+
+pub const NO_TERMINAL_TO_CHOOSE: &str =
+    "--delete needs a terminal, as a person has to choose which copy stays";
 
 pub const SEARCH_STOPPED: &str = "stopped";
 
@@ -1042,6 +1093,57 @@ pub fn rule_name(rule: RuleId) -> &'static str {
         RuleId::WindowsUpdates => "windows_updates",
         RuleId::VirtualDisk => "virtual_disk",
     }
+}
+
+/// What `suggest` says about the run as a whole. Headings and whole lines, unlike the rest.
+pub const NOTHING_SUGGESTED: &str = "Nothing to suggest here.";
+pub const CLOUD_DRIVE: &str = "This is a cloud drive, where deleting also deletes from the \
+                               cloud, so nothing is suggested.";
+pub const REMOVE_FIRST: &str = "first remove these, which are suggested above:";
+pub const THEN_ZIP: &str = "then zip these:";
+pub const SAFE_HEADING: &str = "Safe to delete";
+pub const REVIEW_HEADING: &str = "For you to judge";
+pub const INFORMATION_HEADING: &str = "For your information";
+pub const NOTHING_REMOVED: &str = "Nothing was removed.";
+pub const HOW_TO_DELETE: &[&str] = &[
+    "To delete what is proposed for deletion:",
+    "  unhoard delete <path>",
+];
+pub const HOW_TO_ZIP: &[&str] = &[
+    "To zip what is proposed for zipping:",
+    "  unhoard zip <path>",
+];
+pub const HOW_TO_FIND_COPIES: &[&str] = &[
+    "To look for copies of the same content:",
+    "  unhoard duplicates <drive or folder>",
+];
+pub const ONLY_A_FOLDER: &str = "Only this folder was looked at, not a whole volume: temporary \
+                                 files, the Recycle Bin, caches and the like outside it are not \
+                                 judged.";
+pub const ASKING_GIT: &str = "Asking Git what it tracks";
+pub const SUGGESTING_STOPPED: &str = "stopped";
+
+pub fn not_seen(places: u64, elevated: bool) -> String {
+    let places = counted(places, "place", "places");
+    let hint = match elevated {
+        true => "",
+        false => "; run as administrator to see more",
+    };
+    format!("{places} could not be read, and nothing in them can be suggested{hint}.")
+}
+
+pub fn not_estimated(folders: usize) -> String {
+    let folders = counted(folders as u64, "folder", "folders");
+    format!("There was no time to estimate a zip of {folders}.")
+}
+
+pub fn checking_use(items: usize) -> String {
+    let items = counted(items as u64, "item", "items");
+    format!("Checking what is in use: {items}")
+}
+
+pub fn estimating(done: usize, of: usize) -> String {
+    format!("Estimating zips: {done} of {of}")
 }
 
 /// Why this is proposed.

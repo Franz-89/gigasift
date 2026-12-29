@@ -5,7 +5,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use tempfile::TempDir;
@@ -745,6 +746,28 @@ fn a_zip_is_estimated_without_the_folders_to_be_removed() {
 }
 
 #[test]
+fn an_estimate_stops_with_the_progress_it_was_given() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir_all(folder.path().join("project")).unwrap();
+    fs::write(folder.path().join("project").join("file"), b"x").unwrap();
+    let sim = Sim::new();
+    let tree = scan(folder.path());
+    let stop = Arc::new(Progress::default());
+    let known = sim
+        .gather(&tree, folder.path(), &nothing_protected())
+        .stopping_with(stop.clone());
+    let question = Question::ZipSaving {
+        folder: node(&tree, "project"),
+        without: Vec::new(),
+    };
+    assert!(known.answer(&tree, &question, later()).is_some());
+
+    stop.cancel();
+
+    assert_eq!(known.answer(&tree, &question, later()), None);
+}
+
+#[test]
 fn a_file_that_is_only_away_for_now_gets_no_answer_for_its_zip() {
     let folder = tempfile::tempdir().unwrap();
     let project = folder.path().join("project");
@@ -932,6 +955,12 @@ fn a_running_program_is_listed_and_holds_its_file_and_its_folder() {
     assert_eq!(scanned.in_use("work"), Some(false));
 }
 
+/// What is said of one item alone.
+fn used(entries: &in_use::Entries, deadline: Instant) -> Result<bool, Untold> {
+    let items = [Ok(entries)].into_iter();
+    in_use::used_each(items, deadline, &Progress::default())[0]
+}
+
 fn open_folder(path: &Path) -> File {
     let mut options = OpenOptions::new();
     options.access_mode(in_use::FOLDER_ACCESS);
@@ -952,10 +981,111 @@ fn what_vanishes_is_beyond_the_limit_or_takes_too_long_gets_no_answer() {
     assert_eq!(listed(3, later).err(), Some(Untold::TooMuch));
     assert_eq!(listed(4, Instant::now()).err(), Some(Untold::TooMuch));
     let entries = listed(4, later).unwrap();
-    assert_eq!(in_use::used(&entries, later), Ok(false));
-    assert_eq!(in_use::used(&entries, Instant::now()), Err(Untold::TooMuch));
+    assert_eq!(used(&entries, later), Ok(false));
+    assert_eq!(used(&entries, Instant::now()), Err(Untold::TooMuch));
     fs::remove_file(folder.path().join("two")).unwrap();
-    assert_eq!(in_use::used(&entries, later), Err(Untold::Doubt));
+    assert_eq!(used(&entries, later), Err(Untold::Doubt));
+}
+
+/// Single files of `folder`, then one folder of `inside` files, ready to be asked about.
+fn items(folder: &Path, single: usize, inside: usize) -> Vec<Result<in_use::Entries, Untold>> {
+    let job = folder.join("job");
+    fs::create_dir_all(&job).unwrap();
+    for number in 0..inside {
+        fs::write(job.join(number.to_string()), b"x").unwrap();
+    }
+    let mut items = Vec::new();
+    for number in 0..single {
+        let file = folder.join(number.to_string());
+        fs::write(&file, b"x").unwrap();
+        items.push(in_use::entries(File::open(file).unwrap(), 1, later()));
+    }
+    let most = in_use::MOST_ENTRIES;
+    items.push(in_use::entries(open_folder(&job), most, later()));
+    items
+}
+
+#[test]
+fn questions_of_several_items_are_under_way_together_and_never_more_than_the_limit() {
+    let folder = tempfile::tempdir().unwrap();
+    let under_way = AtomicUsize::new(0);
+    let most = AtomicUsize::new(0);
+    let asked = AtomicUsize::new(0);
+    let ask = |_: &File| {
+        most.fetch_max(
+            under_way.fetch_add(1, Ordering::SeqCst) + 1,
+            Ordering::SeqCst,
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        under_way.fetch_sub(1, Ordering::SeqCst);
+        asked.fetch_add(1, Ordering::SeqCst);
+        Ok(false)
+    };
+    // Single files only: each of them is one question.
+    let mut single = items(folder.path(), 24, 0);
+    single.pop();
+
+    let found = in_use::used_each_by(single.into_iter(), later(), &Progress::default(), &ask);
+
+    assert_eq!(found, [Ok(false); 24]);
+    assert_eq!(asked.load(Ordering::SeqCst), 24);
+    let most_single = most.swap(0, Ordering::SeqCst);
+    assert!(
+        (2..=in_use::THREADS).contains(&most_single),
+        "{most_single}"
+    );
+
+    let other = tempfile::tempdir().unwrap();
+    let mixed = items(other.path(), 8, 40);
+    in_use::used_each_by(mixed.into_iter(), later(), &Progress::default(), &ask);
+    let most_mixed = most.load(Ordering::SeqCst);
+    assert!(most_mixed <= in_use::THREADS, "{most_mixed}");
+}
+
+#[test]
+fn what_is_not_asked_to_the_end_is_never_said_to_be_free() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut all = items(folder.path(), 3, 40);
+    // The folder first, so that the others come after the stop.
+    all.rotate_right(1);
+    let stop = Progress::default();
+    let ask = |_: &File| {
+        stop.cancel();
+        Ok(false)
+    };
+
+    let found = in_use::used_each_by(all.into_iter(), later(), &stop, &ask);
+
+    assert_eq!(found, [Err(Untold::TooMuch); 4]);
+}
+
+#[test]
+fn each_of_several_items_has_its_own_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    for file in ["held", "free", "gone"] {
+        fs::write(folder.path().join(file), b"x").unwrap();
+    }
+    let scanned = Scanned::of(folder.path());
+    let known = scanned
+        .sim
+        .gather(&scanned.tree, &scanned.root, &nothing_protected());
+    let [held, free, gone] = ["held", "free", "gone"].map(|path| node(&scanned.tree, path));
+    fs::remove_file(folder.path().join("gone")).unwrap();
+    let holder = Probe::holding(&folder.path().join("held"));
+
+    let nodes = [held, gone, free, NodeId(u32::MAX)];
+    let told = known.answers_in_use(&scanned.tree, &nodes, later());
+    let late = known.answers_in_use(&scanned.tree, &nodes, Instant::now());
+    drop(holder);
+
+    assert_eq!(
+        told,
+        [Answer::InUse(held, true), Answer::InUse(free, false)]
+    );
+    assert_eq!(
+        late,
+        [Answer::InUseUnknown(held), Answer::InUseUnknown(free)]
+    );
 }
 
 #[test]
@@ -969,7 +1099,7 @@ fn what_is_away_by_the_time_it_is_asked_about_gets_no_answer() {
     let single = listed(File::open(&file).unwrap());
 
     set_attributes(&file, FILE_ATTRIBUTE_OFFLINE);
-    let answers = [in_use::used(&whole, later), in_use::used(&single, later)];
+    let answers = [used(&whole, later), used(&single, later)];
     set_attributes(&file, FILE_ATTRIBUTE_NORMAL);
 
     assert_eq!(answers, [Err(Untold::Doubt); 2]);
@@ -999,7 +1129,7 @@ fn measure_the_search_for_open_files() {
         let later = start + Duration::from_secs(600);
         let entries = in_use::entries(open_folder(folder.path()), in_use::MOST_ENTRIES, later);
         let entries = entries.unwrap_or_else(|untold| panic!("{untold:?}"));
-        assert_eq!(in_use::used(&entries, later), Ok(false));
+        assert_eq!(used(&entries, later), Ok(false));
         println!("{round}: {count} files in {:?}", start.elapsed());
     }
 }

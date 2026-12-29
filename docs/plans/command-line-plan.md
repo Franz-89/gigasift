@@ -110,10 +110,10 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 
 `duplicates <disco o cartella> [--min-size N] [--top N] [--delete] [--json]`
 
-- [ ] **Passo 1:** test: gruppi per spazio recuperabile, copia proposta con il motivo, file non letti contati, cartelle di sistema escluse; una cartella scelta dentro i dati delle app viene cercata, con un avviso; Ctrl+C salva le impronte e il giro dopo non rilegge.
-- [ ] **Passo 2:** ricerca con `DupeSource`; un lettore sui dischi rotanti, quattro sugli altri, da confermare misurando. In `unhoard-win`, una funzione pubblica che dà le cartelle di passaggio (Download, Desktop, temporanee).
-- [ ] **Passo 3:** test di `--delete`: Invio salta, numero fuori elenco richiede, gruppo interno non proposto, copia tenuta cambiata prima dell'azione (elemento lasciato e detto), `--yes` rifiutato.
-- [ ] **Passo 4:** `--delete` con la sequenza di 2.2 e i gruppi passati a `operate`.
+- [x] **Passo 1:** test: gruppi per spazio recuperabile, copia proposta con il motivo, file non letti contati, cartelle di sistema escluse; una cartella scelta dentro i dati delle app viene cercata, con un avviso; Ctrl+C salva le impronte e il giro dopo non rilegge.
+- [x] **Passo 2:** ricerca con `DupeSource`; un lettore sui dischi rotanti, quattro sugli altri, da confermare misurando. In `unhoard-win`, una funzione pubblica che dà le cartelle di passaggio (Download, Desktop, temporanee).
+- [x] **Passo 3:** test di `--delete`: Invio salta, numero fuori elenco richiede, gruppo interno non proposto, copia tenuta cambiata prima dell'azione (elemento lasciato e detto), `--yes` rifiutato.
+- [x] **Passo 4:** `--delete` con la sequenza di 2.2 e i gruppi passati a `operate`.
 
 ## Fase 4: suggerimenti
 
@@ -131,9 +131,9 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 
 `suggest <disco o cartella> [--json] [--top N]`
 
-- [ ] **Passo 1:** test: tre livelli separati, motivo e conseguenza per ogni regola, spazio delle informazioni mai sommato, `after` detto prima dello zip, nota quando il volume non è intero, nessun suggerimento su un'unità cloud, domande e risposte fino alla fine.
-- [ ] **Passo 2:** il comando. In fondo dice come agire: `unhoard delete <path>`, `unhoard zip <path>`.
-- [ ] **Passo 3:** prova in sola lettura su questo PC: tempi, e controllo che nulla di ciò che è "Safe" sia da tenere. Risultati senza nomi di file.
+- [x] **Passo 1:** test: tre livelli separati, motivo e conseguenza per ogni regola, spazio delle informazioni mai sommato, `after` detto prima dello zip, nota quando il volume non è intero, nessun suggerimento su un'unità cloud, domande e risposte fino alla fine.
+- [x] **Passo 2:** il comando. In fondo dice come agire: `unhoard delete <path>`, `unhoard zip <path>`.
+- [x] **Passo 3:** prova in sola lettura su questo PC: tempi, e controllo che nulla di ciò che è "Safe" sia da tenere. Risultati senza nomi di file.
 
 ## Fase 5: chiusura
 

@@ -592,6 +592,8 @@ fn duplicates_finds_two_copies_and_keeps_what_it_read_for_the_next_time() {
         assert_eq!(output.status.code(), Some(0), "run {run}: {errors}");
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["group_count"], 1, "run {run}: {errors}");
+        // A folder is walked, so not every name of its files is known.
+        assert_eq!(report["recoverable_at_most"], true);
         let members = report["groups"][0]["members"].as_array().unwrap();
         assert_eq!(members.len(), 2);
         assert!(members[0].as_str().unwrap().ends_with("\\one.bin"));
@@ -618,4 +620,25 @@ fn duplicates_says_why_it_does_not_search_a_folder_of_windows() {
     assert!(output.stdout.is_empty());
     let errors = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(errors.contains("nothing is searched here"), "{errors}");
+}
+
+/// With no terminal nobody can choose, which is told before the search, as that can take long.
+#[test]
+fn duplicates_delete_needs_a_terminal_and_searches_nothing_without_one() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(files.path().join(name), vec![7_u8; 2 << 20]).unwrap();
+    }
+    let folder = files.path().to_str().unwrap();
+
+    let output = unhoard_keeping_in(data.path(), &["duplicates", folder, "--delete"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(errors.contains("--delete needs a terminal"), "{errors}");
+    // No search, and no scan of it, was kept.
+    assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(files.path()).unwrap().count(), 2);
 }
