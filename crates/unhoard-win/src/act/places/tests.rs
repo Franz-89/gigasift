@@ -1024,6 +1024,7 @@ fn a_blocked_place_of_unknown_position_is_never_dropped() {
         hidden: vec![super::Hidden {
             spelled: PathBuf::from(r"C:\Windows"),
             above: None,
+            way: Vec::new(),
             excusable: false,
         }],
         missing: Vec::new(),
@@ -1837,6 +1838,9 @@ fn a_program_registered_elsewhere_that_cannot_be_followed_stops_nothing() {
     let circle = sim.at(r"Tools\circle");
     junction(&circle, &circle);
     let inner = sim.at(r"Program Files\circle");
+    // Made before what it leads to goes round.
+    let alias = sim.at(r"Tools\alias");
+    junction(&alias, &inner);
     junction(&inner, &inner);
     let tree = scan(&sim.root);
     let protect_with = |install: PathBuf| {
@@ -1855,6 +1859,17 @@ fn a_program_registered_elsewhere_that_cannot_be_followed_stops_nothing() {
         );
     }
 
+    // A registration that leads into `Program Files`, or is spelled another way, counts too.
+    let mut verbatim = OsString::from(r"\\?\");
+    verbatim.push(inner.join("App"));
+    for install in [alias.join("App"), PathBuf::from(verbatim)] {
+        let result = protect_with(install.clone());
+        assert!(
+            matches!(result, Err(PlacesError::Unreadable(_))),
+            "not refused: {install:?}, {result:?}"
+        );
+    }
+
     // Lost at the root of the volume, which is around `Program Files`.
     fs::create_dir_all(sim.at(r"Shut\App")).unwrap();
     let tree = scan(&sim.root);
@@ -1865,6 +1880,28 @@ fn a_program_registered_elsewhere_that_cannot_be_followed_stops_nothing() {
     pc.installs = vec![sim.at(r"Shut\App").into()];
     let result = protect(&tree, &sim.root, &once(pc)).map(|_| ());
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn what_is_registered_may_be_in_a_folder_however_it_is_spelled() {
+    let within = |path: &str| super::may_be_within(Path::new(path), Path::new(r"C:\Program Files"));
+    for path in [
+        r"c:\PROGRAM FILES\App",
+        r"\\?\C:\Program Files\App",
+        r"\\?\C:\Tools\..\Program Files\App",
+        // A short name can stand for any.
+        r"C:\PROGRA~1\App",
+    ] {
+        assert!(within(path), "{path}");
+    }
+    for path in [
+        r"C:\Tools\App",
+        r"D:\Program Files\App",
+        r"C:\Users\LONGNA~1\Program Files",
+        r"C:\Program~Files\App",
+    ] {
+        assert!(!within(path), "{path}");
+    }
 }
 
 /// The tree of everything below `root`, and further entries, each by the folder it is in.

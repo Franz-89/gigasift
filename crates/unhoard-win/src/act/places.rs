@@ -14,7 +14,7 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use unhoard_actions::{Place, PlaceKind};
 use unhoard_core::record::Flags;
@@ -171,6 +171,8 @@ struct Hidden {
     spelled: PathBuf,
     /// The folder it lies below, if even that is known.
     above: Option<PathBuf>,
+    /// The links that were passed on the way to it, where they are.
+    way: Vec<PathBuf>,
     /// A certain protection around `above` is enough.
     excusable: bool,
 }
@@ -196,6 +198,7 @@ impl Finder {
     fn add(&mut self, path: &Path, kind: PlaceKind) -> bool {
         let Walked { looked, links } = resolve(path, self.local_only);
         let followed = !links.is_empty();
+        let way = links.clone();
         self.found.extend(links.into_iter().map(|link| Location {
             path: link,
             spelled: path.to_path_buf(),
@@ -212,6 +215,7 @@ impl Finder {
             Looked::Blocked { above } => self.hidden.push(Hidden {
                 spelled: path.to_path_buf(),
                 above,
+                way,
                 excusable: false,
             }),
             Looked::Absent | Looked::Remote => return followed,
@@ -232,6 +236,7 @@ impl Finder {
         self.hidden.push(Hidden {
             spelled: PathBuf::from(raw),
             above: None,
+            way: Vec::new(),
             excusable: false,
         });
     }
@@ -541,19 +546,22 @@ fn programs(finder: &mut Finder, pc: &Pc) {
     // One that cannot be seen matters only if it may be a program folder, and
     // then only to a scan that has to do with `Program Files`.
     if roots.iter().any(|root| finder.concerns(root)) {
-        // Where the way is lost outside of it, only what is registered inside counts.
-        let registered = |path: &Path| {
+        // Where the way is lost outside of it, only what is registered inside, or was on
+        // its way through it, counts.
+        let may_be_inside = |path: &Path| {
             let mut folders = pc.program_files.iter().chain(&roots);
-            folders.any(|folder| spelled_within(path, folder))
+            folders.any(|folder| may_be_within(path, folder))
+        };
+        let registered = |program: &Hidden| {
+            may_be_inside(&program.spelled) || program.way.iter().any(|link| may_be_inside(link))
         };
         let hidden = own
             .hidden
             .into_iter()
             .filter(|program| match &program.above {
-                None => registered(&program.spelled),
+                None => registered(program),
                 Some(above) => roots.iter().any(|root| {
-                    above.starts_with(root)
-                        || root.starts_with(above) && registered(&program.spelled)
+                    above.starts_with(root) || root.starts_with(above) && registered(program)
                 }),
             });
         finder.hidden.extend(hidden.map(|program| Hidden {
@@ -564,13 +572,44 @@ fn programs(finder: &mut Finder, pc: &Pc) {
     finder.missing.extend(own.missing);
 }
 
-/// Whether the text of `path` puts it below `folder`, in any case.
-fn spelled_within(path: &Path, folder: &Path) -> bool {
+/// Whether what is at `path`, going by its text alone, may lie in `folder`: in any case,
+/// however the drive is written, and with a short name standing for any.
+fn may_be_within(path: &Path, folder: &Path) -> bool {
+    let path = system::collapsed(path);
     let mut path = path.components();
     folder.components().all(|part| {
-        path.next()
-            .is_some_and(|other| part.as_os_str().eq_ignore_ascii_case(other.as_os_str()))
+        path.next().is_some_and(|other| match (part, other) {
+            (Component::Prefix(part), Component::Prefix(other)) => {
+                drive(part.kind()) == drive(other.kind())
+            }
+            (part, other) => {
+                part.as_os_str().eq_ignore_ascii_case(other.as_os_str())
+                    || is_short(other.as_os_str())
+            }
+        })
     })
+}
+
+/// A prefix with `\\?\C:` as `C:`, and letters in one case.
+fn drive(prefix: Prefix<'_>) -> Vec<u8> {
+    match prefix {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            vec![letter.to_ascii_uppercase(), b':']
+        }
+        Prefix::Verbatim(name) => name.as_encoded_bytes().to_ascii_lowercase(),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            let names = [server.as_encoded_bytes(), share.as_encoded_bytes()];
+            names.join(&b'\\').to_ascii_lowercase()
+        }
+        Prefix::DeviceNS(name) => name.as_encoded_bytes().to_ascii_lowercase(),
+    }
+}
+
+/// Whether a name may be a short one, as `PROGRA~1`: a tilde with a digit after it.
+fn is_short(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
 /// The nodes of the positions found.

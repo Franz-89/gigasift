@@ -177,7 +177,7 @@ fn normal(path: &Path) -> Option<PathBuf> {
 
 /// `.` and `..` taken away by the text alone, which Windows does not do for a
 /// `\\?\` path.
-fn collapsed(path: &Path) -> PathBuf {
+pub(super) fn collapsed(path: &Path) -> PathBuf {
     let mut kept: Vec<Component<'_>> = Vec::new();
     for component in path.components() {
         match component {
