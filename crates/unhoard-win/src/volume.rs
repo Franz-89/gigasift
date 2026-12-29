@@ -506,7 +506,15 @@ impl Drop for VolumeSearch {
 }
 
 /// Every path a volume is mounted at; `name` is its null-terminated `\\?\Volume{...}\` name.
-pub(crate) fn mount_points(name: &[u16]) -> Vec<String> {
+fn mount_points(name: &[u16]) -> Vec<String> {
+    let paths = mount_paths(name).into_iter();
+    paths
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// [`mount_points`] as Windows gives them, for who is to open one.
+pub(crate) fn mount_paths(name: &[u16]) -> Vec<OsString> {
     let mut paths = vec![0u16; 261];
     loop {
         let mut needed = 0;
@@ -704,11 +712,11 @@ fn text(buffer: &[u16]) -> String {
 }
 
 /// A list of null-terminated texts, ended by an empty one.
-fn texts(buffer: &[u16]) -> Vec<String> {
+fn texts(buffer: &[u16]) -> Vec<OsString> {
     buffer
         .split(|&unit| unit == 0)
         .take_while(|part| !part.is_empty())
-        .map(String::from_utf16_lossy)
+        .map(OsString::from_wide)
         .collect()
 }
 

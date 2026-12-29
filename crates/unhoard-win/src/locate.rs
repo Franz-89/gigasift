@@ -1,25 +1,126 @@
 //! From paths that a person typed to the folders to scan, and to the entries of their trees.
 //!
 //! A path is followed entry by entry, as far as its folder: every link on that way, so that what
-//! is found is where it really lies, and none to a server unless the path itself names one. The
-//! entry at its end is not followed. The names are those that the disk lists, and from here on
-//! they are compared byte for byte.
+//! is found is where it really lies. None leads to a server from this computer, or away from the
+//! share that the path names. The folder found is then opened name by name, each within the one
+//! before, and the entry at the end of the path within it, without following it: what is told
+//! of it is what that handle and the listing of that folder agree on. The names are those of the
+//! disk, and from here on they are compared byte for byte.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 
+use unhoard_actions::Kind;
 use unhoard_core::tree::{NodeId, Tree};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_READ_ATTRIBUTES,
+};
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 
+use crate::act::item::{self, FOLDER_ACCESS, ask, link_data, place_of};
 use crate::act::places::descend;
 use crate::act::places::system::{
-    self, Looked, collapsed, followed, is_absence, is_remote, resolve,
+    Looked, collapsed, followed, is_absence, is_remote, names_volume, resolve_typed,
 };
-use crate::volume::{QuietErrors, mount_points};
-use crate::walk::{absolute, verbatim};
+use crate::local::substitute_name;
+use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
+use crate::volume::{QuietErrors, mount_paths, volume_name};
+use crate::walk::{
+    Identity, Listing, Read, absolute, identity_of, os_name, verbatim, volume_facts,
+};
+
+/// Room for the listing of one entry, whose name has at most 255 characters.
+const ONE_ENTRY_WORDS: usize = 128;
+
+/// Why a path names nothing that can be chosen. It is the error inside the [`io::Error`] that
+/// [`roots`] gives with such a path, unless it is one of Windows itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Nul,
+    Wildcard,
+    Device,
+    /// The root of a drive, share or volume.
+    Root,
+    /// A folder in which a volume is mounted.
+    MountedVolume,
+    /// The path is written as that of a folder, and names a file.
+    NotAFolder,
+    Nothing,
+    LinkToServer,
+    /// A link on a share that leads to another server or share, or to this computer.
+    LinkOffShare,
+    Unreadable,
+    /// What was opened and what its folder lists cannot be told to be one, as on FAT.
+    Unsure,
+    /// A folder on the way was exchanged or moved while it was being read.
+    Changed,
+    NoMount,
+    UnknownVolume,
+}
+
+impl Refusal {
+    fn kind(self) -> io::ErrorKind {
+        match self {
+            Self::Nul | Self::Wildcard | Self::Device | Self::Root | Self::MountedVolume => {
+                io::ErrorKind::InvalidInput
+            }
+            Self::NotAFolder => io::ErrorKind::NotADirectory,
+            Self::Nothing => io::ErrorKind::NotFound,
+            Self::Unreadable => io::ErrorKind::PermissionDenied,
+            Self::LinkToServer
+            | Self::LinkOffShare
+            | Self::Unsure
+            | Self::Changed
+            | Self::NoMount
+            | Self::UnknownVolume => io::ErrorKind::Other,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Nul => "a path cannot hold the character with the number zero",
+            Self::Wildcard => {
+                "Unhoard does not expand * or ?: give each file or folder by its full name"
+            }
+            Self::Device => "this is the name of a device, not of a file or folder",
+            Self::Root => "the root of a drive or of a volume cannot be chosen",
+            Self::MountedVolume => {
+                "this is the root of a volume mounted in a folder, which cannot be chosen"
+            }
+            Self::NotAFolder => "this is a file, not a folder",
+            Self::Nothing => "there is nothing by this path",
+            Self::LinkToServer => "a link on the way leads to a server, which is not followed",
+            Self::LinkOffShare => {
+                "a link on the way leads to another server or share, or to this computer, \
+                 which is not followed"
+            }
+            Self::Unreadable => "Windows does not let the way to it be read",
+            Self::Unsure => "Windows does not tell for certain which entry this is",
+            Self::Changed => "a folder on the way changed while it was being read",
+            Self::NoMount => "its volume has no drive letter and is in no folder",
+            Self::UnknownVolume => "Windows does not tell which volume it is on",
+        })
+    }
+}
+
+impl Error for Refusal {}
+
+impl From<Refusal> for io::Error {
+    fn from(why: Refusal) -> Self {
+        io::Error::new(why.kind(), why)
+    }
+}
 
 /// The items of one volume, and what to scan to act on them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +138,7 @@ struct Spot {
     volume: OsString,
     /// From there to the item: never empty.
     names: Vec<OsString>,
+    directory: bool,
 }
 
 #[derive(Default)]
@@ -54,14 +156,14 @@ pub fn roots(paths: &[PathBuf]) -> (Vec<Located>, Vec<(PathBuf, io::Error)>) {
     let mut seen = HashSet::new();
     let mut failed = Vec::new();
     for typed in paths {
-        let Spot { volume, names } = match spot(typed) {
+        let Spot { volume, names, .. } = match spot(typed) {
             Ok(spot) => spot,
             Err(error) => {
                 failed.push((typed.clone(), error));
                 continue;
             }
         };
-        let group = *by_volume.entry(volume.clone()).or_insert_with(|| {
+        let group = *by_volume.entry(group_key(&volume)).or_insert_with(|| {
             groups.push(Group {
                 volume,
                 items: Vec::new(),
@@ -87,8 +189,9 @@ pub fn node(tree: &Tree, item: &Path) -> Option<NodeId> {
     if !root.ends_with(b"\\") {
         rest = rest.strip_prefix(b"\\")?;
     }
-    match descend(tree, rest.split(|&byte| byte == b'\\')).nodes[..] {
-        [node] => Some(node),
+    let below = descend(tree, rest.split(|&byte| byte == b'\\'));
+    match below.nodes[..] {
+        [node] if !below.doubled => Some(node),
         _ => None,
     }
 }
@@ -132,81 +235,211 @@ fn joined(volume: &OsStr, names: &[OsString]) -> OsString {
     path
 }
 
+/// Servers and shares are the same in any case. Nothing else is.
+fn group_key(volume: &OsStr) -> OsString {
+    if volume.as_encoded_bytes().starts_with(br"\\") {
+        volume.to_ascii_lowercase()
+    } else {
+        volume.to_os_string()
+    }
+}
+
 fn spot(typed: &Path) -> io::Result<Spot> {
+    if typed.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(Refusal::Nul.into());
+    }
     if has_wildcard(typed) {
-        return Err(invalid(
-            "Unhoard does not expand * or ?: give each file or folder by its full name",
-        ));
+        return Err(Refusal::Wildcard.into());
     }
     let full = collapsed(&absolute(typed)?);
     if let Some(Component::Prefix(prefix)) = full.components().next()
         && matches!(prefix.kind(), Prefix::DeviceNS(_))
     {
-        return Err(invalid(
-            "this is the name of a device, not of a file or folder",
-        ));
+        return Err(Refusal::Device.into());
     }
-    let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
-        return Err(invalid(
-            "the root of a drive or of a volume cannot be chosen",
-        ));
-    };
-    // No entry has such a name: it is that of a stream of a file, or of a drive, which would
-    // lead away from here if it were put behind a folder.
-    let colon = |component| matches!(component, Component::Normal(name) if name.as_encoded_bytes().contains(&b':'));
-    if full.components().any(colon) {
-        return Err(nothing_there());
+    let spot = find(&full)?;
+    // Windows takes `file\.` and `file\..` as the text says, but the one who wrote it meant a
+    // folder.
+    if let Some(before) = before_dots(typed) {
+        let before = collapsed(&absolute(&before)?);
+        if before.file_name().is_some() && !find(&before)?.directory {
+            return Err(Refusal::NotAFolder.into());
+        }
     }
-    let folder = match resolve(parent, !is_remote(&full)).looked {
-        Looked::Found { real, file: false } => real,
-        Looked::Found { file: true, .. } | Looked::Absent => return Err(nothing_there()),
-        Looked::Remote => {
-            return Err(io::Error::other(
-                "a link on the way leads to a server, which is not followed",
-            ));
-        }
-        Looked::Blocked { .. } => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Windows does not let the way to it be read",
-            ));
-        }
-    };
-    let mut names: Vec<OsString> = folder
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.to_os_string()),
-            _ => None,
-        })
-        .collect();
-    let volume = volume_root(&folder)?;
+    Ok(spot)
+}
 
-    let at = PathBuf::from(joined(folder.as_os_str(), &[name.to_os_string()]));
-    let entry = system::entry(&at).map_err(|error| {
-        if is_absence(&error) {
-            nothing_there()
-        } else {
-            error
+/// What the separators, `.` and `..` at the end of a path are written after: `None` if there are
+/// none, or nothing before them.
+fn before_dots(typed: &Path) -> Option<PathBuf> {
+    let written = typed.as_os_str().as_encoded_bytes();
+    let mut rest = written;
+    loop {
+        rest = match rest {
+            [head @ .., b'\\' | b'/']
+            | [head @ .., b'\\' | b'/', b'.']
+            | [head @ .., b'\\' | b'/', b'.', b'.'] => head,
+            _ => break,
+        };
+    }
+    (rest.len() < written.len() && !rest.is_empty()).then(|| os_name(rest).into())
+}
+
+fn find(full: &Path) -> io::Result<Spot> {
+    let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
+        return Err(Refusal::Root.into());
+    };
+    // No entry has such a name: it is that of a stream of a file, of a drive, which would lead
+    // away from here if it were put behind a folder, or one that stands for others.
+    let odd = |component| {
+        matches!(component, Component::Normal(name)
+            if name.as_encoded_bytes().iter().any(|byte| b":<>\"".contains(byte)))
+    };
+    if full.components().any(odd) {
+        return Err(Refusal::Nothing.into());
+    }
+    let real = match resolve_typed(parent) {
+        Looked::Found { real, file: false } => real,
+        Looked::Found { file: true, .. } | Looked::Absent => return Err(Refusal::Nothing.into()),
+        Looked::Remote => {
+            let why = if is_remote(full) {
+                Refusal::LinkOffShare
+            } else {
+                Refusal::LinkToServer
+            };
+            return Err(why.into());
         }
-    })?;
+        Looked::Blocked { .. } => return Err(Refusal::Unreadable.into()),
+    };
+    let volume = volume_root(&real)?;
+    let mut top = PathBuf::new();
+    let mut names = Vec::new();
+    for component in real.components() {
+        match component {
+            Component::Normal(name) => names.push(name.to_os_string()),
+            other => top.push(other),
+        }
+    }
+    let folder = held(&top, &names)?;
+
+    // Itself, never what it leads to.
+    let entry = open_at(
+        &folder,
+        name,
+        FILE_READ_ATTRIBUTES,
+        SHARE_ALL,
+        FILE_OPEN_NO_RECALL,
+    )
+    .map_err(absent)?;
+    let listed = listed(&folder, name)?;
+    let hard_links = volume_facts(&folder)
+        .map_err(|error| io::Error::other(error.to_string()))?
+        .hard_links;
+    let mut place = place_of(&folder)?;
+    item::descend(&mut place, &listed.name);
+    // A share may list no ids: then the name that is listed is asked who it is, too.
+    let listed_id = match listed.file_id {
+        Some(id) => Some(id),
+        None => open_at(
+            &folder,
+            &listed.name,
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN_NO_RECALL,
+        )
+        .map(|named| identity_of(&named).map(|identity| identity.id))
+        .map_err(absent)?,
+    };
+    // The place is by the name that was opened: of a file with several, the one that was typed.
+    if !same_file(hard_links, listed_id, identity_of(&entry)) || place_of(&entry)? != place {
+        return Err(Refusal::Unsure.into());
+    }
+
     // Such a folder stands for all that is on the other volume: taking it for a mere link would
     // be a surprise.
-    if entry.link && is_volume_root(&followed(&folder, &fs::read_link(&at)?)) {
-        return Err(invalid(
-            "this is the root of a volume mounted in a folder, which cannot be chosen",
-        ));
+    if listed.tag == IO_REPARSE_TAG_MOUNT_POINT {
+        let data = link_data(&entry, Kind::Link)?.unwrap_or_default();
+        let Some((target, _)) = substitute_name(listed.tag, &data) else {
+            return Err(Refusal::Unsure.into());
+        };
+        let target = PathBuf::from(OsString::from_wide(&target));
+        if is_volume_root(&followed(&real, &target)) {
+            return Err(Refusal::MountedVolume.into());
+        }
     }
-    let written = typed.as_os_str().as_encoded_bytes();
-    if matches!(written.last(), Some(b'\\' | b'/'))
-        && entry.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            "this is a file, not a folder",
-        ));
+    names.push(listed.name);
+    Ok(Spot {
+        volume,
+        names,
+        directory: listed.attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+    })
+}
+
+/// Opens the folder that is reached from the root `top` of a volume or share by these names, one
+/// within the other, so that no link and nothing else that takes the place of one on the way is
+/// gone through. It cannot be renamed or removed while it is open.
+fn held(top: &Path, names: &[OsString]) -> io::Result<File> {
+    // Only the last one is listed: the others are asked no more than it takes to pass them.
+    let access = |last| {
+        if last {
+            FOLDER_ACCESS
+        } else {
+            FILE_READ_ATTRIBUTES
+        }
+    };
+    let mut folder = OpenOptions::new()
+        .access_mode(access(names.is_empty()))
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL)
+        .open(top)?;
+    let mut place = place_of(&folder)?;
+    for (at, name) in names.iter().enumerate() {
+        let last = at + 1 == names.len();
+        let share = if last { SHARE_FOLDER } else { SHARE_ALL };
+        let opened = open_at(&folder, name, access(last), share, FILE_OPEN_NO_RECALL);
+        folder = opened.map_err(absent)?;
+        if ask(&folder)?.kind != Kind::Directory {
+            return Err(Refusal::Changed.into());
+        }
+        item::descend(&mut place, name);
     }
-    names.push(entry.name);
-    Ok(Spot { volume, names })
+    if place_of(&folder)? != place {
+        return Err(Refusal::Changed.into());
+    }
+    Ok(folder)
+}
+
+/// What an open folder lists for `name`, in any case and also by a short name. The folder must
+/// not have been listed through this handle before.
+fn listed(folder: &File, name: &OsStr) -> io::Result<crate::walk::Entry> {
+    let mut buffer = [0u64; ONE_ENTRY_WORDS];
+    let mut listing = Listing::new(true);
+    loop {
+        match listing.read_named(folder, name, &mut buffer)? {
+            Read::Entries(entries, 0) => {
+                if let Some(entry) = entries.into_iter().next() {
+                    return Ok(entry);
+                }
+            }
+            Read::Entries(..) => return Err(Refusal::Unsure.into()),
+            Read::IdsRefused => {}
+            Read::End => return Err(Refusal::Nothing.into()),
+        }
+    }
+}
+
+/// Whether the entry listed is the one opened, as far as their ids tell. Where a file cannot
+/// have several names, as on FAT, an id is only a place and tells nothing for certain.
+fn same_file(hard_links: bool, listed: Option<[u8; 16]>, opened: Option<Identity>) -> bool {
+    hard_links && matches!((listed, opened), (Some(listed), Some(opened)) if listed == opened.id)
+}
+
+fn absent(error: io::Error) -> io::Error {
+    if is_absence(&error) {
+        Refusal::Nothing.into()
+    } else {
+        error
+    }
 }
 
 /// `*` or `?` in a path, but not the one in the mark of a verbatim path.
@@ -230,14 +463,10 @@ fn is_volume_root(target: &Path) -> bool {
     volume && components.all(|component| component == Component::RootDir)
 }
 
-fn names_volume(name: &OsStr) -> bool {
-    name.as_encoded_bytes().starts_with(b"Volume{")
-}
-
 /// The root, as people write it, of the volume that a real path is on.
 fn volume_root(real: &Path) -> io::Result<OsString> {
     let Some(Component::Prefix(prefix)) = real.components().next() else {
-        return Err(unknown_volume());
+        return Err(Refusal::UnknownVolume.into());
     };
     match prefix.kind() {
         Prefix::VerbatimDisk(letter) | Prefix::Disk(letter) => {
@@ -254,34 +483,21 @@ fn volume_root(real: &Path) -> io::Result<OsString> {
         Prefix::Verbatim(name) if names_volume(name) => {
             let mut volume = prefix.as_os_str().to_os_string();
             volume.push("\\");
-            let wide: Vec<u16> = volume.to_string_lossy().encode_utf16().chain([0]).collect();
-            chosen_mount(mount_points(&wide))
-                .map(OsString::from)
-                .ok_or_else(|| {
-                    io::Error::other("its volume has no drive letter and is in no folder")
-                })
+            let wide: Vec<u16> = volume.encode_wide().chain([0]).collect();
+            let of_volume = |mount: &OsStr| {
+                volume_name(mount).is_ok_and(|found| volume.eq_ignore_ascii_case(found))
+            };
+            chosen_mount(mount_paths(&wide), of_volume).ok_or_else(|| Refusal::NoMount.into())
         }
-        _ => Err(unknown_volume()),
+        _ => Err(Refusal::UnknownVolume.into()),
     }
 }
 
-/// A drive letter if the volume has one, or else a folder it is mounted in.
-fn chosen_mount(mounts: Vec<String>) -> Option<String> {
-    mounts
-        .into_iter()
-        .min_by_key(|mount| (mount.len() > 3, mount.clone()))
-}
-
-fn invalid(why: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, why)
-}
-
-fn nothing_there() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "there is nothing by this path")
-}
-
-fn unknown_volume() -> io::Error {
-    io::Error::other("Windows does not tell which volume it is on")
+/// A drive letter if the volume has one, or else a folder it is mounted in: the first that still
+/// leads to the volume.
+fn chosen_mount(mut mounts: Vec<OsString>, of_volume: impl Fn(&OsStr) -> bool) -> Option<OsString> {
+    mounts.sort_by(|a, b| (a.len() > 3, a).cmp(&(b.len() > 3, b)));
+    mounts.into_iter().find(|mount| of_volume(mount))
 }
 
 #[cfg(test)]
@@ -290,6 +506,11 @@ mod tests {
     use unhoard_core::tree::TreeBuilder;
 
     use super::*;
+    use crate::junction::junction;
+
+    fn reason(error: &io::Error) -> Option<Refusal> {
+        error.get_ref()?.downcast_ref().copied()
+    }
 
     fn root_of(path: &str) -> io::Result<OsString> {
         volume_root(Path::new(path))
@@ -306,16 +527,68 @@ mod tests {
         assert!(root_of(r"relative\a").is_err());
         // No volume of this computer: nothing says where it is mounted.
         let error = root_of(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a").unwrap_err();
-        assert!(error.to_string().contains("no drive letter"), "{error}");
+        assert_eq!(reason(&error), Some(Refusal::NoMount), "{error}");
     }
 
     #[test]
     fn a_drive_letter_is_taken_before_a_folder_of_the_same_volume() {
-        let chosen = |mounts: &[&str]| chosen_mount(mounts.iter().map(|&m| m.into()).collect());
+        let chosen =
+            |mounts: &[&str]| chosen_mount(mounts.iter().map(|&m| m.into()).collect(), |_| true);
         assert_eq!(chosen(&[r"C:\mnt\data\", r"E:\"]).unwrap(), r"E:\");
         assert_eq!(chosen(&[r"F:\", r"E:\"]).unwrap(), r"E:\");
         assert_eq!(chosen(&[r"C:\z\", r"C:\a\"]).unwrap(), r"C:\a\");
         assert_eq!(chosen(&[]), None);
+    }
+
+    #[test]
+    fn a_mount_keeps_its_name_and_must_still_lead_to_its_volume() {
+        // Half of a pair, which text does not keep, beside the name that it would become.
+        let half = br"C:\".map(u16::from);
+        let kept = OsString::from_wide(&[&half[..], &[0xD800, u16::from(b'\\')]].concat());
+        let replaced = OsString::from("C:\\\u{FFFD}\\");
+        let mounts = vec![replaced, kept.clone()];
+        let chosen = chosen_mount(mounts.clone(), |mount| mount == kept);
+        assert_eq!(chosen.as_ref(), Some(&kept));
+        assert_eq!(chosen_mount(mounts, |_| false), None);
+    }
+
+    #[test]
+    fn entries_are_one_only_by_an_id_that_both_have_and_that_lasts() {
+        let opened = |id| Some(Identity { serial: 1, id });
+        assert!(same_file(true, Some([1; 16]), opened([1; 16])));
+        assert!(!same_file(true, Some([1; 16]), opened([2; 16])));
+        assert!(!same_file(true, None, opened([1; 16])));
+        assert!(!same_file(true, Some([1; 16]), None));
+        assert!(!same_file(false, Some([1; 16]), opened([1; 16])));
+    }
+
+    #[test]
+    fn only_servers_and_shares_are_the_same_in_another_case() {
+        let key = |volume: &str| group_key(OsStr::new(volume));
+        assert_eq!(key(r"\\Server\Share\"), key(r"\\SERVER\share\"));
+        assert_ne!(key(r"C:\Mount\"), key(r"C:\mount\"));
+    }
+
+    #[test]
+    fn a_folder_that_became_a_link_is_not_gone_through() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(folder.path()).unwrap();
+        std::fs::create_dir_all(real.join(r"target\sub")).unwrap();
+        junction(&real.join("link"), &real.join("target"));
+        let mut top = PathBuf::new();
+        let mut names = Vec::new();
+        for component in real.components() {
+            match component {
+                Component::Normal(name) => names.push(name.to_os_string()),
+                other => top.push(other),
+            }
+        }
+        names.push("link".into());
+        for below in [None, Some("sub")] {
+            names.extend(below.map(OsString::from));
+            let error = held(&top, &names).unwrap_err();
+            assert_eq!(reason(&error), Some(Refusal::Changed), "{error}");
+        }
     }
 
     #[test]
@@ -343,8 +616,11 @@ mod tests {
         add(7, 5, b"twice");
         add(8, 5, b"once");
         add(9, 8, b"below");
+        add(10, 6, b"report");
         let tree = tree.finish();
         assert_eq!(node(&tree, Path::new(r"C:\twice")), None);
+        // Only one of the two folders has it, which does not say which one was meant.
+        assert_eq!(node(&tree, Path::new(r"C:\twice\report")), None);
         let below = node(&tree, Path::new(r"C:\once\below")).unwrap();
         assert_eq!(tree.name(below), b"below");
         assert_eq!(node(&tree, Path::new(r"C:\")), Some(tree.root()));

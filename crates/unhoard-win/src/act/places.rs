@@ -744,7 +744,7 @@ pub(crate) struct Below {
     pub(crate) nodes: Vec<NodeId>,
     /// A name on the way is that of more than one entry, as in a tree read while a folder was
     /// being replaced.
-    doubled: bool,
+    pub(crate) doubled: bool,
 }
 
 fn names_of(below: &Path) -> impl Iterator<Item = &[u8]> {

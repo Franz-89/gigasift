@@ -52,7 +52,7 @@ use crate::walk::{
 
 /// What the scan needed too. Being allowed to list a folder is also what makes Windows mind how
 /// the handle is shared: one that only asks about a folder does not keep it in its place.
-pub(super) const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+pub(crate) const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
 
 /// Stands for the id of what has none that fits the tree. It is one of those that a scan gives
 /// itself, which are never compared.
@@ -379,9 +379,9 @@ pub(super) fn open_root(path: &OsStr) -> io::Result<(File, VolumeFacts)> {
 
 /// What an open file, folder or link says of itself. Nothing of its content is read, and so
 /// nothing is downloaded.
-pub(super) struct Told {
-    pub(super) identity: Option<Identity>,
-    pub(super) kind: Kind,
+pub(crate) struct Told {
+    pub(crate) identity: Option<Identity>,
+    pub(crate) kind: Kind,
     pub(super) logical: u64,
     /// As Windows counts: hundreds of nanoseconds since 1601.
     written: i64,
@@ -397,7 +397,7 @@ pub(super) struct Listed {
     pub(super) id: Option<[u8; 16]>,
 }
 
-pub(super) fn ask(file: &File) -> io::Result<Told> {
+pub(crate) fn ask(file: &File) -> io::Result<Told> {
     let basic = basic_info(file)?;
     let attributes = basic.FileAttributes;
     // Not asked for otherwise: a file system without links, such as exFAT, refuses the question.
@@ -461,7 +461,7 @@ fn journal_entry(file: &File) -> i64 {
 
 /// The tag of an open link and all that says where it leads, as the disk has it. `None` for what
 /// is not a link.
-pub(super) fn link_data(file: &File, kind: Kind) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn link_data(file: &File, kind: Kind) -> io::Result<Option<Vec<u8>>> {
     if kind != Kind::Link {
         return Ok(None);
     }
@@ -547,7 +547,7 @@ fn regrip_by(
 
 /// Where an open file is on its volume, spelled as on the disk: with the case each name has, and
 /// long names for short ones. For a file with several names, the one it was opened by.
-pub(super) fn place_of(file: &File) -> io::Result<Vec<u16>> {
+pub(crate) fn place_of(file: &File) -> io::Result<Vec<u16>> {
     path_of(file, VOLUME_NAME_NONE)
 }
 
@@ -577,7 +577,7 @@ pub(super) fn path_of(file: &File, volume: u32) -> io::Result<Vec<u16>> {
 }
 
 /// Makes the place of a folder that of its entry `name`.
-pub(super) fn descend(place: &mut Vec<u16>, name: &OsStr) {
+pub(crate) fn descend(place: &mut Vec<u16>, name: &OsStr) {
     let separator = u16::from(b'\\');
     if place.last() != Some(&separator) {
         place.push(separator);

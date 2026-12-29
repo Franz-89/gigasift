@@ -74,11 +74,18 @@ pub(crate) struct Walked {
 /// before it is known where it leads: with `local_only`, never to a server.
 pub(crate) fn resolve(path: &Path, local_only: bool) -> Walked {
     let mut links = Vec::new();
-    let looked = follow(path, local_only, &mut links);
+    let looked = follow(path, local_only, false, &mut links);
     Walked { looked, links }
 }
 
-fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
+/// [`resolve`] for a path that a person typed, which chooses where it starts and nothing beyond:
+/// from this computer no link leads to a server, and from a share none leaves it.
+pub(crate) fn resolve_typed(path: &Path) -> Looked {
+    let remote = is_remote(path);
+    follow(path, !remote, remote, &mut Vec::new())
+}
+
+fn follow(path: &Path, local_only: bool, one_share: bool, links: &mut Vec<PathBuf>) -> Looked {
     let unknown = Looked::Blocked { above: None };
     let Some(mut path) = normal(path) else {
         return unknown;
@@ -127,6 +134,10 @@ fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
                 };
                 let mut next = followed(&real, &target);
                 next.extend(components);
+                // Before anything is asked of what it names.
+                if one_share && !same_share(&real, &known_case(next.clone())) {
+                    return Looked::Remote;
+                }
                 path = next;
                 continue 'link;
             }
@@ -136,6 +147,23 @@ fn follow(path: &Path, local_only: bool, links: &mut Vec<PathBuf>) -> Looked {
         return Looked::Found { real, file };
     }
     unknown
+}
+
+/// Whether two paths are of one share of one server, in whatever case.
+fn same_share(a: &Path, b: &Path) -> bool {
+    fn share(path: &Path) -> Option<(&OsStr, &OsStr)> {
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return None;
+        };
+        match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                Some((server, share))
+            }
+            _ => None,
+        }
+    }
+    matches!((share(a), share(b)), (Some(a), Some(b))
+        if a.0.eq_ignore_ascii_case(b.0) && a.1.eq_ignore_ascii_case(b.1))
 }
 
 /// `\\?\UNC\` in the case the standard library knows it by: Windows takes any.
@@ -158,7 +186,7 @@ fn known_case(path: PathBuf) -> PathBuf {
 }
 
 /// Whether a `\\?\` prefix names a volume.
-fn names_volume(name: &OsStr) -> bool {
+pub(crate) fn names_volume(name: &OsStr) -> bool {
     let start = name.as_encoded_bytes().get(..b"Volume{".len());
     start.is_some_and(|start| start.eq_ignore_ascii_case(b"Volume{"))
 }
