@@ -106,7 +106,7 @@ pub(super) fn target_of(path: &Path) -> Result<(Target, Option<Volume>), Failure
     };
     let has_index = method_for(&target, true) == Method::FileIndex;
     if has_index && !is_elevated() {
-        say("Not elevated: using the slower folder scan");
+        say(words::NOT_ELEVATED);
     }
     Ok((target, whole))
 }
@@ -126,7 +126,7 @@ pub(super) fn open_watched(
     // Dropped with the scan: from here on Ctrl+C ends the program, also in a slow save, which
     // leaves the saved scan of before in place.
     let progress = progress();
-    watch(&progress, "Scanning", || {
+    watch(&progress, words::SCANNING, || {
         open_unsaved(target, store, full, &progress, on_fallback)
     })
     .map_err(|error| Failure::Scan(path.to_path_buf(), error))

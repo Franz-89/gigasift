@@ -19,6 +19,8 @@ use unhoard_win::scanner::{Target, method_for};
 use unhoard_win::store::{Opened, Store, open_unsaved};
 use unhoard_win::volume::{Volume, is_elevated, volume_of};
 
+use crate::words;
+
 /// What became of what was in the Bin, as in [`unhoard_win::act::Released`].
 pub struct Freed<O> {
     pub results: Vec<Freeing>,
@@ -131,7 +133,7 @@ impl Engine for Windows {
 
     fn save(&self, tree: &Tree, meta: &SnapshotMeta) -> io::Result<()> {
         Store::for_user()
-            .ok_or_else(|| io::Error::other("LOCALAPPDATA does not name a folder"))?
+            .ok_or_else(|| io::Error::other(words::NO_LOCAL_APP_DATA))?
             .save(tree, meta)
     }
 

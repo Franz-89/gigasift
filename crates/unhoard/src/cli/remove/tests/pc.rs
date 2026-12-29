@@ -114,6 +114,8 @@ pub struct Pc {
     pub elevated: bool,
     pub save_due: bool,
     pub no_index: bool,
+    /// The one volume whose index cannot be used.
+    pub no_index_of: Option<&'static str>,
     pub save_fails: bool,
     /// Entries that no scan can read.
     pub unreadable: u64,
@@ -147,6 +149,8 @@ pub struct Pc {
 
     pub out_closed: Cell<bool>,
     pub err_closed: Cell<bool>,
+    /// The terminal is gone when a question is to be written.
+    pub question_fails: Cell<bool>,
 }
 
 impl Pc {
@@ -484,7 +488,8 @@ impl<'a> Engine for &'a Pc {
             Target::Volume(volume) => volume.root.clone(),
             Target::Folder(folder) => folder.to_str().unwrap().to_owned(),
         };
-        let falls_back = self.no_index && self.method_for(target) == Method::FileIndex;
+        let broken = self.no_index || self.no_index_of.is_some_and(|of| root.starts_with(of));
+        let falls_back = broken && self.method_for(target) == Method::FileIndex;
         if falls_back {
             on_fallback(&ScanError::AccessDenied);
             // The folders of the volume are walked through instead, unless it is cancelled.
@@ -731,18 +736,24 @@ pub struct Person<'a> {
 }
 
 impl Talk for Person<'_> {
-    fn ask(&mut self, question: &str) -> Option<String> {
+    fn ask(&mut self, question: &str) -> io::Result<Option<String>> {
         // Something is at stake while a question waits, so that Ctrl+C is taken.
         let waiting = self.pc.interrupts.progress();
         self.pc.note(format!("ask {question}"));
-        let answer = self.answers.as_mut()?.pop_front();
+        if self.pc.question_fails.get() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let Some(answers) = &mut self.answers else {
+            return Ok(None);
+        };
+        let answer = answers.pop_front();
         let answer = answer.expect("a question that the test does not know");
         // As the terminal does: whoever has pressed Ctrl+C has said no.
         if waiting.is_cancelled() {
-            return None;
+            return Ok(None);
         }
         self.pc.note(format!("answer {answer}"));
-        Some(answer.to_owned())
+        Ok(Some(answer.to_owned()))
     }
 
     fn is_interactive(&self) -> bool {

@@ -102,7 +102,7 @@ fn all_was_asked(pc: &Pc) {
         assert_eq!(in_bin, event.starts_with("empty "), "{path}: {log:#?}");
         assert_eq!(log[last("answer ", at).unwrap()], "answer delete forever");
         let before = last("ask ", asked).unwrap();
-        let row = format!("  {path}\n");
+        let row = format!("  {}\n", printable(path));
         let is_row = |line: &str| line.ends_with(&row) && line.contains("B  ");
         let shown = log[before..asked].iter().any(|event| {
             let text = event.strip_prefix("out ").or(event.strip_prefix("err "));
@@ -740,6 +740,8 @@ fn what_cannot_be_found_in_the_bin_again_is_told_as_there() {
     let item = &ran.json()["items"][0];
     assert_eq!(item["outcome"], "in_bin");
     assert_eq!(item["reason"], "not_found_in_bin");
+    // What was done when the reason came up, and not the move before it.
+    assert_eq!(item["action"], "delete_from_bin");
     assert_eq!(
         ran.json()["sums"],
         json!({
@@ -989,6 +991,25 @@ fn a_last_list_that_nobody_saw_is_not_declined() {
 
     assert_eq!(ran.exit, 3);
     assert!(is_there(&pc, SETUP));
+}
+
+/// It is not declined: nobody was asked.
+#[test]
+fn a_question_that_cannot_be_written_leaves_the_rest_undone() {
+    for (question, line, answers, exit) in [
+        (FREE_QUESTION, &[OLD][..], &["yes"][..], 3),
+        (LAST_QUESTION, &[OLD, SETUP], &["yes", "no"], 3),
+        (LAST_QUESTION, &[SETUP], &["yes"], 1),
+    ] {
+        let pc = one_of_each();
+        pc.on(question, |pc| pc.question_fails.set(true));
+        let line = [line, &["--permanently"]].concat();
+
+        let ran = delete(&pc, &line, Some(answers));
+
+        assert_eq!(ran.exit, exit, "{line:?}");
+        assert!(pc.disk.borrow().gone.is_empty());
+    }
 }
 
 #[test]
@@ -1242,6 +1263,27 @@ fn only_the_index_of_the_whole_volume_vouches_for_what_is_freed() {
         let end = format!("Freed: {word} 6.0 MiB\n");
         assert!(ran.out.ends_with(&end), "{}", ran.out);
     }
+}
+
+#[test]
+fn a_volume_with_nothing_to_move_does_not_vouch_for_the_next() {
+    let mut pc = Pc::new(|disk| {
+        two_drives(disk);
+        disk.file(r"C:\dl\app\app.exe", 7);
+    });
+    let program = (r"C:\dl\app".to_owned(), PlaceKind::Program);
+    pc.places.borrow_mut().push(program);
+    pc.elevated = true;
+    pc.no_index_of = Some(r"D:\");
+
+    let line = [r"C:\dl\app", FILM, "--permanently"];
+    let ran = delete(&pc, &line, Some(&["yes", "delete forever"]));
+
+    assert_eq!(ran.exit, 3);
+    assert_eq!(pc.events("scan "), [r"C:\", r"D:\big"]);
+    let asked = pc.events("ask ");
+    assert!(asked[1].contains("frees at most 8.0 MiB"), "{asked:?}");
+    assert!(ran.out.ends_with("Freed: at most 8.0 MiB\n"), "{}", ran.out);
 }
 
 #[test]
@@ -1560,7 +1602,10 @@ fn two_names_never_look_the_same_in_a_list() {
     let names = ["C:\\dl\\a\u{202a}.txt", "C:\\dl\\a\u{202b}.txt"];
     let rows = names.map(|name| {
         let pc = Pc::new(|disk| disk.file(name, 5));
-        delete(&pc, &[name], Some(&["no"])).out
+        let line = [name, "--permanently"];
+        let ran = delete(&pc, &line, Some(&["yes", "delete forever"]));
+        assert_eq!(pc.events("empty "), [name]);
+        ran.out
     });
 
     assert!(rows[0].contains(r"C:\dl\a<U+202A>.txt"), "{}", rows[0]);
