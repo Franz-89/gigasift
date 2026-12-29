@@ -21,12 +21,13 @@ use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_SYSTEM};
 
-mod system;
+pub(crate) mod system;
 #[cfg(test)]
 mod tests;
 
 use system::{Looked, Walked, is_remote, resolve};
 
+use crate::act::bin::is_taken_for_a_bin;
 use crate::volume::QuietErrors;
 use crate::walk::absolute;
 
@@ -40,6 +41,20 @@ pub struct Protected {
     /// scan is inside one. They say nothing about what may be deleted: copies
     /// in them belong there.
     pub applications: Vec<NodeId>,
+    /// Which Bins of a share the search for copies has to leave out. Those of a volume of this
+    /// computer are among the places.
+    pub share: Share,
+}
+
+/// What a scan has to do with a share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Share {
+    /// The scan is of a disk of this computer.
+    No,
+    /// The scan is of a share.
+    Yes,
+    /// The scan is of a share, and lies in a Bin of it as a whole.
+    InABin,
 }
 
 #[derive(Debug)]
@@ -297,7 +312,7 @@ impl Finder {
         self.found.iter().any(|shield| {
             // One that the tree should have and lacks protects nothing.
             let there = || match shield.path.strip_prefix(&self.root) {
-                Ok(below) => !descend(tree, below).nodes.is_empty(),
+                Ok(below) => !descend(tree, names_of(below)).nodes.is_empty(),
                 // What lies beside the scanned folder is not freed by what frees that folder.
                 Err(_) => {
                     !self.concerns(path)
@@ -612,6 +627,25 @@ fn is_short(name: &OsStr) -> bool {
         .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
+fn share_of(finder: &Finder) -> Share {
+    if finder.local_only {
+        return Share::No;
+    }
+    // The name of the share is that of a folder on its server, the name of the server is not.
+    let inside = finder.root.components().any(|part| {
+        let name = match part {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => share,
+                _ => return false,
+            },
+            Component::Normal(name) => name,
+            _ => return false,
+        };
+        is_taken_for_a_bin(name.as_encoded_bytes(), true)
+    });
+    if inside { Share::InABin } else { Share::Yes }
+}
+
 /// The nodes of the positions found.
 fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, PlacesError> {
     let mut places = Vec::new();
@@ -625,7 +659,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
 
     for location in &finder.found {
         if let Ok(below) = location.path.strip_prefix(&finder.root) {
-            let Below { nodes, doubled } = descend(tree, below);
+            let Below { nodes, doubled } = descend(tree, names_of(below));
             if nodes.is_empty() {
                 if finder.covered(tree, &location.path) {
                     continue;
@@ -673,7 +707,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         .applications
         .iter()
         .flat_map(|path| match path.strip_prefix(&finder.root) {
-            Ok(below) => descend(tree, below).nodes,
+            Ok(below) => descend(tree, names_of(below)).nodes,
             Err(_) if finder.root.starts_with(path) => vec![tree.root()],
             Err(_) => Vec::new(),
         })
@@ -681,6 +715,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
     applications.sort_unstable_by_key(|node| node.0);
     applications.dedup();
 
+    let share = share_of(&finder);
     missing.extend(finder.missing);
     missing.sort_unstable();
     missing.dedup();
@@ -688,6 +723,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         places,
         missing,
         applications,
+        share,
     })
 }
 
@@ -704,23 +740,26 @@ fn covers_content(finder: &Finder, location: &Location) -> bool {
     }
 }
 
-struct Below {
-    nodes: Vec<NodeId>,
+pub(crate) struct Below {
+    pub(crate) nodes: Vec<NodeId>,
     /// A name on the way is that of more than one entry, as in a tree read while a folder was
     /// being replaced.
-    doubled: bool,
+    pub(crate) doubled: bool,
 }
 
-/// The nodes at `below`, whose names are those of the disk, byte for byte.
-fn descend(tree: &Tree, below: &Path) -> Below {
+fn names_of(below: &Path) -> impl Iterator<Item = &[u8]> {
+    below.iter().map(OsStr::as_encoded_bytes)
+}
+
+/// The nodes below the root by these names, which are those of the disk, byte for byte.
+pub(crate) fn descend<'a>(tree: &Tree, names: impl Iterator<Item = &'a [u8]>) -> Below {
     let orphans = tree.orphans();
     let mut nodes = vec![tree.root()];
     let mut doubled = false;
-    for name in below {
+    for name in names {
         let named = |folder: NodeId| {
-            tree.children(folder).filter(|&child| {
-                Some(child) != orphans && tree.name(child) == name.as_encoded_bytes()
-            })
+            tree.children(folder)
+                .filter(|&child| Some(child) != orphans && tree.name(child) == name)
         };
         nodes = nodes.into_iter().flat_map(named).collect();
         doubled |= nodes.len() > 1;

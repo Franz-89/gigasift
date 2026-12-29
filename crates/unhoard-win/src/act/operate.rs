@@ -103,7 +103,7 @@ pub fn left_without_copy(
     check_searched(tree, groups)?;
     let parent_of = |node| tree.parent(node);
     let lasting = |file_id| platform.lasting_id(file_id);
-    let mut entries = Entries::new(tree, lasting, platform.is_binned());
+    let mut entries = Entries::new(tree, lasting, platform.is_binned(), platform.is_shared());
     Ok(lost_groups(
         tree,
         plan.items(),
@@ -581,6 +581,9 @@ pub(crate) trait OnDisk: Platform {
 
     /// Whether all that was scanned lies in a Bin.
     fn is_binned(&self) -> bool;
+
+    /// Whether what was scanned is on a share.
+    fn is_shared(&self) -> bool;
 }
 
 impl OnDisk for WinPlatform {
@@ -597,6 +600,10 @@ impl OnDisk for WinPlatform {
 
     fn is_binned(&self) -> bool {
         self.binned
+    }
+
+    fn is_shared(&self) -> bool {
+        self.shared
     }
 }
 
@@ -735,7 +742,8 @@ where
     let parent_of = |node| tree.parent(node);
     let hasher = kept.hasher.clone();
     // Shared, so that each folder is summed up once, and only if something asks about it.
-    let mut entries = Entries::new(tree, lasting, parts.platform.is_binned());
+    let platform = parts.platform;
+    let mut entries = Entries::new(tree, lasting, platform.is_binned(), platform.is_shared());
     // Once cancelled each of these stops where it is: nothing is begun then, whatever they say.
     entries.stop_with(Some(progress));
     let mut copies = Copies::new(tree, items, kept_copies, &mut entries);

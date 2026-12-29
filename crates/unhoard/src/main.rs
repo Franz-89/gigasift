@@ -1,5 +1,11 @@
 #[cfg(windows)]
 mod cli;
+#[cfg(windows)]
+mod show;
+#[cfg(windows)]
+mod terminal;
+#[cfg(windows)]
+mod words;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

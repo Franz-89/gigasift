@@ -14,7 +14,7 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Sums};
 
 use super::{Names, Over, owned};
-use crate::act::bin::is_a_bin;
+use crate::act::bin::is_taken_for_a_bin;
 use crate::act::hooks::{Step as Reached, reached};
 
 /// A tree that is asked for the way up from a node here alone, so that the tests can count it.
@@ -106,13 +106,16 @@ pub(super) struct Entries<'a, L> {
     away: HashSet<NodeId>,
     /// Whether all of the tree lies in a Bin.
     all_binned: bool,
+    /// Whether it is on a share.
+    shared: bool,
     /// The folders asked about so far, each with whether it lies in a Bin.
     binned: HashMap<NodeId, bool>,
 }
 
 impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
-    /// `all_binned` is whether what was scanned lies in a Bin itself.
-    pub(super) fn new(tree: &'a Tree, lasting: L, all_binned: bool) -> Self {
+    /// `all_binned` is whether what was scanned lies in a Bin itself, `shared` whether it is on
+    /// a share.
+    pub(super) fn new(tree: &'a Tree, lasting: L, all_binned: bool, shared: bool) -> Self {
         Self {
             tree: Counted(tree),
             lasting,
@@ -121,6 +124,7 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
             folders: HashMap::new(),
             away: HashSet::new(),
             all_binned,
+            shared,
             binned: HashMap::new(),
         }
     }
@@ -146,8 +150,8 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
     }
 
     /// Whether `node` is or lies in a Bin, and so is no copy that stays, for all who ask: the Bin
-    /// can be emptied any time, by Windows too. Any folder with the name of one is taken for it, as
-    /// nobody tells where in a share a volume starts.
+    /// can be emptied any time, by Windows or by a network disk. Any folder with the name of one is
+    /// taken for it, as nobody tells where in a share a volume starts.
     pub(super) fn is_in_a_bin(&mut self, node: NodeId) -> bool {
         if self.all_binned {
             return true;
@@ -162,7 +166,7 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
             }
             if tree.flags(node).contains(Flags::DIRECTORY) {
                 way.push(node);
-                if is_a_bin(tree.name(node)) {
+                if is_taken_for_a_bin(tree.name(node), self.shared) {
                     break true;
                 }
             }

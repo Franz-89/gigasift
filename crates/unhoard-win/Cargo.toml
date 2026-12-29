@@ -11,6 +11,7 @@ version.workspace = true
 test-hooks = []
 
 [target.'cfg(windows)'.dependencies]
+crc32fast.workspace = true
 unhoard-actions.workspace = true
 unhoard-archive.workspace = true
 unhoard-core.workspace = true
@@ -19,6 +20,7 @@ windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",

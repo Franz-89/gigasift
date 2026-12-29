@@ -121,6 +121,10 @@ impl OnDisk for Stand<'_> {
     fn is_binned(&self) -> bool {
         self.win.is_binned()
     }
+
+    fn is_shared(&self) -> bool {
+        self.win.is_shared()
+    }
 }
 
 impl Platform for Stand<'_> {

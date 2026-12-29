@@ -14,9 +14,10 @@ use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_DEDUP, IO_REPARS
 use super::archive::{
     check_no_writer, compressed_in_place, named_streams, reparse_tag, standard_info,
 };
+use super::bin::is_taken_for_a_bin;
 use super::hooks::{self, Step};
 use super::item::{Stamped, basic_info, io_error};
-use super::places::Protected;
+use super::places::{Protected, Share};
 use super::{Held, WinPlatform};
 use crate::reparse::{is_away, is_cloud};
 
@@ -271,7 +272,26 @@ fn refused(why: &str) -> io::Error {
     io::Error::other(why.to_string())
 }
 
-/// Folders the duplicate search leaves out: Windows, programs, app data, other profiles.
+fn bins_below_the_root(tree: &Tree) -> Vec<NodeId> {
+    let mut bins = Vec::new();
+    let mut folders = vec![tree.root()];
+    while let Some(folder) = folders.pop() {
+        for child in tree.children(folder) {
+            if !tree.flags(child).contains(Flags::DIRECTORY) {
+                continue;
+            }
+            if is_taken_for_a_bin(tree.name(child), true) {
+                bins.push(child);
+            } else {
+                folders.push(child);
+            }
+        }
+    }
+    bins
+}
+
+/// Folders the duplicate search leaves out: Windows, programs, app data, other profiles, and
+/// the Bins of a share.
 pub fn excluded_from_duplicates(tree: &Tree, protected: &Protected) -> Vec<NodeId> {
     let places = protected.places.iter().filter(|place| {
         matches!(
@@ -284,6 +304,11 @@ pub fn excluded_from_duplicates(tree: &Tree, protected: &Protected) -> Vec<NodeI
         .chain(protected.applications.iter().copied())
         .filter(|&node| tree.contains(node))
         .collect();
+    match protected.share {
+        Share::No => {}
+        Share::Yes => excluded.extend(bins_below_the_root(tree)),
+        Share::InABin => excluded.push(tree.root()),
+    }
     excluded.sort_unstable_by_key(|node| node.0);
     excluded.dedup();
     excluded
