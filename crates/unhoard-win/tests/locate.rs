@@ -107,14 +107,16 @@ fn a_short_name_gives_the_long_one() {
     file(&long);
     let wide: Vec<u16> = long.as_os_str().encode_wide().chain([0]).collect();
     let mut short = vec![0u16; 1024];
-    // SAFETY: the path is null-terminated and the output is writable for the length passed.
-    let mut length =
-        unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
-    if length as usize > short.len() {
-        short.resize(length as usize, 0);
-        // SAFETY: as above.
+    let mut length;
+    loop {
+        // SAFETY: the path is null-terminated and the output writable for the length passed.
         length =
             unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+        if (length as usize) < short.len() {
+            break;
+        }
+        // What it needs, which can have grown again by the next call.
+        short.resize(length as usize + 1, 0);
     }
     let short = PathBuf::from(OsString::from_wide(&short[..length as usize]));
     if length == 0 || !short.to_str().unwrap().contains('~') {

@@ -6,8 +6,13 @@
 //! before, and the entry at the end of the path within it, without following it: what is told
 //! of it is what that handle and the listing of that folder agree on. The names are those of the
 //! disk, and from here on they are compared byte for byte.
+//!
+//! What comes out is a name, not a proof: a program that exchanges entries and puts them back
+//! within an instant can make another entry be listed under the typed path. So what lies there is
+//! scanned afterwards, shown before anything is asked, and compared with that scan by
+//! [`operate`](crate::act::operate).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -29,12 +34,14 @@ use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 use crate::act::item::{self, FOLDER_ACCESS, Same, ask, link_data, place_of};
 use crate::act::places::descend;
 use crate::act::places::system::{
-    Looked, collapsed, followed, is_absence, is_remote, names_volume, resolve_typed,
+    Looked, collapsed, followed, is_absence, is_remote, names_volume, resolve_typed, same_name,
 };
 use crate::local::substitute_name;
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
 use crate::volume::{QuietErrors, mount_paths, volume_name};
-use crate::walk::{Listing, Read, absolute, identity_of, os_name, verbatim, volume_facts};
+use crate::walk::{
+    Listing, Read, VolumeFacts, absolute, identity_of, os_name, verbatim, volume_facts,
+};
 
 /// Room for the listing of one entry, whose name has at most 255 characters.
 const ONE_ENTRY_WORDS: usize = 128;
@@ -150,7 +157,6 @@ struct Group {
 pub fn roots(paths: &[PathBuf]) -> (Vec<Located>, Vec<(PathBuf, io::Error)>) {
     let _quiet = QuietErrors::new();
     let mut groups: Vec<Group> = Vec::new();
-    let mut by_volume = HashMap::new();
     let mut seen = HashSet::new();
     let mut failed = Vec::new();
     for typed in paths {
@@ -161,7 +167,11 @@ pub fn roots(paths: &[PathBuf]) -> (Vec<Located>, Vec<(PathBuf, io::Error)>) {
                 continue;
             }
         };
-        let group = *by_volume.entry(group_key(&volume)).or_insert_with(|| {
+        // As many as the volumes and shares that were typed, which are few.
+        let known = groups
+            .iter()
+            .position(|group| same_volume(&group.volume, &volume));
+        let group = known.unwrap_or_else(|| {
             groups.push(Group {
                 volume,
                 items: Vec::new(),
@@ -234,12 +244,9 @@ fn joined(volume: &OsStr, names: &[OsString]) -> OsString {
 }
 
 /// Servers and shares are the same in any case. Nothing else is.
-fn group_key(volume: &OsStr) -> OsString {
-    if volume.as_encoded_bytes().starts_with(br"\\") {
-        volume.to_ascii_lowercase()
-    } else {
-        volume.to_os_string()
-    }
+fn same_volume(a: &OsStr, b: &OsStr) -> bool {
+    let share = |volume: &OsStr| volume.as_encoded_bytes().starts_with(br"\\");
+    a == b || share(a) && share(b) && same_name(a, b)
 }
 
 fn spot(typed: &Path) -> io::Result<Spot> {
@@ -330,13 +337,11 @@ fn find(full: &Path) -> io::Result<Spot> {
     )
     .map_err(absent)?;
     let listed = listed(&folder, name)?;
-    let hard_links = volume_facts(&folder)
-        .map_err(|error| io::Error::other(error.to_string()))?
-        .hard_links;
+    let facts = volume_facts(&folder).map_err(|error| io::Error::other(error.to_string()))?;
     let mut place = place_of(&folder)?;
     item::descend(&mut place, &listed.name);
-    // A share lists no ids, and those of FAT do not stay with their files.
-    let listed_id = listed.file_id.filter(|_| hard_links);
+    // Most shares list no ids, and those of a share or of FAT are not relied on to stay.
+    let listed_id = trusted_listing_id(&facts, listed.file_id);
     let named = || {
         let access = FILE_READ_ATTRIBUTES;
         open_at(
@@ -426,6 +431,11 @@ fn listed(folder: &File, name: &OsStr) -> io::Result<crate::walk::Entry> {
     }
 }
 
+/// The id of a listing, where it can be held against that of an opened file.
+fn trusted_listing_id(facts: &VolumeFacts, listed: Option<[u8; 16]>) -> Option<[u8; 16]> {
+    listed.filter(|_| facts.lasting_ids())
+}
+
 /// Whether what was opened is the entry listed: by the id the listing gave, or else by opening
 /// what is listed while the first handle is still open. Within that moment even an id that does
 /// not last tells one file from another.
@@ -512,6 +522,7 @@ mod tests {
     use unhoard_core::tree::TreeBuilder;
 
     use super::*;
+    use crate::act::places::system::same_share;
     use crate::junction::junction;
 
     fn reason(error: &io::Error) -> Option<Refusal> {
@@ -579,9 +590,50 @@ mod tests {
 
     #[test]
     fn only_servers_and_shares_are_the_same_in_another_case() {
-        let key = |volume: &str| group_key(OsStr::new(volume));
-        assert_eq!(key(r"\\Server\Share\"), key(r"\\SERVER\share\"));
-        assert_ne!(key(r"C:\Mount\"), key(r"C:\mount\"));
+        let same = |a: &str, b: &str| same_volume(OsStr::new(a), OsStr::new(b));
+        assert!(same(r"\\Server\Share\", r"\\SERVER\share\"));
+        // As Windows compares names, which knows more letters than those of English.
+        assert!(same(r"\\server\Équipe\", r"\\server\équipe\"));
+        assert!(!same(r"\\server\share\", r"\\server\other\"));
+        assert!(!same(r"C:\Mount\", r"C:\mount\"));
+    }
+
+    #[test]
+    fn a_link_stays_on_its_share_in_whatever_case_it_names_it() {
+        let same = |a: &str, b: &str| same_share(Path::new(a), Path::new(b));
+        let share = r"\\?\UNC\localhost\Équipe\a";
+        assert!(same(share, r"\\LOCALHOST\équipe\f"));
+        assert!(!same(share, r"\\localhost\equipe\f"));
+        assert!(!same(share, r"C:\f"));
+    }
+
+    #[test]
+    fn the_ids_of_a_listing_count_only_where_they_stay_with_their_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(folder.path()).unwrap();
+        let listed = Some([1; 16]);
+        let facts = |path: &Path| {
+            let folder = held_to_list(path)?;
+            Some(volume_facts(&folder).unwrap())
+        };
+        assert_eq!(trusted_listing_id(&facts(&real).unwrap(), listed), listed);
+        // A share says that its files can have several names, and still gives no id to rely on.
+        let text = real.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        let shared = format!(r"\\localhost\{}${}", &text[..1], &text[2..]);
+        let Some(facts) = facts(Path::new(&shared)) else {
+            eprintln!("skipped: the administrative shares are not open to this user");
+            return;
+        };
+        assert!(facts.remote && facts.hard_links);
+        assert_eq!(trusted_listing_id(&facts, listed), None);
+    }
+
+    fn held_to_list(path: &Path) -> Option<File> {
+        OpenOptions::new()
+            .access_mode(FOLDER_ACCESS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()
     }
 
     #[test]
