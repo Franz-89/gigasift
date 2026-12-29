@@ -1065,3 +1065,51 @@ fn a_relative_path_is_not_taken_as_an_exact_one() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(!name.exists());
 }
+
+/// The log is not even touched while another journal has the lock: a shortening could then not
+/// rename over it on some systems.
+#[test]
+fn a_log_that_someone_else_writes_is_not_opened() {
+    let (_folder, log) = folder();
+    let _journal = open(&log);
+    fs::remove_file(&log).unwrap();
+
+    let error = Journal::open_exact(&log, u64::MAX).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(!log.exists(), "it was opened, and so made");
+}
+
+#[test]
+fn a_log_finished_is_all_on_the_disk() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    entry(&mut journal, "a");
+    // The ending waits for the next line.
+    assert!(journal.unsynced);
+    thread_local!(static FORCED: Cell<u32> = const { Cell::new(0) });
+    journal.force_file = |_| {
+        FORCED.set(FORCED.get() + 1);
+        Ok(())
+    };
+
+    journal.finish().unwrap();
+
+    assert_eq!(FORCED.get(), 1, "once, and not again when dropped");
+    check(&log, &["a"], 0);
+}
+
+#[test]
+fn a_log_that_does_not_reach_the_disk_at_the_end_is_told() {
+    let (_folder, log) = folder();
+    let mut journal = open(&log);
+    entry(&mut journal, "a");
+    journal.force_file = fail_to_force;
+
+    let error = journal.finish().unwrap_err();
+
+    assert_eq!(error.to_string(), "not on the disk");
+    // Whoever comes next can still write.
+    entry(&mut open(&log), "b");
+    check(&log, &["a", "b"], 0);
+}
