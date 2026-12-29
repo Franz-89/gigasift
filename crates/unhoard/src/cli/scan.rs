@@ -16,7 +16,7 @@ use unhoard_win::walk::{absolute, peak_memory};
 
 use super::Failure;
 use super::args::ScanArgs;
-use crate::show::{envelope, printable, size};
+use crate::show::{envelope, joined, printable, size};
 use crate::terminal::{progress, say, watch};
 
 /// Times the reads of a full scan of a volume.
@@ -219,14 +219,7 @@ fn largest(tree: &Tree, count: usize) -> Vec<NodeId> {
 }
 
 fn full_path(tree: &Tree, id: NodeId) -> String {
-    let mut path = Vec::new();
-    for name in tree.path(id) {
-        if !path.is_empty() && !path.ends_with(b"\\") {
-            path.push(b'\\');
-        }
-        path.extend_from_slice(name);
-    }
-    String::from_utf8_lossy(&path).into_owned()
+    joined(tree.path(id))
 }
 
 /// The space in use that no entry accounts for; negative if the entries add up to more than

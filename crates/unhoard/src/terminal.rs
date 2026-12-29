@@ -2,7 +2,7 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError, Weak};
 use std::thread;
@@ -41,12 +41,15 @@ pub trait Input {
 }
 
 /// The Ctrl+C presses, and what they are to cancel. They are only taken from Windows, which
-/// would end the program, while something is at stake: a progress in use or a question.
+/// would end the program, while something is at stake: a progress in use or a question; and
+/// for good once a press has cut a read short.
 #[derive(Default)]
 pub struct Interrupts {
     presses: AtomicUsize,
     /// The questions that wait for their answer.
     asking: AtomicUsize,
+    /// A press cut a read short: the program is about to end by itself.
+    held: AtomicBool,
     watched: Mutex<Vec<Weak<Progress>>>,
 }
 
@@ -67,15 +70,29 @@ impl Interrupts {
     /// Takes a press if something is at stake, and says whether it did.
     pub fn pressed(&self) -> bool {
         let watched = lock(&self.watched);
-        let work: Vec<_> = watched.iter().filter_map(Weak::upgrade).collect();
-        if work.is_empty() && self.asking.load(Ordering::SeqCst) == 0 {
-            return false;
+        let at_stake = self.held.load(Ordering::SeqCst)
+            || self.asking.load(Ordering::SeqCst) > 0
+            || watched.iter().any(|work| work.strong_count() > 0);
+        if at_stake {
+            self.take(&watched);
         }
+        at_stake
+    }
+
+    /// A console ends the read before or after it tells the program of the key, which it
+    /// does on a thread of its own: the read cut short is already the press. From here on
+    /// presses are taken, so that the one on its way does not end the program.
+    fn cut_short(&self) {
+        let watched = lock(&self.watched);
+        self.held.store(true, Ordering::SeqCst);
+        self.take(&watched);
+    }
+
+    fn take(&self, watched: &[Weak<Progress>]) {
         self.presses.fetch_add(1, Ordering::SeqCst);
-        for work in work {
+        for work in watched.iter().filter_map(Weak::upgrade) {
             work.cancel();
         }
-        true
     }
 
     fn presses(&self) -> usize {
@@ -86,17 +103,6 @@ impl Interrupts {
     fn question(&self) -> Asking<'_> {
         self.asking.fetch_add(1, Ordering::SeqCst);
         Asking(self)
-    }
-
-    /// Waits for the press that ended a read, which is told on a thread of its own, so that
-    /// it does not come when the question is no longer at stake.
-    fn await_press(&self) {
-        for _ in 0..100 {
-            if self.presses() > 0 {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
     }
 }
 
@@ -166,7 +172,7 @@ impl<I: Input, W: Write> Terminal<'_, I, W> {
                 Ok(piece) => piece,
                 Err(error) => {
                     if error.kind() == io::ErrorKind::Interrupted {
-                        self.interrupts.await_press();
+                        self.interrupts.cut_short();
                     }
                     return None;
                 }
@@ -571,40 +577,73 @@ mod tests {
         );
     }
 
-    /// A console ends the read before it tells the program of the key.
-    #[test]
-    fn a_read_cut_short_waits_for_the_press_that_cut_it() {
-        struct CutShort;
-        impl Input for CutShort {
-            fn forget(&mut self) -> io::Result<()> {
-                Ok(())
-            }
+    /// A read that Ctrl+C cuts short. The press is told on a thread of its own, before the
+    /// read returns or after it.
+    struct CutShort<'a> {
+        /// Set for the first of the two orders.
+        told_first: Option<&'a Interrupts>,
+    }
 
-            fn read(&mut self) -> io::Result<Vec<u16>> {
-                Err(io::ErrorKind::Interrupted.into())
-            }
-
-            fn more_waiting(&mut self) -> bool {
-                false
-            }
+    impl Input for CutShort<'_> {
+        fn forget(&mut self) -> io::Result<()> {
+            Ok(())
         }
+
+        fn read(&mut self) -> io::Result<Vec<u16>> {
+            if let Some(interrupts) = self.told_first {
+                assert!(interrupts.pressed());
+            }
+            Err(io::ErrorKind::Interrupted.into())
+        }
+
+        fn more_waiting(&mut self) -> bool {
+            false
+        }
+    }
+
+    fn ask_cut_short(interrupts: &Interrupts, told_first: bool) -> Option<String> {
+        Terminal {
+            input: CutShort {
+                told_first: told_first.then_some(interrupts),
+            },
+            output: Vec::new(),
+            interactive: true,
+            interrupts,
+        }
+        .ask("Go on?")
+    }
+
+    /// The program is about to end by itself: a press that is still on its way must not end
+    /// it first.
+    fn assert_held_from_now_on(interrupts: &Interrupts) {
+        for event in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            assert_eq!(handle(interrupts, event), 1);
+        }
+        assert!(interrupts.progress().is_cancelled());
+        let later = input(&["yes\n"]);
+        let log = later.log.clone();
+        assert_eq!(answer(later, interrupts), None);
+        assert!(!log.borrow().iter().any(|step| step == "read"));
+    }
+
+    #[test]
+    fn a_read_cut_short_after_its_press_was_told_is_no_answer() {
         let interrupts = Interrupts::default();
 
-        thread::scope(|scope| {
-            let press = scope.spawn(|| {
-                thread::sleep(Duration::from_millis(100));
-                interrupts.pressed()
-            });
-            let mut terminal = Terminal {
-                input: CutShort,
-                output: Vec::new(),
-                interactive: true,
-                interrupts: &interrupts,
-            };
+        assert_eq!(ask_cut_short(&interrupts, true), None);
+        assert_held_from_now_on(&interrupts);
+    }
 
-            assert_eq!(terminal.ask("Go on?"), None);
-            assert!(press.join().unwrap(), "the press found the question gone");
-        });
+    #[test]
+    fn a_read_cut_short_is_itself_the_press() {
+        let interrupts = Interrupts::default();
+        let work = interrupts.progress();
+
+        assert_eq!(ask_cut_short(&interrupts, false), None);
+
+        assert!(work.is_cancelled());
+        drop(work);
+        assert_held_from_now_on(&interrupts);
     }
 
     #[test]
@@ -685,8 +724,10 @@ mod tests {
         drop(work);
         assert_eq!(handle(&interrupts, CTRL_BREAK_EVENT), 0, "work over");
 
-        // A question that was answered holds nothing either.
-        answer(input(&["yes\n"]), &interrupts);
+        // A question that was answered holds nothing either. None was pressed there yet.
+        let interrupts = Interrupts::default();
+        let answered = answer(input(&["yes\n"]), &interrupts);
+        assert_eq!(answered.as_deref(), Some("yes"));
         assert_eq!(handle(&interrupts, CTRL_C_EVENT), 0);
     }
 
