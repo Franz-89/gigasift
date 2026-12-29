@@ -999,7 +999,7 @@ fn link_folder(link: &Path, target: &Path) {
     #[cfg(windows)]
     {
         let made = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
+            .args(["/d", "/c", "mklink", "/J"])
             .args([link, target])
             .output()
             .unwrap();

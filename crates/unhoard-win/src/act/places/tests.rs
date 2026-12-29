@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::{Mount, Pc, PlacesError, Protected, Source, Written, protect, protected_places};
 use crate::act::excluded_from_duplicates;
+use crate::junction::junction;
 use crate::walk::WalkScanner;
 
 /// A PC simulated in a temporary folder, which stands for the system volume.
@@ -175,16 +176,6 @@ fn set_system(path: &Path) {
         unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_SYSTEM) },
         0
     );
-}
-
-fn junction(link: &Path, target: &Path) {
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "mklink failed");
 }
 
 fn node(tree: &Tree, path: &str) -> NodeId {

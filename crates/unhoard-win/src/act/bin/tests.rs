@@ -17,8 +17,8 @@ use super::card::tests::card;
 use super::folders::tests::{TempDir, open_folder, set_access, with_folders};
 use super::*;
 use crate::act::hooks;
-use crate::junction::turn_into_junction;
-use crate::setup::{Closed, make_old, mklink, verbatim};
+use crate::junction::{junction, turn_into_junction};
+use crate::setup::{Closed, make_old, verbatim};
 use crate::walk::WalkScanner;
 
 const MEGABYTE: u64 = 1 << 20;
@@ -184,7 +184,7 @@ fn an_item_is_counted_as_it_is_now() {
     fs::write(&item, "12345").unwrap();
     assert_eq!(content_of(root.path()), is(5, 0));
     fs::remove_file(&item).unwrap();
-    mklink("/J", &item, &elsewhere);
+    junction(&item, &elsewhere);
     assert_eq!(content_of(root.path()), is(0, 0));
     fs::remove_dir(&item).unwrap();
 
@@ -196,7 +196,7 @@ fn an_item_is_counted_as_it_is_now() {
     fs::write(item.join(r"three\😀.txt"), "4444").unwrap();
     // In characters of UTF-16, two for the face.
     assert_eq!(content_of(root.path()), is(7, 12));
-    mklink("/J", &item.join(r"three\junction"), &elsewhere);
+    junction(&item.join(r"three\junction"), &elsewhere);
     assert_eq!(content_of(root.path()), is(7, 14));
     // The folder still lists the size it had by this name.
     let other = root.path().join("other name");
@@ -495,7 +495,7 @@ fn a_folder_of_the_bin_goes_with_its_card_once_it_is_empty() {
 fn a_link_in_the_bin_is_opened_itself() {
     let target = TempDir::new().unwrap();
     fs::write(target.path().join("a"), "text").unwrap();
-    let moved = Moved::new(Some(USER), |path| mklink("/J", path, target.path()));
+    let moved = Moved::new(Some(USER), |path| junction(path, target.path()));
     let held = moved.open().unwrap();
     assert_eq!(moved.disk.state(&held).unwrap().kind, Kind::Link);
     drop(held);
@@ -541,7 +541,7 @@ fn a_bin_that_cannot_be_reached_is_not_a_missing_item() {
         fs::rename(folder, &away).unwrap();
         moved.assert_other();
         // A link to the very same folder is not it.
-        mklink("/J", folder, &away);
+        junction(folder, &away);
         moved.assert_other();
         fs::remove_dir(folder).unwrap();
         fs::rename(&away, folder).unwrap();

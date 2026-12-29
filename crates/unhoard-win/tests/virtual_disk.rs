@@ -84,7 +84,7 @@ mod setup;
 #[path = "support/view.rs"]
 mod view;
 
-use junction::turn_into_junction;
+use junction::{junction, turn_into_junction};
 use scanned::scanned_state;
 use setup::{dates, make_old, new_folder, put_back};
 use view::View;
@@ -123,7 +123,7 @@ fn run(program: &str, args: &[&str], path: &Path) {
 
 fn mklink(kind: &[&str], link: &Path, target: &Path) {
     let output = Command::new("cmd")
-        .args(["/c", "mklink"])
+        .args(["/d", "/c", "mklink"])
         .args(kind)
         .arg(link)
         .arg(target)
@@ -321,7 +321,7 @@ fn populate(fixture: &mut Fixture, cluster: u64) -> Made {
     fixture.file(special.join(surrogate), 3_000);
 
     let junction = special.join("junction");
-    mklink(&["/J"], &junction, &base.join("folder 0"));
+    junction::junction(&junction, &base.join("folder 0"));
     fixture.add(&junction, true, true, 0);
     let file_link = special.join("file link");
     mklink(&[], &file_link, &sparse);
@@ -2258,7 +2258,7 @@ impl TwoVolumes {
     fn new(root: &Path, volume: &Volume) -> Self {
         let folder = tempfile::TempDir::new().unwrap();
         // Without short names, and as people write it.
-        let real = fs::canonicalize(folder.path()).unwrap();
+        let real = setup::verbatim(folder.path());
         let here = PathBuf::from(real.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let there = root.join(here.to_str().unwrap().get(3..).unwrap());
         for place in [&here, &there] {
@@ -2704,11 +2704,7 @@ fn deletes_for_good_on_every_file_system() {
         fs::hard_link(folder.join(r"item\read-only"), base.join("other name")).unwrap();
         new_folder(&base.join("target"));
         fs::write(base.join(r"target\file"), "kept").unwrap();
-        mklink(
-            &["/J"],
-            &folder.join(r"item\sub\link"),
-            &base.join("target"),
-        );
+        junction(&folder.join(r"item\sub\link"), &base.join("target"));
     }
     let lifted = doomed.check(true);
     println!("{system}: read-only was lifted: {lifted}");

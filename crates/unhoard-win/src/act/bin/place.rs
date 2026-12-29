@@ -132,7 +132,8 @@ mod tests {
 
     use super::super::folders::tests::TempDir;
     use super::*;
-    use crate::setup::{mklink, verbatim};
+    use crate::junction::junction;
+    use crate::setup::verbatim;
 
     fn ask_only(path: &Path) -> File {
         open(path, Grip::ASKING.access, Grip::ASKING.share).unwrap()
@@ -173,7 +174,7 @@ mod tests {
         let (_root, outer) = nested();
         let link = outer.with_extension("link");
         let plain = |path: &Path| path.to_str().unwrap()[4..].to_string();
-        mklink("/J", plain(&link).as_ref(), plain(&outer).as_ref());
+        junction(plain(&link).as_ref(), plain(&outer).as_ref());
         let item = ask_only(&link.join(r"INNER\item"));
         let place = RealPlace::hold(&item).unwrap();
         assert_eq!(text(&place), plain(&outer.join(r"inner\item")));

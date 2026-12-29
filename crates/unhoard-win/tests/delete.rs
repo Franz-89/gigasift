@@ -43,8 +43,9 @@ mod setup;
 #[path = "support/view.rs"]
 mod view;
 
+use junction::junction;
 use junction::turn_into_junction;
-use setup::{Closed, dates, make_old, mklink, new_folder, plain_name, put_back, verbatim};
+use setup::{Closed, dates, make_old, new_folder, plain_name, put_back, verbatim};
 use view::View;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -809,10 +810,10 @@ fn a_link_goes_and_what_it_leads_to_stays() {
             some_items(root);
             fs::create_dir_all(root.join(r"target\inner")).unwrap();
             fs::write(root.join(r"target\inner\file"), "kept").unwrap();
-            mklink("/J", &root.join("link"), &root.join("target"));
-            mklink("/J", &root.join(r"item\link"), &root.join("target"));
-            mklink("/J", &root.join(r"item\sub\up"), root);
-            mklink("/J", &root.join(r"item\nowhere"), &root.join("gone"));
+            junction(&root.join("link"), &root.join("target"));
+            junction(&root.join(r"item\link"), &root.join("target"));
+            junction(&root.join(r"item\sub\up"), root);
+            junction(&root.join(r"item\nowhere"), &root.join("gone"));
             // Not everyone may make these.
             for (link, target) in [(r"item\to file", "beside"), (r"item\to folder", "target")] {
                 let (link, target) = (root.join(link), root.join(target));
@@ -1242,8 +1243,8 @@ fn a_link_that_leads_elsewhere_by_now_stays() {
                 fs::create_dir(root.join(folder)).unwrap();
                 fs::write(root.join(folder).join("file"), "kept").unwrap();
             }
-            mklink("/J", &root.join("link"), &root.join("target"));
-            mklink("/J", &root.join(r"item\link"), &root.join("target"));
+            junction(&root.join("link"), &root.join("target"));
+            junction(&root.join(r"item\link"), &root.join("target"));
         });
         let other = disk.path("other");
         // While the caller makes up its mind.
@@ -1511,7 +1512,7 @@ fn a_folder_of_a_test_is_never_one_that_was_there() {
     let folder = TempDir::new().unwrap();
     let (link, target) = (folder.path().join("link"), folder.path().join("target"));
     new_folder(&target);
-    mklink("/J", &link, &target);
+    junction(&link, &target);
     for path in [&link, &target, &link.join("a").join("b")] {
         let made = catch_unwind(AssertUnwindSafe(|| new_folder(path)));
         assert!(made.is_err(), "{}", path.display());

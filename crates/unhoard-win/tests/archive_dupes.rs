@@ -3,6 +3,10 @@
 
 #![cfg(windows)]
 
+#[path = "support/junction.rs"]
+mod junction;
+
+use junction::junction;
 use std::ffi::OsString;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
@@ -139,12 +143,7 @@ fn names_and_streams_are_told_of_files_and_folders() {
 fn a_junction_is_a_link() {
     let (temp, folder) = to_archive();
     let link = folder.join("link");
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .args([&link, &temp.path().to_path_buf()])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    junction(&link, temp.path());
     assert!(facts(&link).link);
     assert_eq!(refusals(&folder), [(link, Reason::Link)]);
 }
@@ -488,12 +487,7 @@ fn what_is_in_the_cloud_or_behind_a_link_is_not_read() {
     let scanned = Scanned::new(temp.path());
     let inner = scanned.node(r"folder\inner");
     fs::rename(temp.path().join("folder"), temp.path().join("moved")).unwrap();
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .args([scanned.root.join("folder"), scanned.root.join("moved")])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    junction(&scanned.root.join("folder"), &scanned.root.join("moved"));
     assert!(scanned.source().open(inner).is_err());
 }
 
@@ -768,12 +762,7 @@ fn a_new_name_is_not_taken_from_a_link() {
     let temp = tempfile::tempdir().unwrap();
     let (from, link) = (temp.path().join("from"), temp.path().join("link"));
     fs::write(&from, "new").unwrap();
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .args([&link, &temp.path().join("nowhere")])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    junction(&link, &temp.path().join("nowhere"));
     let taken = ArchivePlatform.rename_new(&from, &link).unwrap_err();
     assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());

@@ -119,17 +119,6 @@ pub fn verbatim(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap()
 }
 
-#[allow(dead_code, reason = "not every test does")]
-pub fn mklink(kind: &str, link: &Path, target: &Path) {
-    let output = Command::new("cmd")
-        .args(["/c", "mklink", kind])
-        .arg(link)
-        .arg(target)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "mklink {kind} failed");
-}
-
 /// Takes the right to list a folder, or what a link leads to, away from everyone, until dropped.
 #[allow(dead_code, reason = "not every test does")]
 pub struct Closed(PathBuf);

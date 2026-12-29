@@ -1,6 +1,6 @@
 //! Turns a folder into a link where it is, as no command does.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -15,8 +15,18 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 
+/// Makes a junction at `link`, where nothing is, to `target`, which need not be there.
+#[allow(dead_code, reason = "not every test does")]
+pub fn junction(link: &Path, target: &Path) {
+    fs::create_dir(link).unwrap_or_else(|error| panic!("{}: {error}", link.display()));
+    // A junction keeps its target without what makes a path verbatim.
+    let text = target.to_str().and_then(|text| text.strip_prefix(r"\\?\"));
+    turn_into_junction(link, text.map_or(target, Path::new));
+}
+
 /// Makes the empty folder at `path` a junction to `target`, in place, as any program of the
 /// user may while others hold it open. `target` is what follows `\??\`.
+#[allow(dead_code, reason = "not every test does")]
 pub fn turn_into_junction(path: &Path, target: &Path) {
     let folder = OpenOptions::new()
         // No way of sharing the folder keeps anyone from this.
@@ -28,6 +38,7 @@ pub fn turn_into_junction(path: &Path, target: &Path) {
 }
 
 /// The same with a folder that is open, for writing or only for writing its attributes.
+#[allow(dead_code, reason = "not every test does")]
 pub fn set_junction(folder: &File, target: &Path) -> io::Result<()> {
     let name: Vec<u16> = r"\??\"
         .encode_utf16()
