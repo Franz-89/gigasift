@@ -11,14 +11,81 @@ use windows_sys::Win32::System::Time::{
 /// The version of the JSON that the commands print.
 const FORMAT: u32 = 1;
 
-/// Names come from the disk: control characters must not reach the terminal.
+/// Names come from the disk: control characters must not reach the terminal. They are shown by
+/// their number, as are those that cannot be seen or that turn the direction of the text, so that
+/// no two names look the same by them. No name on Windows has a `<` of its own.
 pub fn printable(text: &str) -> String {
-    text.replace(char::is_control, "?")
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || is_unseen(c) {
+            shown.push_str(&numbered(u32::from(c)));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+fn numbered(c: u32) -> String {
+    format!("<U+{c:04X}>")
+}
+
+/// Whether `c` leaves no trace on the screen of its own, or looks like a plain space.
+fn is_unseen(c: char) -> bool {
+    // The wide space of Chinese and Japanese text is seen as what it is.
+    let space = c.is_whitespace() && !matches!(c, ' ' | '\u{3000}');
+    space
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// What Windows gives as a name, in WTF-8. Half of a surrogate pair, which a name can have but
+/// text cannot, is written by its number, as [`printable`] does.
+fn text(name: &[u8]) -> String {
+    let mut text = String::with_capacity(name.len());
+    let mut rest = name;
+    while !rest.is_empty() {
+        let valid = match str::from_utf8(rest) {
+            Ok(_) => rest.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        let (good, bad) = rest.split_at(valid);
+        text.push_str(&String::from_utf8_lossy(good));
+        rest = match *bad {
+            [0xed, second @ 0xa0..=0xbf, third @ 0x80..=0xbf, ..] => {
+                let low = u32::from(second & 0x3f) << 6 | u32::from(third & 0x3f);
+                text.push_str(&numbered(0xd000 | low));
+                &bad[3..]
+            }
+            [_, ..] => {
+                text.push(char::REPLACEMENT_CHARACTER);
+                &bad[1..]
+            }
+            [] => bad,
+        };
+    }
+    text
 }
 
 /// A path for the terminal. JSON takes paths as they are.
 pub fn path(path: &Path) -> String {
-    printable(&path.to_string_lossy())
+    printable(&text(path.as_os_str().as_encoded_bytes()))
 }
 
 /// The names of a path, the root first, joined as Windows writes them.
@@ -30,7 +97,7 @@ pub fn joined<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> String {
         }
         path.extend_from_slice(name);
     }
-    String::from_utf8_lossy(&path).into_owned()
+    text(&path)
 }
 
 pub fn size(bytes: u64) -> String {
@@ -182,10 +249,47 @@ mod tests {
     }
 
     #[test]
+    fn two_names_do_not_look_the_same_by_what_cannot_be_seen() {
+        let unseen = [
+            '\u{a0}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{202a}',
+            '\u{202b}',
+            '\u{202f}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{e0061}',
+        ];
+        for c in unseen {
+            let number = u32::from(c);
+            assert_eq!(printable(&format!("a{c}b")), format!("a<U+{number:04X}>b"));
+        }
+        assert_eq!(printable("a b\u{3000}c"), "a b\u{3000}c");
+    }
+
+    #[test]
+    fn half_a_surrogate_pair_in_a_name_is_told_from_another() {
+        let names = [&b"C:\\"[..], b"\xed\xa0\x80 \xed\xbf\xbf \xe2\x82\xac"];
+        assert_eq!(joined(names), "C:\\<U+D800> <U+DFFF> \u{20ac}");
+        // Not even that is lost silently.
+        assert_eq!(joined([&b"a\xff\xed\xa0"[..]]), "a\u{fffd}\u{fffd}\u{fffd}");
+    }
+
+    #[test]
     fn control_characters_in_names_are_not_printed() {
-        assert_eq!(printable("a\x1b[2Jb\r\n"), "a?[2Jb??");
+        assert_eq!(printable("a\x1b[2Jb\r\n"), "a<U+001B>[2Jb<U+000D><U+000A>");
         assert_eq!(printable("Dati é 東京"), "Dati é 東京");
-        assert_eq!(path(Path::new("C:\\a\u{9b}b")), "C:\\a?b");
+        assert_eq!(
+            printable("a\u{202e}txt.exe\u{2066}"),
+            "a<U+202E>txt.exe<U+2066>"
+        );
+        assert_eq!(path(Path::new("C:\\a\u{9b}b")), "C:\\a<U+009B>b");
     }
 
     #[test]

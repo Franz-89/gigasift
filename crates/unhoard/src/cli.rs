@@ -13,6 +13,7 @@ use args::{Command, USAGE};
 mod args;
 mod duplicates;
 mod log;
+mod remove;
 mod scan;
 mod volumes;
 
@@ -23,7 +24,6 @@ pub enum Exit {
     Failed = 1,
     /// The command was wrong.
     Usage = 2,
-    #[allow(dead_code, reason = "for the commands that act, which come next")]
     Partly = 3,
     /// Cancelled, or not confirmed.
     NotConfirmed = 4,
@@ -117,6 +117,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<Exit, Failure> {
         Command::Version => writeln!(out, "unhoard {}", env!("CARGO_PKG_VERSION"))?,
         Command::Volumes { json } => volumes::run(json, out)?,
         Command::Scan(args) => scan::run(&args, out)?,
+        Command::Delete(args) => return remove::run(&args, out),
         Command::Duplicates(args) => return duplicates::run(&args, out),
         Command::Log { json, top } => log::run(json, top, out)?,
         Command::BenchRead(drive) => scan::bench_read(&drive, out)?,

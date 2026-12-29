@@ -2,7 +2,8 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -76,6 +77,106 @@ fn volumes_prints_a_table() {
     assert!(system.contains("NTFS"), "{system}");
     assert!(system.contains("fixed"), "{system}");
     assert!(system.contains("iB"), "{system}");
+}
+
+/// Runs `delete` with no terminal to answer at, and with the saved scans in `local`.
+///
+/// This is the real program on a real disk: every line here must be one that ends before anything
+/// is moved, which is with `--dry-run`, or without `--yes`, as nobody is there to say yes.
+fn delete(args: &[&str], local: &Path) -> Output {
+    let ends = args.contains(&"--dry-run") || !args.contains(&"--yes");
+    assert!(ends, "this would use the Recycle Bin of this PC: {args:?}");
+    Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .arg("delete")
+        .args(args)
+        .env("LOCALAPPDATA", local)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// One test for all, so that an elevated run reads the index of the whole drive once.
+#[test]
+fn delete_leaves_everything_on_every_way_that_ends_before_the_move() {
+    let folder = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let old = folder.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("a.bin"), vec![1; 100_000]).unwrap();
+    std::fs::write(old.join("b.bin"), vec![1; 50_000]).unwrap();
+    let note = folder.path().join("note.txt");
+    std::fs::write(&note, "a note").unwrap();
+    let missing = folder.path().join("typo");
+    let [old, note, missing] = [&old, &note, &missing].map(|path| path.to_str().unwrap());
+    let run = |args: &[&str]| {
+        let output = delete(args, local.path());
+        let left = |folder: &str| std::fs::read_dir(folder).unwrap().count();
+        assert_eq!(left(folder.path().to_str().unwrap()), 2, "{args:?}");
+        assert_eq!(left(old), 2, "{args:?}");
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.code(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+
+    let (code, out, err) = run(&[old, note, "--dry-run", "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["command"], "delete");
+    assert_eq!(report["dry_run"], true);
+    let items = report["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{report}");
+    for (item, (name, files)) in items.iter().zip([(r"\old", 2), (r"\note.txt", 1)]) {
+        assert!(item["path"].as_str().unwrap().ends_with(name), "{item}");
+        assert_eq!(item["files"], files);
+        assert_eq!(item["action"], "recycle");
+        assert!(item["outcome"].is_null());
+    }
+    assert!(report["sums"]["to_bin"].as_u64().unwrap() >= 150_000);
+
+    // Nobody is there to say yes.
+    let (code, out, err) = run(&[old, note]);
+    assert_eq!(code, Some(4), "{err}");
+    assert!(out.starts_with("To the Recycle Bin:\n"), "{out}");
+    assert!(out.contains("2 files  ") && out.contains(r"\old"), "{out}");
+    assert!(err.contains("Nothing was done"), "{err}");
+
+    let (code, out, err) = run(&[old, missing, "--dry-run", "--yes"]);
+    assert_eq!(code, Some(3), "{err}");
+    assert!(out.contains("Left as it is:\n"), "{out}");
+    assert!(err.contains("typo") && !err.contains(r"\old"), "{err}");
+
+    // Nothing that is there: nothing to scan either.
+    let (code, out, err) = run(&[missing, &system_root()]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.starts_with("Left as it is:\n"), "{out}");
+
+    let (code, out, err) = run(&[old, "--permanently"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("--permanently needs a terminal"), "{err}");
+}
+
+#[test]
+fn delete_does_not_take_wildcards() {
+    let local = tempfile::tempdir().unwrap();
+
+    let output = delete(&[r"C:\nowhere\*.tmp"], local.path());
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn wrong_lines_of_delete_are_told_with_the_usage() {
+    assert_usage_error(&["delete"], "nothing to delete");
+    assert_usage_error(&["delete", "--dry-run"], "nothing to delete");
+    assert_usage_error(&["delete", "x", "--force"], "--force");
+    assert_usage_error(
+        &["delete", "x", "--yes", "--permanently"],
+        "--permanently always asks",
+    );
 }
 
 fn assert_usage_error(args: &[&str], complaint: &str) {
@@ -276,7 +377,7 @@ fn arguments_reach_the_terminal_without_control_characters() {
     for args in [&["a\u{1b}b"][..], &["scan", "x", "a\u{1b}b"]] {
         let text = String::from_utf8(unhoard(args).stderr).unwrap();
 
-        assert!(text.contains("'a?b'"), "{args:?}: {text:?}");
+        assert!(text.contains("'a<U+001B>b'"), "{args:?}: {text:?}");
         assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
     }
 }
@@ -292,7 +393,7 @@ fn the_reason_a_scan_failed_is_printed_without_control_characters() {
 
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.contains("a?b is not a folder"), "{text:?}");
+    assert!(text.contains("a<U+009B>b is not a folder"), "{text:?}");
     assert!(!text.contains('\u{9b}'), "{text:?}");
 }
 
