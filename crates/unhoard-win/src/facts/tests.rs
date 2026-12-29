@@ -118,6 +118,7 @@ fn nothing_protected() -> Protected {
         applications: Vec::new(),
         cloud_drive: false,
         share: Share::No,
+        in_software: false,
     }
 }
 

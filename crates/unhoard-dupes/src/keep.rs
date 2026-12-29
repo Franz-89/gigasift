@@ -17,7 +17,8 @@ pub enum KeepReason {
     /// It is not in a place for passing files, such as the downloads.
     OutsideTransient,
     Oldest,
-    /// Fewer folders to go through, or else the first in name order.
+    /// Fewer folders to go through, or else the shorter name, in characters, as a copy tends
+    /// to be given a longer one; or else the first in name order.
     ShortestPath,
 }
 
@@ -147,7 +148,9 @@ impl<'a> Places<'a> {
         if order.is_ne() {
             return (order, KeepReason::Oldest);
         }
+        let length = |node| characters(self.tree.name(node));
         let order = (a.place.depth.cmp(&b.place.depth))
+            .then_with(|| length(a.node).cmp(&length(b.node)))
             .then_with(|| self.compare_paths(a.node, b.node))
             .then_with(|| a.node.0.cmp(&b.node.0));
         (order, KeepReason::ShortestPath)
@@ -166,6 +169,12 @@ impl<'a> Places<'a> {
         }
         order
     }
+}
+
+/// The characters of a name, which is UTF-8 but for what Windows allows beyond it: the bytes
+/// that do not continue one.
+fn characters(name: &[u8]) -> usize {
+    name.iter().filter(|&&byte| byte & 0xC0 != 0x80).count()
 }
 
 /// Deleting one of several names of a file frees nothing.
