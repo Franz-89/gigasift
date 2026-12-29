@@ -90,8 +90,8 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 
 ### Task 2.3: `unhoard zip`
 
-- [ ] **Passo 1:** test: stima mostrata prima della conferma, cartella non adatta rifiutata con il motivo, nome dell'archivio nel risultato, originali nel Cestino, `--permanently` libera solo se l'archivio è ancora valido.
-- [ ] **Passo 2:** `zip` riusa la sequenza di `delete` con `Choice::Zip` e la stima di `unhoard_archive::{survey, estimate}`.
+- [x] **Passo 1:** test: stima mostrata prima della conferma, cartella non adatta rifiutata con il motivo, nome dell'archivio nel risultato, originali nel Cestino, `--permanently` libera solo se l'archivio è ancora valido.
+- [x] **Passo 2:** `zip` riusa la sequenza di `delete` con `Choice::Zip` e la stima di `unhoard_archive::{survey, estimate}`.
 
 ### Task 2.4: prova con il Cestino vero
 
