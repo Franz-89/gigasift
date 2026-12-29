@@ -142,6 +142,10 @@ pub struct Pc {
     /// The members of the groups that the last operation was given.
     noted: RefCell<Vec<Vec<String>>>,
 
+    /// Drives that have no Bin at all.
+    pub no_bins: HashSet<String>,
+    /// Folders whose zip fails its check once written: `true` where Ctrl+C cut the check short.
+    pub zip_fails: HashMap<String, bool>,
     /// Drives of which nothing is found again in the Bin, and those that take no zip.
     pub no_finding: HashSet<String>,
     pub no_zips: HashMap<String, NoArchive>,
@@ -289,6 +293,8 @@ pub struct Mounted<'a>(
     &'a Pc,
     /// Whether what goes to the Bin is found there again.
     bool,
+    /// Whether the disk has no Bin.
+    bool,
 );
 
 impl Mounted<'_> {
@@ -353,6 +359,9 @@ impl Platform for Mounted<'_> {
     }
 
     fn bin_accepts(&self, held: &Held, _: &Size) -> Result<(), NoBin> {
+        if self.0.no_bins.contains(&drive(Path::new(&held.path))) {
+            return Err(NoBin::Unsupported);
+        }
         self.0
             .no_bin
             .get(&held.path)
@@ -617,7 +626,8 @@ impl<'a> Engine for &'a Pc {
     }
 
     fn platform(&self, root: &Path, _: &ScanOutcome) -> io::Result<Mounted<'a>> {
-        Ok(Mounted(self, !self.no_finding.contains(&drive(root))))
+        let none = self.no_bins.contains(&drive(root));
+        Ok(Mounted(self, !self.no_finding.contains(&drive(root)), none))
     }
 
     fn left_without_copy_by(
@@ -656,6 +666,10 @@ impl<'a> Engine for &'a Pc {
 
     fn finds_again(&self, platform: &Mounted<'a>) -> bool {
         platform.1
+    }
+
+    fn has_bin(&self, platform: &Mounted<'a>) -> bool {
+        !platform.2
     }
 
     /// Half of what the folder holds.
@@ -731,8 +745,19 @@ impl<'a> Engine for &'a Pc {
             }
             let written = self.holds(&folder) / 2;
             self.disk.borrow_mut().file(&zip, written);
-            zips.insert(folder.clone(), zip);
+            zips.insert(folder.clone(), zip.clone());
             self.note(format!("zipped {folder}"));
+            if let Some(&cancelled) = self.zip_fails.get(&folder) {
+                let why = match cancelled {
+                    true => Withheld::Zip(ErrorKind::Cancelled.into()),
+                    false => Withheld::NotHeld("in use".to_owned()),
+                };
+                return Err(Withheld::ArchiveStays {
+                    archive: zip.into(),
+                    why: Box::new(why),
+                }
+                .into());
+            }
             Ok(Prepared { written })
         };
         let mut check = |item: &Item| -> Result<Prepared, Box<dyn Error + Send + Sync>> {

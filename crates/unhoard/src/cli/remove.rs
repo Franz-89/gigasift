@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use unhoard_actions::{Choice, Irrevocable, Plan, Refusal, Request};
 use unhoard_core::scan::Progress;
+use unhoard_core::tree::{NodeId, Tree};
+use unhoard_win::act::unopenable;
 use unhoard_win::locate;
 
 use super::args::{RemoveArgs, Verb};
@@ -186,7 +188,8 @@ fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
     if args.permanently {
         for (place, group, _) in &plans {
             let platform = &found[*place].scanned.platform;
-            if !group.is_empty() && !engine.finds_again(platform) {
+            let kept = !engine.finds_again(platform) && engine.has_bin(platform);
+            if !group.is_empty() && kept {
                 report.not_to_be_found(group);
             }
         }
@@ -276,6 +279,7 @@ fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
     } else {
         if frees {
             report.not_offered();
+            report.not_shown();
         }
         acted
     };
@@ -307,7 +311,14 @@ fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
     let mut requests: Vec<Request> = Vec::new();
     for item in items {
         match item {
-            Ok(request) => requests.push(*request),
+            // What could not be opened by its name is told before the question, not after it.
+            Ok(request) => match unopenable_in(scanned.tree(), request.node) {
+                Some(why) => {
+                    let path = joined(scanned.tree().path(request.node));
+                    report.refuse(path, words::UNOPENABLE_NAME, why);
+                }
+                None => requests.push(*request),
+            },
             Err(path) => {
                 let why = Refusal::NotInTree;
                 let path = spelled(path);
@@ -341,6 +352,11 @@ fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
     }
 }
 
+/// Why an entry, or a folder on the way to it below the root, cannot be opened by its name.
+fn unopenable_in(tree: &Tree, node: NodeId) -> Option<String> {
+    tree.path(node).into_iter().skip(1).find_map(unopenable)
+}
+
 /// Shows the list and asks. `None` if the move is to begin, or else how the command ends with
 /// nothing done.
 fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
@@ -365,8 +381,9 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
     }
     if let Err(error) = desk.list(&list, asks) {
         if args.dry_run {
-            return Some(match desk.json {
-                // The object has all of it.
+            // The object has all of it, and a reader that left had what it wanted.
+            let gone = error.kind() == io::ErrorKind::BrokenPipe;
+            return Some(match desk.json || gone {
                 true => finish(report, desk, dry_exit(args, report)),
                 false => Err(error.into()),
             });
@@ -403,29 +420,37 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         dry_exit(args, report)
     } else if let Some(exit) = stopped_by_the_list(args, report) {
         exit
-    } else if args.yes
-        || (asks
-            && desk
-                .is_answered(
-                    match args.verb {
-                        Verb::Delete => words::MOVE_QUESTION,
-                        Verb::Zip => words::ZIP_QUESTION,
-                    },
-                    YES,
-                )
-                .unwrap_or(false))
-    {
+    } else if args.yes {
         return None;
-    } else if (desk.progress)().is_cancelled() {
-        report.cancel();
-        desk.say(words::CANCELLED_EARLY);
-        Exit::NotConfirmed
     } else {
-        report.not_confirmed();
-        desk.say(match asks {
-            true => words::NOTHING_DONE,
-            false => words::NO_TERMINAL,
-        });
+        let question = match args.verb {
+            Verb::Delete => words::MOVE_QUESTION,
+            Verb::Zip => words::ZIP_QUESTION,
+        };
+        let answer = asks.then(|| desk.is_answered(question, YES));
+        if matches!(answer, Some(Ok(true))) {
+            return None;
+        }
+        if (desk.progress)().is_cancelled() {
+            report.cancel();
+            desk.say(words::CANCELLED_EARLY);
+        } else {
+            match answer {
+                Some(Ok(_)) => {
+                    report.not_confirmed();
+                    desk.say(words::NOTHING_DONE);
+                }
+                Some(Err(error)) => {
+                    report.not_asked();
+                    desk.say(&words::not_asked(&error.to_string()));
+                }
+                None => {
+                    report.not_asked();
+                    let advise = !report.leaves_out() && !report.is_warned();
+                    desk.say(words::no_terminal(advise));
+                }
+            }
+        }
         Exit::NotConfirmed
     };
     Some(finish(report, desk, exit))
@@ -469,8 +494,10 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
     if !matches!(answer, Ok(true)) {
         if progress.is_cancelled() {
             report.cancel();
-        } else if answer.is_err() {
+        } else if let Err(error) = answer {
             report.not_offered();
+            report.not_asked();
+            desk.say(&words::not_asked(&error.to_string()));
         }
         return acted;
     }
@@ -601,8 +628,12 @@ fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
         return;
     }
     let list = text::last_chance(report, &lasts, &left_out, &lost);
-    if !desk.tell(&list, count > 0) || count == 0 {
+    let shown = desk.tell(&list, count > 0);
+    if !shown || count == 0 {
         // Nobody was asked, so nothing was declined.
+        if count > 0 {
+            report.not_shown();
+        }
         return;
     }
     let question = words::for_good_question(count, &size(space), at_most);
@@ -611,9 +642,15 @@ fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
         if progress.is_cancelled() {
             return report.cancel();
         }
-        if answer.is_ok() {
-            for last in lasts {
-                report.declined(last);
+        match answer {
+            Ok(_) => {
+                for last in lasts {
+                    report.declined(last);
+                }
+            }
+            Err(error) => {
+                report.not_asked();
+                desk.say(&words::not_asked(&error.to_string()));
             }
         }
         return;
@@ -664,10 +701,14 @@ fn finish<T: Talk, O: Write, W: Write>(
     if !desk.json {
         return Ok(exit);
     }
-    let object = format!("{:#}\n", report.json());
+    let object = format!("{:#}\n", report.json(exit));
     if let Err(error) = desk.print(&object) {
         if report.dry_run {
-            return Err(error.into());
+            // A reader that left had what it wanted: the run ends as it would.
+            return match error.kind() {
+                io::ErrorKind::BrokenPipe => Ok(exit),
+                _ => Err(error.into()),
+            };
         }
         // Nobody reads the output any more, but what was done has to be told.
         _ = desk.print_aside(&object);

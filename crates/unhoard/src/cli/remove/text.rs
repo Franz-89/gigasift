@@ -5,7 +5,7 @@ use std::fmt::Write;
 use super::report::{Entry, Last, Now, Report, SharedSpace, Zip};
 use crate::cli::args::Verb;
 use crate::show::{printable, size};
-use crate::words;
+use crate::words::{self, Beside};
 
 /// Notes below a path begin where the path does.
 const INDENT: &str = "                            ";
@@ -97,8 +97,12 @@ pub fn zips(report: &Report) -> String {
     }
     for (at, zip, bytes) in written {
         add(&mut text, &format!("{:>12}  {}", size(bytes), zip.to));
-        if zip.stays {
-            note(&mut text, words::BOTH_ARE_THERE);
+        let Some(beside) = zip.beside else {
+            continue;
+        };
+        note(&mut text, words::beside(beside));
+        // Only here is the zip known to hold all that the command would remove.
+        if beside == Beside::Checked {
             note(&mut text, &words::how_to_remove(&report.items[at].path));
         }
     }

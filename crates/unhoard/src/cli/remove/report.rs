@@ -10,8 +10,10 @@ use serde_json::{Value, json};
 use unhoard_actions::{
     Action, FinalPlan, Freeing, Item, ItemWarning, Outcome, Plan, Skip, Status, Stop,
 };
+use unhoard_archive::ErrorKind;
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
+use unhoard_win::act::Withheld;
 use unhoard_win::locate::Refusal;
 
 use super::scanned::Trouble;
@@ -19,7 +21,7 @@ use super::zip::{Expected, zip_of};
 use crate::cli::Exit;
 use crate::cli::args::Verb;
 use crate::show::{envelope, joined, size, spelled};
-use crate::words::{self, Context};
+use crate::words::{self, Beside, Context};
 
 type Names = Vec<Vec<u8>>;
 
@@ -135,8 +137,35 @@ pub struct Zip {
     pub holds: u64,
     /// How large it is, once it was written.
     pub made: Option<u64>,
-    /// The folder is known to be where it was.
-    pub stays: bool,
+    /// What is to say of the zip where its folder is left beside it.
+    pub beside: Option<Beside>,
+}
+
+/// What is to say of the zip of an item with this status; `None` if the folder is not there.
+fn beside(status: &Status) -> Option<Beside> {
+    let skip = match status {
+        Status::Skipped(why) => why,
+        Status::Failed(_) => return Some(Beside::MoveFailed),
+        _ => return None,
+    };
+    Some(match skip {
+        Skip::Missing | Skip::Replaced => return None,
+        Skip::NoBin(_) => Beside::Checked,
+        Skip::Cancelled => Beside::CheckedBeforeStop,
+        Skip::Changed | Skip::Unexpected | Skip::ContentChanged => Beside::ChangedAfter,
+        Skip::Refused(why) if was_cut_short(why.downcast_ref()) => Beside::Unfinished,
+        Skip::Refused(_) => Beside::CheckFailed,
+        _ => Beside::NotCheckedAgain,
+    })
+}
+
+/// Whether Ctrl+C is why the check of a zip that stayed did not pass.
+fn was_cut_short(why: Option<&Withheld>) -> bool {
+    matches!(
+        why,
+        Some(Withheld::ArchiveStays { why, .. })
+            if matches!(&**why, Withheld::Zip(error) if matches!(error.kind, ErrorKind::Cancelled))
+    )
 }
 
 /// Something that nothing will be done to.
@@ -202,8 +231,9 @@ pub struct Report {
     in_bin: BTreeMap<usize, u64>,
     /// The items that could be moved to the Bin but not deleted from there.
     pub not_found_again: Vec<usize>,
-    /// Of `in_bin`, what cannot be found there again and so cannot be deleted.
-    held_back: u64,
+    /// The groups of `in_bin` that cannot be found there again, by their first item, and so are
+    /// not deleted from there.
+    held_back: Vec<usize>,
     /// Something in it is no longer whole, or could not be looked at.
     pub in_bin_at_most: bool,
     pub freed: u64,
@@ -228,16 +258,6 @@ fn files(tree: &Tree, node: NodeId) -> Option<u64> {
         Some(tree.totals(node).files)
     } else {
         Some(1)
-    }
-}
-
-/// Whether an item that had this status is certainly still where it was.
-fn stays(status: &Status) -> bool {
-    match status {
-        Status::Skipped(why) => {
-            !matches!(why, Skip::Missing | Skip::Replaced | Skip::Unreadable(_))
-        }
-        _ => false,
     }
 }
 
@@ -333,7 +353,7 @@ impl Report {
                 folder: folder(item.node),
                 holds: tree.totals(item.node).logical,
                 made: None,
-                stays: false,
+                beside: None,
             });
         }
     }
@@ -392,7 +412,7 @@ impl Report {
         for (at, done) in group.clone().zip(&outcome.results) {
             self.settle(at, Fate::of(&done.status, Context::Scan));
             if let Some(zip) = &mut self.items[at].zip {
-                zip.stays = stays(&done.status);
+                zip.beside = beside(&done.status);
             }
         }
         self.in_bin.insert(group.start, outcome.in_bin);
@@ -449,7 +469,9 @@ impl Report {
     /// Whether emptying what is in the Bin may free less than [`in_bin`](Self::in_bin).
     pub fn frees_at_most(&self) -> bool {
         let mut groups = self.in_bin.iter();
-        groups.any(|(&first, &bytes)| bytes > 0 && !self.items[first].sure)
+        groups.any(|(&first, &bytes)| {
+            bytes > 0 && !self.items[first].sure && !self.held_back.contains(&first)
+        })
     }
 
     /// Ctrl+C came before the deletion of what the group has in the Bin.
@@ -483,16 +505,17 @@ impl Report {
             }
         }
         if !kept.is_empty() {
-            self.held_back = self
-                .held_back
-                .saturating_add(self.in_bin.get(&group.start).copied().unwrap_or(0));
+            self.held_back.push(group.start);
         }
         kept
     }
 
     /// What is in the Bin and can be deleted from there.
     pub fn to_free(&self) -> u64 {
-        self.in_bin().saturating_sub(self.held_back)
+        let held = self.held_back.iter();
+        let held = held.filter_map(|first| self.in_bin.get(first).copied());
+        let held = held.fold(0, u64::saturating_add);
+        self.in_bin().saturating_sub(held)
     }
 
     /// Nobody could be asked about what is in the Bin.
@@ -670,6 +693,16 @@ impl Report {
         self.stopped = Some(words::LIST_NOT_SHOWN_NAME);
     }
 
+    /// A list of a later question could not be shown. What stopped the run before stays told.
+    pub fn not_shown(&mut self) {
+        self.stopped.get_or_insert(words::LIST_NOT_SHOWN_NAME);
+    }
+
+    /// A question that had to be asked could not be.
+    pub fn not_asked(&mut self) {
+        self.stopped.get_or_insert(words::NOT_ASKED_NAME);
+    }
+
     pub fn in_bin(&self) -> u64 {
         self.in_bin.values().copied().fold(0, u64::saturating_add)
     }
@@ -725,7 +758,10 @@ impl Report {
         }
     }
 
-    pub fn json(&self) -> Value {
+    /// The object of a run that ends with `exit`.
+    pub fn json(&self, exit: Exit) -> Value {
+        // Nothing but a lack of consent ends a run so without having stopped it on the way.
+        let unconfirmed = (exit == Exit::NotConfirmed).then_some(words::NOT_CONFIRMED_NAME);
         let zips = self.verb == Verb::Zip;
         let path = |&at: &usize| json!(self.items[at].path);
         let items = self.items.iter().map(|entry| {
@@ -781,7 +817,7 @@ impl Report {
                         "freed_at_most": self.freed_at_most,
                     }),
                 ),
-                ("stopped", json!(self.stopped)),
+                ("stopped", json!(self.stopped.or(unconfirmed))),
             ],
         );
         if zips {

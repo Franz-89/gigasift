@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use unhoard_core::scan::{FullScanReason, Method, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
+use unhoard_win::locate::has_wildcard;
 use unhoard_win::scanner::{NtfsScanner, Target, method_for};
 use unhoard_win::store::{Opened, Store, open_unsaved};
 use unhoard_win::volume::{Volume, is_elevated, plain_root, used_space, volume_of};
@@ -96,6 +97,9 @@ pub fn run(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
 /// What to scan for `path`: the whole volume if it is its root, which is then returned too,
 /// and the folder otherwise. Says so if the index of the volume is out of reach.
 pub(super) fn target_of(path: &Path) -> Result<(Target, Option<Volume>), Failure> {
+    if has_wildcard(path) {
+        return Err(Failure::Wildcard(path.to_path_buf()));
+    }
     // Without the facts about the volume the folder can still be scanned.
     let volume = volume_of(path).ok();
     let root = absolute(path).map_err(|error| Failure::Scan(path.to_path_buf(), error.into()))?;

@@ -623,6 +623,14 @@ fn exact_name(bytes: &[u8]) -> Result<OsString, Failure> {
     Ok(name)
 }
 
+/// Why [`WinPlatform::open`] would refuse an entry by this name, or one in a folder of this name.
+pub fn unopenable(name: &[u8]) -> Option<String> {
+    exact_name(name).err().map(|why| match why {
+        Failure::Other(why) => why,
+        other => format!("{other:?}"),
+    })
+}
+
 pub(super) const CLOUD_ONLY: &str =
     "the folder is not all on this disk: it is in the cloud or marked as offline";
 
@@ -820,7 +828,7 @@ impl WinPlatform {
     }
 
     /// Opens the root again, which must still be what it was.
-    fn hold_root(&self) -> Result<File, Failure> {
+    pub(super) fn hold_root(&self) -> Result<File, Failure> {
         let opened = open_root(&self.root).and_then(|(folder, facts)| {
             let mark = Mark::of(&folder, &facts)?;
             Ok((folder, mark))

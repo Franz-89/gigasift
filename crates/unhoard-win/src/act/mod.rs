@@ -47,8 +47,8 @@ pub use hooks::{
     freeze_clock, list_as, misreport, mute_shell, no_journal, old_disk, refuse, refuse_with,
     refused_places, reopen_as, use_the_bin,
 };
-pub use item::Held;
 use item::Mark;
+pub use item::{Held, unopenable};
 
 /// The disk that one tree was scanned from, as the actions on that tree see it.
 pub struct WinPlatform {

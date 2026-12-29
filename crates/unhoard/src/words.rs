@@ -35,6 +35,8 @@ use unhoard_win::act::places::PlacesError;
 use unhoard_win::act::{Altered, LeftOut, NoArchive, NotBegun, Unkept, Withheld};
 use unhoard_win::locate;
 
+use crate::show::spelled;
+
 #[cfg(test)]
 mod tests;
 
@@ -770,7 +772,7 @@ pub fn withheld(why: &Withheld, size: Sizes) -> String {
         }
         Withheld::CopyUnread { path, why } => format!(
             "the copy that was to stay could not be checked, try again: {} {}",
-            path.display(),
+            spelled(path),
             altered(why)
         ),
         Withheld::Copy(why) => format!("this copy {}", mismatched(why)),
@@ -792,14 +794,18 @@ pub fn withheld(why: &Withheld, size: Sizes) -> String {
         }
         Withheld::Partial { file, why } => format!(
             "an unfinished zip is left, delete it: {} ({})",
-            file.display(),
+            spelled(file),
             withheld(why, size)
         ),
         Withheld::ArchiveStays { archive, why } => format!(
             "the zip was made but the folder was not moved, delete the zip before trying again: \
              {} ({})",
-            archive.display(),
-            withheld(why, size)
+            spelled(archive),
+            match &**why {
+                // Not "no zip was made" of the one that is named here.
+                Withheld::Zip(error) => archive_error(error, size),
+                why => withheld(why, size),
+            }
         ),
     }
 }
@@ -830,12 +836,12 @@ pub fn unkept(why: &Unkept) -> String {
         }
         Unkept::Archive { path, why } => format!(
             "it stays in the Recycle Bin, as its zip {} {}",
-            path.display(),
+            spelled(path),
             altered(why)
         ),
         Unkept::Copy { path, why } => format!(
             "it stays in the Recycle Bin, as the copy that stayed, {}, {}",
-            path.display(),
+            spelled(path),
             altered(why)
         ),
     }
@@ -905,7 +911,7 @@ fn cannot_keep(total: u64, first: Option<(&Path, ZipReason)>) -> String {
     };
     // With one, it is that one; with more, it stands for the others.
     let join = if total == 1 { ":" } else { ", such as" };
-    format!("{text}{join} {} ({})", path.display(), zip_reason(why))
+    format!("{text}{join} {} ({})", spelled(path), zip_reason(why))
 }
 
 /// Why a zip was not made. Of the entries that cannot be kept only the first is told.
@@ -919,10 +925,10 @@ pub fn archive_error(error: &unhoard_archive::Error, size: Sizes) -> String {
         ErrorKind::Cancelled => "cancelled".to_owned(),
         ErrorKind::InUse(path) => format!(
             "another program is using a file, close it and try again: {}",
-            path.display()
+            spelled(path)
         ),
         ErrorKind::Changed(path) => {
-            format!("something changed while being zipped: {}", path.display())
+            format!("something changed while being zipped: {}", spelled(path))
         }
         ErrorKind::NoSpace { needed, free } => format!(
             "not enough free space for the zip: {} needed, {} free",
@@ -932,19 +938,19 @@ pub fn archive_error(error: &unhoard_archive::Error, size: Sizes) -> String {
         ErrorKind::DiskFull => "the disk is full, free some space and try again".to_owned(),
         ErrorKind::Exists(path) => format!(
             "a file is already there with the name of the zip, move it first: {}",
-            path.display()
+            spelled(path)
         ),
         ErrorKind::Corrupt(path) => {
-            format!("the zip did not pass the check: {}", path.display())
+            format!("the zip did not pass the check: {}", spelled(path))
         }
         ErrorKind::Io { path, source } => {
-            format!("could not read or write {}: {source}", path.display())
+            format!("could not read or write {}: {source}", spelled(path))
         }
     };
     match &error.leftover {
         Some(path) => format!(
             "{text} (an unfinished file is left, delete it: {})",
-            path.display()
+            spelled(path)
         ),
         None => text,
     }
@@ -1006,7 +1012,7 @@ pub fn not_begun(why: &NotBegun) -> String {
             path, refusal: why, ..
         } => format!(
             "something became protected, review the list again: {} ({})",
-            path.display(),
+            spelled(path),
             refusal(*why)
         ),
         NotBegun::Warned {
@@ -1015,7 +1021,7 @@ pub fn not_begun(why: &NotBegun) -> String {
             ..
         } => format!(
             "there is a new warning, review the list again: {} ({})",
-            path.display(),
+            spelled(path),
             warning(*found)
         ),
         NotBegun::Log(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1048,11 +1054,11 @@ pub fn places_error(why: &PlacesError) -> String {
         }
         PlacesError::Unreadable(path) => format!(
             "nothing can be done here, as a protected folder cannot be checked: {}",
-            path.display()
+            spelled(path)
         ),
         PlacesError::NotInTree(path) => format!(
             "the scan is out of date, scan again: it lacks {}",
-            path.display()
+            spelled(path)
         ),
     }
 }
@@ -1435,8 +1441,8 @@ pub fn to_bin_in_all(items: usize, bytes: &str) -> String {
 
 pub const NOTHING_TO_MOVE: &str = "Nothing to move to the Recycle Bin.";
 pub const DRY_RUN: &str = "Dry run: nothing was done.";
-pub const DRY_RUN_FOR_GOOD: &str = "After the move Unhoard would ask, with a question for each, \
-     whether to delete for good what is then in the Recycle Bin and what it did not take.";
+pub const DRY_RUN_FOR_GOOD: &str = "After the move Unhoard would ask before it deletes anything \
+     for good: what can be deleted of what is then in the Recycle Bin, and what it did not take.";
 
 pub const MOVE_QUESTION: &str = "Move this to the Recycle Bin? Type yes to go on.";
 
@@ -1449,6 +1455,64 @@ pub const ZIP_QUESTION: &str = "Zip these folders and move them to the Recycle B
 pub const NOTHING_TO_ZIP: &str = "Nothing to zip.";
 pub const ZIPS_WRITTEN: &str = "Zips written:";
 pub const BOTH_ARE_THERE: &str = "the folder stays where it is: both are there now";
+
+/// What a zip that was written is worth where its folder was not moved.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Beside {
+    /// It was checked against the folder, and only the Bin said no.
+    Checked,
+    /// It was checked, and Ctrl+C came before the move.
+    CheckedBeforeStop,
+    /// Its check did not come to an end.
+    Unfinished,
+    CheckFailed,
+    /// The folder is not as it was zipped.
+    ChangedAfter,
+    /// The folder could not be looked at once more.
+    NotCheckedAgain,
+    MoveFailed,
+}
+
+/// What to say of a zip beside which its folder was left.
+pub fn beside(why: Beside) -> &'static str {
+    match why {
+        Beside::Checked => BOTH_ARE_THERE,
+        Beside::CheckedBeforeStop => {
+            "the folder stays too: the zip was checked before Ctrl+C, but the folder has not been \
+             looked at since"
+        }
+        Beside::Unfinished => {
+            "the folder stays too: the zip was not checked to the end, do not rely on it"
+        }
+        Beside::CheckFailed => "the folder stays too: do not rely on the zip, its check failed",
+        Beside::ChangedAfter => {
+            "the folder stays too: it changed after the zip was made, do not rely on the zip"
+        }
+        Beside::NotCheckedAgain => {
+            "the folder stays too: do not rely on the zip, the folder could not be checked again"
+        }
+        Beside::MoveFailed => {
+            "the zip was checked, but the move failed: look at the folder before relying on either"
+        }
+    }
+}
+
+/// A question that reached nobody.
+pub fn not_asked(why: &str) -> String {
+    format!("unhoard: could not ask, so this was left as it is: {why}")
+}
+
+pub const NOT_ASKED_NAME: &str = "not_asked";
+/// Of an entry that was refused for its name.
+pub const UNOPENABLE_NAME: &str = "unopenable_name";
+
+/// `advise` is whether `--yes` would go on with the list.
+pub fn no_terminal(advise: bool) -> &'static str {
+    match advise {
+        true => NO_TERMINAL,
+        false => "Nothing was done, as there is no terminal to answer at.",
+    }
+}
 
 pub const ZIP_DOES_NOT_KEEP: &str =
     "A zip does not keep owners, permissions, or whether a file is read-only or hidden.";
@@ -1566,7 +1630,7 @@ pub fn freed(bytes: &str, at_most: bool) -> String {
 pub const NONE_FREED: &str = "Freed: nothing";
 
 pub const HOW_FOR_GOOD: &str = "Nothing happened to what the Recycle Bin did not take. To delete \
-     it for good, run the command again with --permanently: it asks first.";
+     it for good, run the command again with --permanently and without --yes: it asks first.";
 
 pub const NOTHING_DONE: &str = "Nothing was done.";
 pub const NO_TERMINAL: &str = "Nothing was done, as there is no terminal to answer at. With --yes \

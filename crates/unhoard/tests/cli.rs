@@ -692,3 +692,18 @@ fn a_typed_path_that_is_not_unicode_is_written_as_those_of_the_scan_are() {
     let missing = report["missing"][0].as_str().unwrap();
     assert!(missing.ends_with("\\a<U+D800>b"), "{missing}");
 }
+
+#[test]
+fn no_command_that_reads_takes_wildcards() {
+    let data = tempfile::tempdir().unwrap();
+    for command in ["scan", "suggest", "duplicates"] {
+        for path in [r"C:\nothing\*", r"\\?\C:\nothing\?"] {
+            let output = unhoard_keeping_in(data.path(), &[command, path]);
+
+            let told = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{command} {path}: {told}");
+            assert!(output.stdout.is_empty());
+            assert!(told.contains(path), "{told}");
+        }
+    }
+}

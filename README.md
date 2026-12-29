@@ -139,6 +139,10 @@ permissions, or whether a file is read-only or hidden. A folder with something a
 is refused. So is every folder on a network drive, and on a disk that keeps no time of the last
 change of a file, such as exFAT or FAT32: there a folder cannot be checked against its zip.
 
+Where the zip was written and the folder stayed, it says whether the zip can be relied on. It gives
+the command to remove the folder only where the zip was checked against it and only the Recycle
+Bin did not take it.
+
 ```text
 > unhoard zip D:\demo\backup --dry-run
 To zip. Each folder goes to the Recycle Bin after its zip has been checked:
@@ -247,7 +251,7 @@ A dry run exits as the real run would if all of it went well, so `--dry-run --ye
 |---|---|
 | 0 | All that was asked was done, also if a question about deleting for good was answered with no. A dry run of such a run. |
 | 1 | Nothing was done: every item failed, was refused, was not taken by the Recycle Bin or is missing. `--yes` with something missing or refused. A dry run with nothing on its list. |
-| 2 | Also: `--permanently` without a terminal (not with `--dry-run`), `--yes` with `--permanently`, `*` or `?` in a path, `duplicates --delete` without a terminal. |
+| 2 | Also: `--permanently` without a terminal (not with `--dry-run`), `--yes` with `--permanently`, `*` or `?` in a path (also for `scan`, `suggest` and `duplicates`), `duplicates --delete` without a terminal. |
 | 3 | Some was done and some not, or the log lacks some of it. A dry run that lists something, with something else missing or refused. |
 | 4 | The answer was not `yes`, there is no terminal to answer at, `--yes` met a warning or too little room for the zips, nothing was moved and the question about deleting for good was answered with no, or Ctrl+C left something undone. |
 

@@ -140,6 +140,20 @@ impl WinPlatform {
         judge(bin.capacity, taken, bin.path, &content)
     }
 
+    /// Whether anything of this disk can go to a Bin at all, as far as its kind and settings
+    /// tell. What goes to one is found there again only if [`finds_again_in_bin`] says so.
+    ///
+    /// [`finds_again_in_bin`]: Self::finds_again_in_bin
+    pub fn has_bin(&self) -> bool {
+        let _quiet = QuietErrors::new();
+        let has = |root| {
+            let volume = BinVolume::of(&root)?;
+            let account = current_user().map_err(|_| NoBin::Unknown)?;
+            volume.capacity(&account)
+        };
+        self.hold_root().is_ok_and(|root| has(root).is_ok())
+    }
+
     /// If Windows has not made the Bin of the volume yet, it is asked to. A failure can leave a
     /// record of the item in the Bin, which then the answer tells: it is not shown there.
     ///
