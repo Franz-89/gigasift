@@ -42,6 +42,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+# The built program writes its results as JSON.
+serde_json = "1"
 tempfile = "3"
 unhoard-win = { path = ".", features = ["test-hooks"] }
 # Only for the experiments with the Recycle Bin, which has no other interface than COM.
@@ -55,6 +57,7 @@ windows = { version = "0.101", features = [
 windows-core = "0.101"
 windows-sys = { workspace = true, features = [
     "Win32_Security_Authorization",
+    "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Pipes",

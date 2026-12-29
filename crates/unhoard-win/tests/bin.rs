@@ -15,6 +15,8 @@ mod junction;
 mod operate;
 #[path = "bin/ours.rs"]
 mod ours;
+#[path = "bin/program.rs"]
+mod program;
 #[path = "support/setup.rs"]
 mod setup;
 #[path = "support/standard_user.rs"]

@@ -166,7 +166,7 @@ fn assert_kept(disk: &Disk, before: &Option<BTreeMap<PathBuf, Thing>>) {
 
 /// The only entry of the Bin with a content that came from this place.
 #[track_caller]
-fn entry_of(entries: Vec<Entry>, item: &Path) -> Entry {
+pub(super) fn entry_of(entries: Vec<Entry>, item: &Path) -> Entry {
     let is = |entry: &Entry| entry.original == item.to_str().unwrap() && there(&entry.content);
     let mut found = entries.into_iter().filter(is);
     let entry = found.next().expect("no entry");
@@ -206,7 +206,7 @@ fn older(disk: &Disk, folder: &Path, size: u64) -> PathBuf {
     entry_of(disk.entries(), &path).content
 }
 
-fn has_users(disk: &Disk) -> bool {
+pub(super) fn has_users(disk: &Disk) -> bool {
     disk.file_system != "exFAT"
 }
 
