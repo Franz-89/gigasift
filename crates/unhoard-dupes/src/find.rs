@@ -39,7 +39,9 @@ pub struct Group {
 #[derive(Debug)]
 pub struct Report {
     /// Delete in this order: a group may lie inside the kept copy of an earlier
-    /// one, which must be compared while it is still whole.
+    /// one, which must be compared while it is still whole. So one plan is not to
+    /// take from both: it takes one operation for each level, the outer group
+    /// first.
     pub groups: Vec<Group>,
     /// Sum over the groups.
     pub recoverable: u64,

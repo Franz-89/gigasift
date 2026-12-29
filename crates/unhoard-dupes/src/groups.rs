@@ -63,6 +63,10 @@ impl Group {
     /// moved them. Their numbers in the tree can go to new entries, which would then be taken for
     /// members that changed.
     ///
+    /// A member in a folder that was moved is gone with it, though the operation names only the
+    /// folder. Work out which are gone before the changes are applied to the tree: after that their
+    /// numbers can be those of other entries.
+    ///
     /// The group is to be kept also with one member left: only by it the user is told that the
     /// last copy goes. If the one to keep is taken out, or `tree` no longer has it, another of
     /// those that it has is suggested, with `transient` as in [`Options`](crate::Options); what the

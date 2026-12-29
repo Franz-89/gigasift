@@ -1,0 +1,332 @@
+//! A duplicate file with several names: the search tells one of them, and its content is under each.
+
+use super::forgood::{delete, lost, review, set_aside, with};
+use super::holders::{no_copy_found, opened};
+use super::*;
+
+/// A file that is a member, by the name that the search tells and by its other one, and `r/c`,
+/// the other member. Each name lies in a folder that is no duplicate.
+struct Named {
+    disk: Disk,
+    groups: Vec<Group>,
+    told: &'static str,
+    other: &'static str,
+}
+
+impl Named {
+    fn folder(path: &str) -> &str {
+        path.split_once('/').unwrap().0
+    }
+}
+
+fn named() -> Named {
+    let mut disk = Disk::new(&[
+        ("p/a", TEXT),
+        ("p/own", "only in p"),
+        ("q/own", "this only in q"),
+        ("r/c", TEXT),
+        ("r/own", "and this in r"),
+    ]);
+    fs::hard_link(disk.at("p/a"), disk.at("q/b")).unwrap();
+    (disk.tree, disk.win) = disk.scanned_again();
+    let mut groups = disk.groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].members.len(), 2);
+    groups[0].keep = disk.node("r/c");
+    let is_told = |path: &&str| groups[0].members.contains(&disk.node(path));
+    let told = ["p/a", "q/b"].into_iter().find(is_told).unwrap();
+    let other = if told == "p/a" { "q/b" } else { "p/a" };
+    Named {
+        disk,
+        groups,
+        told,
+        other,
+    }
+}
+
+fn left_without(disk: &Disk, groups: &[Group], recycle: &[&str]) -> Vec<usize> {
+    left_without_copy(&disk.win, &disk.plan(recycle, &[]), groups).unwrap()
+}
+
+#[test]
+fn what_takes_another_name_of_a_member_takes_from_its_group() {
+    let Named {
+        disk,
+        groups,
+        told,
+        other,
+    } = named();
+    for all in [[told, other, "r/c"], ["p", "q", "r"]] {
+        assert_eq!(left_without(&disk, &groups, &all), [0]);
+        // While one of the names stays there is a copy.
+        for stays in 0..3 {
+            let mut taken = all.to_vec();
+            taken.remove(stays);
+            assert_eq!(left_without(&disk, &groups, &taken), [0; 0]);
+        }
+    }
+}
+
+/// There a name says nothing about which file it is.
+#[test]
+fn where_ids_do_not_last_another_name_keeps_nothing() {
+    let Named {
+        mut disk,
+        mut groups,
+        told,
+        ..
+    } = named();
+    disk.win.forget_lasting();
+    disk.as_found(&mut groups);
+    assert_eq!(left_without(&disk, &groups, &[told, "r/c"]), [0]);
+}
+
+/// Every name goes but the one that is chosen, between the review and the operation.
+#[test]
+fn another_name_of_a_member_goes_only_while_a_copy_is_on_the_disk() {
+    for whole_folder in [true, false] {
+        let Named {
+            disk,
+            groups,
+            told,
+            other,
+        } = named();
+        let item = if whole_folder {
+            Named::folder(other)
+        } else {
+            other
+        };
+        let plan = disk.plan(&[item], &[]);
+        fs::remove_file(disk.at(told)).unwrap();
+        fs::remove_file(disk.at("r/c")).unwrap();
+
+        let outcome = disk.operate(&plan, &groups);
+
+        assert!(disk.at(other).exists(), "{:?}", outcome.results);
+        no_copy_found(&outcome, 0);
+    }
+}
+
+#[test]
+fn another_name_of_a_member_is_freed_only_while_a_copy_is_on_the_disk() {
+    for stays in [true, false] {
+        let Named {
+            disk,
+            groups,
+            told,
+            other,
+        } = named();
+        let done = disk.operated(&disk.plan(&[Named::folder(other)], &[]), &groups);
+        assert_eq!(in_bin(done.outcome()), 1);
+        fs::remove_file(disk.at(told)).unwrap();
+        if !stays {
+            fs::remove_file(disk.at("r/c")).unwrap();
+        }
+        assert_eq!(deleted(&disk.free(done)), usize::from(stays));
+    }
+}
+
+/// Its own content is under the other name, so nothing has to be read.
+#[test]
+fn a_chosen_member_goes_while_another_name_of_it_stays() {
+    let Named {
+        disk,
+        groups,
+        told,
+        other,
+    } = named();
+    fs::remove_file(disk.at("r/c")).unwrap();
+
+    let done = disk.operated(&disk.plan(&[told], &[]), &groups);
+
+    assert_eq!(in_bin(done.outcome()), 1, "{:?}", done.outcome().results);
+    // The other name still has to be there when the Bin is emptied of it.
+    fs::remove_file(disk.at(other)).unwrap();
+    assert_eq!(deleted(&disk.free(done)), 0);
+}
+
+#[test]
+fn a_chosen_member_whose_other_name_is_gone_is_read_against_a_copy() {
+    for copy_stays in [true, false] {
+        let Named {
+            disk,
+            groups,
+            told,
+            other,
+        } = named();
+        let plan = disk.plan(&[told], &[]);
+        fs::remove_file(disk.at(other)).unwrap();
+        if !copy_stays {
+            rewrite(&disk.at("r/c"));
+        }
+
+        let outcome = disk.operate(&plan, &groups);
+
+        assert_eq!(in_bin(&outcome) == 1, copy_stays, "{:?}", outcome.results);
+        assert_eq!(!disk.at(told).exists(), copy_stays);
+        if !copy_stays {
+            let why = withheld(&outcome, 0);
+            assert!(matches!(why, Withheld::Kept(Mismatch::Changed)), "{why}");
+        }
+    }
+}
+
+#[test]
+fn a_last_member_whose_other_name_is_gone_stays() {
+    let Named {
+        mut disk,
+        mut groups,
+        told,
+        other,
+    } = named();
+    let copy = disk.node("r/c");
+    fs::remove_file(disk.at("r/c")).unwrap();
+    let file_id = disk.tree.file_id(copy);
+    disk.tree.apply(&[Change::Remove { file_id }]);
+    groups[0].remove(&disk.tree, &[], |member| member == copy);
+    assert_eq!(left_without(&disk, &groups, &[told]), [0; 0]);
+    let plan = disk.plan(&[told], &[]);
+    fs::remove_file(disk.at(other)).unwrap();
+
+    let outcome = disk.operate(&plan, &groups);
+
+    assert!(disk.at(told).exists(), "{:?}", outcome.results);
+    no_copy_found(&outcome, 0);
+}
+
+/// The name that both needed is gone, and whichever comes first finds that out.
+#[test]
+fn neither_of_two_members_goes_once_the_name_that_was_to_stay_is_gone() {
+    for told_first in [true, false] {
+        let Named {
+            disk,
+            groups,
+            told,
+            other,
+        } = named();
+        let mut chosen = [told, "r/c"];
+        if !told_first {
+            chosen.reverse();
+        }
+        let plan = disk.plan(&chosen, &[]);
+        fs::remove_file(disk.at(other)).unwrap();
+
+        let outcome = disk.operate(&plan, &groups);
+
+        assert_eq!(in_bin(&outcome), 0, "{:?}", outcome.results);
+        assert!(disk.at(told).exists() && disk.at("r/c").exists());
+    }
+}
+
+/// The only name that stays is not the one that the search tells.
+#[test]
+fn a_duplicate_is_read_against_another_name_of_a_member() {
+    for spoiled in [false, true] {
+        let Named {
+            disk,
+            groups,
+            told,
+            other,
+        } = named();
+        let plan = disk.plan(&[told, "r/c"], &[]);
+        assert_eq!(
+            left_without_copy(&disk.win, &plan, &groups).unwrap(),
+            [0; 0]
+        );
+        if spoiled {
+            rewrite(&disk.at(other));
+        }
+
+        let outcome = disk.operate(&plan, &groups);
+
+        assert_eq!(!disk.at("r/c").exists(), !spoiled, "{:?}", outcome.results);
+        assert!(disk.at(other).exists());
+    }
+}
+
+#[test]
+fn the_look_for_another_name_opens_no_more_than_it_needs() {
+    let Named {
+        disk,
+        groups,
+        told,
+        other,
+    } = named();
+    let opened = opened(&disk, &groups, &[told]);
+    assert!(opened.contains_key(other), "{opened:?}");
+    assert!(!opened.contains_key("r/c"), "{opened:?}");
+}
+
+/// Set aside by the Bin, with what the disk has by then.
+fn aside(chosen: impl Fn(&Named) -> Vec<&'static str>) -> (Named, Operated<PathBuf>) {
+    let mut named = named();
+    let chosen = chosen(&named);
+    let refused: Vec<&str> = chosen
+        .iter()
+        .map(|path| path.rsplit('/').next().unwrap())
+        .collect();
+    let first = set_aside(&mut named.disk, &named.groups, &chosen, &refused);
+    (named, first)
+}
+
+/// Takes one name of a file, or a file with one name, off the disk and out of the tree.
+fn lose(disk: &mut Disk, path: &str) {
+    fs::remove_file(disk.at(path)).unwrap();
+    (disk.tree, disk.win) = disk.scanned_again();
+}
+
+#[test]
+fn a_second_review_knows_every_name_of_a_member() {
+    let (named, first) = aside(|named| vec![Named::folder(named.other)]);
+    let Named {
+        mut disk,
+        told,
+        other,
+        ..
+    } = named;
+    assert_eq!(lost(&review(&disk, &first)), [[""; 0]; 0]);
+    lose(&mut disk, "r/c");
+    let plan = review(&disk, &first);
+    assert_eq!(lost(&plan), [[""; 0]; 0], "one name stays");
+    fs::remove_file(disk.at(told)).unwrap();
+    let progress = Progress::default();
+
+    let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
+
+    assert!(disk.at(other).exists(), "{done:?}");
+    no_copy_found(&done, 0);
+    lose_from_the_tree(&mut disk);
+    let folder = Named::folder(other);
+    assert_eq!(lost(&review(&disk, &first)), [[folder]]);
+}
+
+fn lose_from_the_tree(disk: &mut Disk) {
+    (disk.tree, disk.win) = disk.scanned_again();
+}
+
+#[test]
+fn in_a_second_review_a_member_goes_while_another_name_of_it_stays() {
+    for stays in [true, false] {
+        let (named, first) = aside(|named| vec![named.told]);
+        let Named {
+            mut disk,
+            told,
+            other,
+            ..
+        } = named;
+        lose(&mut disk, "r/c");
+        let plan = review(&disk, &first);
+        assert_eq!(lost(&plan), [[""; 0]; 0]);
+        if !stays {
+            fs::remove_file(disk.at(other)).unwrap();
+        }
+        let progress = Progress::default();
+
+        let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
+
+        assert_eq!(!disk.at(told).exists(), stays, "{done:?}");
+        if !stays {
+            no_copy_found(&done, 0);
+        }
+    }
+}

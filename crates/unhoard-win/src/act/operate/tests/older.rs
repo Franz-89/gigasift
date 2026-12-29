@@ -8,7 +8,7 @@ use unhoard_core::change::{OwnedLink, OwnedRecord};
 
 use super::forgood::{Review, carry_out};
 use super::forgood::{delete, found, lost, review, set_aside, with};
-use super::holders::{holder_of_a_folder, holders, no_copy_found, opened, rescanned};
+use super::holders::{holder_of_a_folder, holders, no_copy_found, opened, rescanned, retold};
 use super::*;
 use crate::act::hooks::{Step, at, forget};
 use crate::act::operate::notes::{Entries, LIKES, Noted};
@@ -92,12 +92,11 @@ fn a_copy_that_is_no_longer_what_the_search_saw_does_not_stay() {
             change(&mut disk);
             assert_eq!(told(&disk, &groups, &[chosen]), [0], "{what}");
         }
-        // A duplicate itself has nothing to be read against.
+        // It is no duplicate any more, and goes as any other file once that was told.
         let (mut disk, groups) = holders_on(&["p", "q"], lasting);
         change(&mut disk);
         let done = disk.operate(&disk.plan(&["p/dir/x"], &[]), &groups);
-        let why = withheld(&done, 0);
-        assert!(matches!(why, Withheld::NoCopyStays), "{what}: {why}");
+        assert_eq!(in_bin(&done), 1, "{what}: {:?}", done.results);
     }
 }
 
@@ -173,23 +172,43 @@ fn a_chosen_member_with_another_date_is_refused_before_it_is_read() {
     assert!(matches!(why, Withheld::Copy(Mismatch::Changed)), "{why}");
 }
 
-/// It was chosen for being a duplicate, which it is no more, whatever became of the others.
+/// It was chosen for being a duplicate, which it is no more. Once none of the others is one either
+/// there is nothing left that it could be told from.
 #[test]
-fn a_chosen_member_that_changed_since_the_search_stays_and_is_told_as_changed() {
+fn a_chosen_member_that_changed_since_the_search_stays_while_there_is_another() {
     for others_change in [false, true] {
         let (mut disk, groups) = holders(&["p", "q"]);
         rewritten(&mut disk);
         if others_change {
             fs::write(disk.at("p/dir/x"), "this one too").unwrap();
             found(&mut disk, &["p/dir/x"]);
+            assert_eq!(told(&disk, &groups, &["q/dir/x"]), [0]);
         }
 
         let outcome = disk.operate(&disk.plan(&["q/dir/x"], &[]), &groups);
 
+        if others_change {
+            assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
+            continue;
+        }
         let why = withheld(&outcome, 0);
         assert!(matches!(why, Withheld::Copy(Mismatch::Changed)), "{why}");
         assert!(disk.at("q/dir/x").exists());
     }
+}
+
+/// Of both together only the changed one has another copy.
+#[test]
+fn of_two_chosen_members_the_one_that_did_not_change_goes() {
+    let (mut disk, groups) = holders(&["p", "q"]);
+    rewritten(&mut disk);
+    assert_eq!(told(&disk, &groups, &["p/dir/x", "q/dir/x"]), [0]);
+
+    let outcome = disk.operate(&disk.plan(&["p/dir/x", "q/dir/x"], &[]), &groups);
+
+    assert!(!disk.at("p/dir/x").exists(), "{:?}", outcome.results);
+    let why = withheld(&outcome, 1);
+    assert!(matches!(why, Withheld::Copy(Mismatch::Changed)), "{why}");
 }
 
 #[test]
@@ -252,7 +271,7 @@ fn a_member_beyond_the_tree_is_no_copy_and_no_panic() {
     }
     assert_eq!(told(&disk, &groups, &["q/dir"]), [0; 0]);
     let outcome = disk.operate(&disk.plan(&["p/dir/x"], &[]), &groups);
-    assert!(disk.at("p/dir/x").exists(), "{:?}", outcome.results);
+    assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
 }
 
 #[test]
@@ -845,8 +864,26 @@ fn of_a_group_whose_other_members_were_moved_the_last_copy_is_told() {
     assert_eq!(told(&disk, &groups, &["r/dir"]), [0]);
     let plan = disk.plan(&["r/dir/x"], &[]);
     let outcome = disk.operate(&plan, &groups);
-    let why = withheld(&outcome, 0);
-    assert!(matches!(why, Withheld::NoCopyStays), "{why}");
+    assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
+}
+
+/// Its archive has the content, so nothing is looked for on the disk; what is chosen in it goes.
+#[test]
+fn a_copy_that_can_never_be_found_is_enough_for_a_zip_in_a_member() {
+    let mut disk = Disk::new(&[
+        ("p/one/sub/x", TEXT),
+        ("p/own", "own"),
+        ("q/two/sub/x", TEXT),
+        ("q/own", "another one"),
+    ]);
+    let groups = disk.groups();
+    assert_eq!(groups.len(), 1);
+    let cloud = |record: &mut OwnedRecord| record.flags = record.flags | Flags::CLOUD;
+    retold(&mut disk, "q/two/sub/x", cloud);
+    for (chosen, lost) in [(&[][..], &[][..]), (&["p/one/sub/x"], &[0])] {
+        let plan = disk.plan(chosen, &["p/one/sub"]);
+        assert_eq!(left_without_copy(&disk.win, &plan, &groups).unwrap(), lost);
+    }
 }
 
 /// Whether a folder can be known again takes a look at all it holds.

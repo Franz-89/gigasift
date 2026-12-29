@@ -3,6 +3,11 @@
 //! The caller gives access to the files through [`Source`]: [`find`] compares
 //! them, and [`verify`] checks again each copy just before it is deleted.
 //!
+//! A program for Windows does not delete by itself what is found here: `operate`
+//! in `unhoard_win::act` does that, with these checks and those of the places
+//! that must stay. What follows is for whoever writes the like for another
+//! system.
+//!
 //! ```no_run
 //! use unhoard_core::{scan::Progress, tree::Tree};
 //! use unhoard_dupes::{Options, Source, find, verify};

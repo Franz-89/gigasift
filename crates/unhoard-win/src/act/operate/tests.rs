@@ -38,6 +38,7 @@ mod guards;
 mod held;
 mod holders;
 mod journal;
+mod names;
 mod older;
 mod rescan;
 

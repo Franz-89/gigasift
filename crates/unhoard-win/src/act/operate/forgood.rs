@@ -56,13 +56,18 @@ impl<'t> SecondReview<'t> {
     /// The groups are those given to [`operate`]. Which of their copies are taken goes by their
     /// paths, and a copy stays if the tree of the plan has it as it was then. So a tree that was
     /// not brought up to date can leave a warning out: [`delete_for_good`] then finds no copy on
-    /// the disk, and the item stays. What is told of here goes once it is confirmed.
+    /// the disk, and the item stays. What is told of here goes once it is confirmed, but for a
+    /// duplicate chosen itself while the tree still has another copy as it was: if this plan takes
+    /// that one too, it stays with [`Withheld::NoCopyStays`], and if the chosen one is no longer as
+    /// it was, with [`Withheld::Copy`].
     pub fn left_without_copy(&self) -> Vec<LostCopies> {
         let tree = self.plan.tree();
         let path = |&item: &usize| owned(&tree.path(self.plan.items()[item].node));
         let lost = self.again.taken.iter().filter(|group| group.lost);
         lost.map(|group| LostCopies {
+            group: group.index,
             items: group.items.iter().map(path).collect(),
+            members: group.members.clone(),
         })
         .collect()
     }
@@ -143,8 +148,12 @@ impl<R> Operated<R> {
 /// A group of duplicates of which the second review takes a copy and leaves none.
 #[derive(PartialEq, Eq, Debug)]
 pub struct LostCopies {
+    /// The place of the group in the list that was given to [`operate`].
+    pub group: usize,
     /// The paths of the items of the plan that take from the group, the root first.
     pub items: Vec<Vec<Vec<u8>>>,
+    /// The paths of the members that they take, or take something of.
+    pub members: Vec<Vec<Vec<u8>>>,
 }
 
 /// Deletes for good the items of a second review, which nothing brings back: what
@@ -161,7 +170,7 @@ pub struct LostCopies {
 ///
 /// The duplicates are found again in the tree of the review by their paths, and taken for the
 /// same only if they are as they were at the operation. A chosen item that has changed since is
-/// refused. As for [`operate`], of what an item takes without being a duplicate itself a copy that
+/// refused while another of them is there. As for [`operate`], of what an item takes without being a duplicate itself a copy that
 /// stays has to be on the disk right before, as the tree has it, unless
 /// [`SecondReview::left_without_copy`] told that there is none. That copy is neither read nor held:
 /// another program can still change it between the look and the deletion, and one that was rewritten
@@ -234,7 +243,7 @@ pub struct LostCopies {
 ///     println!("{:?}", tree.path(item.node));
 /// }
 /// for group in second.left_without_copy() {
-///     println!("No copy of the duplicates would stay of {:?}.", group.items);
+///     println!("No copy would stay of {:?}.", group.members);
 /// }
 /// if !yes("Delete these for good? Nothing brings them back.")? {
 ///     return Ok(());
@@ -409,7 +418,7 @@ where
     let hasher = RandomState::new();
     let mut entries = Entries::new(tree, lasting);
     entries.stop_with(Some(progress));
-    let copies = Copies::new(tree, &items, &groups, &mut entries);
+    let mut copies = Copies::new(tree, &items, &groups, &mut entries);
     let mut stays = Stays::new(tree, &items, untold, &mut entries, &hasher);
     let platform = Unchanged::new(parts.platform, &hasher);
     let mut unsure = Vec::new();
@@ -425,14 +434,11 @@ where
                 differs = Some(owned(&tree.path(item.node)));
                 return Err(Withheld::Copy(Mismatch::Changed));
             }
-            let checked = copies.check(tree, item.node, parts, progress);
-            let checked = checked.map_err(|(why, entry)| {
-                differs = entry;
-                why
-            })?;
+            let checked =
+                copies.check(tree, item.node, &mut stays, parts, progress, &mut unsure)?;
             // What is deleted has to be what was read. A folder's entries are looked at one by
             // one, and nothing is noted of them.
-            if copies.chosen(item.node) && !tree.flags(item.node).contains(Flags::DIRECTORY) {
+            if checked.read && !tree.flags(item.node).contains(Flags::DIRECTORY) {
                 let read = parts.source.read_as(item.node).ok_or_else(|| {
                     differs = Some(owned(&tree.path(item.node)));
                     Withheld::Copy(Mismatch::Changed)
@@ -445,7 +451,7 @@ where
         });
         unsure.extend(differs);
         match checked {
-            Ok((_, hold)) => holding = hold,
+            Ok(checked) => holding = checked.holding,
             // `delete_for_good` then tells it as cancelled, whatever the check made of it.
             Err(_) if progress.is_cancelled() => {}
             Err(why) => return Err(why.into()),

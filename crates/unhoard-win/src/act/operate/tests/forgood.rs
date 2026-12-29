@@ -238,20 +238,116 @@ fn a_copy_that_changed_keeps_its_item() {
     );
 }
 
+/// It is no duplicate any more, and refused each time nobody could ever delete it.
 #[test]
-fn a_copy_that_is_gone_keeps_its_item() {
+fn an_item_whose_copies_are_all_gone_is_told_as_lost_and_goes() {
     let (mut disk, first) = duplicate();
-    fs::remove_file(disk.at("a/one")).unwrap();
-    let gone = disk.tree.file_id(disk.node("a/one"));
-    disk.tree.apply(&[Change::Remove { file_id: gone }]);
+    remove(&mut disk, "a/one");
     let plan = review(&disk, &first);
+    assert_eq!(lost(&plan), [["b/two"]]);
     let progress = Progress::default();
 
     let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
 
-    let why = withheld(&done, 0);
+    assert!(matches!(done.results[0].status, Status::Deleted));
+    assert!(!disk.at("b/two").exists());
+}
+
+/// Out of the review the plan alone decides whether one copy stays.
+#[test]
+fn a_second_review_does_not_take_all_copies_at_once() {
+    let mut disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT), ("c/three", TEXT)]);
+    let groups = disk.groups();
+    let first = set_aside(&mut disk, &groups, &["a/one", "b/two"], &["one", "two"]);
+    remove(&mut disk, "c/three");
+    let both = review(&disk, &first);
+    assert_eq!(lost(&both), [["a/one", "b/two"]]);
+    let progress = Progress::default();
+
+    let done = delete(&disk, both, with(&disk, &progress)).unwrap();
+
+    for index in 0..2 {
+        let why = withheld(&done, index);
+        assert!(matches!(why, Withheld::NoCopyStays), "{why:?}");
+    }
+    let one = review_of(&disk, &first, &[0]).unwrap();
+    let done = delete(&disk, one, with(&disk, &progress)).unwrap();
+    assert!(matches!(done.results[0].status, Status::Deleted));
+}
+
+/// The plan takes the other copy too, by a file in it.
+#[test]
+fn a_second_review_does_not_take_a_copy_and_a_part_of_the_other() {
+    let files = ["a/x", "b/x", "c/x"].map(|path| (path, TEXT));
+    let others = ["a/y", "b/y", "c/y"].map(|path| (path, "y"));
+    let mut disk = Disk::new(&[files, others].concat());
+    let groups = disk.groups();
+    let first = set_aside(&mut disk, &groups, &["a", "b/x"], &["a", "x"]);
+    remove(&mut disk, "c");
+    let both = review(&disk, &first);
+    assert_eq!(both.plan().items().len(), 2);
+    let whole = place_of(&first, "a");
+    let progress = Progress::default();
+
+    let done = delete(&disk, both, with(&disk, &progress)).unwrap();
+
+    let why = withheld(&done, whole);
     assert!(matches!(why, Withheld::NoCopyStays), "{why:?}");
-    assert!(disk.at("b/two").exists());
+    assert!(disk.at("a/x").exists() && disk.at("a/y").exists());
+}
+
+/// Of a group of which nothing else is there, a file read again since goes as well.
+#[test]
+fn a_chosen_item_that_changed_is_refused_only_while_another_copy_is_there() {
+    for copy_stays in [true, false] {
+        let mut disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT)]);
+        disk.win.forget_lasting();
+        let groups = disk.groups();
+        let first = set_aside(&mut disk, &groups, &["b/two"], &["two"]);
+        fs::hard_link(disk.at("b/two"), disk.at("0")).unwrap();
+        if !copy_stays {
+            fs::remove_file(disk.at("a/one")).unwrap();
+        }
+        (disk.tree, disk.win) = disk.scanned_again();
+        disk.win.forget_lasting();
+        let plan = review(&disk, &first);
+        assert_eq!(plan.plan().items().len(), 1);
+        assert_eq!(lost(&plan), [["b/two"]]);
+        let progress = Progress::default();
+
+        let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
+
+        assert_eq!(disk.at("b/two").exists(), copy_stays, "{done:?}");
+    }
+}
+
+#[test]
+fn a_lost_group_is_told_with_its_place_and_the_members_that_go() {
+    let mut disk = Disk::new(&[
+        ("a/one", TEXT),
+        ("a/own", "a"),
+        ("b/two", TEXT),
+        ("b/own", "bb"),
+        ("c/dir/x", "another text"),
+        ("c/dir/own", "ccc"),
+        ("d/y", "another text"),
+        ("d/own", "dddd"),
+    ]);
+    let groups = disk.groups();
+    let node = disk.node("d/y");
+    let group = groups
+        .iter()
+        .position(|group| group.members.contains(&node));
+    let first = set_aside(&mut disk, &groups, &["c/dir", "a/own"], &["dir", "own"]);
+    remove(&mut disk, "d/y");
+
+    let told = review(&disk, &first).left_without_copy();
+
+    assert_eq!(told.len(), 1);
+    assert_eq!(Some(told[0].group), group);
+    let names = |paths: &[Names]| -> Vec<String> { paths.iter().map(|p| names_of(p)).collect() };
+    assert_eq!(names(&told[0].items), ["c/dir"]);
+    assert_eq!(names(&told[0].members), ["c/dir/x"]);
 }
 
 #[test]
@@ -553,9 +649,7 @@ fn a_duplicate_read_again_into_its_own_place_is_still_one() {
 
     let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
 
-    let why = withheld(&done, 0);
-    assert!(matches!(why, Withheld::NoCopyStays), "{why:?}");
-    assert!(disk.at("b/two").exists());
+    assert!(matches!(done.results[0].status, Status::Deleted));
 }
 
 /// Where ids do not stay, a file with one more name cannot be known again, though the review of
@@ -616,13 +710,6 @@ fn a_review_is_of_the_operation_that_makes_it() {
     assert!(lost(&review(&disk, &earlier)).is_empty());
     let plan = review(&disk, &latest);
     assert_eq!(lost(&plan), [["b/two"]]);
-    let progress = Progress::default();
-
-    let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
-
-    let why = withheld(&done, 0);
-    assert!(matches!(why, Withheld::NoCopyStays), "{why:?}");
-    assert!(disk.at("b/two").exists());
 }
 
 #[test]
@@ -752,11 +839,6 @@ fn an_item_that_a_deletion_left_is_still_checked_against_its_copies() {
 
     let plan = review(&disk, &first);
     assert_eq!(lost(&plan), [["b/dir"]]);
-    let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
-
-    let why = withheld(&done, 0);
-    assert!(matches!(why, Withheld::NoCopyStays), "{why:?}");
-    assert!(disk.at("b/dir/f").exists());
 }
 
 /// The tree is the one of before the operation, and still has what it moved: nothing is told, and
@@ -999,14 +1081,10 @@ fn a_file_with_the_id_of_a_moved_copy_does_not_stand_for_the_item() {
     fs::write(disk.at("stranger"), TEXT).unwrap();
     found(&mut disk, &["stranger"]);
     assert_eq!(disk.node("stranger"), moved);
+
     let plan = review(&disk, &first);
-    let progress = Progress::default();
 
-    let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
-
-    let why = withheld(&done, 0);
-    assert!(matches!(why, Withheld::NoCopyStays), "{why:?}");
-    assert!(disk.at("b/two").exists());
+    assert_eq!(lost(&plan), [["b/two"]]);
 }
 
 #[test]
