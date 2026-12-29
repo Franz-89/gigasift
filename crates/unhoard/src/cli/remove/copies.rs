@@ -73,8 +73,10 @@ struct Choices {
 enum End {
     Done,
     Cancelled,
-    /// A question reached nobody, or nothing that is a line came back.
+    /// Nothing that is a line came back.
     Unanswered,
+    /// A question reached nobody.
+    NotAsked(io::Error),
     NotShown(io::Error),
 }
 
@@ -92,7 +94,9 @@ pub(super) fn delete<E: Engine, T: Talk, O: Write, W: Write>(
     report.command = Some("duplicates");
     let groups = shown(search, top);
     if groups.is_empty() {
-        desk.say(&words::groups_total(0, 0, 0, false, size));
+        let (found, most) = (search.groups.len(), !scanned.has_all_names());
+        let total = words::groups_total(found, 0, search.recoverable, most, size);
+        desk.say(&total);
         return finish(&report, desk, Exit::Done);
     }
 
@@ -113,6 +117,11 @@ pub(super) fn delete<E: Engine, T: Talk, O: Write, W: Write>(
         End::Unanswered => {
             report.not_confirmed();
             desk.say(words::NOTHING_DONE);
+            return finish(&report, desk, Exit::NotConfirmed);
+        }
+        End::NotAsked(error) => {
+            report.not_asked();
+            desk.say(&words::not_asked(&error.to_string()));
             return finish(&report, desk, Exit::NotConfirmed);
         }
         End::NotShown(error) => {
@@ -185,8 +194,10 @@ fn choose<T: Talk, O: Write, W: Write>(
             if (desk.progress)().is_cancelled() {
                 return End::Cancelled;
             }
-            let Ok(Some(answer)) = answer else {
-                return End::Unanswered;
+            let answer = match answer {
+                Ok(Some(answer)) => answer,
+                Ok(None) => return End::Unanswered,
+                Err(error) => return End::NotAsked(error),
             };
             match answer.trim() {
                 "" => break None,
@@ -206,17 +217,23 @@ fn choose<T: Talk, O: Write, W: Write>(
         let Some(stays) = picked else {
             continue;
         };
+        let others = copies.iter().zip(&refused).enumerate();
+        let others = others.filter(|&(place, (_, refused))| place != stays && refused.is_none());
+        let going: Vec<Request> = others
+            .map(|(_, (&(node, _), _))| Request {
+                node,
+                choice: Choice::Recycle,
+            })
+            .collect();
+        // A group from which nothing goes keeps no other from being asked about.
+        if going.is_empty() {
+            continue;
+        }
         for &member in &group.members {
             taken.insert(member);
             around.extend(above(member).skip(1));
         }
-        let others = copies.iter().zip(&refused).enumerate();
-        let others = others.filter(|&(place, (_, refused))| place != stays && refused.is_none());
-        let going = others.map(|(_, (&(node, _), _))| Request {
-            node,
-            choice: Choice::Recycle,
-        });
-        choices.going.push(going.collect());
+        choices.going.push(going);
         choices.chosen.push(group.clone());
         choices.named.push(choices.asked.len() - 1);
     }

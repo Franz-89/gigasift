@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use unhoard_core::scan::ScanError;
+use unhoard_win::locate;
 
 use crate::show::{path, printable};
 use args::{Command, USAGE};
@@ -48,6 +49,8 @@ enum Failure {
     Log(String),
     /// What the command was asked cannot be done here.
     Usage(&'static str),
+    /// A path with `*` or `?`, which no command takes.
+    Wildcard(PathBuf),
 }
 
 impl From<io::Error> for Failure {
@@ -100,6 +103,10 @@ fn explain(failure: Failure) -> (Option<String>, Exit) {
             (format!("cannot read the log: {complaint}"), Exit::Failed)
         }
         Failure::Usage(complaint) => (complaint.to_string(), Exit::Usage),
+        Failure::Wildcard(typed) => {
+            let why = locate::Refusal::Wildcard;
+            (format!("{}: {why}", path(&typed)), Exit::Usage)
+        }
         Failure::File(target) => {
             let target = path(&target);
             let complaint =

@@ -486,7 +486,7 @@ fn absent(error: io::Error) -> io::Error {
 }
 
 /// `*` or `?` in a path, but not the one in the mark of a verbatim path.
-fn has_wildcard(typed: &Path) -> bool {
+pub fn has_wildcard(typed: &Path) -> bool {
     let bytes = typed.as_os_str().as_encoded_bytes();
     let rest = match bytes {
         [b'\\' | b'/', b'\\' | b'/', b'?', b'\\' | b'/', rest @ ..] => rest,

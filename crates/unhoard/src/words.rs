@@ -829,7 +829,11 @@ pub fn withheld(why: &Withheld, size: Sizes) -> String {
             "the zip was made but the folder was not moved, delete the zip before trying again: \
              {} ({})",
             disk(archive),
-            withheld(why, size)
+            match &**why {
+                // Not "no zip was made" of the one that is named here.
+                Withheld::Zip(error) => archive_error(error, size),
+                why => withheld(why, size),
+            }
         ),
     }
 }
@@ -1468,8 +1472,8 @@ pub fn to_bin_in_all(items: usize, bytes: &str) -> String {
 
 pub const NOTHING_TO_MOVE: &str = "Nothing to move to the Recycle Bin.";
 pub const DRY_RUN: &str = "Dry run: nothing was done.";
-pub const DRY_RUN_FOR_GOOD: &str = "After the move Unhoard would ask, with a question for each, \
-     whether to delete for good what is then in the Recycle Bin and what it did not take.";
+pub const DRY_RUN_FOR_GOOD: &str = "After the move Unhoard would ask before it deletes anything \
+     for good: what can be deleted of what is then in the Recycle Bin, and what it did not take.";
 
 pub const MOVE_QUESTION: &str = "Move this to the Recycle Bin? Type yes to go on.";
 
@@ -1482,6 +1486,64 @@ pub const ZIP_QUESTION: &str = "Zip these folders and move them to the Recycle B
 pub const NOTHING_TO_ZIP: &str = "Nothing to zip.";
 pub const ZIPS_WRITTEN: &str = "Zips written:";
 pub const BOTH_ARE_THERE: &str = "the folder stays where it is: both are there now";
+
+/// What a zip that was written is worth where its folder was not moved.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Beside {
+    /// It was checked against the folder, and only the Bin said no.
+    Checked,
+    /// It was checked, and Ctrl+C came before the move.
+    CheckedBeforeStop,
+    /// Its check did not come to an end.
+    Unfinished,
+    CheckFailed,
+    /// The folder is not as it was zipped.
+    ChangedAfter,
+    /// The folder could not be looked at once more.
+    NotCheckedAgain,
+    MoveFailed,
+}
+
+/// What to say of a zip beside which its folder was left.
+pub fn beside(why: Beside) -> &'static str {
+    match why {
+        Beside::Checked => BOTH_ARE_THERE,
+        Beside::CheckedBeforeStop => {
+            "the folder stays too: the zip was checked before Ctrl+C, but the folder has not been \
+             looked at since"
+        }
+        Beside::Unfinished => {
+            "the folder stays too: the zip was not checked to the end, do not rely on it"
+        }
+        Beside::CheckFailed => "the folder stays too: do not rely on the zip, its check failed",
+        Beside::ChangedAfter => {
+            "the folder stays too: it changed after the zip was made, do not rely on the zip"
+        }
+        Beside::NotCheckedAgain => {
+            "the folder stays too: do not rely on the zip, the folder could not be checked again"
+        }
+        Beside::MoveFailed => {
+            "the zip was checked, but the move failed: look at the folder before relying on either"
+        }
+    }
+}
+
+/// A question that reached nobody.
+pub fn not_asked(why: &str) -> String {
+    format!("unhoard: could not ask, so this was left as it is: {why}")
+}
+
+pub const NOT_ASKED_NAME: &str = "not_asked";
+/// Of an entry that was refused for its name.
+pub const UNOPENABLE_NAME: &str = "unopenable_name";
+
+/// `advise` is whether `--yes` would go on with the list.
+pub fn no_terminal(advise: bool) -> &'static str {
+    match advise {
+        true => NO_TERMINAL,
+        false => "Nothing was done, as there is no terminal to answer at.",
+    }
+}
 
 pub const ZIP_DOES_NOT_KEEP: &str =
     "A zip does not keep owners, permissions, or whether a file is read-only or hidden.";
@@ -1599,7 +1661,7 @@ pub fn freed(bytes: &str, at_most: bool) -> String {
 pub const NONE_FREED: &str = "Freed: nothing";
 
 pub const HOW_FOR_GOOD: &str = "Nothing happened to what the Recycle Bin did not take. To delete \
-     it for good, run the command again with --permanently: it asks first.";
+     it for good, run the command again with --permanently and without --yes: it asks first.";
 
 pub const NOTHING_DONE: &str = "Nothing was done.";
 pub const NO_TERMINAL: &str = "Nothing was done, as there is no terminal to answer at. With --yes \

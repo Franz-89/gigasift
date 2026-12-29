@@ -196,8 +196,11 @@ The three share one shape. `command` is `delete`, `zip` or `duplicates`.
 command; `freed`, what was deleted for good (numbers); `in_bin_at_most` and `freed_at_most`
 (booleans), true where the number is the most it can be.
 
-`stopped` is `cancelled`, `not_confirmed`, `list_not_shown`, `log_failed` (the log may be
-incomplete) or `last_not_logged` (the last item acted on is not in it).
+`stopped` is `cancelled`, `not_confirmed` (not all that needed a `yes` had one, or `--yes` did not
+go on), `not_asked` (a question could not be asked: there is no terminal, or writing it failed),
+`list_not_shown`, `log_failed` (the log may be incomplete) or `last_not_logged` (the last item
+acted on is not in it). It is never null where the command exits with 4. After a list or a question
+that did not reach anyone, what it was about stays where it is.
 
 Each of `items`:
 
@@ -214,6 +217,11 @@ Each of `items`:
 | `zip_to` | string or null | Only `zip`: where the zip goes. |
 | `expected_size` | number or null | Only `zip`: its expected size; null if it cannot be told. |
 | `archive`, `archive_size` | string and number, or null | Only `zip`: the zip that was written, and its size. It can be there also if the folder stayed. |
+
+Where `archive` is there and the folder stayed, the zip was checked against the folder, and only
+the Recycle Bin said no, if and only if `reason` is one of `bin_off`, `too_large`, `bin_full`,
+`path_too_long`, `no_bin`, `cloud_only` or `bin_unsure`. With any other reason do not remove the
+folder on the strength of the zip: it may not hold all of it, or its check did not end.
 
 `outcome` is one of:
 
@@ -267,6 +275,8 @@ deletion is tried: the item is `in_bin` with `action` `delete_from_bin` and `rea
 
 - It may not be removed: `not_in_scan`, `scanned_root`, `no_position`, `protected`,
   `holds_protected`, `listed_twice`, `conflict`.
+- It cannot be opened by its name: `unopenable_name` (it, or a folder around it, has a name that
+  ends in a dot or a space, for instance).
 - The path cannot be chosen: `null_character`, `device`, `ends_in_dot_or_space` (write `\\?\` before
   the whole path), `volume_root`, `mounted_volume`,
   `not_a_folder`, `link_to_server`, `link_off_share`, `unreadable`, `unsure`, `changed`,

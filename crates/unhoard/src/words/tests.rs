@@ -935,3 +935,20 @@ fn every_name_is_in_the_description_of_the_json() {
         .collect();
     assert!(missing.is_empty(), "not in docs/json.md: {missing:?}");
 }
+
+/// A name of Windows need not be valid UTF-16, and no two names may read the same.
+#[test]
+fn a_path_in_a_sentence_is_spelled_as_elsewhere() {
+    use std::os::windows::ffi::OsStringExt;
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&[0x61, 0xD800]));
+    let why = Withheld::Partial {
+        file: path,
+        why: Box::new(Withheld::NoCopyStays),
+    };
+
+    assert!(
+        withheld(&why, size).contains("a<U+D800>"),
+        "{}",
+        withheld(&why, size)
+    );
+}

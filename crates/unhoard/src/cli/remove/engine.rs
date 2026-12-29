@@ -69,6 +69,8 @@ pub trait Engine {
     fn no_archive(&self, folder: &Path) -> Option<NoArchive>;
     /// Whether what goes to the Bin from this disk can be found there again, to delete it.
     fn finds_again(&self, platform: &Self::Platform) -> bool;
+    /// Whether anything of this disk can go to a Bin.
+    fn has_bin(&self, platform: &Self::Platform) -> bool;
     /// The expected size of the zip of this folder of the tree.
     fn estimate(
         &self,
@@ -183,6 +185,10 @@ impl Engine for Windows {
 
     fn finds_again(&self, platform: &WinPlatform) -> bool {
         platform.finds_again_in_bin()
+    }
+
+    fn has_bin(&self, platform: &WinPlatform) -> bool {
+        platform.has_bin()
     }
 
     fn estimate(
