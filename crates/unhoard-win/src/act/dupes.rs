@@ -8,7 +8,10 @@ use unhoard_actions::{Kind, PlaceKind};
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Source, Stamp};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
+};
 use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF};
 
 use super::archive::{
@@ -18,6 +21,14 @@ use super::hooks::{self, Step};
 use super::item::{Stamped, basic_info, io_error};
 use super::places::Protected;
 use super::{Held, WinPlatform};
+use crate::reparse::is_cloud;
+
+/// With any of these a file under the tag of a cloud may not have all its content here: what is
+/// missing reads as holes, or is fetched.
+const PARTLY_AWAY: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    | FILE_ATTRIBUTE_OFFLINE
+    | FILE_ATTRIBUTE_SPARSE_FILE;
 
 /// What says how the content of a file is to be got from what the disk holds.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -26,6 +37,8 @@ struct Form {
     point: Option<u32>,
     /// Compressed into a stream of its own, which need not show as a reparse point.
     in_place: bool,
+    /// See [`PARTLY_AWAY`].
+    partly_away: bool,
 }
 
 impl Form {
@@ -39,6 +52,7 @@ impl Form {
         Ok(Self {
             point,
             in_place: compressed_in_place(file),
+            partly_away: attributes & PARTLY_AWAY != 0,
         })
     }
 }
@@ -155,7 +169,8 @@ impl<'t> DupeSource<'t> {
     /// that stays with a file, and for a file elsewhere by its size and date.
     ///
     /// A reparse point is refused unless it is one of those whose filter Windows reads them
-    /// through: what the disk holds under another need not be the content.
+    /// through, or that of a cloud on a file that is wholly on the disk: what the disk holds
+    /// under another need not be the content. It is read as it is there, which recalls nothing.
     fn held(&self, node: NodeId) -> io::Result<Found> {
         if !self.tree.contains(node) || self.tree.is_unplaced(node) {
             return Err(refused("the node has no place on the disk"));
@@ -184,7 +199,8 @@ impl<'t> DupeSource<'t> {
         let form = Form::of(held.item())?;
         let point = form.point;
         let filtered = matches!(point, Some(IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP));
-        if point.is_some() && !filtered {
+        let downloaded = point.is_some_and(is_cloud) && !form.partly_away;
+        if point.is_some() && !filtered && !downloaded {
             return Err(refused("what it holds is not read as a file is"));
         }
         Ok(Found {

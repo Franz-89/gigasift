@@ -32,7 +32,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
@@ -50,7 +50,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::ntfs::reader::discard;
 use crate::relative::list_named;
-use crate::reparse::{is_cloud, is_link};
+use crate::reparse::is_link;
 use crate::volume::{DriveKind, QuietErrors, Volume};
 
 /// Ids from here up are the scanner's to give. NTFS does not reach them, and a system that does
@@ -654,14 +654,14 @@ fn measure(entries: &mut [Entry], ask: impl Fn(&Entry) -> Option<u64>) -> u64 {
 
 pub(crate) fn flags(attributes: u32, tag: u32) -> Flags {
     let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    let recall = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    // Not by the tag of a cloud, which stays on a file that has been downloaded.
+    let away = FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_OFFLINE;
     [
         (attributes & FILE_ATTRIBUTE_DIRECTORY != 0, Flags::DIRECTORY),
         (reparse && is_link(tag), Flags::LINK),
-        (
-            reparse && is_cloud(tag) || attributes & recall != 0,
-            Flags::CLOUD,
-        ),
+        (attributes & away != 0, Flags::CLOUD),
         (
             attributes & FILE_ATTRIBUTE_COMPRESSED != 0,
             Flags::COMPRESSED,
@@ -1348,9 +1348,23 @@ mod tests {
         // The cloud tags differ in one nibble.
         for tag in [IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD | 0x7000] {
             assert!(!flags(point, tag).contains(Flags::LINK));
-            assert!(flags(point, tag).contains(Flags::CLOUD));
         }
         assert_eq!(flags(point, 0x8000_0017), Flags::DIRECTORY);
+    }
+
+    #[test]
+    fn what_is_wholly_on_the_disk_is_not_cloud_whatever_its_tag() {
+        let point = FILE_ATTRIBUTE_REPARSE_POINT;
+        for tag in [IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD | 0x7000] {
+            assert_eq!(flags(point, tag), Flags::default(), "{tag:x}");
+        }
+        for away in [
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_OFFLINE,
+        ] {
+            assert!(flags(away, 0).contains(Flags::CLOUD), "{away:x}");
+        }
     }
 
     fn entry(attributes: u32, logical: u64, allocated: u64) -> Entry {

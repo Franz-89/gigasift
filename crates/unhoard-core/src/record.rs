@@ -28,7 +28,9 @@ impl Flags {
     pub const DIRECTORY: Self = Self(1 << 0);
     /// Symbolic link or junction. It is never followed.
     pub const LINK: Self = Self(1 << 1);
-    /// Placeholder whose content is in the cloud.
+    /// The content, or some of it, is not on this disk: it is in the cloud or in other storage.
+    /// A file that a cloud keeps in step and that is wholly here does not have it. An index scan
+    /// sets it on every folder synced with a cloud, as it cannot tell what such a folder lacks.
     pub const CLOUD: Self = Self(1 << 2);
     pub const COMPRESSED: Self = Self(1 << 3);
     pub const SYSTEM: Self = Self(1 << 4);
