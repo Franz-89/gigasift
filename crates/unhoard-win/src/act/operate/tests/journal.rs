@@ -45,9 +45,11 @@ fn nothing_more_is_touched_once_the_journal_cannot_be_written() {
             &plan,
             &parts,
             &[],
+            || Ok(()),
             &mut Failing(lines),
             &Progress::default(),
         )
+        .unwrap()
         .outcome;
 
         assert!(matches!(outcome.results[0].status, Status::InBin));
@@ -452,4 +454,28 @@ fn the_log_is_reached_by_the_name_of_its_volume_not_by_the_letter() {
     let kept = format!("path: {:?}", by_volume.join(LOG_NAME));
     let told = format!("{journal:?}");
     assert!(told.contains(&kept), "{told}");
+}
+
+#[test]
+fn a_log_that_may_lack_its_end_is_told_unless_something_worse_is() {
+    let failed = || Err(io::Error::other("the end"));
+    let worse = Stop::Ledger {
+        error: io::Error::other("worse"),
+        unrecorded: false,
+    };
+    for (stopped, told) in [
+        (None, "the end"),
+        (Some(Stop::Cancelled), "the end"),
+        (Some(worse), "worse"),
+    ] {
+        let mut stopped = stopped;
+        tell_of_the_log(&mut stopped, failed());
+        let Some(Stop::Ledger { error, .. }) = stopped else {
+            panic!("{stopped:?}");
+        };
+        assert_eq!(error.to_string(), told);
+    }
+    let mut stopped = Some(Stop::Cancelled);
+    tell_of_the_log(&mut stopped, Ok(()));
+    assert!(matches!(stopped, Some(Stop::Cancelled)));
 }

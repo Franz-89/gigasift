@@ -23,7 +23,7 @@ use unhoard_core::change::Change;
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Scanner;
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::{Mismatch, Options, Stamp, Sums, find};
+use unhoard_dupes::{Mismatch, Options, Stamp, Sums, find, remove_gone};
 
 use super::*;
 use crate::act::{ArchivePlatform, DupeFile, DupeSource, Held, WinPlatform};

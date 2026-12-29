@@ -80,6 +80,8 @@ pub(super) fn place_of(first: &Operated<PathBuf>, path: &str) -> usize {
 pub(super) struct With<'a> {
     pub(super) stand: Stand<'a>,
     places: Vec<Place>,
+    /// Those that are there too when the places are read again.
+    later: Vec<Place>,
     folder: PathBuf,
     progress: &'a Progress,
 }
@@ -88,6 +90,7 @@ pub(super) fn with<'a>(disk: &'a Disk, progress: &'a Progress) -> With<'a> {
     With {
         stand: disk.stand(&[], &[]),
         places: Vec::new(),
+        later: Vec::new(),
         folder: disk.data(),
         progress,
     }
@@ -112,11 +115,19 @@ fn delete_from<S: Reading>(
         source,
         archive: &ArchivePlatform,
     };
+    let asked = Cell::new(false);
+    let places = |_: &Tree, _: &Path| {
+        let mut places = with.places.clone();
+        if asked.replace(true) {
+            places.extend(&with.later);
+        }
+        Ok(places)
+    };
     delete_checked(
         review,
         Irrevocable::confirmed_by_user(),
         &parts,
-        |_, _| Ok(with.places),
+        places,
         &with.folder,
         with.progress,
     )
@@ -393,21 +404,30 @@ fn a_place_protected_since_refuses_everything() {
 
 #[test]
 fn a_warning_that_the_second_review_did_not_show_refuses_everything() {
-    let (disk, first) = too_large();
-    let plan = review(&disk, &first);
-    let progress = Progress::default();
-    let mut with = with(&disk, &progress);
-    with.places = vec![Place {
-        node: disk.node("q"),
-        kind: PlaceKind::Synced,
-    }];
+    // Or that is there only right before the first item goes.
+    for later in [false, true] {
+        let (disk, first) = too_large();
+        let plan = review(&disk, &first);
+        let progress = Progress::default();
+        let mut with = with(&disk, &progress);
+        let places = if later {
+            &mut with.later
+        } else {
+            &mut with.places
+        };
+        places.push(Place {
+            node: disk.node("q"),
+            kind: PlaceKind::Synced,
+        });
 
-    let error = delete(&disk, plan, with).unwrap_err();
+        let error = delete(&disk, plan, with).unwrap_err();
 
-    let why = NotBegun::of(&error);
-    let warned = matches!(why, Some(NotBegun::Warned { node, .. }) if *node == disk.node("q/x"));
-    assert!(warned, "{error:?}");
-    whole(&disk);
+        let why = NotBegun::of(&error);
+        let warned =
+            matches!(why, Some(NotBegun::Warned { node, .. }) if *node == disk.node("q/x"));
+        assert!(warned, "{error:?}");
+        whole(&disk);
+    }
 }
 
 #[test]

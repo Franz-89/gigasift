@@ -855,9 +855,8 @@ fn of_a_group_whose_other_members_were_moved_the_last_copy_is_told() {
     for path in ["p/dir/x", "q/dir/x"] {
         let done = carry_out(&disk, &groups, &[path], &disk.stand(&[], &[]));
         assert_eq!(in_bin(done.outcome()), 1);
-        let node = disk.node(path);
+        remove_gone(&mut groups, &disk.tree, &[], &done.outcome().changes);
         disk.tree.apply(&done.outcome().changes);
-        groups[0].remove(&disk.tree, &[], |member| member == node);
     }
     assert_eq!(groups[0].members, [disk.node("r/dir/x")]);
     assert_eq!(groups[0].keep, disk.node("r/dir/x"));

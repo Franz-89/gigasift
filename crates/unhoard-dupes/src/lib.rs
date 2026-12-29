@@ -49,6 +49,7 @@ mod verify;
 
 pub use find::{Cancelled, Group, Kind, Report, find};
 pub use fingerprint::{Fingerprint, Unread, UnreadCause};
+pub use groups::remove_gone;
 pub use keep::KeepReason;
 pub use options::Options;
 pub use seen::Sums;

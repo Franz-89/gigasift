@@ -618,6 +618,18 @@ where
     }
 }
 
+/// Has a log that may lack its last lines after a loss of power told, unless a worse thing about
+/// it is. That it was cancelled the results tell too.
+pub(super) fn tell_of_the_log(stopped: &mut Option<Stop>, finished: io::Result<()>) {
+    let Err(error) = finished else { return };
+    if !matches!(stopped, Some(Stop::Ledger { .. })) {
+        *stopped = Some(Stop::Ledger {
+            error,
+            unrecorded: true,
+        });
+    }
+}
+
 /// The log in `folder`, a folder of the program's own, which is held with it. `accept` is asked
 /// about the path of the log before anything is made, and again about where the folder that is
 /// held turns out to be. The log is opened by the name of its volume: a letter can be given to

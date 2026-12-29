@@ -251,9 +251,9 @@ pub struct Outcome<R> {
     pub changes: Vec<Change>,
     /// Paths, as of [`Tree::path`], where the disk is not as the tree says or it
     /// is not known what is left, a set aside folder that had lost something
-    /// included. Read what is at each, or, if nothing is there,
-    /// the nearest folder that still exists. Read the folder of a zip whose [`Done::written`] is not zero
-    /// too: the archive is new.
+    /// included. The tree has these right again only after a refresh, if the
+    /// scanner has one, or a new scan. That also shows the new archive of a zip
+    /// whose [`Done::written`] is not zero.
     pub rescan: Vec<Vec<Vec<u8>>>,
     pub stopped: Option<Stop>,
 }

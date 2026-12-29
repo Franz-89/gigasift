@@ -78,11 +78,13 @@ impl<R> Operated<R> {
     /// [`Outcome::set_aside`], as [`review_set_aside`] does, with the duplicates that this
     /// operation noted.
     ///
-    /// The tree of the guard is that of the operation, brought up to date with its changes and
-    /// with what its `rescan` names read again, or that of a new scan of the same folder made
-    /// after it, and `platform` is the one made for it.
+    /// The tree of the guard is that of the operation, brought up to date with its changes, or that
+    /// of a new scan of the same folder made after it, and `platform` is the one made for it. What
+    /// the `rescan` of the operation names is not as that tree has it: on NTFS a refresh by
+    /// [`NtfsScanner`](crate::scanner::NtfsScanner) brings the tree up to date, and anything else
+    /// takes a new scan.
     ///
-    /// The new scan, or what is read again, has to be of the same kind of scanner:
+    /// The new scan has to be of the same kind of scanner:
     /// [`WalkScanner`](crate::walk::WalkScanner) makes up the ids of folders, and
     /// [`NtfsScanner`](crate::scanner::NtfsScanner) has those of the disk. After one of the other
     /// kind nothing is deleted that should stay, but an item that is a folder with folders in it is
@@ -170,8 +172,8 @@ pub struct LostCopies {
 ///
 /// The duplicates are found again in the tree of the review by their paths, and taken for the
 /// same only if they are as they were at the operation. A chosen item that has changed since is
-/// refused while another of them is there. As for [`operate`], of what an item takes without being a duplicate itself a copy that
-/// stays has to be on the disk right before, as the tree has it, unless
+/// refused while another of them is there. As for [`operate`], of what an item takes without being a
+/// duplicate itself a copy that stays has to be on the disk right before, as the tree has it, unless
 /// [`SecondReview::left_without_copy`] told that there is none. That copy is neither read nor held:
 /// another program can still change it between the look and the deletion, and one that was rewritten
 /// with its size, date and id kept is not told apart.
@@ -385,7 +387,7 @@ pub(crate) fn delete_checked<P: OnDisk, S: Reading>(
     review: SecondReview<'_>,
     consent: Irrevocable,
     parts: &Parts<'_, P, S>,
-    places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
+    places: impl Fn(&Tree, &Path) -> io::Result<Vec<Place>>,
     folder: &Path,
     progress: &Progress,
 ) -> io::Result<Outcome<P::Receipt>>
@@ -404,7 +406,7 @@ where
         ..
     } = again;
     let tree = plan.tree();
-    allowed(parts.platform, tree, plan.items(), places)?;
+    allowed(parts.platform, tree, plan.items(), &places)?;
     if origin != parts.platform.origin() {
         return Err(NotBegun::OtherDisk.into());
     }
@@ -458,6 +460,8 @@ where
         }
         Ok(Prepared { written: 0 })
     };
+    // Again, now that all is prepared.
+    allowed(parts.platform, tree, &items, &places)?;
     let mut outcome = unhoard_actions::delete_for_good(
         plan,
         consent,
@@ -468,5 +472,6 @@ where
     );
     drop(holding);
     outcome.rescan.append(&mut unsure);
+    tell_of_the_log(&mut outcome.stopped, journal.finish());
     Ok(outcome)
 }

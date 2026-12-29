@@ -6,8 +6,8 @@ use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 
 use super::*;
-use crate::UnreadCause;
 use crate::testing::{Call, Disk, Faults, Fixture, TOP};
+use crate::{UnreadCause, remove_gone};
 
 const EDGE: usize = 64 << 10;
 pub(super) const SMALL: usize = 1000;
@@ -601,4 +601,47 @@ fn a_keeper_that_the_tree_no_longer_has_does_not_stay_the_one_to_keep() {
     let mut one = group.clone();
     one.remove(&tree, &[], |member| others[..2].contains(&member));
     assert_eq!((one.keep, one.recoverable), (others[2], 0));
+}
+
+/// A file is gone once no name of it is left, and what the last change says of it counts.
+#[test]
+fn only_what_the_changes_take_away_is_taken_out() {
+    let (tree, disk, n) = world(&vec![plain(SMALL); 5]);
+    let group = run(&tree, &disk, &[]).groups.remove(0);
+    let file_id = |node| tree.file_id(node);
+    let set = |node, names: &[&str]| {
+        let link = |name: &&str| OwnedLink {
+            parent_id: file_id(TOP),
+            name: name.as_bytes().to_vec(),
+        };
+        Change::Set(OwnedRecord {
+            file_id: file_id(node),
+            links: names.iter().map(link).collect(),
+            logical: SMALL as u64,
+            allocated: SMALL as u64,
+            modified: 0,
+            flags: Flags::default(),
+        })
+    };
+    let remove = |node| Change::Remove {
+        file_id: file_id(node),
+    };
+    let changes = [
+        remove(n[0]),
+        set(n[1], &["left"]),
+        set(n[2], &[]),
+        remove(n[3]),
+        set(n[3], &["back"]),
+    ];
+    let mut other = group.clone();
+    other.tree += 1;
+    let mut groups = [group, other.clone()];
+
+    remove_gone(&mut groups, &tree, &[], &changes);
+
+    let [group, untouched] = groups;
+    assert_eq!(group.members, [n[1], n[3], n[4]]);
+    assert_eq!(group.seen.len(), 3);
+    assert!(group.members.contains(&group.keep));
+    assert_eq!(untouched, other);
 }

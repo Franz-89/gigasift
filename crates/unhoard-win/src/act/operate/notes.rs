@@ -296,9 +296,9 @@ pub(super) struct TakenGroup {
     /// The paths of the members that they are, hold or lie in. Only of a group that is lost.
     pub(super) members: Vec<Names>,
     /// Of the items the ones that hold a member or lie in one, or are another name of one, but for
-    /// folders to be zipped, whose archive is a copy. Each with where in the copy its like is, or all that may be: nowhere if
-    /// it needs the whole. These may be found in different copies: each content stays somewhere,
-    /// and nobody promised a folder that has them together.
+    /// folders to be zipped, whose archive is a copy. Each with where in the copy its like is, or
+    /// all that may be: nowhere if it needs the whole. These may be found in different copies: each
+    /// content stays somewhere, and nobody promised a folder that has them together.
     pub(super) needs: Vec<(usize, Arc<[Names]>)>,
     /// The members that stay as far as the tree tells, and if there are any `needs` can be found on
     /// the disk, the suggested one first. Those in a folder to be zipped come last: that is done
@@ -310,8 +310,8 @@ pub(super) struct TakenGroup {
 
 impl Noted {
     /// Of `groups`, those with a member at, below or above one of `items`, by any name of it.
-    /// `parent_of` is asked
-    /// about each folder once or twice. Once `entries` are stopped it goes no further.
+    /// `parent_of` is asked about each folder once or twice. Once `entries` are stopped it goes no
+    /// further.
     pub(super) fn of<'g, L: Fn(u64) -> bool + Copy>(
         items: &[Item],
         groups: impl IntoIterator<Item = &'g Group>,
@@ -488,6 +488,13 @@ impl Noted {
                         if last.replace(index) != Some(index) {
                             members.insert(if first { 0 } else { members.len() }, node);
                             seen.insert(if first { 0 } else { seen.len() }, sum);
+                            // Names that the file was given since.
+                            stays.extend(entries.other_names(node).into_iter().filter(|&name| {
+                                let path = owned(&tree.path(name));
+                                let over = taken.over(&path);
+                                let known = path == member.path || member.others.contains(&path);
+                                !known && over.nearest.is_none()
+                            }));
                         }
                     }
                 }

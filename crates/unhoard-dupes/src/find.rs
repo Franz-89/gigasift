@@ -23,7 +23,8 @@ pub struct Group {
     /// tree alone: after a new scan the duplicates have to be searched for again.
     pub tree: u64,
     pub kind: Kind,
-    /// In node order. What an operation moved is to be taken out, with [`Group::remove`].
+    /// In node order. What an operation moved is to be taken out, with
+    /// [`remove_gone`](crate::remove_gone).
     pub members: Vec<NodeId>,
     /// What the search saw of each member, in the same order, as [`Sums`] tells it.
     /// [`Group::is_as_seen`] compares it with a tree.

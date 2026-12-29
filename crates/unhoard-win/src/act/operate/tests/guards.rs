@@ -27,6 +27,20 @@ fn checked_with(
     groups: &[Group],
     places: io::Result<Vec<Place>>,
 ) -> io::Result<Operated<PathBuf>> {
+    let places = || match &places {
+        Ok(places) => Ok(places.clone()),
+        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+    };
+    checked_by(disk, plan, stand, groups, places)
+}
+
+fn checked_by(
+    disk: &Disk,
+    plan: &Plan<'_>,
+    stand: &Stand<'_>,
+    groups: &[Group],
+    places: impl Fn() -> io::Result<Vec<Place>>,
+) -> io::Result<Operated<PathBuf>> {
     let source = DupeSource::new(&disk.win, &disk.tree);
     let parts = Parts {
         platform: stand,
@@ -38,7 +52,7 @@ fn checked_with(
         plan,
         &parts,
         groups,
-        |_, _| places,
+        |_, _| places(),
         &folder,
         &Progress::default(),
     )
@@ -145,6 +159,40 @@ fn a_warning_that_the_plan_did_not_show_refuses_the_whole_operation() {
         assert_eq!(*path, disk.at("p").join("dir"));
         assert_eq!(*warning, Warning::InSynced(disk.node(now)));
         nothing_done(&disk);
+    }
+}
+
+/// To look at the duplicates among a million items takes a while.
+#[test]
+fn a_place_that_is_new_when_the_first_item_is_about_to_go_refuses_the_whole_operation() {
+    for kind in [PlaceKind::Synced, PlaceKind::Locked] {
+        let (disk, _) = two();
+        let plan = shown_with(&disk, &[]);
+        let asked = Cell::new(0);
+        let places = || {
+            asked.set(asked.get() + 1);
+            // Which is what the plan is prepared after.
+            let begun = disk.journal().exists();
+            let place = Place {
+                node: disk.node("p"),
+                kind,
+            };
+            Ok(if begun { vec![place] } else { Vec::new() })
+        };
+
+        let error = checked_by(&disk, &plan, &disk.stand(&[], &[]), &[], places)
+            .map(|done| done.outcome)
+            .unwrap_err();
+
+        let why = NotBegun::of(&error);
+        let told = match kind {
+            PlaceKind::Synced => matches!(why, Some(NotBegun::Warned { .. })),
+            _ => matches!(why, Some(NotBegun::Protected { .. })),
+        };
+        assert!(told, "{error:?}");
+        assert!(disk.at("p/dir/a").exists());
+        assert_eq!((in_the_bin(&disk), asked.get()), (0, 2));
+        assert!(read_journal(&disk.journal()).unwrap().operations.is_empty());
     }
 }
 

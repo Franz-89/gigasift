@@ -1,5 +1,7 @@
 //! A duplicate file with several names: the search tells one of them, and its content is under each.
 
+use std::slice;
+
 use super::forgood::{delete, lost, review, set_aside, with};
 use super::holders::{no_copy_found, opened};
 use super::*;
@@ -182,8 +184,9 @@ fn a_last_member_whose_other_name_is_gone_stays() {
     let copy = disk.node("r/c");
     fs::remove_file(disk.at("r/c")).unwrap();
     let file_id = disk.tree.file_id(copy);
-    disk.tree.apply(&[Change::Remove { file_id }]);
-    groups[0].remove(&disk.tree, &[], |member| member == copy);
+    let change = Change::Remove { file_id };
+    remove_gone(&mut groups, &disk.tree, &[], slice::from_ref(&change));
+    disk.tree.apply(&[change]);
     assert_eq!(left_without(&disk, &groups, &[told]), [0; 0]);
     let plan = disk.plan(&[told], &[]);
     fs::remove_file(disk.at(other)).unwrap();
@@ -329,4 +332,116 @@ fn in_a_second_review_a_member_goes_while_another_name_of_it_stays() {
             no_copy_found(&done, 0);
         }
     }
+}
+
+/// Moves what is at `path` to the Bin, and brings the groups and the tree up to date.
+fn recycled(disk: &mut Disk, groups: &mut [Group], path: &str) {
+    let done = disk.operated(&disk.plan(&[path], &[]), groups);
+    assert_eq!(in_bin(done.outcome()), 1, "{:?}", done.outcome().results);
+    remove_gone(groups, &disk.tree, &[], &done.outcome().changes);
+    disk.tree.apply(&done.outcome().changes);
+}
+
+/// The first operation takes the name that the search tells; the content is then under the other
+/// one alone.
+#[test]
+fn a_file_of_which_a_name_stays_is_still_a_member_for_the_next_operation() {
+    for whole_folder in [true, false] {
+        let Named {
+            mut disk,
+            mut groups,
+            told,
+            other,
+        } = named();
+        let item = if whole_folder {
+            Named::folder(other)
+        } else {
+            other
+        };
+        recycled(&mut disk, &mut groups, told);
+        assert_eq!(left_without(&disk, &groups, &[item]), [0; 0]);
+        let plan = disk.plan(&[item], &[]);
+        fs::remove_file(disk.at("r/c")).unwrap();
+
+        let outcome = disk.operate(&plan, &groups);
+
+        assert!(disk.at(other).exists(), "{:?}", outcome.results);
+        match whole_folder {
+            true => no_copy_found(&outcome, 0),
+            false => {
+                let why = withheld(&outcome, 0);
+                assert!(matches!(why, Withheld::Kept(Mismatch::Missing)), "{why}");
+            }
+        }
+        let file_id = disk.tree.file_id(disk.node("r/c"));
+        disk.tree.apply(&[Change::Remove { file_id }]);
+        assert_eq!(left_without(&disk, &groups, &[item]), [0]);
+    }
+}
+
+#[test]
+fn the_last_copy_is_the_name_that_is_left_after_two_operations() {
+    let Named {
+        mut disk,
+        mut groups,
+        told,
+        other,
+    } = named();
+    recycled(&mut disk, &mut groups, told);
+    assert_eq!(left_without(&disk, &groups, &["r/c"]), [0; 0]);
+    recycled(&mut disk, &mut groups, "r/c");
+    for item in [other, Named::folder(other)] {
+        assert_eq!(left_without(&disk, &groups, &[item]), [0]);
+    }
+}
+
+/// So the user is told to try again, and not that the plan takes every copy.
+#[test]
+fn a_name_that_was_in_use_for_one_member_is_asked_for_by_the_next() {
+    let Named {
+        disk,
+        groups,
+        told,
+        other,
+    } = named();
+    let plan = disk.plan(&[told, "r/c"], &[]);
+    let mut stand = disk.stand(&[], &[]);
+    stand.closed = Some((other, Failure::InUse));
+    let (archives, progress) = (Archives::default(), Progress::default());
+
+    let outcome = disk.operate_on(&plan, &stand, &archives, &groups, &progress);
+
+    assert_eq!(in_bin(&outcome), 0, "{:?}", outcome.results);
+    for (index, item) in plan.items().iter().enumerate() {
+        let why = withheld(&outcome, index);
+        let again = match item.node == disk.node(told) {
+            true => matches!(why, Withheld::CopyUnread { .. }),
+            false => matches!(why, Withheld::Kept(Mismatch::Io(_))),
+        };
+        assert!(again, "{why}");
+    }
+}
+
+/// Made after the operation, so no note of it has this name.
+#[test]
+fn a_second_review_counts_a_name_that_is_new() {
+    let mut disk = Disk::new(&[
+        ("p/a", TEXT),
+        ("p/own", "only in p"),
+        ("r/c", TEXT),
+        ("r/own", "and this in r"),
+        ("s/own", "one more"),
+    ]);
+    let groups = disk.groups();
+    let first = set_aside(&mut disk, &groups, &["p/a"], &["a"]);
+    fs::hard_link(disk.at("p/a"), disk.at("s/new")).unwrap();
+    lose(&mut disk, "r/c");
+    let plan = review(&disk, &first);
+    assert_eq!(lost(&plan), [[""; 0]; 0]);
+    let progress = Progress::default();
+
+    let done = delete(&disk, plan, with(&disk, &progress)).unwrap();
+
+    assert!(!disk.at("p/a").exists(), "{done:?}");
+    assert!(disk.at("s/new").exists());
 }

@@ -61,6 +61,7 @@ use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
 use kept::{
     Hold, Kept, Seen, Sight, Standing, Stood, hold_file, open_journal, plain, shown, sight_of,
+    tell_of_the_log,
 };
 use notes::{Again, Entries, Noted};
 use stays::{Archived, Looked, Stays};
@@ -397,9 +398,10 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// was read again into the tree, as there: a member that the tree no longer has as the search saw
 /// it is no copy. If it was chosen itself it stays while there is another one that is, until a new
 /// search tells what it is now. Groups of an earlier scan are refused: after a new scan the
-/// duplicates have to be searched for again. What
-/// an operation moved is to be taken out of the groups with [`Group::remove`] before the next one:
-/// its number in the tree can go to a new entry, which would be taken for a changed duplicate.
+/// duplicates have to be searched for again. What an operation moved is to be taken out of the
+/// groups with [`remove_gone`](unhoard_dupes::remove_gone), before the tree is brought up to date
+/// and the next one is planned: its number in the tree can go to a new entry, which would be taken
+/// for a changed duplicate.
 ///
 /// One group can lie in the copy of another that stays. Both are not to be carried out in one plan:
 /// it takes one operation for each level, the outer group first, in the order of
@@ -414,11 +416,15 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// On a PC whose data folder for the program is on a disk that keeps no owner of a file (exFAT,
 /// FAT32) no log opens, so nothing is moved.
 ///
-/// The protected places are read anew, and nothing at all is done if one of them no longer
-/// allows an item of the plan, or if an item has a warning by now that the plan did not show. What
-/// happened is in
-/// [`Operated::outcome`]: the reason of [`Skip::Refused`](unhoard_actions::Skip::Refused) is a
-/// [`Withheld`]. The tree is brought up to date with
+/// The protected places are read anew, at once and again right before the first item, and nothing at
+/// all is done if one of them no longer allows an item of the plan, or if an item has a warning by
+/// now that the plan did not show. A warning names one synced folder: if an item was shown with one
+/// that it holds, others in it are not told one by one, also if they are synced only since.
+///
+/// What happened is in [`Operated::outcome`]: the reason of
+/// [`Skip::Refused`](unhoard_actions::Skip::Refused) is a [`Withheld`], and it is stopped with a
+/// [`Stop::Ledger`](unhoard_actions::Stop::Ledger) also if all was done and only the end of the log
+/// may be missing. The tree is brought up to date with
 /// [`Tree::apply`](unhoard_core::tree::Tree::apply). What [`Outcome::rescan`] names is no longer
 /// as the tree has it, and no function reads just that: on NTFS a refresh by
 /// [`NtfsScanner`](crate::scanner::NtfsScanner) brings the tree up to date, and anything else takes
@@ -435,6 +441,7 @@ fn log_folder_in(data: &Path) -> PathBuf {
 ///
 /// use unhoard_actions::{Choice, Guard, Irrevocable, Plan, Request, Status};
 /// use unhoard_core::scan::{Progress, Scanner};
+/// use unhoard_dupes::remove_gone;
 /// use unhoard_win::act::places::protected_places;
 /// use unhoard_win::act::{WinPlatform, free, left_without_copy, operate};
 /// use unhoard_win::walk::WalkScanner;
@@ -462,7 +469,7 @@ fn log_folder_in(data: &Path) -> PathBuf {
 ///     .map(|node| Request { node, choice: Choice::Recycle })
 ///     .collect();
 /// let plan = Plan::new(&guard, &requests);
-/// let groups = Vec::new();
+/// let mut groups = Vec::new();
 /// // Shown before anything is done, the items with their warnings.
 /// for item in plan.items() {
 ///     println!("{:?} {:?}", tree.path(item.node), item.warnings);
@@ -479,7 +486,10 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// for done in &operated.outcome().results {
 ///     println!("{:?}", done.status);
 /// }
-/// tree.apply(&operated.outcome().changes);
+/// // Of the duplicates first, while the tree still has what was moved.
+/// let changes = &operated.outcome().changes;
+/// remove_gone(&mut groups, &tree, &[], changes);
+/// tree.apply(changes);
 ///
 /// if !yes("Delete for good what is in the Bin now? Nothing brings it back.")? {
 ///     return Ok(());
@@ -567,13 +577,13 @@ impl OnDisk for WinPlatform {
     }
 }
 
-/// [`operate_with`], for a plan that is of this disk and still allowed by the places as
+/// [`operate_if`], for a plan that is of this disk and still allowed by the places as
 /// `places` reads them now.
 pub(crate) fn operate_checked<P: OnDisk, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
-    places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
+    places: impl Fn(&Tree, &Path) -> io::Result<Vec<Place>>,
     folder: &Path,
     progress: &Progress,
 ) -> io::Result<Operated<P::Receipt>>
@@ -581,8 +591,10 @@ where
     P::Held: AsRef<Held>,
 {
     check_searched(plan.tree(), kept_copies)?;
-    allowed(parts.platform, plan.tree(), plan.items(), places)?;
-    operate_with(plan, parts, kept_copies, folder, progress)
+    let allowed = || allowed(parts.platform, plan.tree(), plan.items(), &places);
+    allowed()?;
+    // Asked again once all is prepared, which can take minutes.
+    operate_if(plan, parts, kept_copies, allowed, folder, progress)
 }
 
 /// Refuses, before anything is done, a tree that the platform was not made for, and items of
@@ -592,7 +604,7 @@ fn allowed<P: OnDisk>(
     platform: &P,
     tree: &Tree,
     items: &[Item],
-    places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
+    places: impl Fn(&Tree, &Path) -> io::Result<Vec<Place>>,
 ) -> io::Result<()> {
     if !platform.made_for(tree) {
         return Err(NotBegun::OtherScan.into());
@@ -643,11 +655,13 @@ pub(crate) struct Parts<'a, P, S> {
 /// Carries out `plan`, writing it down in the log in `folder`. Of the chosen items that are in
 /// one of `kept_copies`, each is moved only if a copy that stays is still the same.
 ///
-/// Fails, with nothing done, if the log cannot be written or lies in what the plan moves.
-pub(crate) fn operate_with<P: OnDisk, S: Source>(
+/// Fails, with nothing done, if the log cannot be written or lies in what the plan moves, or if
+/// `allowed`, asked right before the first item, says so.
+fn operate_if<P: OnDisk, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
+    allowed: impl FnOnce() -> io::Result<()>,
     folder: &Path,
     progress: &Progress,
 ) -> io::Result<Operated<P::Receipt>>
@@ -657,17 +671,35 @@ where
     let (_held, mut journal) =
         open_journal(folder, |log| check_outside(plan.tree(), plan.items(), log))
             .map_err(NotBegun::Log)?;
-    Ok(carry(plan, parts, kept_copies, &mut journal, progress))
+    let mut done = carry(plan, parts, kept_copies, allowed, &mut journal, progress)?;
+    tell_of_the_log(&mut done.outcome.stopped, journal.finish());
+    Ok(done)
 }
 
-/// [`operate_with`], with any ledger.
+/// [`operate_if`], with a plan that is allowed.
+#[cfg(test)]
+fn operate_with<P: OnDisk, S: Source>(
+    plan: &Plan<'_>,
+    parts: &Parts<'_, P, S>,
+    kept_copies: &[Group],
+    folder: &Path,
+    progress: &Progress,
+) -> io::Result<Operated<P::Receipt>>
+where
+    P::Held: AsRef<Held>,
+{
+    operate_if(plan, parts, kept_copies, || Ok(()), folder, progress)
+}
+
+/// [`operate_if`], with any ledger.
 fn carry<P: OnDisk, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
+    allowed: impl FnOnce() -> io::Result<()>,
     ledger: &mut dyn Ledger,
     progress: &Progress,
-) -> Operated<P::Receipt>
+) -> io::Result<Operated<P::Receipt>>
 where
     P::Held: AsRef<Held>,
 {
@@ -855,6 +887,7 @@ where
             .into()),
         }
     };
+    allowed()?;
     let mut outcome = run(plan, parts.platform, &mut before, ledger, progress);
     drop(holding);
     let moved: HashSet<NodeId> = plan
@@ -899,12 +932,12 @@ where
     // review of what was set aside by then goes by this alone.
     entries.stop_with(None);
     let noted = Noted::of(&set_aside, kept_copies, parent_of, &mut entries);
-    Operated {
+    Ok(Operated {
         noted,
         origin: parts.platform.origin(),
         outcome,
         kept,
-    }
+    })
 }
 
 #[derive(Default)]
@@ -1178,7 +1211,10 @@ impl Keepers {
     ) -> Result<Option<T>, Withheld> {
         let mut failed = None;
         loop {
-            let copy = match (self.nodes.pop_front(), failed.take()) {
+            // Another name stays in the list, for the next items: it may only have been in use.
+            let next = self.nodes.iter().position(|copy| !names.contains(copy));
+            let next = next.and_then(|at| self.nodes.remove(at));
+            let copy = match (next, failed.take()) {
                 (Some(copy), why) => {
                     failed = why;
                     copy
@@ -1189,9 +1225,6 @@ impl Keepers {
                     _ => return Ok(None),
                 },
             };
-            if names.contains(&copy) {
-                continue;
-            }
             let why = match against(copy) {
                 Ok(done) => {
                     self.nodes.push_front(copy);
