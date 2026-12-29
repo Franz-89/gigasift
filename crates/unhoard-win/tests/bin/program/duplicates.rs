@@ -145,13 +145,15 @@ fn permanently_frees_the_copies_that_went_and_not_the_chosen_one() {
     choose_the_second(&mut console);
     console.wait_for("type yes");
     console.type_line("yes");
-    console.wait_for("type delete forever");
-    console.type_line("delete forever");
+    // Without lasting ids nothing is found again in the Bin, so nothing is asked about it.
+    let found = has_users(&disk);
+    if found {
+        console.wait_for("type delete forever");
+        console.type_line("delete forever");
+    }
 
     let (code, screen) = console.end();
 
-    // Without lasting ids nothing is found again in the Bin, and so nothing is freed.
-    let found = has_users(&disk);
     assert_eq!(code, if found { 0 } else { 3 }, "{screen}");
     assert_eq!(fs::read(chosen).unwrap(), vec![7; 3 << 20]);
     assert!(copies.others.iter().all(|path| there(path)));
@@ -159,13 +161,14 @@ fn permanently_frees_the_copies_that_went_and_not_the_chosen_one() {
     let left = if found { Vec::new() } else { names(&going) };
     assert_eq!(originals(&disk), left);
     let mut log = moved(&going);
-    for path in &going {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let freed = match found {
-            true => [name, "delete_from_bin", "deleted", ""],
-            false => [name, "delete_from_bin", "skipped", "not_found_in_bin"],
-        };
-        log.push(freed.map(str::to_owned));
+    if found {
+        for path in &going {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            log.push([name, "delete_from_bin", "deleted", ""].map(str::to_owned));
+        }
+    } else {
+        assert!(!screen.contains("delete forever"), "{screen}");
+        assert!(screen.contains("Stays in the Recycle Bin"), "{screen}");
     }
     log.sort();
     assert_eq!(logged(&copies.folder), log);
