@@ -4,7 +4,7 @@ mod common;
 
 use common::{DAY, Fixture, NOW, Scene};
 use unhoard_core::record::Flags;
-use unhoard_rules::{Level, PlaceKind, Question, RuleId};
+use unhoard_rules::{Answer, Level, PlaceKind, Question, RuleId};
 
 /// Files of 10 bytes, `age` days old, below the three places of a user.
 fn scene(files: &[&str], age: i64) -> Scene {
@@ -81,6 +81,66 @@ fn temporary_files_need_to_be_known_unused() {
     let outcome = scene.suggest();
     assert!(outcome.suggestions.is_empty());
     assert_eq!(outcome.questions, [Question::InUse(scene.node("Temp/a"))]);
+}
+
+#[test]
+fn temporary_files_whose_use_cannot_be_told_are_only_to_be_reviewed() {
+    let mut fixture = Fixture::new();
+    fixture
+        .file("Temp/closed", 1, 30)
+        .file("Temp/large", 2, 30)
+        .file("Temp/week", 4, 3)
+        .file("Temp/late", 8, 3);
+    let mut scene = fixture.build();
+    scene.place("Temp", PlaceKind::Temp);
+    scene.unused("Temp/closed").unused("Temp/week");
+    for path in ["Temp/large", "Temp/late"] {
+        let node = scene.node(path);
+        scene.answers.push(Answer::InUseUnknown(node));
+    }
+    let outcome = scene.suggest();
+
+    assert!(outcome.questions.is_empty());
+    let told: Vec<_> = outcome
+        .suggestions
+        .iter()
+        .map(|s| (s.level, s.evidence.use_unchecked, s.nodes.clone(), s.bytes))
+        .collect();
+    let at = |path| scene.node(path);
+    // Checked and unchecked are told apart, however old.
+    assert_eq!(
+        told,
+        [
+            (Level::Safe, false, vec![at("Temp/closed")], 1),
+            (
+                Level::Review,
+                true,
+                vec![at("Temp/large"), at("Temp/late")],
+                10
+            ),
+            (Level::Review, false, vec![at("Temp/week")], 4),
+        ]
+    );
+}
+
+#[test]
+fn what_is_in_use_stays_out_and_a_doubt_outweighs_an_unused() {
+    let mut fixture = Fixture::new();
+    fixture.file("Temp/a", 1, 30).file("Temp/b", 2, 30);
+    let mut scene = fixture.build();
+    scene.place("Temp", PlaceKind::Temp);
+    scene.unused("Temp/a");
+    let (a, b) = (scene.node("Temp/a"), scene.node("Temp/b"));
+    scene.answers.extend([
+        Answer::InUseUnknown(a),
+        Answer::InUseUnknown(b),
+        Answer::InUse(b, true),
+    ]);
+    let outcome = scene.suggest();
+
+    assert_eq!(outcome.suggestions.len(), 1);
+    assert_eq!(outcome.suggestions[0].level, Level::Review);
+    assert_eq!(outcome.suggestions[0].nodes, [a]);
 }
 
 #[test]

@@ -1010,6 +1010,11 @@ pub fn why(suggestion: &Suggestion, thresholds: &Thresholds, size: Sizes) -> Str
     let named = app.unwrap_or("an app");
     let safe = suggestion.level == Level::Safe;
     let text = match suggestion.rule {
+        RuleId::TempFiles if suggestion.evidence.use_unchecked => format!(
+            "temporary files unchanged for at least {}, could not check whether a program is \
+             using them",
+            days(t.temp_review_days)
+        ),
         RuleId::TempFiles if safe => format!(
             "temporary files unchanged for more than {} and not in use",
             days(t.temp_safe_days)

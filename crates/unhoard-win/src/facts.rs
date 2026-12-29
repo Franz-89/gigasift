@@ -1,6 +1,7 @@
 //! What the rules of `unhoard-rules` need to know of this PC, and the answers to what they ask.
 //! Only reads. Wherever Windows leaves a doubt there is no answer, and the rule stays silent.
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -17,7 +18,7 @@ use unhoard_rules::{Answer, Facts, Place, PlaceKind, Question, Thresholds};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_READ_ATTRIBUTES,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
 
 use crate::act::ArchivePlatform;
@@ -39,6 +40,8 @@ mod running;
 #[cfg(test)]
 mod tests;
 
+use in_use::Untold;
+
 /// What this PC says of one scanned tree. The ids in it are those of that tree: after
 /// [`Tree::apply`] it must be made again.
 pub struct Known {
@@ -50,6 +53,8 @@ pub struct Known {
     places: Vec<Place>,
     running: Option<Vec<String>>,
     unreadable: Vec<NodeId>,
+    /// The indexes of the repositories that have been asked about.
+    git: RefCell<git::Git>,
 }
 
 impl Known {
@@ -96,6 +101,7 @@ impl Known {
             places: places(tree, &real, volume, protected, folders),
             running,
             unreadable: unreadable.to_vec(),
+            git: RefCell::default(),
         })
     }
 
@@ -122,29 +128,42 @@ impl Known {
     /// that cannot be told for certain: the rules then propose nothing that depends on it, and
     /// the question, which they go on asking, is not to be answered again.
     ///
+    /// `until` is when to stop asking about use: one time for all the questions of a run, so
+    /// that they cannot add up without end. The estimate of a zip does not stop for it.
+    ///
     /// In use is what another program has open, runs or has mapped, or works in, as Windows
-    /// tells it of each entry on NTFS and ReFS of this computer. Elsewhere there is no answer,
-    /// nor for a folder with more than 500 entries or one that takes more than 20 seconds,
-    /// nor if what the scan found is not what is there now.
-    pub fn answer(&self, tree: &Tree, question: &Question) -> Option<Answer> {
+    /// tells it of each entry on NTFS and ReFS of this computer. For a folder with more than
+    /// 500 entries, and past `until`, the answer is that it is not known. There is none
+    /// elsewhere, nor if it cannot be looked at, nor if what the scan found is not what is
+    /// there now.
+    pub fn answer(&self, tree: &Tree, question: &Question, until: Instant) -> Option<Answer> {
         let _quiet = QuietErrors::new();
         match question {
             &Question::InUse(node) => {
                 if !tree.contains(node) {
                     return None;
                 }
-                // Told by the tree, without opening anything.
-                let totals = tree.totals(node);
-                if totals.files.saturating_add(totals.dirs) > in_use::MOST_ENTRIES {
-                    return None;
-                }
-                let deadline = Instant::now() + in_use::MOST_TIME;
                 let item = self.held(tree, node)?;
-                let entries = in_use::entries(item, in_use::MOST_ENTRIES, deadline)?;
-                Some(Answer::InUse(node, in_use::used(&entries, deadline)?))
+                let totals = tree.totals(node);
+                // Told by the tree, without listing anything.
+                let large = totals.files.saturating_add(totals.dirs) > in_use::MOST_ENTRIES;
+                let found = if large {
+                    Err(Untold::TooMuch)
+                } else {
+                    in_use::entries(item, in_use::MOST_ENTRIES, until)
+                        .and_then(|entries| in_use::used(&entries, until))
+                };
+                match found {
+                    Ok(open) => Some(Answer::InUse(node, open)),
+                    Err(Untold::TooMuch) => Some(Answer::InUseUnknown(node)),
+                    Err(Untold::Doubt) => None,
+                }
             }
-            // Reading the index of a repository is not done yet.
-            Question::Versioned(_) => None,
+            &Question::Versioned(folder) => {
+                let path = self.path(tree, folder)?;
+                let tracked = self.git.borrow_mut().tracks(&path)?;
+                Some(Answer::Versioned(folder, tracked))
+            }
             Question::ZipSaving { folder, without } => self.zip(tree, *folder, without),
         }
     }
@@ -181,10 +200,18 @@ impl Known {
         let mut options = OpenOptions::new();
         options
             .access_mode(in_use::FOLDER_ACCESS)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL);
-        // Followed wherever it leads, as the scanner does.
-        let mut file = options.open(&self.root).ok()?;
+            .share_mode(SHARE_ALL);
+        let mut file = options
+            .custom_flags(
+                FILE_FLAG_BACKUP_SEMANTICS
+                    | FILE_FLAG_OPEN_NO_RECALL
+                    | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+            .open(local_folder(&self.root)?)
+            .ok()?;
+        if !in_use::here(&file).ok()?.contains(Flags::DIRECTORY) {
+            return None;
+        }
         let volume = volume_facts(&file).ok()?;
         // No other file system is known to say who uses a file.
         if volume.remote || !volume.lasting_ids() {
@@ -316,6 +343,12 @@ fn real_root(root: &Path) -> io::Result<PathBuf> {
         Looked::Found { real, .. } => Ok(real),
         _ => Err(io::Error::other("the scanned folder cannot be found")),
     }
+}
+
+/// Where the scanned folder lies, if on this computer. Told without asking anything of a server:
+/// one that does not answer would hold the question up.
+fn local_folder(root: &Path) -> Option<PathBuf> {
+    real(root, true)
 }
 
 /// Where a folder of this PC really lies. With `local_only` no server is asked.

@@ -28,6 +28,7 @@ use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Profile};
 use windows_sys::core::GUID;
 
+use super::in_use::Untold;
 use super::*;
 use crate::junction::junction;
 use crate::reparse_point::set_reparse;
@@ -388,7 +389,9 @@ fn an_old_temporary_file_is_proposed_once_known_to_be_closed() {
 
     let asked = known.with_facts(&[], |facts| suggest(&tree, facts));
     assert!(asked.questions.contains(&Question::InUse(target)));
-    let answer = known.answer(&tree, &Question::InUse(target)).unwrap();
+    let answer = known
+        .answer(&tree, &Question::InUse(target), later())
+        .unwrap();
     assert_eq!(answer, Answer::InUse(target, false));
     let outcome = known.with_facts(&[answer], |facts| suggest(&tree, facts));
 
@@ -398,11 +401,20 @@ fn an_old_temporary_file_is_proposed_once_known_to_be_closed() {
 }
 
 #[test]
-fn git_is_not_answered_yet() {
+fn git_tells_what_it_tracks_of_a_scanned_folder() {
+    let (temp, repository) = super::git::tests::scene(&["src/main.rs"]);
+    for folder in ["src", "built"] {
+        fs::create_dir_all(repository.join(folder)).unwrap();
+    }
     let sim = Sim::new();
-    let (tree, known) = sim.known("", nothing_protected());
-    let question = Question::Versioned(node(&tree, "Windows"));
-    assert_eq!(known.answer(&tree, &question), None);
+    let tree = scan(temp.path());
+    let known = sim.gather(&tree, temp.path(), &nothing_protected());
+
+    for (folder, tracked) in [(r"repo\src", true), (r"repo\built", false)] {
+        let node = node(&tree, folder);
+        let answer = known.answer(&tree, &Question::Versioned(node), later());
+        assert_eq!(answer, Some(Answer::Versioned(node, tracked)), "{folder}");
+    }
 }
 
 #[test]
@@ -410,7 +422,7 @@ fn a_node_that_is_not_in_the_tree_gets_no_answer() {
     let sim = Sim::new();
     let (tree, known) = sim.known("", nothing_protected());
     let lost = NodeId(u32::MAX);
-    assert_eq!(known.answer(&tree, &Question::InUse(lost)), None);
+    assert_eq!(known.answer(&tree, &Question::InUse(lost), later()), None);
 }
 
 #[test]
@@ -438,9 +450,14 @@ fn the_folders_of_passage_are_downloads_desktop_and_temporary_ones() {
     );
 }
 
+/// Time enough for any question of these tests.
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(600)
+}
+
 /// What is said of `node` being in use.
 fn answered(known: &Known, tree: &Tree, node: NodeId) -> Option<bool> {
-    match known.answer(tree, &Question::InUse(node)) {
+    match known.answer(tree, &Question::InUse(node), later()) {
         Some(Answer::InUse(of, open)) => {
             assert_eq!(of, node);
             Some(open)
@@ -639,14 +656,48 @@ fn another_item_in_the_place_of_the_scanned_one_gets_no_answer() {
 }
 
 #[test]
-fn a_folder_with_too_many_entries_gets_no_answer() {
+fn past_the_time_given_use_is_not_known() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir_all(folder.path().join("job")).unwrap();
+    for file in [r"job\file", "single", "gone"] {
+        fs::write(folder.path().join(file), b"x").unwrap();
+    }
+    let scanned = Scanned::of(folder.path());
+    let known = scanned
+        .sim
+        .gather(&scanned.tree, &scanned.root, &nothing_protected());
+    fs::remove_file(folder.path().join("gone")).unwrap();
+    let asked = |path| {
+        let node = node(&scanned.tree, path);
+        let question = Question::InUse(node);
+        (node, known.answer(&scanned.tree, &question, Instant::now()))
+    };
+
+    for path in ["job", "single"] {
+        let (node, answer) = asked(path);
+        assert_eq!(answer, Some(Answer::InUseUnknown(node)), "{path}");
+    }
+    // What could not be checked in any time gets no answer.
+    assert_eq!(asked("gone").1, None);
+}
+
+#[test]
+fn a_folder_with_too_many_entries_is_not_known() {
     let folder = tempfile::tempdir().unwrap();
     // Folders count as files do: each is asked about.
     for number in 0..in_use::MOST_ENTRIES {
         fs::create_dir_all(folder.path().join("job").join(number.to_string())).unwrap();
     }
 
-    assert_eq!(Scanned::of(folder.path()).in_use("job"), None);
+    let scanned = Scanned::of(folder.path());
+    let known = scanned
+        .sim
+        .gather(&scanned.tree, &scanned.root, &nothing_protected());
+    let job = node(&scanned.tree, "job");
+    assert_eq!(
+        known.answer(&scanned.tree, &Question::InUse(job), later()),
+        Some(Answer::InUseUnknown(job))
+    );
 }
 
 #[test]
@@ -672,7 +723,7 @@ fn a_zip_is_estimated_without_the_folders_to_be_removed() {
     let Some(Answer::ZipSaving {
         folder: answered,
         archive_bytes,
-    }) = known.answer(&tree, &question)
+    }) = known.answer(&tree, &question, later())
     else {
         panic!("no estimate");
     };
@@ -688,7 +739,7 @@ fn a_zip_is_estimated_without_the_folders_to_be_removed() {
         without: Vec::new(),
     };
     assert_eq!(
-        known.answer(&tree, &whole),
+        known.answer(&tree, &whole, later()),
         Some(Answer::ZipRefused(chosen))
     );
 }
@@ -710,12 +761,12 @@ fn a_file_that_is_only_away_for_now_gets_no_answer_for_its_zip() {
         without: Vec::new(),
     };
 
-    let away = known.answer(&tree, &question);
+    let away = known.answer(&tree, &question, later());
     // With something that stays as it is, the folder cannot be archived either way.
     fs::hard_link(&file, folder.path().join("second-name")).unwrap();
     fs::write(project.join("other"), b"x").unwrap();
     fs::hard_link(project.join("other"), folder.path().join("third-name")).unwrap();
-    let kept = known.answer(&tree, &question);
+    let kept = known.answer(&tree, &question, later());
     set_attributes(&file, FILE_ATTRIBUTE_NORMAL);
 
     assert_eq!(away, None);
@@ -740,7 +791,7 @@ fn a_folder_with_a_file_being_written_gets_no_answer_for_its_zip() {
         folder: node(&tree, "project"),
         without: Vec::new(),
     };
-    assert_eq!(known.answer(&tree, &question), None);
+    assert_eq!(known.answer(&tree, &question, later()), None);
 }
 
 #[test]
@@ -898,13 +949,40 @@ fn what_vanishes_is_beyond_the_limit_or_takes_too_long_gets_no_answer() {
     let listed = |most, deadline| in_use::entries(open_folder(folder.path()), most, deadline);
 
     // The folder and its three files.
-    assert!(listed(3, later).is_none());
-    assert!(listed(4, Instant::now()).is_none());
+    assert_eq!(listed(3, later).err(), Some(Untold::TooMuch));
+    assert_eq!(listed(4, Instant::now()).err(), Some(Untold::TooMuch));
     let entries = listed(4, later).unwrap();
-    assert_eq!(in_use::used(&entries, later), Some(false));
-    assert_eq!(in_use::used(&entries, Instant::now()), None);
+    assert_eq!(in_use::used(&entries, later), Ok(false));
+    assert_eq!(in_use::used(&entries, Instant::now()), Err(Untold::TooMuch));
     fs::remove_file(folder.path().join("two")).unwrap();
-    assert_eq!(in_use::used(&entries, later), None);
+    assert_eq!(in_use::used(&entries, later), Err(Untold::Doubt));
+}
+
+#[test]
+fn what_is_away_by_the_time_it_is_asked_about_gets_no_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("log");
+    fs::write(&file, b"x").unwrap();
+    let later = later();
+    let listed = |path: File| in_use::entries(path, 10, later).ok().unwrap();
+    let whole = listed(open_folder(folder.path()));
+    let single = listed(File::open(&file).unwrap());
+
+    set_attributes(&file, FILE_ATTRIBUTE_OFFLINE);
+    let answers = [in_use::used(&whole, later), in_use::used(&single, later)];
+    set_attributes(&file, FILE_ATTRIBUTE_NORMAL);
+
+    assert_eq!(answers, [Err(Untold::Doubt); 2]);
+}
+
+#[test]
+fn a_root_on_a_server_is_not_opened_to_be_asked_about() {
+    let folder = tempfile::tempdir().unwrap();
+    assert!(local_folder(folder.path()).is_some());
+    // A name that no server can have: nothing is to be asked for it.
+    for root in [r"\\unhoard.invalid\share", r"\\?\UNC\unhoard.invalid\share"] {
+        assert_eq!(local_folder(Path::new(root)), None, "{root}");
+    }
 }
 
 /// Not run with the others: it says how long the largest folder that gets an answer takes.
@@ -920,7 +998,8 @@ fn measure_the_search_for_open_files() {
         let start = Instant::now();
         let later = start + Duration::from_secs(600);
         let entries = in_use::entries(open_folder(folder.path()), in_use::MOST_ENTRIES, later);
-        assert_eq!(in_use::used(&entries.unwrap(), later), Some(false));
+        let entries = entries.unwrap_or_else(|untold| panic!("{untold:?}"));
+        assert_eq!(in_use::used(&entries, later), Ok(false));
         println!("{round}: {count} files in {:?}", start.elapsed());
     }
 }
