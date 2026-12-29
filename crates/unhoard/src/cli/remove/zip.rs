@@ -55,6 +55,12 @@ pub fn estimates<E: Engine, T: Talk, O: Write, W: Write>(
                 continue;
             }
             let path = joined(tree.path(item.node));
+            // Before anything of it is read: no zip would come of it.
+            if let Some(why) = engine.no_archive(&engine.disk_path(tree, item.node)) {
+                report.refuse(path, words::no_archive_name(why), words::no_archive(why));
+                unfit.insert(item.node);
+                continue;
+            }
             if is_taken(tree, item.node, &mut names) {
                 let there = ErrorKind::Exists(zip_of(&path).into());
                 refuse(report, path, &there.into());

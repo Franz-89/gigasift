@@ -200,6 +200,10 @@ pub struct Report {
     pub to_bin: u64,
     /// What each group has in the Bin, by its first item.
     in_bin: BTreeMap<usize, u64>,
+    /// The items that could be moved to the Bin but not deleted from there.
+    pub not_found_again: Vec<usize>,
+    /// Of `in_bin`, what cannot be found there again and so cannot be deleted.
+    held_back: u64,
     /// Something in it is no longer whole, or could not be looked at.
     pub in_bin_at_most: bool,
     pub freed: u64,
@@ -455,6 +459,40 @@ impl Report {
                 self.settle_freeing(at, Fate::of_freeing(&Status::NotReached));
             }
         }
+    }
+
+    /// Tells with the list that what the group moves cannot be deleted from the Bin after.
+    pub fn not_to_be_found(&mut self, group: &Group) {
+        self.not_found_again.extend(group.clone());
+    }
+
+    /// What the group has in the Bin stays there, though it was to be deleted: nothing of its
+    /// disk can be found there again. Returns those items.
+    pub fn keep_in_bin(&mut self, group: &Group) -> Vec<usize> {
+        let kept: Vec<usize> = group
+            .clone()
+            .filter(|&at| self.is_at(at, Now::InBin))
+            .collect();
+        for &at in &kept {
+            let entry = &mut self.items[at];
+            entry.action = Some(Action::DeleteFromBin);
+            if let Some(fate) = &mut entry.fate {
+                fate.reason = Some(words::skip_name(&Skip::NoReceipt));
+                fate.text = Some(words::NOT_FOUND_AGAIN.to_owned());
+                fate.undone = true;
+            }
+        }
+        if !kept.is_empty() {
+            self.held_back = self
+                .held_back
+                .saturating_add(self.in_bin.get(&group.start).copied().unwrap_or(0));
+        }
+        kept
+    }
+
+    /// What is in the Bin and can be deleted from there.
+    pub fn to_free(&self) -> u64 {
+        self.in_bin().saturating_sub(self.held_back)
     }
 
     /// Nobody could be asked about what is in the Bin.

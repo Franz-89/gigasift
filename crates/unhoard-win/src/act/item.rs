@@ -698,6 +698,12 @@ impl WinPlatform {
         self.lasting && file_id < INVENTED_MIN
     }
 
+    /// Whether what [`recycle`](Self::recycle) moves can be found in the Bin again, without
+    /// which [`free`](crate::act::free) deletes none of it.
+    pub fn finds_again_in_bin(&self) -> bool {
+        self.lasting
+    }
+
     /// As on a volume whose ids do not stay with their files.
     #[cfg(test)]
     pub(super) fn forget_lasting(&mut self) {

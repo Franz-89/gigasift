@@ -183,6 +183,14 @@ fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
         }
     }
     zip::check_space(engine, &mut report);
+    if args.permanently {
+        for (place, group, _) in &plans {
+            let platform = &found[*place].scanned.platform;
+            if !group.is_empty() && !engine.finds_again(platform) {
+                report.not_to_be_found(group);
+            }
+        }
+    }
 
     if let Some(end) = stops_at_the_list(args, engine, desk, &mut report, &found) {
         return end;
@@ -244,13 +252,23 @@ fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
     });
     let acted: Vec<Done<E>> = acted.collect();
 
-    let frees = args.permanently && !report.is_cancelled() && report.has(Now::InBin);
+    let permanently = args.permanently && !report.is_cancelled();
     // Each zip is named once, before what became of the folders.
     let mut results = text::zips(&report);
     if !results.is_empty() {
         results.push('\n');
     }
     results.push_str(&text::results(&report, 0..report.items.len()));
+    // Nothing is asked about what could not be done whatever the answer.
+    let (mut frees, mut kept) = (false, Vec::new());
+    for done in acted.iter().filter(|_| permanently) {
+        if engine.finds_again(&done.platform) {
+            frees |= done.group.clone().any(|at| report.is_at(at, Now::InBin));
+        } else {
+            kept.extend(report.keep_in_bin(&done.group));
+        }
+    }
+    results.push_str(&text::kept_in_bin(&report, &kept));
     let seen = desk.tell(&format!("\n{results}"), frees);
     complain(desk, &mut report);
     let acted = if frees && seen {
@@ -431,7 +449,7 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
     report: &mut Report,
     acted: Vec<Done<E>>,
 ) -> Vec<Done<E>> {
-    let bytes = size(report.in_bin());
+    let bytes = size(report.to_free());
     let question = match report.verb {
         Verb::Delete => words::free_question(&bytes, report.frees_at_most()),
         Verb::Zip => words::free_zipped_question(&bytes, report.frees_at_most()),
@@ -454,7 +472,8 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
         operated,
     } in acted
     {
-        let operated = if engine.outcome(&operated).bin.items().is_empty() {
+        let nothing = engine.outcome(&operated).bin.items().is_empty();
+        let operated = if nothing || !engine.finds_again(&platform) {
             operated
         } else if progress.is_cancelled() {
             report.cancel();

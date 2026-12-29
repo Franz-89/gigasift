@@ -32,7 +32,7 @@ use unhoard_core::scan::ScanError;
 use unhoard_dupes::{KeepReason, Kind, Mismatch, UnreadCause, VerifyError};
 use unhoard_rules::{Action as Proposed, Level, RuleId, Suggestion, Thresholds};
 use unhoard_win::act::places::PlacesError;
-use unhoard_win::act::{Altered, LeftOut, NotBegun, Unkept, Withheld};
+use unhoard_win::act::{Altered, LeftOut, NoArchive, NotBegun, Unkept, Withheld};
 use unhoard_win::locate;
 
 #[cfg(test)]
@@ -853,6 +853,32 @@ pub fn altered_name(why: &Altered) -> &'static str {
         Altered::InUse => "in_use",
         Altered::Untellable => "untellable",
         Altered::Unreadable(_) => "unreadable",
+    }
+}
+
+// What a disk cannot do.
+
+pub const WILL_STAY_IN_BIN: &str = "Once in the Recycle Bin, these cannot be found there again, so they cannot be deleted for \
+     good from here:";
+pub const STAYS_IN_BIN: &str = "Stays in the Recycle Bin, as nothing of this disk can be found there again to delete it. \
+     Emptying the Recycle Bin frees it:";
+pub const NOT_FOUND_AGAIN: &str = "nothing of this disk can be found again in the Recycle Bin";
+
+pub fn no_archive(why: NoArchive) -> String {
+    let why = match why {
+        NoArchive::Network => "it is on a network volume, where no change could be ruled out",
+        NoArchive::NoChangeTime => {
+            "this disk keeps no time of the last change of a file, so no change could be ruled \
+             out"
+        }
+    };
+    format!("no zip is made here: {why}")
+}
+
+pub fn no_archive_name(why: NoArchive) -> &'static str {
+    match why {
+        NoArchive::Network => "zip_network_volume",
+        NoArchive::NoChangeTime => "zip_no_change_time",
     }
 }
 
