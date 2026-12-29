@@ -30,15 +30,15 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FileAttributeTagInfo,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
+    FileAttributeTagInfo,
 };
 
 use crate::act::item::place_of;
 use crate::local::{MOST_LINKS, Root, joined, local_root, target_of};
-use crate::relative::{SHARE_ALL, open_at, reopen, reopen_through};
+use crate::relative::{SHARE_ALL, open_at, reopen_through};
 use crate::reparse::{is_away, is_link};
-use crate::walk::{Listing, Read as Listed, identity_of, query};
+use crate::walk::{Identity, identity_of, query};
 
 /// Room for some millions of files, which very few repositories have. The index is held in
 /// memory as a whole, and one that is larger gives no answer.
@@ -46,9 +46,9 @@ const MOST_INDEX_BYTES: u64 = 256 << 20;
 /// All names together. Version 4 writes only how a name differs from the one before, so that a
 /// small index could stand for far more than memory holds.
 const MOST_NAME_BYTES: usize = 256 << 20;
-/// For the other files of a repository, which hold some lines.
 /// What the indexes that have been read may take together before they are let go.
 const MOST_KEPT_BYTES: usize = 512 << 20;
+/// For the other files of a repository, which hold some lines.
 const MOST_TEXT_BYTES: u64 = 1 << 20;
 
 /// The ten numbers that describe the file, before its hash.
@@ -82,13 +82,20 @@ impl Default for Git {
     }
 }
 
-/// What tells that an index is the one that was read.
+/// What tells that an index is the one that was read. There is none for a file without an id
+/// that lasts: its size and date can stay as they were through a change.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     size: u64,
     written: u64,
-    /// `None` where the file system tells none.
-    id: Option<[u8; 16]>,
+    file: Identity,
+}
+
+/// What one repository says of a folder.
+struct Answer {
+    tracked: Option<bool>,
+    /// The index it was told from, where its file has an id.
+    index: Option<Identity>,
 }
 
 /// The folder of a repository, held open.
@@ -131,7 +138,8 @@ impl Git {
         }
 
         let mut known = true;
-        // Where repositories lie between the folder and the one being asked.
+        // The repositories between the folder and the one being asked that have said no, each by
+        // where it lies and the index it went by.
         let mut nearer = Vec::new();
         for at in (0..last).rev() {
             let answer = match child(&chain.items[at], ".git".as_ref()) {
@@ -141,50 +149,70 @@ impl Git {
                     path.extend(&names[..at]);
                     repository(&chain.items[at], &path, dot_git).and_then(|git| {
                         let inside = from_root(&names[at..])?;
-                        let own: Option<Vec<String>> = nearer
+                        let own: Option<Vec<(String, Identity)>> = nearer
                             .iter()
-                            .map(|&deeper| from_root(&names[at..deeper]))
+                            .map(|&(deeper, index)| Some((from_root(&names[at..deeper])?, index)))
                             .collect();
-                        self.ask(git, &inside, &own?)
+                        Some(self.ask(git, &inside, &own?))
                     })
                 }
                 Err(_) => None,
             };
             match answer {
-                Some(true) => return Some(true),
-                Some(false) => {}
-                None => known = false,
+                Some(Answer {
+                    tracked: Some(true),
+                    ..
+                }) => return Some(true),
+                Some(Answer {
+                    tracked: Some(false),
+                    index,
+                }) => nearer.extend(index.map(|index| (at, index))),
+                _ => known = false,
             }
-            nearer.push(at);
         }
         known.then_some(false)
     }
 
     /// What one repository says of `inside`, a folded path from the root of its work tree. `own`
-    /// are those of the repositories in between.
-    fn ask(&mut self, git: Repository, inside: &str, own: &[String]) -> Option<bool> {
-        let entry = child(&git.folder, "index".as_ref()).ok()?;
-        // Looked for after the index is open: whoever writes one has locked it before.
-        if child(&git.folder, "index.lock".as_ref()).ok()?.is_some() {
-            return None;
-        }
-        let Some(entry) = entry else {
-            return never_committed(&git.folder).then_some(false);
+    /// are those of the repositories in between, with their indexes.
+    fn ask(&mut self, git: Repository, inside: &str, own: &[(String, Identity)]) -> Answer {
+        let mut answer = Answer {
+            tracked: None,
+            index: None,
         };
-        let found = entry.metadata().ok()?;
-        let stamp = Stamp {
+        let Ok(Some(entry)) = child(&git.folder, "index".as_ref()) else {
+            return answer;
+        };
+        // Looked for after the index is open: whoever writes one has locked it before.
+        if !matches!(child(&git.folder, "index.lock".as_ref()), Ok(None)) {
+            return answer;
+        }
+        answer.index = identity_of(&entry);
+        // A submodule whose repository goes by this very index has not answered for itself.
+        let own: Vec<&str> = own
+            .iter()
+            .filter(|(_, index)| answer.index.is_some_and(|mine| mine != *index))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        let Ok(found) = entry.metadata() else {
+            return answer;
+        };
+        let stamp = answer.index.map(|file| Stamp {
             size: found.file_size(),
             written: found.last_write_time(),
-            id: identity_of(&entry).map(|identity| identity.id),
-        };
+            file,
+        });
         if let Some((was, index)) = self.read.get(&git.path)
-            && *was == stamp
+            && Some(*was) == stamp
         {
-            return index.as_ref()?.tracks(inside, own);
+            answer.tracked = index.as_ref().and_then(|index| index.tracks(inside, &own));
+            return answer;
         }
         let index = read_index(&git, &entry);
-        let answer = index.as_ref().and_then(|index| index.tracks(inside, own));
-        self.keep(git.path, stamp, index);
+        answer.tracked = index.as_ref().and_then(|index| index.tracks(inside, &own));
+        if let Some(stamp) = stamp {
+            self.keep(git.path, stamp, index);
+        }
         answer
     }
 
@@ -219,6 +247,10 @@ fn from_root(names: &[OsString]) -> Option<String> {
 /// Opens what `path` leads to and every folder on the way, following links only to this
 /// computer. Fails at a folder that would be fetched from the cloud, before anything in it.
 fn hold(path: &Path) -> io::Result<Chain> {
+    // `C:name` and `\name` start wherever the process happens to be.
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut path = path.to_path_buf();
     let mut links = 0;
     'link: loop {
@@ -413,66 +445,6 @@ fn read_index(git: &Repository, entry: &File) -> Option<Index> {
     )
 }
 
-/// Whether a repository has no commit yet, which without an index means that nothing was added
-/// either. With commits, Git always leaves an index behind: a missing one has been deleted, is
-/// being made anew or is kept elsewhere, and the files may well be tracked. So does a split
-/// index without its own part, whose shared part is still there.
-fn never_committed(git: &File) -> bool {
-    let absent = |name: &str| matches!(child(git, name.as_ref()), Ok(None));
-    // A linked worktree shares the commits of its repository, and is not asked further.
-    let on_a_branch = read_text(git, "HEAD")
-        .ok()
-        .flatten()
-        .is_some_and(|head| head.starts_with("ref: "));
-    let no_refs = |name: &str| {
-        let Ok(Some(refs)) = child(git, "refs".as_ref()) else {
-            return absent("refs");
-        };
-        if here_as_folder(&refs).is_err() {
-            return false;
-        }
-        match child(&refs, name.as_ref()) {
-            Ok(Some(folder)) => matches!(any_name(&folder, |_| true), Ok(false)),
-            found => matches!(found, Ok(None)),
-        }
-    };
-    on_a_branch
-        && ["commondir", "packed-refs", "reftable"]
-            .into_iter()
-            .all(absent)
-        && ["heads", "remotes"].into_iter().all(no_refs)
-        && matches!(
-            any_name(git, |name| name
-                .as_encoded_bytes()
-                .to_ascii_lowercase()
-                .starts_with(b"sharedindex.")),
-            Ok(false)
-        )
-}
-
-/// Whether an open folder has an entry whose name is `wanted`.
-fn any_name(folder: &File, wanted: impl Fn(&OsStr) -> bool) -> io::Result<bool> {
-    here_as_folder(folder)?;
-    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
-    let folder = reopen(folder, access, SHARE_ALL, FILE_OPEN_NO_RECALL)?;
-    let mut listing = Listing::new(false);
-    let mut buffer = vec![0u64; 8 * 1024];
-    loop {
-        match listing.read(&folder, &mut buffer)? {
-            Listed::Entries(entries, damaged) => {
-                if entries.iter().any(|entry| wanted(&entry.name)) {
-                    return Ok(true);
-                }
-                if damaged > 0 {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-            }
-            Listed::IdsRefused => {}
-            Listed::End => return Ok(false),
-        }
-    }
-}
-
 /// The hash of a repository by its `config`; `None` for one that is not known. A value that goes
 /// on on the next line is not put together, and counts as not known.
 fn object_format(config: &str) -> Option<Hash> {
@@ -556,7 +528,7 @@ impl Index {
     /// Whether anything is at `folder`, a folded path from the root of the work tree, or below.
     /// A submodule above it that is in `own` answers for itself and does not count. `None` if a
     /// short name among the entries may stand for the folder.
-    fn tracks(&self, folder: &str, own: &[String]) -> Option<bool> {
+    fn tracks(&self, folder: &str, own: &[&str]) -> Option<bool> {
         let among = |names: &[String], name: &str| {
             names
                 .binary_search_by(|other| other.as_str().cmp(name))
@@ -574,7 +546,7 @@ impl Index {
                 among(&self.names, &below[..=at])
                     || (at < folder.len()
                         && among(&self.submodules, above)
-                        && !own.iter().any(|own| own == above))
+                        && !own.contains(&above))
             });
         if found {
             return Some(true);

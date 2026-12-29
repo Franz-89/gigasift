@@ -11,6 +11,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::*;
 use crate::junction::junction;
+use crate::walk::fault;
 
 const FILE: u32 = 0o100_644;
 const GITLINK: u32 = 0o160_000;
@@ -506,8 +507,10 @@ fn a_cached_index_is_used_only_while_its_file_is_the_same() {
     let mut git = Git::default();
     assert_eq!(git.tracks(&root.join("b")), Some(false));
 
-    // Another size.
-    fs::write(&index, Made::new(&["b/longer"]).bytes()).unwrap();
+    // Another size, whatever the date says.
+    let longer = Made::new(&["b/much/longer/than/it/was"]).bytes();
+    assert_ne!(longer.len() as u64, fs::metadata(&index).unwrap().len());
+    fs::write(&index, longer).unwrap();
     assert_eq!(git.tracks(&root.join("b")), Some(true));
 
     // Another file of the same size and date, as Git puts it in place.
@@ -527,7 +530,6 @@ fn a_cached_index_is_used_only_while_its_file_is_the_same() {
     assert_eq!(git.tracks(&root.join("b")), Some(true));
 
     fs::remove_file(&index).unwrap();
-    fs::write(root.join(".git/packed-refs"), "").unwrap();
     assert_eq!(git.tracks(&root.join("b")), None);
 }
 
@@ -573,51 +575,58 @@ fn an_entry_under_a_short_name_may_mean_the_folder() {
 }
 
 #[test]
-fn a_missing_index_tracks_nothing_only_where_nothing_was_ever_committed() {
+fn a_repository_without_an_index_gives_no_answer() {
     let (_temp, root) = scene(&[]);
-    folders(&root, &["a"]);
-    let git = root.join(".git");
-    fs::remove_file(git.join("index")).unwrap();
-    folders(&git, &["refs/heads", "refs/remotes"]);
-    let folder = root.join("a");
-    assert_eq!(ask(&folder), Some(false));
-    for (name, content) in [
-        ("index.lock", ""),
-        ("packed-refs", ""),
-        ("refs/heads/main", "0123"),
-        ("refs/remotes/origin", "0123"),
-        ("reftable", ""),
-        ("commondir", "."),
-        ("sharedindex.0123456789012345678901234567890123456789", ""),
-        ("HEAD", "0123456789012345678901234567890123456789\n"),
-    ] {
-        let path = git.join(name);
-        let before = fs::read(&path).ok();
-        fs::write(&path, content).unwrap();
-        assert_eq!(ask(&folder), None, "{name}");
-        match before {
-            Some(before) => fs::write(&path, before).unwrap(),
-            None => fs::remove_file(&path).unwrap(),
-        }
-    }
-    fs::remove_file(git.join("HEAD")).unwrap();
-    assert_eq!(ask(&folder), None, "no HEAD");
+    folders(&root, &["a", ".git/refs/heads"]);
+    fs::remove_file(root.join(".git/index")).unwrap();
+    assert_eq!(ask(&root.join("a")), None);
 }
 
 #[test]
-fn an_index_that_is_not_on_the_disk_is_not_downloaded() {
+fn a_submodule_entry_counts_unless_another_index_answers_for_it() {
+    let mut outer = Made::new(&["sub"]);
+    outer.entries[0].1 = GITLINK;
+    let temp = tempfile::tempdir().unwrap();
+    repository(temp.path(), &outer.bytes());
+    let sub = temp.path().join("sub");
+    folders(&sub, &["build"]);
+    // Its `.git` leads back to the repository around it.
+    fs::write(sub.join(".git"), "gitdir: ../.git\n").unwrap();
+    assert_eq!(ask(&sub.join("build")), Some(true));
+    // One of its own, which has nothing to answer from.
+    fs::remove_file(sub.join(".git")).unwrap();
+    repository(&sub, b"");
+    fs::remove_file(sub.join(".git/index")).unwrap();
+    assert_eq!(ask(&sub.join("build")), Some(true));
+}
+
+#[test]
+fn an_index_that_has_no_id_is_read_every_time() {
+    let (_temp, root) = scene(&["a/x"]);
+    folders(&root, &["a", "b"]);
+    let mut git = Git::default();
+    fault::fail_id(1);
+    assert_eq!(git.tracks(&root.join("b")), Some(false));
+    rewrite(&root.join(".git/index"), &["b/x"]);
+    fault::fail_id(1);
+    assert_eq!(git.tracks(&root.join("b")), Some(true));
+    assert!(!fault::is_ahead());
+}
+
+#[test]
+fn a_path_that_is_not_absolute_is_not_looked_for() {
     let (_temp, root) = scene(&["a/x"]);
     folders(&root, &["a"]);
-    let index = root.join(".git/index");
-    let wide: Vec<u16> = index.as_os_str().encode_wide().chain([0]).collect();
-    let set = |attributes| {
-        // SAFETY: `wide` is null-terminated.
-        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0);
-    };
-    set(FILE_ATTRIBUTE_OFFLINE);
-    let answer = ask(&root.join("a"));
-    set(FILE_ATTRIBUTE_NORMAL);
-    assert_eq!(answer, None);
+    let folder = root.join("a").display().to_string();
+    // From the current folder of the drive, or from the current drive.
+    let (drive, rest) = folder.split_once('\\').unwrap();
+    for path in [
+        format!("{drive}{rest}"),
+        format!(r"\{rest}"),
+        "a".to_owned(),
+    ] {
+        assert_eq!(ask(Path::new(&path)), None, "{path}");
+    }
 }
 
 fn set_attributes(path: &Path, attributes: u32) {
@@ -710,7 +719,7 @@ fn what_git_itself_writes_is_read() {
         let kept = root.join("kept/deeper");
         let build = root.join("build");
         // Nothing added yet, and so no index.
-        assert_eq!(ask(&build), Some(false));
+        assert_eq!(ask(&build), None);
         assert!(git(home, &root, &["add", "."]));
         for version in ["2", "3", "4"] {
             let arguments = ["update-index", "--index-version", version];
