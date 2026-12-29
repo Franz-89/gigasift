@@ -1,0 +1,148 @@
+//! The arguments and the help.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use lexopt::{Arg, Parser};
+
+pub const USAGE: &str = "\
+Usage:
+  unhoard volumes [--json]   list the drives and how full they are
+  unhoard scan <drive or folder> [--json] [--top N] [--full] [--no-save]
+                             measure what takes up the space
+  unhoard --help             show this help
+  unhoard --version          show the version
+
+Options of scan:
+  --json      print the result as JSON
+  --top N     list the N largest entries, files and folders (default 10)
+  --full      scan from the start, ignoring a saved scan
+  --no-save   do not save the scan
+";
+
+const DEFAULT_TOP: usize = 10;
+
+pub enum Command {
+    Help,
+    Version,
+    Volumes {
+        json: bool,
+    },
+    Scan(ScanArgs),
+    /// Not in the help: part of the benchmarks.
+    BenchRead(PathBuf),
+}
+
+pub struct ScanArgs {
+    pub target: PathBuf,
+    pub json: bool,
+    pub top: usize,
+    pub full: bool,
+    pub no_save: bool,
+    /// Not in the help. The saved scan goes in this folder instead of the user's, and is
+    /// written before the result so that the result can say how long it took.
+    pub bench_store: Option<PathBuf>,
+}
+
+pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let Some(first) = args.next() else {
+        return Err("no command".to_string());
+    };
+    let mut rest = Parser::from_args(args);
+    match first.to_str() {
+        Some("volumes") => volumes(rest),
+        Some("scan") => scan(rest),
+        Some("bench-read") => {
+            let mut raw = rest.raw_args().map_err(complaint)?;
+            match (raw.next(), raw.next()) {
+                (Some(drive), None) => Ok(Command::BenchRead(drive.into())),
+                _ => Err("bench-read takes one drive".to_string()),
+            }
+        }
+        Some("-h" | "--help") => nothing_after(rest, Command::Help),
+        Some("-V" | "--version") => nothing_after(rest, Command::Version),
+        _ => Err(format!("unknown command '{}'", first.display())),
+    }
+}
+
+fn volumes(mut args: Parser) -> Result<Command, String> {
+    let mut json = false;
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") => return nothing_after(args, Command::Help),
+            Arg::Long("json") => json = true,
+            other => return Err(unexpected(other)),
+        }
+    }
+    Ok(Command::Volumes { json })
+}
+
+fn scan(mut args: Parser) -> Result<Command, String> {
+    let mut target = None;
+    let (mut json, mut full, mut no_save, mut top) = (false, false, false, DEFAULT_TOP);
+    let mut bench_store = None;
+    let mut first = true;
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            // Help on a command; nothing may follow it.
+            Arg::Short('h') | Arg::Long("help") if first => {
+                return nothing_after(args, Command::Help);
+            }
+            Arg::Long("json") => json = true,
+            Arg::Long("full") => full = true,
+            Arg::Long("no-save") => no_save = true,
+            Arg::Long("bench-store") => {
+                let folder = args.value().map_err(|_| "--bench-store needs a folder")?;
+                bench_store = Some(folder.into());
+            }
+            Arg::Long("top") => {
+                top = args
+                    .value()
+                    .ok()
+                    .and_then(|number| number.to_str()?.parse().ok())
+                    .ok_or("--top needs a number")?;
+            }
+            Arg::Value(path) if target.is_none() => target = Some(PathBuf::from(path)),
+            other => return Err(unexpected(other)),
+        }
+        first = false;
+    }
+    let target = target.ok_or("nothing to scan")?;
+    Ok(Command::Scan(ScanArgs {
+        target,
+        json,
+        top,
+        full,
+        no_save,
+        bench_store,
+    }))
+}
+
+/// `command`, if nothing else was written.
+fn nothing_after(mut args: Parser, command: Command) -> Result<Command, String> {
+    match args.raw_args().map_err(complaint)?.next() {
+        None => Ok(command),
+        Some(extra) => Err(unexpected(Arg::Value(extra))),
+    }
+}
+
+fn unexpected(arg: Arg<'_>) -> String {
+    let arg = match arg {
+        Arg::Short(option) => format!("-{option}"),
+        Arg::Long(option) => format!("--{option}"),
+        Arg::Value(value) => value.display().to_string(),
+    };
+    format!("unexpected argument '{arg}'")
+}
+
+fn complaint(error: lexopt::Error) -> String {
+    match error {
+        // A value given to an option that takes none.
+        lexopt::Error::UnexpectedValue { option, value } => {
+            // Letters written after a short option come back as its value.
+            let joint = if option.starts_with("--") { "=" } else { "" };
+            format!("unexpected argument '{option}{joint}{}'", value.display())
+        }
+        other => other.to_string(),
+    }
+}
