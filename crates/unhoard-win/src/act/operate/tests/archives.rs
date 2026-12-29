@@ -54,10 +54,12 @@ fn a_partial_archive_that_cannot_be_removed_is_told() {
     let outcome = disk.zip_with("p/dir", &archive, &Progress::default());
 
     let why = withheld(&outcome, 0);
-    assert!(
-        matches!(why, Withheld::Zip(error) if error.leftover.is_some()),
-        "{why}"
-    );
+    let Withheld::Zip(error) = why else {
+        panic!("{why}");
+    };
+    // As every other path that is told, without the prefix that lifts the length limit.
+    let leftover = error.leftover.as_ref().unwrap().to_string_lossy();
+    assert!(!leftover.starts_with(r"\\?\"), "{leftover}");
     let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
     assert_eq!(left, ["p/dir.zip.0.unhoard-partial"]);
 }

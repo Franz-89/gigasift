@@ -25,6 +25,7 @@ use unhoard_archive::{
     ErrorKind, Facts, Options as ArchiveOptions, Platform, Reason, check_unchanged, create,
     estimate, survey,
 };
+use unhoard_core::record::Flags;
 use unhoard_core::scan::{Progress, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{
@@ -34,10 +35,12 @@ use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, list_
 use unhoard_win::volume::volume_of;
 use unhoard_win::walk::WalkScanner;
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, EncryptFileW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_GENERIC_READ,
-    GetCompressedFileSizeW,
+    DELETE, EncryptFileW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_GENERIC_READ, GetCompressedFileSizeW, SetFileAttributesW,
 };
-use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_DEDUP};
+use windows_sys::Win32::System::SystemServices::{
+    IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_DEDUP,
+};
 
 use crate::reparse::set_reparse;
 
@@ -598,6 +601,85 @@ fn what_is_in_the_cloud_or_behind_a_link_is_not_read() {
     assert!(scanned.source().open(inner).is_err());
 }
 
+/// A downloaded file keeps the reparse point of the cloud it is synced with.
+#[test]
+fn a_cloud_file_that_is_wholly_here_is_read() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["here", "offline", "sparse"] {
+        let path = temp.path().join(name);
+        fs::write(&path, TEXT).unwrap();
+        // Before the reparse point, which would be followed.
+        if name == "sparse" {
+            set_sparse(&path);
+        }
+        set_reparse(&path, IO_REPARSE_TAG_CLOUD);
+    }
+    set_attributes(&temp.path().join("offline"), FILE_ATTRIBUTE_OFFLINE);
+    let scanned = Scanned::new(temp.path());
+    let cloud = |name| {
+        scanned
+            .tree
+            .flags(scanned.node(name))
+            .contains(Flags::CLOUD)
+    };
+    assert!(!cloud("here"));
+    assert!(cloud("offline"));
+    // Nothing asks for a recall where the filter of the cloud does not run, as here.
+    assert!(cloud("sparse"));
+    for (name, away) in [("here", false), ("offline", true), ("sparse", true)] {
+        assert_eq!(facts(&temp.path().join(name)).cloud, away, "{name}");
+    }
+    assert_eq!(read_through(&scanned, "here"), TEXT);
+    let source = scanned.source();
+    let file = source.open(scanned.node("here")).unwrap();
+    source.stamp(&file).unwrap();
+    for name in ["offline", "sparse"] {
+        assert!(source.open(scanned.node(name)).is_err(), "{name}");
+    }
+    // It can go away between two readings.
+    set_attributes(&temp.path().join("here"), FILE_ATTRIBUTE_OFFLINE);
+    assert!(source.stamp(&file).is_err());
+}
+
+#[test]
+fn a_file_that_goes_offline_is_not_read_any_further() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["plain", "sparse"] {
+        let path = temp.path().join(name);
+        fs::write(&path, TEXT).unwrap();
+        if name == "sparse" {
+            set_sparse(&path);
+        }
+    }
+    let scanned = Scanned::new(temp.path());
+    let source = scanned.source();
+    for name in ["plain", "sparse"] {
+        let path = temp.path().join(name);
+        let file = source.open(scanned.node(name)).unwrap();
+        source.stamp(&file).unwrap();
+        // Sparse as it was, which is told apart from away.
+        set_attributes(&path, FILE_ATTRIBUTE_OFFLINE);
+        assert!(source.stamp(&file).is_err(), "{name}");
+        assert!(source.open(scanned.node(name)).is_err(), "{name}");
+        assert!(facts(&path).cloud, "{name}");
+    }
+}
+
+fn set_attributes(path: &Path, attributes: u32) {
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `name` is null-terminated.
+    let set = unsafe { SetFileAttributesW(name.as_ptr(), attributes) };
+    assert_ne!(set, 0, "{}", io::Error::last_os_error());
+}
+
+fn set_sparse(path: &Path) {
+    let done = Command::new("fsutil")
+        .args(["sparse", "setflag"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
 /// The bytes a file takes on the disk.
 fn on_disk(path: &Path) -> u64 {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();

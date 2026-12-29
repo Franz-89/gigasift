@@ -896,7 +896,10 @@ fn zip<P: Platform, S, T>(
         {
             Withheld::Unverifiable(source.to_string())
         }
-        _ => Withheld::Zip(error),
+        _ => {
+            let leftover = error.leftover.as_deref().map(plain);
+            Withheld::Zip(unhoard_archive::Error { leftover, ..error })
+        }
     })
 }
 

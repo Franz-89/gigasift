@@ -85,7 +85,8 @@ pub struct Item {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ItemWarning {
     Guard(Warning),
-    /// Some content is only in the cloud.
+    /// Some content is not on this disk, or the scan could not tell that it is:
+    /// see [`Flags::CLOUD`].
     CloudPlaceholder,
 }
 
@@ -115,7 +116,7 @@ pub enum NoZip {
     Link,
     /// It holds a file with several names.
     SeveralNames,
-    /// Some content is only in the cloud.
+    /// As [`ItemWarning::CloudPlaceholder`].
     Cloud,
 }
 

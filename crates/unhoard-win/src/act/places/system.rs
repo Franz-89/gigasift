@@ -19,10 +19,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FindClose,
-    FindFirstFileW, GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    OPEN_EXISTING, QueryDosDeviceW, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileAttributeTagInfo, FileBasicInfo, FindClose, FindFirstFileW, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, QueryDosDeviceW,
+    VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -176,7 +177,7 @@ fn normal(path: &Path) -> Option<PathBuf> {
 
 /// `.` and `..` taken away by the text alone, which Windows does not do for a
 /// `\\?\` path.
-fn collapsed(path: &Path) -> PathBuf {
+pub(super) fn collapsed(path: &Path) -> PathBuf {
     let mut kept: Vec<Component<'_>> = Vec::new();
     for component in path.components() {
         match component {
@@ -294,7 +295,10 @@ fn open(path: &Path, flags: u32) -> io::Result<OwnedHandle> {
 }
 
 fn opened(path: &Path) -> io::Result<Entry> {
-    let handle = open(path, FILE_FLAG_OPEN_REPARSE_POINT)?;
+    opened_asking(path, &tag_info)
+}
+
+fn tag_info(handle: &OwnedHandle) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: the handle is open and `tag` is writable for the size passed.
     let read = unsafe {
@@ -308,10 +312,38 @@ fn opened(path: &Path) -> io::Result<Entry> {
     if read == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(tag)
+}
+
+/// [`opened`], with the question about the reparse point handed in.
+pub(super) fn opened_asking(
+    path: &Path,
+    ask: &dyn Fn(&OwnedHandle) -> io::Result<FILE_ATTRIBUTE_TAG_INFO>,
+) -> io::Result<Entry> {
+    let handle = open(path, FILE_FLAG_OPEN_REPARSE_POINT)?;
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open and `basic` is writable for the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            mem::size_of_val(&basic) as u32,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Not asked for otherwise: a file system without reparse points refuses the question.
+    let tag = if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        0
+    } else {
+        ask(&handle)?.ReparseTag
+    };
     let real = name_of(handle.as_raw_handle(), VOLUME_NAME_GUID)
         .or_else(|_| name_of(handle.as_raw_handle(), VOLUME_NAME_DOS))?;
     let name = real.file_name().unwrap_or_default().to_os_string();
-    Ok(Entry::new(name, tag.FileAttributes, tag.ReparseTag))
+    Ok(Entry::new(name, basic.FileAttributes, tag))
 }
 
 /// The real name of the root of a volume.
@@ -650,14 +682,11 @@ pub(super) fn known_folders(
     // Not told to a 32-bit process.
     program_files.extend(find(&FOLDERID_ProgramFilesX64)?);
     let mut app_data = vec![local.clone()];
-    // The AppData around the three, unless Local was moved out of it.
-    let around = local.parent().filter(|folder| {
-        let name = folder.file_name();
-        name.is_some_and(|name| name.eq_ignore_ascii_case("AppData"))
-    });
-    app_data.extend(around.map(Path::to_path_buf));
-    let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone()];
-    folders.extend(local.parent().map(Path::to_path_buf));
+    // The AppData of the profile, wherever Local was moved to: what is around a moved
+    // folder is of nobody, whatever it is called.
+    let around = profile.join("AppData");
+    app_data.push(around.clone());
+    let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone(), around];
     for id in [
         &FOLDERID_ProgramData,
         &FOLDERID_RoamingAppData,

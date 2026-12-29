@@ -279,8 +279,8 @@ fn what_was_seen_elsewhere_in_a_folder_is_kept_in_mind() {
             ControlFlow::Continue(())
         };
         disk.contents(&held, &mut visit).unwrap();
-        // For everything else it is a file like any other.
-        assert!(!cloud);
+        // The listing says it of the entry, and the held item remembers it.
+        assert_eq!(cloud, held.elsewhere.get());
         held.elsewhere.get()
     };
     assert!(!look());

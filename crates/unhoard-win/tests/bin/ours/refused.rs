@@ -98,7 +98,7 @@ fn what_the_bin_does_not_take_stays() {
         ours.refused(&disk, &small, MB, NoBin::CloudOnly);
         attributes(&small, "-O");
         attributes(&files[1], "+O");
-        // Whoever asks has gone through the folder first, and has seen no file of the cloud.
+        // Whoever asks has gone through the folder first, and was told of the file that is away.
         let held = ours.open(&full);
         let mut cloud = false;
         let mut visit = |entry: &unhoard_actions::Entry<'_>| {
@@ -106,7 +106,7 @@ fn what_the_bin_does_not_take_stays() {
             ControlFlow::Continue(())
         };
         ours.platform.contents(&held, &mut visit).unwrap();
-        assert!(!cloud);
+        assert!(cloud);
         assert_eq!(ours.asks(&held, 20), Err(NoBin::CloudOnly));
         drop(held);
         let refused = ours.put(&full).unwrap_err();

@@ -33,8 +33,10 @@ const SPARSE: u16 = 0x8000;
 /// File attributes, as Windows defines them.
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
+const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0800;
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 /// Opening the file, or reading it, brings its content back from elsewhere.
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -154,6 +156,7 @@ fn parse(buf: &mut [u8], number: u64, on_disk: bool) -> Result<Option<ParsedReco
         },
         owner,
         file_attributes: 0,
+        has_standard_information: false,
         has_attribute_list: false,
         resident_tag: None,
         name_tag: None,
@@ -191,14 +194,23 @@ fn parse(buf: &mut [u8], number: u64, on_disk: bool) -> Result<Option<ParsedReco
     if record_flags & RECORD_IS_DIRECTORY != 0 {
         record.flags = record.flags | Flags::DIRECTORY;
     }
+    // The tag of a cloud stays on a file that has been downloaded. Whether Windows keeps the
+    // attributes that ask for a recall in the index is not documented, while a file without its
+    // content has holes there. What a folder lacks, and a record without the attributes of its
+    // file, cannot be told.
+    let partly_here = record.flags.contains(Flags::DIRECTORY)
+        || !parser.has_standard_information
+        || parser.file_attributes & FILE_ATTRIBUTE_SPARSE_FILE != 0;
     match parser.resident_tag.or(parser.name_tag) {
         Some(tag) if is_link(tag) => record.flags = record.flags | Flags::LINK,
         Some(TAG_WOF) => record.flags = record.flags | Flags::COMPRESSED,
-        Some(tag) if is_cloud(tag) => record.flags = record.flags | Flags::CLOUD,
+        Some(tag) if is_cloud(tag) && partly_here => record.flags = record.flags | Flags::CLOUD,
         _ => {}
     }
-    let recall = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-    if parser.file_attributes & recall != 0 {
+    let away = FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_OFFLINE;
+    if parser.file_attributes & away != 0 {
         record.flags = record.flags | Flags::CLOUD;
     }
     if parser.file_attributes & FILE_ATTRIBUTE_COMPRESSED != 0 {
@@ -645,6 +657,7 @@ struct Parser {
     owner: u64,
     /// From `$STANDARD_INFORMATION`.
     file_attributes: u32,
+    has_standard_information: bool,
     has_attribute_list: bool,
     resident_tag: Option<u32>,
     /// The copy of the reparse tag in `$FILE_NAME`.
@@ -681,6 +694,7 @@ impl Parser {
             STANDARD_INFORMATION => {
                 self.record.modified = Some(unix_time(u64_at(value, 0x08)?));
                 self.file_attributes = u32_at(value, 0x20)?;
+                self.has_standard_information = true;
             }
             ATTRIBUTE_LIST => {
                 self.record.attribute_list = Some(AttributeList::Resident(list_references(value)?));

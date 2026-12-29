@@ -18,6 +18,7 @@ use super::hooks::{self, Step};
 use super::item::{Stamped, basic_info, io_error};
 use super::places::Protected;
 use super::{Held, WinPlatform};
+use crate::reparse::{is_away, is_cloud};
 
 /// What says how the content of a file is to be got from what the disk holds.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -26,6 +27,8 @@ struct Form {
     point: Option<u32>,
     /// Compressed into a stream of its own, which need not show as a reparse point.
     in_place: bool,
+    /// Not all of its content is here: see [`is_away`].
+    away: bool,
 }
 
 impl Form {
@@ -39,6 +42,7 @@ impl Form {
         Ok(Self {
             point,
             in_place: compressed_in_place(file),
+            away: is_away(attributes, point.unwrap_or(0)),
         })
     }
 }
@@ -155,7 +159,11 @@ impl<'t> DupeSource<'t> {
     /// that stays with a file, and for a file elsewhere by its size and date.
     ///
     /// A reparse point is refused unless it is one of those whose filter Windows reads them
-    /// through: what the disk holds under another need not be the content.
+    /// through, or that of a cloud on a file that is wholly on the disk: what the disk holds
+    /// under another need not be the content. Such a file is opened as it is on the disk, asking
+    /// for no recall, and is refused as soon as it is seen to be no longer wholly there, before
+    /// and after reading. A provider can still take content away between those two looks; whether
+    /// a read then fails, fetches it or gives holes was not tried with a real provider.
     fn held(&self, node: NodeId) -> io::Result<Found> {
         if !self.tree.contains(node) || self.tree.is_unplaced(node) {
             return Err(refused("the node has no place on the disk"));
@@ -166,7 +174,9 @@ impl<'t> DupeSource<'t> {
             .map_err(io_error)?;
         let state = self.platform.state(&held).map_err(io_error)?;
         if state.cloud {
-            return Err(refused("it is only in the cloud"));
+            return Err(refused(
+                "it is not all on this disk: in the cloud, or marked as offline",
+            ));
         }
         let folder = self.tree.flags(node).contains(Flags::DIRECTORY);
         let kind = if folder { Kind::Directory } else { Kind::File };
@@ -184,7 +194,8 @@ impl<'t> DupeSource<'t> {
         let form = Form::of(held.item())?;
         let point = form.point;
         let filtered = matches!(point, Some(IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP));
-        if point.is_some() && !filtered {
+        let downloaded = point.is_some_and(is_cloud);
+        if form.away || point.is_some() && !filtered && !downloaded {
             return Err(refused("what it holds is not read as a file is"));
         }
         Ok(Found {

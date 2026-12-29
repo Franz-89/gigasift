@@ -14,7 +14,7 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use unhoard_actions::{Place, PlaceKind};
 use unhoard_core::record::Flags;
@@ -87,6 +87,10 @@ impl Error for PlacesError {
 
 /// The places of this PC that lie in the scanned tree. An error if one that
 /// exists cannot be found in it.
+///
+/// A scan of a local disk asks no server. A scan of a share asks the server of
+/// every registered place, as one may lead back into the share through a link
+/// there: a server that is off makes such a scan wait.
 pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesError> {
     protect(tree, root, &system::Windows)
 }
@@ -167,6 +171,8 @@ struct Hidden {
     spelled: PathBuf,
     /// The folder it lies below, if even that is known.
     above: Option<PathBuf>,
+    /// The links that were passed on the way to it, where they are.
+    way: Vec<PathBuf>,
     /// A certain protection around `above` is enough.
     excusable: bool,
 }
@@ -192,6 +198,7 @@ impl Finder {
     fn add(&mut self, path: &Path, kind: PlaceKind) -> bool {
         let Walked { looked, links } = resolve(path, self.local_only);
         let followed = !links.is_empty();
+        let way = links.clone();
         self.found.extend(links.into_iter().map(|link| Location {
             path: link,
             spelled: path.to_path_buf(),
@@ -208,6 +215,7 @@ impl Finder {
             Looked::Blocked { above } => self.hidden.push(Hidden {
                 spelled: path.to_path_buf(),
                 above,
+                way,
                 excusable: false,
             }),
             Looked::Absent | Looked::Remote => return followed,
@@ -228,6 +236,7 @@ impl Finder {
         self.hidden.push(Hidden {
             spelled: PathBuf::from(raw),
             above: None,
+            way: Vec::new(),
             excusable: false,
         });
     }
@@ -288,8 +297,13 @@ impl Finder {
         self.found.iter().any(|shield| {
             // One that the tree should have and lacks protects nothing.
             let there = || match shield.path.strip_prefix(&self.root) {
-                Ok(below) => descend(tree, below).is_ok(),
-                Err(_) => !self.root.starts_with(&shield.path) || covers_content(self, shield),
+                Ok(below) => !descend(tree, below).nodes.is_empty(),
+                // What lies beside the scanned folder is not freed by what frees that folder.
+                Err(_) => {
+                    !self.concerns(path)
+                        || !self.root.starts_with(&shield.path)
+                        || covers_content(self, shield)
+                }
             };
             let holds = || match shield.kind {
                 PlaceKind::OtherProfile => true,
@@ -532,19 +546,70 @@ fn programs(finder: &mut Finder, pc: &Pc) {
     // One that cannot be seen matters only if it may be a program folder, and
     // then only to a scan that has to do with `Program Files`.
     if roots.iter().any(|root| finder.concerns(root)) {
-        let hidden = own.hidden.into_iter().filter(|program| {
-            program.above.as_ref().is_none_or(|above| {
-                roots
-                    .iter()
-                    .any(|root| above.starts_with(root) || root.starts_with(above))
-            })
-        });
+        // Where the way is lost outside of it, only what is registered inside, or was on
+        // its way through it, counts.
+        let may_be_inside = |path: &Path| {
+            let mut folders = pc.program_files.iter().chain(&roots);
+            folders.any(|folder| may_be_within(path, folder))
+        };
+        let registered = |program: &Hidden| {
+            may_be_inside(&program.spelled) || program.way.iter().any(|link| may_be_inside(link))
+        };
+        let hidden = own
+            .hidden
+            .into_iter()
+            .filter(|program| match &program.above {
+                None => registered(program),
+                Some(above) => roots.iter().any(|root| {
+                    above.starts_with(root) || root.starts_with(above) && registered(program)
+                }),
+            });
         finder.hidden.extend(hidden.map(|program| Hidden {
             excusable: true,
             ..program
         }));
     }
     finder.missing.extend(own.missing);
+}
+
+/// Whether what is at `path`, going by its text alone, may lie in `folder`: in any case,
+/// however the drive is written, and with a short name standing for any.
+fn may_be_within(path: &Path, folder: &Path) -> bool {
+    let path = system::collapsed(path);
+    let mut path = path.components();
+    folder.components().all(|part| {
+        path.next().is_some_and(|other| match (part, other) {
+            (Component::Prefix(part), Component::Prefix(other)) => {
+                drive(part.kind()) == drive(other.kind())
+            }
+            (part, other) => {
+                part.as_os_str().eq_ignore_ascii_case(other.as_os_str())
+                    || is_short(other.as_os_str())
+            }
+        })
+    })
+}
+
+/// A prefix with `\\?\C:` as `C:`, and letters in one case.
+fn drive(prefix: Prefix<'_>) -> Vec<u8> {
+    match prefix {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            vec![letter.to_ascii_uppercase(), b':']
+        }
+        Prefix::Verbatim(name) => name.as_encoded_bytes().to_ascii_lowercase(),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            let names = [server.as_encoded_bytes(), share.as_encoded_bytes()];
+            names.join(&b'\\').to_ascii_lowercase()
+        }
+        Prefix::DeviceNS(name) => name.as_encoded_bytes().to_ascii_lowercase(),
+    }
+}
+
+/// Whether a name may be a short one, as `PROGRA~1`: a tilde with a digit after it.
+fn is_short(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
 /// The nodes of the positions found.
@@ -560,16 +625,25 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
 
     for location in &finder.found {
         if let Ok(below) = location.path.strip_prefix(&finder.root) {
-            match descend(tree, below) {
-                Ok(node) => add(node, location.kind),
-                Err(()) if finder.covered(tree, &location.path) => {}
+            let Below { nodes, doubled } = descend(tree, below);
+            if nodes.is_empty() {
+                if finder.covered(tree, &location.path) {
+                    continue;
+                }
                 // Made by the first save, after the first scan. What the tree
                 // lacks cannot be chosen, and a folder found to hold more than
                 // the tree says is left alone.
-                Err(()) if location.kind == PlaceKind::OwnData => {
-                    missing.push(location.spelled.clone());
+                if location.kind != PlaceKind::OwnData {
+                    return Err(PlacesError::NotInTree(location.path.clone()));
                 }
-                Err(()) => return Err(PlacesError::NotInTree(location.path.clone())),
+                missing.push(location.spelled.clone());
+            }
+            // What frees something needs one way to it.
+            if doubled && matches!(location.kind, PlaceKind::FreeInside | PlaceKind::Free) {
+                continue;
+            }
+            for node in nodes {
+                add(node, location.kind);
             }
         } else if finder.root.starts_with(&location.path) && covers_content(&finder, location) {
             add(tree.root(), location.kind);
@@ -598,9 +672,10 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
     let mut applications: Vec<NodeId> = finder
         .applications
         .iter()
-        .filter_map(|path| match path.strip_prefix(&finder.root) {
-            Ok(below) => descend(tree, below).ok(),
-            Err(_) => finder.root.starts_with(path).then(|| tree.root()),
+        .flat_map(|path| match path.strip_prefix(&finder.root) {
+            Ok(below) => descend(tree, below).nodes,
+            Err(_) if finder.root.starts_with(path) => vec![tree.root()],
+            Err(_) => Vec::new(),
         })
         .collect();
     applications.sort_unstable_by_key(|node| node.0);
@@ -629,11 +704,26 @@ fn covers_content(finder: &Finder, location: &Location) -> bool {
     }
 }
 
-/// The node at `below`, whose names are those of the disk, byte for byte.
-fn descend(tree: &Tree, below: &Path) -> Result<NodeId, ()> {
-    below.iter().try_fold(tree.root(), |folder, name: &OsStr| {
-        tree.children(folder)
-            .find(|&child| tree.name(child) == name.as_encoded_bytes())
-            .ok_or(())
-    })
+struct Below {
+    nodes: Vec<NodeId>,
+    /// A name on the way is that of more than one entry, as in a tree read while a folder was
+    /// being replaced.
+    doubled: bool,
+}
+
+/// The nodes at `below`, whose names are those of the disk, byte for byte.
+fn descend(tree: &Tree, below: &Path) -> Below {
+    let orphans = tree.orphans();
+    let mut nodes = vec![tree.root()];
+    let mut doubled = false;
+    for name in below {
+        let named = |folder: NodeId| {
+            tree.children(folder).filter(|&child| {
+                Some(child) != orphans && tree.name(child) == name.as_encoded_bytes()
+            })
+        };
+        nodes = nodes.into_iter().flat_map(named).collect();
+        doubled |= nodes.len() > 1;
+    }
+    Below { nodes, doubled }
 }

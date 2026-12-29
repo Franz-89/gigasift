@@ -1,5 +1,9 @@
 //! Which copy of a duplicate stays, and what a plan leaves of a group.
 
+use std::os::windows::ffi::OsStrExt;
+
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+
 use super::*;
 
 #[test]
@@ -26,6 +30,26 @@ fn nothing_goes_when_the_copy_that_stays_has_changed() {
     let why = withheld(&outcome, 0);
     assert!(matches!(why, Withheld::Kept(Mismatch::Changed)), "{why}");
     assert_eq!(disk.names("b"), ["more", "two"]);
+}
+
+#[test]
+fn a_copy_that_went_offline_is_no_copy() {
+    let disk = Disk::new(&[("a/one", TEXT), ("b/two", TEXT), ("b/more", "more")]);
+    let groups = disk.groups();
+    let plan = disk.plan(&["b/two"], &[]);
+    set_offline(&disk.at("a/one"));
+    let outcome = disk.operate(&plan, &groups);
+
+    let why = withheld(&outcome, 0);
+    assert!(matches!(why, Withheld::Kept(_)), "{why}");
+    assert_eq!(disk.names("b"), ["more", "two"]);
+}
+
+fn set_offline(path: &Path) {
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `name` is null-terminated.
+    let set = unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_OFFLINE) };
+    assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
 }
 
 #[test]
