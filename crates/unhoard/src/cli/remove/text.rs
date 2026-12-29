@@ -83,23 +83,25 @@ fn planned(zip: &Zip) -> String {
     }
 }
 
-/// The zips of these items, whatever became of their folders.
-fn zips(text: &mut String, report: &Report, items: impl Iterator<Item = usize>) {
-    let mut written = items
+/// The zips that were written, whatever became of their folders.
+pub fn zips(report: &Report) -> String {
+    let mut text = String::new();
+    let mut written = (0..report.items.len())
         .filter_map(|at| {
             let (path, bytes) = report.items[at].zip.as_ref()?.made.as_ref()?;
             Some((at, path, *bytes))
         })
         .peekable();
     if written.peek().is_some() {
-        heading(text, words::ZIPS_WRITTEN);
+        heading(&mut text, words::ZIPS_WRITTEN);
     }
     for (at, path, bytes) in written {
-        add(text, &format!("{:>12}  {path}", size(bytes)));
+        add(&mut text, &format!("{:>12}  {path}", size(bytes)));
         if !report.is_at(at, Now::InBin) && !report.is_at(at, Now::Deleted) {
-            note(text, words::BOTH_ARE_THERE);
+            note(&mut text, words::BOTH_ARE_THERE);
         }
     }
+    text
 }
 
 /// Everything that will happen, before it does.
@@ -190,7 +192,6 @@ pub fn results(report: &Report, items: impl IntoIterator<Item = usize> + Clone) 
             told(&mut text, &report.items[at].path, why(at).unwrap_or("-"));
         }
     }
-    zips(&mut text, report, items.clone().into_iter());
     for (now, title) in [
         (Now::Deleted, words::DELETED_NOW),
         (Now::InBin, words::IN_BIN_NOW),

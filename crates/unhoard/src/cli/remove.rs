@@ -224,7 +224,12 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
     let acted: Vec<Done<E>> = acted.collect();
 
     let frees = args.permanently && !report.is_cancelled() && report.has(Now::InBin);
-    let results = text::results(&report, 0..report.items.len());
+    // Each zip is named once, before what became of the folders.
+    let mut results = text::zips(&report);
+    if !results.is_empty() {
+        results.push('\n');
+    }
+    results.push_str(&text::results(&report, 0..report.items.len()));
     let seen = desk.tell(&format!("\n{results}"), frees);
     complain(desk, &mut report);
     let acted = if frees && seen {

@@ -235,6 +235,7 @@ fn permanently_frees_a_folder_whose_zip_is_then_the_only_copy() {
         "{}",
         ran.out
     );
+    assert_eq!(ran.out.matches("Zips written:").count(), 1, "{}", ran.out);
     assert!(!is_there(&pc, OLD) && !is_in_bin(&pc, OLD) && is_there(&pc, OLD_ZIP));
 }
 
