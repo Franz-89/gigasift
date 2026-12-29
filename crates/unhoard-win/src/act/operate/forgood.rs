@@ -338,7 +338,7 @@ where
         }
         let mut found = Summing::new(self.hasher);
         self.platform.contents(held, &mut |entry| {
-            found.add(entry);
+            found.add(self.platform, entry);
             visit(entry)
         })?;
         self.listed.set(Some(found.sum));

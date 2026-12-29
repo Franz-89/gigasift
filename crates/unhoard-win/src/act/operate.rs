@@ -627,12 +627,12 @@ where
         let checked = caught(|| match item.action {
             Action::Zip { .. } => {
                 let copies = in_zips.remove(&names).unwrap_or_default();
-                let has = |survey: &Survey| {
+                let has = |survey: &Survey, ids: &[Option<u64>]| {
                     let looked = |item: &Names, place: usize| {
                         let looked = kept.looked.get(item)?.get(place)?;
                         Some(looked.as_ref())
                     };
-                    Archived::new(survey, &names, copies, looked, &hasher)
+                    Archived::new(survey, ids, &names, copies, looked, &hasher)
                 };
                 let made = zip(tree, item.node, parts, &archives, progress, has);
                 let made = made.inspect_err(|why| {
@@ -853,14 +853,14 @@ fn disk_path<N: AsRef<[u8]>>(names: &[N]) -> PathBuf {
 }
 
 /// Makes the archive of a folder, and looks once more that the folder is still what is in it.
-/// `has` is then told what that is.
+/// `has` is then told what that is, and which file each content was read from.
 fn zip<P: Platform, S, T>(
     tree: &Tree,
     node: NodeId,
     parts: &Parts<'_, P, S>,
     archives: &Recorder<'_>,
     progress: &Progress,
-    has: impl FnOnce(&Survey) -> T,
+    has: impl FnOnce(&Survey, &[Option<u64>]) -> T,
 ) -> Result<T, Withheld> {
     // While it is held, the folders on the way cannot be exchanged for others.
     let _held = parts
@@ -872,11 +872,11 @@ fn zip<P: Platform, S, T>(
         let survey = survey(&folder, archives, progress)?;
         let estimate = estimate(&survey, progress)?;
         // A counter of its own: what the estimate read does not count for the archive.
-        cancellable(progress, |progress| {
+        let made = cancellable(progress, |progress| {
             create(&survey, &estimate, &Options::default(), archives, progress)
         })?;
         check_unchanged(&survey, archives, progress)?;
-        Ok(has(&survey))
+        Ok(has(&survey, &made.ids))
     });
     made.map_err(|error: unhoard_archive::Error| match &error.kind {
         // One with a partial file left behind stays as it is, to name it.

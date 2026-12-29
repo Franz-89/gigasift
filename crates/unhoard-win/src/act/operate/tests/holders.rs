@@ -589,9 +589,16 @@ fn a_copy_in_a_folder_that_was_archived_and_stays_is_looked_for_on_the_disk() {
 
 /// A file that is away while the folder is archived, or another in its place, and that is back
 /// before the folder is moved, is in the Bin alone: neither the folder nor the other copy goes.
+/// The other can have its size and date.
 #[test]
 fn what_was_away_while_its_folder_was_archived_is_only_in_the_bin() {
-    for (replaced, comes_back) in [(false, false), (false, true), (true, true)] {
+    let cases = [
+        (None, false),
+        (None, true),
+        (Some("other"), true),
+        (Some("alike"), true),
+    ];
+    for (other, comes_back) in cases {
         let (disk, groups) = holders(&["p", "q"]);
         let plan = disk.plan(&["p/dir"], &["q/dir"]);
         let (there, away) = (disk.at("q/dir/x"), disk.at("away"));
@@ -606,8 +613,14 @@ fn what_was_away_while_its_folder_was_archived_is_only_in_the_bin() {
             match opened {
                 2 => {
                     fs::rename(&there, &away).unwrap();
-                    if replaced {
-                        fs::write(&there, "other").unwrap();
+                    if let Some(other) = other {
+                        fs::write(&there, other).unwrap();
+                    }
+                    if other == Some("alike") {
+                        let away = fs::metadata(&away).unwrap();
+                        let file = OpenOptions::new().write(true).open(&there).unwrap();
+                        file.set_len(away.len()).unwrap();
+                        file.set_modified(away.modified().unwrap()).unwrap();
                     }
                 }
                 3 if comes_back => fs::rename(&away, &there).unwrap(),
