@@ -49,6 +49,9 @@ pub struct Protected {
     /// Which Bins of a share the search for copies has to leave out. Those of a volume of this
     /// computer are among the places.
     pub share: Share,
+    /// Whether the scanned folder is, or lies in, Windows, a folder of programs or an
+    /// installed program.
+    pub in_software: bool,
 }
 
 /// What a scan has to do with a share.
@@ -370,9 +373,19 @@ fn protect(tree: &Tree, root: &Path, source: &dyn Source) -> Result<Protected, P
     fixed_places(&mut finder, &pc);
     let at_volume_root = volume_places(&mut finder, &pc, &hops);
     user_places(&mut finder, &pc);
-    programs(&mut finder, &pc);
+    let in_program = programs(&mut finder, &pc);
+    let mut system_folders = pc.program_files.iter().chain([&pc.windows]);
+    let in_software = in_program
+        || system_folders.any(|folder| {
+            let real = finder.real(folder);
+            real.is_some_and(|(real, _)| finder.root.starts_with(real))
+        });
 
-    map(tree, finder, at_volume_root)
+    let protected = map(tree, finder, at_volume_root)?;
+    Ok(Protected {
+        in_software,
+        ..protected
+    })
 }
 
 /// Windows, the folders of programs and of the user, and the names of volumes.
@@ -511,8 +524,9 @@ fn user_places(finder: &mut Finder, pc: &Pc) {
 }
 
 /// The folders of registered programs, only inside `Program Files`: elsewhere,
-/// and on a folder around other places, one generic entry would lock too much.
-fn programs(finder: &mut Finder, pc: &Pc) {
+/// and on a folder around other places, one generic entry would lock too much. `true` if the
+/// scanned folder lies in the folder of an installed program, wherever that is.
+fn programs(finder: &mut Finder, pc: &Pc) -> bool {
     let roots: Vec<PathBuf> = pc
         .program_files
         .iter()
@@ -561,6 +575,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
                 .any(|&other| other != program.path && other.starts_with(&program.path))
         })
         .collect();
+    let in_program = installed.iter().any(|at| finder.root.starts_with(at));
     finder.found.extend(programs);
     finder.applications.extend(installed);
     // One that cannot be seen matters only if it may be a program folder, and
@@ -590,6 +605,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
         }));
     }
     finder.missing.extend(own.missing);
+    in_program
 }
 
 /// Whether what is at `path`, going by its text alone, may lie in `folder`: in any case,
@@ -735,6 +751,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         applications,
         cloud_drive,
         share,
+        in_software: false,
     })
 }
 

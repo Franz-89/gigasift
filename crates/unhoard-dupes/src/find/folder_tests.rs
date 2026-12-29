@@ -385,6 +385,41 @@ fn the_shortest_path_is_kept_then_the_first_by_name() {
 }
 
 #[test]
+fn at_the_same_depth_the_shorter_name_is_kept() {
+    let mut world = World::default();
+    // By order of names a space comes before a dot, which would keep the second copy.
+    let content = plain(SMALL);
+    world.file(TOP, "setup (1).exe", &content);
+    world.file(TOP, "setup - Copy.exe", &content);
+    let plain_name = world.file(TOP, "setup.exe", &content);
+    // Characters count, not bytes: this one has three in six bytes.
+    world.file(TOP, "abcd", b"one");
+    let accented = world.file(TOP, "\u{e8}\u{e8}\u{e8}", b"one");
+    // The name of the copy itself counts, not those of the folders above it.
+    let long = world.dir(TOP, "a");
+    let short = world.dir(TOP, "bbbbbbbb");
+    world.file(long, "report (1).txt", b"other");
+    let in_short = world.file(short, "report.txt", b"other");
+    let (_, report) = report(world);
+    let mut found = kept(&report);
+    found.sort_unstable_by_key(|(node, _)| node.0);
+    let reason = KeepReason::ShortestPath;
+    assert_eq!(
+        found,
+        [(plain_name, reason), (accented, reason), (in_short, reason)]
+    );
+}
+
+#[test]
+fn of_two_equal_folders_the_shorter_name_is_kept() {
+    let mut world = World::default();
+    world.copy(TOP, "Copy of photos");
+    let photos = world.copy(TOP, "photos");
+    let (_, report) = report(world);
+    assert_eq!(kept(&report), [(photos, KeepReason::ShortestPath)]);
+}
+
+#[test]
 fn a_folder_with_an_unread_file_is_not_compared() {
     let mut world = World::default();
     let pair = ["a", "b"].map(|name| world.copy(TOP, name));

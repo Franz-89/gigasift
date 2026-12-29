@@ -215,6 +215,29 @@ fn above_the_limit_the_full_hashes_are_kept_first() {
 }
 
 #[test]
+fn full_hashes_that_alone_pass_the_limit_leave_out_all_the_others() {
+    let (_folder, saved) = temporary();
+    let room = LIMIT - HEADER as u64 - 4;
+    let kept = room / WITH_FULL;
+    let prints: Vec<Fingerprint> = [print(u64::MAX, false)]
+        .into_iter()
+        .chain((0..kept + 10).map(|id| print(id, true)))
+        .collect();
+
+    saved.save(VOLUME, &prints).unwrap();
+
+    let loaded = saved.load(VOLUME);
+    assert_eq!(loaded.len() as u64, kept);
+    assert!(
+        loaded
+            .iter()
+            .copied()
+            .eq((0..kept).map(|id| print(id, true)))
+    );
+    assert!(fs::metadata(saved_file(&saved)).unwrap().len() <= LIMIT);
+}
+
+#[test]
 fn a_save_that_fails_keeps_the_old_file_and_leaves_nothing_behind() {
     let (_folder, saved) = temporary();
     saved.save(VOLUME, &some()).unwrap();

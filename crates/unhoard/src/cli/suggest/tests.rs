@@ -309,6 +309,7 @@ fn three_parts_each_with_its_sum_and_information_is_never_added() {
             "For your information",
             "hibernation file, 9.0 MiB",
             "unhoard delete <path>",
+            "unhoard duplicates <drive or folder>",
         ],
     );
     assert!(

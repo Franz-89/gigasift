@@ -26,10 +26,10 @@ use unhoard_actions::{
     Status, Stop, Warning,
 };
 use unhoard_archive::{ErrorKind, Reason as ZipReason};
-use unhoard_dupes::{KeepReason, Mismatch, UnreadCause, VerifyError};
+use unhoard_dupes::{KeepReason, Kind, Mismatch, UnreadCause, VerifyError};
 use unhoard_rules::{Action as Proposed, Level, RuleId, Suggestion, Thresholds};
 use unhoard_win::act::places::PlacesError;
-use unhoard_win::act::{Altered, NotBegun, Unkept, Withheld};
+use unhoard_win::act::{Altered, LeftOut, NotBegun, Unkept, Withheld};
 
 #[cfg(test)]
 mod tests;
@@ -480,7 +480,9 @@ pub fn keep_reason(why: KeepReason) -> &'static str {
             "it is not in a folder for passing files, such as Downloads"
         }
         KeepReason::Oldest => "it has gone unchanged the longest",
-        KeepReason::ShortestPath => "it has the shortest path, or comes first by name",
+        KeepReason::ShortestPath => {
+            "it lies in the fewest folders, or has the shortest name, or comes first by name"
+        }
     }
 }
 
@@ -491,6 +493,93 @@ pub fn keep_reason_name(why: KeepReason) -> &'static str {
         KeepReason::OutsideTransient => "outside_passing_folders",
         KeepReason::Oldest => "oldest",
         KeepReason::ShortestPath => "shortest_path",
+    }
+}
+
+// The search for duplicates.
+
+pub fn group_kind(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Files => "files",
+        Kind::Folders => "folders",
+    }
+}
+
+/// The heading of a group of copies; `each` is the size of one.
+pub fn group_heading(
+    kind: Kind,
+    copies: usize,
+    each: u64,
+    recoverable: u64,
+    size: Sizes,
+) -> String {
+    let kind = group_kind(kind);
+    let (each, recoverable) = (size(each), size(recoverable));
+    format!("{copies} {kind} of {each} each, {recoverable} recoverable")
+}
+
+pub fn proposed_to_stay(why: KeepReason) -> String {
+    format!("proposed to stay: {}", keep_reason(why))
+}
+
+/// What all the groups together would give back.
+pub fn groups_total(groups: usize, shown: usize, recoverable: u64, size: Sizes) -> String {
+    if groups == 0 {
+        return "no duplicates found".to_owned();
+    }
+    let groups_text = counted(groups as u64, "group", "groups");
+    let recoverable = size(recoverable);
+    let shown = if shown < groups {
+        format!(", {shown} shown")
+    } else {
+        String::new()
+    };
+    format!("{groups_text}, {recoverable} recoverable in all{shown}")
+}
+
+pub fn unread_files(count: usize) -> String {
+    format!(
+        "{} could not be read",
+        counted(count as u64, "file", "files")
+    )
+}
+
+/// How far the comparison is: `most` is the most that may have to be read.
+pub fn comparing(files: u64, read: u64, most: u64, size: Sizes) -> String {
+    let (read, most) = (size(read), size(most));
+    format!("Comparing: {files} files, {read} of at most {most}")
+}
+
+pub const SEARCH_STOPPED: &str = "stopped";
+
+pub const SEARCH_STOPPED_AND_KEPT: &str = "stopped, what was read so far is kept";
+
+pub fn scan_not_saved(why: &str) -> String {
+    format!("the scan was not saved: {why}")
+}
+
+/// Why nothing can be kept between runs.
+pub const NO_LOCAL_APP_DATA: &str = "LOCALAPPDATA does not name a folder";
+
+pub fn fingerprints_not_saved(why: &str) -> String {
+    format!("what was read is not kept for the next search: {why}")
+}
+
+pub const SEARCHING_LEFT_OUT: &str = "a search of a whole disk leaves this folder out, as \
+                                      programs keep their data in it: a copy here may be needed";
+
+/// Why nothing of a chosen folder is searched.
+pub fn left_out(why: LeftOut) -> &'static str {
+    match why {
+        LeftOut::Software => {
+            "nothing is searched here: the files of Windows and of programs are left alone, \
+             copies included"
+        }
+        LeftOut::System => {
+            "nothing is searched here: it is a Recycle Bin or a folder that Windows keeps \
+             for itself"
+        }
+        LeftOut::OtherProfile => "nothing is searched here: it belongs to another user",
     }
 }
 
@@ -927,6 +1016,8 @@ pub const INFORMATION_HEADING: &str = "For your information";
 pub const HOW_TO_ACT: &[&str] = &[
     "Nothing was removed. To remove a path listed here:",
     "  unhoard delete <path>",
+    "To look for copies of the same content:",
+    "  unhoard duplicates <drive or folder>",
 ];
 pub const SUGGESTING_STOPPED: &str = "stopped";
 
