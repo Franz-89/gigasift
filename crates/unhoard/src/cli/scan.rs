@@ -18,6 +18,7 @@ use super::Failure;
 use super::args::ScanArgs;
 use crate::show::{envelope, joined, printable, size};
 use crate::terminal::{progress, say, watch};
+use crate::words;
 
 /// Times the reads of a full scan of a volume.
 pub fn bench_read(drive: &Path, out: &mut impl Write) -> Result<(), Failure> {
@@ -97,9 +98,7 @@ pub fn run(args: &ScanArgs, out: &mut impl Write) -> Result<(), Failure> {
     // Told before the long way begins, not after it.
     let on_fallback = |reason: &ScanError| {
         let reason = printable(&reason.to_string());
-        say(&format!(
-            "The file index of the volume cannot be used ({reason}): using the slower folder scan"
-        ));
+        say(&words::no_index_for_all(&reason));
     };
     let scanning = Instant::now();
     // Dropped with the scan: from here on Ctrl+C ends the program, also in a slow save, which

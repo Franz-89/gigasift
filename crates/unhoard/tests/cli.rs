@@ -377,7 +377,7 @@ fn arguments_reach_the_terminal_without_control_characters() {
     for args in [&["a\u{1b}b"][..], &["scan", "x", "a\u{1b}b"]] {
         let text = String::from_utf8(unhoard(args).stderr).unwrap();
 
-        assert!(text.contains("'a?b'"), "{args:?}: {text:?}");
+        assert!(text.contains("'a<U+001B>b'"), "{args:?}: {text:?}");
         assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
     }
 }
@@ -393,7 +393,7 @@ fn the_reason_a_scan_failed_is_printed_without_control_characters() {
 
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.contains("a?b is not a folder"), "{text:?}");
+    assert!(text.contains("a<U+009B>b is not a folder"), "{text:?}");
     assert!(!text.contains('\u{9b}'), "{text:?}");
 }
 

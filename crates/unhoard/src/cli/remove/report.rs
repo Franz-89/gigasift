@@ -1,6 +1,6 @@
 //! What a removal is about and what became of it, as it goes on.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::mem;
 use std::ops::Range;
@@ -75,7 +75,7 @@ impl Fate {
     fn of_freeing(status: &Status) -> Self {
         let fate = Self::of(status, Context::Bin);
         let stays = match status {
-            Status::Skipped(why) => !matches!(why, Skip::Missing),
+            Status::Skipped(why) => !matches!(why, Skip::Missing | Skip::Replaced),
             Status::NotReached => true,
             _ => false,
         };
@@ -104,7 +104,7 @@ impl Fate {
 
 pub struct Entry {
     pub path: String,
-    /// `None` for an entry that no plan had.
+    /// What gave its outcome, or was to. `None` for an entry that no plan had.
     action: Option<Action>,
     pub size: u64,
     /// `None` for a link.
@@ -139,7 +139,28 @@ pub struct Last {
     pub items: Vec<usize>,
     /// Entries inside an item, with the place of that in `items`.
     included: Vec<(usize, usize)>,
+    pub shared: Vec<SharedSpace>,
     pub space: u64,
+    /// Whether the scan knows every name of the files.
+    sure: bool,
+}
+
+impl Last {
+    /// The entries inside an item, with that.
+    pub fn inside(&self) -> impl Iterator<Item = (usize, usize)> {
+        let held = self.included.iter();
+        held.map(|&(at, place)| (at, self.items[place]))
+    }
+
+    /// All it is about.
+    pub fn all(&self) -> impl Iterator<Item = usize> + Clone {
+        let inside = self.included.iter().map(|&(at, _)| at);
+        self.items.iter().copied().chain(inside)
+    }
+
+    pub fn is_at_most(&self) -> bool {
+        !self.sure && self.space > 0
+    }
 }
 
 #[derive(Default)]
@@ -156,10 +177,18 @@ pub struct Report {
     pub to_bin: u64,
     /// What each group has in the Bin, by its first item.
     in_bin: BTreeMap<usize, u64>,
+    /// Something in it is no longer whole, or could not be looked at.
+    pub in_bin_at_most: bool,
     pub freed: u64,
+    /// A file of it can have a name that no scan saw, which keeps its space.
+    pub freed_at_most: bool,
+    /// The groups, by their first item, whose scan knows every name of the files.
+    sure: HashSet<usize>,
     pub dry_run: bool,
+    permanently: bool,
     stopped: Option<&'static str>,
     cancelled: bool,
+    log_failed: bool,
     /// What went wrong with the log, not told yet.
     complaints: Vec<String>,
 }
@@ -184,9 +213,10 @@ fn path_of(tree: &Tree, node: NodeId) -> String {
 }
 
 impl Report {
-    pub fn new(dry_run: bool) -> Self {
+    pub fn new(dry_run: bool, permanently: bool) -> Self {
         Self {
             dry_run,
+            permanently,
             ..Self::default()
         }
     }
@@ -204,9 +234,13 @@ impl Report {
         self.refused.push(LeftOut { path, reason, text });
     }
 
-    pub fn plan(&mut self, plan: &Plan<'_>) -> Group {
+    /// `sure` is whether the scan knows every name of the files.
+    pub fn plan(&mut self, plan: &Plan<'_>, sure: bool) -> Group {
         let tree = plan.tree();
         let first = self.items.len();
+        if sure {
+            self.sure.insert(first);
+        }
         for item in plan.items() {
             let place = (first, owned(&tree.path(item.node)));
             self.places.insert(place, self.items.len());
@@ -273,7 +307,6 @@ impl Report {
             self.settle(at, Fate::of(&done.status, Context::Scan));
         }
         self.in_bin.insert(group.start, outcome.in_bin);
-        self.freed = self.freed.saturating_add(outcome.freed);
         self.stop(outcome.stopped.as_ref());
     }
 
@@ -288,19 +321,58 @@ impl Report {
     ) {
         for done in results {
             let at = self.at(group, &done.path);
-            self.settle(at, Fate::of_freeing(&done.status));
+            let fate = Fate::of_freeing(&done.status);
+            if fate.now != Now::InBin {
+                self.items[at].action = Some(Action::DeleteFromBin);
+            }
+            self.settle(at, fate);
+            self.in_bin_at_most |= !matches!(
+                done.status,
+                Status::Deleted
+                    | Status::NotReached
+                    | Status::Skipped(Skip::Missing | Skip::Cancelled)
+            );
         }
         self.in_bin.insert(group.start, in_bin);
-        self.freed = self.freed.saturating_add(freed);
+        self.add_freed(freed, self.sure.contains(&group.start));
         self.stop(stopped);
+    }
+
+    fn add_freed(&mut self, bytes: u64, sure: bool) {
+        self.freed = self.freed.saturating_add(bytes);
+        self.freed_at_most |= !sure && bytes > 0;
+    }
+
+    /// Whether emptying what is in the Bin may free less than [`in_bin`](Self::in_bin).
+    pub fn frees_at_most(&self) -> bool {
+        let mut groups = self.in_bin.iter();
+        groups.any(|(group, &bytes)| bytes > 0 && !self.sure.contains(group))
+    }
+
+    /// Ctrl+C came before the deletion of what the group has in the Bin.
+    pub fn not_freed(&mut self, group: &Group) {
+        for at in group.clone() {
+            if self.is_at(at, Now::InBin) {
+                self.settle(at, Fate::of_freeing(&Status::NotReached));
+            }
+        }
+    }
+
+    /// Nobody could be asked about what is in the Bin.
+    pub fn not_offered(&mut self) {
+        let fates = self.items.iter_mut().filter_map(|item| item.fate.as_mut());
+        for fate in fates.filter(|fate| fate.now == Now::InBin) {
+            fate.undone = true;
+        }
     }
 
     /// Takes over what the second review found: the figures and warnings of now, and what is left
     /// out of it.
-    pub fn review(&mut self, group: &Group, plan: &FinalPlan<'_>) -> Last {
+    pub fn review(&mut self, group: &Group, plan: &FinalPlan<'_>, sure: bool) -> Last {
         let tree = plan.tree();
         let mut last = Last {
             space: plan.space(),
+            sure,
             ..Last::default()
         };
         for item in plan.items() {
@@ -318,27 +390,41 @@ impl Report {
             let at = self.at(group, &owned(&tree.path(held.node)));
             last.included.push((at, held.item));
         }
+        let shared = plan.shared().iter();
+        let shared = shared.map(|group| SharedSpace {
+            size: group.allocated,
+            items: group.items.iter().map(|&item| last.items[item]).collect(),
+        });
+        last.shared = shared.collect();
         let skipped = words::status_name(&Status::Skipped(Skip::Changed));
         for refused in plan.refused() {
             let at = self.at(group, &owned(&tree.path(refused.node)));
             let name = words::refused_name(refused.reason);
             let text = words::untouched(&words::refused(refused.reason));
-            self.settle(at, Fate::left(skipped, name, text));
-            self.items[at].left_out = true;
+            self.leave_out(at, Fate::left(skipped, name, text));
         }
         for lost in plan.lost() {
             let at = self.at(group, &lost.path);
             let text = words::untouched(words::loss(lost.why));
-            self.settle(at, Fate::left(skipped, words::loss_name(lost.why), text));
-            self.items[at].left_out = true;
+            self.leave_out(at, Fate::left(skipped, words::loss_name(lost.why), text));
         }
         last
     }
 
+    fn leave_out(&mut self, at: usize, fate: Fate) {
+        self.settle_last(at, fate);
+        self.items[at].left_out = true;
+    }
+
+    /// What became of an entry in the last stage.
+    fn settle_last(&mut self, at: usize, fate: Fate) {
+        self.items[at].action = Some(Action::DeleteForGood);
+        self.settle(at, fate);
+    }
+
     /// What was set aside stays by the choice of the person.
     pub fn declined(&mut self, last: &Last) {
-        let inside = last.included.iter().map(|&(at, _)| at);
-        for at in last.items.iter().copied().chain(inside) {
+        for at in last.all() {
             if let Some(fate) = &mut self.items[at].fate {
                 fate.undone = false;
             }
@@ -349,13 +435,20 @@ impl Report {
         let results = &outcome.results;
         let of = |place: usize| Fate::of(&results[place].status, Context::Scan);
         for (place, &at) in last.items.iter().enumerate() {
-            self.settle(at, of(place));
+            self.settle_last(at, of(place));
         }
         for &(at, place) in &last.included {
-            self.settle(at, of(place));
+            self.settle_last(at, of(place));
         }
-        self.freed = self.freed.saturating_add(outcome.freed);
+        self.add_freed(outcome.freed, last.sure);
         self.stop(outcome.stopped.as_ref());
+    }
+
+    /// Ctrl+C came before the deletion of all this.
+    pub fn not_deleted(&mut self, last: &Last) {
+        for at in last.all() {
+            self.settle_last(at, Fate::of(&Status::NotReached, Context::Scan));
+        }
     }
 
     /// Of an operation that did nothing at all: all that it was about stays as it was.
@@ -373,9 +466,11 @@ impl Report {
         for at in group.clone() {
             let aside = self.is_at(at, Now::SetAside);
             if aside || self.items[at].fate.is_none() {
-                let fate = Fate::left("not_begun", name, words::untouched(text));
-                self.settle(at, fate);
-                self.items[at].left_out = aside;
+                let fate = Fate::left(words::NOT_BEGUN_NAME, name, words::untouched(text));
+                match aside {
+                    true => self.leave_out(at, fate),
+                    false => self.settle(at, fate),
+                }
             }
         }
     }
@@ -383,7 +478,7 @@ impl Report {
     /// The person stopped it all: what was still to be done is not reached.
     pub fn cancel(&mut self) {
         self.cancelled = true;
-        self.stopped = Some(words::stop_name(&Stop::Cancelled));
+        self.stopped = Some(words::CANCELLED_NAME);
     }
 
     /// Tells of the items that no operation was begun for.
@@ -397,6 +492,7 @@ impl Report {
         match stop {
             Some(Stop::Cancelled) => self.cancel(),
             Some(stop) => {
+                self.log_failed = true;
                 self.complaints.push(words::stop(stop));
                 if !self.cancelled {
                     self.stopped = Some(words::stop_name(stop));
@@ -416,7 +512,11 @@ impl Report {
 
     /// Nobody said yes.
     pub fn not_confirmed(&mut self) {
-        self.stopped = Some("not_confirmed");
+        self.stopped = Some(words::NOT_CONFIRMED_NAME);
+    }
+
+    pub fn list_not_shown(&mut self) {
+        self.stopped = Some(words::LIST_NOT_SHOWN_NAME);
     }
 
     pub fn in_bin(&self) -> u64 {
@@ -446,11 +546,19 @@ impl Report {
         !self.refused.is_empty() || !self.missing.is_empty()
     }
 
-    /// Once all was done that was to be.
+    /// Once all was done that was to be. What the command ends with, in all:
+    ///
+    /// | Code | When |
+    /// |---|---|
+    /// | 0 | All done, also if Ctrl+C came during the last item, or if a later question was declined and the rest went well. A dry run with nothing missing or refused. |
+    /// | 1 | Nothing done: every item failed, was refused, set aside or is missing; `--yes` with something missing or refused; the list could not be shown. |
+    /// | 2 | A wrong command: no path, a wildcard, an unknown option, `--yes` with `--permanently`, `--permanently` without a terminal. |
+    /// | 3 | Some done and some not, or never asked about; or the log lacks some of it. A dry run with something missing or refused. |
+    /// | 4 | Not confirmed: another answer than `yes`, no terminal, `--yes` with a warning, all of it left where it is at the last question. Ctrl+C with anything left undone. |
     pub fn exit(&self) -> Exit {
         let undone = |entry: &Entry| entry.fate.as_ref().is_some_and(|fate| fate.undone);
         let touched = self.items.iter().any(|entry| entry.touched);
-        let undone = self.leaves_out() || self.items.iter().any(undone);
+        let undone = self.leaves_out() || self.log_failed || self.items.iter().any(undone);
         match (touched, undone) {
             _ if self.cancelled => Exit::NotConfirmed,
             (true, false) => Exit::Done,
@@ -491,6 +599,7 @@ impl Report {
             command,
             [
                 ("dry_run", json!(self.dry_run)),
+                ("permanently", json!(self.permanently)),
                 ("items", items.collect()),
                 ("included", included.collect()),
                 ("shared", shared.collect()),
@@ -501,7 +610,9 @@ impl Report {
                     json!({
                         "to_bin": self.to_bin,
                         "in_bin": self.in_bin(),
+                        "in_bin_at_most": self.in_bin_at_most,
                         "freed": self.freed,
+                        "freed_at_most": self.freed_at_most,
                     }),
                 ),
                 ("stopped", json!(self.stopped)),

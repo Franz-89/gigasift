@@ -1,7 +1,8 @@
 use std::ffi::OsString;
 
 use serde_json::{Value, json};
-use unhoard_actions::{Failure as Wrong, NoBin, PlaceKind};
+use unhoard_actions::{Failure as Wrong, Guard, NoBin, PlaceKind};
+use unhoard_win::scanner::Target;
 
 use super::*;
 use crate::cli::args::{Command, parse};
@@ -67,25 +68,39 @@ fn delete_seen(pc: &Pc, line: &[&str], answers: Option<&[&'static str]>, out_is_
     }
 }
 
-/// Holds for every run here: nothing is deleted for good that was not named on the screen before
-/// the answer right before it, which was the whole phrase.
+/// Holds for every run here: whatever is deleted for good was named, by its whole path and with its
+/// size, on the screen between the question before and the one about it, and that was answered with
+/// the whole phrase.
 fn all_was_asked(pc: &Pc) {
     let log = pc.log.borrow();
+    let last = |start: &str, before: usize| {
+        let mut before = log[..before].iter();
+        before.rposition(|event| event.starts_with(start))
+    };
     for (at, event) in log.iter().enumerate() {
-        let deleted = event
-            .strip_prefix("empty ")
-            .or(event.strip_prefix("delete "));
-        let Some(path) = deleted else { continue };
-        let answer = log[..at]
-            .iter()
-            .rposition(|event| event.starts_with("answer "));
-        let answer = answer.expect("deleted without a question");
-        assert_eq!(log[answer], "answer delete forever", "{log:#?}");
-        let name = path.rsplit('\\').next().unwrap();
-        let shown = |event: &String| {
-            (event.starts_with("out ") || event.starts_with("err ")) && event.contains(name)
+        let (path, question) = if let Some(path) = event.strip_prefix("empty ") {
+            (path, FREE_QUESTION)
+        } else if let Some(path) = event.strip_prefix("delete ") {
+            (path, "ask Delete for good")
+        } else {
+            continue;
         };
-        assert!(log[..answer].iter().any(shown), "{path} was not shown");
+        let asked = last("ask ", at).expect("deleted without a question");
+        assert!(log[asked].starts_with(question), "{path}: {log:#?}");
+        let in_bin = log[asked].starts_with(FREE_QUESTION);
+        assert_eq!(in_bin, event.starts_with("empty "), "{path}: {log:#?}");
+        assert_eq!(log[last("answer ", at).unwrap()], "answer delete forever");
+        let before = last("ask ", asked).unwrap();
+        let row = format!("  {path}\n");
+        let is_row = |line: &str| line.ends_with(&row) && line.contains("B  ");
+        let shown = log[before..asked].iter().any(|event| {
+            let text = event.strip_prefix("out ").or(event.strip_prefix("err "));
+            text.is_some_and(|text| text.split_inclusive('\n').any(is_row))
+        });
+        assert!(
+            shown,
+            "{path} was not in the list of its question: {log:#?}"
+        );
     }
 }
 
@@ -620,12 +635,12 @@ Deleted for good:
      2.0 MiB        1 file  C:\dl\setup.exe
 
 In the Recycle Bin: nothing from this command
-Freed: about 6.0 MiB
+Freed: at most 6.0 MiB
 "
     );
     let asked = pc.events("ask ");
-    assert!(asked[1].contains("about 4.0 MiB"), "{asked:?}");
-    assert!(asked[2].contains("about 2.0 MiB"), "{asked:?}");
+    assert!(asked[1].contains("at most 4.0 MiB"), "{asked:?}");
+    assert!(asked[2].contains("at most 2.0 MiB"), "{asked:?}");
     // It is looked at again, and not taken from the scan before.
     assert_eq!(pc.events("scan ").len(), 2);
 }
@@ -696,8 +711,8 @@ In the Recycle Bin now:
      2.0 MiB        1 file  C:\dl\setup.exe
                             skipped: it changed after it went to the Recycle Bin, check it there
 
-In the Recycle Bin: 2.0 MiB, not free until it is emptied
-Freed: about 4.0 MiB
+In the Recycle Bin: at most 2.0 MiB, not free until it is emptied (what could not be deleted or checked counts in full)
+Freed: at most 4.0 MiB
 "
     );
 }
@@ -716,7 +731,13 @@ fn what_cannot_be_found_in_the_bin_again_is_told_as_there() {
     assert_eq!(item["reason"], "not_found_in_bin");
     assert_eq!(
         ran.json()["sums"],
-        json!({"to_bin": 2 << 20, "in_bin": 2 << 20, "freed": 0})
+        json!({
+            "to_bin": 2 << 20,
+            "in_bin": 2 << 20,
+            "in_bin_at_most": true,
+            "freed": 0,
+            "freed_at_most": false,
+        })
     );
 }
 
@@ -738,8 +759,13 @@ fn what_is_deleted_in_part_is_neither_free_nor_whole() {
         "{}",
         ran.out
     );
-    let end = "In the Recycle Bin: 4.0 MiB, not free until it is emptied\nFreed: nothing\n";
-    assert!(ran.out.ends_with(end), "{}", ran.out);
+    assert!(
+        ran.out
+            .contains("In the Recycle Bin: at most 4.0 MiB, not free"),
+        "{}",
+        ran.out
+    );
+    assert!(ran.out.ends_with("Freed: nothing\n"), "{}", ran.out);
 }
 
 #[test]
@@ -804,7 +830,8 @@ fn ctrl_c_before_the_move_does_nothing() {
 
         assert_eq!(ran.exit, 4, "{event}");
         untouched(&pc);
-        assert!(!ran.json()["stopped"].is_null());
+        assert_eq!(ran.json()["stopped"], "cancelled", "{event}");
+        assert!(ran.err.contains("Cancelled, nothing was done."));
     }
 }
 
@@ -887,7 +914,7 @@ fn ctrl_c_while_freeing_leaves_the_rest_in_the_bin() {
 
     assert_eq!(ran.exit, 4);
     assert!(is_in_bin(&pc, SETUP));
-    let end = "In the Recycle Bin: 2.0 MiB, not free until it is emptied\nFreed: about 4.0 MiB\n";
+    let end = "In the Recycle Bin: 2.0 MiB, not free until it is emptied\nFreed: at most 4.0 MiB\n";
     assert!(ran.out.ends_with(end), "{}", ran.out);
 }
 
@@ -934,8 +961,37 @@ fn nothing_is_asked_about_a_list_that_nobody_saw() {
 
     let ran = delete(&pc, &[OLD, SETUP, "--permanently"], Some(&["yes"]));
 
-    assert_eq!(ran.exit, 0);
+    // The rest was not declined, but never offered.
+    assert_eq!(ran.exit, 3);
     assert!(is_in_bin(&pc, OLD) && is_there(&pc, SETUP));
+}
+
+#[test]
+fn a_last_list_that_nobody_saw_is_not_declined() {
+    let pc = one_of_each();
+    pc.on(FREE_QUESTION, |pc| {
+        pc.out_closed.set(true);
+        pc.err_closed.set(true);
+    });
+
+    let ran = delete(&pc, &[OLD, SETUP, "--permanently"], Some(&["yes", "no"]));
+
+    assert_eq!(ran.exit, 3);
+    assert!(is_there(&pc, SETUP));
+}
+
+#[test]
+fn what_nobody_was_asked_to_delete_from_the_bin_is_not_all_done() {
+    let pc = Pc::new(downloads);
+    pc.on("recycle ", |pc| {
+        pc.out_closed.set(true);
+        pc.err_closed.set(true);
+    });
+
+    let ran = delete(&pc, &[OLD, "--permanently"], Some(&["yes"]));
+
+    assert_eq!(ran.exit, 3);
+    assert!(is_in_bin(&pc, OLD));
 }
 
 #[test]
@@ -1000,6 +1056,7 @@ fn json_is_one_object_with_everything_in_it() {
             "format": 1,
             "command": "delete",
             "dry_run": false,
+            "permanently": false,
             "items": [
                 item(OLD, 4 << 20, 2, "in_bin"),
                 aside,
@@ -1013,7 +1070,13 @@ fn json_is_one_object_with_everything_in_it() {
                 "detail": "it is, or is inside, an installed program, which its uninstaller removes",
             }],
             "missing": [r"C:\dl\typo"],
-            "sums": { "to_bin": 14 << 20, "in_bin": 12 << 20, "freed": 0 },
+            "sums": {
+                "to_bin": 14 << 20,
+                "in_bin": 12 << 20,
+                "in_bin_at_most": false,
+                "freed": 0,
+                "freed_at_most": false,
+            },
             "stopped": null,
         })
     );
@@ -1030,7 +1093,8 @@ fn json_of_a_dry_run_has_no_outcome() {
     assert_eq!(report["dry_run"], true);
     assert_eq!(report["items"][0]["path"], OLD);
     assert!(report["items"][0]["outcome"].is_null());
-    assert_eq!(ran.err, "");
+    assert!(report["stopped"].is_null());
+    assert!(ran.err.starts_with("To the Recycle Bin:"), "{}", ran.err);
 }
 
 #[test]
@@ -1042,4 +1106,452 @@ fn json_tells_that_yes_was_not_enough() {
     assert_eq!(ran.exit, 1);
     assert_eq!(ran.json()["stopped"], "not_confirmed");
     untouched(&pc);
+}
+
+#[test]
+fn json_shows_the_list_on_standard_error_also_with_yes() {
+    let pc = Pc::new(downloads);
+
+    let ran = delete(&pc, &[OLD, "--yes", "--json"], None);
+
+    assert_eq!(ran.exit, 0);
+    let list = pc.place_of("err To the Recycle Bin:").expect("no list");
+    assert!(list < pc.place_of("operate ").unwrap());
+
+    let pc = Pc::new(downloads);
+    pc.err_closed.set(true);
+
+    let ran = delete(&pc, &[OLD, "--yes", "--json"], None);
+
+    assert_eq!(ran.exit, 1);
+    untouched(&pc);
+    assert_eq!(ran.json()["stopped"], "list_not_shown");
+}
+
+#[test]
+fn json_whose_reader_is_gone_stops_nothing() {
+    let pc = Pc::new(downloads);
+    pc.out_closed.set(true);
+
+    let ran = delete(&pc, &[OLD, "--yes", "--json"], None);
+
+    assert_eq!(ran.exit, 0);
+    assert!(is_in_bin(&pc, OLD));
+    assert!(ran.err.contains(r#""outcome": "in_bin""#), "{}", ran.err);
+}
+
+#[test]
+fn json_tells_that_it_was_to_be_for_good() {
+    let pc = Pc::new(downloads);
+
+    let ran = delete(&pc, &[OLD, "--permanently", "--dry-run", "--json"], None);
+
+    assert_eq!(ran.exit, 0);
+    assert_eq!(ran.json()["permanently"], true);
+}
+
+#[test]
+fn json_has_the_action_that_gave_the_outcome() {
+    let mut pc = one_of_each();
+    pc.fails.borrow_mut().insert(FILM.to_owned(), Wrong::InUse);
+    pc.disk.borrow_mut().file(FILM, 5);
+    pc.disk.borrow_mut().file(r"C:\dl\stays.txt", 5);
+    pc.bin_fails
+        .insert(r"C:\dl\stays.txt".to_owned(), Wrong::Denied);
+    let line = [
+        OLD,
+        SETUP,
+        FILM,
+        r"C:\dl\stays.txt",
+        "--permanently",
+        "--json",
+    ];
+    let answers = ["yes", "delete forever", "delete forever"];
+
+    let ran = delete(&pc, &line, Some(&answers));
+
+    let report = ran.json();
+    let items = report["items"].as_array().unwrap();
+    let told: Vec<_> = items
+        .iter()
+        .map(|item| {
+            (
+                item["action"].as_str().unwrap(),
+                item["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("delete_from_bin", "deleted"),
+            ("delete_for_good", "deleted"),
+            ("delete_from_bin", "failed"),
+            ("recycle", "failed"),
+        ]
+    );
+}
+
+#[test]
+fn a_dry_run_with_yes_was_not_stopped_by_a_warning() {
+    let pc = Pc::new(downloads);
+    pc.places
+        .borrow_mut()
+        .push((OLD.to_owned(), PlaceKind::Synced));
+
+    let ran = delete(&pc, &[OLD, "--dry-run", "--yes", "--json"], None);
+
+    assert_eq!(ran.exit, 0);
+    assert!(ran.json()["stopped"].is_null());
+}
+
+// How sure the sums are.
+
+#[test]
+fn only_the_index_of_the_whole_volume_vouches_for_what_is_freed() {
+    for (elevated, unreadable, sure) in [(true, 0, true), (true, 3, false), (false, 0, false)] {
+        let mut pc = one_of_each();
+        pc.elevated = elevated;
+        pc.unreadable = unreadable;
+        let answers = ["yes", "delete forever", "delete forever"];
+
+        let ran = delete(&pc, &[OLD, SETUP, "--permanently"], Some(&answers));
+
+        assert_eq!(ran.exit, 0);
+        let word = if sure { "about" } else { "at most" };
+        let asked = pc.events("ask ");
+        assert!(
+            asked[1].contains(&format!("frees {word} 4.0 MiB")),
+            "{asked:?}"
+        );
+        assert!(
+            asked[2].contains(&format!("frees {word} 2.0 MiB")),
+            "{asked:?}"
+        );
+        let end = format!("Freed: {word} 6.0 MiB\n");
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+    }
+}
+
+#[test]
+fn the_last_list_shows_what_shares_its_space() {
+    let mut pc = Pc::new(|disk| {
+        disk.file(r"C:\dl\one\film", 5 << 20);
+        disk.file(r"C:\dl\one\note", 1 << 10);
+        disk.file(r"C:\dl\two\note", 1 << 10);
+        disk.name(r"C:\dl\one\film", r"C:\dl\two\film");
+    });
+    let line = [r"C:\dl\one", r"C:\dl\two"];
+    let refused = line.map(|path| (path.to_owned(), NoBin::Disabled));
+    pc.no_bin.extend(refused);
+
+    let line = [line[0], line[1], "--permanently"];
+    let ran = delete(&pc, &line, Some(&["yes", "delete forever"]));
+
+    assert_eq!(ran.exit, 0);
+    let last = ran
+        .out
+        .split("Not taken by the Recycle Bin:\n")
+        .nth(1)
+        .unwrap();
+    let shared = "\nThese share 5.0 MiB, free only once all of them are gone for good:
+  C:\\dl\\one
+  C:\\dl\\two
+";
+    assert!(last.contains(shared), "{last}");
+}
+
+/// One operation does not set aside an item and what is in it, but what is told must not depend on
+/// that.
+#[test]
+fn the_last_list_and_the_results_have_what_goes_with_an_item() {
+    const INSIDE: &str = r"C:\dl\old\a.bin";
+    let mut pc = Pc::new(downloads);
+    let refused = [OLD, INSIDE].map(|path| (path.to_owned(), NoBin::Disabled));
+    pc.no_bin.extend(refused);
+    let pc = &pc;
+    let target = Target::Folder(r"C:\dl".into());
+    let progress = Progress::default();
+    let opened = pc.open_unsaved(&target, &progress, |_| {}).unwrap();
+    let guard = Guard::new(&opened.outcome.tree, &[]).unwrap();
+    let platform = pc.platform("".as_ref(), &opened.outcome).unwrap();
+    let mut report = Report::new(false, true);
+    let mut aside = Vec::new();
+    for path in [OLD, INSIDE] {
+        let node = locate::node(&opened.outcome.tree, path.as_ref()).unwrap();
+        let choice = Choice::Recycle;
+        let plan = Plan::new(&guard, &[Request { node, choice }]);
+        let group = report.plan(&plan, false);
+        let operated = pc.operate(&platform, &plan, &[], &progress).unwrap();
+        report.moved(&group, pc.outcome(&operated));
+        aside.extend(pc.outcome(&operated).set_aside.iter().cloned());
+    }
+    let second = unhoard_actions::review_set_aside(&guard, &aside, &platform);
+
+    let last = report.review(&(0..1), &second, false);
+    let list = text::last_chance(&report, &[&last], &[], &[]);
+    report.not_deleted(&last);
+    let results = text::results(&report, last.all());
+
+    let inside =
+        format!("\nInside one of these, so it goes with it:\n  {INSIDE}\n      inside {OLD}\n");
+    assert!(list.contains(&inside), "{list}");
+    assert!(results.contains(&format!("  {OLD}\n      not reached")));
+    assert!(results.contains(&format!("  {INSIDE}\n      not reached")));
+}
+
+#[test]
+fn what_the_bin_no_longer_shows_is_no_sure_amount() {
+    let mut pc = Pc::new(downloads);
+    pc.bin_fails
+        .insert(OLD.to_owned(), Wrong::Other("the drive is gone".to_owned()));
+
+    let line = [OLD, SETUP, "--permanently"];
+    let ran = delete(&pc, &line, Some(&["yes", "delete forever"]));
+
+    assert_eq!(ran.exit, 3);
+    let last = ran.out.split("\nNot done:\n").nth(1).unwrap();
+    assert!(last.starts_with("  C:\\dl\\old\n"), "{last}");
+    assert!(last.contains("the drive is gone"), "{last}");
+    assert!(
+        last.contains("In the Recycle Bin: at most 4.0 MiB,"),
+        "{last}"
+    );
+}
+
+#[test]
+fn what_was_replaced_in_the_bin_is_not_told_as_there() {
+    let pc = Pc::new(downloads);
+    pc.on(FREE_QUESTION, |pc| {
+        let mut disk = pc.disk.borrow_mut();
+        let (_, moved) = disk.bin.values_mut().next().unwrap();
+        moved.get_mut(SETUP).unwrap().kind = unhoard_actions::Kind::Link;
+    });
+
+    let line = [SETUP, "--permanently", "--json"];
+    let ran = delete(&pc, &line, Some(&["yes", "delete forever"]));
+
+    assert_eq!(ran.exit, 3);
+    let item = &ran.json()["items"][0];
+    assert_eq!(
+        (&item["outcome"], &item["reason"]),
+        (&json!("skipped"), &json!("replaced"))
+    );
+}
+
+// More of Ctrl+C.
+
+#[test]
+fn ctrl_c_during_the_last_item_leaves_nothing_undone() {
+    for (event, line, answers) in [
+        ("recycle ", &[OLD][..], &["yes"][..]),
+        (
+            "empty ",
+            &[OLD, "--permanently"],
+            &["yes", "delete forever"],
+        ),
+        (
+            "delete ",
+            &[SETUP, "--permanently"],
+            &["yes", "delete forever"],
+        ),
+    ] {
+        let pc = one_of_each();
+        pc.on(event, |pc| pc.press());
+
+        let ran = delete(&pc, line, Some(answers));
+
+        assert_eq!(ran.exit, 0, "{event}");
+        assert!(!ran.err.contains("Cancelled"), "{event}: {}", ran.err);
+    }
+}
+
+#[test]
+fn ctrl_c_while_deleting_leaves_the_other_volumes_alone() {
+    for in_bin in [true, false] {
+        let mut pc = Pc::new(two_drives);
+        if !in_bin {
+            let refused = [OLD, FILM].map(|path| (path.to_owned(), NoBin::Disabled));
+            pc.no_bin.extend(refused);
+        }
+        let (event, begun) = match in_bin {
+            true => ("empty ", "free "),
+            false => ("delete ", "for good "),
+        };
+        pc.on(event, |pc| pc.press());
+
+        let line = [OLD, FILM, "--permanently"];
+        let ran = delete(&pc, &line, Some(&["yes", "delete forever"]));
+
+        assert_eq!(ran.exit, 4, "{event}");
+        assert_eq!(pc.events(begun), [r"C:\dl"]);
+        assert_eq!(is_in_bin(&pc, FILM), in_bin);
+        assert_eq!(is_there(&pc, FILM), !in_bin);
+        let last = ran.out.rsplit(FILM).next().unwrap();
+        assert!(last.contains("not reached"), "{}", ran.out);
+    }
+}
+
+// Each row of the table of `Report::exit`.
+
+fn with_program(disk: &mut Disk) {
+    downloads(disk);
+    disk.file(r"C:\dl\app\app.exe", 7);
+}
+
+const APP: &str = r"C:\dl\app";
+const TYPO: &str = r"C:\dl\typo";
+
+/// A command line, the answers, and what is to go wrong.
+type Case<'a> = (&'a [&'a str], Option<&'a [&'static str]>, fn(&mut Pc));
+
+fn exits(expected: u8, cases: &[Case<'_>]) {
+    for (line, answers, setup) in cases {
+        let mut pc = Pc::new(with_program);
+        let program = (APP.to_owned(), PlaceKind::Program);
+        pc.places.borrow_mut().push(program);
+        setup(&mut pc);
+
+        let ran = delete(&pc, line, *answers);
+
+        assert_eq!(ran.exit, expected, "{line:?} {answers:?}");
+    }
+}
+
+fn as_it_is(_: &mut Pc) {}
+
+fn no_bin_for_setup(pc: &mut Pc) {
+    pc.no_bin.insert(SETUP.to_owned(), NoBin::TooLarge);
+}
+
+#[test]
+fn exit_0_is_all_done_or_a_dry_run_with_nothing_in_the_way() {
+    exits(
+        0,
+        &[
+            (&[OLD], Some(&["yes"]), as_it_is),
+            (&[OLD, "--yes"], None, as_it_is),
+            (&[OLD, "--permanently"], Some(&["yes", "no"]), as_it_is),
+            (
+                &[OLD, SETUP, "--permanently"],
+                Some(&["yes", "no", "no"]),
+                no_bin_for_setup,
+            ),
+            (&[OLD, "--dry-run"], None, as_it_is),
+        ],
+    );
+}
+
+#[test]
+fn exit_1_is_nothing_done() {
+    exits(
+        1,
+        &[
+            (&[TYPO, APP], Some(&[]), as_it_is),
+            (&[TYPO, APP], None, as_it_is),
+            (&[OLD, TYPO, "--yes"], None, as_it_is),
+            (&[OLD, APP, "--yes"], None, as_it_is),
+            (&[SETUP], Some(&["yes"]), no_bin_for_setup),
+            (&[OLD], Some(&["yes"]), |pc| {
+                pc.fails.borrow_mut().insert(OLD.to_owned(), Wrong::InUse);
+            }),
+            (&[OLD], Some(&["yes"]), |pc| pc.log_room.set(Some(0))),
+            (&[OLD], Some(&[]), |pc| pc.out_closed.set(true)),
+        ],
+    );
+}
+
+#[test]
+fn exit_2_is_a_wrong_command() {
+    exits(
+        2,
+        &[
+            (&[r"C:\dl\*"], Some(&[]), as_it_is),
+            (&[OLD, "--permanently"], None, as_it_is),
+        ],
+    );
+}
+
+#[test]
+fn exit_3_is_partly_done() {
+    exits(
+        3,
+        &[
+            (&[OLD, TYPO], Some(&["yes"]), as_it_is),
+            (&[OLD, APP], Some(&["yes"]), as_it_is),
+            (&[OLD, SETUP], Some(&["yes"]), no_bin_for_setup),
+            (&[OLD, TYPO, "--dry-run"], None, as_it_is),
+            (&[APP, "--dry-run"], None, as_it_is),
+            // All is in the Bin, and the log does not say so.
+            (&[OLD], Some(&["yes"]), |pc| pc.log_broken.set(true)),
+        ],
+    );
+}
+
+#[test]
+fn exit_4_is_not_confirmed_or_cancelled() {
+    exits(
+        4,
+        &[
+            (&[OLD], Some(&["no"]), as_it_is),
+            (&[OLD], None, as_it_is),
+            (&[OLD, "--yes"], None, |pc| {
+                let synced = (OLD.to_owned(), PlaceKind::Synced);
+                pc.places.borrow_mut().push(synced);
+            }),
+            (
+                &[SETUP, "--permanently"],
+                Some(&["yes", "no"]),
+                no_bin_for_setup,
+            ),
+            (&[OLD, SETUP], Some(&["yes"]), |pc| {
+                pc.on("recycle ", |pc| pc.press());
+            }),
+            (&[OLD], Some(&[]), |pc| pc.on("scan ", |pc| pc.press())),
+        ],
+    );
+}
+
+#[test]
+fn a_log_without_its_end_is_told_beside_the_results() {
+    let pc = Pc::new(downloads);
+    pc.log_broken.set(true);
+
+    let ran = delete(&pc, &[OLD, "--json"], Some(&["yes"]));
+
+    assert_eq!(ran.exit, 3);
+    assert_eq!(ran.json()["items"][0]["outcome"], "in_bin");
+    assert_eq!(ran.json()["stopped"], "last_not_logged");
+}
+
+#[test]
+fn an_item_right_in_the_root_is_scanned_with_the_whole_volume_also_without_its_index() {
+    let mut pc = Pc::new(|disk| disk.file(r"C:\big.iso", 5 << 20));
+    pc.elevated = true;
+    pc.no_index = true;
+
+    pc.no_bin.insert(r"C:\big.iso".to_owned(), NoBin::TooLarge);
+
+    let line = [r"C:\big.iso", "--permanently"];
+    let ran = delete(&pc, &line, Some(&["yes", "delete forever"]));
+
+    // Also when it is looked at again.
+    assert_eq!(ran.exit, 0, "{}", ran.out);
+    assert_eq!(pc.events("walk "), [r"C:\"; 2]);
+    assert_eq!(pc.events("scan "), [""; 0]);
+    let told = "The file index of the volume cannot be used (access denied): using the slower \
+                folder scan\n";
+    assert_eq!(ran.err.matches(told).count(), 2, "{}", ran.err);
+}
+
+#[test]
+fn two_names_never_look_the_same_in_a_list() {
+    let names = ["C:\\dl\\a\u{202a}.txt", "C:\\dl\\a\u{202b}.txt"];
+    let rows = names.map(|name| {
+        let pc = Pc::new(|disk| disk.file(name, 5));
+        delete(&pc, &[name], Some(&["no"])).out
+    });
+
+    assert!(rows[0].contains(r"C:\dl\a<U+202A>.txt"), "{}", rows[0]);
+    assert!(rows[1].contains(r"C:\dl\a<U+202B>.txt"), "{}", rows[1]);
 }
