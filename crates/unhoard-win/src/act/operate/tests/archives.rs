@@ -1,6 +1,7 @@
 //! The archive of a folder: made, refused, and what is left when it goes wrong.
 
 use super::*;
+use crate::act::{Step, at, forget};
 
 #[test]
 fn an_archive_with_no_room_is_not_started() {
@@ -395,6 +396,26 @@ fn an_archive_cannot_be_swapped_for_another_while_it_is_checked() {
     assert!(tried.load(Ordering::Relaxed));
     assert_eq!(in_bin(&outcome), 1, "{:?}", outcome.results);
     assert_eq!(disk.names("p"), ["dir.zip"]);
+}
+
+/// For a moment after it got its name it is not held.
+#[test]
+fn an_archive_swapped_for_another_right_after_it_got_its_name_is_not_taken() {
+    let disk = folder();
+    let (named, aside) = (disk.at("p/dir.zip"), disk.at("p/aside"));
+    at(Step::KindAsked, move || {
+        let metadata = fs::metadata(&named).unwrap();
+        fs::rename(&named, &aside).unwrap();
+        fs::write(&named, "z".repeat(metadata.len() as usize)).unwrap();
+        let other = OpenOptions::new().write(true).open(&named).unwrap();
+        other.set_modified(metadata.modified().unwrap()).unwrap();
+    });
+    let outcome = disk.zip_with("p/dir", &Archives::default(), &Progress::default());
+
+    assert!(!forget(Step::KindAsked));
+    let why = withheld(&outcome, 0).to_string();
+    assert!(why.contains("another file took its name"), "{why}");
+    assert!(disk.at("p/dir/a").exists(), "{why}");
 }
 
 #[test]
