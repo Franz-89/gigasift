@@ -137,7 +137,7 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 
 ## Fase 5: chiusura
 
-- [ ] **Passo 1:** README e aiuto: i comandi con un esempio ciascuno, cosa cambia senza amministratore, il formato JSON in `docs/json.md`.
+- [x] **Passo 1:** README e aiuto: i comandi con un esempio ciascuno, cosa cambia senza amministratore, il formato JSON in `docs/json.md`.
 - [ ] **Passo 2:** revisione finale su tutto il lavoro, correzioni, CI e tutti i dischi virtuali verdi.
 - [ ] **Passo 3:** prova con l'utente su cartelle create per la prova: `delete`, `zip`, `duplicates --delete`, `--permanently`.
 - [ ] **Passo 4:** decisioni prese durante i lavori in `docs/command-line-decisions.md`, piano spostato in `docs/plans/archivio/`.
