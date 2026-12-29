@@ -554,6 +554,26 @@ fn final_path(item: &File, form: u32) -> io::Result<String> {
     Ok(text(&buffer))
 }
 
+fn trace_told(when: &str, item: &Path) {
+    let grip = hold(item, FILE_READ_ATTRIBUTES, ALL).unwrap();
+    eprintln!("TRACE {when}: {:?}", real_place(&grip).map(drop));
+}
+
+/// Waits until Windows tells this very path for the item, and returns how many ms that took.
+fn until_told(item: &Path) -> u128 {
+    let grip = hold(item, FILE_READ_ATTRIBUTES, ALL).unwrap();
+    let start = Instant::now();
+    loop {
+        match real_place(&grip) {
+            Ok(told) if told == item => return start.elapsed().as_millis(),
+            Ok(told) => panic!("{told:?}"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "no path told");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The drive letter or folder where the volume of this place is mounted.
 fn root_of(place: &Path) -> PathBuf {
     let mut root = [0u16; 512];
@@ -2771,6 +2791,7 @@ fn the_place_is_asked_twice() {
     drop((grip, held));
     let again = Command::new("mountvol").args([mount, &volume]).status();
     assert!(again.unwrap().success());
+    trace_told("after mountvol", &item);
     // And with nobody writing, whoever only writes its attributes still leads it elsewhere.
     let held = hold(&mounted, FILE_LIST_DIRECTORY, FILE_SHARE_READ).unwrap();
     let writing = hold(&mounted, FILE_WRITE_ATTRIBUTES, ALL).unwrap();
@@ -2783,6 +2804,12 @@ fn the_place_is_asked_twice() {
     set_junction(&writing, Path::new(&back)).unwrap();
     assert!(is_mount(&mounted) && there(&item));
     drop((held, writing));
+    trace_told("after the junction", &item);
+    // Its mount point was rewritten by hand: for a moment Windows can tell no path behind it.
+    let took = until_told(&item);
+    disk.fact(format!(
+        "mount point rewritten: its path told after {took} ms"
+    ));
 
     // The volume gets its letter back, which is told before any folder: the second time it is
     // the place.
