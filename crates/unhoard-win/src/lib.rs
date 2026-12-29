@@ -3,7 +3,10 @@
 
 // A caller could make the actions see what is not on the disk.
 #[cfg(all(feature = "test-hooks", not(debug_assertions)))]
-compile_error!("the feature test-hooks is only for tests, which are built without --release");
+compile_error!(
+    "the feature test-hooks is only for tests, and no release has it: to run the tests optimized, \
+     set CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true"
+);
 
 pub mod act;
 #[cfg(test)]
