@@ -67,8 +67,10 @@ const MAX_THREADS: usize = 256;
 ///
 /// A file with several names has its size in the listing of each, but NTFS keeps up to date
 /// only the one it was written through. Where the names found disagree, the file itself is
-/// asked. A file with one name in the scanned folder is taken as listed, so its size can be
-/// old if it has other names outside: asking every file how many it has would cost an open each.
+/// asked. A file with one name in the scanned folder is taken as listed, so its size and date can
+/// be old if it has other names outside: asking every file how many it has would cost an open each.
+/// The search for duplicates leaves out such a file as changed, also after a new scan, until it is
+/// written to through the name in the folder.
 pub struct WalkScanner {
     pub root: PathBuf,
     pub threads: usize,

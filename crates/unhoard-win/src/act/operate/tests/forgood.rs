@@ -3,7 +3,6 @@
 use unhoard_actions::{Logged, Place, PlaceKind};
 use unhoard_core::change::{OwnedLink, OwnedRecord};
 
-use std::hash::RandomState;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -60,7 +59,7 @@ pub(super) fn review_of<'t>(
     chosen: &[usize],
 ) -> io::Result<Review<'t>> {
     let guard = Guard::new(&disk.tree, &[]).unwrap();
-    first.review_again(&guard, &disk.win, chosen)
+    first.review_again(&guard, &disk.win, chosen, &Progress::default())
 }
 
 /// The review of all that was set aside.
@@ -877,6 +876,14 @@ impl Source for Untold<'_> {
         self.0.stamp(file)
     }
 
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.0.modified(stamp)
+    }
+
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.0.lasting_id(file_id)
+    }
+
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
         self.0.list(node)
     }
@@ -991,7 +998,7 @@ fn a_platform_of_another_folder_or_scan_is_refused() {
 
     // Of another folder, and of another scan than the tree's.
     for platform in [&other.win, &disk.scanned_again().1] {
-        let Err(error) = first.review_again(&guard, platform, &[0]) else {
+        let Err(error) = first.review_again(&guard, platform, &[0], &Progress::default()) else {
             panic!("reviewed");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
@@ -1075,6 +1082,7 @@ fn only_the_groups_that_are_touched_are_noted_and_each_folder_is_asked_for_once(
         })
         .collect();
     groups[0].members.push(orphan);
+    disk.as_found(&mut groups);
     let plan = disk.plan(&[paths[0].as_str()], &[]);
     let asked = Cell::new(0);
     WAYS_UP.set(0);
@@ -1083,8 +1091,7 @@ fn only_the_groups_that_are_touched_are_noted_and_each_folder_is_asked_for_once(
         asked.set(asked.get() + 1);
         disk.tree.parent(node)
     };
-    let hasher = RandomState::new();
-    let mut entries = Entries::new(&disk.tree, |_| true, &hasher);
+    let mut entries = Entries::new(&disk.tree, |_| true);
     let noted = Noted::of(plan.items(), &groups, parent_of, &mut entries);
 
     assert_eq!(noted.len(), (1, 2));
@@ -1212,6 +1219,14 @@ impl Source for Swapped<'_> {
 
     fn stamp(&self, file: &DupeFile) -> io::Result<Stamp> {
         self.inner.stamp(file)
+    }
+
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.inner.modified(stamp)
+    }
+
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.inner.lasting_id(file_id)
     }
 
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {

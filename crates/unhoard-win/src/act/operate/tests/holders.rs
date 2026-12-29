@@ -11,7 +11,7 @@ use super::*;
 
 /// Folders, none of them a duplicate, that hold a copy of one file each. The last copy is the
 /// suggested one.
-fn holders(folders: &[&str]) -> (Disk, Vec<Group>) {
+pub(super) fn holders(folders: &[&str]) -> (Disk, Vec<Group>) {
     let mut files = Vec::new();
     for folder in folders {
         files.push((format!("{folder}/dir/x"), TEXT.to_owned()));
@@ -30,12 +30,12 @@ fn holders(folders: &[&str]) -> (Disk, Vec<Group>) {
 
 /// That the item was left because no copy of what it takes was found.
 #[track_caller]
-fn no_copy_found<R>(outcome: &Outcome<R>, index: usize) {
+pub(super) fn no_copy_found<R>(outcome: &Outcome<R>, index: usize) {
     let why = withheld(outcome, index).to_string();
     assert!(why.contains("no longer there"), "{why}");
 }
 
-fn rescanned(rescan: &[Vec<Vec<u8>>]) -> Vec<String> {
+pub(super) fn rescanned(rescan: &[Vec<Vec<u8>>]) -> Vec<String> {
     let mut paths: Vec<String> = rescan.iter().map(|path| names_of(path)).collect();
     paths.sort();
     paths
@@ -189,7 +189,7 @@ fn an_item_stays_once_the_copy_that_was_to_stay_is_not_as_reviewed() {
 }
 
 /// `p` holds a folder that is `q/two` once more, and something of its own.
-fn holder_of_a_folder() -> (Disk, Vec<Group>) {
+pub(super) fn holder_of_a_folder() -> (Disk, Vec<Group>) {
     let mut disk = Disk::new(&[("p/own", "own"), ("p/one/data", TEXT), ("q/two/data", TEXT)]);
     for folder in ["p/one/empty", "q/two/empty"] {
         fs::create_dir(disk.at(folder)).unwrap();
@@ -333,7 +333,7 @@ fn an_item_inside_a_duplicate_folder_needs_its_like_in_the_other() {
 }
 
 /// How often each path is opened while `chosen` go to the Bin.
-fn opened(disk: &Disk, groups: &[Group], chosen: &[&str]) -> BTreeMap<String, usize> {
+pub(super) fn opened(disk: &Disk, groups: &[Group], chosen: &[&str]) -> BTreeMap<String, usize> {
     let opened = RefCell::new(BTreeMap::new());
     let root = disk.temp.path().join("scan");
     let stand = disk.stand(&[], &[]);
@@ -558,6 +558,7 @@ fn an_archive_stands_for_a_copy_of_any_date() {
         file.unwrap().set_modified(date).unwrap();
         (disk.tree, disk.win) = disk.scanned_again();
         groups[0].members = vec![disk.node("p/dir/x"), disk.node("q/dir/x")];
+        disk.as_found(&mut groups);
         groups[0].keep = groups[0].members[1];
         let plan = disk.plan(&["p/dir"], &["q/dir"]);
         let done = disk.operated(&plan, &groups);
@@ -631,7 +632,7 @@ fn what_was_away_while_its_folder_was_archived_is_only_in_the_bin() {
 }
 
 /// Changes what the tree says of the file at `path`, and nothing on the disk.
-fn retold(disk: &mut Disk, path: &str, change: impl FnOnce(&mut OwnedRecord)) {
+pub(super) fn retold(disk: &mut Disk, path: &str, change: impl FnOnce(&mut OwnedRecord)) {
     let node = disk.node(path);
     let (own, tree) = (disk.tree.own(node), &disk.tree);
     let mut record = OwnedRecord {
@@ -652,7 +653,7 @@ fn retold(disk: &mut Disk, path: &str, change: impl FnOnce(&mut OwnedRecord)) {
 type Retold = (&'static str, fn(&mut Disk, &str));
 
 /// Why the look before an item goes can never find a copy, whatever is on the disk.
-const NEVER_FOUND: [Retold; 3] = [
+const NEVER_FOUND: [Retold; 4] = [
     ("only in the cloud", |disk, path| {
         retold(disk, path, |record| {
             record.flags = record.flags | Flags::CLOUD
@@ -667,6 +668,15 @@ const NEVER_FOUND: [Retold; 3] = [
         (disk.tree, disk.win) = disk.scanned_again();
         disk.win.forget_lasting();
     }),
+    (
+        "with several names, the others without its size",
+        |disk, path| {
+            fs::hard_link(disk.at(path), disk.at(&format!("{path}-too"))).unwrap();
+            (disk.tree, disk.win) = disk.scanned_again();
+            disk.win.forget_lasting();
+            assert_ne!(disk.tree.totals(disk.node(path)).logical, 0);
+        },
+    ),
 ];
 
 /// There is no way to have such a copy found, so the user is told, and decides.
@@ -676,14 +686,16 @@ fn a_copy_that_can_never_be_found_is_told_as_lost_and_the_item_goes() {
         let (mut disk, mut groups) = holders(&["p", "q"]);
         change(&mut disk, "q/dir/x");
         groups[0].members = vec![disk.node("p/dir/x"), disk.node("q/dir/x")];
+        disk.as_found(&mut groups);
         groups[0].keep = groups[0].members[1];
         let plan = disk.plan(&["p/dir"], &[]);
         assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0], "{name}");
         let done = disk.operate(&plan, &groups);
         assert_eq!(in_bin(&done), 1, "{name}: {:?}", done.results);
 
-        let (mut disk, groups) = holders(&["p", "q"]);
+        let (mut disk, mut groups) = holders(&["p", "q"]);
         disk.win.forget_lasting();
+        disk.as_found(&mut groups);
         let first = set_aside(&mut disk, &groups, &["p/dir"], &["dir"]);
         change(&mut disk, "q/dir/x");
         let plan = review(&disk, &first);
@@ -716,6 +728,7 @@ fn a_copy_of_no_known_date_still_stands_for_a_duplicate_that_is_read() {
     groups[0].keep = disk.node("a/one");
     disk.win.forget_lasting();
     retold(&mut disk, "a/one", |record| record.modified = i64::MIN);
+    disk.as_found(&mut groups);
 
     let plan = disk.plan(&["b/two"], &[]);
 
@@ -840,19 +853,4 @@ fn after_two_operations_only_one_of_the_two_copies_is_freed() {
             assert!(bins[1].join("0/x").exists());
         }
     }
-}
-
-/// What the document of `operate` asks for: groups of a search made after the last time that
-/// something was read again into the tree.
-#[test]
-#[ignore = "a group does not say what the search saw of its members, so this goes unnoticed"]
-fn a_member_read_again_into_the_tree_since_the_search_is_no_copy() {
-    let (mut disk, groups) = holders(&["p", "q"]);
-    fs::write(disk.at("q/dir/x"), "something else by now").unwrap();
-    super::forgood::found(&mut disk, &["q/dir/x"]);
-    let plan = disk.plan(&["p/dir"], &[]);
-
-    let outcome = disk.operate(&plan, &groups);
-
-    assert_eq!(in_bin(&outcome), 0, "{:?}", outcome.results);
 }

@@ -230,6 +230,14 @@ impl Source for Cancelling<'_> {
         self.0.stamp(file)
     }
 
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.0.modified(stamp)
+    }
+
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.0.lasting_id(file_id)
+    }
+
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
         self.0.list(node)
     }
@@ -275,11 +283,12 @@ fn a_duplicate_in_two_groups_needs_the_copy_of_each() {
         ]);
         let found = disk.groups().remove(0);
         let [one, two, three] = ["a/one", "b/two", "c/three"].map(|path| disk.node(path));
-        let groups = [(one, two), (three, two)].map(|(keep, chosen)| Group {
+        let mut groups = [(one, two), (three, two)].map(|(keep, chosen)| Group {
             members: vec![keep, chosen],
             keep,
             ..found.clone()
         });
+        disk.as_found(&mut groups);
         let plan = disk.plan(&["b/two"], &[]);
         rewrite(&disk.at(spoiled));
 

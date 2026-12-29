@@ -1,6 +1,8 @@
+use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 
 use super::*;
@@ -238,12 +240,54 @@ fn a_changed_stamp_ignores_and_replaces_the_known_fingerprint() {
     let old = run(&tree, &disk, &[]).fingerprints;
     disk.put(n[0], content(SMALL, 5, 255));
     disk.touch(n[0]);
+    let tree = later(tree, n[0]);
     let report = run(&tree, &disk, &old);
     assert!(report.groups.is_empty());
     assert_eq!(disk.served(n[0]), 2 * SMALL as u64);
     assert_eq!(disk.served(n[1]), SMALL as u64);
     assert_eq!(report.fingerprints.len(), 2);
     assert!(!report.fingerprints.contains(&old[0]));
+}
+
+/// The tree, once it was told of a file that was written to a second later.
+fn later(mut tree: Tree, node: NodeId) -> Tree {
+    let own = tree.own(node);
+    let record = OwnedRecord {
+        file_id: tree.file_id(node),
+        links: vec![OwnedLink {
+            parent_id: tree.file_id(TOP),
+            name: tree.name(node).to_vec(),
+        }],
+        logical: own.logical,
+        allocated: own.allocated,
+        modified: own.modified + 1,
+        flags: tree.flags(node),
+    };
+    tree.apply(&[Change::Set(record)]);
+    tree
+}
+
+/// Else a group could have a member whose content is not that of the date in the tree.
+#[test]
+fn a_file_with_another_date_than_in_the_tree_is_left_out_unread() {
+    let (tree, disk, n) = world(&[plain(LARGE), plain(LARGE), plain(LARGE)]);
+    disk.touch(n[0]);
+    let report = run(&tree, &disk, &[]);
+    assert_eq!(members(&report), [[n[1], n[2]]]);
+    assert_eq!(unread(&report), [(n[0], true)]);
+    assert_eq!(disk.served(n[0]), 0);
+    assert_eq!(run(&later(tree, n[0]), &disk, &[]).groups[0].members, n);
+}
+
+/// The last thing a search does is to note what it saw, which can take long too.
+#[test]
+fn cancel_is_answered_while_the_members_are_noted() {
+    let (tree, disk, _) = world(&vec![plain(SMALL); 100]);
+    let progress = Arc::new(Progress::default());
+    disk.cancel_at_id(&progress);
+    let cancelled = find(&tree, &disk, &options(1), &[], &progress).expect_err("cancelled");
+    assert_eq!(cancelled.fingerprints.len(), 100);
+    assert_eq!(disk.ids_asked(), 1);
 }
 
 #[test]
@@ -419,4 +463,106 @@ fn progress_counts_each_file_once_and_stays_within_the_total() {
     assert_eq!(progress.items(), 4);
     assert_eq!(progress.bytes_done(), disk.served_in_all());
     assert_eq!(progress.bytes_done(), progress.bytes_total());
+}
+
+#[test]
+fn a_member_taken_out_goes_with_what_was_seen_of_it() {
+    let (tree, disk, n) = world(&vec![plain(SMALL); 4]);
+    let group = run(&tree, &disk, &[]).groups.remove(0);
+    let size = |node| tree.totals(node).allocated;
+    for gone in [n[1], group.keep] {
+        let mut left = group.clone();
+        left.remove(&tree, &[], |member| member == gone);
+        let mut sums = Sums::new(&tree, |_| true);
+        assert_eq!(left.members.len(), 3);
+        assert!(!left.members.contains(&gone));
+        assert!((0..3).all(|place| left.is_as_seen(place, &mut sums)));
+        assert!(left.members.contains(&left.keep));
+        assert_eq!(left.keep == group.keep, gone != group.keep);
+        assert_eq!(left.recoverable, 2 * size(n[0]));
+    }
+
+    let mut last = group.clone();
+    last.remove(&tree, &[], |member| member != n[2]);
+    assert_eq!((last.members, last.seen.len()), (vec![n[2]], 1));
+    assert_eq!((last.keep, last.recoverable), (n[2], 0));
+
+    let mut none = group.clone();
+    none.remove(&tree, &[], |_| true);
+    assert!(none.members.is_empty() && none.seen.is_empty());
+    assert_eq!(none.recoverable, 0);
+
+    let mut same = group.clone();
+    same.remove(&tree, &[], |_| false);
+    assert_eq!(same, group);
+}
+
+/// The copy in the downloads is worse than any other also when the one to keep went.
+#[test]
+fn the_next_one_to_keep_is_chosen_as_the_first_was() {
+    let mut fixture = Fixture::new();
+    let disk = Disk::default();
+    let folders = [0; 3].map(|_| fixture.dir(TOP, Flags::default()));
+    let nodes = folders.map(|folder| {
+        let node = fixture.file(folder, SMALL as u64, Flags::default());
+        disk.put(node, plain(SMALL));
+        // So that the folders themselves are no duplicates.
+        fixture.file(folder, 1 + folder.0 as u64, Flags::default());
+        node
+    });
+    let tree = fixture.finish();
+    let transient = [folders[1]];
+    let options = Options {
+        transient: &transient,
+        ..options(1)
+    };
+    let report = find(&tree, &disk, &options, &[], &Progress::default()).unwrap();
+    let mut group = report.groups[0].clone();
+    assert_eq!(group.keep, nodes[0]);
+    group.remove(&tree, &transient, |member| member == nodes[0]);
+    assert_eq!(group.keep, nodes[2]);
+    assert_eq!(group.reason, KeepReason::OutsideTransient);
+}
+
+/// Whoever calls decides what the predicate says, and how often it says the same.
+#[test]
+fn a_member_and_its_sum_go_together_whatever_the_predicate_says_next() {
+    let (tree, disk, n) = world(&vec![plain(SMALL); 3]);
+    let group = run(&tree, &disk, &[]).groups.remove(0);
+    for (first, left) in [(true, vec![n[0], n[2]]), (false, n.clone())] {
+        let mut group = group.clone();
+        let asked = Cell::new(0);
+        group.remove(&tree, &[], |member| {
+            if member != n[1] {
+                return false;
+            }
+            asked.set(asked.get() + 1);
+            (asked.get() == 1) == first
+        });
+        assert_eq!(asked.get(), 1);
+        assert_eq!(group.members, left);
+        assert_eq!(group.seen.len(), left.len());
+        let mut sums = Sums::new(&tree, |_| true);
+        assert!((0..left.len()).all(|place| group.is_as_seen(place, &mut sums)));
+    }
+}
+
+/// Somebody else deleted it, which the tree knows and the one who calls does not say.
+#[test]
+fn a_keeper_that_the_tree_no_longer_has_does_not_stay_the_one_to_keep() {
+    let (mut tree, disk, n) = world(&vec![plain(SMALL); 4]);
+    let group = run(&tree, &disk, &[]).groups.remove(0);
+    let size = tree.totals(n[0]).allocated;
+    let others: Vec<NodeId> = n.into_iter().filter(|&node| node != group.keep).collect();
+    let file_id = tree.file_id(group.keep);
+    tree.apply(&[Change::Remove { file_id }]);
+
+    let mut two = group.clone();
+    two.remove(&tree, &[], |member| member == others[0]);
+    assert!(others[1..].contains(&two.keep));
+    assert_eq!(two.recoverable, size);
+
+    let mut one = group.clone();
+    one.remove(&tree, &[], |member| others[..2].contains(&member));
+    assert_eq!((one.keep, one.recoverable), (others[2], 0));
 }

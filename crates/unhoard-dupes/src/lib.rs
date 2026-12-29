@@ -35,6 +35,7 @@ mod keep;
 mod options;
 mod parallel;
 mod read;
+mod seen;
 mod select;
 mod source;
 #[cfg(test)]
@@ -45,5 +46,6 @@ pub use find::{Cancelled, Group, Kind, Report, find};
 pub use fingerprint::{Fingerprint, Unread, UnreadCause};
 pub use keep::KeepReason;
 pub use options::Options;
+pub use seen::Sums;
 pub use source::{Source, Stamp};
 pub use verify::{Checked, Mismatch, VerifyError, verify};

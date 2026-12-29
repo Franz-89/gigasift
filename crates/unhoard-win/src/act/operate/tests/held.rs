@@ -1,6 +1,9 @@
 //! What stands for an original while it is moved.
 
+use std::rc::Rc;
+
 use super::*;
+use crate::act::hooks::forget;
 use crate::act::item::Same;
 use crate::act::{Step, at, forget_ids};
 use crate::junction::turn_into_junction;
@@ -124,7 +127,7 @@ fn kept_by_two(disk: &Disk, item: &str, keepers: [&str; 2]) {
         .iter()
         .find(|group| group.members.contains(&disk.node(item)))
         .unwrap();
-    let groups: Vec<Group> = keepers
+    let mut groups: Vec<Group> = keepers
         .iter()
         .map(|keeper| Group {
             members: vec![disk.node(keeper), disk.node(item)],
@@ -132,6 +135,7 @@ fn kept_by_two(disk: &Disk, item: &str, keepers: [&str; 2]) {
             ..of_item.clone()
         })
         .collect();
+    disk.as_found(&mut groups);
     let plan = disk.plan(&[item], &[]);
     let done = disk.operated(&plan, &groups);
     drop(plan);
@@ -205,4 +209,54 @@ fn what_is_held_is_asked_what_it_is_once_more() {
     let held = kept::grip(&asking, false, true);
 
     assert!(matches!(held, Err(Altered::Changed)), "{held:?}");
+}
+
+/// A copy can hold very many entries, and each is opened.
+#[test]
+fn cancel_is_answered_while_a_copy_is_held() {
+    const FILES: usize = 10;
+    let files: Vec<(String, String)> = (0..FILES)
+        .flat_map(|number| {
+            ["a", "b"].map(|folder| (format!("{folder}/{number}"), number.to_string()))
+        })
+        .collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (&**p, &**c)).collect();
+    let cancel_at_the_third = || {
+        let progress = Rc::new(Progress::default());
+        let cancel = Rc::clone(&progress);
+        at(Step::KindAsked, || ());
+        at(Step::KindAsked, || ());
+        at(Step::KindAsked, move || cancel.cancel());
+        at(Step::KindAsked, || ());
+        progress
+    };
+    let disk = Disk::new(&files);
+    let groups = disk.groups();
+    assert_eq!(groups.len(), 1);
+    let stays = groups[0].keep == disk.node("a");
+    let chosen = if stays { "b" } else { "a" };
+    let plan = disk.plan(&[chosen], &[]);
+    let stand = disk.stand(&[], &[]);
+
+    let progress = cancel_at_the_third();
+    let outcome = disk.operate_on(&plan, &stand, &Archives::default(), &groups, &progress);
+
+    assert!(forget(Step::KindAsked));
+    let status = &outcome.results[0].status;
+    let cancelled = matches!(status, Status::Skipped(Skip::Cancelled));
+    assert!(cancelled, "{status:?}");
+    assert!(disk.at(chosen).exists());
+
+    let done = disk.operated(&plan, &groups);
+    assert_eq!(in_bin(done.outcome()), 1, "{:?}", done.outcome().results);
+    let progress = cancel_at_the_third();
+    let consent = Irrevocable::confirmed_by_user();
+    let freed = free_with(done, consent, &stand, Ok(disk.data()), &progress);
+
+    assert!(forget(Step::KindAsked));
+    let status = &freed.results[0].status;
+    let cancelled = matches!(status, Status::Skipped(Skip::Cancelled));
+    assert!(cancelled, "{status:?}");
+    // It is still in the Bin.
+    assert_eq!(deleted(&disk.free(freed.left)), 1);
 }

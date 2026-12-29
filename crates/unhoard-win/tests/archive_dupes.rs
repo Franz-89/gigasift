@@ -23,7 +23,9 @@ use unhoard_archive::{
 };
 use unhoard_core::scan::{Progress, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::{Kind, Mismatch, Options, Report, Source, Stamp, VerifyError, find, verify};
+use unhoard_dupes::{
+    Kind, Mismatch, Options, Report, Source, Stamp, UnreadCause, VerifyError, find, verify,
+};
 use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, list_as};
 use unhoard_win::volume::volume_of;
 use unhoard_win::walk::WalkScanner;
@@ -357,6 +359,32 @@ fn copies_are_found_and_checked_again() {
     assert!(matches!(outcome, Err(Mismatch::ExtraData)), "{outcome:?}");
 }
 
+/// Whatever date the scan found, also one before 1970, is that of the file until it is written to.
+#[test]
+fn a_file_with_another_date_than_the_scan_found_is_no_copy() {
+    let (temp, first, second) = two_copies();
+    let date = |path: &Path, date: SystemTime| {
+        let file = OpenOptions::new().write(true).open(temp.path().join(path));
+        file.unwrap().set_modified(date).unwrap();
+    };
+    let old = SystemTime::UNIX_EPOCH - Duration::from_millis(1_000_000_500);
+    date(&second, old);
+    let scanned = Scanned::new(temp.path());
+    let report = scanned.find();
+    assert_eq!((report.groups.len(), report.unread.len()), (1, 0));
+
+    date(&second, old - Duration::from_secs(1));
+    let report = scanned.find();
+    assert!(report.groups.is_empty(), "{:?}", report.groups);
+    let [unread] = &report.unread[..] else {
+        panic!("{:?}", report.unread);
+    };
+    assert_eq!(unread.node, scanned.node(&second));
+    assert!(matches!(unread.cause, UnreadCause::Changed));
+    assert_eq!(Scanned::new(temp.path()).find().groups.len(), 1);
+    assert!(temp.path().join(first).exists());
+}
+
 #[test]
 fn a_replaced_file_is_not_the_one_that_was_scanned() {
     let (temp, first, _) = two_copies();
@@ -598,6 +626,14 @@ impl<'a> Source for TaggedOnceOpen<'a> {
 
     fn stamp(&self, file: &Self::File) -> io::Result<Stamp> {
         self.inner.stamp(file)
+    }
+
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.inner.modified(stamp)
+    }
+
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.inner.lasting_id(file_id)
     }
 
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {

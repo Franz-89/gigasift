@@ -23,7 +23,7 @@ use unhoard_core::change::Change;
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Scanner;
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::{Mismatch, Options, Stamp, find};
+use unhoard_dupes::{Mismatch, Options, Stamp, Sums, find};
 
 use super::*;
 use crate::act::{ArchivePlatform, DupeFile, DupeSource, Held, WinPlatform};
@@ -38,6 +38,7 @@ mod guards;
 mod held;
 mod holders;
 mod journal;
+mod older;
 mod rescan;
 
 /// The disk as Windows has it, with a folder of the test in place of the Bin.
@@ -55,16 +56,22 @@ struct Stand<'a> {
     /// Done once, right before the next move and the next deletion.
     moving: Hook<'a>,
     deleting: Hook<'a>,
+    /// Done once, when the Bin is asked whether it takes something.
+    accepting: Hook<'a>,
     /// Done once, when something is opened for the second time.
     reopening: Hook<'a>,
     opened: Cell<u32>,
     /// Told of each path that is opened, before it is.
     opening: RefCell<Option<Told<'a>>>,
+    /// Told of each entry that is listed, before it is.
+    listing: RefCell<Option<Listing<'a>>>,
     /// What opening the paths that end so fails with.
     closed: Option<(&'a str, Failure)>,
 }
 
 type Told<'a> = Box<dyn FnMut(&Path) + 'a>;
+
+type Listing<'a> = Box<dyn FnMut() + 'a>;
 
 type Hook<'a> = RefCell<Option<Box<dyn FnOnce() + 'a>>>;
 
@@ -150,10 +157,16 @@ impl Platform for Stand<'_> {
         held: &StandHeld,
         visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
     ) -> Result<(), Failure> {
-        self.of(held).contents(&held.held, visit)
+        self.of(held).contents(&held.held, &mut |entry| {
+            if let Some(told) = self.listing.borrow_mut().as_mut() {
+                told();
+            }
+            visit(entry)
+        })
     }
 
     fn bin_accepts(&self, held: &StandHeld, _: &Size) -> Result<(), NoBin> {
+        run_once(&self.accepting);
         match held.named(self.refused) {
             true => Err(NoBin::TooLarge),
             false => Ok(()),
@@ -260,6 +273,14 @@ impl Source for Panicking<'_> {
         self.0.stamp(file)
     }
 
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        self.0.modified(stamp)
+    }
+
+    fn lasting_id(&self, file_id: u64) -> bool {
+        self.0.lasting_id(file_id)
+    }
+
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
         self.0.list(node)
     }
@@ -357,6 +378,15 @@ impl Disk {
             .groups
     }
 
+    /// The groups, put together or changed by hand, as a search of the tree of now has them.
+    fn as_found(&self, groups: &mut [Group]) {
+        let mut sums = Sums::new(&self.tree, |id| self.win.lasting_id(id));
+        for group in groups {
+            let seen = group.members.iter().map(|&member| sums.of(member).unwrap());
+            group.seen = seen.collect();
+        }
+    }
+
     fn stand<'a>(&'a self, refused: &'a [&'a str], failing: &'a [&'a str]) -> Stand<'a> {
         Stand {
             win: &self.win,
@@ -368,9 +398,11 @@ impl Disk {
             then: RefCell::new(None),
             moving: RefCell::new(None),
             deleting: RefCell::new(None),
+            accepting: RefCell::new(None),
             reopening: RefCell::new(None),
             opened: Cell::new(0),
             opening: RefCell::new(None),
+            listing: RefCell::new(None),
             closed: None,
         }
     }

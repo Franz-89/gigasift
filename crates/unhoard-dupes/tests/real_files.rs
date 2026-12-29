@@ -47,6 +47,15 @@ impl Source for Folder {
         })
     }
 
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        stamp.modified.div_euclid(1_000_000_000)
+    }
+
+    /// The ids are numbers of this walk.
+    fn lasting_id(&self, _: u64) -> bool {
+        false
+    }
+
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
         fs::read_dir(self.path(node)?)?
             .map(|entry| Ok(entry?.file_name().into_encoded_bytes()))

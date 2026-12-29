@@ -8,7 +8,7 @@ use crate::groups::{Alike, arrange, shared_runs};
 use crate::keep::KeepReason;
 use crate::read::{Reader, Stopped};
 use crate::select::Selection;
-use crate::{Fingerprint, Options, Source, Unread};
+use crate::{Fingerprint, Options, Source, Sums, Unread};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -20,8 +20,11 @@ pub enum Kind {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Group {
     pub kind: Kind,
-    /// In node order.
+    /// In node order. What an operation moved is to be taken out, with [`Group::remove`].
     pub members: Vec<NodeId>,
+    /// What the search saw of each member, in the same order, as [`Sums`] tells it.
+    /// [`Group::is_as_seen`] compares it with a tree.
+    pub seen: Vec<u64>,
     /// The member best left alone.
     pub keep: NodeId,
     pub reason: KeepReason,
@@ -69,7 +72,10 @@ pub fn find<S: Source>(
         Err(Stopped)
     } else {
         let selection = Selection::new(tree, options);
-        compare(tree, &selection, &mut reader, options)
+        compare(tree, &selection, &mut reader, options).and_then(|mut groups| {
+            note_seen(tree, source, &mut groups, progress)?;
+            Ok(groups)
+        })
     };
     let (fingerprints, unread) = reader.finish();
     match groups {
@@ -94,6 +100,23 @@ fn compare<S: Source>(
     let folders = alike_folders(tree, selection, reader, options.min_size)?;
     let files = alike_files(reader, selection.same_size())?;
     Ok(arrange(tree, options.transient, folders, files))
+}
+
+/// Notes what the tree tells of each member, now that their contents are known to be equal.
+fn note_seen<S: Source>(
+    tree: &Tree,
+    source: &S,
+    groups: &mut [Group],
+    progress: &Progress,
+) -> Result<(), Stopped> {
+    let mut sums = Sums::new(tree, |file_id| source.lasting_id(file_id));
+    sums.stop_with(Some(progress));
+    for group in groups {
+        // The tree has all members.
+        let seen = group.members.iter().map(|&member| sums.of(member));
+        group.seen = seen.collect::<Option<_>>().ok_or(Stopped)?;
+    }
+    Ok(())
 }
 
 /// Nodes with the value they are compared by.

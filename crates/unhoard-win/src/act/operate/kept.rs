@@ -11,6 +11,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use unhoard_actions::{
     Action, Ending, Failure, Freeing, InBin, Intent, Irrevocable, Journal, Ledger, Outcome,
@@ -307,7 +308,7 @@ pub(super) struct Kept {
     pub(super) items: HashMap<Vec<Vec<u8>>, Standing>,
     /// The copies that were found, right before each item went, of what it takes from groups that
     /// it is no member of itself. By the names of the item too.
-    pub(super) looked: HashMap<Vec<Vec<u8>>, Vec<Looked>>,
+    pub(super) looked: HashMap<Vec<Vec<u8>>, Vec<Arc<Looked>>>,
     /// Of the sums in `looked`.
     pub(super) hasher: RandomState,
 }
@@ -333,10 +334,10 @@ impl Kept {
             Some(Standing::Archive {
                 file,
                 holds: Some(_),
-            }) if zip => holding.push(held_archive(platform, file)?),
+            }) if zip => holding.push(held_archive(platform, file, progress)?),
             Some(Standing::Copy(stood)) if !zip => {
                 let copy = |path, why| Unkept::Copy { path, why };
-                holding.push(held_as_it_was(platform, stood, copy)?);
+                holding.push(held_as_it_was(platform, stood, copy, progress)?);
             }
             _ => return Err((Unkept::Unknown, None)),
         }
@@ -346,7 +347,7 @@ impl Kept {
                 let Some(Standing::Archive { file, .. }) = self.items.get(&**folder) else {
                     return Err((Unkept::Unknown, None));
                 };
-                holding.push(held_archive(platform, file)?);
+                holding.push(held_archive(platform, file, progress)?);
                 continue;
             }
             let now = look(platform, &then.names, &self.hasher, progress, |_, _| true);
@@ -373,30 +374,37 @@ impl Kept {
     }
 }
 
-fn held_archive<P: Platform>(platform: &P, stood: &Stood) -> Result<Hold<P::Held>, Refusal>
+fn held_archive<P: Platform>(
+    platform: &P,
+    stood: &Stood,
+    progress: &Progress,
+) -> Result<Hold<P::Held>, Refusal>
 where
     P::Held: AsRef<Held>,
 {
     let archive = |path, why| Unkept::Archive { path, why };
-    held_as_it_was(platform, std::slice::from_ref(stood), archive)
+    held_as_it_was(platform, std::slice::from_ref(stood), archive, progress)
 }
 
-/// Holds the entries, if they are as they were noted.
+/// Holds the entries, if they are as they were noted. Once cancelled it goes no further, and what
+/// asked for this then tells it as cancelled.
 fn held_as_it_was<P: Platform>(
     platform: &P,
     stood: &[Stood],
     unkept: fn(PathBuf, Altered) -> Unkept,
+    progress: &Progress,
 ) -> Result<Hold<P::Held>, Refusal>
 where
     P::Held: AsRef<Held>,
 {
     let refusal = |names: &[Vec<u8>], why| (unkept(shown(names), why), Some(names.to_vec()));
-    let entries = stood.iter().map(|stood| {
+    let go_on = |_: &_| !progress.is_cancelled();
+    let entries = stood.iter().take_while(go_on).map(|stood| {
         let folder = matches!(stood.seen, Seen::Folder { .. });
         (stood.names.as_slice(), folder)
     });
     let hold = Hold::of(platform, entries).map_err(|(names, why)| refusal(names, why))?;
-    for (stood, held) in stood.iter().zip(&hold.open) {
+    for (stood, held) in stood.iter().take_while(go_on).zip(&hold.open) {
         unchanged(&stood.seen, held).map_err(|why| refusal(&stood.names, why))?;
     }
     Ok(hold)

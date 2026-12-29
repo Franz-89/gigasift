@@ -3,15 +3,18 @@
 //! in it: a member is told by its path, and by what was there.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
+use std::iter;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use unhoard_actions::{Action, Item, Kind, State};
 use unhoard_core::record::Flags;
+use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::Group;
+use unhoard_dupes::{Group, Sums};
 
-use super::{Names, Over, owned, still_there};
+use super::{Names, Over, owned};
+use crate::act::hooks::{Step as Reached, reached};
 
 /// A tree that is asked for the way up from a node here alone, so that the tests can count it.
 #[derive(Clone, Copy)]
@@ -43,8 +46,6 @@ impl Deref for Counted<'_> {
 #[derive(Debug)]
 pub(super) struct Noted {
     groups: Vec<NotedGroup>,
-    /// Of what folders hold, the same when noting and when finding.
-    hasher: RandomState,
 }
 
 #[derive(Debug)]
@@ -59,12 +60,15 @@ struct NotedGroup {
 #[derive(Debug)]
 struct Member {
     path: Names,
-    /// `None` if the tree does not tell enough to know it again.
-    seen: Option<Entry>,
+    /// What it was when noted, as [`Sums`] tells it. `None` if the tree does not tell enough to
+    /// know it again.
+    seen: Option<u64>,
+    /// Whether it was then still what the search saw, and so a copy.
+    copy: bool,
 }
 
 /// What an entry is, as far as the tree tells.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Entry {
     kind: Kind,
     /// The size of a file, also where the tree gives it to another of its names.
@@ -73,8 +77,6 @@ pub(super) struct Entry {
     modified: i64,
     /// The id of its file, where that stays with it.
     id: Option<u64>,
-    /// How many entries a folder holds, and one sum over all of them.
-    pub(super) holds: (u64, u64),
 }
 
 impl Entry {
@@ -87,36 +89,62 @@ impl Entry {
     }
 }
 
-/// Tells entries of a tree, each folder and the names of each file gone through once.
+/// Tells entries of a tree, each folder gone through once.
 pub(super) struct Entries<'a, L> {
     tree: Counted<'a>,
     lasting: L,
-    pub(super) hasher: &'a RandomState,
-    /// `None` for a folder that holds an entry that cannot be known again.
-    folders: HashMap<NodeId, Option<(u64, u64)>>,
+    until: Option<&'a Progress>,
+    sums: Sums<'a, L>,
+    /// How many entries each holds, `None` if one of them cannot be known again.
+    folders: HashMap<NodeId, Option<u64>>,
     /// Of those, the ones that hold something only in the cloud.
     away: HashSet<NodeId>,
-    /// The sizes of the files with several names, by their ids.
-    linked: HashMap<u64, u64>,
 }
 
-impl<'a, L: Fn(u64) -> bool> Entries<'a, L> {
-    pub(super) fn new(tree: &'a Tree, lasting: L, hasher: &'a RandomState) -> Self {
+impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
+    pub(super) fn new(tree: &'a Tree, lasting: L) -> Self {
         Self {
             tree: Counted(tree),
             lasting,
-            hasher,
+            until: None,
+            sums: Sums::new(tree, lasting),
             folders: HashMap::new(),
             away: HashSet::new(),
-            linked: HashMap::new(),
         }
+    }
+
+    /// From now on, whoever goes through these entries stops where it is once `progress` is
+    /// cancelled, and an entry not told by then is one that nobody knows. With `None` here all goes
+    /// to the end again.
+    pub(super) fn stop_with(&mut self, progress: Option<&'a Progress>) {
+        self.until = progress;
+        self.sums.stop_with(progress);
+    }
+
+    /// Whether to go on, as it is each time this is asked.
+    pub(super) fn go_on(&self) -> impl Fn() -> bool + Copy + use<'a, L> {
+        let until = self.until;
+        move || !until.is_some_and(Progress::is_cancelled)
+    }
+
+    /// Whether the tree still has the member at `place` as the search saw it. This alone says so,
+    /// for all who ask which copies stay.
+    pub(super) fn is_as_seen(&mut self, group: &Group, place: usize) -> bool {
+        group.is_as_seen(place, &mut self.sums)
+    }
+
+    /// What says whether another tree has the same at the same path. `None` if this one does not
+    /// tell enough to know it again.
+    fn known_by(&mut self, node: NodeId) -> Option<u64> {
+        self.below(node)?;
+        self.sums.of(node)
     }
 
     /// Whether the look at the disk before an item goes can find `node` at all. What the tree says
     /// is only in the cloud, or cannot be known again, or has no place, is never found, so it does
     /// not count as a copy that stays for what needs that look: the user is told, and decides.
     pub(super) fn can_be_found(&mut self, node: NodeId) -> bool {
-        let known = !self.tree.is_unplaced(node) && self.of(node).is_some();
+        let known = !self.tree.is_unplaced(node) && self.below(node).is_some();
         known && !self.is_away(node)
     }
 
@@ -125,12 +153,13 @@ impl<'a, L: Fn(u64) -> bool> Entries<'a, L> {
         self.tree.flags(node).contains(Flags::CLOUD) || self.away.contains(&node)
     }
 
-    pub(super) fn of(&mut self, node: NodeId) -> Option<Entry> {
-        let mut entry = self.own(node)?;
-        if entry.kind == Kind::Directory {
-            entry.holds = self.holds(node)?;
+    /// How many entries lie below `node`, `None` if it or one of them cannot be known again, or if
+    /// it was stopped.
+    pub(super) fn below(&mut self, node: NodeId) -> Option<u64> {
+        match self.own(node)?.kind {
+            Kind::Directory => self.holds(node),
+            Kind::File | Kind::Link => Some(0),
         }
-        Some(entry)
     }
 
     /// All but what a folder holds.
@@ -147,50 +176,40 @@ impl<'a, L: Fn(u64) -> bool> Entries<'a, L> {
             logical: 0,
             modified: 0,
             id: (self.lasting)(file_id).then_some(file_id),
-            holds: (0, 0),
         };
         // The size and date of folders and links say nothing.
         if kind != Kind::File {
             return Some(entry);
         }
-        let own = self.tree.own(node);
-        let linked = self.linked_size(file_id);
-        entry.modified = own.modified;
-        entry.logical = linked.unwrap_or(own.logical);
+        entry.modified = self.tree.own(node).modified;
+        entry.logical = self.sums.size(node);
         // Without an id, neither a name of a file that has others nor one of no known date could
-        // be told from another file.
-        let told = entry.id.is_some() || (linked.is_none() && own.modified != i64::MIN);
+        // be told from another file. All its names but one are marked, so only that one asks for
+        // the others.
+        let others = || flags.contains(Flags::EXTRA_NAME) || self.tree.nodes_of(file_id).len() > 1;
+        let told = entry.id.is_some() || (entry.modified != i64::MIN && !others());
         told.then_some(entry)
     }
 
-    /// The size of a file with several names, of which only one carries it in the tree.
-    fn linked_size(&mut self, file_id: u64) -> Option<u64> {
-        if let Some(&known) = self.linked.get(&file_id) {
-            return Some(known);
-        }
-        let names = self.tree.nodes_of(file_id);
-        if names.len() < 2 {
-            return None;
-        }
-        let sizes = names.iter().map(|&name| self.tree.own(name).logical);
-        let size = sizes.fold(0, u64::saturating_add);
-        self.linked.insert(file_id, size);
-        Some(size)
-    }
-
-    /// The sum of a folder is over the name of each entry, what it is and, for a folder, its own
-    /// sum: it does not depend on the order in which the tree has them.
-    fn holds(&mut self, folder: NodeId) -> Option<(u64, u64)> {
+    fn holds(&mut self, folder: NodeId) -> Option<u64> {
         if let Some(&known) = self.folders.get(&folder) {
             return known;
         }
         let tree = self.tree;
+        let go_on = self.go_on();
         let placed = |&node: &NodeId| Some(node) != tree.orphans();
         // Each folder before those it holds.
         let mut order = vec![folder];
         let mut next = 0;
         while let Some(&node) = order.get(next) {
+            if !go_on() {
+                return None;
+            }
             for child in tree.children(node).filter(placed) {
+                // One folder can hold millions of files itself.
+                if !go_on() {
+                    return None;
+                }
                 let flags = tree.flags(child);
                 if flags.contains(Flags::DIRECTORY) && !self.folders.contains_key(&child) {
                     order.push(child);
@@ -199,24 +218,26 @@ impl<'a, L: Fn(u64) -> bool> Entries<'a, L> {
             next += 1;
         }
         for &node in order.iter().rev() {
-            let mut sum = Some((0u64, 0u64));
+            if !go_on() {
+                return None;
+            }
+            let mut count = Some(0u64);
             for child in tree.children(node).filter(placed) {
+                if !go_on() {
+                    return None;
+                }
                 if self.is_away(child) {
                     self.away.insert(node);
                 }
                 let entry = self.own(child);
                 let below = match tree.flags(child).contains(Flags::DIRECTORY) {
                     true => self.folders.get(&child).copied().flatten(),
-                    false => Some((0, 0)),
+                    false => Some(0),
                 };
-                sum = sum.zip(entry).zip(below).map(|((sum, mut entry), below)| {
-                    entry.holds = below;
-                    let hash = self.hasher.hash_one((tree.name(child), entry));
-                    let count = sum.0 + 1 + below.0;
-                    (count, sum.1.wrapping_add(hash))
-                });
+                let below = entry.and(below);
+                count = count.zip(below).map(|(count, below)| count + 1 + below);
             }
-            self.folders.insert(node, sum);
+            self.folders.insert(node, count);
         }
         self.folders.get(&folder).copied().flatten()
     }
@@ -233,14 +254,25 @@ pub(super) struct Again {
     /// How many folders were listed for it.
     #[cfg(test)]
     pub(super) listed: usize,
+    /// How many files of copies were sorted by size for it.
+    #[cfg(test)]
+    pub(super) sized: usize,
 }
+
+/// How many files of a copy an item in a changed folder needs one by one at most: of more, it needs
+/// the whole copy. It bounds the memory too, for each item and group and not for all items together:
+/// at most this many references to lists of names until the item goes, and to what was found until
+/// the operation is let go. The names and the finds themselves are there once for all.
+pub(super) const LIKES: usize = 100;
 
 pub(super) struct TakenGroup {
     /// The places in the plan of the items that take from it.
     pub(super) items: Vec<usize>,
     /// Of these the ones that hold a member or lie in one, but for folders to be zipped, whose
-    /// archive is a copy. Each with where in the member it lies: nowhere if it holds the whole.
-    pub(super) needs: Vec<(usize, Names)>,
+    /// archive is a copy. Each with where in the copy its like is, or all that may be: nowhere if
+    /// it needs the whole. These may be found in different copies: each content stays somewhere,
+    /// and nobody promised a folder that has them together.
+    pub(super) needs: Vec<(usize, Arc<[Names]>)>,
     /// The members that stay as far as the tree tells, and if there are any `needs` can be found on
     /// the disk, the suggested one first. Those in a folder to be zipped come last: that is done
     /// after all the rest.
@@ -251,8 +283,8 @@ pub(super) struct TakenGroup {
 
 impl Noted {
     /// Of `groups`, those with a member at, below or above one of `items`. `parent_of` is asked
-    /// about each folder once or twice.
-    pub(super) fn of<'g, L: Fn(u64) -> bool>(
+    /// about each folder once or twice. Once `entries` are stopped it goes no further.
+    pub(super) fn of<'g, L: Fn(u64) -> bool + Copy>(
         items: &[Item],
         groups: impl IntoIterator<Item = &'g Group>,
         parent_of: impl Fn(NodeId) -> Option<NodeId>,
@@ -263,46 +295,39 @@ impl Noted {
         let mut over = Over::new(tree.0, items, &parent_of);
         // Nothing takes from any group.
         let groups = groups.into_iter().take_while(|_| !items.is_empty());
+        let go_on = entries.go_on();
+        let groups = groups.take_while(|_| go_on());
         for group in groups {
-            let there = |&node: &NodeId| still_there(&tree, group, node);
-            let mut members = group.members.iter().copied().filter(there);
-            if !members.any(|member| over.touches(member)) {
+            // What a changed member is part of is taken from too, though it is no copy.
+            let members = group.members.iter().copied().enumerate();
+            let there = members.filter(|&(_, node)| tree.contains(node));
+            if !there.clone().any(|(_, member)| over.touches(member)) {
                 continue;
             }
             let mut found = Vec::new();
             let mut keep = None;
-            let placed = |&node: &NodeId| there(&node) && !tree.is_unplaced(node);
-            for node in group.members.iter().copied().filter(placed) {
+            let there = there.take_while(|_| go_on());
+            for (place, node) in there.filter(|&(_, node)| !tree.is_unplaced(node)) {
                 if node == group.keep {
                     keep = Some(found.len());
                 }
                 found.push(Member {
                     path: owned(&tree.path(node)),
-                    seen: entries.of(node),
+                    seen: entries.known_by(node),
+                    copy: entries.is_as_seen(group, place),
                 });
             }
             noted.push(NotedGroup {
                 group: Group {
                     members: Vec::new(),
+                    seen: Vec::new(),
                     ..group.clone()
                 },
                 keep,
                 members: found,
             });
         }
-        Self {
-            groups: noted,
-            hasher: entries.hasher.clone(),
-        }
-    }
-
-    /// What finds the noted entries in `tree`. `lasting` tells whether an id stays with its file.
-    pub(super) fn entries<'a, L: Fn(u64) -> bool>(
-        &'a self,
-        tree: &'a Tree,
-        lasting: L,
-    ) -> Entries<'a, L> {
-        Entries::new(tree, lasting, &self.hasher)
+        Self { groups: noted }
     }
 
     /// How many groups are noted, and how many members.
@@ -313,13 +338,14 @@ impl Noted {
     }
 
     /// The noted members as the tree of `entries` has them now, and what `items` take of the
-    /// groups. What is taken goes by path alone; what stays is only what is found as noted.
-    /// `entries` has to be of the same hasher.
-    pub(super) fn find<L: Fn(u64) -> bool>(
+    /// groups. What is taken goes by path alone; what stays is only what is found as noted. Once
+    /// `entries` are stopped it goes no further, and what it returns is of no use.
+    pub(super) fn find<L: Fn(u64) -> bool + Copy>(
         &self,
         items: &[Item],
         entries: &mut Entries<'_, L>,
     ) -> Again {
+        let go_on = entries.go_on();
         let tree = entries.tree.0;
         let taken = Paths::of(tree, items);
         let zipped = |item: usize| matches!(items[item].action, Action::Zip { .. });
@@ -330,34 +356,48 @@ impl Noted {
             taken: Vec::new(),
             #[cfg(test)]
             listed: 0,
+            #[cfg(test)]
+            sized: 0,
         };
-        for noted in &self.groups {
+        let whole: Arc<[Names]> = Arc::new([Vec::new()]);
+        for noted in self.groups.iter().take_while(|_| go_on()) {
             let mut members = Vec::new();
+            let mut seen = Vec::new();
             let mut takes = Vec::new();
             let mut needs = Vec::new();
+            // Items in a member that is not as the search saw it.
+            let mut loose = Vec::new();
             let mut stays = Vec::new();
             let mut stays_zipped = Vec::new();
             let mut changed = false;
-            for (index, member) in noted.members.iter().enumerate() {
+            for (index, member) in noted.members.iter().enumerate().take_while(|_| go_on()) {
                 let over = taken.over(&member.path);
                 takes.extend(over.nearest);
                 takes.extend_from_slice(over.below);
                 needs.extend(
                     over.nearest
                         .filter(|_| !over.itself)
-                        .map(|n| (n, Vec::new())),
+                        .map(|n| (n, Arc::clone(&whole))),
                 );
-                needs.extend(over.below.iter().map(|&item| {
-                    let path = tree.path(items[item].node);
-                    (item, owned(&path[member.path.len()..]))
-                }));
+                // In a folder that is as the search saw it, the item is what its like in the copy
+                // is. In any other its name says nothing about its content. A change after the
+                // operation does not matter: a second review only has the items that are still
+                // what they were then.
+                match member.copy {
+                    true => needs.extend(over.below.iter().take_while(|_| go_on()).map(|&item| {
+                        let path = tree.path(items[item].node);
+                        let like = owned(&path[member.path.len()..]);
+                        (item, Arc::from([like]))
+                    })),
+                    false => loose.extend_from_slice(over.below),
+                }
                 if !over.below.is_empty() {
                     // Out of which something is taken: it is no whole copy.
                     continue;
                 }
                 let found = folders.find(&member.path);
-                let found =
-                    found.filter(|&node| member.seen.is_some() && entries.of(node) == member.seen);
+                let found = found.zip(member.seen);
+                let found = found.filter(|&(node, seen)| entries.known_by(node) == Some(seen));
                 match (found, over.nearest) {
                     (None, None) => {}
                     (None, Some(item)) => {
@@ -366,7 +406,15 @@ impl Noted {
                             again.changed.insert(items[item].node);
                         }
                     }
-                    (Some(node), nearest) => {
+                    // Of the content of the group nothing goes with it, but it was chosen as one of
+                    // its copies.
+                    (Some((node, _)), _) if !member.copy => {
+                        if over.itself {
+                            changed = true;
+                            again.changed.insert(node);
+                        }
+                    }
+                    (Some((node, sum)), nearest) => {
                         let first = noted.keep == Some(index);
                         let kept = match nearest {
                             None => Some(&mut stays),
@@ -375,6 +423,7 @@ impl Noted {
                         for list in kept.into_iter().chain([&mut members]) {
                             list.insert(if first { 0 } else { list.len() }, node);
                         }
+                        seen.insert(if first { 0 } else { seen.len() }, sum);
                     }
                 }
             }
@@ -383,11 +432,29 @@ impl Noted {
                 takes.sort_unstable();
                 takes.dedup();
                 needs.retain(|&(item, _)| !zipped(item));
-                needs.sort_unstable();
-                needs.dedup();
-                if !needs.is_empty() {
+                loose.retain(|&item| !zipped(item));
+                // A copy with anything only in the cloud is no whole one, also if it is not what
+                // the item needs: at worst the user is told of a loss that is none.
+                if !needs.is_empty() || !loose.is_empty() {
                     stays.retain(|&node| entries.can_be_found(node));
                 }
+                if let Some(&copy) = stays.first().filter(|_| !loose.is_empty()) {
+                    // The copies are all as the search saw them, and so have the same.
+                    let mut sizes = BySize::new(tree, copy, entries);
+                    #[cfg(test)]
+                    {
+                        again.sized += sizes.files.values().map(Vec::len).sum::<usize>();
+                    }
+                    for item in loose.into_iter().take_while(|_| go_on()) {
+                        match sizes.likes(tree, items[item].node, entries) {
+                            Some(likes) => needs.extend(likes.into_iter().map(|same| (item, same))),
+                            None => needs.push((item, Arc::clone(&whole))),
+                        }
+                        reached(Reached::NeedNoted);
+                    }
+                }
+                needs.sort_unstable();
+                needs.dedup();
                 again.taken.push(TakenGroup {
                     items: takes,
                     needs,
@@ -398,6 +465,7 @@ impl Noted {
             if let Some(&keep) = members.first() {
                 again.groups.push(Group {
                     members,
+                    seen,
                     keep,
                     ..noted.group.clone()
                 });
@@ -409,6 +477,78 @@ impl Noted {
         }
         again
     }
+}
+
+/// The files of a copy by their size.
+struct BySize {
+    copy: NodeId,
+    files: HashMap<u64, Vec<NodeId>>,
+    /// Where in the copy those of one size are, for all items that ask for it.
+    places: HashMap<u64, Arc<[Names]>>,
+}
+
+impl BySize {
+    fn new<L: Fn(u64) -> bool + Copy>(
+        tree: &Tree,
+        copy: NodeId,
+        entries: &mut Entries<'_, L>,
+    ) -> Self {
+        let mut files: HashMap<u64, Vec<NodeId>> = HashMap::new();
+        let go_on = entries.go_on();
+        for file in files_of(tree, copy).take_while(|_| go_on()) {
+            files.entry(entries.sums.size(file)).or_default().push(file);
+            reached(Reached::CopySorted);
+        }
+        Self {
+            copy,
+            files,
+            places: HashMap::new(),
+        }
+    }
+
+    /// Where in the copy the files are that can have the content of a file of `item`: what still
+    /// has a content that the search saw has the size of its like. With an empty file nothing is
+    /// lost. One list for each size, `None` if they are too many.
+    fn likes<L: Fn(u64) -> bool + Copy>(
+        &mut self,
+        tree: &Tree,
+        item: NodeId,
+        entries: &mut Entries<'_, L>,
+    ) -> Option<Vec<Arc<[Names]>>> {
+        let go_on = entries.go_on();
+        let sizes: HashSet<u64> = files_of(tree, item)
+            .take_while(|_| go_on())
+            .map(|file| entries.sums.size(file))
+            .filter(|size| *size > 0 && self.files.contains_key(size))
+            .collect();
+        let files: usize = sizes.iter().map(|size| self.files[size].len()).sum();
+        if files > LIKES {
+            return None;
+        }
+        let above = tree.path(self.copy).len();
+        let below = |&like: &NodeId| owned(&tree.path(like)[above..]);
+        let lists = sizes.into_iter().map(|size| {
+            let list = self.places.entry(size);
+            Arc::clone(list.or_insert_with(|| self.files[&size].iter().map(below).collect()))
+        });
+        Some(lists.collect())
+    }
+}
+
+/// The files at and below a node.
+fn files_of(tree: &Tree, top: NodeId) -> impl Iterator<Item = NodeId> {
+    let mut left = vec![top];
+    iter::from_fn(move || {
+        while let Some(node) = left.pop() {
+            let flags = tree.flags(node);
+            if flags.contains(Flags::DIRECTORY) {
+                left.extend(tree.children(node));
+            } else if !flags.contains(Flags::LINK) {
+                return Some(node);
+            }
+        }
+        None
+    })
 }
 
 /// A set of paths, name by name, each with its place in the order given.

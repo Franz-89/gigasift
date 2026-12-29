@@ -146,6 +146,12 @@ struct State {
     cancel: Option<(u64, Arc<Progress>)>,
     served: u64,
     interrupts: u32,
+    /// Whether its ids do not stay with their files.
+    ids_pass_on: bool,
+    /// How often it was asked about an id.
+    ids_asked: u64,
+    /// Cancelled when it is first asked about an id.
+    cancel_at_id: Option<Arc<Progress>>,
 }
 
 impl State {
@@ -212,11 +218,28 @@ impl Disk {
         state.listings.insert(node, names.collect());
     }
 
+    pub(crate) fn forget_lasting(&self, forget: bool) {
+        self.0.lock().unwrap().ids_pass_on = forget;
+    }
+
     /// The file or directory is no longer there.
     pub(crate) fn remove(&self, node: NodeId) {
         let mut state = self.0.lock().unwrap();
         state.files.remove(&node);
         state.listings.remove(&node);
+    }
+
+    /// The date of a file, zero until it is told.
+    pub(crate) fn date(&self, node: NodeId, modified: i64) {
+        self.entry(node, |entry| entry.modified = modified);
+    }
+
+    pub(crate) fn cancel_at_id(&self, progress: &Arc<Progress>) {
+        self.0.lock().unwrap().cancel_at_id = Some(Arc::clone(progress));
+    }
+
+    pub(crate) fn ids_asked(&self) -> u64 {
+        self.0.lock().unwrap().ids_asked
     }
 
     pub(crate) fn touch(&self, node: NodeId) {
@@ -297,6 +320,19 @@ impl Source for Disk {
             modified: entry.modified,
             changed: i64::from(entry.faults.touched_by_reading && entry.served > 0),
         })
+    }
+
+    fn modified(&self, stamp: &Stamp) -> i64 {
+        stamp.modified
+    }
+
+    fn lasting_id(&self, _: u64) -> bool {
+        let mut state = self.0.lock().unwrap();
+        state.ids_asked += 1;
+        if let Some(progress) = &state.cancel_at_id {
+            progress.cancel();
+        }
+        !state.ids_pass_on
     }
 
     fn list(&self, node: NodeId) -> io::Result<Vec<Vec<u8>>> {
