@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use unhoard_actions::PlaceKind as Guard;
@@ -55,6 +56,8 @@ pub struct Known {
     unreadable: Vec<NodeId>,
     /// The indexes of the repositories that have been asked about.
     git: RefCell<git::Git>,
+    /// What cancels an estimate that is running.
+    stop: Arc<Progress>,
 }
 
 impl Known {
@@ -102,7 +105,14 @@ impl Known {
             running,
             unreadable: unreadable.to_vec(),
             git: RefCell::default(),
+            stop: Arc::default(),
         })
+    }
+
+    /// Makes cancelling `progress` also cancel the estimate of a zip, which then has no answer.
+    pub fn stopping_with(mut self, progress: Arc<Progress>) -> Self {
+        self.stop = progress;
+        self
     }
 
     /// Calls `with` with the facts, among which `answers`. Nothing is ignored yet.
@@ -172,8 +182,7 @@ impl Known {
         let path = self.path(tree, folder)?;
         let without: Option<Vec<PathBuf>> =
             without.iter().map(|&node| self.path(tree, node)).collect();
-        let progress = Progress::default();
-        match estimate_without(&path, &without?, &ArchivePlatform, &progress) {
+        match estimate_without(&path, &without?, &ArchivePlatform, &self.stop) {
             Ok(estimate) => Some(Answer::ZipSaving {
                 folder,
                 archive_bytes: estimate.archive_bytes,

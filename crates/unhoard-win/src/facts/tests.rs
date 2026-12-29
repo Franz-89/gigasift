@@ -5,6 +5,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -741,6 +742,28 @@ fn a_zip_is_estimated_without_the_folders_to_be_removed() {
         known.answer(&tree, &whole, later()),
         Some(Answer::ZipRefused(chosen))
     );
+}
+
+#[test]
+fn an_estimate_stops_with_the_progress_it_was_given() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir_all(folder.path().join("project")).unwrap();
+    fs::write(folder.path().join("project").join("file"), b"x").unwrap();
+    let sim = Sim::new();
+    let tree = scan(folder.path());
+    let stop = Arc::new(Progress::default());
+    let known = sim
+        .gather(&tree, folder.path(), &nothing_protected())
+        .stopping_with(stop.clone());
+    let question = Question::ZipSaving {
+        folder: node(&tree, "project"),
+        without: Vec::new(),
+    };
+    assert!(known.answer(&tree, &question, later()).is_some());
+
+    stop.cancel();
+
+    assert_eq!(known.answer(&tree, &question, later()), None);
 }
 
 #[test]
