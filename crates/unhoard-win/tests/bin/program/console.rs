@@ -1,7 +1,8 @@
 //! A program in a console of its own, as a person has it: what reaches the screen, and what is
-//! typed.
+//! typed. An answer that lets the program act is typed only on the virtual disks of CI.
 
-use std::ffi::OsStr;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeWriter, Read, Write};
 use std::mem;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -16,13 +17,13 @@ use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::ci_disk::{done, wide};
+use crate::ci_disk::{done, drive, wide};
 
 /// Far longer than anything here takes, also on a slow runner.
 const PATIENCE: Duration = Duration::from_secs(300);
@@ -44,6 +45,11 @@ impl Console {
     /// Starts the program, with the environment of this process. No argument may hold a quote or
     /// end in a backslash.
     pub fn start(program: &Path, arguments: &[&OsStr]) -> Self {
+        Self::start_with(program, arguments, &[])
+    }
+
+    /// Starts the program with these variables set besides those of this process.
+    pub fn start_with(program: &Path, arguments: &[&OsStr], variables: &[(&str, &OsStr)]) -> Self {
         let (their_keys, keys) = io::pipe().unwrap();
         let (mut output, their_output) = io::pipe().unwrap();
         // Wide, so that no path is broken over two lines.
@@ -71,7 +77,7 @@ impl Console {
                 kept.lock().unwrap().extend_from_slice(&piece[..length]);
             }
         });
-        let process = run(screen, program, arguments);
+        let process = run(screen, program, arguments, variables);
         Self {
             screen,
             keys,
@@ -113,9 +119,22 @@ impl Console {
         }
     }
 
+    #[track_caller]
     pub fn type_line(&mut self, line: &str) {
         thread::sleep(BEFORE_TYPING);
+        self.type_ahead(line);
+    }
+
+    /// Types without waiting, so also before the program asks anything.
+    #[track_caller]
+    pub fn type_ahead(&mut self, line: &str) {
+        refuse_consent_elsewhere(line);
         self.keys.write_all(format!("{line}\r").as_bytes()).unwrap();
+    }
+
+    /// Whether the program has not ended after the time in which it would have acted on an answer.
+    pub fn still_runs(&self) -> bool {
+        !self.has_ended(BEFORE_TYPING)
     }
 
     pub fn press_ctrl_c(&mut self) {
@@ -166,7 +185,50 @@ impl Drop for Console {
     }
 }
 
-fn run(screen: HPCON, program: &Path, arguments: &[&OsStr]) -> OwnedHandle {
+/// Refuses, unless this runs on the virtual disks of CI, an answer that lets the program act on
+/// what it was given: whatever the test means it to act on, nothing of anyone's own PC is risked.
+#[track_caller]
+fn refuse_consent_elsewhere(line: &str) {
+    // Nothing that edits the line, or `yes` could be typed in other keys.
+    assert!(
+        line.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+        "{line:?} is not plain text"
+    );
+    let said = line.trim().to_ascii_lowercase();
+    if said == "yes" || said == "delete forever" {
+        drive();
+    }
+}
+
+/// The variables of this process, with those given in their place, as a new process takes them.
+fn environment(variables: &[(&str, &OsStr)]) -> Vec<u16> {
+    let given = |name: &OsString| {
+        let same = |(given, _): &(&str, &OsStr)| name.eq_ignore_ascii_case(given);
+        variables.iter().any(same)
+    };
+    let mut all: Vec<(OsString, OsString)> =
+        env::vars_os().filter(|(name, _)| !given(name)).collect();
+    all.extend(
+        variables
+            .iter()
+            .map(|&(name, value)| (name.into(), value.to_owned())),
+    );
+    let mut block = Vec::new();
+    for (mut line, value) in all {
+        line.push("=");
+        line.push(value);
+        block.extend(wide(line));
+    }
+    block.push(0);
+    block
+}
+
+fn run(
+    screen: HPCON,
+    program: &Path,
+    arguments: &[&OsStr],
+    variables: &[(&str, &OsStr)],
+) -> OwnedHandle {
     let mut line = vec![u16::from(b'"')];
     line.extend(wide(program).into_iter().take_while(|&unit| unit != 0));
     line.push(u16::from(b'"'));
@@ -188,8 +250,10 @@ fn run(screen: HPCON, program: &Path, arguments: &[&OsStr]) -> OwnedHandle {
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.lpAttributeList = attributes;
     let mut started = PROCESS_INFORMATION::default();
+    let block = environment(variables);
     // SAFETY: `list` is aligned and of the length asked for, and outlives the process creation.
-    // `line` is null-terminated and writable, and the console is open.
+    // `line` is null-terminated and writable, `block` ends with an empty string, and the console
+    // is open.
     unsafe {
         done(InitializeProcThreadAttributeList(
             attributes,
@@ -214,8 +278,8 @@ fn run(screen: HPCON, program: &Path, arguments: &[&OsStr]) -> OwnedHandle {
             ptr::null(),
             ptr::null(),
             0,
-            EXTENDED_STARTUPINFO_PRESENT,
-            ptr::null(),
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            block.as_ptr().cast(),
             ptr::null(),
             &startup.StartupInfo,
             &mut started,
