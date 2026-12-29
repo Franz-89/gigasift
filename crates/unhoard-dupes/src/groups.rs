@@ -2,8 +2,11 @@
 //! counted twice, each group has a copy to keep, and the order is safe.
 
 use std::cmp::Reverse;
-use std::mem;
+use std::collections::HashMap;
+use std::error::Error;
+use std::{fmt, mem};
 
+use unhoard_core::change::Change;
 use unhoard_core::tree::{NodeId, Tree};
 
 use crate::keep::{DOOMED, KEPT, Places, has_several_names};
@@ -58,17 +61,69 @@ pub(crate) fn arrange(
         .collect()
 }
 
+/// Why [`remove_gone`] did nothing: the tree is without what the changes take away already.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AlreadyApplied;
+
+impl fmt::Display for AlreadyApplied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the tree was brought up to date before the groups: search for duplicates again",
+        )
+    }
+}
+
+impl Error for AlreadyApplied {}
+
+/// Takes out of the `groups` the members that `changes` take away, with what the search saw of
+/// them, once an operation moved them. `changes` are all that the operation returned.
+///
+/// Call it before [`Tree::apply`] is given these changes, with the tree as the operation had it.
+/// The other way round the tree no longer tells which members they were: what is gone would stay in
+/// its group, and once its number went to a new entry that would be taken for a member that
+/// changed. If the tree has nothing any more of what the changes take away, this fails and leaves
+/// the groups as they are. They are of no use then, and the duplicates have to be searched for
+/// again.
+///
+/// What was in a folder that was moved is gone with it. A file of which a name stays is not gone,
+/// and its member stays: once the changes are applied, its number is that of the first name left.
+/// Only so the user is told when that one goes too.
+///
+/// A group is to be kept also with one member left: only by it the user is told that the last copy
+/// goes. If the one to keep is taken out, or `tree` no longer has it, another of those that it has is
+/// suggested, with `transient` as in [`Options`](crate::Options); what the search kept or not around
+/// it does not count any more. Groups of another tree are left as they are.
+pub fn remove_gone(
+    groups: &mut [Group],
+    tree: &Tree,
+    transient: &[NodeId],
+    changes: &[Change],
+) -> Result<(), AlreadyApplied> {
+    // Of several changes of a file the last one counts, as for the tree.
+    let gone: HashMap<u64, bool> = changes
+        .iter()
+        .map(|change| match change {
+            Change::Set(record) => (record.file_id, record.links.is_empty()),
+            Change::Remove { file_id } => (*file_id, true),
+        })
+        .collect();
+    let mut away = gone.iter().filter(|&(_, &gone)| gone).map(|(&id, _)| id);
+    let there = |file_id| !tree.nodes_of(file_id).is_empty();
+    if away.clone().next().is_some() && !away.any(there) {
+        return Err(AlreadyApplied);
+    }
+    let gone = |member| tree.contains(member) && gone.get(&tree.file_id(member)) == Some(&true);
+    for group in groups {
+        if group.tree == tree.number() {
+            group.remove(tree, transient, gone);
+        }
+    }
+    Ok(())
+}
+
 impl Group {
-    /// Takes out the members that are `gone`, with what the search saw of them, once an operation
-    /// moved them. Their numbers in the tree can go to new entries, which would then be taken for
-    /// members that changed.
-    ///
-    /// The group is to be kept also with one member left: only by it the user is told that the
-    /// last copy goes. If the one to keep is taken out, or `tree` no longer has it, another of
-    /// those that it has is suggested, with `transient` as in [`Options`](crate::Options); what the
-    /// search kept or not around it does not count any more. `tree` is that of the group, brought
-    /// up to date or not. `gone` is asked once about each member.
-    pub fn remove(
+    /// [`remove_gone`], of one group, with `gone` asked once about each member.
+    pub(crate) fn remove(
         &mut self,
         tree: &Tree,
         transient: &[NodeId],
@@ -108,6 +163,7 @@ fn settle(tree: &Tree, places: &mut Places<'_>, kind: Kind, alike: Alike) -> Opt
     let (keep, reason) = places.choose(&members);
     let recoverable = recoverable(tree, kind, &members, keep)?;
     Some(Group {
+        tree: tree.number(),
         kind,
         members,
         // Only once all groups are known.

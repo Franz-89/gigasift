@@ -1,7 +1,7 @@
 //! What is asked before anything is done: that the plan and the freeing are those of this disk,
 //! and that the protected places still allow the plan.
 
-use unhoard_actions::{Place, PlaceKind};
+use unhoard_actions::{Place, PlaceKind, Warning};
 
 use super::*;
 
@@ -17,6 +17,30 @@ fn checked(
     stand: &Stand<'_>,
     places: io::Result<Vec<Place>>,
 ) -> io::Result<Operated<PathBuf>> {
+    checked_with(disk, plan, stand, &[], places)
+}
+
+fn checked_with(
+    disk: &Disk,
+    plan: &Plan<'_>,
+    stand: &Stand<'_>,
+    groups: &[Group],
+    places: io::Result<Vec<Place>>,
+) -> io::Result<Operated<PathBuf>> {
+    let places = || match &places {
+        Ok(places) => Ok(places.clone()),
+        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+    };
+    checked_by(disk, plan, stand, groups, places)
+}
+
+fn checked_by(
+    disk: &Disk,
+    plan: &Plan<'_>,
+    stand: &Stand<'_>,
+    groups: &[Group],
+    places: impl Fn() -> io::Result<Vec<Place>>,
+) -> io::Result<Operated<PathBuf>> {
     let source = DupeSource::new(&disk.win, &disk.tree);
     let parts = Parts {
         platform: stand,
@@ -27,8 +51,8 @@ fn checked(
     operate_checked(
         plan,
         &parts,
-        &[],
-        |_, _| places,
+        groups,
+        |_, _| places(),
         &folder,
         &Progress::default(),
     )
@@ -75,6 +99,10 @@ fn a_place_that_is_protected_now_refuses_the_whole_operation() {
         error.to_string().contains(path.to_str().unwrap()),
         "{error}"
     );
+    let why = NotBegun::of(&error);
+    let protected = matches!(why, Some(NotBegun::Protected { node, .. })
+        if *node == disk.node("p/dir"));
+    assert!(protected, "{error:?}");
     nothing_done(&disk);
 }
 
@@ -90,18 +118,117 @@ fn places_that_cannot_be_read_refuse() {
     nothing_done(&disk);
 }
 
-#[test]
-fn a_place_that_only_warns_now_does_not_stop() {
-    let (disk, _) = two();
-    let plan = disk.plan(&["p/dir"], &[]);
-    let place = Place {
-        node: disk.node("p"),
+fn synced(disk: &Disk, path: &str) -> Place {
+    Place {
+        node: disk.node(path),
         kind: PlaceKind::Synced,
+    }
+}
+
+/// The plan of `p/dir`, shown with what `places` say of it.
+fn shown_with<'t>(disk: &'t Disk, places: &[Place]) -> Plan<'t> {
+    let request = Request {
+        node: disk.node("p/dir"),
+        choice: Choice::Recycle,
     };
+    Plan::new(&Guard::new(&disk.tree, places).unwrap(), &[request])
+}
 
-    let done = checked(&disk, &plan, &disk.stand(&[], &[]), Ok(vec![place])).unwrap();
+/// What was deleted there is deleted everywhere, and nobody was told.
+#[test]
+fn a_warning_that_the_plan_did_not_show_refuses_the_whole_operation() {
+    let (disk, _) = two();
+    let shown: [&[Place]; 2] = [&[], &[synced(&disk, "p")]];
+    for (shown, now) in shown.into_iter().zip(["p", "p/dir"]) {
+        let plan = shown_with(&disk, shown);
+        let stand = disk.stand(&[], &[]);
 
-    assert_eq!(in_bin(done.outcome()), 1);
+        let places = Ok(vec![synced(&disk, now)]);
+        let error = checked(&disk, &plan, &stand, places).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        let Some(NotBegun::Warned {
+            node,
+            path,
+            warning,
+        }) = NotBegun::of(&error)
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(*node, disk.node("p/dir"));
+        assert_eq!(*path, disk.at("p").join("dir"));
+        assert_eq!(*warning, Warning::InSynced(disk.node(now)));
+        nothing_done(&disk);
+    }
+}
+
+/// To look at the duplicates among a million items takes a while.
+#[test]
+fn a_place_that_is_new_when_the_first_item_is_about_to_go_refuses_the_whole_operation() {
+    for kind in [PlaceKind::Synced, PlaceKind::Locked] {
+        let (disk, _) = two();
+        let plan = shown_with(&disk, &[]);
+        let asked = Cell::new(0);
+        let places = || {
+            asked.set(asked.get() + 1);
+            // Which is what the plan is prepared after.
+            let begun = disk.journal().exists();
+            let place = Place {
+                node: disk.node("p"),
+                kind,
+            };
+            Ok(if begun { vec![place] } else { Vec::new() })
+        };
+
+        let error = checked_by(&disk, &plan, &disk.stand(&[], &[]), &[], places)
+            .map(|done| done.outcome)
+            .unwrap_err();
+
+        let why = NotBegun::of(&error);
+        let told = match kind {
+            PlaceKind::Synced => matches!(why, Some(NotBegun::Warned { .. })),
+            _ => matches!(why, Some(NotBegun::Protected { .. })),
+        };
+        assert!(told, "{error:?}");
+        assert!(disk.at("p/dir/a").exists());
+        assert_eq!((in_the_bin(&disk), asked.get()), (0, 2));
+        assert!(read_journal(&disk.journal()).unwrap().operations.is_empty());
+    }
+}
+
+#[test]
+fn a_warning_that_was_shown_or_is_gone_stops_nothing() {
+    for now in [true, false] {
+        let (disk, _) = two();
+        let place = synced(&disk, "p");
+        let plan = shown_with(&disk, &[place]);
+        let places = if now { vec![place] } else { Vec::new() };
+
+        let done = checked(&disk, &plan, &disk.stand(&[], &[]), Ok(places)).unwrap();
+
+        assert_eq!(in_bin(done.outcome()), 1);
+    }
+}
+
+/// By their numbers its members would be other entries of this tree.
+#[test]
+fn duplicates_found_in_another_tree_are_refused() {
+    let mut disk = Disk::new(&[("p/dir/a", TEXT), ("q/x", TEXT)]);
+    let groups = disk.groups();
+    assert_eq!(groups.len(), 1);
+    (disk.tree, disk.win) = disk.scanned_again();
+    let plan = disk.plan(&["q/x"], &[]);
+
+    let told = left_without_copy(&disk.win, &plan, &groups).unwrap_err();
+    let stand = disk.stand(&[], &[]);
+    let begun = checked_with(&disk, &plan, &stand, &groups, Ok(Vec::new()));
+
+    for error in [told, begun.unwrap_err()] {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        let why = NotBegun::of(&error);
+        assert!(matches!(why, Some(NotBegun::OtherSearch)), "{error:?}");
+    }
+    nothing_done(&disk);
 }
 
 #[test]

@@ -6,8 +6,8 @@ use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 
 use super::*;
-use crate::UnreadCause;
 use crate::testing::{Call, Disk, Faults, Fixture, TOP};
+use crate::{AlreadyApplied, UnreadCause, remove_gone};
 
 const EDGE: usize = 64 << 10;
 pub(super) const SMALL: usize = 1000;
@@ -221,6 +221,36 @@ fn known_fingerprints_spare_reading_the_content() {
     assert!(n.iter().all(|&node| disk.opens(node) >= 2));
 }
 
+/// On such a volume the next scan can give the number of one file to another, of the same size and
+/// date.
+#[test]
+fn fingerprints_under_numbers_that_pass_on_are_neither_used_nor_kept() {
+    let (tree, disk, n) = world(&[plain(LARGE), plain(LARGE), plain(SMALL), plain(SMALL)]);
+    let known = run(&tree, &disk, &[]).fingerprints;
+    disk.forget_lasting(true);
+    disk.put(n[0], content(LARGE, LARGE / 2, 255));
+    disk.put(n[2], content(SMALL, 5, 255));
+
+    let report = run(&tree, &disk, &known);
+
+    assert!(report.groups.is_empty(), "{:?}", report.groups);
+    assert_eq!(report.fingerprints, []);
+}
+
+/// Nor are those of files that the search did not get to.
+#[test]
+fn a_cancelled_search_keeps_no_fingerprints_under_numbers_that_pass_on() {
+    let (tree, disk, _) = world(&[plain(SMALL), plain(SMALL)]);
+    let known = run(&tree, &disk, &[]).fingerprints;
+    disk.forget_lasting(true);
+    let progress = Progress::default();
+    progress.cancel();
+
+    let cancelled = find(&tree, &disk, &options(1), &known, &progress).expect_err("cancelled");
+
+    assert_eq!(cancelled.fingerprints, []);
+}
+
 #[test]
 fn known_edges_without_a_full_digest_are_still_used() {
     let (tree, disk, n) = world(&[plain(LARGE), plain(LARGE)]);
@@ -287,7 +317,8 @@ fn cancel_is_answered_while_the_members_are_noted() {
     disk.cancel_at_id(&progress);
     let cancelled = find(&tree, &disk, &options(1), &[], &progress).expect_err("cancelled");
     assert_eq!(cancelled.fingerprints.len(), 100);
-    assert_eq!(disk.ids_asked(), 1);
+    // Once for a member, and then for each fingerprint to keep.
+    assert_eq!(disk.ids_asked(), 1 + 100);
 }
 
 #[test]
@@ -383,7 +414,12 @@ fn a_cancelled_search_resumes_without_reading_finished_files_again() {
             .map(|(&node, before)| disk.served(node) - before)
             .collect();
         assert_eq!(read, left, "stopped after {stop_after}");
-        assert_eq!(resumed.groups, uninterrupted.groups);
+        // Each world has a tree of its own.
+        let mut groups = uninterrupted.groups.clone();
+        groups
+            .iter_mut()
+            .for_each(|group| group.tree = tree.number());
+        assert_eq!(resumed.groups, groups);
         assert_eq!(resumed.fingerprints, uninterrupted.fingerprints);
     }
 }
@@ -565,4 +601,67 @@ fn a_keeper_that_the_tree_no_longer_has_does_not_stay_the_one_to_keep() {
     let mut one = group.clone();
     one.remove(&tree, &[], |member| others[..2].contains(&member));
     assert_eq!((one.keep, one.recoverable), (others[2], 0));
+}
+
+/// A file is gone once no name of it is left, and what the last change says of it counts.
+#[test]
+fn only_what_the_changes_take_away_is_taken_out() {
+    let (tree, disk, n) = world(&vec![plain(SMALL); 5]);
+    let group = run(&tree, &disk, &[]).groups.remove(0);
+    let file_id = |node| tree.file_id(node);
+    let set = |node, names: &[&str]| {
+        let link = |name: &&str| OwnedLink {
+            parent_id: file_id(TOP),
+            name: name.as_bytes().to_vec(),
+        };
+        Change::Set(OwnedRecord {
+            file_id: file_id(node),
+            links: names.iter().map(link).collect(),
+            logical: SMALL as u64,
+            allocated: SMALL as u64,
+            modified: 0,
+            flags: Flags::default(),
+        })
+    };
+    let remove = |node| Change::Remove {
+        file_id: file_id(node),
+    };
+    let changes = [
+        remove(n[0]),
+        set(n[1], &["left"]),
+        set(n[2], &[]),
+        remove(n[3]),
+        set(n[3], &["back"]),
+    ];
+    let mut other = group.clone();
+    other.tree += 1;
+    let mut groups = [group, other.clone()];
+
+    remove_gone(&mut groups, &tree, &[], &changes).unwrap();
+
+    let [group, untouched] = groups;
+    assert_eq!(group.members, [n[1], n[3], n[4]]);
+    assert_eq!(group.seen.len(), 3);
+    assert!(group.members.contains(&group.keep));
+    assert_eq!(untouched, other);
+}
+
+#[test]
+fn members_are_not_looked_for_in_a_tree_that_is_without_them_already() {
+    let (mut tree, disk, n) = world(&vec![plain(SMALL); 4]);
+    let mut groups = run(&tree, &disk, &[]).groups;
+    let before = groups.clone();
+    let both = [n[0], n[1]].map(|node| Change::Remove {
+        file_id: tree.file_id(node),
+    });
+    tree.apply(&both[..1]);
+
+    let late = remove_gone(&mut groups, &tree, &[], &both[..1]);
+    assert_eq!((late, &groups), (Err(AlreadyApplied), &before));
+
+    // Somebody else deleted one of the two, which the tree was told.
+    remove_gone(&mut groups, &tree, &[], &both).unwrap();
+    assert!(!groups[0].members.contains(&n[1]));
+    // An operation that moved nothing.
+    remove_gone(&mut groups, &tree, &[], &[]).unwrap();
 }

@@ -122,7 +122,7 @@ impl<'a, S: Source> Reader<'a, S> {
 
     /// The fingerprints to keep, by file id, and the files not read, by node.
     pub(crate) fn finish(mut self) -> (Vec<Fingerprint>, Vec<Unread>) {
-        let tree = self.disk.tree;
+        let Disk { tree, source, .. } = self.disk;
         let mut examined: Vec<u64> = self
             .slots
             .iter()
@@ -135,6 +135,8 @@ impl<'a, S: Source> Reader<'a, S> {
             .into_values()
             .filter_map(|slot| slot.print)
             .chain(self.disk.known.unexamined(&examined))
+            // Under any other id the next scan can have another file.
+            .filter(|print| source.lasting_id(print.file_id))
             .collect();
         prints.sort_by_key(|print| print.file_id);
         self.unread.sort_unstable_by_key(|unread| unread.node.0);
@@ -223,6 +225,7 @@ impl<S: Source> Disk<'_, S> {
         let file_id = self.tree.file_id(job.node);
         if job.prior.is_none()
             && let Some(known) = self.known.matching(file_id, stamp)
+            && self.source.lasting_id(file_id)
         {
             return Ok(known);
         }

@@ -539,7 +539,18 @@ fn find(volume: BinVolume, item: &File, place: &[u16]) -> Result<(Bin, Found), N
 /// Whether a place on a volume is the Bin of that volume, or in it.
 fn is_in_a_bin(place: &[u16]) -> bool {
     let first = place.split(|&unit| unit == u16::from(b'\\')).nth(1);
-    first.is_some_and(|name| OsString::from_wide(name).eq_ignore_ascii_case(folders::NAME))
+    first.is_some_and(|name| is_a_bin(OsString::from_wide(name).as_encoded_bytes()))
+}
+
+/// Whether a folder at the root of a volume that has this name is the Bin.
+pub(super) fn is_a_bin(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(folders::NAME.as_bytes())
+}
+
+/// Whether one of the folders on the way to a place, or what is there, has the name of a Bin.
+pub(super) fn is_below_a_bin(place: &[u16]) -> bool {
+    let mut names = place.split(|&unit| unit == u16::from(b'\\'));
+    names.any(|name| is_a_bin(OsString::from_wide(name).as_encoded_bytes()))
 }
 
 /// A Bin with something in it that is not known is one of which nothing can be told, not even that

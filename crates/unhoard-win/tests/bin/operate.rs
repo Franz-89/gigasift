@@ -392,7 +392,11 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
     assert_eq!(refused, [scanned.node("locked")]);
     assert!(matches!(plan.refused()[0].reason, Reason::Guard(_)));
     assert_eq!(plan.items().len(), 6);
-    assert!(left_without_copy(&scanned.platform, &plan, &groups).is_empty());
+    assert!(
+        left_without_copy(&scanned.platform, &plan, &groups)
+            .unwrap()
+            .is_empty()
+    );
 
     let before: BTreeMap<_, _> = chosen
         .map(|path| (path, snapshot(&scanned.at(path))))
@@ -960,7 +964,11 @@ fn of_two_operations_the_second_does_not_delete_the_last_copy() {
             choice: Choice::Recycle,
         };
         let plan = Plan::new(&guard, &[request]);
-        assert!(left_without_copy(&scanned.platform, &plan, &groups).is_empty());
+        assert!(
+            left_without_copy(&scanned.platform, &plan, &groups)
+                .unwrap()
+                .is_empty()
+        );
         let operated = operate(&scanned.platform, &plan, &groups, &progress).unwrap();
         let status = &operated.outcome().results[0].status;
         assert!(

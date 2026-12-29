@@ -487,7 +487,8 @@ fn planned<'t>(
     if plan.items().len() != requests.len() {
         return Err("Not all of it may be acted on here.".to_owned());
     }
-    if !left_without_copy(&trial.platform, &plan, &trial.groups).is_empty() {
+    let lost = left_without_copy(&trial.platform, &plan, &trial.groups);
+    if !lost.map_err(|error| error.to_string())?.is_empty() {
         return Err("No copy of a duplicate would stay.".to_owned());
     }
 

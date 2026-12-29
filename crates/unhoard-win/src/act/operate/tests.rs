@@ -23,7 +23,7 @@ use unhoard_core::change::Change;
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Scanner;
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::{Mismatch, Options, Stamp, Sums, find};
+use unhoard_dupes::{Mismatch, Options, Stamp, Sums, find, remove_gone};
 
 use super::*;
 use crate::act::{ArchivePlatform, DupeFile, DupeSource, Held, WinPlatform};
@@ -31,6 +31,7 @@ use crate::setup::Closed;
 use crate::walk::WalkScanner;
 
 mod archives;
+mod binned;
 mod duplicates;
 mod forgood;
 mod freeing;
@@ -38,6 +39,7 @@ mod guards;
 mod held;
 mod holders;
 mod journal;
+mod names;
 mod older;
 mod rescan;
 
@@ -114,6 +116,10 @@ impl OnDisk for Stand<'_> {
 
     fn made_for(&self, tree: &Tree) -> bool {
         self.win.made_for(tree)
+    }
+
+    fn is_binned(&self) -> bool {
+        self.win.is_binned()
     }
 }
 
@@ -395,6 +401,7 @@ impl Disk {
         for group in groups {
             let seen = group.members.iter().map(|&member| sums.of(member).unwrap());
             group.seen = seen.collect();
+            group.tree = self.tree.number();
         }
     }
 

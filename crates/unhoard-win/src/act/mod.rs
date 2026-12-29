@@ -32,8 +32,8 @@ pub use archive::ArchivePlatform;
 pub use bin::Receipt;
 pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
 pub use operate::{
-    Altered, LostCopies, Operated, Released, SecondReview, Unkept, Withheld, delete_for_good, free,
-    journal_path, left_without_copy, operate,
+    Altered, LostCopies, NotBegun, Operated, Released, SecondReview, Unkept, Withheld,
+    delete_for_good, free, journal_path, left_without_copy, operate,
 };
 
 use bin::{Cards, Shell};
@@ -61,6 +61,8 @@ pub struct WinPlatform {
     checked: Option<u64>,
     /// Whether the volume gives its files ids that stay theirs.
     lasting: bool,
+    /// Whether what was scanned lies in a Bin, wherever its path leads.
+    binned: bool,
     method: Method,
     /// What was read in the Bin of this volume.
     cards: Mutex<Cards>,
@@ -115,6 +117,7 @@ impl WinPlatform {
             mark,
             checked: facts.checked,
             lasting: facts.lasting_ids(),
+            binned: bin::is_below_a_bin(&item::place_of(&folder)?),
             method,
             cards: Mutex::default(),
             shell: Shell::default(),

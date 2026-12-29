@@ -126,7 +126,7 @@ fn what_was_told_as_lost_goes_without_a_look() {
 
     let (disk, groups) = holders(&["p", "q"]);
     let plan = disk.plan(&["p/dir", "q/dir"], &[]);
-    assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0]);
+    assert_eq!(left_without_copy(&disk.win, &plan, &groups).unwrap(), [0]);
     let done = disk.operated(&plan, &groups);
     assert_eq!(in_bin(done.outcome()), 2, "{:?}", done.outcome().results);
     assert_eq!(deleted(&disk.free(done)), 2);
@@ -424,7 +424,11 @@ fn a_copy_that_failed_once_is_not_looked_at_again() {
 fn a_copy_in_a_folder_that_is_zipped_after_stands_for_the_item() {
     let (disk, groups) = holders(&["p", "q"]);
     let plan = disk.plan(&["p/dir"], &["q/dir"]);
-    assert!(left_without_copy(&disk.win, &plan, &groups).is_empty());
+    assert!(
+        left_without_copy(&disk.win, &plan, &groups)
+            .unwrap()
+            .is_empty()
+    );
 
     let done = disk.operated(&plan, &groups);
 
@@ -737,7 +741,11 @@ fn a_copy_that_can_never_be_found_is_told_as_lost_and_the_item_goes() {
         disk.as_found(&mut groups);
         groups[0].keep = groups[0].members[1];
         let plan = disk.plan(&["p/dir"], &[]);
-        assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0], "{name}");
+        assert_eq!(
+            left_without_copy(&disk.win, &plan, &groups).unwrap(),
+            [0],
+            "{name}"
+        );
         let done = disk.operate(&plan, &groups);
         assert_eq!(in_bin(&done), 1, "{name}: {:?}", done.results);
 
@@ -764,7 +772,7 @@ fn a_folder_with_something_only_in_the_cloud_does_not_stay_as_a_copy() {
     retold(&mut disk, "q/two/data", cloud);
 
     let plan = disk.plan(&["p"], &[]);
-    assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0]);
+    assert_eq!(left_without_copy(&disk.win, &plan, &groups).unwrap(), [0]);
     assert_eq!(lost(&review(&disk, &first)), [["p"]]);
 }
 
@@ -780,7 +788,10 @@ fn a_copy_of_no_known_date_still_stands_for_a_duplicate_that_is_read() {
 
     let plan = disk.plan(&["b/two"], &[]);
 
-    assert_eq!(left_without_copy(&disk.win, &plan, &groups), [0; 0]);
+    assert_eq!(
+        left_without_copy(&disk.win, &plan, &groups).unwrap(),
+        [0; 0]
+    );
 }
 
 /// Trying again helps only if the copy could not be looked at.
@@ -879,7 +890,7 @@ fn after_two_operations_only_one_of_the_two_copies_is_freed() {
             assert_eq!(groups.len(), usize::from(told));
             let plan = disk.plan(&["q/dir"], &[]);
             assert_eq!(
-                left_without_copy(&disk.win, &plan, &groups).len(),
+                left_without_copy(&disk.win, &plan, &groups).unwrap().len(),
                 groups.len()
             );
             let second = disk.operated(&plan, &groups);

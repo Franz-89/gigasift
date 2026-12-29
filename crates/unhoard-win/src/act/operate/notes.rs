@@ -14,6 +14,7 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Sums};
 
 use super::{Names, Over, owned};
+use crate::act::bin::is_a_bin;
 use crate::act::hooks::{Step as Reached, reached};
 
 /// A tree that is asked for the way up from a node here alone, so that the tests can count it.
@@ -50,6 +51,8 @@ pub(super) struct Noted {
 
 #[derive(Debug)]
 struct NotedGroup {
+    /// Its place in the list that it was noted from.
+    index: usize,
     /// As it was found, without its members: they were told by ids of the tree of that moment.
     group: Group,
     /// The place in `members` of the one to keep.
@@ -60,6 +63,8 @@ struct NotedGroup {
 #[derive(Debug)]
 struct Member {
     path: Names,
+    /// Where else its file is, by the other names of it that [`Entries::other_names`] tells.
+    others: Vec<Names>,
     /// What it was when noted, as [`Sums`] tells it. `None` if the tree does not tell enough to
     /// know it again.
     seen: Option<u64>,
@@ -99,10 +104,15 @@ pub(super) struct Entries<'a, L> {
     folders: HashMap<NodeId, Option<u64>>,
     /// Of those, the ones that hold something only in the cloud.
     away: HashSet<NodeId>,
+    /// Whether all of the tree lies in a Bin.
+    all_binned: bool,
+    /// The folders asked about so far, each with whether it lies in a Bin.
+    binned: HashMap<NodeId, bool>,
 }
 
 impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
-    pub(super) fn new(tree: &'a Tree, lasting: L) -> Self {
+    /// `all_binned` is whether what was scanned lies in a Bin itself.
+    pub(super) fn new(tree: &'a Tree, lasting: L, all_binned: bool) -> Self {
         Self {
             tree: Counted(tree),
             lasting,
@@ -110,6 +120,8 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
             sums: Sums::new(tree, lasting),
             folders: HashMap::new(),
             away: HashSet::new(),
+            all_binned,
+            binned: HashMap::new(),
         }
     }
 
@@ -131,6 +143,57 @@ impl<'a, L: Fn(u64) -> bool + Copy> Entries<'a, L> {
     /// for all who ask which copies stay.
     pub(super) fn is_as_seen(&mut self, group: &Group, place: usize) -> bool {
         group.is_as_seen(place, &mut self.sums)
+    }
+
+    /// Whether `node` is or lies in a Bin, and so is no copy that stays, for all who ask: the Bin
+    /// can be emptied any time, by Windows too. Any folder with the name of one is taken for it, as
+    /// nobody tells where in a share a volume starts.
+    pub(super) fn is_in_a_bin(&mut self, node: NodeId) -> bool {
+        if self.all_binned {
+            return true;
+        }
+        let tree = self.tree;
+        let mut way = Vec::new();
+        let mut at = Some(node);
+        let found = loop {
+            let Some(node) = at else { break false };
+            if let Some(&known) = self.binned.get(&node) {
+                break known;
+            }
+            if tree.flags(node).contains(Flags::DIRECTORY) {
+                way.push(node);
+                if is_a_bin(tree.name(node)) {
+                    break true;
+                }
+            }
+            at = tree.parent(node);
+        };
+        self.binned
+            .extend(way.into_iter().map(|node| (node, found)));
+        found
+    }
+
+    /// The other names of the file at `node` that keep its content if this one goes, and that the
+    /// look at the disk can find. Where ids do not last there are none: there a name says nothing
+    /// about which file it is.
+    pub(super) fn other_names(&mut self, node: NodeId) -> Vec<NodeId> {
+        let tree = self.tree;
+        let flags = tree.flags(node);
+        let file_id = tree.file_id(node);
+        if flags.contains(Flags::DIRECTORY) || flags.contains(Flags::LINK) {
+            return Vec::new();
+        }
+        let mut names = tree.nodes_of(file_id);
+        names.retain(|&name| name != node);
+        if names.is_empty() || !(self.lasting)(file_id) {
+            return Vec::new();
+        }
+        names.retain(|&name| {
+            !tree.is_unplaced(name)
+                && !tree.flags(name).contains(Flags::CLOUD)
+                && !self.is_in_a_bin(name)
+        });
+        names
     }
 
     /// What says whether another tree has the same at the same path. `None` if this one does not
@@ -266,24 +329,29 @@ pub(super) struct Again {
 pub(super) const LIKES: usize = 100;
 
 pub(super) struct TakenGroup {
+    /// The place of the group in the list that it was noted from.
+    pub(super) index: usize,
     /// The places in the plan of the items that take from it.
     pub(super) items: Vec<usize>,
-    /// Of these the ones that hold a member or lie in one, but for folders to be zipped, whose
-    /// archive is a copy. Each with where in the copy its like is, or all that may be: nowhere if
-    /// it needs the whole. These may be found in different copies: each content stays somewhere,
-    /// and nobody promised a folder that has them together.
+    /// The paths of the members that they are, hold or lie in. Only of a group that is lost.
+    pub(super) members: Vec<Names>,
+    /// Of the items the ones that hold a member or lie in one, or are another name of one, but for
+    /// folders to be zipped, whose archive is a copy. Each with where in the copy its like is, or
+    /// all that may be: nowhere if it needs the whole. These may be found in different copies: each
+    /// content stays somewhere, and nobody promised a folder that has them together.
     pub(super) needs: Vec<(usize, Arc<[Names]>)>,
     /// The members that stay as far as the tree tells, and if there are any `needs` can be found on
     /// the disk, the suggested one first. Those in a folder to be zipped come last: that is done
-    /// after all the rest.
+    /// after all the rest. A file is there once for each of its names that stays.
     pub(super) stays: Vec<NodeId>,
     /// Nothing stays, or what is taken is no longer as noted.
     pub(super) lost: bool,
 }
 
 impl Noted {
-    /// Of `groups`, those with a member at, below or above one of `items`. `parent_of` is asked
-    /// about each folder once or twice. Once `entries` are stopped it goes no further.
+    /// Of `groups`, those with a member at, below or above one of `items`, by any name of it.
+    /// `parent_of` is asked about each folder once or twice. Once `entries` are stopped it goes no
+    /// further.
     pub(super) fn of<'g, L: Fn(u64) -> bool + Copy>(
         items: &[Item],
         groups: impl IntoIterator<Item = &'g Group>,
@@ -297,11 +365,16 @@ impl Noted {
         let groups = groups.into_iter().take_while(|_| !items.is_empty());
         let go_on = entries.go_on();
         let groups = groups.take_while(|_| go_on());
-        for group in groups {
+        for (index, group) in groups.enumerate() {
             // What a changed member is part of is taken from too, though it is no copy.
             let members = group.members.iter().copied().enumerate();
             let there = members.filter(|&(_, node)| tree.contains(node));
-            if !there.clone().any(|(_, member)| over.touches(member)) {
+            let mut touched = |node| {
+                let mut others = || entries.other_names(node);
+                over.touches(node) || others().into_iter().any(|name| over.touches(name))
+            };
+            let mut asked = there.clone().take_while(|_| go_on());
+            if !asked.any(|(_, member)| touched(member)) {
                 continue;
             }
             let mut found = Vec::new();
@@ -311,13 +384,16 @@ impl Noted {
                 if node == group.keep {
                     keep = Some(found.len());
                 }
+                let others = entries.other_names(node).into_iter();
                 found.push(Member {
                     path: owned(&tree.path(node)),
+                    others: others.map(|name| owned(&tree.path(name))).collect(),
                     seen: entries.known_by(node),
                     copy: entries.is_as_seen(group, place),
                 });
             }
             noted.push(NotedGroup {
+                index,
                 group: Group {
                     members: Vec::new(),
                     seen: Vec::new(),
@@ -370,13 +446,37 @@ impl Noted {
             let mut stays = Vec::new();
             let mut stays_zipped = Vec::new();
             let mut changed = false;
-            for (index, member) in noted.members.iter().enumerate().take_while(|_| go_on()) {
-                let over = taken.over(&member.path);
+            // The paths that something is taken of.
+            let mut parts = Vec::new();
+            // Items at the path of a member that they no longer are, and whether any member is
+            // still there as noted.
+            let mut no_longer = Vec::new();
+            let mut any_there = false;
+            let named = noted
+                .members
+                .iter()
+                .enumerate()
+                .flat_map(|(index, member)| {
+                    let others = member
+                        .others
+                        .iter()
+                        .map(move |path| (index, member, path, false));
+                    iter::once((index, member, &member.path, true)).chain(others)
+                });
+            // The last member that is in `members`, by the first of its names that was found.
+            let mut last = None;
+            for (index, member, path, recorded) in named.take_while(|_| go_on()) {
+                let over = taken.over(path);
                 takes.extend(over.nearest);
                 takes.extend_from_slice(over.below);
+                if over.nearest.is_some() || !over.below.is_empty() {
+                    parts.push(path);
+                }
+                // Chosen by the name that the search told it is read against a copy.
+                let read = over.itself && recorded;
                 needs.extend(
                     over.nearest
-                        .filter(|_| !over.itself)
+                        .filter(|_| !read)
                         .map(|n| (n, Arc::clone(&whole))),
                 );
                 // In a folder that is as the search saw it, the item is what its like in the copy
@@ -385,47 +485,68 @@ impl Noted {
                 // what they were then.
                 match member.copy {
                     true => needs.extend(over.below.iter().take_while(|_| go_on()).map(|&item| {
-                        let path = tree.path(items[item].node);
-                        let like = owned(&path[member.path.len()..]);
+                        let inside = tree.path(items[item].node);
+                        let like = owned(&inside[path.len()..]);
                         (item, Arc::from([like]))
                     })),
                     false => loose.extend_from_slice(over.below),
                 }
-                if !over.below.is_empty() {
-                    // Out of which something is taken: it is no whole copy.
-                    continue;
-                }
-                let found = folders.find(&member.path);
+                let found = folders.find(path);
                 let found = found.zip(member.seen);
                 let found = found.filter(|&(node, seen)| entries.known_by(node) == Some(seen));
+                let found = found.filter(|&(node, _)| recorded || entries.can_be_found(node));
+                // Out of which something is taken: it is no whole copy.
+                let whole = over.below.is_empty();
                 match (found, over.nearest) {
+                    (None, _) if !whole => {}
                     (None, None) => {}
                     (None, Some(item)) => {
                         changed = true;
-                        if over.itself {
-                            again.changed.insert(items[item].node);
+                        if read {
+                            no_longer.push(items[item].node);
                         }
                     }
                     // Of the content of the group nothing goes with it, but it was chosen as one of
                     // its copies.
                     (Some((node, _)), _) if !member.copy => {
-                        if over.itself {
+                        if read && whole {
                             changed = true;
-                            again.changed.insert(node);
+                            no_longer.push(node);
                         }
                     }
                     (Some((node, sum)), nearest) => {
+                        // Still what an item can be, but no copy that stays.
+                        let binned = entries.is_in_a_bin(node);
+                        any_there |= !binned;
                         let first = noted.keep == Some(index);
                         let kept = match nearest {
+                            _ if !whole || binned => None,
                             None => Some(&mut stays),
                             Some(item) => zipped(item).then_some(&mut stays_zipped),
                         };
-                        for list in kept.into_iter().chain([&mut members]) {
+                        if let Some(list) = kept {
                             list.insert(if first { 0 } else { list.len() }, node);
                         }
-                        seen.insert(if first { 0 } else { seen.len() }, sum);
+                        if last.replace(index) != Some(index) {
+                            members.insert(if first { 0 } else { members.len() }, node);
+                            seen.insert(if first { 0 } else { seen.len() }, sum);
+                            // Names that the file was given since.
+                            let mut new = entries.other_names(node);
+                            new.retain(|&name| {
+                                let path = owned(&tree.path(name));
+                                let over = taken.over(&path);
+                                let known = path == member.path || member.others.contains(&path);
+                                !known && over.nearest.is_none()
+                            });
+                            stays.extend(new);
+                        }
                     }
                 }
+            }
+            // With none of the others there it is the last of what the search found, and refused
+            // for its change it could never go.
+            if any_there {
+                again.changed.extend(no_longer);
             }
             stays.append(&mut stays_zipped);
             if !takes.is_empty() {
@@ -455,15 +576,19 @@ impl Noted {
                 }
                 needs.sort_unstable();
                 needs.dedup();
+                let lost = changed || stays.is_empty();
                 again.taken.push(TakenGroup {
+                    index: noted.index,
                     items: takes,
+                    members: parts.into_iter().filter(|_| lost).cloned().collect(),
                     needs,
-                    lost: changed || stays.is_empty(),
+                    lost,
                     stays,
                 });
             }
             if let Some(&keep) = members.first() {
                 again.groups.push(Group {
+                    tree: tree.number(),
                     members,
                     seen,
                     keep,

@@ -3,7 +3,7 @@
 //! and another look at a duplicate and at a copy of it that stays.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -19,8 +19,8 @@ use std::thread;
 use std::time::Duration;
 
 use unhoard_actions::{
-    Action, Failure, FinalPlan, Guard, Irrevocable, Item, Ledger, Outcome, Place, Plan, Platform,
-    Prepared, Status, Verdict, run,
+    Action, Failure, FinalPlan, Guard, Irrevocable, Item, ItemWarning, Ledger, Outcome, Place,
+    Plan, Platform, Prepared, Status, Verdict, run,
 };
 use unhoard_archive::{
     ErrorKind, Facts, Options, Survey, check_unchanged, create, estimate, survey,
@@ -47,6 +47,7 @@ use crate::walk::{join, os_name, verbatim};
 #[cfg(test)]
 mod tests;
 
+mod begun;
 mod forgood;
 mod kept;
 mod notes;
@@ -56,9 +57,13 @@ mod stays;
 use forgood::delete_checked;
 pub use forgood::{LostCopies, SecondReview, delete_for_good};
 
+pub use begun::NotBegun;
 use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
-use kept::{Hold, Kept, Seen, Sight, Standing, Stood, grip, open_journal, plain, shown, sight_of};
+use kept::{
+    Hold, Kept, Seen, Sight, Standing, Stood, grip, open_journal, plain, shown, sight_of,
+    tell_of_the_log,
+};
 use notes::{Again, Entries, Noted};
 use stays::{Archived, Looked, Stays};
 
@@ -72,7 +77,12 @@ use stays::{Archived, Looked, Stays};
 /// of no known date or with several names. For a folder one such file in it is enough, whatever is
 /// taken.
 ///
-/// `platform` must be the one made for the tree of the plan.
+/// Where ids stay with their files, a file that is a member is one under each name that the scan
+/// saw: what takes any of them takes from the group, and the file stays while one of them does.
+///
+/// `platform` must be the one made for the tree of the plan. The groups must have been found in
+/// that tree, else this fails with [`NotBegun::OtherSearch`]: after a new scan the duplicates have
+/// to be searched for again.
 ///
 /// The groups can be older than what was read again into the tree, as [`Outcome::rescan`] asks
 /// for. A member stays only if the tree has it as the search saw it, which
@@ -80,12 +90,33 @@ use stays::{Archived, Looked, Stays};
 /// is a folder with any change in it, nor, where ids do not stay with their files, what was moved
 /// or renamed. Copies that came up since are only known after a new search. Written to with size
 /// and date kept, to the second, a member is not told apart.
-pub fn left_without_copy(platform: &WinPlatform, plan: &Plan<'_>, groups: &[Group]) -> Vec<usize> {
+///
+/// What lies in a Bin is no copy that stays, neither a member that was deleted since nor another
+/// name of one: it goes when the Bin is emptied. So it is for all in a folder with the name of a
+/// Bin, wherever that is, as a share does not tell where a volume starts.
+pub fn left_without_copy(
+    platform: &WinPlatform,
+    plan: &Plan<'_>,
+    groups: &[Group],
+) -> io::Result<Vec<usize>> {
     let tree = plan.tree();
+    check_searched(tree, groups)?;
     let parent_of = |node| tree.parent(node);
     let lasting = |file_id| platform.lasting_id(file_id);
-    let mut entries = Entries::new(tree, lasting);
-    lost_groups(tree, plan.items(), groups, parent_of, &mut entries)
+    let mut entries = Entries::new(tree, lasting, platform.is_binned());
+    Ok(lost_groups(
+        tree,
+        plan.items(),
+        groups,
+        parent_of,
+        &mut entries,
+    ))
+}
+
+/// Refuses groups of duplicates that were not found in `tree`.
+fn check_searched(tree: &Tree, groups: &[Group]) -> Result<(), NotBegun> {
+    let of_tree = groups.iter().all(|group| group.tree == tree.number());
+    of_tree.then_some(()).ok_or(NotBegun::OtherSearch)
 }
 
 /// The groups that `items` take from and of which no copy stays once these are gone. The parents
@@ -99,17 +130,26 @@ fn lost_groups<L: Fn(u64) -> bool + Copy>(
 ) -> Vec<usize> {
     let go_on = entries.go_on();
     let mut over = Over::new(tree, items, parent_of);
+    // Of each member, by its place, the name that the search told and the others.
+    let mut names: Vec<(usize, NodeId, bool)> = Vec::new();
     let mut lost = |group: &Group| {
         let members = group.members.iter().copied().enumerate();
         let members = members.take_while(|_| go_on());
-        let mut there = members.filter(|&(_, node)| tree.contains(node));
-        if !there.clone().any(|(_, node)| over.touches(node)) {
+        names.clear();
+        for (place, node) in members.filter(|&(_, node)| tree.contains(node)) {
+            names.push((place, node, true));
+            let others = entries.other_names(node).into_iter();
+            names.extend(others.map(|name| (place, name, false)));
+        }
+        if !names.iter().any(|&(_, node, _)| over.touches(node)) {
             return false;
         }
         // What is a duplicate itself is read against its copy, whatever the tree tells of that.
-        let needs_look = there.clone().any(|(_, node)| over.needs_look(node));
-        !there.any(|(place, node)| {
+        let mut needs_look = names.iter();
+        let needs_look = needs_look.any(|&(_, node, told)| over.needs_look(node, told));
+        !names.iter().any(|&(place, node, _)| {
             over.leaves(node)
+                && !entries.is_in_a_bin(node)
                 && entries.is_as_seen(group, place)
                 && (!needs_look || entries.can_be_found(node))
         })
@@ -129,6 +169,8 @@ struct Over<'a, F> {
     nearest: HashMap<NodeId, Option<Action>>,
     /// The folders that hold an item.
     around: HashSet<NodeId>,
+    /// Of these the ones that hold one that goes with no archive of its own.
+    around_taken: HashSet<NodeId>,
     items: HashSet<NodeId>,
 }
 
@@ -138,11 +180,13 @@ impl<'a, F: Fn(NodeId) -> Option<NodeId>> Over<'a, F> {
             .iter()
             .map(|item| (item.node, Some(item.action)))
             .collect();
-        let mut around = HashSet::new();
+        let (mut around, mut around_taken) = (HashSet::new(), HashSet::new());
         for item in items {
+            let taken = !matches!(item.action, Action::Zip { .. });
             let mut node = item.node;
             while let Some(parent) = parent_of(node) {
-                if !around.insert(parent) {
+                let first = around.insert(parent);
+                if !(taken && around_taken.insert(parent)) && !first {
                     break;
                 }
                 node = parent;
@@ -153,6 +197,7 @@ impl<'a, F: Fn(NodeId) -> Option<NodeId>> Over<'a, F> {
             parent_of,
             nearest,
             around,
+            around_taken,
             items: items.iter().map(|item| item.node).collect(),
         }
     }
@@ -164,10 +209,13 @@ impl<'a, F: Fn(NodeId) -> Option<NodeId>> Over<'a, F> {
     }
 
     /// Whether an item takes of `member` without being it, and so without being read against a
-    /// copy: one has to be found on the disk by what the tree tells of it.
-    fn needs_look(&mut self, member: NodeId) -> bool {
+    /// copy: one has to be found on the disk by what the tree tells of it. So it is for an item
+    /// that is a member by another name than the one `told` by the search. What is zipped needs
+    /// none.
+    fn needs_look(&mut self, member: NodeId, told: bool) -> bool {
         let taken = !matches!(self.action(member), None | Some(Action::Zip { .. }));
-        self.around.contains(&member) || (taken && !self.items.contains(&member))
+        let read = told && self.items.contains(&member);
+        self.around_taken.contains(&member) || (taken && !read)
     }
 
     /// The action of the item at or above `member`.
@@ -209,8 +257,8 @@ const NOTICE: Duration = Duration::from_millis(20);
 /// [`Skip::Refused`](unhoard_actions::Skip::Refused).
 #[derive(Debug)]
 pub enum Withheld {
-    /// A duplicate of which no other copy stays: each of them is chosen, or holds or lies in
-    /// something that is.
+    /// A duplicate of which no other copy stays by this very plan: there are others, but each of
+    /// them is chosen, or holds or lies in something that is. Leave one of them out of the plan.
     NoCopyStays,
     /// It holds a duplicate, or lies in one, and none of the copies that were to stay is still
     /// there as the tree has it. What takes them is to be reviewed again.
@@ -333,10 +381,21 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// Carries out a reviewed plan on the disk it was made for. Each item is checked against the
 /// scan right before it is moved to the Bin; the folder of a zip is archived beside it first. Of
 /// the chosen items that are in one of `kept_copies`, the groups of duplicates, each is moved
-/// only if a copy that stays is still the same. A chosen item that is in none but holds one of
-/// their members, or lies in one, is moved only if a copy that stays is on the disk right before,
-/// as the tree has it; its content is not read. Neither is asked for in the groups that
-/// [`left_without_copy`] tells of. What fails a check stays where it is.
+/// only if a copy that stays is still the same; if one is in use or no longer the same, the next is
+/// read. A chosen item that is in none but holds one of their members, or lies in one, is moved
+/// only if a copy that stays is on the disk right before, as the tree has it; its content is not
+/// read. What fails a check stays where it is.
+///
+/// Of the groups that [`left_without_copy`] tells of nothing is asked for, and what takes the last
+/// copy goes, with one exception: a member chosen itself stays, with [`Withheld::NoCopyStays`],
+/// while the tree has another one as the search saw it and only this plan takes that one too. So a
+/// plan of the members alone never takes all of them at once.
+///
+/// Where ids stay with their files, another name of a file that is a member counts as that member:
+/// an item that takes it needs a copy on the disk as above, and a member goes without being read
+/// while another name of it stays, which is looked at. The other names of files inside a duplicate
+/// folder are not followed: what takes one of these is moved with no look at the folder, and with
+/// no word if by then the folder and its copies are gone.
 ///
 /// A copy that is not read is not held either: another program can still change it between the look
 /// and the move, and one that was rewritten with its size, date and id kept is not told apart.
@@ -345,9 +404,16 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// were shown at the review, the ones [`left_without_copy`] was asked about: the plan does not
 /// know them, and without them a duplicate is moved like any other item. They can be older than what
 /// was read again into the tree, as there: a member that the tree no longer has as the search saw
-/// it is no copy, and stays if it was chosen itself, until a new search tells what it is now. What
-/// an operation moved is to be taken out of the groups with [`Group::remove`] before the next one:
-/// its number in the tree can go to a new entry, which would be taken for a changed duplicate.
+/// it is no copy. If it was chosen itself it stays while there is another one that is, until a new
+/// search tells what it is now. Groups of an earlier scan are refused: after a new scan the
+/// duplicates have to be searched for again. What an operation moved is to be taken out of the
+/// groups with [`remove_gone`](unhoard_dupes::remove_gone), before the tree is brought up to date
+/// and the next one is planned: its number in the tree can go to a new entry, which would be taken
+/// for a changed duplicate.
+///
+/// One group can lie in the copy of another that stays. Both are not to be carried out in one plan:
+/// it takes one operation for each level, the outer group first, in the order of
+/// [`Report::groups`](unhoard_dupes::Report::groups).
 ///
 /// An item in a folder that is a member and changed since the search can by now have the content
 /// of anything in the copy. So every file there that has the size of the item, or of a file in it,
@@ -358,16 +424,27 @@ fn log_folder_in(data: &Path) -> PathBuf {
 /// On a PC whose data folder for the program is on a disk that keeps no owner of a file (exFAT,
 /// FAT32) no log opens, so nothing is moved.
 ///
-/// The protected places are read anew, and nothing at all is done if one of them no longer
-/// allows an item of the plan. What happened is in
-/// [`Operated::outcome`]: the reason of [`Skip::Refused`](unhoard_actions::Skip::Refused) is a
-/// [`Withheld`]. The tree is brought up to date with
-/// [`Tree::apply`](unhoard_core::tree::Tree::apply) and by reading again what
-/// [`Outcome::rescan`] names.
+/// The protected places are read anew at the start, and once more after the preparation, which can
+/// take minutes. Nothing at all is done if one of them no longer allows an item of the plan, or if
+/// an item has a warning by now that the plan did not show. They are not read again for each item:
+/// a folder that becomes synced while the operation runs, also while it checks the first item, is
+/// not noticed, and what is moved out of it goes in the cloud too. A warning names one synced
+/// folder: if an item was shown with one that it holds, others in it are not told one by one, also
+/// if they are synced only since.
+///
+/// What happened is in [`Operated::outcome`]: the reason of
+/// [`Skip::Refused`](unhoard_actions::Skip::Refused) is a [`Withheld`], and it is stopped with a
+/// [`Stop::Ledger`](unhoard_actions::Stop::Ledger) also if all was done and only the end of the log
+/// may be missing. After a cancellation that is not told. The tree is brought up to date with
+/// [`Tree::apply`](unhoard_core::tree::Tree::apply). What [`Outcome::rescan`] names is no longer
+/// as the tree has it, and no function reads just that: on NTFS a refresh by
+/// [`NtfsScanner`](crate::scanner::NtfsScanner) brings the tree up to date, and anything else takes
+/// a new scan, after which the duplicates have to be searched for again.
 ///
 /// Fails, with nothing done, if `platform` was made for another tree, also one of the same
-/// folder, if an item is now protected or the protected places cannot be read, or if the log
-/// cannot be written or lies in what the plan moves. The log is locked while it runs: another
+/// folder, or the duplicates were found in another one, if an item is now protected or has another
+/// warning, or the protected places cannot be read, or if the log cannot be written or lies in what
+/// the plan moves. [`NotBegun::of`] tells which. The log is locked while it runs: another
 /// operation of the user, in this process or another, fails with [`io::ErrorKind::WouldBlock`].
 ///
 /// ```no_run
@@ -375,9 +452,18 @@ fn log_folder_in(data: &Path) -> PathBuf {
 ///
 /// use unhoard_actions::{Choice, Guard, Irrevocable, Plan, Request, Status};
 /// use unhoard_core::scan::{Progress, Scanner};
+/// use unhoard_dupes::remove_gone;
 /// use unhoard_win::act::places::protected_places;
 /// use unhoard_win::act::{WinPlatform, free, left_without_copy, operate};
 /// use unhoard_win::walk::WalkScanner;
+///
+/// /// Whether the user answers yes, and nothing else.
+/// fn yes(question: &str) -> std::io::Result<bool> {
+///     println!("{question} Type yes to go on.");
+///     let mut answer = String::new();
+///     std::io::stdin().read_line(&mut answer)?;
+///     Ok(answer.trim() == "yes")
+/// }
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let root = Path::new(r"C:\Users\me\Downloads");
@@ -394,18 +480,31 @@ fn log_folder_in(data: &Path) -> PathBuf {
 ///     .map(|node| Request { node, choice: Choice::Recycle })
 ///     .collect();
 /// let plan = Plan::new(&guard, &requests);
-/// let groups = Vec::new();
-/// // Shown with the plan, before anything is done.
-/// let _lost = left_without_copy(&platform, &plan, &groups);
+/// let mut groups = Vec::new();
+/// // Shown before anything is done, the items with their warnings.
+/// for item in plan.items() {
+///     println!("{:?} {:?}", tree.path(item.node), item.warnings);
+/// }
+/// for group in left_without_copy(&platform, &plan, &groups)? {
+///     println!("No copy of the duplicates {group} would stay.");
+/// }
+/// if !yes("Move these to the Bin?")? {
+///     return Ok(());
+/// }
 ///
 /// let operated = operate(&platform, &plan, &groups, &progress)?;
 /// drop((plan, guard));
 /// for done in &operated.outcome().results {
 ///     println!("{:?}", done.status);
 /// }
-/// tree.apply(&operated.outcome().changes);
+/// // Of the duplicates first, while the tree still has what was moved.
+/// let changes = &operated.outcome().changes;
+/// remove_gone(&mut groups, &tree, &[], changes)?;
+/// tree.apply(changes);
 ///
-/// // Only after the user confirmed that there is no way back.
+/// if !yes("Delete for good what is in the Bin now? Nothing brings it back.")? {
+///     return Ok(());
+/// }
 /// let released = free(&platform, operated, Irrevocable::confirmed_by_user(), &progress);
 /// let deleted = released
 ///     .results
@@ -421,7 +520,7 @@ pub fn operate(
     kept_copies: &[Group],
     progress: &Progress,
 ) -> io::Result<Operated<Receipt>> {
-    let folder = log_folder()?;
+    let folder = log_folder().map_err(NotBegun::Log)?;
     let source = DupeSource::new(platform, plan.tree());
     let parts = Parts {
         platform,
@@ -479,6 +578,9 @@ pub(crate) trait OnDisk: Platform {
 
     /// Whether `tree` is the one this platform was made for.
     fn made_for(&self, tree: &Tree) -> bool;
+
+    /// Whether all that was scanned lies in a Bin.
+    fn is_binned(&self) -> bool;
 }
 
 impl OnDisk for WinPlatform {
@@ -492,54 +594,72 @@ impl OnDisk for WinPlatform {
     fn made_for(&self, tree: &Tree) -> bool {
         tree.number() == self.tree_number
     }
+
+    fn is_binned(&self) -> bool {
+        self.binned
+    }
 }
 
-/// [`operate_with`], for a plan that is of this disk and still allowed by the places as
+/// [`operate_if`], for a plan that is of this disk and still allowed by the places as
 /// `places` reads them now.
 pub(crate) fn operate_checked<P: OnDisk, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
-    places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
+    places: impl Fn(&Tree, &Path) -> io::Result<Vec<Place>>,
     folder: &Path,
     progress: &Progress,
 ) -> io::Result<Operated<P::Receipt>>
 where
     P::Held: AsRef<Held>,
 {
-    allowed(parts.platform, plan.tree(), plan.items(), places)?;
-    operate_with(plan, parts, kept_copies, folder, progress)
+    check_searched(plan.tree(), kept_copies)?;
+    let allowed = || allowed(parts.platform, plan.tree(), plan.items(), &places);
+    allowed()?;
+    // Asked again once all is prepared, which can take minutes.
+    operate_if(plan, parts, kept_copies, allowed, folder, progress)
 }
 
 /// Refuses, before anything is done, a tree that the platform was not made for, and items of
-/// which one is no longer allowed by the places as `places` reads them now.
+/// which one is no longer allowed by the places as `places` reads them now, or allowed with
+/// another warning than the one it was shown with.
 fn allowed<P: OnDisk>(
     platform: &P,
     tree: &Tree,
     items: &[Item],
-    places: impl FnOnce(&Tree, &Path) -> io::Result<Vec<Place>>,
+    places: impl Fn(&Tree, &Path) -> io::Result<Vec<Place>>,
 ) -> io::Result<()> {
     if !platform.made_for(tree) {
-        return Err(refused(
-            "the plan is not of the scan that this platform was made for".to_owned(),
-        ));
+        return Err(NotBegun::OtherScan.into());
     }
     let root = PathBuf::from(os_name(tree.name(tree.root())));
     let places = places(tree, &root)?;
     let guard = Guard::new(tree, &places).map_err(io::Error::other)?;
-    let now_refused = |item: &&Item| matches!(guard.verdict(item.node), Verdict::Refused(_));
-    if let Some(item) = items.iter().find(now_refused) {
-        let path = shown(&owned(&tree.path(item.node)));
-        return Err(refused(format!(
-            "{} is protected now, so the plan must be made again",
-            path.display()
-        )));
+    let mut warned = None;
+    for item in items {
+        let node = item.node;
+        let path = || shown(&owned(&tree.path(node)));
+        match guard.verdict(node) {
+            Verdict::Refused(refusal) => {
+                let path = path();
+                return Err(NotBegun::Protected {
+                    node,
+                    path,
+                    refusal,
+                }
+                .into());
+            }
+            Verdict::Warned(warning) if !item.warnings.contains(&ItemWarning::Guard(warning)) => {
+                warned.get_or_insert_with(|| NotBegun::Warned {
+                    node,
+                    path: path(),
+                    warning,
+                });
+            }
+            _ => {}
+        }
     }
-    Ok(())
-}
-
-fn refused(why: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, why)
+    warned.map_or(Ok(()), |why| Err(why.into()))
 }
 
 /// The protected places as they are now.
@@ -558,8 +678,32 @@ pub(crate) struct Parts<'a, P, S> {
 /// Carries out `plan`, writing it down in the log in `folder`. Of the chosen items that are in
 /// one of `kept_copies`, each is moved only if a copy that stays is still the same.
 ///
-/// Fails, with nothing done, if the log cannot be written or lies in what the plan moves.
-pub(crate) fn operate_with<P: OnDisk, S: Source>(
+/// Fails, with nothing done, if the log cannot be written or lies in what the plan moves, or if
+/// `allowed`, asked once all is prepared, says so.
+fn operate_if<P: OnDisk, S: Source>(
+    plan: &Plan<'_>,
+    parts: &Parts<'_, P, S>,
+    kept_copies: &[Group],
+    allowed: impl FnOnce() -> io::Result<()>,
+    folder: &Path,
+    progress: &Progress,
+) -> io::Result<Operated<P::Receipt>>
+where
+    P::Held: AsRef<Held>,
+{
+    let (_held, mut journal) =
+        open_journal(folder, |log| check_outside(plan.tree(), plan.items(), log))
+            .map_err(NotBegun::Log)?;
+    let mut done = carry(plan, parts, kept_copies, allowed, &mut journal, progress)?;
+    let outcome = &mut done.outcome;
+    let statuses = outcome.results.iter().map(|done| &done.status);
+    tell_of_the_log(&mut outcome.stopped, journal.finish(), statuses);
+    Ok(done)
+}
+
+/// [`operate_if`], with a plan that is allowed.
+#[cfg(test)]
+fn operate_with<P: OnDisk, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
@@ -569,19 +713,18 @@ pub(crate) fn operate_with<P: OnDisk, S: Source>(
 where
     P::Held: AsRef<Held>,
 {
-    let (_held, mut journal) =
-        open_journal(folder, |log| check_outside(plan.tree(), plan.items(), log))?;
-    Ok(carry(plan, parts, kept_copies, &mut journal, progress))
+    operate_if(plan, parts, kept_copies, || Ok(()), folder, progress)
 }
 
-/// [`operate_with`], with any ledger.
+/// [`operate_if`], with any ledger.
 fn carry<P: OnDisk, S: Source>(
     plan: &Plan<'_>,
     parts: &Parts<'_, P, S>,
     kept_copies: &[Group],
+    allowed: impl FnOnce() -> io::Result<()>,
     ledger: &mut dyn Ledger,
     progress: &Progress,
-) -> Operated<P::Receipt>
+) -> io::Result<Operated<P::Receipt>>
 where
     P::Held: AsRef<Held>,
 {
@@ -592,10 +735,10 @@ where
     let parent_of = |node| tree.parent(node);
     let hasher = kept.hasher.clone();
     // Shared, so that each folder is summed up once, and only if something asks about it.
-    let mut entries = Entries::new(tree, lasting);
+    let mut entries = Entries::new(tree, lasting, parts.platform.is_binned());
     // Once cancelled each of these stops where it is: nothing is begun then, whatever they say.
     entries.stop_with(Some(progress));
-    let copies = Copies::new(tree, items, kept_copies, &mut entries);
+    let mut copies = Copies::new(tree, items, kept_copies, &mut entries);
     let told = lost_groups(tree, items, kept_copies, parent_of, &mut entries);
     let told: HashSet<usize> = told.into_iter().collect();
     let groups = kept_copies.iter().enumerate();
@@ -675,13 +818,11 @@ where
                 Ok(None)
             }
             _ => {
-                let copy = copies.check(tree, item.node, parts, progress);
-                let copy = copy.map_err(|(why, entry)| {
-                    differs = entry;
-                    why
-                })?;
+                let copy =
+                    copies.check(tree, item.node, &mut stays, parts, progress, &mut unsure)?;
                 // Last, and so right before the item goes.
-                let looked = stays.check(item.node, parts.platform, progress, &mut unsure)?;
+                let mut looked = stays.check(item.node, parts.platform, progress, &mut unsure)?;
+                looked.extend(copy.name);
                 for (place, copy) in looked.iter().enumerate() {
                     let above = (1..=copy.names.len()).map(|length| &copy.names[..length]);
                     let zip = above.into_iter().find(|&names| in_zips.contains_key(names));
@@ -696,7 +837,7 @@ where
                 if !looked.is_empty() {
                     kept.looked.insert(names.clone(), looked);
                 }
-                Ok(Some(copy))
+                Ok(Some((copy.stood, copy.holding)))
             }
         });
         unsure.extend(differs);
@@ -771,6 +912,7 @@ where
             .into()),
         }
     };
+    allowed()?;
     let mut outcome = run(plan, parts.platform, &mut before, ledger, progress);
     drop(holding);
     let moved: HashSet<NodeId> = plan
@@ -815,12 +957,12 @@ where
     // review of what was set aside by then goes by this alone.
     entries.stop_with(None);
     let noted = Noted::of(&set_aside, kept_copies, parent_of, &mut entries);
-    Operated {
+    Ok(Operated {
         noted,
         origin: parts.platform.origin(),
         outcome,
         kept,
-    }
+    })
 }
 
 #[derive(Default)]
@@ -903,15 +1045,57 @@ fn zip<P: Platform, S, T>(
     })
 }
 
-/// The duplicates among what the plan takes, and the copy of each that stays.
+/// The duplicates among what the plan takes, and the copies of each that stay.
 struct Copies<'a> {
     groups: &'a [Group],
-    /// The groups each chosen node is in.
-    of: HashMap<NodeId, Vec<usize>>,
+    /// The groups that each chosen node is a member of.
+    of: HashMap<NodeId, Vec<Chosen>>,
     /// For each of those groups, found once as it can have any number of members.
-    keep: HashMap<usize, Option<NodeId>>,
-    /// The chosen nodes that are no longer what the search found to be a duplicate.
-    changed: HashSet<NodeId>,
+    keepers: HashMap<usize, Keepers>,
+    /// The other names of a chosen file that keep its content.
+    names: HashMap<NodeId, Vec<NodeId>>,
+}
+
+/// The copies of a group that stay.
+struct Keepers {
+    /// The one suggested first, if it stays. Of a file each of its names that stays. One that was
+    /// not as the search saw it, or could not be read, is taken out.
+    nodes: VecDeque<NodeId>,
+    /// The only one of those taken out that is tried again for each item once all are: with `true`
+    /// one that could not be read, and may still be the same.
+    again: Option<(NodeId, bool)>,
+    /// How many members the tree has as the search saw them and out of the Bin, whatever the plan
+    /// does with them.
+    seen: usize,
+}
+
+impl Keepers {
+    /// Whether the tree has another copy than an item, which itself was `counted` as one or not.
+    fn others(&self, counted: bool) -> bool {
+        self.seen > usize::from(counted)
+    }
+}
+
+/// A group that an item is a member of.
+struct Chosen {
+    /// Its place in the list.
+    group: usize,
+    /// Whether the item is no longer as the search saw it.
+    changed: bool,
+    /// Whether it is one of those [`Keepers::seen`] counts.
+    counted: bool,
+}
+
+/// What stands for an item that is about to go.
+struct Checked<H> {
+    /// The entries of the copies that it was read against.
+    stood: Vec<Stood>,
+    /// What holds these.
+    holding: Option<Hold<H>>,
+    /// Whether it was read at all.
+    read: bool,
+    /// Another name of its file that was looked at.
+    name: Option<Arc<Looked>>,
 }
 
 impl<'a> Copies<'a> {
@@ -923,128 +1107,265 @@ impl<'a> Copies<'a> {
     ) -> Self {
         let taken: HashSet<NodeId> = items.iter().map(|item| item.node).collect();
         let mut over = Over::new(tree, items, |node| tree.parent(node));
-        let mut of: HashMap<NodeId, Vec<usize>> = HashMap::new();
-        let mut keep = HashMap::new();
-        let mut changed = HashSet::new();
+        let mut of: HashMap<NodeId, Vec<Chosen>> = HashMap::new();
+        let mut keepers = HashMap::new();
+        let mut names = HashMap::new();
         let go_on = entries.go_on();
         for (index, group) in groups.iter().enumerate() {
             let members = || {
                 let members = group.members.iter().copied().enumerate();
                 members.take_while(|_| go_on())
             };
+            let mut chosen = false;
             for (place, member) in members().filter(|(_, member)| taken.contains(member)) {
-                if !entries.is_as_seen(group, place) {
-                    changed.insert(member);
-                }
-                of.entry(member).or_default().push(index);
-                keep.entry(index).or_insert_with(|| {
-                    // Whether the whole of it is where it was once the plan is carried out.
-                    let mut stays = |&(place, node): &(usize, NodeId)| {
-                        tree.contains(node)
-                            && !over.touches(node)
-                            && entries.is_as_seen(group, place)
-                    };
-                    // The one suggested, if it stays.
-                    let suggested = members().find(|&(_, node)| node == group.keep);
-                    let suggested = suggested.filter(&mut stays);
-                    let copy = suggested.or_else(|| members().find(stays));
-                    copy.map(|(_, node)| node)
+                chosen = true;
+                let changed = !entries.is_as_seen(group, place);
+                let mut others = entries.other_names(member);
+                of.entry(member).or_default().push(Chosen {
+                    group: index,
+                    changed,
+                    counted: !changed && (!others.is_empty() || !entries.is_in_a_bin(member)),
+                });
+                names.entry(member).or_insert_with(|| {
+                    others.retain(|&name| over.leaves(name));
+                    others
                 });
             }
+            if !chosen {
+                continue;
+            }
+            let mut found = Keepers {
+                nodes: VecDeque::new(),
+                again: None,
+                seen: 0,
+            };
+            for (place, member) in members() {
+                if !tree.contains(member) || !entries.is_as_seen(group, place) {
+                    continue;
+                }
+                let mut names = entries.other_names(member);
+                if !entries.is_in_a_bin(member) {
+                    names.insert(0, member);
+                }
+                if names.is_empty() {
+                    continue;
+                }
+                found.seen += 1;
+                // Whether the whole of it is where it was once the plan is carried out.
+                names.retain(|&node| !over.touches(node));
+                let first = found.nodes.len();
+                found.nodes.extend(names);
+                if member == group.keep {
+                    found.nodes.rotate_left(first);
+                }
+            }
+            keepers.insert(index, found);
         }
         Self {
             groups,
             of,
-            keep,
-            changed,
+            keepers,
+            names,
         }
     }
 
-    /// Whether the node is an item that is checked as a duplicate.
-    fn chosen(&self, node: NodeId) -> bool {
-        self.of.contains_key(&node)
-    }
-
-    /// Reads a chosen duplicate and the copy of it that stays, which is held from before it
-    /// is read. Says what the entries of that copy are, none for what is not a chosen
-    /// duplicate. An error comes with the entry that is not as scanned, if that is why.
-    fn check<P: Platform, S: Source>(
-        &self,
+    /// Makes sure that a copy of a chosen duplicate stays: a look at another name of its file, or
+    /// else a copy that is held from before both are read. Nothing is asked of what is no chosen
+    /// duplicate, nor of the last copy that the tree has: the user was told of that one. `differs`
+    /// gets what is not as scanned.
+    fn check<P: Platform, S: Source, L: Fn(u64) -> bool + Copy>(
+        &mut self,
         tree: &Tree,
         node: NodeId,
+        stays: &mut Stays<'_, '_, L>,
         parts: &Parts<'_, P, S>,
         progress: &Progress,
-    ) -> Result<Checked<P::Held>, (Withheld, Option<Names>)>
+        differs: &mut Vec<Names>,
+    ) -> Result<Checked<P::Held>, Withheld>
     where
         P::Held: AsRef<Held>,
     {
-        if self.changed.contains(&node) {
-            return Err((Withheld::Copy(Mismatch::Changed), None));
+        let mut done = Checked {
+            stood: Vec::new(),
+            holding: None,
+            read: false,
+            name: None,
+        };
+        let Some(of) = self.of.get(&node) else {
+            return Ok(done);
+        };
+        if of
+            .iter()
+            .any(|of| of.changed && self.keepers[&of.group].others(of.counted))
+        {
+            return Err(Withheld::Copy(Mismatch::Changed));
         }
-        let mut stood = Vec::new();
-        let mut holding: Option<Hold<P::Held>> = None;
-        for &index in self.of.get(&node).into_iter().flatten() {
+        let names = &self.names[&node];
+        let mut no_name = match stays.by_name(names, parts.platform, progress, differs) {
+            Some(Ok(name)) => {
+                done.name = Some(name);
+                return Ok(done);
+            }
+            Some(Err(why)) => Some(why),
+            None => None,
+        };
+        for &Chosen {
+            group: index,
+            counted,
+            ..
+        } in of
+        {
+            let keepers = self.keepers.get_mut(&index).expect("noted with the node");
             let group = &self.groups[index];
-            let keep = self.keep.get(&index).copied().flatten();
-            let keep = keep.ok_or((Withheld::NoCopyStays, None))?;
-            // `verify` reads nothing of the other members, but would go through all of them.
-            let pair = Group {
-                kind: group.kind,
-                members: vec![keep, node],
-                // The tree was asked about both already.
-                seen: Vec::new(),
-                keep,
-                reason: group.reason,
-                recoverable: group.recoverable,
-                digest: group.digest,
+            let against = |keep| read_against(tree, node, keep, group, parts, progress);
+            let found = keepers.first_that(tree, names, against, progress, differs)?;
+            let Some((stood, held)) = found else {
+                match no_name.take() {
+                    Some(why) => {
+                        differs.push(owned(&tree.path(node)));
+                        return Err(why);
+                    }
+                    None if keepers.others(counted) => return Err(Withheld::NoCopyStays),
+                    None => continue,
+                }
             };
-            let entries = entries(tree, keep);
-            let keeper = entries.first().map(|(names, _)| names.clone());
-            let kinds = entries
-                .iter()
-                .map(|(names, listing)| (names.as_slice(), listing.is_some()));
-            // What reads the copy then tells that it was cancelled.
-            let kinds = kinds.take_while(|_| !progress.is_cancelled());
-            let held = Hold::of(parts.platform, kinds)
-                .map_err(|(_, why)| (Withheld::Kept(mismatch(why)), keeper.clone()))?;
-            let checked = cancellable(progress, |progress| {
-                verify(tree, parts.source, &pair, keep, &[node], progress)
-            });
-            let checked = checked.map_err(|error| match error {
-                VerifyError::Keep(why) => (Withheld::Kept(why), keeper.clone()),
-                other => (Withheld::Group(other), None),
-            })?;
-            for copy in checked {
-                let item = || Some(owned(&tree.path(node)));
-                copy.outcome.map_err(|why| (Withheld::Copy(why), item()))?;
-            }
-            for ((names, listing), file) in entries.into_iter().zip(&held.open) {
-                let seen = match listing {
-                    Some(listing) => Seen::Folder {
-                        same: Same::of(file).map_err(|error| error.to_string()),
-                        listing,
-                    },
-                    None => Seen::File(sight_of(file).map_err(|error| error.to_string())),
-                };
-                stood.push(Stood { names, seen });
-            }
-            match &mut holding {
+            done.read = true;
+            done.stood.extend(stood);
+            match &mut done.holding {
                 Some(holding) => {
                     holding.around.extend(held.around);
                     holding.open.extend(held.open);
                 }
-                None => holding = Some(held),
+                None => done.holding = Some(held),
             }
         }
-        Ok((stood, holding))
+        Ok(done)
     }
+}
+
+/// Why an item was not found to be the same as a copy.
+enum Unlike {
+    /// Because of the copy: another one can do.
+    Copy(Mismatch),
+    /// Whatever the copy. With the path of the item, if that is not as scanned.
+    Item(Withheld, Option<Names>),
+}
+
+impl Keepers {
+    /// What `against` makes of the first copy that is still the same, `None` if there is none to
+    /// ask about. If none is the same, why the last one is not, or one that could not be read and
+    /// may be tried again. `names`, the other names of the item, were looked at in vain.
+    fn first_that<T>(
+        &mut self,
+        tree: &Tree,
+        names: &[NodeId],
+        against: impl Fn(NodeId) -> Result<T, Unlike>,
+        progress: &Progress,
+        differs: &mut Vec<Names>,
+    ) -> Result<Option<T>, Withheld> {
+        let mut failed = None;
+        loop {
+            // Another name stays in the list, for the next items: it may only have been in use.
+            let next = self.nodes.iter().position(|copy| !names.contains(copy));
+            let next = next.and_then(|at| self.nodes.remove(at));
+            let copy = match (next, failed.take()) {
+                (Some(copy), why) => {
+                    failed = why;
+                    copy
+                }
+                (None, Some(why)) => return Err(Withheld::Kept(why)),
+                (None, None) => match self.again {
+                    Some((copy, _)) if !names.contains(&copy) => copy,
+                    _ => return Ok(None),
+                },
+            };
+            let why = match against(copy) {
+                Ok(done) => {
+                    self.nodes.push_front(copy);
+                    return Ok(Some(done));
+                }
+                Err(Unlike::Item(why, entry)) => {
+                    self.nodes.push_front(copy);
+                    differs.extend(entry);
+                    return Err(why);
+                }
+                Err(Unlike::Copy(why)) => why,
+            };
+            if progress.is_cancelled() {
+                return Err(Withheld::Kept(why));
+            }
+            differs.push(owned(&tree.path(copy)));
+            let unread = matches!(why, Mismatch::Io(_));
+            if unread || !matches!(self.again, Some((_, true))) {
+                self.again = Some((copy, unread));
+            }
+            if unread || !matches!(failed, Some(Mismatch::Io(_))) {
+                failed = Some(why);
+            }
+        }
+    }
+}
+
+/// Reads a chosen duplicate and the copy of it at `keep`, which is held from before it is read.
+/// Says what the entries of that copy are.
+fn read_against<P: Platform, S: Source>(
+    tree: &Tree,
+    node: NodeId,
+    keep: NodeId,
+    group: &Group,
+    parts: &Parts<'_, P, S>,
+    progress: &Progress,
+) -> Result<(Vec<Stood>, Hold<P::Held>), Unlike>
+where
+    P::Held: AsRef<Held>,
+{
+    // `verify` reads nothing of the other members, but would go through all of them.
+    let pair = Group {
+        tree: group.tree,
+        kind: group.kind,
+        members: vec![keep, node],
+        // The tree was asked about both already.
+        seen: Vec::new(),
+        keep,
+        reason: group.reason,
+        recoverable: group.recoverable,
+        digest: group.digest,
+    };
+    let entries = entries(tree, keep);
+    let kinds = entries
+        .iter()
+        .map(|(names, listing)| (names.as_slice(), listing.is_some()));
+    // What reads the copy then tells that it was cancelled.
+    let kinds = kinds.take_while(|_| !progress.is_cancelled());
+    let held = Hold::of(parts.platform, kinds).map_err(|(_, why)| Unlike::Copy(mismatch(why)))?;
+    let checked = cancellable(progress, |progress| {
+        verify(tree, parts.source, &pair, keep, &[node], progress)
+    });
+    let checked = checked.map_err(|error| match error {
+        VerifyError::Keep(why) => Unlike::Copy(why),
+        other => Unlike::Item(Withheld::Group(other), None),
+    })?;
+    for copy in checked {
+        let item = || Some(owned(&tree.path(node)));
+        let unlike = |why| Unlike::Item(Withheld::Copy(why), item());
+        copy.outcome.map_err(unlike)?;
+    }
+    let mut stood = Vec::with_capacity(entries.len());
+    for ((names, listing), file) in entries.into_iter().zip(&held.open) {
+        let seen = match listing {
+            Some(listing) => Seen::Folder {
+                same: Same::of(file).map_err(|error| error.to_string()),
+                listing,
+            },
+            None => Seen::File(sight_of(file).map_err(|error| error.to_string())),
+        };
+        stood.push(Stood { names, seen });
+    }
+    Ok((stood, held))
 }
 
 /// The names of an entry, the root first.
 type Names = Vec<Vec<u8>>;
-
-/// The entries of the copy that stays, and what holds them.
-type Checked<H> = (Vec<Stood>, Option<Hold<H>>);
 
 /// The names of every entry of the copy at `keep`, each folder before what it holds, with the
 /// sorted names in it for a folder.

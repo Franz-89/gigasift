@@ -19,8 +19,12 @@ pub enum Kind {
 /// Two or more nodes with the same content.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Group {
+    /// The tree that was searched, by its [`Tree::number`]. The numbers below are those of this
+    /// tree alone: after a new scan the duplicates have to be searched for again.
+    pub tree: u64,
     pub kind: Kind,
-    /// In node order. What an operation moved is to be taken out, with [`Group::remove`].
+    /// In node order. What an operation moved is to be taken out, with
+    /// [`remove_gone`](crate::remove_gone).
     pub members: Vec<NodeId>,
     /// What the search saw of each member, in the same order, as [`Sums`] tells it.
     /// [`Group::is_as_seen`] compares it with a tree.
@@ -36,26 +40,29 @@ pub struct Group {
 #[derive(Debug)]
 pub struct Report {
     /// Delete in this order: a group may lie inside the kept copy of an earlier
-    /// one, which must be compared while it is still whole.
+    /// one, which must be compared while it is still whole. So one plan is not to
+    /// take from both: it takes one operation for each level, the outer group
+    /// first.
     pub groups: Vec<Group>,
     /// Sum over the groups.
     pub recoverable: u64,
     pub unread: Vec<Unread>,
-    /// Replaces the fingerprints given to the search.
+    /// Replaces the fingerprints given to the search. Empty where no file id lasts.
     pub fingerprints: Vec<Fingerprint>,
 }
 
 /// The search stopped on request.
 #[derive(Debug)]
 pub struct Cancelled {
-    /// Give these to the next search to resume.
+    /// Give these to the next search to resume. Empty where no file id lasts.
     pub fingerprints: Vec<Fingerprint>,
 }
 
 /// Searches the tree for files with the same content, reading them through
 /// `source`. `known` spares reading the files that did not change: its entries
 /// are matched by file id, which is unique only within a volume, so the caller
-/// keeps one list per volume.
+/// keeps one list per volume. Those whose id does not last, as
+/// [`Source::lasting_id`] tells, are neither used nor given back.
 ///
 /// `progress` must be new. Its total bytes are an upper bound of what will be
 /// read, and grow when a further pass over some files turns out to be needed.

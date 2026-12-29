@@ -48,6 +48,13 @@ impl Looked {
     }
 }
 
+impl Altered {
+    /// Whether it may still be as it was, and only could not be looked at.
+    fn is_unread(&self) -> bool {
+        matches!(self, Self::InUse | Self::Unreadable(_))
+    }
+}
+
 /// The kind, and the size and date of a file.
 type Told = (Kind, Option<(u64, i64)>);
 
@@ -354,6 +361,33 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
         })
     }
 
+    /// Looks for one of `names`, the other names of an item, each once and in this order. `None`
+    /// if there are none to look for.
+    pub(super) fn by_name<P: Platform>(
+        &mut self,
+        names: &[NodeId],
+        platform: &P,
+        progress: &Progress,
+        differs: &mut Vec<Names>,
+    ) -> Option<Result<Arc<Looked>, Withheld>> {
+        let mut why = None;
+        for &name in names {
+            match self.as_known(name, platform, progress) {
+                Ok(looked) => return Some(Ok(Arc::new(looked))),
+                Err(_) if progress.is_cancelled() => return Some(Err(Withheld::CopyGone)),
+                Err(altered) => {
+                    let names = owned(&self.tree.path(name));
+                    if altered.is_unread() {
+                        let path = shown(&names);
+                        why = Some(Withheld::CopyUnread { path, why: altered });
+                    }
+                    differs.push(names);
+                }
+            }
+        }
+        (!names.is_empty()).then(|| Err(why.unwrap_or(Withheld::CopyGone)))
+    }
+
     fn copy<P: Platform>(
         &mut self,
         place: usize,
@@ -391,7 +425,7 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
                     Err(_) if progress.is_cancelled() => continue,
                     Err(why) => {
                         let names = owned(&self.tree.path(node));
-                        if matches!(why, Altered::InUse | Altered::Unreadable(_)) {
+                        if why.is_unread() {
                             self.wanted[place].unread = Some((names.clone(), why));
                         }
                         differs.push(names);
