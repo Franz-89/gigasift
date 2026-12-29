@@ -480,7 +480,9 @@ pub fn keep_reason(why: KeepReason) -> &'static str {
             "it is not in a folder for passing files, such as Downloads"
         }
         KeepReason::Oldest => "it has gone unchanged the longest",
-        KeepReason::ShortestPath => "it has the shortest path, or comes first by name",
+        KeepReason::ShortestPath => {
+            "it lies in the fewest folders, or has the shortest name, or comes first by name"
+        }
     }
 }
 
