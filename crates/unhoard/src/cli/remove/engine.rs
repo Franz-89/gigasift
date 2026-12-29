@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use unhoard_actions::{FinalPlan, Freeing, Guard, Irrevocable, Outcome, Plan, Stop};
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::Tree;
+use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, protected_places};
 use unhoard_win::act::{
-    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, free,
-    left_without_copy, operate,
+    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, disk_path,
+    estimate_zip, free, left_without_copy, operate,
 };
 use unhoard_win::locate::{Located, roots};
 use unhoard_win::scanner::{Target, method_for};
@@ -26,6 +26,8 @@ pub struct Freed<O> {
     pub results: Vec<Freeing>,
     pub freed: u64,
     pub stopped: Option<Stop>,
+    /// Why something of an item stayed, as its zip does not have it: where the item was, and that.
+    pub lacking: Vec<(Vec<Vec<u8>>, String)>,
     pub left: O,
 }
 
@@ -59,6 +61,20 @@ pub trait Engine {
         plan: &Plan<'_>,
         groups: &[Group],
     ) -> io::Result<Vec<usize>>;
+    /// Where the node is on the disk, with every name as it is.
+    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf;
+    /// Whether something is at the path now.
+    fn is_there(&self, path: &Path) -> bool;
+    /// The expected size of the zip of this folder of the tree.
+    fn estimate(
+        &self,
+        tree: &Tree,
+        node: NodeId,
+        progress: &Progress,
+    ) -> Result<u64, unhoard_archive::Error>;
+    /// The zip made of the item with these names, as in [`Operated::archive`].
+    fn archive(&self, operated: &Self::Operated, item: &[&[u8]]) -> Option<PathBuf>;
+
     fn operate(
         &self,
         platform: &Self::Platform,
@@ -148,6 +164,28 @@ impl Engine for Windows {
         left_without_copy(platform, plan, groups)
     }
 
+    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
+        disk_path(&tree.path(node))
+    }
+
+    fn is_there(&self, path: &Path) -> bool {
+        path.symlink_metadata().is_ok()
+    }
+
+    fn estimate(
+        &self,
+        tree: &Tree,
+        node: NodeId,
+        progress: &Progress,
+    ) -> Result<u64, unhoard_archive::Error> {
+        let estimate = estimate_zip(&tree.path(node), progress)?;
+        Ok(estimate.archive_bytes)
+    }
+
+    fn archive(&self, operated: &Operated<Receipt>, item: &[&[u8]]) -> Option<PathBuf> {
+        operated.archive(item)
+    }
+
     fn operate(
         &self,
         platform: &WinPlatform,
@@ -174,6 +212,7 @@ impl Engine for Windows {
             results: released.results,
             freed: released.freed,
             stopped: released.stopped,
+            lacking: released.lacking,
             left: released.left,
         }
     }

@@ -89,7 +89,7 @@ pub(super) fn delete<E: Engine, T: Talk, O: Write, W: Write>(
     top: usize,
 ) -> Result<Exit, Failure> {
     let mut report = Report::new(args.dry_run, args.permanently);
-    report.command = "duplicates";
+    report.command = Some("duplicates");
     let groups = shown(search, top);
     if groups.is_empty() {
         desk.say(&words::groups_total(0, 0, 0, false, size));

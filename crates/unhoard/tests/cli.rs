@@ -86,13 +86,81 @@ fn volumes_prints_a_table() {
 fn delete(args: &[&str], local: &Path) -> Output {
     let ends = args.contains(&"--dry-run") || !args.contains(&"--yes");
     assert!(ends, "this would use the Recycle Bin of this PC: {args:?}");
+    removal("delete", args, local)
+}
+
+/// As [`delete`].
+fn zip(args: &[&str], local: &Path) -> Output {
+    let ends = args.contains(&"--dry-run") || !args.contains(&"--yes");
+    assert!(ends, "this would use the Recycle Bin of this PC: {args:?}");
+    removal("zip", args, local)
+}
+
+fn removal(command: &str, args: &[&str], local: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_unhoard"))
-        .arg("delete")
+        .arg(command)
         .args(args)
         .env("LOCALAPPDATA", local)
         .stdin(Stdio::null())
         .output()
         .unwrap()
+}
+
+#[test]
+fn zip_writes_nothing_on_every_way_that_ends_before_the_move() {
+    let folder = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let old = folder.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("a.txt"), vec![b'a'; 100_000]).unwrap();
+    let note = folder.path().join("note.txt");
+    std::fs::write(&note, "a note").unwrap();
+    let [old, note] = [&old, &note].map(|path| path.to_str().unwrap());
+    let run = |args: &[&str]| {
+        let output = zip(args, local.path());
+        let left = |folder: &str| std::fs::read_dir(folder).unwrap().count();
+        assert_eq!(left(folder.path().to_str().unwrap()), 2, "{args:?}");
+        assert_eq!(left(old), 1, "{args:?}");
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.code(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+
+    let (code, out, err) = run(&[old, note, "--dry-run", "--json"]);
+    assert_eq!(code, Some(3), "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["command"], "zip");
+    let items = report["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{report}");
+    assert_eq!(items[0]["action"], "zip");
+    assert!(
+        items[0]["zip_to"].as_str().unwrap().ends_with(r"\old.zip"),
+        "{report}"
+    );
+    let expected = items[0]["expected_size"].as_u64().unwrap();
+    assert!(expected > 0 && expected < 100_000, "{report}");
+    assert!(
+        report["refused"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("note.txt"),
+        "{report}"
+    );
+
+    // Nobody is there to say yes.
+    let (code, out, err) = run(&[old]);
+    assert_eq!(code, Some(4), "{err}");
+    assert!(out.starts_with("To zip."), "{out}");
+    assert!(err.contains("Nothing was done"), "{err}");
+
+    let (code, out, err) = run(&[old, "--permanently"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("--permanently needs a terminal"), "{err}");
+
+    assert_usage_error(&["zip"], "nothing to zip");
 }
 
 /// One test for all, so that an elevated run reads the index of the whole drive once.
