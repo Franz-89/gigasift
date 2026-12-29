@@ -12,6 +12,7 @@ use args::{Command, USAGE};
 
 mod args;
 mod duplicates;
+mod log;
 mod scan;
 mod volumes;
 
@@ -40,6 +41,8 @@ enum Failure {
     /// Only where the save is part of what was asked.
     Save(String),
     Scan(PathBuf, ScanError),
+    /// The log of operations cannot be read.
+    Log(String),
     /// What the command was asked cannot be done here.
     Usage(&'static str),
 }
@@ -89,6 +92,10 @@ fn explain(failure: Failure) -> (Option<String>, Exit) {
             let complaint = printable(&complaint);
             (format!("the scan was not saved: {complaint}"), Exit::Failed)
         }
+        Failure::Log(complaint) => {
+            let complaint = printable(&complaint);
+            (format!("cannot read the log: {complaint}"), Exit::Failed)
+        }
         Failure::Usage(complaint) => (complaint.to_string(), Exit::Usage),
         Failure::Scan(target, error) => {
             let exit = match error {
@@ -111,6 +118,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<Exit, Failure> {
         Command::Volumes { json } => volumes::run(json, out)?,
         Command::Scan(args) => scan::run(&args, out)?,
         Command::Duplicates(args) => return duplicates::run(&args, out),
+        Command::Log { json, top } => log::run(json, top, out)?,
         Command::BenchRead(drive) => scan::bench_read(&drive, out)?,
     }
     Ok(Exit::Done)

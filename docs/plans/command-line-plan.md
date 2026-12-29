@@ -74,8 +74,8 @@
 
 ### Task 2.1: `unhoard log`
 
-- [ ] **Passo 1:** test con un registro scritto a mano: voce completa, interrotta, `delete-from-bin`, righe danneggiate (avviso su stderr con il numero, uscita 0), registro assente (elenco vuoto).
-- [ ] **Passo 2:** `log [--top N] [--json]`: le più recenti per prime, 50 se non detto altro; data locale, azione, dimensione, esito, percorso.
+- [x] **Passo 1:** test con un registro scritto a mano: voce completa, interrotta, `delete-from-bin`, righe danneggiate (avviso su stderr con il numero, uscita 0), registro assente (elenco vuoto).
+- [x] **Passo 2:** `log [--top N] [--json]`: le più recenti per prime, 50 se non detto altro; data locale, azione, dimensione, esito, percorso.
 
 ### Task 2.2: `unhoard delete`
 
