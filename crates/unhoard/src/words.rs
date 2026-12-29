@@ -203,10 +203,11 @@ pub fn skip(why: &Skip, context: Context, size: Sizes) -> String {
             "something else is in its place in the Recycle Bin, check there"
         }
         Skip::Replaced => "something else is in its place now, scan again",
-        Skip::Changed if in_bin => {
-            "it was written to after it went to the Recycle Bin, check it there"
-        }
+        Skip::Changed if in_bin => "it changed after it went to the Recycle Bin, check it there",
         Skip::Changed => "it was written to after the scan, scan again",
+        Skip::Unexpected if in_bin => {
+            "something was added to the folder after it went to the Recycle Bin, check it there"
+        }
         Skip::Unexpected => "the folder holds something that the scan did not see, scan again",
         Skip::ContentChanged if in_bin => {
             "something in it changed after it went to the Recycle Bin, check it there"

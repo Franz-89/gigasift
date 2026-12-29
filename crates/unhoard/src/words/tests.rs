@@ -217,6 +217,7 @@ fn a_skip_tells_what_helps_where_it_happened() {
         Skip::Missing,
         Skip::Replaced,
         Skip::Changed,
+        Skip::Unexpected,
         Skip::ContentChanged,
     ];
     for why in &found_otherwise {
@@ -227,6 +228,11 @@ fn a_skip_tells_what_helps_where_it_happened() {
         );
         assert_ne!(in_bin, skip(why, Context::Scan, size));
     }
+    // More than its content can have changed there.
+    assert_eq!(
+        skip(&Skip::Changed, Context::Bin, size),
+        "it changed after it went to the Recycle Bin, check it there"
+    );
 }
 
 #[test]
