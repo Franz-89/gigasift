@@ -554,26 +554,6 @@ fn final_path(item: &File, form: u32) -> io::Result<String> {
     Ok(text(&buffer))
 }
 
-fn trace_told(when: &str, item: &Path) {
-    let grip = hold(item, FILE_READ_ATTRIBUTES, ALL).unwrap();
-    eprintln!("TRACE {when}: {:?}", real_place(&grip).map(drop));
-}
-
-/// Waits until Windows tells this very path for the item, and returns how many ms that took.
-fn until_told(item: &Path) -> u128 {
-    let grip = hold(item, FILE_READ_ATTRIBUTES, ALL).unwrap();
-    let start = Instant::now();
-    loop {
-        match real_place(&grip) {
-            Ok(told) if told == item => return start.elapsed().as_millis(),
-            Ok(told) => panic!("{told:?}"),
-            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
-        }
-        assert!(start.elapsed() < Duration::from_secs(60), "no path told");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// The drive letter or folder where the volume of this place is mounted.
 fn root_of(place: &Path) -> PathBuf {
     let mut root = [0u16; 512];
@@ -2288,25 +2268,9 @@ const NOTHING: Meanwhile = Meanwhile {
 /// Where the held item is, with all the folders around it held as well.
 fn place_held(grip: &File, asked: &dyn Fn()) -> Result<(PathBuf, Vec<File>), No> {
     for _ in 0..3 {
-        let started = std::time::Instant::now();
-        let place = real_place(grip);
-        eprintln!("TRACE ask {place:?}");
-        let place = place.map_err(|_| No::Unknown)?;
+        let place = real_place(grip).map_err(|_| No::Unknown)?;
         asked();
-        eprintln!("TRACE asked after {:?}", started.elapsed());
-        for folder in place.ancestors().skip(1) {
-            if let Err(error) = hold(folder, FILE_LIST_DIRECTORY, NO_DELETE) {
-                eprintln!("TRACE folder {folder:?} {error:?}");
-            }
-        }
         let around = hold_around(&place);
-        eprintln!(
-            "TRACE around {} now {:?} leads {:?} after {:?}",
-            around.is_some(),
-            real_place(grip),
-            hold(&place, FILE_READ_ATTRIBUTES, ALL).map(|found| identity(&found) == identity(grip)),
-            started.elapsed()
-        );
         let same = real_place(grip).is_ok_and(|now| now == place);
         let leads = hold(&place, FILE_READ_ATTRIBUTES, ALL);
         let leads = leads.is_ok_and(|found| identity(&found) == identity(grip));
@@ -2326,10 +2290,7 @@ fn hold_bin(volume: &str, system: &str) -> Result<Vec<File>, No> {
     let sound = |opened: io::Result<File>| {
         let opened = match opened {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            other => other.map_err(|error| {
-                eprintln!("TRACE bin {error:?}");
-                No::Unknown
-            })?,
+            other => other.map_err(|_| No::Unknown)?,
         };
         let kind = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
         let kind = opened.metadata().unwrap().file_attributes() & kind;
@@ -2372,9 +2333,7 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
     // SAFETY: the name is null-terminated, `system` is writable for the length passed, and what is
     // null is not asked for. 3 is a fixed disk.
     unsafe {
-        let kind = GetDriveTypeW(wide(format!("{volume}\\")).as_ptr());
-        eprintln!("TRACE drive {kind}");
-        if kind != 3 {
+        if GetDriveTypeW(wide(format!("{volume}\\")).as_ptr()) != 3 {
             return Err(No::Unknown);
         }
         done(GetVolumeInformationByHandleW(
@@ -2416,7 +2375,6 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
         let asked = answer(ASK, &format!(r"{volume}\"), 30);
         assert_eq!(asked.as_deref(), Some("0"));
         bins = hold_bin(volume, &system)?;
-        eprintln!("TRACE bin after asking {} of {whole}", bins.len());
         if bins.len() < whole {
             return Err(No::Unknown);
         }
@@ -2454,9 +2412,6 @@ fn step_by_step(item: &Path, name: &str, meanwhile: &Meanwhile) -> Result<(PathB
         let read = open_at(folder, card.as_ref(), access, ALL, FILE_OPEN, 0)
             .and_then(|mut card| card.read_to_end(&mut bytes));
         let size = read.ok().and_then(|_| size_told(&bytes));
-        if size.is_none() {
-            eprintln!("TRACE card {bytes:?}");
-        }
         taken = taken.saturating_add(size.ok_or(No::Unknown)?);
     }
     let mut total = 0;
@@ -2791,7 +2746,6 @@ fn the_place_is_asked_twice() {
     drop((grip, held));
     let again = Command::new("mountvol").args([mount, &volume]).status();
     assert!(again.unwrap().success());
-    trace_told("after mountvol", &item);
     // And with nobody writing, whoever only writes its attributes still leads it elsewhere.
     let held = hold(&mounted, FILE_LIST_DIRECTORY, FILE_SHARE_READ).unwrap();
     let writing = hold(&mounted, FILE_WRITE_ATTRIBUTES, ALL).unwrap();
@@ -2804,12 +2758,11 @@ fn the_place_is_asked_twice() {
     set_junction(&writing, Path::new(&back)).unwrap();
     assert!(is_mount(&mounted) && there(&item));
     drop((held, writing));
-    trace_told("after the junction", &item);
-    // Its mount point was rewritten by hand: for a moment Windows can tell no path behind it.
-    let took = until_told(&item);
-    disk.fact(format!(
-        "mount point rewritten: its path told after {took} ms"
-    ));
+    // Written by hand, the mount is not always known to Windows any more: it may have looked while
+    // the folder led elsewhere, and then tells no path for what is behind it. Mount it again.
+    assert!(unmount());
+    let again = Command::new("mountvol").args([mount, &volume]).status();
+    assert!(again.unwrap().success());
 
     // The volume gets its letter back, which is told before any folder: the second time it is
     // the place.
