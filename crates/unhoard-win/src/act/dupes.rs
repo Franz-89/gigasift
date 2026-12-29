@@ -272,7 +272,7 @@ fn refused(why: &str) -> io::Error {
     io::Error::other(why.to_string())
 }
 
-fn bins_below_the_root(tree: &Tree) -> Vec<NodeId> {
+pub(crate) fn bins_below_the_root(tree: &Tree) -> Vec<NodeId> {
     let mut bins = Vec::new();
     let mut folders = vec![tree.root()];
     while let Some(folder) = folders.pop() {

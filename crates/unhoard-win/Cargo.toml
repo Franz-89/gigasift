@@ -16,6 +16,7 @@ unhoard-actions.workspace = true
 unhoard-archive.workspace = true
 unhoard-core.workspace = true
 unhoard-dupes.workspace = true
+unhoard-rules.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -26,6 +27,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_Ioctl",

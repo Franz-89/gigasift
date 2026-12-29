@@ -22,7 +22,7 @@ use crate::walk::{absolute, narrow_id, verbatim};
 mod archive;
 mod bin;
 mod delete;
-mod dupes;
+pub(crate) mod dupes;
 mod hooks;
 mod item;
 mod operate;

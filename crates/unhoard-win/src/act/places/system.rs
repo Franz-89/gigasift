@@ -51,7 +51,7 @@ use crate::volume::volume_of;
 const MOST_LINKS: usize = 63;
 
 /// Where a path really lies.
-pub(super) enum Looked {
+pub(crate) enum Looked {
     /// Every link followed, under the names the disk gives, from the volume.
     Found { real: PathBuf, file: bool },
     /// Nothing is there.
@@ -63,7 +63,7 @@ pub(super) enum Looked {
     Remote,
 }
 
-pub(super) struct Walked {
+pub(crate) struct Walked {
     pub looked: Looked,
     /// The real position of each link followed on the way.
     pub links: Vec<PathBuf>,
@@ -72,7 +72,7 @@ pub(super) struct Walked {
 /// The only place where a spelling becomes a position on the disk. It goes down
 /// one entry at a time and follows the links itself, so that nothing is opened
 /// before it is known where it leads: with `local_only`, never to a server.
-pub(super) fn resolve(path: &Path, local_only: bool) -> Walked {
+pub(crate) fn resolve(path: &Path, local_only: bool) -> Walked {
     let mut links = Vec::new();
     let looked = follow(path, local_only, &mut links);
     Walked { looked, links }
@@ -243,7 +243,7 @@ fn substituted(path: &Path) -> Option<PathBuf> {
     Some(stands_for)
 }
 
-pub(super) struct Entry {
+pub(crate) struct Entry {
     /// As the disk spells it.
     pub name: OsString,
     pub attributes: u32,
@@ -264,7 +264,7 @@ impl Entry {
 
 /// What is at `path` itself, whose folder is already a real position. The
 /// listing of the folder tells it, or else the entry opened by itself.
-pub(super) fn entry(path: &Path) -> io::Result<Entry> {
+pub(crate) fn entry(path: &Path) -> io::Result<Entry> {
     match listed(path) {
         Err(error) if !is_absence(&error) => opened(path),
         answer => answer,
@@ -445,7 +445,7 @@ fn listed(path: &Path) -> io::Result<Entry> {
 }
 
 /// A path of a server, by its spelling or by its drive letter.
-pub(super) fn is_remote(path: &Path) -> bool {
+pub(crate) fn is_remote(path: &Path) -> bool {
     let mut path = path.to_path_buf();
     for _ in 0..=MOST_LINKS {
         path = known_case(path);
@@ -618,6 +618,7 @@ impl Source for Windows {
             program_files,
             folders,
             app_data,
+            ..
         } = known_folders(&known_folder)?;
 
         let mut data = vec![local.join("Unhoard")];
@@ -655,17 +656,23 @@ impl Source for Windows {
     }
 }
 
-pub(super) struct KnownFolders {
+pub(crate) struct KnownFolders {
     pub windows: PathBuf,
     pub profile: PathBuf,
     pub local: PathBuf,
+    pub roaming: PathBuf,
+    pub program_data: PathBuf,
+    pub desktop: PathBuf,
+    pub downloads: PathBuf,
+    /// Documents, pictures, music and videos.
+    pub personal: [PathBuf; 4],
     pub program_files: Vec<PathBuf>,
     pub folders: Vec<PathBuf>,
     pub app_data: Vec<PathBuf>,
 }
 
 /// The folders Windows is asked for, through `find`.
-pub(super) fn known_folders(
+pub(crate) fn known_folders(
     find: &dyn Fn(&GUID) -> io::Result<Option<PathBuf>>,
 ) -> io::Result<KnownFolders> {
     let required = |id: &GUID| {
@@ -687,29 +694,38 @@ pub(super) fn known_folders(
     let around = profile.join("AppData");
     app_data.push(around.clone());
     let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone(), around];
-    for id in [
+    let [program_data, roaming, local_low] = [
         &FOLDERID_ProgramData,
         &FOLDERID_RoamingAppData,
         &FOLDERID_LocalAppDataLow,
-    ] {
-        let folder = required(id)?;
+    ]
+    .map(required);
+    let (program_data, roaming, local_low) = (program_data?, roaming?, local_low?);
+    for folder in [&program_data, &roaming, &local_low] {
         app_data.push(folder.clone());
-        folders.push(folder);
+        folders.push(folder.clone());
     }
-    for (id, name) in [
-        (&FOLDERID_Desktop, "Desktop"),
-        (&FOLDERID_Documents, "Documents"),
-        (&FOLDERID_Downloads, "Downloads"),
-        (&FOLDERID_Pictures, "Pictures"),
-        (&FOLDERID_Music, "Music"),
-        (&FOLDERID_Videos, "Videos"),
-    ] {
-        folders.push(find(id)?.unwrap_or_else(|| profile.join(name)));
-    }
+    let shell = |id: &GUID, name: &str| -> io::Result<PathBuf> {
+        Ok(find(id)?.unwrap_or_else(|| profile.join(name)))
+    };
+    let desktop = shell(&FOLDERID_Desktop, "Desktop")?;
+    let downloads = shell(&FOLDERID_Downloads, "Downloads")?;
+    let personal = [
+        shell(&FOLDERID_Documents, "Documents")?,
+        shell(&FOLDERID_Pictures, "Pictures")?,
+        shell(&FOLDERID_Music, "Music")?,
+        shell(&FOLDERID_Videos, "Videos")?,
+    ];
+    folders.extend([&desktop, &downloads].into_iter().chain(&personal).cloned());
     Ok(KnownFolders {
         windows,
         profile,
         local,
+        roaming,
+        program_data,
+        desktop,
+        downloads,
+        personal,
         program_files,
         folders,
         app_data,
@@ -717,7 +733,7 @@ pub(super) fn known_folders(
 }
 
 /// `None` if this Windows has no such folder.
-fn known_folder(id: &GUID) -> io::Result<Option<PathBuf>> {
+pub(crate) fn known_folder(id: &GUID) -> io::Result<Option<PathBuf>> {
     let mut text = ptr::null_mut();
     // The folder is wanted even if it is not there, to be told as missing.
     // SAFETY: `id` and `text` are valid, and no token means this user.
