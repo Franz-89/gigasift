@@ -196,7 +196,7 @@ fn link_target(parent: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
 
 /// The name a junction or symbolic link leads to, and whether it is relative to its folder.
 /// `None` for other links and for data that does not hold together.
-fn substitute_name(tag: u32, data: &[u8]) -> Option<(Vec<u16>, bool)> {
+pub(crate) fn substitute_name(tag: u32, data: &[u8]) -> Option<(Vec<u16>, bool)> {
     let (names, relative) = match tag {
         IO_REPARSE_TAG_MOUNT_POINT => (16, false),
         IO_REPARSE_TAG_SYMLINK => (20, u32_at(data, 16)? & 1 != 0),

@@ -43,6 +43,7 @@ use unhoard_win::act::{
     ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, freeze_clock,
     misreport,
 };
+use unhoard_win::locate::{Located, Refusal, node, roots};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
 };
@@ -2862,4 +2863,124 @@ fn exfat_refuses_to_tell_the_tag_of_a_reparse_point() {
     // The disk is that of the other tests too, which know what is on it.
     fs::remove_file(&path).unwrap();
     assert_eq!(told, 0);
+}
+
+/// A volume mounted in a folder, whatever its name holds, until this is dropped.
+struct MountedAs(Vec<u16>);
+
+impl MountedAs {
+    fn new(mut root: OsString) -> Self {
+        drive();
+        root.push("\\");
+        let root = wide(root);
+        let volume = wide(expected("UNHOARD_TEST_VOLUME"));
+        // SAFETY: both names are null-terminated.
+        done(unsafe { SetVolumeMountPointW(root.as_ptr(), volume.as_ptr()) });
+        Self(root)
+    }
+}
+
+impl Drop for MountedAs {
+    fn drop(&mut self) {
+        // SAFETY: the name is null-terminated.
+        unsafe { DeleteVolumeMountPointW(self.0.as_ptr()) };
+    }
+}
+
+/// The test disk without its letter, which it gets back when this is dropped.
+struct Unlettered(Vec<u16>);
+
+impl Unlettered {
+    fn new(letter: &Path) -> Self {
+        assert_eq!(drive().0, letter);
+        let letter = wide(letter);
+        // SAFETY: the name is null-terminated.
+        done(unsafe { DeleteVolumeMountPointW(letter.as_ptr()) });
+        Self(letter)
+    }
+}
+
+impl Drop for Unlettered {
+    fn drop(&mut self) {
+        let volume = wide(expected("UNHOARD_TEST_VOLUME"));
+        // SAFETY: both names are null-terminated.
+        done(unsafe { SetVolumeMountPointW(self.0.as_ptr(), volume.as_ptr()) });
+    }
+}
+
+/// That the path, as typed, is found as `item`, to be scanned from `root`, and is in that scan.
+#[track_caller]
+fn assert_typed(volume: &Volume, typed: &Path, root: &Path, item: &Path) {
+    let (found, failed) = roots(&[typed.to_path_buf()]);
+    assert!(failed.is_empty(), "{}: {failed:?}", volume.file_system);
+    let expected = Located {
+        root: root.to_path_buf(),
+        items: vec![item.to_path_buf()],
+    };
+    // Paths that differ in case are equal to the standard library on no system, but say so.
+    let text = |found: &Located| format!("{found:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(text(&found[0]), text(&expected), "{}", volume.file_system);
+    let tree = walk(&found[0].root, volume).tree;
+    assert!(node(&tree, &found[0].items[0]).is_some(), "{found:?}");
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn typed_paths_are_found_on_every_file_system() {
+    let (root, volume) = drive();
+    let folder = root.join("typed paths");
+    let sub = folder.join("Some Folder");
+    fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("Read Me.txt");
+    let at_root = root.join("At The Root.txt");
+    fs::write(&file, "content").unwrap();
+    fs::write(&at_root, "content").unwrap();
+    let upper = |path: &Path| PathBuf::from(path.to_str().unwrap().to_uppercase());
+    let lower = |path: &Path| PathBuf::from(path.to_str().unwrap().to_lowercase());
+
+    assert_typed(&volume, &upper(&file), &sub, &file);
+    assert_typed(&volume, &lower(&at_root), &root, &at_root);
+
+    // A mount folder whose name is no text, beside the one that it would become as text.
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let real = fs::canonicalize(temporary.path()).unwrap();
+    let real = PathBuf::from(real.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let half: Vec<u16> = "mount-".encode_utf16().chain([0xD800]).collect();
+    let mount = real.join(OsString::from_wide(&half));
+    let decoy = real.join("mount-\u{FFFD}");
+    fs::create_dir(&mount).unwrap();
+    fs::create_dir_all(decoy.join(r"typed paths\Some Folder")).unwrap();
+    fs::write(decoy.join(r"typed paths\Some Folder\Read Me.txt"), "decoy").unwrap();
+    let mounted = MountedAs::new(mount.clone().into_os_string());
+    let through = mount.join(r"typed paths\some folder\read me.txt");
+
+    // With a letter the volume is told by it, however it was reached.
+    assert_typed(&volume, &through, &sub, &file);
+    let (found, failed) = roots(std::slice::from_ref(&mount));
+    assert!(found.is_empty(), "{found:?}");
+    let why = failed[0]
+        .1
+        .get_ref()
+        .and_then(|why| why.downcast_ref::<Refusal>());
+    assert_eq!(why, Some(&Refusal::MountedVolume), "{failed:?}");
+
+    let unlettered = Unlettered::new(&root);
+    let inside = mount.join("typed paths").join("Some Folder");
+    assert_typed(&volume, &through, &inside, &inside.join("Read Me.txt"));
+    let mut top = mount.clone().into_os_string();
+    top.push("\\");
+    let typed = mount.join("at the root.txt");
+    assert_typed(
+        &volume,
+        &typed,
+        Path::new(&top),
+        &mount.join("At The Root.txt"),
+    );
+    drop(unlettered);
+    drop(mounted);
+
+    // The disk is that of the other tests too, which know what is on it.
+    fs::remove_dir_all(&folder).unwrap();
+    fs::remove_file(&at_root).unwrap();
 }
