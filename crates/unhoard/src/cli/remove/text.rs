@@ -72,12 +72,12 @@ fn included<'p>(text: &mut String, pairs: impl IntoIterator<Item = (&'p str, &'p
 }
 
 /// The zip that a folder is to get.
-fn planned(zip: &Zip) -> String {
+fn planned(zip: &Zip, takes: u64) -> String {
     match &zip.expected {
         Ok(expected) => {
-            let saved = zip.holds.saturating_sub(*expected);
-            let saved = (saved > 0).then(|| size(saved));
-            words::zip_to(&zip.to, &size(*expected), saved.as_deref())
+            let apart = size(takes.abs_diff(*expected));
+            let change = words::zip_change(takes.cmp(expected), &apart);
+            words::zip_to(&zip.to, &size(*expected), &change)
         }
         Err(why) => words::zip_untold(&zip.to, why),
     }
@@ -88,17 +88,18 @@ pub fn zips(report: &Report) -> String {
     let mut text = String::new();
     let mut written = (0..report.items.len())
         .filter_map(|at| {
-            let (path, bytes) = report.items[at].zip.as_ref()?.made.as_ref()?;
-            Some((at, path, *bytes))
+            let zip = report.items[at].zip.as_ref()?;
+            Some((at, zip, zip.made?))
         })
         .peekable();
     if written.peek().is_some() {
         heading(&mut text, words::ZIPS_WRITTEN);
     }
-    for (at, path, bytes) in written {
-        add(&mut text, &format!("{:>12}  {path}", size(bytes)));
-        if !report.is_at(at, Now::InBin) && !report.is_at(at, Now::Deleted) {
+    for (at, zip, bytes) in written {
+        add(&mut text, &format!("{:>12}  {}", size(bytes), zip.to));
+        if zip.stays {
             note(&mut text, words::BOTH_ARE_THERE);
+            note(&mut text, &words::how_to_remove(&report.items[at].path));
         }
     }
     text
@@ -116,7 +117,7 @@ pub fn list(report: &Report) -> String {
         for item in &report.items {
             entry(&mut text, item);
             if let Some(zip) = &item.zip {
-                note(&mut text, &planned(zip));
+                note(&mut text, &planned(zip, item.size));
             }
             warnings(&mut text, item);
         }
@@ -139,13 +140,18 @@ pub fn list(report: &Report) -> String {
         (Verb::Delete, items) => words::to_bin_in_all(items, &size(report.to_bin)),
         (Verb::Zip, 0) => words::NOTHING_TO_ZIP.to_owned(),
         (Verb::Zip, items) => {
-            let written = report.expected().map(|(_, bytes)| bytes);
-            let written = written.fold(0, u64::saturating_add);
-            let untold = report.expected().count() < items;
-            words::to_zip_in_all(items, &size(report.to_bin), &size(written), untold)
+            let told = report.planned_zips();
+            let told: Vec<u64> = told.filter_map(|zip| zip.expected.clone().ok()).collect();
+            let written = told.iter().copied().fold(0, u64::saturating_add);
+            let written = (!told.is_empty()).then(|| size(written));
+            let untold = told.len() < items;
+            words::to_zip_in_all(items, &size(report.to_bin), written.as_deref(), untold)
         }
     };
     heading(&mut text, &sum);
+    if report.verb == Verb::Zip && !report.items.is_empty() {
+        add(&mut text, words::ZIP_DOES_NOT_KEEP);
+    }
     text
 }
 

@@ -81,6 +81,19 @@ pub fn estimates<E: Engine, T: Talk, O: Write, W: Write>(
             }
         }
         if unfit.is_empty() {
+            // Right before the list: a zip can have been made since the scan.
+            for item in plan.items() {
+                let mut zip = engine.disk_path(tree, item.node).into_os_string();
+                zip.push(".zip");
+                if engine.is_there(Path::new(&zip)) {
+                    let path = joined(tree.path(item.node));
+                    let there = ErrorKind::Exists(zip_of(&path).into());
+                    refuse(report, path, &there.into());
+                    unfit.insert(item.node);
+                }
+            }
+        }
+        if unfit.is_empty() {
             break;
         }
         // What was inside one of these may now be an item of its own.
@@ -118,17 +131,18 @@ fn is_taken(tree: &Tree, node: NodeId, names: &mut HashMap<NodeId, HashSet<Strin
 /// Tells of each volume whose free space the zips to be written do not fit in: what is zipped
 /// stays on it until the Bin is emptied.
 pub fn check_space<E: Engine>(engine: &E, report: &mut Report) {
-    // By volume: its root, what is free there, and what the zips are expected to take.
-    let mut volumes: BTreeMap<u64, (String, u64, u64)> = BTreeMap::new();
-    for (folder, expected) in report.expected() {
-        let Ok(volume) = engine.volume_of(Path::new(folder)) else {
+    // By the root of the volume: what is free there, and what the zips are expected to take.
+    let mut volumes: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for zip in report.planned_zips() {
+        let Ok(volume) = engine.volume_of(&zip.folder) else {
             continue;
         };
-        let entry = volumes.entry(volume.volume_id);
-        let (.., sum) = entry.or_insert((volume.root, volume.free, 0));
+        let (_, sum) = volumes.entry(volume.root).or_insert((volume.free, 0));
+        // Where nobody can tell, it is at most what the folder holds.
+        let expected = zip.expected.as_ref().copied().unwrap_or(zip.holds);
         *sum = sum.saturating_add(expected);
     }
-    for (root, free, expected) in volumes.into_values() {
+    for (root, (free, expected)) in volumes {
         // As much as the library asks for, as an estimate can fall short.
         let needed = expected
             .saturating_add(expected / 20)

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::mem;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use unhoard_actions::{
@@ -129,10 +129,14 @@ pub struct Zip {
     /// Where it goes, or went.
     pub to: String,
     pub expected: Expected,
+    /// The folder on the disk, with every name as it is.
+    pub folder: PathBuf,
     /// What the folder holds.
     pub holds: u64,
-    /// Where it is and how large, once it was written.
-    pub made: Option<(String, u64)>,
+    /// How large it is, once it was written.
+    pub made: Option<u64>,
+    /// The folder is known to be where it was.
+    pub stays: bool,
 }
 
 /// Something that nothing will be done to.
@@ -221,6 +225,16 @@ fn files(tree: &Tree, node: NodeId) -> Option<u64> {
     }
 }
 
+/// Whether an item that had this status is certainly still where it was.
+fn stays(status: &Status) -> bool {
+    match status {
+        Status::Skipped(why) => {
+            !matches!(why, Skip::Missing | Skip::Replaced | Skip::Unreadable(_))
+        }
+        _ => false,
+    }
+}
+
 fn owned(path: &[&[u8]]) -> Names {
     path.iter().map(|name| name.to_vec()).collect()
 }
@@ -294,7 +308,13 @@ impl Report {
     }
 
     /// Tells what zip each item of the group gets, from the sizes that were estimated.
-    pub fn zips(&mut self, group: &Group, plan: &Plan<'_>, expected: &HashMap<NodeId, Expected>) {
+    pub fn zips(
+        &mut self,
+        group: &Group,
+        plan: &Plan<'_>,
+        expected: &HashMap<NodeId, Expected>,
+        folder: impl Fn(NodeId) -> PathBuf,
+    ) {
         let tree = plan.tree();
         for (at, item) in group.clone().zip(plan.items()) {
             let Some(expected) = expected.get(&item.node) else {
@@ -304,18 +324,17 @@ impl Report {
             entry.zip = Some(Zip {
                 to: zip_of(&entry.path),
                 expected: expected.clone(),
+                folder: folder(item.node),
                 holds: tree.totals(item.node).logical,
                 made: None,
+                stays: false,
             });
         }
     }
 
-    /// The folder and the expected size of each zip that could be estimated.
-    pub fn expected(&self) -> impl Iterator<Item = (&str, u64)> {
-        self.items.iter().filter_map(|item| {
-            let expected = item.zip.as_ref()?.expected.as_ref().ok()?;
-            Some((item.path.as_str(), *expected))
-        })
+    /// The zips that are to be written.
+    pub fn planned_zips(&self) -> impl Iterator<Item = &Zip> {
+        self.items.iter().filter_map(|item| item.zip.as_ref())
     }
 
     pub fn short_of_space(&mut self, text: String) {
@@ -323,9 +342,12 @@ impl Report {
     }
 
     /// A zip that was written, whatever then became of its folder.
-    pub fn made(&mut self, at: usize, zip: &Path, size: u64) {
-        if let Some(wanted) = &mut self.items[at].zip {
-            wanted.made = Some((zip.to_string_lossy().into_owned(), size));
+    pub fn made(&mut self, at: usize, size: u64) {
+        let entry = &mut self.items[at];
+        if let Some(wanted) = &mut entry.zip {
+            wanted.made = Some(size);
+            // Something was done, whether or not the folder went.
+            entry.touched = true;
         }
     }
 
@@ -363,6 +385,9 @@ impl Report {
     pub fn moved<R>(&mut self, group: &Group, outcome: &Outcome<R>) {
         for (at, done) in group.clone().zip(&outcome.results) {
             self.settle(at, Fate::of(&done.status, Context::Scan));
+            if let Some(zip) = &mut self.items[at].zip {
+                zip.stays = stays(&done.status);
+            }
         }
         self.in_bin.insert(group.start, outcome.in_bin);
         self.stop(outcome.stopped.as_ref());
@@ -553,6 +578,12 @@ impl Report {
         self.stopped = Some(words::CANCELLED_NAME);
     }
 
+    /// Whether something that was to be done was not.
+    pub fn has_undone(&self) -> bool {
+        let mut fates = self.items.iter().map(|item| item.fate.as_ref());
+        fates.any(|fate| fate.is_none_or(|fate| fate.undone))
+    }
+
     /// Tells of the items that no operation was begun for.
     pub fn not_reached(&mut self) {
         for entry in self.items.iter_mut().filter(|entry| entry.fate.is_none()) {
@@ -663,8 +694,8 @@ impl Report {
                 let made = zip.and_then(|zip| zip.made.as_ref());
                 object["zip_to"] = json!(zip.map(|zip| &zip.to));
                 object["expected_size"] = json!(zip.and_then(|zip| zip.expected.as_ref().ok()));
-                object["archive"] = json!(made.map(|(path, _)| path));
-                object["archive_size"] = json!(made.map(|(_, size)| size));
+                object["archive"] = json!(made.and(zip).map(|zip| &zip.to));
+                object["archive_size"] = json!(made);
             }
             object
         });

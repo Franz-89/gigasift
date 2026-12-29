@@ -33,6 +33,8 @@ type Entries = BTreeMap<String, State>;
 
 #[derive(Default)]
 pub struct Disk {
+    /// What files take on the disk, where that is not what they hold.
+    pub allocated: HashMap<String, u64>,
     pub entries: Entries,
     /// By the receipt: where it was, and the entries with their old paths.
     pub bin: BTreeMap<u64, (String, Entries)>,
@@ -136,6 +138,12 @@ pub struct Pc {
     pub bin_fails: HashMap<String, Failure>,
     pub lost_copies: Vec<Vec<Vec<u8>>>,
 
+    /// Drives with another free space than the rest.
+    pub free_on: HashMap<String, u64>,
+    /// What the Bin turns out not to take only when it is moved.
+    pub late_no_bin: HashMap<String, NoBin>,
+    /// Its zips are told with the prefix that keeps a long path as it is.
+    pub verbatim_archive: bool,
     /// Folders whose zip no estimate can be made of.
     pub untold: HashSet<String>,
     /// Folders that hold what a zip would not keep, as only reading them tells.
@@ -201,6 +209,7 @@ impl Pc {
         for (path, state) in disk.entries.iter().filter(|(path, _)| is_below(path, root)) {
             let (folder, name) = path.rsplit_once('\\').unwrap();
             ids.insert(path, state.file_id);
+            let allocated = disk.allocated.get(path).copied();
             builder.add(&Record {
                 file_id: state.file_id,
                 links: &[Link {
@@ -208,7 +217,7 @@ impl Pc {
                     name: name.as_bytes(),
                 }],
                 logical: state.logical,
-                allocated: state.logical,
+                allocated: allocated.unwrap_or(state.logical),
                 modified: state.modified,
                 flags: match state.kind {
                     Kind::File => Flags::default(),
@@ -340,6 +349,9 @@ impl Platform for Mounted<'_> {
     }
 
     fn recycle(&self, held: Held) -> Result<Option<u64>, RecycleError> {
+        if let Some(&why) = self.0.late_no_bin.get(&held.path) {
+            return Err(RecycleError::NoBin(why));
+        }
         if let Some(why) = self.0.fails.borrow_mut().remove(&held.path) {
             return Err(RecycleError::Failed(why));
         }
@@ -462,13 +474,15 @@ impl<'a> Engine for &'a Pc {
     }
 
     fn volume_of(&self, path: &Path) -> Result<Volume, ScanError> {
+        let root = path.to_str().unwrap()[..3].to_owned();
+        let free = self.free_on.get(&root).copied().or(self.free_space);
         Ok(Volume {
-            root: path.to_str().unwrap()[..3].to_owned(),
+            root,
             label: String::new(),
             file_system: "NTFS".to_owned(),
             volume_id: 7,
             total: 1 << 40,
-            free: self.free_space.unwrap_or(1 << 39),
+            free: free.unwrap_or(1 << 39),
             kind: DriveKind::Fixed,
             rotational: None,
         })
@@ -557,6 +571,16 @@ impl<'a> Engine for &'a Pc {
         Ok(Mounted(self))
     }
 
+    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
+        path(&tree.path(node)).into()
+    }
+
+    fn is_there(&self, path: &Path) -> bool {
+        let path = path.to_str().unwrap();
+        let disk = self.disk.borrow();
+        disk.entries.keys().any(|at| at.eq_ignore_ascii_case(path))
+    }
+
     /// Half of what the folder holds.
     fn estimate(
         &self,
@@ -579,7 +603,9 @@ impl<'a> Engine for &'a Pc {
     }
 
     fn archive(&self, operated: &Operated, item: &[&[u8]]) -> Option<PathBuf> {
-        operated.zips.get(&path(item)).map(PathBuf::from)
+        let zip = operated.zips.get(&path(item))?;
+        let prefix = if self.verbatim_archive { r"\\?\" } else { "" };
+        Some(format!("{prefix}{zip}").into())
     }
 
     fn operate(
@@ -603,6 +629,7 @@ impl<'a> Engine for &'a Pc {
             let folder = path(&tree.path(item.node));
             let zip = format!("{folder}.zip");
             if self.unfinished.contains(&folder) {
+                self.note(format!("unfinished {folder}"));
                 return Err(Withheld::Partial {
                     file: format!("{zip}.part").into(),
                     why: Box::new(Withheld::Panicked("boom".to_owned())),

@@ -19,6 +19,7 @@
     )
 )]
 
+use std::cmp::Ordering;
 use std::io;
 use std::path::Path;
 
@@ -1307,30 +1308,46 @@ pub const NOTHING_TO_ZIP: &str = "Nothing to zip.";
 pub const ZIPS_WRITTEN: &str = "Zips written:";
 pub const BOTH_ARE_THERE: &str = "the folder stays where it is: both are there now";
 
-/// `saved` is `None` if the zip is expected to take no less than the folder.
-pub fn zip_to(to: &str, expected: &str, saved: Option<&str>) -> String {
-    let saves = match saved {
-        Some(saved) => format!("saves about {saved}"),
-        None => "saves nothing".to_owned(),
-    };
-    format!("zip: {to}, about {expected}, {saves}")
+pub const ZIP_DOES_NOT_KEEP: &str =
+    "A zip does not keep owners, permissions, or whether a file is read-only or hidden.";
+
+/// How the zip is expected to compare with what the folder takes on the disk, which is `takes` to
+/// the zip.
+pub fn zip_change(takes: Ordering, apart: &str) -> String {
+    match takes {
+        Ordering::Greater => format!("saves about {apart}"),
+        Ordering::Less => format!("about {apart} larger than what the folder takes"),
+        Ordering::Equal => "about as much as the folder takes".to_owned(),
+    }
+}
+
+pub fn zip_to(to: &str, expected: &str, change: &str) -> String {
+    format!("zip: {to}, about {expected}, {change}")
+}
+
+pub fn how_to_remove(folder: &str) -> String {
+    format!("to remove the folder: unhoard delete \"{folder}\"")
 }
 
 pub fn zip_untold(to: &str, why: &str) -> String {
     format!("zip: {to}, its size cannot be told beforehand: {why}")
 }
 
-/// `untold` is whether some zip is not in `written`, as its size could not be told.
-pub fn to_zip_in_all(items: usize, bytes: &str, written: &str, untold: bool) -> String {
+/// `written` is `None` if no size could be told, and `untold` whether some zip is not in it.
+pub fn to_zip_in_all(items: usize, bytes: &str, written: Option<&str>, untold: bool) -> String {
     let items = counted(items as u64, "item", "items");
     let but = if untold {
         ", not counting those whose size cannot be told"
     } else {
         ""
     };
+    let written = match written {
+        Some(written) => format!("About {written} of zips will be written{but}."),
+        None => "The size of the zips cannot be told beforehand.".to_owned(),
+    };
     format!(
-        "{items}, {bytes}. About {written} of zips will be written{but}. The folders go to the \
-         Recycle Bin, so their space is free only once it is emptied."
+        "{items}, {bytes}. {written} The folders go to the Recycle Bin, so their space is free \
+         only once it is emptied."
     )
 }
 

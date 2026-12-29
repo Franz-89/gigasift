@@ -36,6 +36,7 @@ fn a_plain_zip_reads_like_this() {
                             zip: C:\dl\photos.zip, about 1.0 MiB, saves about 1.0 MiB
 
 2 items, 6.0 MiB. About 3.0 MiB of zips will be written. The folders go to the Recycle Bin, so their space is free only once it is emptied.
+A zip does not keep owners, permissions, or whether a file is read-only or hidden.
 
 Zips written:
      2.0 MiB  C:\dl\old.zip
@@ -165,20 +166,186 @@ fn ctrl_c_while_estimating_does_nothing() {
 
 #[test]
 fn a_zip_is_named_also_when_the_folder_did_not_go() {
-    let pc = Pc::new(folders);
-    let failed = Wrong::Other("the Bin would not have it".to_owned());
-    pc.fails.borrow_mut().insert(OLD.to_owned(), failed);
+    let mut pc = Pc::new(folders);
+    pc.late_no_bin.insert(OLD.to_owned(), NoBin::TooLarge);
 
     let ran = zip(&pc, &[OLD, PHOTOS], Some(&["yes"]));
 
     assert_eq!(ran.exit, 3);
-    let zips = r"Zips written:
+    let zips = r#"Zips written:
      2.0 MiB  C:\dl\old.zip
                             the folder stays where it is: both are there now
+                            to remove the folder: unhoard delete "C:\dl\old"
      1.0 MiB  C:\dl\photos.zip
-";
+"#;
     assert!(ran.out.contains(zips), "{}", ran.out);
     assert!(is_there(&pc, OLD) && is_there(&pc, OLD_ZIP));
+}
+
+#[test]
+fn nothing_is_said_of_a_folder_that_may_not_be_where_it_was() {
+    let pc = Pc::new(folders);
+    let failed = Wrong::Other("the Bin would not have it".to_owned());
+    pc.fails.borrow_mut().insert(OLD.to_owned(), failed);
+
+    let ran = zip(&pc, &[OLD], Some(&["yes"]));
+
+    assert!(
+        ran.out.contains("2.0 MiB  C:\\dl\\old.zip\n"),
+        "{}",
+        ran.out
+    );
+    assert!(!ran.out.contains("both are there"), "{}", ran.out);
+    assert!(!ran.out.contains("unhoard delete"), "{}", ran.out);
+}
+
+/// The zip is something done, though the folder did not go.
+#[test]
+fn a_zip_written_of_a_folder_that_stayed_is_partly_done() {
+    let pc = Pc::new(folders);
+    let failed = Wrong::Other("no".to_owned());
+    pc.fails.borrow_mut().insert(OLD.to_owned(), failed);
+    assert_eq!(zip(&pc, &[OLD], Some(&["yes"])).exit, 3);
+
+    let mut pc = Pc::new(folders);
+    pc.late_no_bin.insert(OLD.to_owned(), NoBin::TooLarge);
+    assert_eq!(zip(&pc, &[OLD], Some(&["yes"])).exit, 3);
+}
+
+#[test]
+fn ctrl_c_is_told_when_it_leaves_an_unfinished_zip() {
+    let mut pc = Pc::new(folders);
+    pc.unfinished.insert(OLD.to_owned());
+    pc.on("unfinished ", Pc::press);
+
+    let ran = zip(&pc, &[OLD, "--permanently"], Some(&["yes"]));
+
+    assert_eq!(ran.exit, 4, "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("Cancelled."), "{}", ran.err);
+    assert!(ran.out.contains("an unfinished zip is left"), "{}", ran.out);
+}
+
+#[test]
+fn ctrl_c_after_one_folder_went_asks_nothing_more() {
+    let mut pc = Pc::new(folders);
+    pc.unfinished.insert(PHOTOS.to_owned());
+    pc.on("unfinished ", Pc::press);
+
+    let ran = zip(&pc, &[OLD, PHOTOS, "--permanently"], Some(&["yes"]));
+
+    assert_eq!(ran.exit, 4, "{}{}", ran.out, ran.err);
+    assert_eq!(pc.events("ask ").len(), 1);
+    assert!(is_in_bin(&pc, OLD));
+}
+
+/// What a zip saves is told against what the folder takes on the disk, not against what it holds.
+#[test]
+fn savings_are_told_against_the_space_the_folder_takes() {
+    let pc = Pc::new(|disk| {
+        disk.file(r"C:\dl\sparse\a.bin", 4 << 20);
+        disk.allocated
+            .insert(r"C:\dl\sparse\a.bin".to_owned(), 1 << 20);
+        disk.file(r"C:\dl\same\a.bin", 4 << 20);
+        disk.allocated
+            .insert(r"C:\dl\same\a.bin".to_owned(), 2 << 20);
+    });
+
+    let ran = zip(&pc, &[r"C:\dl\sparse", r"C:\dl\same", "--dry-run"], None);
+
+    let larger = "about 2.0 MiB, about 1.0 MiB larger than what the folder takes";
+    assert!(ran.out.contains(larger), "{}", ran.out);
+    let same = "same.zip, about 2.0 MiB, about as much as the folder takes";
+    assert!(ran.out.contains(same), "{}", ran.out);
+}
+
+#[test]
+fn without_any_estimate_the_room_is_that_of_the_content() {
+    let mut pc = Pc::new(folders);
+    pc.untold.insert(OLD.to_owned());
+    pc.free_space = Some(1 << 20);
+
+    let ran = zip(&pc, &[OLD], Some(&["no"]));
+
+    assert!(!ran.out.contains("About 0 B"), "{}", ran.out);
+    let sum = "1 item, 4.0 MiB. The size of the zips cannot be told beforehand.";
+    assert!(ran.out.contains(sum), "{}", ran.out);
+    let warning = "warning: C:\\ has 1.0 MiB free, and zipping needs about 516.2 MiB";
+    assert!(ran.out.contains(warning), "{}", ran.out);
+}
+
+/// Drives can have the same number, as all shares have none.
+#[test]
+fn the_room_is_that_of_each_drive() {
+    let mut pc = Pc::new(|disk| {
+        disk.file(r"C:\dl\old\a.bin", 4 << 20);
+        disk.file(r"D:\dl\old\a.bin", 4 << 20);
+    });
+    pc.free_on.insert(r"D:\".to_owned(), 1 << 20);
+
+    let ran = zip(&pc, &[r"C:\dl\old", r"D:\dl\old", "--dry-run"], None);
+
+    assert!(
+        ran.out.contains("warning: D:\\ has 1.0 MiB free"),
+        "{}",
+        ran.out
+    );
+    assert!(!ran.out.contains("warning: C:\\"), "{}", ran.out);
+}
+
+#[test]
+fn a_zip_is_spelled_as_it_was_announced() {
+    let mut pc = Pc::new(folders);
+    pc.verbatim_archive = true;
+
+    let json = zip(&pc, &[OLD, "--yes", "--json"], None).json();
+
+    assert_eq!(json["items"][0]["zip_to"], OLD_ZIP);
+    assert_eq!(json["items"][0]["archive"], OLD_ZIP);
+}
+
+#[test]
+fn a_zip_made_while_others_were_estimated_is_told_before_the_question() {
+    let pc = Pc::new(folders);
+    pc.on(r"estimate C:\dl\photos", |pc| {
+        pc.disk.borrow_mut().file(OLD_ZIP, 9);
+    });
+
+    let ran = zip(&pc, &[OLD, PHOTOS], Some(&["yes"]));
+
+    assert_eq!(ran.exit, 3);
+    let list = ran.out.split("Zips written").next().unwrap();
+    let refused = "  C:\\dl\\old\n      a file is already there with the name of the zip";
+    assert!(list.contains(refused), "{list}");
+    assert!(list.contains("1 item, 2.0 MiB."), "{list}");
+    assert_eq!(pc.events("estimate "), [OLD, PHOTOS]);
+    assert!(is_there(&pc, OLD) && is_in_bin(&pc, PHOTOS));
+}
+
+/// What was inside a folder that cannot be zipped is zipped on its own if it was named too.
+#[test]
+fn a_named_folder_inside_a_refused_one_is_zipped() {
+    let inner = r"C:\dl\old\inner";
+    let build = || {
+        Pc::new(|disk| {
+            disk.file(r"C:\dl\old\inner\a.bin", 2 << 20);
+            disk.file(r"C:\dl\old\b.bin", 2 << 20);
+        })
+    };
+    let taken = build();
+    taken.disk.borrow_mut().file(OLD_ZIP, 9);
+    let mut unfit = build();
+    unfit.unfit.insert(OLD.to_owned());
+
+    for pc in [taken, unfit] {
+        let ran = zip(&pc, &[OLD, inner], Some(&["yes"]));
+
+        assert_eq!(ran.exit, 3, "{}{}", ran.out, ran.err);
+        let list = ran.out.split("Zips written").next().unwrap();
+        assert!(list.contains(r"C:\dl\old\inner.zip"), "{list}");
+        assert!(list.contains("1 item, 2.0 MiB."), "{list}");
+        assert!(is_in_bin(&pc, inner) && is_there(&pc, OLD));
+        assert!(is_there(&pc, r"C:\dl\old\b.bin"));
+    }
 }
 
 #[test]

@@ -1005,7 +1005,7 @@ fn tell_of<R>(outcome: &mut Outcome<R>, plan: &Plan<'_>, left: &HashMap<NodeId, 
 }
 
 /// The path on the disk of the names of an item, the root first, with every name as it is.
-fn disk_path<N: AsRef<[u8]>>(names: &[N]) -> PathBuf {
+pub fn disk_path<N: AsRef<[u8]>>(names: &[N]) -> PathBuf {
     let mut names = names.iter().map(|name| os_name(name.as_ref()));
     let root: OsString = names.next().unwrap_or_default();
     let root = verbatim(Path::new(&root));

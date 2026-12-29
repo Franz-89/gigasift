@@ -191,8 +191,8 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
                     group.clone().zip(plan.items().iter().zip(&outcome.results))
                 {
                     let names = plan.tree().path(item.node);
-                    if let Some(zip) = engine.archive(&done, &names) {
-                        report.made(at, &zip, result.written);
+                    if engine.archive(&done, &names).is_some() {
+                        report.made(at, result.written);
                     }
                 }
                 operated[*place] = Some((group.clone(), done));
@@ -205,7 +205,7 @@ fn remove<E: Engine, T: Talk, O: Write, W: Write>(
             }
         }
     }
-    if work.is_cancelled() && report.items.iter().any(|item| item.fate.is_none()) {
+    if work.is_cancelled() && report.has_undone() {
         report.cancel();
     }
     report.not_reached();
@@ -285,7 +285,10 @@ fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
             let plan = Plan::new(&guard, &requests);
             let group = report.plan(&plan, scanned.has_all_names());
             if let Some(expected) = expected {
-                report.zips(&group, &plan, &expected);
+                let tree = plan.tree();
+                report.zips(&group, &plan, &expected, |node| {
+                    engine.disk_path(tree, node)
+                });
             }
             Ok(Some((group, plan)))
         }

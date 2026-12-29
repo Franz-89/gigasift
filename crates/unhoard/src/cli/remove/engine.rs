@@ -11,8 +11,8 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, protected_places};
 use unhoard_win::act::{
-    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, estimate_zip, free,
-    operate,
+    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, disk_path,
+    estimate_zip, free, operate,
 };
 use unhoard_win::locate::{Located, roots};
 use unhoard_win::scanner::{Target, method_for};
@@ -55,6 +55,10 @@ pub trait Engine {
     fn protected_places(&self, tree: &Tree, root: &Path) -> Result<Protected, PlacesError>;
     fn platform(&self, root: &Path, scan: &ScanOutcome) -> io::Result<Self::Platform>;
 
+    /// Where the node is on the disk, with every name as it is.
+    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf;
+    /// Whether something is at the path now.
+    fn is_there(&self, path: &Path) -> bool;
     /// The expected size of the zip of this folder of the tree.
     fn estimate(
         &self,
@@ -143,6 +147,14 @@ impl Engine for Windows {
 
     fn platform(&self, root: &Path, scan: &ScanOutcome) -> io::Result<WinPlatform> {
         WinPlatform::new(root, &scan.tree, scan.meta.volume_id, scan.method)
+    }
+
+    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
+        disk_path(&tree.path(node))
+    }
+
+    fn is_there(&self, path: &Path) -> bool {
+        path.symlink_metadata().is_ok()
     }
 
     fn estimate(
