@@ -42,14 +42,14 @@ const RETRY: u64 = 4096;
 
 /// The log of operations, open for writing: the [`Ledger`] to give to
 /// [`run`](crate::run). Open one for an operation and the deletions for good that
-/// follow from it, then drop it; do not keep it for the life of the application.
+/// follow from it, then finish it; do not keep it for the life of the application.
 ///
 /// The intent of an item is in the file before [`intend`](Ledger::intend)
 /// returns. It is also forced to the physical disk before that for a deletion
 /// for good, and for a zip, as making the archive can take minutes; the other
 /// lines at the first one and then at most once every 250 ms, as what goes to
-/// the Bin can be found there. Dropping the journal forces what is left, but
-/// cannot report an error in doing so.
+/// the Bin can be found there. End with [`finish`](Self::finish), which forces
+/// what is left: dropping the journal does too, but cannot report an error.
 ///
 /// The caller answers for the place, a folder where only the user and the
 /// program write: the log is never checked to be one.
@@ -118,9 +118,26 @@ impl Journal {
     pub fn open(path: &Path, limit: u64) -> io::Result<Self> {
         // It has to exist to have a canonical path, which keeps the lock and
         // the renaming on the file a link leads to, whatever the current folder
-        // becomes.
-        appending(path)?;
-        Self::at(fs::canonicalize(path)?, limit)
+        // becomes. One that exists is not opened to write before the lock is taken.
+        let is_missing = |found: &io::Result<PathBuf>| {
+            let error = found.as_ref().err();
+            error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+        };
+        let mut found = fs::canonicalize(path);
+        if is_missing(&found) {
+            // Another journal may have made it by now.
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
+            found = fs::canonicalize(path);
+        }
+        if is_missing(&found) {
+            // A link to a log that is not there yet.
+            appending(path)?;
+            found = fs::canonicalize(path);
+        }
+        Self::at(found?, limit)
     }
 
     /// As [`open`](Self::open), but `path` is used as given, for the log, its
@@ -139,12 +156,16 @@ impl Journal {
                 "the exact path of the log has to be absolute",
             ));
         }
-        appending(path)?;
         Self::at(path.to_owned(), limit)
     }
 
-    /// Opens the log, which exists, at `path`.
+    /// Opens the log at `path`, once it has the lock: a log that is open cannot be
+    /// renamed over on some systems, so whoever shortens it would fail.
     fn at(path: PathBuf, limit: u64) -> io::Result<Self> {
+        // Or a lock would be left beside something that is no log.
+        if path.is_dir() {
+            return Err(refused("a folder has the name of the log"));
+        }
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
@@ -157,8 +178,6 @@ impl Journal {
             ),
             TryLockError::Error(error) => error,
         })?;
-        // Opened again: a journal that just let go may have renamed another
-        // over it.
         let file = appending(&path)?;
         let next = highest(&path)? + 1;
         if next >= MAX_NUMBER {
@@ -182,6 +201,25 @@ impl Journal {
             force_file: File::sync_data,
             force_folder: sync_folder,
         })
+    }
+
+    /// Ends the log: forces to the physical disk what is not there yet, and tells
+    /// if that fails. The last lines may then be missing from the log after a loss
+    /// of power: endings, and also items moved to the Bin. Nothing else is wrong.
+    pub fn finish(mut self) -> io::Result<()> {
+        let settled = self.settled();
+        // Dropping it would try again, and tell nobody how that went.
+        self.unsynced = false;
+        self.folder_unsynced = false;
+        settled
+    }
+
+    /// Forces what is left, if anything.
+    fn settled(&mut self) -> io::Result<()> {
+        match self.unsynced || self.folder_unsynced {
+            true => self.sync(),
+            false => Ok(()),
+        }
     }
 
     fn file(&mut self) -> io::Result<&mut File> {
@@ -357,10 +395,8 @@ impl Ledger for Journal {
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        if self.unsynced || self.folder_unsynced {
-            // There is no one left to tell.
-            let _ = self.sync();
-        }
+        // There is no one left to tell.
+        let _ = self.settled();
     }
 }
 
