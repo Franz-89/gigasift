@@ -133,7 +133,8 @@ impl<R> Operated<R> {
             return Err(NotBegun::OtherScan.into());
         }
         let lasting = |file_id| platform.lasting_id(file_id);
-        let mut entries = Entries::new(plan.tree(), lasting, platform.is_binned());
+        let (binned, shared) = (platform.is_binned(), platform.is_shared());
+        let mut entries = Entries::new(plan.tree(), lasting, binned, shared);
         entries.stop_with(Some(progress));
         let again = self.noted.find(plan.items(), &mut entries);
         // It may lack the loss of a copy, which nobody would be told of.
@@ -437,7 +438,8 @@ where
     let untold = taken.into_iter().filter(|group| !group.lost);
     let lasting = |file_id| parts.platform.lasting_id(file_id);
     let hasher = RandomState::new();
-    let mut entries = Entries::new(tree, lasting, parts.platform.is_binned());
+    let platform = parts.platform;
+    let mut entries = Entries::new(tree, lasting, platform.is_binned(), platform.is_shared());
     entries.stop_with(Some(progress));
     let mut copies = Copies::new(tree, &items, &groups, &mut entries);
     let mut stays = Stays::new(tree, &items, untold, &mut entries, &hasher);

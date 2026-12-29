@@ -547,10 +547,26 @@ pub(super) fn is_a_bin(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(folders::NAME.as_bytes())
 }
 
-/// Whether one of the folders on the way to a place, or what is there, has the name of a Bin.
-pub(super) fn is_below_a_bin(place: &[u16]) -> bool {
+/// The folders in which network disks keep what was deleted over the network: Synology,
+/// UGREEN, TerraMaster and ASUSTOR, QNAP, Samba as TrueNAS sets it up, and Buffalo. Names that
+/// somebody may give a folder of their own, as "Recycle Bin", are not here.
+const OF_NETWORK_DISKS: [&str; 4] = ["#recycle", "@Recycle", ".recycle", "trashbox"];
+
+/// Whether a folder with this name is taken for a Bin: that of Windows anywhere, and on a share
+/// also those of network disks. On this computer they are ordinary folders.
+pub(super) fn is_taken_for_a_bin(name: &[u8], shared: bool) -> bool {
+    let of_network_disks = || {
+        OF_NETWORK_DISKS
+            .iter()
+            .any(|bin| name.eq_ignore_ascii_case(bin.as_bytes()))
+    };
+    is_a_bin(name) || (shared && of_network_disks())
+}
+
+/// Whether one of the folders on the way to a place, or what is there, is taken for a Bin.
+pub(super) fn is_below_a_bin(place: &[u16], shared: bool) -> bool {
     let mut names = place.split(|&unit| unit == u16::from(b'\\'));
-    names.any(|name| is_a_bin(OsString::from_wide(name).as_encoded_bytes()))
+    names.any(|name| is_taken_for_a_bin(OsString::from_wide(name).as_encoded_bytes(), shared))
 }
 
 /// A Bin with something in it that is not known is one of which nothing can be told, not even that

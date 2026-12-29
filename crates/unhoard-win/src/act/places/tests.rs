@@ -2045,3 +2045,65 @@ fn a_scan_of_a_share_asks_the_other_servers_too() {
     finder.place(Path::new(r"\\localhost\IPC$\x"), PlaceKind::Synced);
     assert!(!finder.hidden.is_empty(), "the other server was not asked");
 }
+
+/// What `map` finds in a tree of these folders, as a scan of a share or of this computer.
+fn bins_left_out(folders: &[&str], below: &str, local_only: bool) -> Vec<String> {
+    let temp = tempfile::tempdir().unwrap();
+    for folder in folders {
+        fs::create_dir_all(temp.path().join(folder)).unwrap();
+    }
+    let root = temp.path().join(below);
+    let tree = scan(&root);
+    let finder = super::Finder {
+        local_only,
+        root,
+        found: Vec::new(),
+        hidden: Vec::new(),
+        missing: Vec::new(),
+        applications: Vec::new(),
+    };
+    let protected = super::map(&tree, finder, false).unwrap();
+    // To be scanned, chosen and deleted as any other folder.
+    assert!(protected.places.is_empty() && protected.applications.is_empty());
+    left_out(&tree, &protected)
+}
+
+const WITH_BINS: [&str; 7] = [
+    r"#recycle\#recycle",
+    r"$RECYCLE.BIN\S-1",
+    r"team\@Recycle",
+    r"team\docs\.recycle",
+    r"old\trashbox",
+    r"team\recycle",
+    r"team\Recycle Bin",
+];
+
+#[test]
+fn on_a_share_the_search_for_copies_leaves_the_bins_out() {
+    assert_eq!(
+        bins_left_out(&WITH_BINS, "", false),
+        [
+            "#recycle",
+            "$RECYCLE.BIN",
+            r"old\trashbox",
+            r"team\@Recycle",
+            r"team\docs\.recycle",
+        ]
+    );
+}
+
+#[test]
+fn a_scan_inside_a_bin_of_a_share_leaves_all_of_it_out() {
+    assert_eq!(
+        bins_left_out(&[r"#recycle\a\b"], r"#recycle\a", false),
+        [""]
+    );
+}
+
+/// The folders of this computer with these names are what somebody made. The Bin of a volume is
+/// among the places of Windows.
+#[test]
+fn on_this_computer_a_folder_of_a_network_disk_is_an_ordinary_one() {
+    assert!(bins_left_out(&WITH_BINS, "", true).is_empty());
+    assert!(bins_left_out(&[r"#recycle\a"], r"#recycle\a", true).is_empty());
+}

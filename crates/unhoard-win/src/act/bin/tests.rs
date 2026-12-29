@@ -110,6 +110,29 @@ fn what_is_in_a_bin_is_told() {
 }
 
 #[test]
+fn the_folders_of_a_network_disk_are_bins_on_a_share_only() {
+    for name in [
+        "#recycle", "#Recycle", "@Recycle", "@recycle", ".recycle", "trashbox",
+    ] {
+        assert!(is_taken_for_a_bin(name.as_bytes(), true), "{name}");
+        assert!(!is_taken_for_a_bin(name.as_bytes(), false), "{name}");
+    }
+    assert!(is_taken_for_a_bin(b"$Recycle.Bin", true));
+    assert!(is_taken_for_a_bin(b"$Recycle.Bin", false));
+    // Names that somebody may give an ordinary folder.
+    for name in [
+        "recycle",
+        "Recycle Bin",
+        "@Recycled",
+        "#recycle.old",
+        "Trash",
+        "",
+    ] {
+        assert!(!is_taken_for_a_bin(name.as_bytes(), true), "{name}");
+    }
+}
+
+#[test]
 fn each_refusal_says_the_right_thing() {
     let capacity = 1_000 * MEGABYTE;
     let of = |megabytes: u64| Content {

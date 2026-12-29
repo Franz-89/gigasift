@@ -27,6 +27,7 @@ mod tests;
 
 use system::{Looked, Walked, is_remote, resolve};
 
+use crate::act::bin::is_taken_for_a_bin;
 use crate::volume::QuietErrors;
 use crate::walk::absolute;
 
@@ -40,6 +41,9 @@ pub struct Protected {
     /// scan is inside one. They say nothing about what may be deleted: copies
     /// in them belong there.
     pub applications: Vec<NodeId>,
+    /// The Bins of a share, or the root where the scan is inside one: the search for copies
+    /// leaves them out. Those of a volume of this computer are among the places.
+    pub bins: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -612,6 +616,35 @@ fn is_short(name: &OsStr) -> bool {
         .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
+fn bins_of_a_share(tree: &Tree, finder: &Finder) -> Vec<NodeId> {
+    // Windows says which folder is the Bin of a volume of its own.
+    if finder.local_only {
+        return Vec::new();
+    }
+    let inside = finder.root.components().any(|part| match part {
+        Component::Normal(name) => is_taken_for_a_bin(name.as_encoded_bytes(), true),
+        _ => false,
+    });
+    if inside {
+        return vec![tree.root()];
+    }
+    let mut bins = Vec::new();
+    let mut folders = vec![tree.root()];
+    while let Some(folder) = folders.pop() {
+        for child in tree.children(folder) {
+            if !tree.flags(child).contains(Flags::DIRECTORY) {
+                continue;
+            }
+            if is_taken_for_a_bin(tree.name(child), true) {
+                bins.push(child);
+            } else {
+                folders.push(child);
+            }
+        }
+    }
+    bins
+}
+
 /// The nodes of the positions found.
 fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, PlacesError> {
     let mut places = Vec::new();
@@ -681,6 +714,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
     applications.sort_unstable_by_key(|node| node.0);
     applications.dedup();
 
+    let bins = bins_of_a_share(tree, &finder);
     missing.extend(finder.missing);
     missing.sort_unstable();
     missing.dedup();
@@ -688,6 +722,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         places,
         missing,
         applications,
+        bins,
     })
 }
 

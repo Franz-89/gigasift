@@ -271,7 +271,8 @@ fn refused(why: &str) -> io::Error {
     io::Error::other(why.to_string())
 }
 
-/// Folders the duplicate search leaves out: Windows, programs, app data, other profiles.
+/// Folders the duplicate search leaves out: Windows, programs, app data, other profiles, and
+/// the Bins of a share.
 pub fn excluded_from_duplicates(tree: &Tree, protected: &Protected) -> Vec<NodeId> {
     let places = protected.places.iter().filter(|place| {
         matches!(
@@ -282,6 +283,7 @@ pub fn excluded_from_duplicates(tree: &Tree, protected: &Protected) -> Vec<NodeI
     let mut excluded: Vec<NodeId> = places
         .map(|place| place.node)
         .chain(protected.applications.iter().copied())
+        .chain(protected.bins.iter().copied())
         .filter(|&node| tree.contains(node))
         .collect();
     excluded.sort_unstable_by_key(|node| node.0);

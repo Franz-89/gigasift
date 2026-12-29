@@ -84,6 +84,29 @@ fn left_without(disk: &Disk, groups: &[Group], recycle: &[&str]) -> Vec<usize> {
     left_without_copy(&disk.win, &disk.plan(recycle, &[]), groups).unwrap()
 }
 
+/// The folders that network disks make for what was deleted over the network.
+const OF_A_NETWORK_DISK: [&str; 4] = ["#recycle", "vol/@Recycle", "vol/.recycle", "trashbox"];
+
+#[test]
+fn on_a_share_what_a_network_disk_recycled_is_no_copy() {
+    for bin in OF_A_NETWORK_DISK {
+        for shared in [true, false] {
+            let mut disk = with_two_names(bin);
+            let mut groups = disk.groups();
+            recycled(&mut disk, &mut groups, "p/a", bin);
+            let file = disk.node("q/b");
+            tell(&mut disk, file, &["q/b", &there(bin)]);
+            disk.win.shared = shared;
+
+            let left = left_without(&disk, &groups, &["q/b", "r/c"]);
+
+            // On this computer it is a folder that somebody made, and what is there stays.
+            let told: &[usize] = if shared { &[0] } else { &[] };
+            assert_eq!(left, told, "{bin} {shared}");
+        }
+    }
+}
+
 #[test]
 fn a_name_in_the_bin_is_no_copy() {
     for bin in BINS {
