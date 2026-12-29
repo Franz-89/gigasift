@@ -65,7 +65,8 @@ fn dated(seconds: i64) -> i64 {
 /// The seconds from where the dates of files start, in 1601.
 const TO_1970: i64 = 11_644_473_600;
 
-/// The id of what a platform lists, where it lasts.
+/// The id of what a platform lists, where it lasts. Without one, as for some files of ReFS whose
+/// id does not fit the tree, two files with the same name, size and date count as the same.
 fn lasting<P: Platform>(platform: &P, state: &State) -> Option<u64> {
     platform.lasting_id(state.file_id).then_some(state.file_id)
 }

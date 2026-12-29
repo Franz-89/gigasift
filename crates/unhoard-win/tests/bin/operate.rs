@@ -506,6 +506,7 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
 
     assert_eq!(released.results.len(), in_bin);
     assert!(released.stopped.is_none());
+    assert!(released.lacking.is_empty(), "{:?}", released.lacking);
     let outcome = released.left.outcome();
     if exfat {
         for freeing in &released.results {
@@ -517,12 +518,14 @@ fn a_mixed_selection_is_carried_out_logged_and_freed() {
         assert_eq!(released.freed, 0);
         assert!(bin_now(&disk) == after);
         assert_eq!(outcome.bin.items().len(), in_bin);
+        assert!(outcome.in_bin >= 300_000, "{}", outcome.in_bin);
     } else {
         for freeing in &released.results {
             assert!(matches!(freeing.status, Status::Deleted), "{freeing:?}");
         }
         assert!(released.freed >= 300_000, "{}", released.freed);
         assert!(outcome.bin.items().is_empty());
+        assert_eq!(outcome.in_bin, 0);
         // Only the older entry is there.
         let originals: Vec<_> = disk
             .entries()

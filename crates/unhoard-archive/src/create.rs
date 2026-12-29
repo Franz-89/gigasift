@@ -51,6 +51,13 @@ pub struct Archive {
 /// Archives the surveyed folder beside itself. The originals are only read, and
 /// on any error no file is left behind, or [`Error::leftover`] names it.
 ///
+/// A zip keeps the names, the contents and the dates of the last change. Who owns
+/// a file or may open it, and whether it is read-only or hidden, are not kept: say
+/// so before the originals go.
+///
+/// The name of the archive has to be free, also of one that an earlier try made and left
+/// there: that one has to go first, or this fails with [`ErrorKind::Exists`].
+///
 /// The originals are still in use as far as this function knows: before moving
 /// or deleting them, [`check_unchanged`] must be run again, as they can change
 /// after the last look taken here.

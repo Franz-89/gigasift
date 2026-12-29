@@ -437,6 +437,10 @@ impl<R> Operated<R> {
 
     /// The archive made of the folder with these names, the root first, whether or not the
     /// folder was moved.
+    ///
+    /// If it was not, the folder can only be zipped again once this one is gone, as another is
+    /// given no other name. After a new scan both can be chosen in one plan, this one for the Bin,
+    /// which goes first.
     pub fn archive<N: AsRef<[u8]>>(&self, item: &[N]) -> Option<PathBuf> {
         let names: Vec<Vec<u8>> = item.iter().map(|name| name.as_ref().to_vec()).collect();
         match self.kept.items.get(&names)? {

@@ -420,6 +420,32 @@ fn a_rename_that_panics_after_it_still_tells_of_the_archive() {
     assert!(outcome.written > 0);
 }
 
+/// The archive of the first try has the name that the second one needs.
+#[test]
+fn a_folder_whose_move_failed_is_zipped_again_with_its_old_archive_for_the_bin() {
+    let mut disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let stand = disk.stand(&[], &["dir"]);
+    let failed = disk.operate_on(
+        &plan,
+        &stand,
+        &Archives::default(),
+        &[],
+        &Progress::default(),
+    );
+    assert!(matches!(failed.results[0].status, Status::Failed(_)));
+    drop((plan, stand));
+    (disk.tree, disk.win) = disk.scanned_again();
+
+    let alone = disk.operate(&disk.plan(&[], &["p/dir"]), &[]);
+    assert!(withheld(&alone, 0).to_string().contains("already exists"));
+    untouched(&disk, true);
+
+    let both = disk.operate(&disk.plan(&["p/dir.zip"], &["p/dir"]), &[]);
+    assert_eq!(in_bin(&both), 2, "{:?}", both.results);
+    assert_eq!(disk.names("p"), ["dir.zip"]);
+}
+
 #[test]
 fn a_rename_that_panics_after_it_leaves_no_archive_that_can_be_removed() {
     let disk = folder();
