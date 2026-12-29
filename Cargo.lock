@@ -361,7 +361,11 @@ dependencies = [
  "embed-manifest",
  "serde_json",
  "tempfile",
+ "unhoard-actions",
+ "unhoard-archive",
  "unhoard-core",
+ "unhoard-dupes",
+ "unhoard-rules",
  "unhoard-win",
 ]
 
