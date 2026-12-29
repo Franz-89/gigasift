@@ -1789,24 +1789,43 @@ fn listed_tree(volume: &Path, paths: &[PathBuf]) -> Tree {
     builder.finish()
 }
 
-#[test]
-fn the_appdata_around_local_counts_as_app_data_only_under_that_name() {
-    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
+/// The known folders of a PC whose profile is `C:\Users\me` and whose local application data
+/// is at `local`.
+fn known_with_local_at(local: &str) -> super::system::KnownFolders {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Profile};
 
-    let app_data = |local: &str| {
-        super::system::known_folders(&|id| {
-            let named =
-                (id.data1, id.data4) == (FOLDERID_LocalAppData.data1, FOLDERID_LocalAppData.data4);
-            Ok(Some(PathBuf::from(if named { local } else { r"C:\known" })))
-        })
-        .unwrap()
-        .app_data
-    };
-    let usual = app_data(r"C:\Users\me\AppData\Local");
-    assert!(usual.contains(&PathBuf::from(r"C:\Users\me\AppData\Local")));
-    assert!(usual.contains(&PathBuf::from(r"C:\Users\me\AppData")));
-    // Moved out of it, what is around is not of programs.
-    assert!(!app_data(r"D:\Local").contains(&PathBuf::from(r"D:\")));
+    super::system::known_folders(&|id| {
+        let is = |one: windows_sys::core::GUID| (id.data1, id.data4) == (one.data1, one.data4);
+        let path = if is(FOLDERID_LocalAppData) {
+            local
+        } else if is(FOLDERID_Profile) {
+            r"C:\Users\me"
+        } else {
+            r"C:\known"
+        };
+        Ok(Some(PathBuf::from(path)))
+    })
+    .unwrap()
+}
+
+#[test]
+fn the_appdata_of_the_profile_is_the_one_where_it_is_and_not_by_its_name() {
+    let around = PathBuf::from(r"C:\Users\me\AppData");
+    for local in [
+        r"C:\Users\me\AppData\Local",
+        r"D:\Local",
+        r"D:\Work\AppData\Local",
+    ] {
+        let known = known_with_local_at(local);
+        for folders in [&known.folders, &known.app_data] {
+            assert!(folders.contains(&PathBuf::from(local)), "{local}");
+            assert!(folders.contains(&around), "{local}");
+            // What is around a folder that was moved is of nobody.
+            for free in [r"D:\", r"D:\Work", r"D:\Work\AppData"] {
+                assert!(!folders.contains(&PathBuf::from(free)), "{local}: {free}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -2034,24 +2053,4 @@ fn a_scan_of_a_share_asks_the_other_servers_too() {
     // A share that answers, and not with "there is nothing here".
     finder.place(Path::new(r"\\localhost\IPC$\x"), PlaceKind::Synced);
     assert!(!finder.hidden.is_empty(), "the other server was not asked");
-}
-
-#[test]
-fn what_is_around_a_moved_local_app_data_is_not_a_folder_that_stays() {
-    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
-
-    let folders = |local: &str| {
-        super::system::known_folders(&|id| {
-            let named =
-                (id.data1, id.data4) == (FOLDERID_LocalAppData.data1, FOLDERID_LocalAppData.data4);
-            Ok(Some(PathBuf::from(if named { local } else { r"C:\known" })))
-        })
-        .unwrap()
-        .folders
-    };
-    let usual = folders(r"C:\Users\me\AppData\Local");
-    assert!(usual.contains(&PathBuf::from(r"C:\Users\me\AppData")));
-    let moved = folders(r"D:\Work\Local");
-    assert!(moved.contains(&PathBuf::from(r"D:\Work\Local")));
-    assert!(!moved.contains(&PathBuf::from(r"D:\Work")));
 }

@@ -682,14 +682,11 @@ pub(super) fn known_folders(
     // Not told to a 32-bit process.
     program_files.extend(find(&FOLDERID_ProgramFilesX64)?);
     let mut app_data = vec![local.clone()];
-    // The AppData around the three, unless Local was moved out of it.
-    let around = local.parent().filter(|folder| {
-        let name = folder.file_name();
-        name.is_some_and(|name| name.eq_ignore_ascii_case("AppData"))
-    });
-    app_data.extend(around.map(Path::to_path_buf));
-    let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone()];
-    folders.extend(around.map(Path::to_path_buf));
+    // The AppData of the profile, wherever Local was moved to: what is around a moved
+    // folder is of nobody, whatever it is called.
+    let around = profile.join("AppData");
+    app_data.push(around.clone());
+    let mut folders = vec![required(&FOLDERID_UserProfiles)?, local.clone(), around];
     for id in [
         &FOLDERID_ProgramData,
         &FOLDERID_RoamingAppData,
