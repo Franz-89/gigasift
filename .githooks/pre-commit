@@ -25,22 +25,46 @@ staged=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACM
 # The whole index, as it is staged: rustfmt follows `mod` to files that may not be staged.
 tree=$(mktemp -d) || refuse
 trap 'rm -rf "$tree"' EXIT
+# Broken off, a shell need not run what it does on EXIT: each of these makes it end by itself.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 git -c core.autocrlf=false checkout-index --all --prefix="$tree/" || refuse
 
+differ=
+failed=
+# Adds to `differ` the files among these that are not formatted. Inside the checkout, the names
+# stay short.
+check() {
+    found=$(cd "$tree" && rustfmt --edition 2024 --check --files-with-diff -- "$@" \
+        2>>.rustfmt-errors)
+    status=$?
+    if [ "$status" != 0 ] && [ -z "$found" ]; then failed=yes; fi
+    differ="$differ$found
+"
+}
+
+# In portions: Windows starts no program with more than 32767 characters of arguments.
 set --
+length=0
 for file in $staged; do
-    set -- "$@" "$tree/$file"
+    set -- "$@" "$file"
+    length=$((length + ${#file} + 3))
+    if [ "$length" -ge 16000 ]; then
+        check "$@"
+        set --
+        length=0
+    fi
 done
-differ=$(rustfmt --edition 2024 --check --files-with-diff "$@" 2>"$tree/.rustfmt-errors")
-status=$?
+[ "$#" = 0 ] || check "$@"
+
 # A file that cannot be read as Rust is told here, and not among those that differ.
-if [ -s "$tree/.rustfmt-errors" ] || { [ "$status" != 0 ] && [ -z "$differ" ]; }; then
+if [ -s "$tree/.rustfmt-errors" ] || [ -n "$failed" ]; then
     cat "$tree/.rustfmt-errors" >&2
     refuse
 fi
 
-# Only the staged files count: a module that one of them leads to is listed too.
-unformatted=
+listed=
 for line in $differ; do
     # Windows answers with backslashes.
     while :; do
@@ -49,13 +73,19 @@ for line in $differ; do
             *) break ;;
         esac
     done
-    for file in $staged; do
-        case $line in
-            */"${tree##*/}/$file")
-                echo "pre-commit: not formatted as staged: $file" >&2
-                unformatted=yes
-                ;;
-        esac
-    done
+    listed="$listed$line
+"
+done
+
+# Only the staged files count: a module that one of them leads to is listed too.
+unformatted=
+for file in $staged; do
+    case $listed in
+        */"${tree##*/}/$file
+"*)
+            echo "pre-commit: not formatted as staged: $file" >&2
+            unformatted=yes
+            ;;
+    esac
 done
 [ -z "$unformatted" ] || refuse
