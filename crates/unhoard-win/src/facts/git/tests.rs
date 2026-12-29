@@ -662,14 +662,21 @@ fn a_hundred_thousand_entries_are_quickly_read() {
     let mut git = Git::default();
     let start = Instant::now();
     assert_eq!(git.tracks(&root.join("source/folder999")), Some(true));
+    // Unoptimized and on a busy computer. Going through the names once for each of them would
+    // take minutes.
     let first = start.elapsed();
-    let start = Instant::now();
+    assert!(first < Duration::from_secs(20), "{first:?}");
+
+    // Nothing of the index can be understood now, while its size, date and file are as before:
+    // only what was kept of it can answer.
+    let index = root.join(".git/index");
+    let was = fs::metadata(&index).unwrap();
+    fs::write(&index, vec![0; was.len() as usize]).unwrap();
+    let file = OpenOptions::new().write(true).open(&index).unwrap();
+    file.set_modified(was.modified().unwrap()).unwrap();
+    drop(file);
     assert_eq!(git.tracks(&root.join("target")), Some(false));
-    let cached = start.elapsed();
-    println!("first {first:?}, cached {cached:?}");
-    // Unoptimized and on a busy computer.
-    assert!(first < Duration::from_secs(1), "{first:?}");
-    assert!(cached < Duration::from_millis(100), "{cached:?}");
+    assert_eq!(Git::default().tracks(&root.join("target")), None);
 }
 
 /// Git as it is installed, with no settings but those given here.
