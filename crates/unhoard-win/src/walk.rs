@@ -1028,6 +1028,14 @@ pub(crate) struct VolumeFacts {
     pub(crate) hard_links: bool,
 }
 
+impl VolumeFacts {
+    /// Whether an id stays with its file. Where files cannot have several names, as on FAT, it is
+    /// only a place.
+    pub(crate) fn lasting_ids(&self) -> bool {
+        self.checked.is_some() && self.hard_links
+    }
+}
+
 /// Whether the open directory is on another computer, however its path is spelled. What cannot say
 /// is not relied on, and counts as if it were.
 pub(crate) fn is_remote(directory: &File) -> bool {

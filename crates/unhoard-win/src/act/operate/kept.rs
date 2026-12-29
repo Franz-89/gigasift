@@ -2,12 +2,13 @@
 //! held, so that nothing changes it, while the original is moved and while it is deleted for
 //! good, and it has to be as it was.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::RandomState;
 use std::io;
+use std::mem;
 use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::sync::Arc;
 
 use unhoard_actions::{
     Action, Ending, Failure, Freeing, InBin, Intent, Irrevocable, Journal, Ledger, Outcome,
-    Platform, Stop, Ticket, free_now,
+    Platform, Status, Stop, Ticket, free_now,
 };
 use unhoard_core::scan::Progress;
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
@@ -28,13 +29,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::forgood::Unchanged;
 use super::stays::{Looked, Sum, look};
-use super::{JOURNAL_LIMIT, LOG_NAME, Noted, OnDisk, Origin, disk_path};
+use super::{JOURNAL_LIMIT, LOG_NAME, Names, Noted, OnDisk, Origin, disk_path};
 use crate::act::archive::{
     recorded_change, reparse_holds_data, reparse_tag, standard_info, volume_of_file,
 };
 use crate::act::hooks::{self, Step};
 use crate::act::item::{
-    FOLDER_ACCESS, Grip, Held, Same, basic_info, is_away, list, listed, regrip,
+    FOLDER_ACCESS, Grip, Held, Same, basic_info, io_error, is_away, list, listed, regrip,
 };
 use crate::relative::{SHARE_ALL, SHARE_FOLDER, open_at};
 use crate::store::{find_private, hold_private, owned_by_user};
@@ -75,13 +76,6 @@ fn options(share: u32, flags: u32) -> OpenOptions {
         .share_mode(share)
         .custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
     options
-}
-
-/// Only asks, of what is at the path itself.
-fn ask_at(path: &Path) -> io::Result<File> {
-    options(SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS)
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .open(path)
 }
 
 /// Fails for what is only in the cloud, a link, or not of the kind expected. `away` is what
@@ -126,12 +120,6 @@ pub(super) fn grip(asking: &File, away: bool, folder: bool) -> Result<File, Alte
     // What it is can change in place until it is held.
     check_kind(&held, away, folder)?;
     Ok(held)
-}
-
-/// The file at the path, held as [`grip`] does.
-pub(super) fn hold_file(path: &Path) -> Result<File, Altered> {
-    let _quiet = QuietErrors::new();
-    grip(&ask_at(path)?, false, false)
 }
 
 /// The entry `name` of a held folder, held as [`grip`] does.
@@ -329,6 +317,8 @@ impl Kept {
     {
         let zip = matches!(item.action(), Action::Zip { .. });
         let mut holding = Vec::new();
+        // One archive can stand for any number of copies.
+        let mut archives: HashSet<&Names> = HashSet::new();
         match self.items.get(item.path()) {
             Some(Standing::Plain) if !zip => {}
             Some(Standing::Archive {
@@ -347,7 +337,9 @@ impl Kept {
                 let Some(Standing::Archive { file, .. }) = self.items.get(&**folder) else {
                     return Err((Unkept::Unknown, None));
                 };
-                holding.push(held_archive(platform, file, progress)?);
+                if archives.insert(folder) {
+                    holding.push(held_archive(platform, file, progress)?);
+                }
                 continue;
             }
             let now = look(platform, &then.names, &self.hasher, progress, |_, _| true);
@@ -445,6 +437,10 @@ impl<R> Operated<R> {
 
     /// The archive made of the folder with these names, the root first, whether or not the
     /// folder was moved.
+    ///
+    /// If it was not, the folder can only be zipped again once this one is gone, as another is
+    /// given no other name. After a new scan both can be chosen in one plan, this one for the Bin,
+    /// which goes first.
     pub fn archive<N: AsRef<[u8]>>(&self, item: &[N]) -> Option<PathBuf> {
         let names: Vec<Vec<u8>> = item.iter().map(|name| name.as_ref().to_vec()).collect();
         match self.kept.items.get(&names)? {
@@ -461,10 +457,20 @@ pub struct Released<R> {
     pub results: Vec<Freeing>,
     /// Disk space freed, estimated from the scan.
     pub freed: u64,
+    /// [`Stop::Ledger`] also if all was done and only the end of the log may be missing. After a
+    /// cancellation that is not told.
     pub stopped: Option<Stop>,
     /// What kept an item in the Bin by not being as the operation left it.
     pub rescan: Vec<Vec<Vec<u8>>>,
-    /// The operation with what is still in the Bin, to try again with a new consent.
+    /// The items that are [`Status::Partial`](unhoard_actions::Status::Partial) because something
+    /// in them got a stream or a reparse point while they were deleted, which their archive does
+    /// not have: where each was, and what has it. That is still in the Bin, and what had gone by
+    /// then is in the archive.
+    pub lacking: Vec<(Vec<Vec<u8>>, String)>,
+    /// The operation with what is still in the Bin, to try again with a new consent. Of its
+    /// [`outcome`](Operated::outcome) `bin` and `in_bin` tell what is there now, where an item
+    /// deleted in part counts with all its space; all the rest is as the operation left it,
+    /// `results` with what was in the Bin then.
     pub left: Operated<R>,
 }
 
@@ -581,10 +587,15 @@ where
     let opened = folder.and_then(|folder| open_journal(&folder, |_| Ok(())));
     let mut holding = Vec::new();
     let mut rescan = Vec::new();
+    let mut lacking = Vec::new();
+    // The item at hand.
+    let mut path = Vec::new();
     let checked = Unchanged::new(platform, &kept.hasher);
     let mut check = |item: &InBin<P::Receipt>| {
         // What was held for the last item is let go.
         holding.clear();
+        lacking.extend(checked.lacking().map(|why| (mem::take(&mut path), why)));
+        path = item.path().to_vec();
         checked.expect(kept.in_archive(item.path()));
         match kept.check(item, platform, progress) {
             Ok(hold) => {
@@ -600,15 +611,25 @@ where
     let free =
         |ledger: &mut dyn Ledger| free_now(bin, consent, &checked, &mut check, ledger, progress);
     let freed = match opened {
-        Ok((_held, mut journal)) => free(&mut journal),
+        Ok((_held, mut journal)) => {
+            let mut freed = free(&mut journal);
+            let statuses = freed.results.iter().map(|freeing| &freeing.status);
+            tell_of_the_log(&mut freed.stopped, journal.finish(), statuses);
+            freed
+        }
         Err(error) => free(&mut Unwritten(Some(error))),
     };
+    lacking.extend(checked.lacking().map(|why| (path, why)));
     outcome.bin = freed.bin;
+    let items = outcome.bin.items().iter().map(InBin::space);
+    let shared = outcome.bin.shared().iter().map(|shared| shared.allocated);
+    outcome.in_bin = items.chain(shared).fold(0, u64::saturating_add);
     Released {
         results: freed.results,
         freed: freed.freed,
         stopped: freed.stopped,
         rescan,
+        lacking,
         left: Operated {
             outcome,
             kept,
@@ -616,6 +637,24 @@ where
             noted,
         },
     }
+}
+
+/// Has a log that may lack its last lines after a loss of power told, unless something else
+/// stopped the run: of one that was cancelled this is told nowhere. `statuses` are those of its
+/// items.
+pub(super) fn tell_of_the_log<'s>(
+    stopped: &mut Option<Stop>,
+    finished: io::Result<()>,
+    statuses: impl IntoIterator<Item = &'s Status>,
+) {
+    let (None, Err(error)) = (&stopped, finished) else {
+        return;
+    };
+    let begun = |status: &Status| !matches!(status, Status::NotReached);
+    *stopped = Some(Stop::Ledger {
+        error,
+        unrecorded: statuses.into_iter().any(begun),
+    });
 }
 
 /// The log in `folder`, a folder of the program's own, which is held with it. `accept` is asked
@@ -660,6 +699,12 @@ fn check_own(path: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let attributes = basic_info(&found)?.FileAttributes;
+    if is_away(attributes) || is_listed_away(path)? {
+        return Err(io::Error::other(format!(
+            "{} is only in the cloud, so no log is written",
+            plain(path).display()
+        )));
+    }
     let tag = reparse_tag(&found, attributes)?;
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
         || reparse_holds_data(attributes, tag)
@@ -677,6 +722,21 @@ fn check_own(path: &Path) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// What the folder of the file says of the cloud, as a handle does not tell all of it.
+fn is_listed_away(path: &Path) -> io::Result<bool> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(false);
+    };
+    let folder = options(SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS)
+        .access_mode(FOLDER_ACCESS)
+        .open(folder)?;
+    match listed(&folder, name) {
+        Ok(entry) => Ok(is_away(entry.attributes)),
+        Err(Failure::Missing) => Ok(false),
+        Err(why) => Err(io_error(why)),
+    }
 }
 
 /// The ledger of a log that could not be opened: it says why, and so nothing is touched.

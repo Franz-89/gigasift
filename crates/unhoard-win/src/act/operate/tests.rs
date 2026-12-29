@@ -8,8 +8,8 @@ use std::ops::ControlFlow;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -214,13 +214,15 @@ impl Platform for Stand<'_> {
 }
 
 type OnFacts<'a> = Box<dyn Fn(&Path) -> io::Result<()> + Sync + 'a>;
-type OnRename<'a> = Box<dyn Fn(&Path, &Path) -> io::Result<()> + Sync + 'a>;
+type OnRename<'a> = Box<dyn Fn(&fs::File, &Path, &Path) -> io::Result<()> + Sync + 'a>;
+type OnRemove<'a> = Box<dyn Fn(&fs::File, &Path) -> io::Result<()> + Sync + 'a>;
 
 /// Windows as the archives see it, with something done on the way.
 struct Archives<'a> {
     free: u64,
     facts: OnFacts<'a>,
     rename: OnRename<'a>,
+    remove: OnRemove<'a>,
     written: OnFacts<'a>,
 }
 
@@ -229,7 +231,8 @@ impl Default for Archives<'_> {
         Self {
             free: u64::MAX,
             facts: Box::new(|_| Ok(())),
-            rename: Box::new(|from, to| ArchivePlatform.rename_new(from, to)),
+            rename: Box::new(|file, from, to| ArchivePlatform.rename_new(file, from, to)),
+            remove: Box::new(|file, path| ArchivePlatform.remove(file, path)),
             written: Box::new(|_| Ok(())),
         }
     }
@@ -249,13 +252,21 @@ impl unhoard_archive::Platform for Archives<'_> {
         ArchivePlatform.utc_offset(unix_seconds)
     }
 
-    fn written(&self, temporary: &Path, _: fs::File) -> Option<fs::File> {
+    fn written(&self, temporary: &Path, file: fs::File) -> fs::File {
         (self.written)(temporary).unwrap();
-        None
+        file
     }
 
-    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-        (self.rename)(from, to)
+    fn rename_new(&self, file: &fs::File, from: &Path, to: &Path) -> io::Result<()> {
+        (self.rename)(file, from, to)
+    }
+
+    fn remove(&self, file: &fs::File, path: &Path) -> io::Result<()> {
+        (self.remove)(file, path)
+    }
+
+    fn lasting_id(&self, file: &fs::File) -> Option<u64> {
+        ArchivePlatform.lasting_id(file)
     }
 }
 

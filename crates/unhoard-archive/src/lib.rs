@@ -4,7 +4,7 @@
 //! The folder is surveyed, the saving estimated, and the archive created:
 //!
 //! ```no_run
-//! use std::fs::Metadata;
+//! use std::fs::{File, Metadata};
 //! use std::io;
 //! use std::path::Path;
 //!
@@ -34,10 +34,19 @@
 //!         0
 //!     }
 //!
-//!     fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-//!         // A real one is a single system call: see `Platform::rename_new`.
+//!     fn rename_new(&self, _: &File, from: &Path, to: &Path) -> io::Result<()> {
+//!         // A real one makes sure that it is the file: see `Platform::rename_new`.
 //!         std::fs::hard_link(from, to)?;
 //!         std::fs::remove_file(from)
+//!     }
+//!
+//!     fn remove(&self, _: &File, path: &Path) -> io::Result<()> {
+//!         // So does this one.
+//!         std::fs::remove_file(path)
+//!     }
+//!
+//!     fn lasting_id(&self, _: &File) -> Option<u64> {
+//!         None
 //!     }
 //! }
 //!

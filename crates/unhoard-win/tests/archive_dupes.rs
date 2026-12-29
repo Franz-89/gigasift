@@ -3,23 +3,24 @@
 
 #![cfg(windows)]
 
+#[path = "support/reparse.rs"]
+mod reparse;
+
 use std::ffi::OsString;
-use std::fs::{self, FileTimes, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
 use unhoard_archive::{
-    ErrorKind, Options as ArchiveOptions, Platform, Reason, check_unchanged, create, estimate,
-    survey,
+    ErrorKind, Facts, Options as ArchiveOptions, Platform, Reason, check_unchanged, create,
+    estimate, survey,
 };
 use unhoard_core::scan::{Progress, Scanner};
 use unhoard_core::tree::{NodeId, Tree};
@@ -30,12 +31,12 @@ use unhoard_win::act::{ArchivePlatform, DupeSource, Step, WinPlatform, at, list_
 use unhoard_win::volume::volume_of;
 use unhoard_win::walk::WalkScanner;
 use windows_sys::Win32::Storage::FileSystem::{
-    EncryptFileW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_FLAG_OPEN_REPARSE_POINT,
+    DELETE, EncryptFileW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_GENERIC_READ,
     GetCompressedFileSizeW,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_DEDUP};
+
+use crate::reparse::set_reparse;
 
 /// Longer than the 260 characters of the old limit.
 fn deep(root: &Path) -> PathBuf {
@@ -168,6 +169,14 @@ fn an_encrypted_file_is_told_as_such() {
     assert_eq!(refusals(&folder), [(file, Reason::Encrypted)]);
 }
 
+/// Opened with the right to delete, as the archive is.
+fn to_rename(path: &Path) -> File {
+    OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .open(path)
+        .unwrap()
+}
+
 #[test]
 fn a_new_name_is_never_taken_from_another_entry() {
     let temp = tempfile::tempdir().unwrap();
@@ -175,21 +184,24 @@ fn a_new_name_is_never_taken_from_another_entry() {
     let (from, to) = (folder.join("from"), folder.join(not_unicode()));
     fs::write(&from, "new").unwrap();
     fs::write(&to, "old").unwrap();
-    let taken = ArchivePlatform.rename_new(&from, &to).unwrap_err();
+    let file = to_rename(&from);
+    let taken = ArchivePlatform.rename_new(&file, &from, &to).unwrap_err();
     assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&from).unwrap(), b"new");
     assert_eq!(fs::read(&to).unwrap(), b"old");
 
     let inner = folder.join("inner");
     fs::create_dir(&inner).unwrap();
-    let taken = ArchivePlatform.rename_new(&from, &inner).unwrap_err();
+    let taken = ArchivePlatform
+        .rename_new(&file, &from, &inner)
+        .unwrap_err();
     assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
 
     let free = folder.join("free");
-    ArchivePlatform.rename_new(&from, &free).unwrap();
+    ArchivePlatform.rename_new(&file, &from, &free).unwrap();
     assert_eq!(fs::read(free).unwrap(), b"new");
     assert!(!from.exists());
-    let relative = ArchivePlatform.rename_new(Path::new("free"), &from);
+    let relative = ArchivePlatform.rename_new(&file, &from, Path::new("from"));
     assert_eq!(relative.unwrap_err().kind(), io::ErrorKind::InvalidInput);
 }
 
@@ -249,6 +261,102 @@ fn a_folder_is_archived_and_checked_again_below_long_and_odd_paths() {
         &Progress::default(),
     );
     assert!(again.is_err());
+}
+
+type OnPartial<'a> = Box<dyn Fn(&Path) + Sync + 'a>;
+
+/// Windows, with something done to the unfinished archive on the way.
+struct Meddling<'a> {
+    partial: PathBuf,
+    /// When the folder is looked at again, for each entry.
+    checked: OnPartial<'a>,
+    /// Right before it gets its name.
+    named: OnPartial<'a>,
+}
+
+impl Platform for Meddling<'_> {
+    fn facts(&self, path: &Path, metadata: &fs::Metadata) -> io::Result<Facts> {
+        if self.partial.exists() {
+            (self.checked)(&self.partial);
+        }
+        ArchivePlatform.facts(path, metadata)
+    }
+
+    fn free_space(&self, folder: &Path) -> io::Result<u64> {
+        ArchivePlatform.free_space(folder)
+    }
+
+    fn utc_offset(&self, unix_seconds: i64) -> i32 {
+        ArchivePlatform.utc_offset(unix_seconds)
+    }
+
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
+        (self.named)(&self.partial);
+        ArchivePlatform.rename_new(file, from, to)
+    }
+
+    fn remove(&self, file: &File, path: &Path) -> io::Result<()> {
+        ArchivePlatform.remove(file, path)
+    }
+
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        ArchivePlatform.lasting_id(file)
+    }
+}
+
+/// Puts a file of somebody else where the unfinished archive is, once.
+fn exchange(partial: &Path) {
+    let aside = partial.with_extension("aside");
+    if !aside.exists() {
+        fs::rename(partial, aside).unwrap();
+        fs::write(partial, "theirs").unwrap();
+    }
+}
+
+#[test]
+fn only_the_archive_itself_is_removed() {
+    let (_temp, folder) = to_archive();
+    let partial = folder.with_extension("zip.0.unhoard-partial");
+    let progress = Progress::default();
+    let survey = survey(&folder, &ArchivePlatform, &progress).unwrap();
+    let expected = estimate(&survey, &progress).unwrap();
+    let platform = Meddling {
+        partial: partial.clone(),
+        checked: Box::new(|partial| {
+            exchange(partial);
+            progress.cancel();
+        }),
+        named: Box::new(|_| {}),
+    };
+    let options = ArchiveOptions::default();
+
+    let error = create(&survey, &expected, &options, &platform, &progress).unwrap_err();
+
+    assert!(matches!(error.kind, ErrorKind::Cancelled), "{error}");
+    assert_eq!(fs::read_to_string(&partial).unwrap(), "theirs");
+    assert!(!partial.with_extension("aside").exists());
+}
+
+#[test]
+fn only_the_archive_itself_gets_its_name() {
+    let (_temp, folder) = to_archive();
+    let partial = folder.with_extension("zip.0.unhoard-partial");
+    let progress = Progress::default();
+    let survey = survey(&folder, &ArchivePlatform, &progress).unwrap();
+    let expected = estimate(&survey, &progress).unwrap();
+    let platform = Meddling {
+        partial: partial.clone(),
+        checked: Box::new(|_| {}),
+        named: Box::new(exchange),
+    };
+    let options = ArchiveOptions::default();
+
+    let made = create(&survey, &expected, &options, &platform, &progress).unwrap();
+
+    assert_eq!(fs::read_to_string(&partial).unwrap(), "theirs");
+    let start = fs::read(&made.path).unwrap();
+    assert!(start.starts_with(b"PK"), "{start:?}");
+    assert_eq!(start.len() as u64, made.bytes);
 }
 
 /// What was scanned and what acts on it.
@@ -497,40 +605,6 @@ fn what_is_in_the_cloud_or_behind_a_link_is_not_read() {
     assert!(scanned.source().open(inner).is_err());
 }
 
-/// Gives a file a reparse point of the given tag, with its content left as it is.
-fn set_reparse(path: &Path, tag: u32) {
-    let file = OpenOptions::new()
-        .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .unwrap();
-    let payload = [0u8; 16];
-    let mut data = Vec::new();
-    data.extend(tag.to_le_bytes());
-    data.extend((payload.len() as u16).to_le_bytes());
-    data.extend(0u16.to_le_bytes());
-    // Only the tags of others than Microsoft name their owner.
-    if tag & 0x8000_0000 == 0 {
-        data.extend([7u8; 16]);
-    }
-    data.extend(payload);
-    let mut written = 0;
-    // SAFETY: the handle is open for writing and `data` is readable for its length.
-    let set = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            FSCTL_SET_REPARSE_POINT,
-            data.as_ptr().cast(),
-            data.len() as u32,
-            ptr::null_mut(),
-            0,
-            &mut written,
-            ptr::null_mut(),
-        )
-    };
-    assert_ne!(set, 0, "{}", io::Error::last_os_error());
-}
-
 /// The bytes a file takes on the disk.
 fn on_disk(path: &Path) -> u64 {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -774,7 +848,9 @@ fn a_new_name_is_not_taken_from_a_link() {
         .output()
         .unwrap();
     assert!(made.status.success(), "{made:?}");
-    let taken = ArchivePlatform.rename_new(&from, &link).unwrap_err();
+    let taken = ArchivePlatform
+        .rename_new(&to_rename(&from), &from, &link)
+        .unwrap_err();
     assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     assert_eq!(fs::read(&from).unwrap(), b"new");

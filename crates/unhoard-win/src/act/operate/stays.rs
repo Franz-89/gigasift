@@ -52,8 +52,23 @@ impl Looked {
 type Told = (Kind, Option<(u64, i64)>);
 
 fn told(state: &State) -> Told {
-    let file = (state.kind == Kind::File).then_some((state.logical, state.modified));
+    let file = (state.kind == Kind::File).then_some((state.logical, dated(state.modified)));
     (state.kind, file)
+}
+
+/// A date in seconds, one for all that is no later than the first second there is: the two
+/// scanners tell a file without a date in different ways.
+fn dated(seconds: i64) -> i64 {
+    seconds.max(-TO_1970)
+}
+
+/// The seconds from where the dates of files start, in 1601.
+const TO_1970: i64 = 11_644_473_600;
+
+/// The id of what a platform lists, where it lasts. Without one, as for some files of ReFS whose
+/// id does not fit the tree, two files with the same name, size and date count as the same.
+fn lasting<P: Platform>(platform: &P, state: &State) -> Option<u64> {
+    platform.lasting_id(state.file_id).then_some(state.file_id)
 }
 
 /// How many entries a folder holds, and one sum over all of them, whatever their order.
@@ -84,12 +99,14 @@ impl<'h> Summing<'h> {
     }
 
     /// Returns the path of the entry, `None` if its folder was not listed.
-    pub(super) fn add(&mut self, entry: &Entry<'_>) -> Option<u64> {
+    pub(super) fn add<P: Platform>(&mut self, platform: &P, entry: &Entry<'_>) -> Option<u64> {
         let folder = usize::try_from(entry.folder).unwrap_or(usize::MAX);
         let above = self.paths.get(folder).copied();
         let path = above.map(|above| step(self.hasher, above, entry.name));
         self.paths.push(path.unwrap_or_default());
-        let told = (path, told(&entry.state));
+        // An archive tells none of a folder.
+        let id = lasting(platform, &entry.state).filter(|_| entry.state.kind == Kind::File);
+        let told = (path, told(&entry.state), id);
         self.sum.add(self.hasher.hash_one(told));
         path
     }
@@ -103,9 +120,16 @@ fn step(hasher: &RandomState, above: u64, name: &[u8]) -> u64 {
 }
 
 /// What the archive made of `survey` has at `names` below the folder, in the terms of
-/// [`Summing`], the same whichever of the two tells it.
-fn archived(survey: &Survey, names: &[Vec<u8>], hasher: &RandomState) -> Option<(Told, Sum)> {
+/// [`Summing`], the same whichever of the two tells it. `ids` are those of the files that were
+/// read for it, in the order of the entries.
+fn archived(
+    survey: &Survey,
+    ids: &[Option<u64>],
+    names: &[Vec<u8>],
+    hasher: &RandomState,
+) -> Option<(Told, Option<u64>, Sum)> {
     let entries = survey.entries();
+    let id = |entry: usize| ids.get(entry).copied().flatten();
     // In the order of these names, that of a folder with a `/` at its end.
     let top = entries.first()?.archive_name().as_bytes();
     let mut name = [top, &names.join(&b'/')].concat();
@@ -115,22 +139,24 @@ fn archived(survey: &Survey, names: &[Vec<u8>], hasher: &RandomState) -> Option<
     };
     if !names.is_empty() {
         if let Some(file) = find(&name) {
-            return Some((told_of(&entries[file]), Sum::default()));
+            return Some((told_of(&entries[file]), id(file), Sum::default()));
         }
         name.push(b'/');
     }
     let folder = find(&name)?;
-    let inside = entries[folder + 1..].iter().map_while(|entry| {
-        let below = entry.archive_name().as_bytes().strip_prefix(&*name)?;
+    let inside = (folder + 1..entries.len()).map_while(|entry| {
+        let below = entries[entry].archive_name().as_bytes();
+        let below = below.strip_prefix(&*name)?;
         Some((entry, below.strip_suffix(b"/").unwrap_or(below)))
     });
     let mut sum = Sum::default();
     for (entry, below) in inside {
         let names = below.split(|&byte| byte == b'/');
         let path = names.fold(TOP, |above, name| step(hasher, above, name));
-        sum.add(hasher.hash_one((Some(path), told_of(entry))));
+        let told = (Some(path), told_of(&entries[entry]), id(entry));
+        sum.add(hasher.hash_one(told));
     }
-    Some((told_of(&entries[folder]), sum))
+    Some((told_of(&entries[folder]), None, sum))
 }
 
 /// As [`told`], of what is in an archive.
@@ -143,10 +169,11 @@ fn told_of(entry: &unhoard_archive::Entry) -> Told {
 
 /// A date as a scan and a platform tell it.
 fn seconds(time: SystemTime) -> i64 {
-    // Where the dates of files start, in 1601.
-    let start = SystemTime::UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+    let start = SystemTime::UNIX_EPOCH - Duration::from_secs(TO_1970.unsigned_abs());
     let since = time.duration_since(start).unwrap_or_default();
-    unix_time(i64::try_from(since.as_nanos() / 100).unwrap_or_default())
+    dated(unix_time(
+        i64::try_from(since.as_nanos() / 100).unwrap_or_default(),
+    ))
 }
 
 /// What the archive of a folder made in the operation has, kept until it is known whether the
@@ -161,10 +188,12 @@ pub(super) struct Archived {
 }
 
 impl Archived {
-    /// `survey` is what the archive was made of, `folder` the names of its folder. `copies` were
-    /// looked at in it before, and `looked` gives each of them.
+    /// `survey` is what the archive was made of, with `ids` as [`archived`] takes them, `folder`
+    /// the names of its folder. `copies` were looked at in it before, and `looked` gives each of
+    /// them.
     pub(super) fn new<'l>(
         survey: &Survey,
+        ids: &[Option<u64>],
         folder: &[Vec<u8>],
         mut copies: Vec<(Names, Vec<usize>)>,
         looked: impl Fn(&Names, usize) -> Option<&'l Looked>,
@@ -174,13 +203,14 @@ impl Archived {
             places.retain(|&place| {
                 looked(item, place).is_some_and(|copy| {
                     let below = copy.names.get(folder.len()..);
-                    let has = below.and_then(|below| archived(survey, below, hasher));
-                    has == Some((copy.itself, copy.holds))
+                    let has = below.and_then(|below| archived(survey, ids, below, hasher));
+                    let id = copy.id.filter(|_| copy.itself.0 == Kind::File);
+                    has == Some((copy.itself, id, copy.holds))
                 })
             });
         }
         Self {
-            all: archived(survey, &[], hasher).map_or(Sum::default(), |(_, all)| all),
+            all: archived(survey, ids, &[], hasher).map_or(Sum::default(), |(.., all)| all),
             copies,
         }
     }
@@ -201,15 +231,14 @@ pub(super) fn look<P: Platform>(
     if state.cloud || !known(None, &state) {
         return Err(Altered::Changed);
     }
-    let id = |state: &State| platform.lasting_id(state.file_id).then_some(state.file_id);
     let mut ids = Sum::default();
     let mut holds = Summing::new(hasher);
     if state.kind == Kind::Directory {
         let mut altered = false;
         platform.contents(&held, &mut |entry| {
             let folder = usize::try_from(entry.folder).unwrap_or(usize::MAX);
-            let path = holds.add(entry);
-            ids.add(hasher.hash_one((path, told(&entry.state), id(&entry.state))));
+            let path = holds.add(platform, entry);
+            ids.add(hasher.hash_one((path, told(&entry.state), lasting(platform, &entry.state))));
             altered = progress.is_cancelled()
                 || path.is_none()
                 || entry.state.cloud
@@ -225,7 +254,7 @@ pub(super) fn look<P: Platform>(
     }
     Ok(Looked {
         names: names.to_vec(),
-        id: id(&state),
+        id: lasting(platform, &state),
         itself: told(&state),
         ids,
         holds: holds.sum,
@@ -398,5 +427,37 @@ impl<'e, 'a, L: Fn(u64) -> bool + Copy> Stays<'e, 'a, L> {
         })?;
         let all = looked.holds.0 == below;
         all.then_some(looked).ok_or(Altered::Changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs::record;
+
+    /// A tree has the dates as its scanner tells them, and an archive as the disk does.
+    #[test]
+    fn a_date_is_the_same_whichever_way_it_is_told() {
+        let start = SystemTime::UNIX_EPOCH - Duration::from_secs(TO_1970.unsigned_abs());
+        let told = |modified| {
+            told(&State {
+                file_id: 1,
+                kind: Kind::File,
+                logical: 1,
+                modified,
+                cloud: false,
+            })
+        };
+        let mut dates = Vec::new();
+        for ticks in [0, 1, 9_999_999, 10_000_000, 133_444_736_000_000_000u64] {
+            let rest = (ticks % 10_000_000) as u32 * 100;
+            let on_disk = start + Duration::new(ticks / 10_000_000, rest);
+            let archived = (Kind::File, Some((1, seconds(on_disk))));
+            assert_eq!(told(unix_time(ticks as i64)), archived, "{ticks}");
+            assert_eq!(told(record::unix_time(ticks)), archived, "{ticks}");
+            dates.push(archived);
+        }
+        assert_ne!(dates[2], dates[3]);
+        assert_ne!(dates[3], dates[4]);
     }
 }

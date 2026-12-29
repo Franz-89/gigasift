@@ -8,7 +8,8 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read, Seek};
+use std::io;
+use std::mem;
 use std::os::windows::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -30,17 +31,18 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Mismatch, Source, VerifyError, verify};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE,
-    FILE_SHARE_READ,
+    DELETE, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
+use super::hooks::{self, Step};
 use super::item::{Grip, Held, Mark, Same, regrip};
 use super::places::protected_places;
 use super::{ArchivePlatform, DupeSource, Receipt, WinPlatform};
 use crate::relative::{SHARE_ALL, reopen};
 use crate::store::Store;
 use crate::volume::QuietErrors;
-use crate::walk::{identity_of, join, os_name, verbatim};
+use crate::walk::{join, os_name, verbatim};
 
 #[cfg(test)]
 mod tests;
@@ -56,9 +58,7 @@ pub use forgood::{LostCopies, SecondReview, delete_for_good};
 
 use kept::free_with;
 pub use kept::{Altered, Operated, Released, Unkept};
-use kept::{
-    Hold, Kept, Seen, Sight, Standing, Stood, hold_file, open_journal, plain, shown, sight_of,
-};
+use kept::{Hold, Kept, Seen, Sight, Standing, Stood, grip, open_journal, plain, shown, sight_of};
 use notes::{Again, Entries, Noted};
 use stays::{Archived, Looked, Stays};
 
@@ -239,7 +239,9 @@ pub enum Withheld {
     NotHeld(String),
     /// A check that panicked left an unfinished archive.
     Partial { file: PathBuf, why: Box<Withheld> },
-    /// The archive was made and stays, and so does the original.
+    /// The archive was made and stays, and so does the original. The next archive of the folder
+    /// needs the same name, so this one has to go first: after a new scan both can be chosen in
+    /// one plan, this one for the Bin.
     ArchiveStays {
         archive: PathBuf,
         why: Box<Withheld>,
@@ -436,6 +438,11 @@ pub fn operate(
 /// there again, which the user empties by hand. So does a zipped folder that does not hold the same
 /// as its archive, as when a file was away while the archive was made and back before the move.
 ///
+/// A zipped folder also stays if anything in it has a stream or a reparse point, which its archive
+/// lacks, or does not tell. That is a [`Status::Failed`](unhoard_actions::Status::Failed) that
+/// names it, and nothing was deleted. If it came while the folder was being deleted, the item is
+/// [`Status::Partial`](unhoard_actions::Status::Partial), and [`Released::lacking`] tells why.
+///
 /// A copy that [`operate`] looked at without reading it is looked at again. It may have gone to the
 /// Bin itself, in a folder that was zipped after: then the archive stands for it, if it has that
 /// copy as it was. In every other case the copy is looked for on the disk, also if there is an
@@ -629,12 +636,12 @@ where
         let checked = caught(|| match item.action {
             Action::Zip { .. } => {
                 let copies = in_zips.remove(&names).unwrap_or_default();
-                let has = |survey: &Survey| {
+                let has = |survey: &Survey, ids: &[Option<u64>]| {
                     let looked = |item: &Names, place: usize| {
                         let looked = kept.looked.get(item)?.get(place)?;
                         Some(looked.as_ref())
                     };
-                    Archived::new(survey, &names, copies, looked, &hasher)
+                    Archived::new(survey, ids, &names, copies, looked, &hasher)
                 };
                 let made = zip(tree, item.node, parts, &archives, progress, has);
                 let made = made.inspect_err(|why| {
@@ -855,14 +862,14 @@ fn disk_path<N: AsRef<[u8]>>(names: &[N]) -> PathBuf {
 }
 
 /// Makes the archive of a folder, and looks once more that the folder is still what is in it.
-/// `has` is then told what that is.
+/// `has` is then told what that is, and which file each content was read from.
 fn zip<P: Platform, S, T>(
     tree: &Tree,
     node: NodeId,
     parts: &Parts<'_, P, S>,
     archives: &Recorder<'_>,
     progress: &Progress,
-    has: impl FnOnce(&Survey) -> T,
+    has: impl FnOnce(&Survey, &[Option<u64>]) -> T,
 ) -> Result<T, Withheld> {
     // While it is held, the folders on the way cannot be exchanged for others.
     let _held = parts
@@ -874,11 +881,13 @@ fn zip<P: Platform, S, T>(
         let survey = survey(&folder, archives, progress)?;
         let estimate = estimate(&survey, progress)?;
         // A counter of its own: what the estimate read does not count for the archive.
-        cancellable(progress, |progress| {
+        let made = cancellable(progress, |progress| {
             create(&survey, &estimate, &Options::default(), archives, progress)
-        })?;
+        });
+        archives.hold_named();
+        let made = made?;
         check_unchanged(&survey, archives, progress)?;
-        Ok(has(&survey))
+        Ok(has(&survey, &made.ids))
     });
     made.map_err(|error: unhoard_archive::Error| match &error.kind {
         // One with a partial file left behind stays as it is, to name it.
@@ -1101,7 +1110,8 @@ impl Drop for End<'_> {
 /// before anything is done with them, whatever happens next.
 struct Recorder<'a> {
     inner: &'a dyn unhoard_archive::Platform,
-    /// The name it is written under, and the file, which may still be renamed and removed.
+    /// The name it was written under, and the file, which nobody can write to while it is open
+    /// here.
     temporary: Mutex<Option<(PathBuf, io::Result<File>)>>,
     named: Mutex<Option<(PathBuf, Named)>>,
 }
@@ -1109,8 +1119,10 @@ struct Recorder<'a> {
 enum Named {
     /// The rename was asked for and has not answered.
     Asked,
+    /// It got its name, with this size.
+    Done(io::Result<u64>),
     /// The archive under its name, or why it could not be held there.
-    Done(Result<(File, Sight), String>),
+    Held(Result<(File, Sight), String>),
 }
 
 /// The archive that has its name.
@@ -1120,23 +1132,40 @@ struct Made {
 }
 
 impl Recorder<'_> {
+    /// Holds the archive, if it got its name. Whoever renamed it must have closed it.
+    fn hold_named(&self) {
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        let temporary = self
+            .temporary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((path, state @ Named::Done(_))) = &mut *named {
+            let Named::Done(size) = mem::replace(state, Named::Asked) else {
+                return;
+            };
+            let written = temporary.as_ref().map(|(_, written)| written);
+            *state = Named::Held(hold_published(path, written, size));
+        }
+    }
+
     /// The archive that got its name, and the unfinished one if it is still there.
     fn finish(self) -> (Option<Made>, Option<PathBuf>) {
+        // If it panicked before.
+        self.hold_named();
         let temporary = self.temporary.into_inner();
         let temporary = temporary.unwrap_or_else(PoisonError::into_inner);
         let named = self.named.into_inner();
         let named = named.unwrap_or_else(PoisonError::into_inner);
         let made = named.and_then(|(path, named)| {
             let held = match named {
-                Named::Done(held) => held,
+                Named::Held(held) => held,
                 // It panicked: the rename had happened if the file that was written has the
                 // new name.
-                Named::Asked => {
+                Named::Asked | Named::Done(_) => {
                     let (_, written) = temporary.as_ref()?;
                     let there = read_at(&path).ok()?;
-                    let ours = same_as_written(written.as_ref().ok()?, &there);
-                    ours.unwrap_or(false)
-                        .then(|| Err("the rename did not finish".to_owned()))?
+                    let ours = Same::of(written.as_ref().ok()?).ok()? == Same::of(&there).ok()?;
+                    ours.then(|| Err("the rename did not finish".to_owned()))?
                 }
             };
             Some(Made { path, held })
@@ -1146,25 +1175,32 @@ impl Recorder<'_> {
         let there = |path: &PathBuf| fs::symlink_metadata(path).is_ok();
         (made, temporary.filter(there))
     }
+}
 
-    /// The file at `to`, held, if it is the one that was written.
-    fn hold_published(&self, to: &Path) -> Result<(File, Sight), String> {
-        let held = hold_file(to).map_err(|why| format!("it cannot be held: {why:?}"))?;
-        let temporary = self
-            .temporary
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some((_, written)) = temporary.as_ref() else {
-            return Err("it was not held while it was checked".to_owned());
-        };
-        let written = written.as_ref().map_err(ToString::to_string)?;
-        let text = |error: io::Error| error.to_string();
-        if !same_as_written(written, &held).map_err(text)? {
-            return Err("another file took its name".to_owned());
-        }
-        let sight = sight_of(&held).map_err(text)?;
-        Ok((held, sight))
+/// The file that was written, held, if it is still at `to` with the size it had when it got this
+/// name. It is noted only now, with the handle that renamed it closed: ReFS can change the
+/// dates of a file at that moment.
+fn hold_published(
+    to: &Path,
+    written: Option<&io::Result<File>>,
+    size: io::Result<u64>,
+) -> Result<(File, Sight), String> {
+    let text = |error: &io::Error| error.to_string();
+    let written = written.ok_or("it was not held while it was checked")?;
+    let written = written.as_ref().map_err(text)?;
+    let size = size.map_err(|error| text(&error))?;
+    let held = grip(written, false, false);
+    let held = held.map_err(|why| format!("it cannot be held: {why:?}"))?;
+    // From here on it keeps the name it has.
+    let there = read_at(to).map_err(|error| text(&error))?;
+    let known = |file| Same::of(file).map_err(|error| text(&error));
+    let same = known(&held)? == known(&there)?;
+    let now = held.metadata().map_err(|error| text(&error))?.len();
+    if !same || now != size {
+        return Err("another file took its name".to_owned());
     }
+    let sight = sight_of(&held).map_err(|error| text(&error))?;
+    Ok((held, sight))
 }
 
 /// Opens the file at the path to read it, hindering nobody.
@@ -1175,46 +1211,29 @@ fn read_at(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// The file that was written, kept from being written to from here on. It is the file of the
-/// handle it was written through, never what has its name by now.
-fn keep_written(file: File) -> io::Result<File> {
-    let reading = |share| Grip {
-        access: FILE_GENERIC_READ,
-        share,
-    };
+/// The file that was written, and whether nobody else can write to it, rename or remove it from
+/// here on. It is the file of the handle it was written through, never what has its name by now.
+fn keep_written(file: File) -> (File, io::Result<()>) {
+    let access = FILE_GENERIC_READ | DELETE;
     let _quiet = QuietErrors::new();
-    let beside = reopen(&file, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN_NO_RECALL)?;
-    // It writes, and so keeps the next one from being had.
+    let beside = match reopen(&file, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN_NO_RECALL) {
+        Ok(beside) => beside,
+        Err(error) => return (file, Err(error)),
+    };
+    // It writes, and what is still open for that changes its dates when it is closed.
     drop(file);
-    regrip(&beside, reading(FILE_SHARE_READ | FILE_SHARE_DELETE))
-        .map_err(|why| io::Error::other(format!("the archive cannot be held: {why:?}")))
-}
-
-/// Whether `there` is the file that was written. A disk may give no id: then what is in them
-/// tells.
-fn same_as_written(written: &File, there: &File) -> io::Result<bool> {
-    match (identity_of(written), identity_of(there)) {
-        (Some(written), Some(there)) => Ok(written == there),
-        _ => same_content(written, there),
-    }
-}
-
-fn same_content(mut first: &File, mut second: &File) -> io::Result<bool> {
-    let length = first.metadata()?.len();
-    if second.metadata()?.len() != length {
-        return Ok(false);
-    }
-    first.rewind()?;
-    second.rewind()?;
-    let (mut one, mut other) = (vec![0; 1 << 16], vec![0; 1 << 16]);
-    loop {
-        let read = first.read(&mut one)?;
-        if read == 0 {
-            return Ok(true);
-        }
-        second.read_exact(&mut other[..read])?;
-        if one[..read] != other[..read] {
-            return Ok(false);
+    hooks::reached(Step::WriterClosed);
+    let alone = Grip {
+        access,
+        share: FILE_SHARE_READ,
+    };
+    match regrip(&beside, alone) {
+        Ok(held) => (held, Ok(())),
+        Err(why) => {
+            let why = io::Error::other(format!("the archive cannot be held: {why:?}"));
+            // To be renamed or removed all the same.
+            let shared = reopen(&beside, access, SHARE_ALL, FILE_OPEN_NO_RECALL);
+            (shared.unwrap_or(beside), Err(why))
         }
     }
 }
@@ -1232,33 +1251,51 @@ impl unhoard_archive::Platform for Recorder<'_> {
         self.inner.utc_offset(unix_seconds)
     }
 
-    fn written(&self, temporary: &Path, file: File) -> Option<File> {
-        if let Ok(same) = file.try_clone() {
-            drop(self.inner.written(temporary, same));
-        }
-        // One that cannot be had twice, to be checked through, is not held.
-        let both = keep_written(file).and_then(|held| Ok((held.try_clone()?, held)));
-        let (checked, held) = match both {
-            Ok((checked, held)) => (Some(checked), Ok(held)),
-            Err(error) => (None, Err(error)),
-        };
-        let mut slot = self
-            .temporary
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *slot = Some((temporary.to_owned(), held));
-        checked
+    fn remove(&self, file: &File, path: &Path) -> io::Result<()> {
+        self.inner.remove(file, path)
     }
 
-    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+    fn lasting_id(&self, file: &File) -> Option<u64> {
+        self.inner.lasting_id(file)
+    }
+
+    fn written(&self, temporary: &Path, file: File) -> File {
+        let note = |held| {
+            let mut slot = self
+                .temporary
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = Some((temporary.to_owned(), held));
+        };
+        // For its name to be known also if this panics.
+        note(Err(io::Error::other("it was not held")));
+        let (file, alone) = keep_written(self.inner.written(temporary, file));
+        // A handle of its own, which stays when that one is closed.
+        let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+        let beside = || reopen(&file, FILE_GENERIC_READ, share, FILE_OPEN_NO_RECALL);
+        note(alone.and_then(|()| beside()));
+        file
+    }
+
+    fn rename_new(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
         let note = |named| {
             let mut slot = self.named.lock().unwrap_or_else(PoisonError::into_inner);
             *slot = named;
         };
+        // One that others could have changed since it was checked gets no name.
+        let temporary = self
+            .temporary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, Err(why))) = &*temporary {
+            return Err(io::Error::new(why.kind(), why.to_string()));
+        }
+        drop(temporary);
         note(Some((to.to_owned(), Named::Asked)));
-        let renamed = self.inner.rename_new(from, to);
+        let renamed = self.inner.rename_new(file, from, to);
         renamed.inspect_err(|_| note(None))?;
-        note(Some((to.to_owned(), Named::Done(self.hold_published(to)))));
+        let size = file.metadata().map(|metadata| metadata.len());
+        note(Some((to.to_owned(), Named::Done(size))));
         Ok(())
     }
 }

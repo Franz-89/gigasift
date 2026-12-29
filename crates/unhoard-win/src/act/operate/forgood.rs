@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::hash::RandomState;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use unhoard_actions::{Deletion, Entry, NoBin, RecycleError, Size, State, review_set_aside};
 
@@ -278,6 +279,8 @@ pub(super) struct Unchanged<'a, P> {
     /// move.
     archived: Cell<Option<Sum>>,
     listed: Cell<Option<Sum>>,
+    /// Why the last item was deleted only in part, if that is for what its archive does not have.
+    lacking: RefCell<Option<String>>,
     hasher: &'a RandomState,
 }
 
@@ -289,6 +292,7 @@ impl<'a, P> Unchanged<'a, P> {
             read: RefCell::new(None),
             archived: Cell::new(None),
             listed: Cell::new(None),
+            lacking: RefCell::new(None),
             hasher,
         }
     }
@@ -297,6 +301,12 @@ impl<'a, P> Unchanged<'a, P> {
     pub(super) fn expect(&self, archived: Option<Sum>) {
         self.archived.set(archived);
         self.listed.set(None);
+    }
+
+    /// Why something of the item of the last [`expect`](Self::expect) stayed after the rest had
+    /// gone, if that is for what its archive does not have.
+    pub(super) fn lacking(&self) -> Option<String> {
+        self.lacking.take()
     }
 }
 
@@ -338,7 +348,7 @@ where
         }
         let mut found = Summing::new(self.hasher);
         self.platform.contents(held, &mut |entry| {
-            found.add(entry);
+            found.add(self.platform, entry);
             visit(entry)
         })?;
         self.listed.set(Some(found.sum));
@@ -368,7 +378,14 @@ where
                 "it does not hold the same as its archive".to_owned(),
             ));
         }
-        self.platform.delete(held, approve)
+        if self.archived.get().is_none() {
+            return self.platform.delete(held, approve);
+        }
+        let lacking = Arc::default();
+        _ = held.as_ref().bare.set(Arc::clone(&lacking));
+        let done = self.platform.delete(held, approve)?;
+        self.lacking.replace(lacking.get().cloned());
+        Ok(done)
     }
 }
 
