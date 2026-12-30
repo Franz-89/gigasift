@@ -134,10 +134,10 @@
 - **Produce** la nuova variante `Command::Search { query: String }` e le firme interne `Search::new(generation: u64, query: String) -> Self` e `Search::advance(&mut self, tree: &Tree, budget: u32) -> SearchState`.
 - **Decisioni** — Sottostringa sul nome visualizzato, con confronto senza distinzione di maiuscole Unicode. Ricerca piatta, con il cammino nel tooltip della riga. Massimo `10_000` corrispondenze conservate e indicazione di limite raggiunto. La ricerca procede in lotti da `4096` slot, lasciando passare i comandi tra lotti. La vista normale conserva aperture, ordinamento e riga corrente quando si svuota il campo.
 
-- [ ] **Passo 1:** Scrivere `a_new_query_discards_the_old_batch`: `"caffè"` trova `"CAFFÈ.txt"` e `"caffè.png"` ma esclude `"caffe.txt"`. Dopo aver ricevuto il primo lotto e sostituito la query con `"png"`, il risultato finale è una riga, `"caffè.png"`, e `0` pagine della vecchia revisione sono accettate. Con `10_001` corrispondenze si conservano `10_000` chiavi e si mostra il limite.
-- [ ] **Passo 2:** Implementare `Search` in `search.rs` e collegare comando, paginazione e ripristino in `worker.rs`. Una nuova query, un cambio di sessione o la ripartenza su un albero aggiornato invalidano il lavoro di ricerca precedente.
-- [ ] **Passo 3:** Eseguire `cargo test -p unhoard-app --test search --test worker`. Risultato atteso: pagine della ricerca limitate come Cartelle e al più `4096` slot esaminati tra due occasioni di servire comandi.
-- [ ] **Passo 4:** Commit `Search folder names in bounded worker batches`.
+- [x] **Passo 1:** Scrivere `a_new_query_discards_the_old_batch`: `"caffè"` trova `"CAFFÈ.txt"` e `"caffè.png"` ma esclude `"caffe.txt"`. Dopo aver ricevuto il primo lotto e sostituito la query con `"png"`, il risultato finale è una riga, `"caffè.png"`, e `0` pagine della vecchia revisione sono accettate. Con `10_001` corrispondenze si conservano `10_000` chiavi e si mostra il limite.
+- [x] **Passo 2:** Implementare `Search` in `search.rs` e collegare comando, paginazione e ripristino in `worker.rs`. Una nuova query, un cambio di sessione o la ripartenza su un albero aggiornato invalidano il lavoro di ricerca precedente.
+- [x] **Passo 3:** Eseguire `cargo test -p unhoard-app --test search --test worker`. Risultato atteso: pagine della ricerca limitate come Cartelle e al più `4096` slot esaminati tra due occasioni di servire comandi.
+- [x] **Passo 4:** Commit `Search folder names in bounded worker batches`.
 
 ### Task 1.8 — Eseguibile Win32 e basi grafiche
 

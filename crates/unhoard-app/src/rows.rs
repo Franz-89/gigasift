@@ -26,6 +26,12 @@ pub struct Viewport {
     pub limit: u16,
 }
 
+impl Viewport {
+    pub(crate) fn count(self, total: u64) -> usize {
+        u64::from(self.limit.min(256)).min(total.saturating_sub(self.first)) as usize
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Page {
     pub generation: u64,
@@ -43,6 +49,8 @@ pub struct Row {
     pub is_directory: bool,
     pub expandable: bool,
     pub open: bool,
+    /// The containing folder, for a search result's tooltip.
+    pub folder_path: Option<String>,
     pub allocated: u64,
     pub share: Option<u16>,
     pub files: u64,
@@ -87,6 +95,24 @@ impl Default for SortOrder {
 pub fn parent_share(allocated: u64, parent: u64) -> Option<u16> {
     let share = (u128::from(allocated) * 10_000).checked_div(u128::from(parent))?;
     Some(share.min(u128::from(u16::MAX)) as u16)
+}
+
+pub(crate) fn sort_value(
+    tree: &Tree,
+    node: NodeId,
+    column: SortColumn,
+    parent_size: impl FnOnce() -> u64,
+) -> (i128, &[u8]) {
+    let value = match column {
+        SortColumn::Name => return (0, tree.name(node)),
+        SortColumn::Allocated => i128::from(tree.totals(node).allocated),
+        SortColumn::Share => {
+            parent_share(tree.totals(node).allocated, parent_size()).map_or(-1, i128::from)
+        }
+        SortColumn::Files => i128::from(tree.totals(node).files),
+        SortColumn::Modified => i128::from(tree.totals(node).newest),
+    };
+    (value, &[])
 }
 
 /// A preorder view with the root always open. Each child takes one row plus
@@ -136,6 +162,10 @@ impl FolderRows {
             #[cfg(test)]
             formatted: std::cell::Cell::new(0),
         }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn set_open(&mut self, tree: &Tree, row: RowKey, open: bool) -> bool {
@@ -312,13 +342,13 @@ impl FolderRows {
             .entry(root)
             .or_insert_with(|| Folder::new(tree, root));
         let total = u64::from(root_folder.descendants);
-        let count = u64::from(request.limit.min(256)).min(total.saturating_sub(request.first));
+        let count = request.count(total);
         let mut page = Page {
             generation: self.generation,
             revision: self.revision,
             first: request.first,
             total,
-            rows: Vec::with_capacity(count as usize),
+            rows: Vec::with_capacity(count),
         };
         if count == 0 {
             return page;
@@ -344,7 +374,7 @@ impl FolderRows {
             rank = offset - 1;
         }
 
-        while page.rows.len() < count as usize {
+        while page.rows.len() < count {
             let depth = path.len() as u32 - 1;
             let (id, position) = path.last_mut().expect("rank within the view");
             let folder = folders.get_mut(id).expect("open folder");
@@ -377,31 +407,53 @@ impl FolderRows {
     ) -> Row {
         #[cfg(test)]
         self.formatted.set(self.formatted.get() + 1);
-        let totals = tree.totals(node);
-        let parent = tree.parent(node).expect("the root is implicit");
-        let share = parent_share(totals.allocated, tree.totals(parent).allocated);
-        let modified = (totals.newest != i64::MIN).then_some(totals.newest);
-        Row {
-            key: RowKey {
+        format_row(
+            tree,
+            RowKey {
                 generation: self.generation,
                 slot: node.0,
             },
             depth,
-            is_directory: tree.flags(node).contains(Flags::DIRECTORY),
-            expandable: tree.children(node).next().is_some(),
             open,
-            allocated: totals.allocated,
-            share,
-            files: totals.files,
-            modified,
-            cells: RowCells {
-                name: display_name(tree.name(node)),
-                allocated: size(totals.allocated),
-                share: format_share(locale, share),
-                files: totals.files.to_string(),
-                modified: format_date(locale, modified.and_then(|time| host.local_date(time))),
-            },
-        }
+            None,
+            host,
+            locale,
+        )
+    }
+}
+
+pub(crate) fn format_row(
+    tree: &Tree,
+    key: RowKey,
+    depth: u32,
+    open: bool,
+    folder_path: Option<String>,
+    host: &dyn Host,
+    locale: Locale,
+) -> Row {
+    let node = NodeId(key.slot);
+    let totals = tree.totals(node);
+    let parent = tree.parent(node).expect("the root is implicit");
+    let share = parent_share(totals.allocated, tree.totals(parent).allocated);
+    let modified = (totals.newest != i64::MIN).then_some(totals.newest);
+    Row {
+        key,
+        depth,
+        is_directory: tree.flags(node).contains(Flags::DIRECTORY),
+        expandable: folder_path.is_none() && tree.children(node).next().is_some(),
+        open,
+        folder_path,
+        allocated: totals.allocated,
+        share,
+        files: totals.files,
+        modified,
+        cells: RowCells {
+            name: display_name(tree.name(node)),
+            allocated: size(totals.allocated),
+            share: format_share(locale, share),
+            files: totals.files.to_string(),
+            modified: format_date(locale, modified.and_then(|time| host.local_date(time))),
+        },
     }
 }
 
@@ -526,19 +578,7 @@ struct ChildOrder {
 impl ChildOrder {
     fn new(tree: &Tree, parent: NodeId, slots: &[NodeId], column: SortColumn) -> Self {
         let parent_size = tree.totals(parent).allocated;
-        let primary = |slot: u32| {
-            let node = slots[slot as usize];
-            let value = match column {
-                SortColumn::Name => return (0, tree.name(node)),
-                SortColumn::Allocated => i128::from(tree.totals(node).allocated),
-                SortColumn::Share => {
-                    parent_share(tree.totals(node).allocated, parent_size).map_or(-1, i128::from)
-                }
-                SortColumn::Files => i128::from(tree.totals(node).files),
-                SortColumn::Modified => i128::from(tree.totals(node).newest),
-            };
-            (value, &[][..])
-        };
+        let primary = |slot: u32| sort_value(tree, slots[slot as usize], column, || parent_size);
         let mut ascending: Vec<_> = (0..slots.len() as u32).collect();
         ascending
             .sort_unstable_by_key(|&slot| (primary(slot), tree.name(slots[slot as usize]), slot));

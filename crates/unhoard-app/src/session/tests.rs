@@ -14,6 +14,8 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
         worker: std::thread::current(),
         progress: None,
         request: 0,
+        query_revision: 0,
+        viewport: None,
     };
     (app, inbox, outbox)
 }
@@ -31,6 +33,7 @@ fn queue(outbox: &Sender<Envelope>, session: u64, event: Event) {
 fn page(request: u64) -> Event {
     Event::Page {
         request,
+        query_revision: 0,
         page: Page {
             generation: 1,
             revision: 0,
@@ -39,6 +42,7 @@ fn page(request: u64) -> Event {
             rows: Vec::new(),
         },
         current: None,
+        search: None,
     }
 }
 
@@ -111,16 +115,108 @@ fn queued_pages_and_ready_events_cannot_cross_sessions() {
     assert_eq!(app.view().phase, Phase::Ready);
 }
 
-type OpenCall = (Arc<Progress>, Sender<()>);
+type OpenCall = (Arc<Progress>, Sender<Result<OpenedScan, HostError>>);
 
 struct ScanGate(Sender<OpenCall>);
+
+#[test]
+fn a_queued_query_after_an_unsuccessful_open_does_not_survive_retry() {
+    use unhoard_core::record::{Flags, Link, Record};
+    use unhoard_core::scan::ScanOutcome;
+    use unhoard_core::snapshot::SnapshotMeta;
+    use unhoard_core::tree::TreeBuilder;
+
+    for error in [HostError::AccessDenied, HostError::Cancelled] {
+        let (calls, opened) = mpsc::channel();
+        let (wake, wakes) = mpsc::channel();
+        let mut app = start_worker(
+            Box::new(ScanGate(calls)),
+            Locale::En,
+            Box::new(move || {
+                let _ = wake.send(());
+            }),
+        )
+        .unwrap();
+        let until = |app: &mut WindowApp, test: fn(&Event) -> bool| loop {
+            if let Some(event) = app.try_event() {
+                if test(&event.event) {
+                    break;
+                }
+            } else {
+                wakes.recv().unwrap();
+            }
+        };
+        assert_eq!(app.submit(Command::Open(target())), Submit::Accepted);
+        let (_, release) = opened.recv().unwrap();
+        release.send(Err(HostError::AccessDenied)).unwrap();
+        until(&mut app, |event| matches!(event, Event::Failed { .. }));
+
+        assert_eq!(app.submit(Command::Refresh), Submit::Accepted);
+        let (_, release) = opened.recv().unwrap();
+        // Send a queued action directly to exercise the worker's own guard.
+        app.shared.pending.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            app.actions
+                .send(Action {
+                    session: app.view.session,
+                    command: Command::Search {
+                        query: "hit".into()
+                    },
+                    progress: None,
+                    request: 0,
+                    query_revision: 0,
+                    viewport: None,
+                })
+                .is_ok()
+        );
+        release.send(Err(error)).unwrap();
+        until(&mut app, |event| matches!(event, Event::Failed { .. }));
+
+        assert_eq!(app.submit(Command::Refresh), Submit::Accepted);
+        let (_, release) = opened.recv().unwrap();
+        let mut builder = TreeBuilder::new(1, b"root");
+        builder.add(&Record {
+            file_id: 2,
+            links: &[Link {
+                parent_id: 1,
+                name: b"other",
+            }],
+            flags: Flags::default(),
+            logical: 1,
+            allocated: 1,
+            modified: 0,
+        });
+        release
+            .send(Ok(OpenedScan {
+                target: target(),
+                outcome: Some(ScanOutcome {
+                    tree: builder.finish(),
+                    meta: SnapshotMeta {
+                        volume_id: 1,
+                        taken_at: 0,
+                        cursor: vec![],
+                    },
+                    method: Method::Walk,
+                    unreadable: 0,
+                    unreadable_folders: vec![],
+                }),
+                full_scan_reason: None,
+                used_bytes: None,
+                save_due: false,
+                save_history: Default::default(),
+            }))
+            .unwrap();
+        until(&mut app, |event| matches!(event, Event::Ready(_)));
+        assert_eq!(app.view().page.unwrap().total, 1);
+        assert_eq!(app.view().search, None);
+    }
+}
 
 impl Host for ScanGate {
     fn open_scan(&mut self, _: &ScanTarget, signals: ScanSignals) -> Result<OpenedScan, HostError> {
         let (release, gate) = mpsc::channel();
         self.0.send((signals.progress, release)).unwrap();
-        let _ = gate.recv();
-        Err(HostError::Cancelled)
+        gate.recv().unwrap()
     }
 
     fn volumes(&mut self) -> VolumeListing {
@@ -149,7 +245,7 @@ impl Host for ScanGate {
     }
 
     fn local_date(&self, _: i64) -> Option<LocalDateTime> {
-        unreachable!()
+        None
     }
 }
 
@@ -217,7 +313,7 @@ fn progress_reaches_the_window_and_old_progress_is_discarded() {
         path: b"new".to_vec(),
     };
     assert_eq!(app.submit(Command::Open(next)), Submit::Accepted);
-    release_first.send(()).unwrap();
+    release_first.send(Err(HostError::Cancelled)).unwrap();
     let (second, release_second) = opened.recv().unwrap();
     let observer = samples.recv().unwrap();
     assert!(app.try_event().is_none());
@@ -227,5 +323,5 @@ fn progress_reaches_the_window_and_old_progress_is_discarded() {
     assert!(app.try_event().is_none());
     tick(400, observer);
     expect_progress(&mut app, 2, 1, None);
-    release_second.send(()).unwrap();
+    release_second.send(Err(HostError::Cancelled)).unwrap();
 }

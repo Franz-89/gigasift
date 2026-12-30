@@ -12,9 +12,10 @@ use unhoard_core::scan::Progress;
 
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::rows::{FolderRows, SortOrder, Viewport};
+use crate::search::{BATCH, Search};
 use crate::session::{
     Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
-    Warning,
+    ViewportRequest, Warning,
 };
 use crate::text::Locale;
 
@@ -69,6 +70,10 @@ pub(crate) fn start(
                     rows: None,
                     sort: SortOrder::default(),
                     viewport: FIRST_PAGE,
+                    search: None,
+                    search_viewport: FIRST_PAGE,
+                    query_revision: 0,
+                    search_page_revision: 0,
                     request: 0,
                     dirty: false,
                     save_pending: false,
@@ -115,6 +120,10 @@ struct Worker<'a> {
     rows: Option<FolderRows>,
     sort: SortOrder,
     viewport: Viewport,
+    search: Option<Search>,
+    search_viewport: Viewport,
+    query_revision: u64,
+    search_page_revision: u64,
     request: u64,
     dirty: bool,
     save_pending: bool,
@@ -140,6 +149,15 @@ impl Worker<'_> {
                     self.publish_page();
                     continue;
                 }
+                if self.has_usable_rows()
+                    && self
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.state().running)
+                {
+                    self.advance_search();
+                    continue;
+                }
                 if self.save_pending {
                     self.save();
                     continue;
@@ -147,6 +165,7 @@ impl Worker<'_> {
             }
             thread::park();
         }
+        self.finish_pending_save();
     }
 
     fn active(&self, session: u64) -> bool {
@@ -175,34 +194,115 @@ impl Worker<'_> {
                 self.events.emit(0, Event::Volumes { listing, elevated });
             }
             Command::Open(target) => {
+                self.finish_pending_save();
                 self.session = action.session;
                 self.choice = action.session;
+                self.query_revision = action.query_revision;
                 self.request = 0;
                 self.viewport = FIRST_PAGE;
                 self.open(target, progress(), false);
             }
             Command::Refresh => {
-                self.update_viewport();
+                self.apply_viewport(action.viewport);
+                self.finish_pending_save();
                 self.session = action.session;
                 self.request = 0;
                 self.refresh(progress());
             }
-            Command::SetSort(sort) if self.sort != sort => {
-                self.sort = sort;
-                if let Some(rows) = &mut self.rows {
-                    rows.set_sort(sort);
+            Command::Search { query } if action.session == self.session => {
+                let blank = query.trim().is_empty();
+                if !blank && !self.can_change_rows() {
+                    return;
+                }
+                self.apply_viewport(action.viewport);
+                self.request = action.request;
+                self.query_revision = action.query_revision;
+                if blank {
+                    self.search = None;
                     self.dirty = true;
+                    if self.rows.is_some() && self.scan_error.is_some() {
+                        self.publish_page();
+                    }
+                } else {
+                    self.start_search(query);
                 }
             }
-            Command::SetOpen { row, open } if self.can_change_rows() => {
+            Command::SetSort(sort) => self.set_sort(sort),
+            Command::SetOpen { row, open } if self.search.is_none() && self.can_change_rows() => {
                 let (rows, tree) = self.live_rows();
                 self.dirty |= rows.set_open(tree, row, open);
             }
             Command::SetCurrent(row) if self.can_change_rows() => {
-                let (rows, tree) = self.live_rows();
-                self.dirty |= rows.set_current(tree, row);
+                if let Some(search) = &mut self.search {
+                    self.dirty |= search.set_current(row);
+                } else {
+                    let (rows, tree) = self.live_rows();
+                    self.dirty |= rows.set_current(tree, row);
+                }
             }
             _ => {}
+        }
+    }
+
+    fn start_search(&mut self, query: String) {
+        let sort = if let Some(search) = &self.search {
+            search.sort
+        } else {
+            self.search_viewport = self.viewport;
+            self.sort
+        };
+        self.search_viewport.first = 0;
+        let generation = self.rows.as_ref().unwrap().generation();
+        let mut search = Search::new(generation, query);
+        search.sort = sort;
+        self.search = Some(search);
+        self.dirty = true;
+    }
+
+    fn set_sort(&mut self, sort: SortOrder) {
+        let usable = self.has_usable_rows();
+        if let Some(search) = &mut self.search {
+            if usable {
+                let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
+                self.dirty |= search.set_sort(tree, sort);
+            } else {
+                search.sort = sort;
+            }
+        } else if self.sort != sort {
+            self.sort = sort;
+            if let Some(rows) = &mut self.rows {
+                rows.set_sort(sort);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn advance_search(&mut self) {
+        let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
+        let search = self.search.as_mut().unwrap();
+        let previous = search.state();
+        let count = search.len();
+        let state = search.advance(tree, BATCH);
+        let changed = search.len() != count || search.visible_changed(self.search_viewport);
+        let current = search.current();
+        if self.active(self.session) {
+            if changed {
+                self.dirty = true;
+                self.publish_page();
+            }
+            if state != previous {
+                self.emit(Event::Search {
+                    revision: self.query_revision,
+                    state,
+                    current,
+                });
+            }
+        }
+    }
+
+    fn finish_pending_save(&mut self) {
+        if self.save_pending {
+            self.save();
         }
     }
 
@@ -210,6 +310,7 @@ impl Worker<'_> {
         self.target = Some(target.clone());
         self.scan = None;
         self.rows = None;
+        self.search = None;
         self.save_pending = false;
         self.save_warning = None;
         self.fallback = None;
@@ -291,13 +392,10 @@ impl Worker<'_> {
                 self.ready(fallback);
             }
             (Err(error), outcome) if !progress.is_cancelled() && error != HostError::Cancelled => {
-                self.fail(problem(error), outcome.is_some());
+                self.fail(problem(error), outcome.is_some() && self.rows.is_some());
             }
-            (Err(_), Some(_)) => {
-                if self.has_usable_rows() {
-                    self.update_viewport();
-                    self.publish_page();
-                }
+            (Err(_), Some(_)) if self.rows.is_some() => {
+                self.restore_retained_page();
                 self.emit(Event::RefreshCancelled {
                     scan: self.retained_scan(),
                     error: self.scan_error,
@@ -310,13 +408,27 @@ impl Worker<'_> {
     fn fail(&mut self, problem: Problem, previous: bool) {
         if !previous {
             self.rows = None;
+            self.search = None;
             self.save_warning = None;
             self.fallback = None;
         }
         self.scan_error = previous.then_some(problem);
         self.save_pending = false;
-        let previous = previous.then(|| self.retained_scan());
+        let previous = previous.then(|| {
+            self.restore_retained_page();
+            self.retained_scan()
+        });
         self.emit(Event::Failed { problem, previous });
+    }
+
+    fn restore_retained_page(&mut self) {
+        if self.scan_error.is_some()
+            && let Some(search) = &mut self.search
+        {
+            search.stop();
+        }
+        self.update_viewport();
+        self.publish_page();
     }
 
     fn retained_scan(&self) -> RetainedScan {
@@ -332,7 +444,12 @@ impl Worker<'_> {
         self.save_warning = None;
         self.fallback = fallback;
         self.scan_error = None;
+        if let Some(search) = &mut self.search {
+            search.restart(self.session);
+            self.search_viewport.first = 0;
+        }
         self.update_viewport();
+        self.dirty = true;
         self.publish_page();
         let scan = self.scan.as_ref().expect("open scan");
         let outcome = scan.outcome.as_ref().expect("live tree");
@@ -354,12 +471,21 @@ impl Worker<'_> {
 
     fn update_viewport(&mut self) {
         let latest = *self.shared.viewport.lock().unwrap();
+        self.apply_viewport(latest);
+    }
+
+    fn apply_viewport(&mut self, latest: Option<ViewportRequest>) {
         if let Some(latest) = latest
             && latest.session == self.session
+            && latest.query_revision == self.query_revision
             && latest.request > self.request
         {
             self.request = latest.request;
-            self.viewport = latest.viewport;
+            if self.search.is_some() {
+                self.search_viewport = latest.viewport;
+            } else {
+                self.viewport = latest.viewport;
+            }
             self.dirty = true;
         }
     }
@@ -372,16 +498,30 @@ impl Worker<'_> {
     }
 
     fn publish_page(&mut self) {
-        self.dirty = false;
         let rows = self.rows.as_mut().expect("live rows");
         let scan = self.scan.as_ref().expect("open scan");
         let tree = &scan.outcome.as_ref().expect("live tree").tree;
-        let current = rows.current(tree);
-        let page = rows.page(tree, self.viewport, self.host.as_ref(), self.locale);
+        let (page, current) = if let Some(search) = &mut self.search {
+            self.search_page_revision += u64::from(self.dirty);
+            search.page(
+                tree,
+                self.search_viewport,
+                self.search_page_revision,
+                self.host.as_ref(),
+                self.locale,
+            )
+        } else {
+            let current = rows.current(tree);
+            let page = rows.page(tree, self.viewport, self.host.as_ref(), self.locale);
+            (page, current)
+        };
+        self.dirty = false;
         self.emit(Event::Page {
             request: self.request,
+            query_revision: self.query_revision,
             page,
             current,
+            search: self.search.as_ref().map(Search::state),
         });
     }
 
