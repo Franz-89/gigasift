@@ -434,6 +434,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unhoard-actions",
+ "unhoard-app",
  "unhoard-archive",
  "unhoard-core",
  "unhoard-dupes",

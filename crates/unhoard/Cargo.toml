@@ -19,7 +19,6 @@ lexopt = "0.3.2"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Console",
-    "Win32_System_Time",
 ] }
 
 [build-dependencies]

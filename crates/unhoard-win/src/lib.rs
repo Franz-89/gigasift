@@ -9,6 +9,7 @@ compile_error!(
 );
 
 pub mod act;
+pub mod display;
 pub mod facts;
 pub mod fingerprints;
 #[cfg(test)]
