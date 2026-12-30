@@ -169,10 +169,10 @@
 - **Decisioni** — La barra mostra volume, scelta cartella, Cartelle, ricerca e Aggiorna. Lo stato mostra metodo, non leggibili, ultima analisi e, per il volume intero, spazio usato e `Spazio non attribuito` con il segno. Durante la scansione iniziale appare l'avanzamento. La ricerca segue la lingua UI di Windows, italiano per il LANGID primario italiano e inglese negli altri casi.
 - **Decisioni** — F5 aggiorna l'origine corrente. Il ritorno da un'altra finestra aggiorna un volume con risultato valido. Durante una scansione si accorpa al più un F5 pendente, mentre l'attivazione si assorbe nel lavoro corrente. Il ritorno dal selettore o da un popup della stessa finestra è un evento interno.
 
-- [ ] **Passo 1:** Scrivere `focus_and_f5_coalesce_without_reopening_a_dialog`: da stato pronto, un F5 invia `1` aggiornamento e tre attivazioni mentre è in corso ne inviano `0` altri. Il ritorno dal selettore genera `0` richieste. Scrivere `a_large_scroll_position_keeps_its_last_row`: `viewport_for(299_997, 144, 144)` vale `Viewport { first: 299_997, limit: 4 }`.
-- [ ] **Passo 2:** Implementare `run_window` e `on_refresh_trigger` in `window.rs` e `viewport_for` in `grid.rs`. Consegnare risvegli con `WM_APP` senza puntatori al risultato, consumare gli eventi a lotti e ridisegnare sulle modifiche visibili. Far dipendere ogni richiesta di pagina dalla geometria corrente. Usare il tema e le metriche anche per la schermata vuota e i messaggi di errore.
-- [ ] **Passo 3:** Eseguire `cargo test -p unhoard-ui --test window_model` e `cargo build -p unhoard-ui`. Risultato atteso: verde, con il viewport esatto a grandi offset e una sola richiesta di aggiornamento per il caso provato.
-- [ ] **Passo 4:** Commit `Connect the Windows scan and folder views`.
+- [x] **Passo 1:** Scrivere `focus_and_f5_coalesce_without_reopening_a_dialog`: da stato pronto, un F5 invia `1` aggiornamento e tre attivazioni mentre è in corso ne inviano `0` altri. Il ritorno dal selettore genera `0` richieste. Scrivere `a_large_scroll_position_keeps_its_last_row`: `viewport_for(299_997, 144, 144)` vale `Viewport { first: 299_997, limit: 4 }`.
+- [x] **Passo 2:** Implementare `run_window` e `on_refresh_trigger` in `window.rs` e `viewport_for` in `grid.rs`. Consegnare risvegli con `WM_APP` senza puntatori al risultato, consumare gli eventi a lotti e ridisegnare sulle modifiche visibili. Far dipendere ogni richiesta di pagina dalla geometria corrente. Usare il tema e le metriche anche per la schermata vuota e i messaggi di errore.
+- [x] **Passo 3:** Eseguire `cargo test -p unhoard-ui --test window_model` e `cargo build -p unhoard-ui`. Risultato atteso: verde, con il viewport esatto a grandi offset e una sola richiesta di aggiornamento per il caso provato.
+- [x] **Passo 4:** Commit `Connect the Windows scan and folder views`.
 
 ### Task 1.10 — Tastiera, selettore cartella e azioni di consultazione
 

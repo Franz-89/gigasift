@@ -446,6 +446,7 @@ impl Worker<'_> {
             folders: totals.dirs.saturating_sub(1),
             unreadable: outcome.unreadable,
             scanned_at: outcome.meta.taken_at,
+            local_scan_time: self.host.local_date(outcome.meta.taken_at),
             saved_at: scan.save_history.saved_at,
         }));
     }

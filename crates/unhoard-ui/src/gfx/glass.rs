@@ -77,6 +77,7 @@ impl Material {
         clip: Px,
         radius: i32,
         dpi: Dpi,
+        shadow: bool,
     ) {
         let theme = self.theme;
         let clip = clip.intersect(surface.bounds());
@@ -121,10 +122,8 @@ impl Material {
             );
         }
 
-        let quad: Vec<_> = (0..r * r)
-            .map(|i| coverage(i % r, i / r, r) as u8)
-            .collect();
-        if !theme.high_contrast {
+        let quad = corner_mask(r, theme.high_contrast);
+        if shadow && !theme.high_contrast {
             let peak = if theme.dark { 77 } else { 36 };
             let shadow = Shadow::new(r, dpi.pixels(8.0).max(1), peak);
             shadow.paint(surface, rect, clip, dpi.pixels(2.5));
@@ -177,6 +176,27 @@ fn coverage(dx: i32, dy: i32, r: i32) -> u32 {
     ((r as f32 + 0.5 - (x * x + y * y).sqrt()).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
 }
 
+fn corner_mask(radius: i32, crisp: bool) -> Vec<u8> {
+    (0..radius * radius)
+        .map(|i| {
+            let alpha = coverage(i % radius, i / radius, radius);
+            if crisp {
+                u8::from(alpha >= 128) * 255
+            } else {
+                alpha as u8
+            }
+        })
+        .collect()
+}
+
+pub(super) fn solid(canvas: &mut Surface<'_>, rect: Px, r: i32, color: u32, crisp: bool) {
+    let bounds = canvas.bounds();
+    let r = limit_radius(rect, r);
+    if !rect.intersect(bounds).is_empty() {
+        fill_solid(canvas, rect, bounds, r, color, &corner_mask(r, crisp));
+    }
+}
+
 fn outline(canvas: &mut Surface<'_>, rect: Px, clip: Px, r: i32, color: u32) {
     let a = rect.intersect(clip);
     for y in a.top..a.bottom {
@@ -190,12 +210,11 @@ fn outline(canvas: &mut Surface<'_>, rect: Px, clip: Px, r: i32, color: u32) {
         let row = canvas.row(y);
         for x in (a.left..l).chain(h..a.right) {
             let dx = (x - rect.left).min(rect.right - 1 - x);
-            let mut cov = coverage(dx, dy, r);
-            if dx > 0 && dy > 0 {
-                cov = cov.saturating_sub(coverage(dx - 1, dy - 1, r - 1));
+            if coverage(dx, dy, r) >= 128
+                && (dx == 0 || dy == 0 || coverage(dx - 1, dy - 1, r - 1) < 128)
+            {
+                row[x as usize] = color;
             }
-            let dst = &mut row[x as usize];
-            *dst = blend(*dst, color, cov);
         }
     }
 }
@@ -689,7 +708,7 @@ mod tests {
             right: 110,
             bottom: 50,
         };
-        material.draw(&mut surface, rect, bounds, 12, Dpi::new(96));
+        material.draw(&mut surface, rect, bounds, 12, Dpi::new(96), true);
         assert_eq!(surface.row(30)[60], pixel(theme.surface));
     }
 
@@ -713,6 +732,7 @@ mod tests {
             bounds,
             20,
             Dpi::new(96),
+            true,
         );
         assert_eq!(surface.row(11)[64], pixel(bg));
         assert_eq!(surface.row(12)[64], pixel(fg));
@@ -733,7 +753,7 @@ mod tests {
             bottom: 70,
         };
         let mut material = Material::new(w, h, theme(false, true));
-        material.draw(&mut image, rect, bounds, 20, Dpi::new(96));
+        material.draw(&mut image, rect, bounds, 20, Dpi::new(96), true);
         for (x, y) in [(20, 10), (179, 10), (20, 69), (179, 69)] {
             assert!(image.row(y)[x] >> 16 > 0x33);
         }
@@ -805,7 +825,7 @@ mod tests {
             right: w,
             bottom: 40,
         };
-        material.draw(&mut surface, rect, clip, 20, Dpi::new(96));
+        material.draw(&mut surface, rect, clip, 20, Dpi::new(96), true);
         // Row 39 is above the lower corner arcs: the glass reaches its left edge.
         assert_ne!(pixels[(39 * w + 21) as usize], 0x336699);
         assert_ne!(pixels[(39 * w + 178) as usize], 0x336699);

@@ -1,0 +1,797 @@
+use unhoard_app::{
+    Phase, Problem, SearchState,
+    host::{ScanTarget, VolumeKey},
+    text::{TextKey, space_status, text, volume_fill, volume_sizes},
+};
+
+use crate::{
+    gfx::{Graphics, Text, TextStyle},
+    grid::{GridLayout, bar, padded, paint_scrollbar},
+    metrics::{self as m, Dpi, Point, Rect},
+    model::{Controller, Model},
+    theme::{Color, Theme},
+};
+
+const GAP: f32 = 8.0;
+const LINE: f32 = 18.0;
+const STATUS_INSET: f32 = 25.0;
+const VOLUME_HEIGHT: f32 = 74.0;
+const CARD_RADIUS: f32 = 12.0;
+const BUTTON_RADIUS: f32 = 8.0;
+const CARD_INSET: f32 = 14.0;
+const SEPARATOR: &str = "  ·  ";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hit {
+    Back,
+    Refresh,
+    Cancel,
+    Retry,
+    Drive(VolumeKey),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pointer {
+    pub point: Option<Point>,
+    pub pressed: Option<Hit>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Layout {
+    top: Rect,
+    back: Rect,
+    heading: Rect,
+    pub action: Rect,
+    action_kind: Hit,
+    action_enabled: bool,
+    pub search: Rect,
+    pub edit: Rect,
+    pub volumes: Rect,
+    pub volume_height: f32,
+    pub volume_limit: u16,
+    pub grid: GridLayout,
+    pub notices: Rect,
+    pub status: Rect,
+    notice_lines: Vec<String>,
+    status_lines: Vec<String>,
+    activity: Option<Rect>,
+}
+
+impl Layout {
+    pub fn for_controller(
+        size: (u32, u32),
+        dpi: Dpi,
+        controller: &mut Controller,
+        measure: &mut Text,
+    ) -> Self {
+        let error = controller.model.view.error;
+        let mut layout = Self::new(size, dpi, &controller.model, measure);
+        controller.geometry(layout.grid.limit, layout.volume_limit);
+        if controller.model.view.error != error {
+            // A failed viewport request adds a notice that changes the row capacity.
+            layout = Self::new(size, dpi, &controller.model, measure);
+            controller.geometry(layout.grid.limit, layout.volume_limit);
+        }
+        layout
+    }
+
+    pub fn new(size: (u32, u32), dpi: Dpi, model: &Model, measure: &mut Text) -> Self {
+        let width = dpi.dips(size.0 as i32);
+        let height = dpi.dips(size.1 as i32);
+        let top = Rect::new(m::TOP_PAD, 6.0, width - m::TOP_PAD, m::TOP - 2.0);
+        let controls = top.inset(6.0, 6.0);
+        let back = Rect::new(
+            controls.left,
+            controls.top,
+            controls.left + 82.0,
+            controls.bottom,
+        );
+        let toolbar_action = Rect::new(
+            controls.right - 92.0,
+            controls.top,
+            controls.right,
+            controls.bottom,
+        );
+        let search = Rect::new(
+            (toolbar_action.left - 232.0).max(back.right + 112.0),
+            controls.top,
+            toolbar_action.left - GAP,
+            controls.bottom,
+        );
+        let edit = search.inset(12.0, (search.height() - LINE) / 2.0);
+        let heading = Rect::new(back.right + GAP, back.top, search.left - GAP, back.bottom);
+        let action_kind = if model.cancellable() {
+            Hit::Cancel
+        } else if model.choose || model.folders() {
+            Hit::Refresh
+        } else {
+            Hit::Retry
+        };
+        let action_enabled = match action_kind {
+            Hit::Cancel => true,
+            Hit::Refresh | Hit::Retry => {
+                model.view.error != Some(Problem::WorkerStopped)
+                    && (model.choose || model.view.phase != Phase::Saving)
+                    && (!model.choose || model.listed)
+            }
+            _ => false,
+        };
+
+        let status_lines = status_lines(model, top.width() - 2.0 * STATUS_INSET, measure);
+        let bottom = height - 8.0;
+        let status_height = if status_lines.is_empty() {
+            0.0
+        } else {
+            14.0 + status_lines.len() as f32 * LINE
+        };
+        let status = Rect::new(top.left, bottom - status_height, top.right, bottom);
+        let notice_bottom = status.top - if status_height > 0.0 { GAP } else { 0.0 };
+        let mut notice_lines = Vec::new();
+        for key in model.notices() {
+            notice_lines.extend(wrap(
+                &text(model.locale, key),
+                top.width() - 2.0 * CARD_INSET,
+                |line| measure.width(line),
+            ));
+        }
+        let notice_height = if notice_lines.is_empty() {
+            0.0
+        } else {
+            12.0 + notice_lines.len() as f32 * LINE
+        };
+        let notices = Rect::new(
+            top.left,
+            notice_bottom - notice_height,
+            top.right,
+            notice_bottom,
+        );
+        let content_top = m::TOP + GAP;
+        let content_bottom = notices.top - if notice_height > 0.0 { GAP } else { 0.0 };
+        let volume_height = dpi.dips(dpi.pixels(VOLUME_HEIGHT));
+        let volume_top = content_top + 29.0;
+        let volume_limit = ((content_bottom - volume_top) / volume_height)
+            .floor()
+            .max(0.0) as u16;
+        let volumes = Rect::new(
+            top.left,
+            volume_top,
+            top.right,
+            volume_top + f32::from(volume_limit) * volume_height,
+        );
+        let activity = (!model.choose && !model.folders()).then(|| {
+            let card_width = top.width().min(520.0);
+            let left = (width - card_width) / 2.0;
+            let card_top = ((content_top + content_bottom - 194.0) / 2.0).max(content_top);
+            Rect::new(left, card_top, left + card_width, card_top + 194.0)
+        });
+        let action = activity.map_or(toolbar_action, |card| {
+            Rect::new(
+                card.left + 24.0,
+                card.bottom - 58.0,
+                card.left + 156.0,
+                card.bottom - 24.0,
+            )
+        });
+        Self {
+            top,
+            back,
+            heading,
+            action,
+            action_kind,
+            action_enabled,
+            search,
+            edit,
+            volumes,
+            volume_height,
+            volume_limit,
+            grid: GridLayout::new(
+                Rect::new(top.left, content_top, top.right, content_bottom),
+                dpi,
+            ),
+            notices,
+            status,
+            notice_lines,
+            status_lines,
+            activity,
+        }
+    }
+
+    pub fn volume_card(&self, index: u16) -> Rect {
+        let top = self.volumes.top + f32::from(index) * self.volume_height;
+        Rect::new(
+            self.volumes.left,
+            top,
+            self.volumes.right - 14.0,
+            top + self.volume_height - GAP,
+        )
+    }
+
+    pub fn hit(&self, model: &Model, point: Point) -> Option<Hit> {
+        if self.action.contains(point) && self.action_enabled {
+            Some(self.action_kind)
+        } else if self.back.contains(point) && !model.choose {
+            Some(Hit::Back)
+        } else if model.choose
+            && self.volumes.contains(point)
+            && model.view.error != Some(Problem::WorkerStopped)
+        {
+            let slot = ((point.y - self.volumes.top) / self.volume_height) as u16;
+            if self.volume_card(slot).contains(point)
+                && let Some(ScanTarget::Volume { key }) =
+                    model.volume_at(model.volumes.first + u64::from(slot))
+            {
+                return Some(Hit::Drive(key));
+            }
+            None
+        } else {
+            None
+        }
+    }
+}
+
+fn wrap(message: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in message.split_whitespace() {
+        let end = line.len();
+        if end > 0 {
+            line.push(' ');
+        }
+        line.push_str(word);
+        if end > 0 && measure(&line) > width {
+            line.truncate(end);
+            lines.push(std::mem::take(&mut line));
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn status_lines(model: &Model, width: f32, measure: &mut Text) -> Vec<String> {
+    let Some(scan) = model.view.scan.filter(|_| model.folders()) else {
+        return Vec::new();
+    };
+    let label = |key| text(model.locale, key);
+    let unreadable_priority = if scan.unreadable > 0 { 8 } else { 0 };
+    let mut entries = vec![
+        (4, label(TextKey::Method(scan.method))),
+        (
+            unreadable_priority,
+            label(TextKey::Unreadable(scan.unreadable)),
+        ),
+        (3, label(TextKey::LastScan(scan.local_scan_time))),
+    ];
+    if let Some(used) = scan.used_bytes {
+        let [used, gap] = space_status(model.locale, used, scan.allocated);
+        entries.extend([(2, used), (1, gap)]);
+    }
+    if model.waiting_query {
+        entries.push((5, label(TextKey::Searching)));
+    } else if let Some(search) = model.view.search {
+        entries.push((
+            7,
+            label(TextKey::SearchStatus(SearchState {
+                found: search.found,
+                running: false,
+                limited: false,
+            })),
+        ));
+        if search.running {
+            entries.push((5, label(TextKey::Searching)));
+        }
+        if search.limited {
+            entries.push((6, label(TextKey::SearchLimited)));
+        }
+    }
+    pack_status(entries, width, |line| measure.width(line))
+}
+
+fn pack_status(
+    mut entries: Vec<(u8, String)>,
+    width: f32,
+    mut measure: impl FnMut(&str) -> f32,
+) -> Vec<String> {
+    let join = |items: &[(u8, String)]| {
+        items
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(SEPARATOR)
+    };
+    loop {
+        let one = join(&entries);
+        if entries.len() <= 1 || measure(&one) <= width {
+            return vec![one];
+        }
+        for split in (1..entries.len()).rev() {
+            let first = join(&entries[..split]);
+            if measure(&first) <= width {
+                let second = join(&entries[split..]);
+                if measure(&second) <= width {
+                    return vec![first, second];
+                }
+            }
+        }
+        let least = entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (priority, _))| priority)
+            .unwrap()
+            .0;
+        entries.remove(least);
+    }
+}
+
+pub(crate) fn paint(
+    gfx: &mut Graphics,
+    layout: &Layout,
+    model: &Model,
+    theme: Theme,
+    native_search: bool,
+    search_focused: bool,
+    pointer: Pointer,
+) -> windows_core::Result<()> {
+    gfx.begin(theme);
+    let hovered = pointer.point.and_then(|point| layout.hit(model, point));
+    if model.choose {
+        paint_volumes(gfx, layout, model, theme, hovered, pointer.pressed)?;
+    } else if model.folders() {
+        layout.grid.paint(gfx, model, theme)?;
+        if model
+            .pages
+            .shown
+            .as_ref()
+            .is_none_or(|page| page.total == 0)
+        {
+            let key = if model.waiting_query || model.view.search.is_some_and(|state| state.running)
+            {
+                TextKey::Searching
+            } else if model.pages.shown.is_none() {
+                TextKey::LoadingRows
+            } else {
+                TextKey::NoRows
+            };
+            gfx.text(
+                &text(model.locale, key),
+                padded(line(layout.grid.body, 6.0, 27.0)),
+                theme.secondary,
+            )?;
+        }
+    } else if let Some(card) = layout.activity {
+        paint_activity(gfx, card, model, theme)?;
+    }
+    paint_bottom(gfx, layout, theme)?;
+    paint_top(gfx, layout, model, theme, native_search, search_focused)?;
+    let action_key = match layout.action_kind {
+        Hit::Cancel => TextKey::Cancel,
+        Hit::Retry => TextKey::ScanAgain,
+        _ => TextKey::Refresh,
+    };
+    let visual = Visual::new(
+        layout.action_kind,
+        layout.action_enabled,
+        hovered,
+        pointer.pressed,
+    );
+    button(
+        gfx,
+        layout.action,
+        &text(model.locale, action_key),
+        theme,
+        visual,
+    )?;
+    if !model.choose {
+        let visual = Visual::new(Hit::Back, true, hovered, pointer.pressed);
+        button(
+            gfx,
+            layout.back,
+            &text(model.locale, TextKey::Volumes),
+            theme,
+            visual,
+        )?;
+    }
+    Ok(())
+}
+
+fn paint_top(
+    gfx: &mut Graphics,
+    layout: &Layout,
+    model: &Model,
+    theme: Theme,
+    native_search: bool,
+    search_focused: bool,
+) -> windows_core::Result<()> {
+    let label = |key| text(model.locale, key);
+    gfx.glass(layout.top, layout.top.height() / 2.0, true);
+    if model.choose {
+        gfx.styled(
+            &label(TextKey::Volumes),
+            padded(layout.back),
+            TextStyle::Header,
+            theme.text,
+        )?;
+    } else {
+        let origin = match &model.view.target {
+            Some(ScanTarget::Volume { key }) => model
+                .view
+                .volumes
+                .volumes
+                .iter()
+                .find(|volume| volume.key == *key)
+                .map(|volume| volume.root.as_str()),
+            _ => None,
+        };
+        let title = origin.map_or_else(
+            || label(TextKey::Folders),
+            |root| format!("{root}{SEPARATOR}{}", label(TextKey::Folders)),
+        );
+        let mut heading = layout.heading;
+        if !model.folders() {
+            heading.right = layout.top.right - GAP;
+        }
+        gfx.styled(&title, heading, TextStyle::Header, theme.text)?;
+    }
+    if model.folders() {
+        let enabled = model.can_search();
+        let fill = if enabled || theme.high_contrast {
+            theme.surface
+        } else {
+            theme.background
+        };
+        let rim = if search_focused {
+            if theme.high_contrast || theme.accent.contrast(fill) >= 3.0 {
+                theme.accent
+            } else {
+                theme.text
+            }
+        } else {
+            theme.border
+        };
+        panel(
+            gfx,
+            layout.search,
+            layout.search.height() / 2.0,
+            fill,
+            rim,
+            if search_focused { 2.0 } else { 1.0 },
+        );
+        if !native_search {
+            let (query, color) = if model.search_text.is_empty() {
+                (label(TextKey::Search), theme.secondary)
+            } else {
+                (
+                    model.search_text.clone(),
+                    if enabled { theme.text } else { theme.secondary },
+                )
+            };
+            gfx.text(&query, layout.edit, color)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Visual {
+    Rest,
+    Hover,
+    Pressed,
+    Disabled,
+}
+
+impl Visual {
+    fn new(hit: Hit, enabled: bool, hovered: Option<Hit>, pressed: Option<Hit>) -> Self {
+        if !enabled {
+            Self::Disabled
+        } else if hovered != Some(hit) {
+            Self::Rest
+        } else if pressed == Some(hit) {
+            Self::Pressed
+        } else {
+            Self::Hover
+        }
+    }
+
+    fn colors(self, theme: Theme) -> (Color, Color, Color) {
+        use Visual::*;
+        if theme.high_contrast {
+            match self {
+                Rest => (theme.surface, theme.border, theme.text),
+                Hover => (theme.surface, theme.accent, theme.text),
+                Pressed => (theme.text, theme.accent, theme.background),
+                Disabled => (theme.background, theme.background, theme.secondary),
+            }
+        } else {
+            match self {
+                Rest => (theme.surface, theme.border, theme.text),
+                Hover => (
+                    theme.surface.mix(theme.text, 0.07),
+                    theme.border,
+                    theme.text,
+                ),
+                Pressed => (
+                    theme.surface.mix(theme.text, 0.16),
+                    theme.border,
+                    theme.text,
+                ),
+                Disabled => (theme.background, theme.background, theme.secondary),
+            }
+        }
+    }
+}
+
+fn panel(gfx: &mut Graphics, rect: Rect, radius: f32, fill: Color, rim: Color, stroke: f32) {
+    gfx.round(rect, radius, rim);
+    gfx.round(rect.inset(stroke, stroke), radius - stroke, fill);
+}
+
+fn button(
+    gfx: &mut Graphics,
+    rect: Rect,
+    label: &str,
+    theme: Theme,
+    visual: Visual,
+) -> windows_core::Result<()> {
+    let (fill, rim, ink) = visual.colors(theme);
+    panel(gfx, rect, BUTTON_RADIUS, fill, rim, 1.0);
+    gfx.styled(label, padded(rect), TextStyle::Center, ink)
+}
+
+fn paint_volumes(
+    gfx: &mut Graphics,
+    layout: &Layout,
+    model: &Model,
+    theme: Theme,
+    hovered: Option<Hit>,
+    pressed: Option<Hit>,
+) -> windows_core::Result<()> {
+    let key = if !model.listed {
+        TextKey::ListingVolumes
+    } else if model.volumes.total == 0 {
+        TextKey::NoVolumes
+    } else {
+        TextKey::ChooseVolume
+    };
+    gfx.styled(
+        &text(model.locale, key),
+        line(layout.volumes, -29.0, 26.0),
+        TextStyle::Header,
+        theme.secondary,
+    )?;
+    let listing = &model.view.volumes;
+    for index in 0..layout.volume_limit {
+        let rank = (model.volumes.first + u64::from(index)) as usize;
+        let card = layout.volume_card(index);
+        let inner = card.inset(CARD_INSET, 0.0);
+        if let Some(volume) = listing.volumes.get(rank) {
+            let visual = Visual::new(
+                Hit::Drive(volume.key),
+                model.view.error != Some(Problem::WorkerStopped),
+                hovered,
+                pressed,
+            );
+            let (fill, rim, ink) = visual.colors(theme);
+            panel(gfx, card, CARD_RADIUS, fill, rim, 1.0);
+            let name = if volume.label.is_empty() {
+                volume.root.clone()
+            } else {
+                format!("{}{SEPARATOR}{}", volume.root, volume.label)
+            };
+            let [total, used] = volume_sizes(model.locale, volume.total, volume.free);
+            let free = text(model.locale, TextKey::FreeSpace(volume.free));
+            let amount_ink = if theme.high_contrast {
+                ink
+            } else {
+                theme.secondary
+            };
+            let right_width = 132.0;
+            let mut title = line(inner, 4.0, 22.0);
+            title.right -= right_width;
+            gfx.styled(&name, title, TextStyle::Header, ink)?;
+            let right = Rect::new(
+                inner.right - right_width,
+                inner.top,
+                inner.right,
+                inner.bottom,
+            );
+            gfx.styled(
+                &total,
+                line(right, 4.0, 22.0),
+                TextStyle::Numeric,
+                amount_ink,
+            )?;
+            gfx.text(&used, line(inner, 27.0, 18.0), amount_ink)?;
+            gfx.styled(
+                &free,
+                line(right, 27.0, 18.0),
+                TextStyle::Numeric,
+                amount_ink,
+            )?;
+            if let Some(share) = volume_fill(volume.total, volume.free) {
+                bar(
+                    gfx,
+                    line(inner, 50.0, 5.0),
+                    f32::from(share) / 10_000.0,
+                    theme,
+                );
+            }
+        } else if let Some(skipped) = rank
+            .checked_sub(listing.volumes.len())
+            .and_then(|index| listing.skipped.get(index))
+        {
+            panel(
+                gfx,
+                card,
+                CARD_RADIUS,
+                theme.background,
+                theme.background,
+                1.0,
+            );
+            gfx.styled(
+                &skipped.root,
+                line(inner, 3.0, 21.0),
+                TextStyle::Header,
+                theme.secondary,
+            )?;
+            let reason = text(model.locale, TextKey::SkippedVolume(skipped.reason));
+            let lines = wrap(&reason, inner.width(), |text| gfx.width(text));
+            for (index, message) in lines.iter().enumerate() {
+                gfx.text(
+                    message,
+                    line(inner, 25.0 + index as f32 * LINE, LINE),
+                    theme.secondary,
+                )?;
+            }
+        } else {
+            break;
+        }
+    }
+    paint_scrollbar(gfx, &model.volumes, layout.volumes, theme);
+    Ok(())
+}
+
+fn paint_activity(
+    gfx: &mut Graphics,
+    card: Rect,
+    model: &Model,
+    theme: Theme,
+) -> windows_core::Result<()> {
+    panel(gfx, card, CARD_RADIUS, theme.surface, theme.border, 1.0);
+    let inner = card.inset(24.0, 0.0);
+    let heading = if model.view.error.is_some() {
+        TextKey::NoScanHeading
+    } else {
+        TextKey::Phase(model.view.phase)
+    };
+    gfx.styled(
+        &text(model.locale, heading),
+        line(inner, 17.0, 32.0),
+        TextStyle::Title,
+        theme.text,
+    )?;
+    if let Some(error) = model.view.error {
+        let message = text(model.locale, TextKey::Problem(error));
+        let lines = wrap(&message, inner.width(), |text| gfx.width(text));
+        for (index, message) in lines.iter().enumerate() {
+            gfx.text(
+                message,
+                line(inner, 58.0 + index as f32 * LINE, LINE),
+                theme.secondary,
+            )?;
+        }
+    } else if model.cancellable() {
+        let items = model.view.progress.map_or(0, |progress| progress.items);
+        gfx.text(
+            &text(model.locale, TextKey::Items(items)),
+            line(inner, 55.0, 22.0),
+            theme.secondary,
+        )?;
+        if let Some((done, total)) = model.view.progress.and_then(|progress| progress.bytes)
+            && total > 0
+        {
+            bar(
+                gfx,
+                line(inner, 92.0, 6.0),
+                done as f32 / total as f32,
+                theme,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn paint_bottom(gfx: &mut Graphics, layout: &Layout, theme: Theme) -> windows_core::Result<()> {
+    if !layout.notice_lines.is_empty() {
+        panel(
+            gfx,
+            layout.notices,
+            BUTTON_RADIUS,
+            theme.surface,
+            theme.border,
+            1.0,
+        );
+        let inner = layout.notices.inset(CARD_INSET, 0.0);
+        for (index, notice) in layout.notice_lines.iter().enumerate() {
+            gfx.text(
+                notice,
+                line(inner, 6.0 + index as f32 * LINE, LINE),
+                theme.text,
+            )?;
+        }
+    }
+    if !layout.status_lines.is_empty() {
+        gfx.glass(layout.status, layout.status.height() / 2.0, true);
+        let inner = layout.status.inset(STATUS_INSET, 0.0);
+        for (index, message) in layout.status_lines.iter().enumerate() {
+            gfx.text(
+                message,
+                line(inner, 7.0 + index as f32 * LINE, LINE),
+                theme.secondary,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn line(rect: Rect, offset: f32, height: f32) -> Rect {
+    Rect::new(
+        rect.left,
+        rect.top + offset,
+        rect.right,
+        rect.top + offset + height,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_uses_two_lines_before_dropping_the_lowest_priority() {
+        let entries = || {
+            vec![
+                (3, "Quick scan".into()),
+                (8, "Unreadable: 2".into()),
+                (0, "Unattributed space".into()),
+            ]
+        };
+        let measure = |text: &str| text.chars().count() as f32;
+        assert_eq!(pack_status(entries(), 60.0, measure).len(), 1);
+        assert_eq!(
+            pack_status(entries(), 30.0, measure),
+            ["Quick scan  ·  Unreadable: 2", "Unattributed space",]
+        );
+        assert_eq!(
+            pack_status(entries(), 16.0, measure),
+            ["Quick scan", "Unreadable: 2"]
+        );
+        assert_eq!(
+            pack_status(entries(), 13.0, measure),
+            ["Quick scan", "Unreadable: 2"]
+        );
+    }
+
+    #[test]
+    fn every_button_and_card_state_keeps_its_text_readable() {
+        for dark in [false, true] {
+            let theme = Theme::build(dark, Color::rgb(0x0067c0), true, None);
+            for visual in [
+                Visual::Rest,
+                Visual::Hover,
+                Visual::Pressed,
+                Visual::Disabled,
+            ] {
+                let (fill, _, ink) = visual.colors(theme);
+                assert!(ink.contrast(fill) >= 4.5);
+                assert!(theme.secondary.contrast(fill) >= 4.5);
+            }
+            for accent in [0x000000, 0xffffff] {
+                let selected = theme.surface.mix(Color::rgb(accent), 0.13);
+                assert!(theme.text.contrast(selected) >= 4.5);
+                assert!(theme.secondary.contrast(selected) >= 4.5);
+            }
+        }
+    }
+}

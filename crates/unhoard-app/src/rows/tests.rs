@@ -220,7 +220,7 @@ fn folder_cells_use_branch_totals_and_display_names() {
     assert_eq!(folder.share, Some(2500));
     assert_eq!(folder.files, 1);
     assert_eq!(folder.modified, Some(89));
-    assert_eq!(folder.cells.allocated, "4.0 KiB");
+    assert_eq!(folder.cells.allocated, "4,0 KiB");
     assert_eq!(folder.cells.share, "25,00%");
     assert_eq!(folder.cells.files, "1");
     assert_eq!(folder.cells.modified, "29/12/2026 19:35");

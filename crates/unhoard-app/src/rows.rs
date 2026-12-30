@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 
-use crate::display::{display_name, size};
+use crate::display::display_name;
 use crate::host::Host;
-use crate::text::{Locale, format_date, format_share};
+use crate::text::{Locale, format_date, format_share, format_size};
 
 #[cfg(test)]
 mod tests;
@@ -449,7 +449,7 @@ pub(crate) fn format_row(
         modified,
         cells: RowCells {
             name: display_name(tree.name(node)),
-            allocated: size(totals.allocated),
+            allocated: format_size(locale, totals.allocated),
             share: format_share(locale, share),
             files: totals.files.to_string(),
             modified: format_date(locale, modified.and_then(|time| host.local_date(time))),

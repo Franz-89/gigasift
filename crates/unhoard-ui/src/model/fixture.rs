@@ -1,0 +1,518 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use unhoard_app::{
+    Row,
+    host::{
+        Host, HostError, LocalDateTime, OpenedScan, ScanSignals, SkippedVolume, VolumeInfo,
+        VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
+    },
+    start_worker,
+};
+use unhoard_core::{
+    record::{Flags, Link, Record},
+    scan::{Method, ScanOutcome},
+    snapshot::SnapshotMeta,
+    tree::TreeBuilder,
+};
+
+use super::*;
+
+#[derive(Default)]
+struct Fixture {
+    gate: Option<Arc<AtomicBool>>,
+    save_gate: Option<Arc<AtomicBool>>,
+    discard: bool,
+    panic_on_refresh: bool,
+    many_drives: bool,
+}
+
+impl Host for Fixture {
+    fn volumes(&mut self) -> VolumeListing {
+        let mut volumes = vec![VolumeInfo {
+            key: VolumeKey::new(1),
+            root: "V:".into(),
+            label: "Sample archive".into(),
+            file_system: "NTFS".into(),
+            kind: VolumeKind::Fixed,
+            total: 240 << 30,
+            free: 94 << 30,
+        }];
+        if self.many_drives {
+            for (index, label) in [
+                "Projects",
+                "Field notes",
+                "Photographs",
+                "Drafts",
+                "Backups",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                volumes.push(VolumeInfo {
+                    key: VolumeKey::new(index as u64 + 2),
+                    root: format!("{}:", char::from(b'P' + index as u8)),
+                    label: label.into(),
+                    file_system: "NTFS".into(),
+                    kind: VolumeKind::Fixed,
+                    total: 240 << 30,
+                    free: (36 + 37 * index as u64) << 30,
+                });
+            }
+        }
+        VolumeListing {
+            volumes,
+            skipped: vec![SkippedVolume {
+                root: "W:".into(),
+                reason: VolumeSkipReason::Locked,
+            }],
+        }
+    }
+
+    fn is_elevated(&self) -> bool {
+        false
+    }
+
+    fn open_scan(
+        &mut self,
+        target: &ScanTarget,
+        signals: ScanSignals,
+    ) -> Result<OpenedScan, HostError> {
+        if let Some(gate) = &self.gate {
+            signals.progress.add_items(12_456);
+            signals.progress.set_bytes_total(50_000);
+            signals.progress.add_bytes(23_000);
+            while !gate.load(Ordering::Acquire) && !signals.progress.is_cancelled() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut builder = TreeBuilder::new(1, b"Sample archive from the winter workshop");
+        add(&mut builder, 2, 1, b"Studio", 0, true);
+        add(&mut builder, 3, 2, b"archive master", 48 << 30, false);
+        add(&mut builder, 4, 2, b"archive notes", 1 << 20, false);
+        add(&mut builder, 5, 1, b"Illustrations", 0, true);
+        add(&mut builder, 6, 5, b"Drawings", 4 << 30, false);
+        add(
+            &mut builder,
+            7,
+            1,
+            b"Reference and source materials for the winter workshop",
+            3 << 30,
+            false,
+        );
+        add(
+            &mut builder,
+            8,
+            1,
+            "Safe\u{202e}name".as_bytes(),
+            2 << 30,
+            false,
+        );
+        for id in 9..100 {
+            let name = format!("Sheet {:02}", id - 8);
+            add(
+                &mut builder,
+                id,
+                1,
+                name.as_bytes(),
+                (100 - id) << 20,
+                false,
+            );
+        }
+        Ok(OpenedScan {
+            target: target.clone(),
+            outcome: Some(ScanOutcome {
+                tree: builder.finish(),
+                meta: SnapshotMeta {
+                    volume_id: 1,
+                    taken_at: 4,
+                    cursor: vec![],
+                },
+                method: Method::FileIndex,
+                unreadable: 2,
+                unreadable_folders: Vec::new(),
+            }),
+            full_scan_reason: None,
+            used_bytes: Some(146 << 30),
+            save_due: self.save_gate.is_some(),
+            save_history: Default::default(),
+        })
+    }
+
+    fn refresh_scan(
+        &mut self,
+        _: &ScanTarget,
+        scan: &mut OpenedScan,
+        _: ScanSignals,
+    ) -> Result<(), HostError> {
+        assert!(!self.panic_on_refresh, "fixture worker stopped");
+        if self.discard {
+            scan.outcome = None;
+        }
+        Err(HostError::ReadFailed("fixture".into()))
+    }
+
+    fn save_scan(&mut self, _: &mut OpenedScan) -> Result<(), HostError> {
+        if let Some(gate) = &self.save_gate {
+            while !gate.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    fn display_path(&self, parts: &[Vec<u8>]) -> String {
+        parts
+            .iter()
+            .map(|name| unhoard_app::display::display_name(name))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn local_date(&self, _: i64) -> Option<LocalDateTime> {
+        Some(LocalDateTime {
+            year: 2026,
+            month: 12,
+            day: 29,
+            hour: 19,
+            minute: 35,
+        })
+    }
+}
+
+fn add(
+    builder: &mut TreeBuilder,
+    file_id: u64,
+    parent_id: u64,
+    name: &[u8],
+    size: u64,
+    folder: bool,
+) {
+    builder.add(&Record {
+        file_id,
+        links: &[Link { parent_id, name }],
+        logical: size,
+        allocated: size,
+        modified: 3,
+        flags: if folder {
+            Flags::DIRECTORY
+        } else {
+            Flags::default()
+        },
+    });
+}
+
+fn create(locale: Locale, fixture: Fixture) -> Controller {
+    let host = Box::new(fixture);
+    Controller::new(start_worker(host, locale, Box::new(|| {})).unwrap(), locale)
+}
+
+pub(super) fn controller() -> Controller {
+    controller_in(Locale::En)
+}
+
+pub(super) fn controller_in(locale: Locale) -> Controller {
+    create(locale, Fixture::default())
+}
+
+pub(super) fn discarding_controller(locale: Locale) -> Controller {
+    create(
+        locale,
+        Fixture {
+            discard: true,
+            ..Fixture::default()
+        },
+    )
+}
+
+pub(super) fn stopped_controller() -> Controller {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let (wake, events) = channel();
+    let host = Box::new(Fixture {
+        panic_on_refresh: true,
+        ..Fixture::default()
+    });
+    let locale = Locale::En;
+    let app = start_worker(
+        host,
+        locale,
+        Box::new(move || {
+            let _ = wake.send(());
+        }),
+    )
+    .unwrap();
+    let mut controller = Controller::new(app, locale);
+    open(&mut controller);
+    assert_eq!(controller.app.submit(Command::Refresh), Submit::Accepted);
+    // The wake sender drops on worker exit. Leave Stopped for the window to drain later.
+    loop {
+        match events.recv_timeout(Duration::from_secs(8)) {
+            Ok(()) => (),
+            Err(RecvTimeoutError::Disconnected) => return controller,
+            Err(error) => panic!("fixture worker did not stop: {error}"),
+        }
+    }
+}
+
+pub(super) fn saving_controller() -> (Controller, Arc<AtomicBool>) {
+    let gate = Arc::new(AtomicBool::new(false));
+    let controller = create(
+        Locale::En,
+        Fixture {
+            save_gate: Some(Arc::clone(&gate)),
+            ..Fixture::default()
+        },
+    );
+    (controller, gate)
+}
+
+pub(super) fn until(controller: &mut Controller, ready: impl Fn(&Model) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        controller.events(Instant::now());
+        if ready(&controller.model) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker did not produce the fixture state"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+pub(super) fn open(controller: &mut Controller) {
+    until(controller, |model| model.listed);
+    controller.geometry(25, 8);
+    controller.open(controller.model.volume_at(0).unwrap());
+    until(controller, |model| {
+        model.folders() && model.pages.shown.is_some()
+    });
+}
+
+pub(super) fn first_row() -> Row {
+    let mut controller = controller();
+    open(&mut controller);
+    controller.model.pages.shown.unwrap().rows.remove(0)
+}
+
+fn expand_studio(controller: &mut Controller) {
+    let row = controller.model.pages.row(0).unwrap().key;
+    controller.command(Command::SetOpen { row, open: true });
+    controller.command(Command::SetCurrent(row));
+    until(controller, |model| {
+        model.current == Some(row) && model.pages.row(0).is_some_and(|row| row.open)
+    });
+}
+
+#[test]
+#[ignore = "writes off-screen pictures"]
+fn pictures() {
+    use crate::{
+        chrome::{self, Layout, Pointer},
+        gfx::{Graphics, Text},
+        metrics::{Dpi, Point, Rect},
+        theme::{Color, Theme},
+    };
+    use std::{fs, io::BufWriter, path::Path};
+    use windows::Win32::Foundation::HWND;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/unhoard-ui-pictures");
+    fs::create_dir_all(&dir).unwrap();
+    let accent = Color::rgb(0x0067c0);
+    let themes = [
+        ("light", Theme::build(false, accent, true, None)),
+        ("dark", Theme::build(true, Color::rgb(0x72b5ff), true, None)),
+        (
+            "high-contrast",
+            Theme::build(
+                true,
+                accent,
+                false,
+                Some([0x000000, 0xffffff, 0xffff00].map(Color::rgb)),
+            ),
+        ),
+    ];
+    let mut measure = Text::new().unwrap();
+    for (language, locale) in [("en", Locale::En), ("it", Locale::It)] {
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut controller = create(
+            locale,
+            Fixture {
+                gate: Some(Arc::clone(&gate)),
+                ..Fixture::default()
+            },
+        );
+        until(&mut controller, |model| model.listed);
+        controller.geometry(26, 7);
+        let volumes = controller.model.clone();
+        controller.open(controller.model.volume_at(0).unwrap());
+        until(&mut controller, |model| model.view.progress.is_some());
+        let scanning = controller.model.clone();
+        gate.store(true, Ordering::Release);
+        until(&mut controller, |model| {
+            model.folders() && model.pages.shown.is_some()
+        });
+        expand_studio(&mut controller);
+        let folders = controller.model.clone();
+        let now = Instant::now();
+        controller.edit("archive".into(), now);
+        controller.search_tick(now + SEARCH_PAUSE);
+        until(&mut controller, |model| {
+            model.view.search.is_some_and(|search| !search.running)
+                && model
+                    .pages
+                    .shown
+                    .as_ref()
+                    .is_some_and(|page| page.total == 2)
+        });
+        let search = controller.model.clone();
+        controller.refresh(RefreshTrigger::Manual, Instant::now());
+        until(&mut controller, |model| model.view.phase == Phase::Error);
+        let failed = controller.model.clone();
+
+        let mut discard = discarding_controller(locale);
+        open(&mut discard);
+        discard.refresh(RefreshTrigger::Manual, Instant::now());
+        until(&mut discard, |model| model.view.no_scan_to_show);
+        let empty = discard.model;
+        let mut many = create(
+            locale,
+            Fixture {
+                many_drives: true,
+                ..Fixture::default()
+            },
+        );
+        until(&mut many, |model| model.listed);
+        assert_eq!(many.model.volumes.total, 7);
+        let mut notice = controller_in(locale);
+        open(&mut notice);
+        expand_studio(&mut notice);
+        notice.refresh(RefreshTrigger::Manual, Instant::now());
+        until(&mut notice, |model| model.view.phase == Phase::Error);
+        let scenes = [
+            ("volumes", &volumes),
+            ("hover-button", &volumes),
+            ("hover-drive", &many.model),
+            ("seven-drives", &many.model),
+            ("scanning", &scanning),
+            ("folders", &folders),
+            ("search", &search),
+            ("search-narrow", &search),
+            ("failed-refresh", &failed),
+            ("notice-full", &notice.model),
+            ("no-scan", &empty),
+            ("narrow", &folders),
+        ];
+        for dpi_value in [96, 144] {
+            let dpi = Dpi::new(dpi_value);
+            for (name, theme) in themes {
+                for (scene, model) in scenes {
+                    let width = if scene.ends_with("narrow") {
+                        450.0
+                    } else {
+                        1000.0
+                    };
+                    let size = (dpi.pixels(width) as u32, dpi.pixels(670.0) as u32);
+                    let layout = Layout::new(size, dpi, model, &mut measure);
+                    let mut view = model.clone();
+                    view.volumes.limit = layout.volume_limit;
+                    view.pages.resize(layout.grid.limit);
+                    if scene == "notice-full" {
+                        assert!(layout.notices.height() > 0.0);
+                        assert!(
+                            model.pages.shown.as_ref().unwrap().rows.len()
+                                >= usize::from(layout.grid.limit)
+                        );
+                    }
+                    let center = |rect: Rect| Point {
+                        x: (rect.left + rect.right) / 2.0,
+                        y: (rect.top + rect.bottom) / 2.0,
+                    };
+                    let pointer = Pointer {
+                        point: match scene {
+                            "hover-drive" => Some(center(layout.volume_card(2))),
+                            "hover-button" => Some(center(layout.action)),
+                            _ => None,
+                        },
+                        pressed: None,
+                    };
+                    let mut graphics = Graphics::new(HWND::default(), size, dpi).unwrap();
+                    chrome::paint(
+                        &mut graphics,
+                        &layout,
+                        &view,
+                        theme,
+                        false,
+                        scene.starts_with("search"),
+                        pointer,
+                    )
+                    .unwrap();
+                    let file = dir.join(format!("{scene}-{language}-{name}-{dpi_value}.bmp"));
+                    let mut out = BufWriter::new(fs::File::create(file).unwrap());
+                    graphics.write_bmp(&mut out).unwrap();
+                    std::io::Write::flush(&mut out).unwrap();
+                }
+            }
+        }
+    }
+
+    let mut controller = controller();
+    open(&mut controller);
+    let dpi = Dpi::new(144);
+    let mut size = (1650, 2500);
+    while Layout::new(size, dpi, &controller.model, &mut measure)
+        .grid
+        .limit
+        < 64
+    {
+        size.1 += 1;
+    }
+    for size in [size, (1650, 2631)] {
+        let layout = Layout::new(size, dpi, &controller.model, &mut measure);
+        let rows = layout.grid.limit;
+        controller.geometry(rows, layout.volume_limit);
+        until(&mut controller, |model| {
+            model
+                .pages
+                .shown
+                .as_ref()
+                .is_some_and(|page| page.rows.len() == usize::from(rows))
+        });
+        let mut graphics = Graphics::new(HWND::default(), size, dpi).unwrap();
+        let draw = |graphics: &mut Graphics| {
+            chrome::paint(
+                graphics,
+                &layout,
+                &controller.model,
+                themes[0].1,
+                false,
+                false,
+                Pointer::default(),
+            )
+            .unwrap();
+        };
+        draw(&mut graphics);
+        let mut times = Vec::new();
+        for _ in 0..40 {
+            let start = Instant::now();
+            draw(&mut graphics);
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        println!(
+            "{rows} rows, 144 DPI, {}×{}, light theme, memory only: median {:.3} ms, p95 {:.3} ms (40 frames)",
+            size.0,
+            size.1,
+            times[19].as_secs_f64() * 1000.0,
+            times[37].as_secs_f64() * 1000.0
+        );
+    }
+}

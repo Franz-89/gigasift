@@ -3,6 +3,7 @@ use crate::{
     theme::{Color, Theme},
 };
 use std::{
+    collections::HashMap,
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
@@ -270,6 +271,7 @@ pub(crate) struct Graphics {
     dib: Dib,
     dpi: Dpi,
     text: Text,
+    material: Option<(Theme, glass::Material)>,
 }
 
 impl Graphics {
@@ -288,7 +290,12 @@ impl Graphics {
             unsafe { ReleaseDC(Some(window), dc) };
             dib?
         };
-        Ok(Self { dib, dpi, text })
+        Ok(Self {
+            dib,
+            dpi,
+            text,
+            material: None,
+        })
     }
 
     pub(crate) fn resize(&mut self, size: (u32, u32), dpi: Dpi) -> windows_core::Result<()> {
@@ -297,6 +304,7 @@ impl Graphics {
         {
             self.dib = Dib::new(&self.text.factory, Some(self.dib.dc), size, dpi)?;
             self.dpi = dpi;
+            self.material = None;
         }
         Ok(())
     }
@@ -328,55 +336,114 @@ impl Graphics {
         copied
     }
 
-    pub(crate) fn compose(&mut self, theme: Theme) -> Result<()> {
-        let width = self.dpi.dips(self.dib.width);
-        let height = self.dpi.dips(self.dib.height);
-        let bar = Rect::new(
-            m::TOP_PAD,
-            m::STATUS_TOP_PAD,
-            width - m::TOP_PAD,
-            m::TOP - m::STATUS_BOTTOM_PAD,
-        );
-        let status = Rect::new(
-            m::TOP_PAD,
-            height - m::STATUS + m::STATUS_TOP_PAD,
-            width - m::TOP_PAD,
-            height - m::STATUS_BOTTOM_PAD,
-        );
+    pub(crate) fn begin(&mut self, theme: Theme) {
         let bounds = self.dib.bounds();
-        let top = self.to_pixels(bar);
-        let bottom = self.to_pixels(status);
-        let mut material = glass::Material::new(bounds.right, bounds.bottom, theme);
-        let mut surface = self.dib.surface();
-        material.restore(&mut surface, bounds);
-        material.draw(
-            &mut surface,
-            top,
+        if self
+            .material
+            .as_ref()
+            .is_none_or(|(current, _)| *current != theme)
+        {
+            self.material = Some((
+                theme,
+                glass::Material::new(bounds.right, bounds.bottom, theme),
+            ));
+        }
+        self.material
+            .as_ref()
+            .unwrap()
+            .1
+            .restore(&mut self.dib.surface(), bounds);
+    }
+
+    pub(crate) fn glass(&mut self, rect: Rect, radius: f32, shadow: bool) {
+        let px = self.to_pixels(rect);
+        let bounds = self.dib.bounds();
+        self.material.as_mut().unwrap().1.draw(
+            &mut self.dib.surface(),
+            px,
             bounds,
-            self.dpi.pixels(bar.height() / 2.0),
+            self.dpi.pixels(radius),
             self.dpi,
+            shadow,
         );
-        material.draw(
-            &mut surface,
-            bottom,
-            bounds,
-            self.dpi.pixels(status.height() / 2.0),
-            self.dpi,
+    }
+
+    pub(crate) fn fill(&mut self, rect: Rect, color: Color) {
+        let area = self.to_pixels(rect).intersect(self.dib.bounds());
+        if !area.is_empty() {
+            let mut surface = self.dib.surface();
+            for y in area.top..area.bottom {
+                surface.fill_span(y, area.left, area.right, pixel(color));
+            }
+        }
+    }
+
+    pub(crate) fn round(&mut self, rect: Rect, radius: f32, color: Color) {
+        let rect = self.to_pixels(rect);
+        let crisp = self
+            .material
+            .as_ref()
+            .is_some_and(|(theme, _)| theme.high_contrast);
+        glass::solid(
+            &mut self.dib.surface(),
+            rect,
+            self.dpi.pixels(radius),
+            pixel(color),
+            crisp,
         );
-        let text = Rect::new(
-            bar.left + m::TOP_PAD,
-            bar.top,
-            bar.right - m::TOP_PAD,
-            bar.bottom,
-        );
-        self.text.draw(
-            &mut self.dib,
-            self.dpi,
-            "Unhoard",
-            text,
-            top.intersect(bounds),
-            theme.text,
-        )
+    }
+
+    pub(crate) fn width(&mut self, text: &str) -> f32 {
+        self.text.width(text)
+    }
+
+    pub(crate) fn text(&mut self, text: &str, rect: Rect, color: Color) -> Result<()> {
+        self.styled(text, rect, TextStyle::Body, color)
+    }
+
+    pub(crate) fn styled(
+        &mut self,
+        text: &str,
+        rect: Rect,
+        style: TextStyle,
+        color: Color,
+    ) -> Result<()> {
+        let clip = self.to_pixels(rect).intersect(self.dib.bounds());
+        self.text
+            .draw(&mut self.dib, self.dpi, text, (rect, clip), style, color)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_bmp(&mut self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let surface = &mut self.dib.surface();
+        let bytes = (surface.width * surface.height * 4) as u32;
+        out.write_all(b"BM")?;
+        for value in [
+            54 + bytes,
+            0,
+            54,
+            40,
+            surface.width as u32,
+            (-surface.height) as u32,
+            0x0020_0001,
+            0,
+            bytes,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        let mut row = Vec::with_capacity(surface.width as usize * 4);
+        for y in 0..surface.height {
+            row.clear();
+            for pixel in surface.row(y) {
+                row.extend_from_slice(&pixel.to_le_bytes());
+            }
+            out.write_all(&row)?;
+        }
+        Ok(())
     }
 
     fn to_pixels(&self, rect: Rect) -> PixelRect {
@@ -398,38 +465,62 @@ fn flush_gdi() -> Result<()> {
     }
 }
 
-struct Text {
-    factory: IDWriteFactory,
-    format: IDWriteTextFormat,
-    params: IDWriteRenderingParams,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TextStyle {
+    Body,
+    Header,
+    Center,
+    Numeric,
+    NumericHeader,
+    Title,
 }
 
-impl Text {
-    fn new() -> Result<Self> {
-        // SAFETY: DirectWrite owns all returned objects. Font names and locale are static.
+impl TextStyle {
+    const ALL: [Self; 6] = [
+        Self::Body,
+        Self::Header,
+        Self::Center,
+        Self::Numeric,
+        Self::NumericHeader,
+        Self::Title,
+    ];
+
+    fn numeric(self) -> bool {
+        matches!(self, Self::Numeric | Self::NumericHeader)
+    }
+
+    fn format(
+        self,
+        factory: &IDWriteFactory,
+        family: windows_core::PCWSTR,
+    ) -> Result<IDWriteTextFormat> {
+        let weight = match self {
+            Self::Body | Self::Numeric => DWRITE_FONT_WEIGHT_NORMAL,
+            _ => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
+        let size = match self {
+            Self::Title => 18.0,
+            Self::Center => m::TAB_TEXT,
+            _ => m::BODY_TEXT,
+        };
+        let alignment = match self {
+            Self::Numeric | Self::NumericHeader => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            Self::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+        };
+        // SAFETY: The family name and locale are terminated and the factory owns the format.
         unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let mut fonts = None;
-            factory.GetSystemFontCollection(&mut fonts, false)?;
-            let mut found = BOOL::default();
-            if let Some(fonts) = fonts {
-                fonts.FindFamilyName(w!("Segoe UI Variable Text"), &mut 0, &mut found)?;
-            }
-            let family = if found.as_bool() {
-                w!("Segoe UI Variable Text")
-            } else {
-                w!("Segoe UI")
-            };
             let format = factory.CreateTextFormat(
                 family,
                 None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                m::TAB_TEXT,
+                size,
                 w!(""),
             )?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetTextAlignment(alignment)?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             let ellipsis = factory.CreateEllipsisTrimmingSign(&format)?;
             format.SetTrimming(
@@ -439,36 +530,140 @@ impl Text {
                 },
                 &ellipsis,
             )?;
+            Ok(format)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Shaped {
+    layout: IDWriteTextLayout,
+    ink: DWRITE_OVERHANG_METRICS,
+    width: f32,
+}
+
+type TextLayouts = HashMap<(u32, u32, TextStyle), HashMap<String, Shaped>>;
+
+pub(crate) struct Text {
+    factory: IDWriteFactory,
+    formats: [IDWriteTextFormat; TextStyle::ALL.len()],
+    params: IDWriteRenderingParams,
+    tabular: IDWriteTypography,
+    variable_font: bool,
+    layouts: TextLayouts,
+    entries: usize,
+    saved_ink: Vec<u32>,
+}
+
+pub(crate) fn ui_font_family(variable: bool) -> windows_core::PCWSTR {
+    if variable {
+        w!("Segoe UI Variable Text")
+    } else {
+        w!("Segoe UI")
+    }
+}
+
+impl Text {
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: DirectWrite owns all returned objects. Font names and locale are static.
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let mut fonts = None;
+            factory.GetSystemFontCollection(&mut fonts, false)?;
+            let mut found = BOOL::default();
+            if let Some(fonts) = fonts {
+                fonts.FindFamilyName(w!("Segoe UI Variable Text"), &mut 0, &mut found)?;
+            }
+            let variable_font = found.as_bool();
+            let family = ui_font_family(variable_font);
+            let [body, header, center, numeric, numeric_header, title] =
+                TextStyle::ALL.map(|style| style.format(&factory, family));
+            let formats = [body?, header?, center?, numeric?, numeric_header?, title?];
             let params = factory.CreateRenderingParams()?;
+            let tabular = factory.CreateTypography()?;
+            tabular.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            })?;
             Ok(Self {
                 factory,
-                format,
+                formats,
                 params,
+                tabular,
+                variable_font,
+                layouts: HashMap::new(),
+                entries: 0,
+                saved_ink: Vec::new(),
             })
         }
     }
 
+    pub(crate) fn variable_font(&self) -> bool {
+        self.variable_font
+    }
+
+    pub(crate) fn width(&mut self, text: &str) -> f32 {
+        self.shape(text, 65_536.0, 20.0, TextStyle::Body)
+            .map_or(f32::INFINITY, |shaped| shaped.width)
+    }
+
+    fn shape(&mut self, text: &str, width: f32, height: f32, style: TextStyle) -> Result<Shaped> {
+        let key = (width.to_bits(), height.to_bits(), style);
+        if let Some(shaped) = self.layouts.get(&key).and_then(|entries| entries.get(text)) {
+            return Ok(shaped.clone());
+        }
+        let wide: Vec<_> = text.encode_utf16().collect();
+        // SAFETY: DirectWrite copies the string. The typography range fits its UTF-16 length.
+        let shaped = unsafe {
+            let layout = self.factory.CreateTextLayout(
+                &wide,
+                &self.formats[style as usize],
+                width,
+                height,
+            )?;
+            if style.numeric() {
+                layout.SetTypography(
+                    &self.tabular,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: wide.len() as u32,
+                    },
+                )?;
+            }
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            Shaped {
+                ink: layout.GetOverhangMetrics()?,
+                width: metrics.widthIncludingTrailingWhitespace,
+                layout,
+            }
+        };
+        // Keep enough layouts for several pages without retaining old scroll positions indefinitely.
+        if self.entries == 2048 {
+            self.layouts.clear();
+            self.entries = 0;
+        }
+        self.layouts
+            .entry(key)
+            .or_default()
+            .insert(text.to_owned(), shaped.clone());
+        self.entries += 1;
+        Ok(shaped)
+    }
+
     fn draw(
-        &self,
+        &mut self,
         dib: &mut Dib,
         dpi: Dpi,
         text: &str,
-        rect: Rect,
-        clip: PixelRect,
+        (rect, clip): (Rect, PixelRect),
+        style: TextStyle,
         color: Color,
     ) -> Result<()> {
-        if clip.is_empty() || rect.width() < 1.0 || rect.height() < 1.0 {
+        if text.is_empty() || clip.is_empty() || rect.width() < 1.0 || rect.height() < 1.0 {
             return Ok(());
         }
-        let text: Vec<_> = text.encode_utf16().collect();
-        // SAFETY: DirectWrite copies the text and owns the returned layout.
-        let (layout, ink) = unsafe {
-            let layout =
-                self.factory
-                    .CreateTextLayout(&text, &self.format, rect.width(), rect.height())?;
-            let ink = layout.GetOverhangMetrics()?;
-            (layout, ink)
-        };
+        let Shaped { layout, ink, .. } = self.shape(text, rect.width(), rect.height(), style)?;
         let reach = ink_reach(
             rect.left,
             rect.top,
@@ -479,10 +674,10 @@ impl Text {
         )
         .intersect(dib.bounds());
         let strips = outside_strips(reach, clip);
-        let mut saved = Vec::new();
+        self.saved_ink.clear();
         // GDI clipping cannot contain DirectWrite glyphs. Save the overhanging pixels.
         for strip in strips.iter().copied().filter(|strip| !strip.is_empty()) {
-            dib.surface().copy_out(strip, &mut saved);
+            dib.surface().copy_out(strip, &mut self.saved_ink);
         }
         let painter: IDWriteTextRenderer = GlyphPainter {
             target: dib.target.clone(),
@@ -496,7 +691,7 @@ impl Text {
         let flushed = flush_gdi();
         let mut pos = 0;
         for strip in strips.iter().copied().filter(|strip| !strip.is_empty()) {
-            pos += dib.surface().copy_back(strip, &saved[pos..]);
+            pos += dib.surface().copy_back(strip, &self.saved_ink[pos..]);
         }
         drawn.and(flushed)
     }
@@ -666,13 +861,44 @@ mod tests {
         let mut frame = Graphics::new(HWND::default(), (960, 600), dpi).unwrap();
         let [bg, fg, accent] = [0x101010, 0xffff00, 0x00ff00].map(Color::rgb);
         let theme = Theme::build(false, accent, true, Some([bg, fg, accent]));
-        frame.compose(theme).unwrap();
+        let model = crate::model::Model::new(unhoard_app::text::Locale::En);
+        let layout = crate::chrome::Layout::new((960, 600), dpi, &model, &mut Text::new().unwrap());
+        crate::chrome::paint(
+            &mut frame,
+            &layout,
+            &model,
+            theme,
+            false,
+            false,
+            Default::default(),
+        )
+        .unwrap();
 
         let mut pixels = frame.dib.surface();
-        assert_eq!(pixels.row(6)[480], pixel(fg));
+        assert_eq!(pixels.row(9)[480], pixel(fg));
         assert_eq!(pixels.row(300)[480], pixel(bg));
-        assert_eq!(pixels.row(552)[480], pixel(fg));
+        assert_eq!(pixels.row(552)[480], pixel(bg));
         assert_eq!(pixels.row(570)[480], pixel(bg));
+    }
+
+    #[test]
+    fn glass_header_keeps_the_first_row_pixels() {
+        use crate::{grid::GridLayout, model::Model};
+        use unhoard_app::text::Locale;
+
+        let dpi = Dpi::new(144);
+        let mut frame = Graphics::new(HWND::default(), (960, 600), dpi).unwrap();
+        let theme = Theme::build(true, Color::rgb(0x72b5ff), true, None);
+        let grid = GridLayout::new(Rect::new(12.0, 60.0, 628.0, 380.0), dpi);
+        let mut model = Model::new(Locale::En);
+        model.pages.scroll.total = 1;
+
+        frame.begin(theme);
+        grid.paint(&mut frame, &model, theme).unwrap();
+
+        let row_color = pixel(theme.background.mix(theme.surface, 0.35));
+        let y = dpi.pixels(grid.body.top) + 1;
+        assert_eq!(frame.dib.surface().row(y)[480], row_color);
     }
 
     #[test]
@@ -963,7 +1189,14 @@ mod tests {
             let clip = g.to_pixels(Rect::new(40.0, 10.0, 100.0, 35.0));
             g.dib.surface().fill(SENTINEL);
             g.text
-                .draw(&mut g.dib, dpi, text, rect, clip, Color::rgb(0xff_ff_ff))
+                .draw(
+                    &mut g.dib,
+                    dpi,
+                    text,
+                    (rect, clip),
+                    TextStyle::Body,
+                    Color::rgb(0xff_ff_ff),
+                )
                 .unwrap();
             let mut inside = 0;
             let mut surface = g.dib.surface();

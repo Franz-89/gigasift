@@ -1,0 +1,325 @@
+use super::*;
+use unhoard_app::{Page, Viewport, host::VolumeSkipReason};
+
+fn page(first: u64, total: u64) -> Page {
+    Page {
+        first,
+        total,
+        generation: 1,
+        revision: 1,
+        rows: Vec::new(),
+    }
+}
+
+#[test]
+fn rapid_scroll_keeps_the_old_page_until_the_requested_page_arrives() {
+    let mut pages = PageWindow::default();
+    pages.resize(4);
+    pages.receive(page(0, 100));
+    pages.scroll.move_to(40);
+    pages.scroll.move_to(70);
+    pages.receive(page(40, 100));
+    assert_eq!(pages.shown.as_ref().unwrap().first, 0);
+    pages.receive(page(70, 100));
+    assert_eq!(pages.shown.as_ref().unwrap().first, 70);
+}
+
+#[test]
+fn a_short_page_leaves_empty_slots_and_resize_requests_the_new_capacity() {
+    let mut pages = PageWindow::default();
+    pages.resize(4);
+    let mut short = page(0, 1);
+    short.rows.push(fixture::first_row());
+    pages.receive(short);
+    assert!(pages.row(0).is_some());
+    assert_eq!(pages.row(1), None);
+    assert!(pages.resize(10));
+    assert_eq!(
+        pages.request(),
+        Viewport {
+            first: 0,
+            limit: 10
+        }
+    );
+    assert_eq!(pages.shown.as_ref().unwrap().rows.len(), 1);
+}
+
+#[test]
+fn dragging_the_scrollbar_reaches_the_last_row_at_each_dpi() {
+    use crate::{grid::viewport_for, metrics::Rect};
+    for dpi in [96, 144, 192] {
+        let mut scroll = Scroll {
+            total: 300_001,
+            limit: viewport_for(0, dpi, dpi).limit,
+            ..Default::default()
+        };
+        let body = Rect::new(0.0, 0.0, 640.0, 96.0);
+        scroll.grab = Some(12.0);
+        assert!(scroll.drag(body, 95.0));
+        assert_eq!(scroll.first + u64::from(scroll.limit) - 1, 300_000);
+    }
+}
+
+#[test]
+fn wheel_keeps_partial_steps_in_both_directions() {
+    let mut pages = PageWindow::default();
+    pages.receive(page(0, 100));
+    for _ in 0..3 {
+        assert!(!pages.scroll.wheel(-30, 3));
+    }
+    assert!(pages.scroll.wheel(-30, 3));
+    assert_eq!(pages.scroll.first, 3);
+    assert!(!pages.scroll.wheel(60, 3));
+    assert!(pages.scroll.wheel(60, 3));
+    assert_eq!(pages.scroll.first, 0);
+}
+
+#[test]
+fn closing_a_branch_above_the_viewport_repages_at_the_new_end() {
+    let mut pages = PageWindow::default();
+    pages.resize(4);
+    pages.receive(page(0, 100));
+    pages.scroll.move_to(96);
+    pages.receive(page(96, 100));
+    assert!(pages.receive(page(96, 10)));
+    assert_eq!(pages.request().first, 6);
+    assert_eq!(pages.shown.as_ref().unwrap().first, 96);
+    pages.receive(page(6, 10));
+    assert_eq!(pages.shown.as_ref().unwrap().first, 6);
+}
+
+#[test]
+fn a_full_action_waits_for_space_and_retries_in_order() {
+    let mut actions = Actions::default();
+    let mut attempts = Vec::new();
+    actions.send(Command::ListVolumes, |command| {
+        attempts.push(command.clone());
+        Submit::Full(command)
+    });
+    actions.send(Command::Refresh, |_| panic!("sent before ActionSpace"));
+    actions.space(|command| {
+        attempts.push(command);
+        Submit::Accepted
+    });
+    assert_eq!(
+        attempts,
+        [Command::ListVolumes, Command::ListVolumes, Command::Refresh]
+    );
+}
+
+#[test]
+fn rapid_typing_submits_only_the_latest_query() {
+    let start = Instant::now();
+    let mut search = Debounce::default();
+    search.edit("a".into(), start);
+    search.edit("ab".into(), start + Duration::from_millis(40));
+    search.edit("abc".into(), start + Duration::from_millis(80));
+    assert_eq!(search.take(start + SEARCH_PAUSE), None);
+    assert_eq!(
+        search
+            .take(start + SEARCH_PAUSE + Duration::from_millis(80))
+            .as_deref(),
+        Some("abc")
+    );
+    assert_eq!(search.take(start + Duration::from_secs(2)), None);
+}
+
+#[test]
+fn failed_refresh_keeps_the_previous_rows_and_shows_the_error() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let before = controller.model.pages.shown.clone().unwrap();
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    fixture::until(&mut controller, |model| model.view.phase == Phase::Error);
+    assert!(controller.model.view.previous);
+    assert_eq!(controller.model.view.error, Some(Problem::ReadFailed));
+    assert_eq!(controller.model.pages.shown.as_ref(), Some(&before));
+}
+
+#[test]
+fn skipped_volume_has_a_reason_and_cannot_start_a_scan() {
+    let mut controller = fixture::controller();
+    fixture::until(&mut controller, |model| model.listed);
+    let model = &controller.model;
+    assert_eq!(
+        model.view.volumes.skipped[0].reason,
+        VolumeSkipReason::Locked
+    );
+    assert_eq!(model.volume_at(1), None);
+    assert!(matches!(
+        model.volume_at(0),
+        Some(ScanTarget::Volume { .. })
+    ));
+}
+
+#[test]
+fn round_two_clearing_search_restores_the_scrolled_view_after_geometry() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    assert!(controller.model.pages.scroll.move_to(50));
+    controller.request_page();
+    fixture::until(&mut controller, |model| {
+        model.pages.shown.as_ref().unwrap().first == 50
+    });
+    let start = Instant::now();
+    controller.edit("a".into(), start);
+    controller.edit("archive".into(), start + Duration::from_millis(40));
+    controller.search_tick(start + SEARCH_PAUSE);
+    assert!(controller.search_due().is_some());
+    assert!(!controller.model.search_active);
+    controller.search_tick(start + SEARCH_PAUSE + Duration::from_millis(40));
+    fixture::until(&mut controller, |model| {
+        model.pages.shown.as_ref().unwrap().total == 2
+    });
+
+    let now = Instant::now();
+    controller.edit(String::new(), now);
+    controller.search_tick(now + SEARCH_PAUSE);
+    controller.geometry(25, 8);
+    assert_eq!(controller.model.pages.request().first, 50);
+    fixture::until(&mut controller, |model| {
+        !model.waiting_query && model.pages.shown.as_ref().unwrap().first == 50
+    });
+}
+
+#[test]
+fn round_two_return_pauses_after_open_and_coalesces_with_f5() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let now = Instant::now();
+    let session = controller.model.view.session;
+    controller.refresh(RefreshTrigger::Return, now);
+    assert_eq!(controller.model.view.session, session);
+    controller.refresh(RefreshTrigger::Internal, now + RETURN_PAUSE);
+    assert_eq!(controller.model.view.session, session);
+    controller.refresh(RefreshTrigger::Return, now + RETURN_PAUSE);
+    assert_eq!(controller.model.view.session, session + 1);
+    for _ in 0..3 {
+        controller.refresh(RefreshTrigger::Return, now + RETURN_PAUSE);
+        controller.refresh(RefreshTrigger::Manual, now + RETURN_PAUSE);
+    }
+    assert_eq!(controller.model.view.session, session + 1);
+    fixture::until(&mut controller, |model| {
+        model.view.session == session + 2 && model.view.phase == Phase::Error
+    });
+    assert!(!controller.model.refresh_pending);
+}
+
+#[test]
+fn round_two_back_clears_refresh_state() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    assert!(controller.model.refreshing);
+    controller.back();
+    assert!(!controller.model.refreshing);
+}
+
+#[test]
+fn round_two_back_hides_stale_scan_errors_but_keeps_worker_failure() {
+    for mut controller in [
+        fixture::controller(),
+        fixture::discarding_controller(Locale::En),
+    ] {
+        fixture::open(&mut controller);
+        controller.refresh(RefreshTrigger::Manual, Instant::now());
+        fixture::until(&mut controller, |model| model.view.phase == Phase::Error);
+        controller.back();
+        assert!(controller.model.notices().is_empty());
+        assert!(controller.model.choose);
+        controller.model.closed();
+        assert_eq!(
+            controller.model.notices(),
+            [unhoard_app::text::TextKey::Problem(Problem::WorkerStopped)]
+        );
+    }
+}
+
+#[test]
+fn round_two_saving_has_a_notice_and_blocks_another_refresh() {
+    use std::sync::atomic::Ordering;
+    let (mut controller, gate) = fixture::saving_controller();
+    fixture::open(&mut controller);
+    fixture::until(&mut controller, |model| model.view.phase == Phase::Saving);
+    let notices = controller.model.notices();
+    let session = controller.model.view.session;
+    controller.refresh(RefreshTrigger::Return, Instant::now() + RETURN_PAUSE);
+    gate.store(true, Ordering::Release);
+    assert!(notices.contains(&unhoard_app::text::TextKey::Phase(Phase::Saving)));
+    assert_eq!(controller.model.view.session, session);
+}
+
+#[test]
+fn round_two_notice_takes_only_its_own_space_below_the_rows() {
+    use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let mut measure = Text::new().unwrap();
+    let mut layout = |model: &Model| Layout::new((1000, 670), Dpi::new(96), model, &mut measure);
+    let ready = layout(&controller.model);
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    fixture::until(&mut controller, |model| model.view.phase == Phase::Error);
+    let failed = layout(&controller.model);
+    assert_eq!(ready.notices.height(), 0.0);
+    assert!(failed.notices.height() > 0.0);
+    assert_eq!(ready.grid.body.top, failed.grid.body.top);
+    assert!(ready.grid.limit > failed.grid.limit);
+    assert!(failed.grid.body.bottom <= failed.notices.top);
+    assert!(failed.notices.bottom <= failed.status.top);
+    controller.back();
+    let drives = layout(&controller.model);
+    assert_eq!(drives.notices.height(), 0.0);
+    assert!(drives.volume_limit >= 7);
+    controller.model.closed();
+    let stopped = layout(&controller.model);
+    assert!(stopped.notices.height() > 0.0);
+    assert!(stopped.volumes.bottom <= stopped.notices.top);
+}
+
+#[test]
+fn round_two_italian_rows_use_decimal_commas() {
+    let mut controller = fixture::controller_in(Locale::It);
+    fixture::open(&mut controller);
+    let row = controller.model.pages.row(0).unwrap();
+    assert_eq!(row.cells.allocated, "48,0 GiB");
+    assert_eq!(row.cells.share, "78,57%");
+}
+
+#[test]
+fn search_edit_centers_a_single_line_inside_the_pill() {
+    use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
+
+    let controller = fixture::controller();
+    let mut measure = Text::new().unwrap();
+    for dpi in [96, 144, 192].map(Dpi::new) {
+        let layout = Layout::new((1200, 800), dpi, &controller.model, &mut measure);
+        assert_eq!(layout.edit.height(), 18.0);
+        assert_eq!(
+            layout.edit.top - layout.search.top,
+            layout.search.bottom - layout.edit.bottom
+        );
+    }
+}
+
+#[test]
+fn resize_shows_worker_failure_in_the_same_layout() {
+    use crate::{
+        chrome::Layout,
+        gfx::Text,
+        metrics::{Dpi, Point},
+    };
+
+    let mut controller = fixture::stopped_controller();
+    let mut measure = Text::new().unwrap();
+    assert_eq!(controller.model.view.error, None);
+    let layout = Layout::for_controller((1000, 670), Dpi::new(96), &mut controller, &mut measure);
+
+    assert_eq!(controller.model.view.error, Some(Problem::WorkerStopped));
+    assert!(layout.notices.height() > 0.0);
+    assert_eq!(controller.model.pages.scroll.limit, layout.grid.limit);
+    let action = Point {
+        x: layout.action.left + 1.0,
+        y: layout.action.top + 1.0,
+    };
+    assert!(layout.hit(&controller.model, action).is_none());
+}

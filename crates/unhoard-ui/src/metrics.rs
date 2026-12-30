@@ -1,16 +1,20 @@
 pub(crate) const DEFAULT_WIDTH: f32 = 1100.0;
 pub(crate) const DEFAULT_HEIGHT: f32 = 720.0;
-pub(crate) const MIN_WIDTH: f32 = 640.0;
+pub(crate) const MIN_WIDTH: f32 = 460.0;
 pub(crate) const MIN_HEIGHT: f32 = 400.0;
 const DEFAULT_DPI: u32 = 96;
 pub(crate) const TOP: f32 = 48.0;
 pub(crate) const TOP_PAD: f32 = 12.0;
-pub(crate) const STATUS: f32 = 36.0;
-pub(crate) const STATUS_TOP_PAD: f32 = 4.0;
-pub(crate) const STATUS_BOTTOM_PAD: f32 = 6.0;
 pub(crate) const TAB_TEXT: f32 = 13.0;
+pub(crate) const BODY_TEXT: f32 = 12.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Point {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Rect {
     pub(crate) left: f32,
     pub(crate) top: f32,
@@ -34,6 +38,14 @@ impl Rect {
 
     pub(crate) fn height(self) -> f32 {
         (self.bottom - self.top).max(0.0)
+    }
+
+    pub(crate) fn inset(self, x: f32, y: f32) -> Self {
+        Self::new(self.left + x, self.top + y, self.right - x, self.bottom - y)
+    }
+
+    pub(crate) fn contains(self, point: Point) -> bool {
+        (self.left..self.right).contains(&point.x) && (self.top..self.bottom).contains(&point.y)
     }
 }
 
@@ -67,7 +79,6 @@ mod tests {
         let dpi = Dpi::new(144);
         assert_eq!(dpi.pixels(24.0), 36);
         assert_eq!(dpi.pixels(TOP), 72);
-        assert_eq!(dpi.pixels(STATUS), 54);
         assert_eq!(dpi.dips(72), TOP);
         assert_eq!(Dpi::new(0), Dpi::new(96));
     }
