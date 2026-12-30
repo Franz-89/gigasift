@@ -5,7 +5,7 @@
 - **Obiettivo:** tutto ciò che il motore sa fare oggi si usa da un terminale: suggerimenti, duplicati, Cestino, zip, registro.
 - **Architettura:** `crates/unhoard` legge gli argomenti, chiede, mostra. Le decisioni restano dove sono: `unhoard-actions`, `unhoard-rules`, `unhoard-dupes`, `unhoard-win`. Ciò che servirà anche alla finestra (trovare un percorso nell'albero, i fatti per i suggerimenti, le impronte salvate) va in `unhoard-win`, non nel programma.
 - **Stack:** Rust 2024, `serde_json`, `lexopt` per gli argomenti (piccola, senza dipendenze, accetta nomi non Unicode).
-- **Spec:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezione 11 "Riga di comando", con le sezioni 8 e 9. Come si agisce: documentazione di `operate`, `free`, `Operated::review_again` e `delete_for_good`.
+- **Spec:** [documento di progetto](../../superpowers/specs/2026-12-27-unhoard-design.md), sezione 11 "Riga di comando", con le sezioni 8 e 9. Come si agisce: documentazione di `operate`, `free`, `Operated::review_again` e `delete_for_good`.
 
 ## Vincoli globali
 
@@ -138,9 +138,9 @@ La sequenza sta in una funzione che riceve `Talk` e un tratto `Engine` con le ch
 ## Fase 5: chiusura
 
 - [x] **Passo 1:** README e aiuto: i comandi con un esempio ciascuno, cosa cambia senza amministratore, il formato JSON in `docs/json.md`.
-- [ ] **Passo 2:** revisione finale su tutto il lavoro, correzioni, CI e tutti i dischi virtuali verdi.
-- [ ] **Passo 3:** prova con l'utente su cartelle create per la prova: `delete`, `zip`, `duplicates --delete`, `--permanently`.
-- [ ] **Passo 4:** decisioni prese durante i lavori in `docs/command-line-decisions.md`, piano spostato in `docs/plans/archivio/`.
+- [x] **Passo 2:** revisione finale su tutto il lavoro, correzioni, CI e tutti i dischi virtuali verdi.
+- [x] **Passo 3:** prova con l'utente su cartelle create per la prova: `delete`, `zip`, `duplicates --delete`, `--permanently`.
+- [x] **Passo 4:** decisioni prese durante i lavori in `docs/command-line-decisions.md`, piano spostato in `docs/plans/archivio/`.
 
 ## Ordine
 
