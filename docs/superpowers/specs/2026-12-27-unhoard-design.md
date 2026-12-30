@@ -74,7 +74,8 @@ Nuovo repository `unhoard`, workspace Cargo:
 |---|---|---|
 | `unhoard-core` | Albero dei file, formato della scansione salvata, regole, suggerimenti, stima di compressione, creazione e verifica degli zip, piano delle operazioni, protezioni, registro | No |
 | `unhoard-win` | Lettura di MFT e registro modifiche, scansione alternativa, Cestino, compressione sul posto, programmi installati, ultimo uso | Windows |
-| `unhoard-ui` | Finestra, viste, disegno, accessibilità | Windows |
+| `unhoard-app` | Logica della finestra comune a Windows e Mac: righe dell'albero, ordinamento, ricerca, selezione, calcolo della mappa, giro di domande dei suggerimenti, sequenza di revisione ed esecuzione, avanzamento, testi in italiano e inglese. **[Utente, 2026-12-30]** | No |
+| `unhoard-ui` | Finestra Windows: solo disegno, tastiera, mouse, accessibilità e collegamento a `unhoard-app` | Windows |
 | `unhoard` | Eseguibile `unhoard.exe`: riga di comando completa (sezione 11). La finestra usa le stesse funzioni | Windows |
 
 - `core` definisce le interfacce che ogni sistema implementa: scansione, aggiornamento, Cestino, compressione sul posto, programmi, percorsi noti. Non contiene chiamate a Windows né separatori di percorso fissi.
@@ -235,6 +236,16 @@ Moderna come quella di RustTaskManager **[Utente]**: stessi colori, metriche, ve
 - Durante la prima scansione si vede l'avanzamento; le viste si riempiono alla fine.
 - `Aggiorna` (F5) applica le modifiche del registro; avviene anche al ritorno sulla finestra e dopo ogni operazione.
 
+### Logica comune e tappe
+
+**[Utente, 2026-12-30]** Ci si concentra su Windows; la versione Mac viene dopo, ma il codice va scritto perché riusare la parte in Rust sia facile.
+
+- **Dove sta la logica.** Tre strade considerate: dentro la finestra Windows (più rapida ora, da riscrivere sul Mac); in un crate comune senza codice di sistema (un po' più di lavoro ora); un'unica interfaccia in Rust per tutti (già esclusa nella sezione 5). **Scelta: il crate comune `unhoard-app`. [Utente]**
+- `unhoard-app` non contiene chiamate a Windows: ciò che dipende dal sistema passa da interfacce che ogni piattaforma implementa. La CI lo compila e lo prova anche su macOS quando cambia.
+- La logica oggi dentro la riga di comando che serve anche alla finestra si sposta lì, senza copie. I comandi mantengono testi, JSON e codici di uscita che hanno.
+- Le API sono pensate per poter passare da UniFFI: dati semplici e azioni, nessun riferimento all'albero esposto alla grafica oltre alle righe visibili.
+- **Tappe, ognuna provata con l'utente [Utente]:** 1. scelta del disco, scansione e Cartelle in sola lettura; 2. selezione, `Rivedi e libera`, Cestino e zip; 3. Suggerimenti; 4. Duplicati; 5. Mappa e impostazioni. Poi Programmi e compressione sul posto; fino ad allora la scheda Programmi non compare.
+
 ### Riga di comando
 
 Unhoard si usa anche solo da terminale, senza finestra. **[Utente, 2026-12-28]** I dettagli sono proposte.
@@ -259,7 +270,7 @@ Unhoard si usa anche solo da terminale, senza finestra. **[Utente, 2026-12-28]**
 - **Codici di uscita:** 0 riuscito, 1 errore, 2 comando sbagliato, 3 riuscito solo in parte, 4 annullato o senza conferma.
 - **Privilegi:** nessuna richiesta automatica. Senza amministratore il comando funziona in modalità limitata e lo dice.
 - **Testi in inglese**, come le opzioni.
-- **Due eseguibili:** Windows distingue i programmi da terminale da quelli con finestra. La finestra avrà quindi un eseguibile suo, accanto a `unhoard.exe`; il nome si decide nel piano della finestra.
+- **Due eseguibili:** Windows distingue i programmi da terminale da quelli con finestra. La finestra ha quindi un eseguibile suo, `unhoard-ui.exe`, accanto a `unhoard.exe`.
 
 **Ordine dei lavori:** azioni su Windows (in corso) → riga di comando → finestra → programmi e compressione sul posto → pubblicazione → Mac. La riga di comando viene prima della finestra perché usa funzioni già pronte e le mette alla prova su casi veri prima che ci sia una grafica.
 
