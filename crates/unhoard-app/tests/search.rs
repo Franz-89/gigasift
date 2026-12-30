@@ -193,7 +193,11 @@ fn clearing_the_query_restores_the_folders() {
     query(&mut h, " \t ");
     let restored = h.until(|event| matches!(event, Event::Page { .. }));
     assert_eq!(restored.search, None);
-    assert_eq!(restored.page, before.page);
+    let restored_page = restored.page.as_ref().unwrap();
+    let before_page = before.page.as_ref().unwrap();
+    assert_eq!(restored_page.first, before_page.first);
+    assert_eq!(restored_page.rows, before_page.rows);
+    assert!(restored_page.revision > before_page.revision);
     assert_eq!(restored.current, before.current);
 }
 
@@ -440,9 +444,9 @@ fn sorting_a_running_search_above_the_limit_restarts_and_evicts_the_current_row(
     let restarted = h.until(|event| matches!(event, Event::Page { page, .. } if page.total == 0));
     assert_eq!(restarted.search.unwrap().found, 0);
     assert!(restarted.search.unwrap().running && !restarted.search.unwrap().limited);
-    assert_eq!(restarted.current, None);
+    assert_eq!(restarted.current, capped.current);
     let first = h.until(|event| matches!(event, Event::Page { page, .. } if page.total == 4095));
-    assert_eq!(first.current, Some(h.row("hit04094").key));
+    assert_eq!(first.current, capped.current);
     enabled.store(false, Ordering::Relaxed);
     batch.send(()).unwrap();
     let complete = finished(&mut h);

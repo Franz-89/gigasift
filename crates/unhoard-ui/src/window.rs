@@ -1,11 +1,14 @@
 use crate::{
-    background::{WORK_READY, Wake},
+    background::{ShellService, WORK_READY, Wake},
     chrome::{self, Hit, Layout, Pointer},
     gfx::{Graphics, PixelRect, Text, ui_font_family},
     grid::Scroll,
+    input::{Focus, InputIntent, InputState, Key, key_intent, row_command, row_intent, tab_focus},
+    menus,
     metrics::{self as m, Dpi, Point, Rect},
-    model::{Controller, RefreshTrigger},
+    model::{Controller, MenuRow, RefreshTrigger, picker_result},
     theme::Theme,
+    tooltip::{self, Tooltip},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -16,21 +19,24 @@ use std::{
     time::Instant,
 };
 use unhoard_app::{
-    Command,
+    Command, RowMove,
     host::{Host, ScanTarget},
     start_worker,
     text::{Locale, TextKey, text},
 };
-use unhoard_win::app_host::WinHost;
+use unhoard_win::{app_host::WinHost, shell::choose_folder};
 use windows::Win32::Foundation::HWND as GraphicsWindow;
 use windows_sys::{
     Win32::{
-        Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM},
+        Foundation::{
+            GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
+        },
         Globalization::GetUserDefaultUILanguage,
         Graphics::Gdi::{
-            BeginPaint, CreateFontW, DC_BRUSH, DeleteObject, EndPaint, FillRect, GetStockObject,
-            HDC, HFONT, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
-            PAINTSTRUCT, SetBkColor, SetDCBrushColor, SetTextColor, UpdateWindow,
+            BeginPaint, ClientToScreen, CreateFontW, DC_BRUSH, DeleteObject, EndPaint, FillRect,
+            GetStockObject, HDC, HFONT, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+            MonitorFromWindow, PAINTSTRUCT, ScreenToClient, SetBkColor, SetDCBrushColor,
+            SetTextColor, UpdateWindow,
         },
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
@@ -39,10 +45,7 @@ use windows_sys::{
         UI::{
             Controls::{EM_LIMITTEXT, EM_SETMARGINS, WM_MOUSELEAVE},
             HiDpi::{GetDpiForSystem, GetDpiForWindow},
-            Input::KeyboardAndMouse::{
-                EnableWindow, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-                TrackMouseEvent, VK_F5,
-            },
+            Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
         },
     },
@@ -53,6 +56,7 @@ use windows_sys::{
 const CLASS: PCWSTR = w!("Unhoard.MainWindow");
 const SEARCH_TIMER: usize = 1;
 const WORK_TIMER: usize = 2;
+const TOOLTIP_TIMER: usize = 3;
 const EDIT_FOCUS: u32 = WM_APP + 2;
 
 struct Apartment;
@@ -95,6 +99,7 @@ impl Window {
             }
             let class = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 hCursor: cursor,
@@ -156,6 +161,10 @@ struct State {
     display_generation: Cell<u64>,
     monitor: Cell<HMONITOR>,
     controller: RefCell<Controller>,
+    shell: ShellService,
+    alive: Cell<bool>,
+    modal: Cell<bool>,
+    tooltip: RefCell<Tooltip>,
     layout: RefCell<Option<Layout>>,
     measure: RefCell<Text>,
     pointer: Cell<Pointer>,
@@ -213,6 +222,10 @@ pub fn run_window(host: Box<dyn Host>, locale: Locale) -> io::Result<()> {
         display_generation: Cell::new(0),
         monitor: Cell::new(null_mut()),
         controller: RefCell::new(Controller::new(app, locale)),
+        shell: ShellService::start(Arc::clone(&wake))?,
+        alive: Cell::new(true),
+        modal: Cell::new(false),
+        tooltip: RefCell::new(Tooltip::default()),
         layout: RefCell::new(None),
         measure: RefCell::new(measure),
         pointer: Cell::new(Pointer::default()),
@@ -245,12 +258,12 @@ pub fn run_window(host: Box<dyn Host>, locale: Locale) -> io::Result<()> {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
     }
-    message_loop()
+    message_loop(hwnd, &state)
 }
 
-fn message_loop() -> io::Result<()> {
+fn message_loop(hwnd: HWND, state: &State) -> io::Result<()> {
     let mut message = MSG::default();
-    loop {
+    while state.alive.get() {
         // SAFETY: The buffer is writable. A null HWND reads the thread's queue.
         match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
             -1 => return Err(io::Error::last_os_error()),
@@ -258,12 +271,10 @@ fn message_loop() -> io::Result<()> {
             0 => return Err(io::Error::other("The Unhoard window failed.")),
             _ => {}
         }
-        if message.message == WM_KEYDOWN && message.wParam == VK_F5 as usize {
-            // SAFETY: The message belongs to this thread; the root owns its edit.
-            unsafe {
-                let root = GetAncestor(message.hwnd, GA_ROOT);
-                SendMessageW(root, WM_KEYDOWN, message.wParam, message.lParam);
-            }
+        if (message.hwnd == hwnd || message.hwnd == state.edit.hwnd)
+            && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && handle_key(hwnd, state, message.wParam, message.lParam)
+        {
             continue;
         }
         // SAFETY: The message came from GetMessageW and stays live through dispatch.
@@ -272,6 +283,7 @@ fn message_loop() -> io::Result<()> {
             DispatchMessageW(&message);
         }
     }
+    Ok(())
 }
 
 unsafe extern "system" fn window_proc(
@@ -370,26 +382,14 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         }
         WM_ACTIVATEAPP
             if wparam != 0
-                && let Some(state) = state =>
+                && let Some(state) = state
+                && !state.modal.get() =>
         {
             state
                 .controller
                 .borrow_mut()
                 .refresh(RefreshTrigger::Return, Instant::now());
             update(hwnd, state);
-        }
-        WM_KEYDOWN
-            if wparam == VK_F5 as usize
-                && let Some(state) = state =>
-        {
-            if lparam & (1 << 30) == 0 {
-                state
-                    .controller
-                    .borrow_mut()
-                    .refresh(RefreshTrigger::Manual, Instant::now());
-                update(hwnd, state);
-            }
-            return 0;
         }
         WM_COMMAND
             if let Some(state) = state
@@ -402,10 +402,11 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
                     arm_search(hwnd, state);
                 }
                 EN_SETFOCUS | EN_KILLFOCUS => {
-                    state
-                        .edit
-                        .focused
-                        .set((wparam >> 16) as u32 & 0xffff == EN_SETFOCUS);
+                    let focused = (wparam >> 16) as u32 & 0xffff == EN_SETFOCUS;
+                    state.edit.focused.set(focused);
+                    if focused {
+                        state.controller.borrow_mut().model.focus = Focus::Search;
+                    }
                     // SAFETY: Reconcile visibility after the native focus change returns.
                     unsafe { PostMessageW(hwnd, EDIT_FOCUS, 0, 0) };
                 }
@@ -453,6 +454,53 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             drain_worker(hwnd, state);
             return 0;
         }
+        WM_TIMER
+            if wparam == TOOLTIP_TIMER
+                && let Some(state) = state =>
+        {
+            if state.tooltip.borrow_mut().fire(Instant::now()) {
+                // SAFETY: This timer belongs to the callback's HWND.
+                unsafe { KillTimer(hwnd, TOOLTIP_TIMER) };
+                redraw(hwnd, state);
+            }
+            return 0;
+        }
+        WM_CONTEXTMENU if let Some(state) = state => {
+            if lparam == -1 {
+                apply_intent(hwnd, state, InputIntent::RowMenu(None), None);
+            } else {
+                let mut screen = POINT {
+                    x: lparam as i16 as i32,
+                    y: (lparam >> 16) as i16 as i32,
+                };
+                let original = screen;
+                // SAFETY: The window is live and the point is writable.
+                if unsafe { ScreenToClient(hwnd, &mut screen) } != 0 {
+                    let dpi = window_dpi(hwnd);
+                    let point = Point {
+                        x: dpi.dips(screen.x),
+                        y: dpi.dips(screen.y),
+                    };
+                    let row = {
+                        let layout = state.layout.borrow();
+                        let controller = state.controller.borrow();
+                        layout
+                            .as_ref()
+                            .and_then(|layout| layout.grid.slot_at(point))
+                            .and_then(|slot| controller.model.pages.row(slot))
+                            .map(|row| row.key)
+                    };
+                    if let Some(row) = row {
+                        apply_intent(hwnd, state, InputIntent::RowMenu(Some(row)), Some(original));
+                    }
+                }
+            }
+            return 0;
+        }
+        WM_LBUTTONDBLCLK if let Some(state) = state => {
+            double_click(hwnd, state, mouse_point(hwnd, lparam));
+            return 0;
+        }
         WM_LBUTTONDOWN if let Some(state) = state => {
             click(hwnd, state, mouse_point(hwnd, lparam));
             return 0;
@@ -478,10 +526,13 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             stop_drag(hwnd, state);
         }
         WM_MOUSEWHEEL if let Some(state) = state => {
+            hover_help(hwnd, state, None);
             wheel(hwnd, state, (wparam >> 16) as i16 as i32);
             return 0;
         }
-        WM_DESTROY if state.is_some() => {
+        WM_DESTROY if let Some(state) = state => {
+            state.alive.set(false);
+            state.shell.session(0);
             // SAFETY: The main window is closing on its own message-loop thread.
             unsafe { PostQuitMessage(0) };
             return 0;
@@ -594,7 +645,7 @@ fn render(hwnd: HWND, dc: HDC, damage: PixelRect, state: &State) -> Option<Frame
         revision: state.revision.get(),
     };
     let layout = state.layout.borrow().clone()?;
-    let compose = |graphics: &mut Graphics| {
+    let compose = |graphics: &mut Graphics| -> windows_core::Result<()> {
         let model = state.controller.borrow().model.clone();
         chrome::paint(
             graphics,
@@ -604,7 +655,18 @@ fn render(hwnd: HWND, dc: HDC, damage: PixelRect, state: &State) -> Option<Frame
             state.edit.shown.get(),
             state.edit.focused.get(),
             state.pointer.get(),
-        )
+        )?;
+        let help = state.tooltip.borrow().visible();
+        if let Some(help) = help {
+            let bounds = Rect::new(
+                m::TOP_PAD,
+                m::TOP,
+                key.dpi.dips(key.size.0 as i32) - m::TOP_PAD,
+                key.dpi.dips(key.size.1 as i32) - 4.0,
+            );
+            tooltip::paint(graphics, &help, bounds, key.theme)?;
+        }
+        Ok(())
     };
     // Own the frame locally while drawing so callbacks never see a borrowed frame.
     if let Some(mut old) = state.frame.take()
@@ -645,7 +707,28 @@ fn redraw(hwnd: HWND, state: &State) {
 
 fn drain_worker(hwnd: HWND, state: &State) {
     state.wake.begin_batch();
-    let (changed, more) = state.controller.borrow_mut().events(Instant::now());
+    let (mut changed, mut more, requests) = state.controller.borrow_mut().events(Instant::now());
+    let session = sync_shell_session(state);
+    let mut notice = None;
+    for request in requests {
+        notice = state.shell.send(request).or(notice);
+    }
+    for (index, (request_session, key)) in state
+        .shell
+        .notices
+        .try_iter()
+        .take(crate::background::EVENT_BATCH)
+        .enumerate()
+    {
+        more |= index + 1 == crate::background::EVENT_BATCH;
+        if request_session == session {
+            notice = Some(key);
+        }
+    }
+    if let Some(key) = notice {
+        state.controller.borrow_mut().model.shell_notice = Some(key);
+        changed = true;
+    }
     if more {
         // A timer lets input and paint run before the next batch.
         // SAFETY: The timer posts to this HWND without a callback pointer.
@@ -662,15 +745,43 @@ fn drain_worker(hwnd: HWND, state: &State) {
     }
 }
 
+fn sync_shell_session(state: &State) -> u64 {
+    let controller = state.controller.borrow();
+    let model = &controller.model;
+    let session = if state.alive.get() && model.folders() && !model.previous() {
+        model.view.session
+    } else {
+        0
+    };
+    state.shell.session(session);
+    session
+}
+
 fn update(hwnd: HWND, state: &State) {
+    if !state.alive.get() {
+        return;
+    }
+    sync_shell_session(state);
     if let Some(size) = client_size(hwnd) {
         let dpi = window_dpi(hwnd);
         let layout = {
             let mut controller = state.controller.borrow_mut();
-            Layout::for_controller(size, dpi, &mut controller, &mut state.measure.borrow_mut())
+            let layout =
+                Layout::for_controller(size, dpi, &mut controller, &mut state.measure.borrow_mut());
+            let order = layout.focus_order(&controller.model);
+            let focus = controller.model.focus;
+            if !order.contains(&focus) {
+                controller.model.focus = order
+                    .iter()
+                    .copied()
+                    .find(|next| next.order() > focus.order())
+                    .unwrap_or_else(|| order.first().copied().unwrap_or_default());
+            }
+            layout
         };
         state.layout.replace(Some(layout));
         position_edit(hwnd, state, false);
+        hover_help(hwnd, state, state.pointer.get().point);
     }
     redraw(hwnd, state);
 }
@@ -700,6 +811,307 @@ fn position_edit(hwnd: HWND, state: &State, focus: bool) {
     if focus && shown {
         // SAFETY: The editor is visible and belongs to this thread.
         unsafe { SetFocus(state.edit.hwnd) };
+    }
+}
+
+fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool {
+    if state.modal.get() {
+        return false;
+    }
+    // SAFETY: GetKeyState reads the modifier state for the thread's current input.
+    let down = |key| unsafe { GetKeyState(i32::from(key)) } < 0;
+    let shift = down(VK_SHIFT);
+    let key = match wparam as u16 {
+        VK_TAB => Key::Tab { backwards: shift },
+        VK_UP => Key::Move(RowMove::Up),
+        VK_DOWN => Key::Move(RowMove::Down),
+        VK_LEFT => Key::Move(RowMove::Left),
+        VK_RIGHT => Key::Move(RowMove::Right),
+        VK_PRIOR => Key::Move(RowMove::PageUp),
+        VK_NEXT => Key::Move(RowMove::PageDown),
+        VK_HOME => Key::Move(RowMove::Home),
+        VK_END => Key::Move(RowMove::End),
+        VK_RETURN => Key::Enter,
+        VK_SPACE => Key::Space,
+        VK_APPS => Key::ContextMenu,
+        VK_F10 if shift => Key::ContextMenu,
+        VK_F if down(VK_CONTROL) => Key::Find,
+        VK_ESCAPE => Key::Escape,
+        VK_F5 => Key::Refresh,
+        _ => return false,
+    };
+    if down(VK_MENU) {
+        return false;
+    }
+    let input = {
+        let controller = state.controller.borrow();
+        let model = &controller.model;
+        key_intent(
+            key,
+            InputState {
+                focus: model.focus,
+                drives: model.choose
+                    && model.volume_at(model.drive_current).is_some()
+                    && model.view.error != Some(unhoard_app::Problem::WorkerStopped),
+                search: model.search_active,
+                can_search: model.can_search(),
+                can_use_rows: model.can_use_rows(),
+            },
+        )
+    };
+    if let Some(intent) = input {
+        if lparam & (1 << 30) == 0
+            || matches!(intent, InputIntent::Move(_) | InputIntent::Tab { .. })
+        {
+            apply_intent(hwnd, state, intent, None);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn set_focus(hwnd: HWND, state: &State, focus: Focus) {
+    {
+        let mut controller = state.controller.borrow_mut();
+        controller.model.focus = focus;
+        if focus == Focus::List && controller.model.choose {
+            controller.model.reveal_drive();
+        }
+    }
+    if focus == Focus::Search {
+        position_edit(hwnd, state, true);
+    } else {
+        // SAFETY: The parent is live and no controller borrow survives the focus change.
+        unsafe { SetFocus(hwnd) };
+    }
+    redraw(hwnd, state);
+}
+
+fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<POINT>) {
+    match intent {
+        InputIntent::Tab { backwards } => {
+            let focus = {
+                let controller = state.controller.borrow();
+                let layout = state.layout.borrow();
+                let Some(layout) = layout.as_ref() else {
+                    return;
+                };
+                tab_focus(
+                    &layout.focus_order(&controller.model),
+                    controller.model.focus,
+                    backwards,
+                )
+            };
+            set_focus(hwnd, state, focus);
+        }
+        InputIntent::Press(focus) => {
+            let hit = {
+                let controller = state.controller.borrow();
+                let model = &controller.model;
+                state
+                    .layout
+                    .borrow()
+                    .as_ref()
+                    .filter(|_| model.focus == focus)
+                    .and_then(|layout| layout.focused_hit(model))
+            };
+            if let Some(hit) = hit {
+                press(hwnd, state, hit);
+            }
+        }
+        InputIntent::FocusSearch => set_focus(hwnd, state, Focus::Search),
+        InputIntent::ClearSearch => {
+            state.controller.borrow_mut().clear_search();
+            // SAFETY: The live edit copies this static, terminated string. EN_CHANGE may reenter.
+            unsafe { SetWindowTextW(state.edit.hwnd, w!("")) };
+            arm_search(hwnd, state);
+            update(hwnd, state);
+        }
+        InputIntent::Refresh => {
+            state
+                .controller
+                .borrow_mut()
+                .refresh(RefreshTrigger::Manual, Instant::now());
+            update(hwnd, state);
+        }
+        InputIntent::Sort(column) => {
+            state.controller.borrow_mut().sort(column);
+            update(hwnd, state);
+        }
+        InputIntent::RowMenu(row) => show_menu(hwnd, state, row, screen),
+        InputIntent::Move(movement) if state.controller.borrow().model.choose => {
+            state.controller.borrow_mut().model.move_drive(movement);
+            redraw(hwnd, state);
+        }
+        _ => {
+            if let Some(command) = row_command(intent) {
+                state.controller.borrow_mut().command(command);
+            }
+        }
+    }
+}
+
+fn press(hwnd: HWND, state: &State, hit: Hit) {
+    {
+        let now = Instant::now();
+        match hit {
+            Hit::ChooseFolder => return pick_folder(hwnd, state),
+            Hit::Header(column) => {
+                return apply_intent(hwnd, state, InputIntent::Sort(column), None);
+            }
+            Hit::Back => state.controller.borrow_mut().back(),
+            Hit::Refresh | Hit::Retry => state
+                .controller
+                .borrow_mut()
+                .refresh(RefreshTrigger::Manual, now),
+            Hit::Cancel => state.controller.borrow_mut().cancel(),
+            Hit::Drive(key) => state
+                .controller
+                .borrow_mut()
+                .open(ScanTarget::Volume { key }),
+        }
+    }
+    arm_search(hwnd, state);
+    update(hwnd, state);
+}
+
+fn pick_folder(hwnd: HWND, state: &State) {
+    if state.modal.replace(true) {
+        return;
+    }
+    hover_help(hwnd, state, None);
+    let result = choose_folder(hwnd);
+    state.modal.set(false);
+    if let Some(result) = picker_result(state.alive.get(), result) {
+        {
+            let mut controller = state.controller.borrow_mut();
+            match result {
+                Ok(target) => controller.open(target),
+                Err(message) => controller.model.shell_notice = Some(message),
+            }
+        }
+        arm_search(hwnd, state);
+        update(hwnd, state);
+    }
+}
+
+fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen: Option<POINT>) {
+    if state.modal.get() {
+        return;
+    }
+    let pending = {
+        let layout = state.layout.borrow();
+        let controller = state.controller.borrow();
+        let model = &controller.model;
+        let Some(key) = row.or(model.current).filter(|_| model.can_use_rows()) else {
+            return;
+        };
+        let slot = model.row_slot(key);
+        let Some(layout) = layout.as_ref() else {
+            return;
+        };
+        let anchor = slot.map_or(layout.grid.header, |index| layout.grid.row(index as u16));
+        (
+            MenuRow {
+                key,
+                session: model.view.session,
+                visible: slot.is_some(),
+            },
+            model.locale,
+            anchor,
+        )
+    };
+    let (row, locale, anchor) = pending;
+    if screen.is_some() {
+        state
+            .controller
+            .borrow_mut()
+            .command(Command::SetCurrent(row.key));
+        set_focus(hwnd, state, Focus::List);
+    }
+    let point = if let Some(screen) = screen {
+        screen
+    } else {
+        let dpi = window_dpi(hwnd);
+        let mut point = POINT {
+            x: dpi.pixels(anchor.left + 20.0),
+            y: dpi.pixels(anchor.bottom),
+        };
+        // SAFETY: The window is live and the point is writable.
+        if unsafe { ClientToScreen(hwnd, &mut point) } == 0 {
+            return;
+        }
+        point
+    };
+    if !state.alive.get() {
+        return;
+    }
+    state.modal.set(true);
+    hover_help(hwnd, state, None);
+    let action = menus::row_menu(hwnd, point, locale);
+    state.modal.set(false);
+    if state.alive.get()
+        && let Some(action) = action
+    {
+        let mut controller = state.controller.borrow_mut();
+        if let Some(command) = row.command(&controller.model, action) {
+            controller.command(command);
+        }
+    }
+}
+
+fn hover_help(hwnd: HWND, state: &State, point: Option<Point>) {
+    let target = point
+        .filter(|_| !state.modal.get() && state.pointer.get().pressed.is_none())
+        .and_then(|point| {
+            let layout = state.layout.borrow();
+            let controller = state.controller.borrow();
+            let model = &controller.model;
+            if model.pages.scroll.grab.is_some() || model.volumes.grab.is_some() {
+                return None;
+            }
+            layout
+                .as_ref()?
+                .help_at(model, point, &mut state.measure.borrow_mut())
+        });
+    let (changed, due) = {
+        let mut tooltip = state.tooltip.borrow_mut();
+        (tooltip.hover(target, Instant::now()), tooltip.due())
+    };
+    if changed {
+        // SAFETY: No state is borrowed. The timer belongs to the live window and posts messages.
+        unsafe {
+            KillTimer(hwnd, TOOLTIP_TIMER);
+            if due.is_some() {
+                SetTimer(hwnd, TOOLTIP_TIMER, tooltip::DELAY.as_millis() as u32, None);
+            }
+        }
+        redraw(hwnd, state);
+    }
+}
+
+fn double_click(hwnd: HWND, state: &State, point: Point) {
+    if hit_at(state, Some(point)).is_some() {
+        click(hwnd, state, point);
+        return;
+    }
+    let intent = {
+        let layout = state.layout.borrow();
+        let controller = state.controller.borrow();
+        let model = &controller.model;
+        (|| {
+            let grid = layout.as_ref()?.grid;
+            let index = grid.slot_at(point)?;
+            let row = model.pages.row(index)?;
+            (model.can_use_rows()
+                && row.is_directory
+                && !grid.arrow(grid.row(index as u16), row).contains(point))
+            .then(|| row_intent(row.key, false, true, model.search_active))
+        })()
+    };
+    if let Some(intent) = intent {
+        apply_intent(hwnd, state, intent, None);
     }
 }
 
@@ -751,10 +1163,32 @@ fn click(hwnd: HWND, state: &State, point: Point) {
         };
         let mut controller = state.controller.borrow_mut();
         if let Some(hit) = layout.hit(&controller.model, point) {
+            controller.model.focus = match hit {
+                Hit::Back => Focus::Back,
+                Hit::ChooseFolder => Focus::ChooseFolder,
+                Hit::Header(column) => Focus::Header(column),
+                Hit::Drive(_) => Focus::List,
+                _ => Focus::Action,
+            };
+            if let Hit::Drive(key) = hit
+                && let Some(rank) = controller
+                    .model
+                    .view
+                    .volumes
+                    .volumes
+                    .iter()
+                    .position(|volume| volume.key == key)
+            {
+                controller.model.drive_current = rank as u64;
+            }
             (true, false, Some(hit))
         } else if controller.model.can_search() && layout.search.contains(point) {
+            controller.model.focus = Focus::Search;
             (false, true, None)
         } else {
+            if controller.model.focus == Focus::Search {
+                controller.model.focus = Focus::List;
+            }
             (click_body(&mut controller, layout, point), false, None)
         }
     };
@@ -763,6 +1197,7 @@ fn click(hwnd: HWND, state: &State, point: Point) {
         point: Some(point),
         pressed,
     });
+    hover_help(hwnd, state, None);
     if focus_edit {
         position_edit(hwnd, state, true);
         redraw(hwnd, state);
@@ -788,19 +1223,7 @@ fn release(hwnd: HWND, state: &State, point: Point) {
         unsafe { ReleaseCapture() };
     }
     if let Some(hit) = hit {
-        {
-            let mut controller = state.controller.borrow_mut();
-            match hit {
-                Hit::Back => controller.back(),
-                Hit::Refresh | Hit::Retry => {
-                    controller.refresh(RefreshTrigger::Manual, Instant::now())
-                }
-                Hit::Cancel => controller.cancel(),
-                Hit::Drive(key) => controller.open(ScanTarget::Volume { key }),
-            }
-        }
-        arm_search(hwnd, state);
-        update(hwnd, state);
+        press(hwnd, state, hit);
     } else if pressed.is_some() {
         redraw(hwnd, state);
     }
@@ -819,6 +1242,7 @@ fn hover(hwnd: HWND, state: &State, point: Option<Point>) {
     let dirty = hit_at(state, pointer.point) != hit_at(state, point);
     pointer.point = point;
     state.pointer.set(pointer);
+    hover_help(hwnd, state, point);
     if dirty {
         redraw(hwnd, state);
     }
@@ -862,6 +1286,9 @@ fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> boo
         return false;
     }
     let grid = layout.grid;
+    if grid.body.contains(point) {
+        model.focus = Focus::List;
+    }
     if let Some((track, thumb)) = model.pages.scroll.track(grid.body)
         && track.contains(point)
     {
@@ -873,23 +1300,16 @@ fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> boo
         }
         return capture;
     }
-    if !model.previous()
-        && !model.waiting_query
+    if model.can_use_rows()
         && let Some(slot) = grid.slot_at(point)
         && let Some(row) = model.pages.row(slot)
     {
-        let command = if !model.search_active
-            && row.expandable
-            && grid.arrow(grid.row(slot as u16), row).contains(point)
+        let branch_hit = row.expandable && grid.arrow(grid.row(slot as u16), row).contains(point);
+        if let Some(command) =
+            row_command(row_intent(row.key, branch_hit, false, model.search_active))
         {
-            Command::SetOpen {
-                row: row.key,
-                open: !row.open,
-            }
-        } else {
-            Command::SetCurrent(row.key)
-        };
-        controller.command(command);
+            controller.command(command);
+        }
     }
     false
 }

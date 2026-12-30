@@ -603,7 +603,11 @@ impl Text {
     }
 
     pub(crate) fn width(&mut self, text: &str) -> f32 {
-        self.shape(text, 65_536.0, 20.0, TextStyle::Body)
+        self.styled_width(text, TextStyle::Body)
+    }
+
+    pub(crate) fn styled_width(&mut self, text: &str, style: TextStyle) -> f32 {
+        self.shape(text, 65_536.0, 20.0, style)
             .map_or(f32::INFINITY, |shaped| shaped.width)
     }
 

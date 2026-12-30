@@ -58,3 +58,76 @@ impl Wake {
         self.window.load(Ordering::Acquire) != 0
     }
 }
+
+use std::{
+    io,
+    sync::{Arc, atomic::AtomicU64, mpsc},
+    thread,
+};
+use unhoard_app::{PathAction, text::TextKey};
+use unhoard_win::shell;
+
+pub(crate) struct ShellRequest {
+    pub session: u64,
+    pub parts: Vec<Vec<u8>>,
+    pub folder: bool,
+    pub action: PathAction,
+}
+
+pub(crate) struct ShellService {
+    inbox: mpsc::Sender<ShellRequest>,
+    pub notices: mpsc::Receiver<(u64, TextKey)>,
+    session: Arc<AtomicU64>,
+}
+
+impl ShellService {
+    pub fn start(wake: Arc<Wake>) -> io::Result<Self> {
+        let (inbox, requests) = mpsc::channel::<ShellRequest>();
+        let (outbox, notices) = mpsc::channel();
+        let session = Arc::new(AtomicU64::new(0));
+        let live = Arc::clone(&session);
+        thread::Builder::new()
+            .name("unhoard-shell".into())
+            .spawn(move || {
+                for request in requests {
+                    if request.session != live.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let (result, key) = match request.action {
+                        PathAction::OpenInExplorer => (
+                            shell::open_in_explorer(&request.parts, request.folder),
+                            TextKey::OpenInExplorerFailed,
+                        ),
+                        PathAction::Copy => {
+                            (shell::copy_path(&request.parts), TextKey::CopyPathFailed)
+                        }
+                    };
+                    if result.is_err() && outbox.send((request.session, key)).is_ok() {
+                        wake.post();
+                    }
+                }
+            })?;
+        Ok(Self {
+            inbox,
+            notices,
+            session,
+        })
+    }
+
+    pub fn session(&self, session: u64) {
+        self.session.store(session, Ordering::Release);
+    }
+
+    pub fn send(&self, request: ShellRequest) -> Option<TextKey> {
+        if request.session != self.session.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inbox
+            .send(request)
+            .err()
+            .map(|error| match error.0.action {
+                PathAction::OpenInExplorer => TextKey::OpenInExplorerFailed,
+                PathAction::Copy => TextKey::CopyPathFailed,
+            })
+    }
+}

@@ -17,3 +17,6 @@ the MIT license in [LICENSE-MIT](../../LICENSE-MIT).
 | `src/chrome.rs` | `crates/rtm-ui/src/chrome.rs` | Search field, bar, and status capsule geometry |
 | `src/grid.rs` | `crates/rtm-ui/src/grid.rs` | Viewport, clipped row painting, and scrollbar geometry |
 | `src/chrome.rs` | `crates/rtm-ui/src/views/services.rs`, `crates/rtm-ui/src/views/performance.rs`, `docs/ui-design.md` | Centered button labels, hover colors, and card styling |
+| `src/input.rs`, `src/grid.rs`, `../unhoard-app/src/rows.rs` | `crates/rtm-ui/src/table.rs` | Navigation, header hit tests, and sort indicators |
+| `src/menus.rs` | `crates/rtm-ui/src/menus.rs` | Native popup ownership and dispatch |
+| `src/tooltip.rs` | `crates/rtm-ui/src/tooltip.rs` | Delayed hover, wrapping, and placement |

@@ -4,15 +4,17 @@ use std::{
 };
 
 use unhoard_app::{
-    Command, Event, Phase, Problem, RowKey, Submit, ViewState, WindowApp,
+    Command, Event, PathAction, Phase, Problem, RowKey, RowMove, SortColumn, SortOrder, Submit,
+    ViewState, WindowApp,
     host::ScanTarget,
     text::{Locale, TextKey},
 };
 use unhoard_core::scan::{FullScanReason, Method};
 
 use crate::{
-    background::EVENT_BATCH,
+    background::{EVENT_BATCH, ShellRequest},
     grid::{PageWindow, Scroll},
+    input::{Focus, next_sort},
 };
 
 const RETURN_PAUSE: Duration = Duration::from_secs(3);
@@ -110,12 +112,51 @@ impl Debounce {
     }
 }
 
+pub(crate) fn picker_result(
+    alive: bool,
+    result: std::io::Result<Option<Vec<u8>>>,
+) -> Option<Result<ScanTarget, TextKey>> {
+    if !alive {
+        return None;
+    }
+    result
+        .map(|path| path.map(|path| ScanTarget::Folder { path }))
+        .map_err(|_| TextKey::DiskFolderRequired)
+        .transpose()
+}
+
+pub(crate) struct MenuRow {
+    pub key: RowKey,
+    pub session: u64,
+    pub visible: bool,
+}
+
+impl MenuRow {
+    pub fn command(self, model: &Model, action: PathAction) -> Option<Command> {
+        (model.can_use_rows()
+            && model.view.session == self.session
+            && if self.visible {
+                model.row_slot(self.key).is_some()
+            } else {
+                model.current == Some(self.key)
+            })
+        .then_some(Command::RowPath {
+            row: self.key,
+            action,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Model {
     pub locale: Locale,
     pub view: ViewState,
     pub pages: PageWindow,
     pub volumes: Scroll,
+    pub drive_current: u64,
+    pub focus: Focus,
+    pub sort: SortOrder,
+    pub shell_notice: Option<TextKey>,
     pub choose: bool,
     pub listed: bool,
     pub current: Option<RowKey>,
@@ -135,6 +176,10 @@ impl Model {
             view: ViewState::default(),
             pages: PageWindow::default(),
             volumes: Scroll::default(),
+            drive_current: 0,
+            focus: Focus::ChooseFolder,
+            sort: SortOrder::default(),
+            shell_notice: None,
             choose: true,
             listed: false,
             current: None,
@@ -164,14 +209,57 @@ impl Model {
         self.folders() && !self.busy() && self.view.error != Some(Problem::WorkerStopped)
     }
 
-    pub fn notices(&self) -> Vec<TextKey> {
-        if self.choose {
-            return (self.view.error == Some(Problem::WorkerStopped))
-                .then_some(TextKey::Problem(Problem::WorkerStopped))
-                .into_iter()
-                .collect();
+    pub fn can_use_rows(&self) -> bool {
+        self.folders() && !self.previous() && !self.waiting_query
+    }
+
+    pub fn row_slot(&self, key: RowKey) -> Option<usize> {
+        self.pages
+            .shown
+            .as_ref()?
+            .rows
+            .iter()
+            .position(|row| row.key == key)
+    }
+
+    pub fn move_drive(&mut self, movement: RowMove) {
+        let count = self.view.volumes.volumes.len() as u64;
+        if count == 0 {
+            return;
         }
-        let mut notices = Vec::new();
+        let limit = u64::from(self.volumes.limit.max(1));
+        let rank = self.drive_current;
+        self.drive_current = match movement {
+            RowMove::Up | RowMove::Left => rank.saturating_sub(1),
+            RowMove::Down | RowMove::Right => rank + 1,
+            RowMove::PageUp => rank.saturating_sub(limit),
+            RowMove::PageDown => rank + limit,
+            RowMove::Home => 0,
+            RowMove::End => count - 1,
+        }
+        .min(count - 1);
+        self.reveal_drive();
+    }
+
+    pub fn reveal_drive(&mut self) {
+        let rank = self.drive_current;
+        let limit = u64::from(self.volumes.limit.max(1));
+        self.volumes.move_to(
+            self.volumes
+                .first
+                .clamp(rank.saturating_sub(limit - 1), rank),
+        );
+    }
+
+    pub fn notices(&self) -> Vec<TextKey> {
+        let mut notices: Vec<_> = self.shell_notice.into_iter().collect();
+        if self.choose {
+            notices.extend(
+                (self.view.error == Some(Problem::WorkerStopped))
+                    .then_some(TextKey::Problem(Problem::WorkerStopped)),
+            );
+            return notices;
+        }
         if self.folders() {
             notices.extend(self.view.error.map(TextKey::Problem));
             notices.extend(self.outdated().then_some(TextKey::PreviousRows));
@@ -242,6 +330,9 @@ impl Model {
         match event {
             Event::Volumes { .. } => {
                 self.listed = true;
+                self.drive_current = self
+                    .drive_current
+                    .min(self.view.volumes.volumes.len().saturating_sub(1) as u64);
                 self.volumes.total =
                     (self.view.volumes.volumes.len() + self.view.volumes.skipped.len()) as u64;
                 self.volumes.move_to(self.volumes.first);
@@ -252,6 +343,7 @@ impl Model {
                 self.refresh_pending = false;
                 self.refreshing = false;
             }
+            Event::Search { current, .. } if !self.waiting_query => self.current = *current,
             Event::Stopped => self.closed(),
             _ => {}
         }
@@ -274,9 +366,10 @@ impl Model {
         if matches!(event, Event::Page { .. })
             && let Some(page) = page
         {
-            let at_requested_rank = page.first == self.pages.scroll.first;
+            // The session has already filtered older viewport requests.
+            self.pages.scroll.first = page.first;
             let correct = self.pages.receive(page);
-            if at_requested_rank && !correct {
+            if !correct {
                 self.current = self.view.current;
                 self.waiting_query = false;
             }
@@ -363,7 +456,13 @@ impl Controller {
         result
     }
 
+    pub fn sort(&mut self, column: SortColumn) {
+        self.model.sort = next_sort(self.model.sort, column);
+        self.command(Command::SetSort(self.model.sort));
+    }
+
     pub fn open(&mut self, target: ScanTarget) {
+        self.model.shell_notice = None;
         self.actions
             .0
             .retain(|command| !matches!(command, Command::Open(_)));
@@ -372,6 +471,7 @@ impl Controller {
     }
 
     pub fn back(&mut self) {
+        self.model.shell_notice = None;
         self.app.cancel();
         self.actions.0.clear();
         self.search = Debounce::default();
@@ -430,6 +530,19 @@ impl Controller {
         }
     }
 
+    pub fn clear_search(&mut self) {
+        self.search = Debounce::default();
+        self.model.search_text.clear();
+        self.actions
+            .0
+            .retain(|command| !matches!(command, Command::Search { .. }));
+        if self.model.search_active {
+            self.command(Command::Search {
+                query: String::new(),
+            });
+        }
+    }
+
     pub fn search_due(&self) -> Option<Instant> {
         self.search.due.filter(|_| self.can_send_search())
     }
@@ -468,14 +581,28 @@ impl Controller {
     }
 
     // Returns whether the frame changed and whether to post a continuation.
-    pub fn events(&mut self, now: Instant) -> (bool, bool) {
+    pub fn events(&mut self, now: Instant) -> (bool, bool, Vec<ShellRequest>) {
         let mut remaining = EVENT_BATCH;
         let mut dirty = false;
         let mut correct = false;
+        let mut shell = Vec::new();
         while let Some(envelope) = self.app.try_event_in(&mut remaining) {
             if envelope.event == Event::ActionSpace {
                 self.actions
                     .space(|command| Self::submit(&mut self.app, &mut self.model, command));
+            } else if let Event::RowPath {
+                parts,
+                folder,
+                action,
+                ..
+            } = envelope.event
+            {
+                shell.push(ShellRequest {
+                    session: envelope.session,
+                    parts,
+                    folder,
+                    action,
+                });
             } else {
                 correct |= self.model.apply(&envelope.event, self.app.view(), now);
             }
@@ -491,7 +618,7 @@ impl Controller {
             self.model.refresh_pending = false;
             self.refresh(RefreshTrigger::Manual, now);
         }
-        (dirty, remaining == 0)
+        (dirty, remaining == 0, shell)
     }
 }
 

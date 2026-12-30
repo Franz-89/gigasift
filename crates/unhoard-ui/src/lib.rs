@@ -4,9 +4,12 @@ mod background;
 mod chrome;
 mod gfx;
 mod grid;
+pub mod input;
+mod menus;
 mod metrics;
 mod model;
 mod theme;
+mod tooltip;
 mod window;
 
 pub use grid::viewport_for;

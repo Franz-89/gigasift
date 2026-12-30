@@ -221,7 +221,62 @@ impl Worker<'_> {
                     self.start_search(query);
                 }
             }
-            Command::SetSort(sort) => self.set_sort(sort),
+            Command::SetSort(sort) if action.session == self.session => {
+                self.apply_viewport(action.viewport);
+                self.request = action.request;
+                self.set_sort(sort);
+            }
+            Command::Navigate(movement) if action.session == self.session => {
+                self.apply_viewport(action.viewport);
+                self.request = action.request;
+                if self.can_change_rows() {
+                    if let Some(search) = &mut self.search {
+                        search.navigate(movement, &mut self.search_viewport);
+                    } else {
+                        let mut viewport = self.viewport;
+                        let (rows, tree) = self.live_rows();
+                        rows.navigate(tree, movement, &mut viewport);
+                        self.viewport = viewport;
+                    }
+                }
+                self.dirty = true;
+            }
+            Command::OpenBranch { row, toggle } if action.session == self.session => {
+                self.apply_viewport(action.viewport);
+                self.request = action.request;
+                if self.search.is_none() && self.can_change_rows() {
+                    let mut viewport = self.viewport;
+                    let (rows, tree) = self.live_rows();
+                    rows.open_branch(tree, row, toggle, &mut viewport);
+                    self.viewport = viewport;
+                }
+                self.dirty = true;
+            }
+            Command::RowPath {
+                row,
+                action: path_action,
+            } if action.session == self.session
+                && action.query_revision == self.query_revision
+                && self.can_change_rows()
+                && self.active(action.session) =>
+            {
+                let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
+                let node = if let Some(search) = &self.search {
+                    search.node(row)
+                } else {
+                    self.rows.as_ref().unwrap().node(tree, row)
+                };
+                if let Some(node) = node {
+                    self.emit(Event::RowPath {
+                        row,
+                        parts: tree.path(node).into_iter().map(<[u8]>::to_vec).collect(),
+                        folder: tree
+                            .flags(node)
+                            .contains(unhoard_core::record::Flags::DIRECTORY),
+                        action: path_action,
+                    });
+                }
+            }
             Command::SetOpen { row, open } if self.search.is_none() && self.can_change_rows() => {
                 let (rows, tree) = self.live_rows();
                 self.dirty |= rows.set_open(tree, row, open);
@@ -239,30 +294,32 @@ impl Worker<'_> {
     }
 
     fn start_search(&mut self, query: String) {
-        let sort = if let Some(search) = &self.search {
-            search.sort
-        } else {
+        if self.search.is_none() {
             self.search_viewport = self.viewport;
-            self.sort
-        };
+        }
         self.search_viewport.first = 0;
         let generation = self.rows.as_ref().unwrap().generation();
         let mut search = Search::new(generation, query);
-        search.sort = sort;
+        search.sort = self.sort;
         self.search = Some(search);
         self.dirty = true;
     }
 
     fn set_sort(&mut self, sort: SortOrder) {
+        self.dirty = true;
+        if self.sort == sort {
+            return;
+        }
+        self.sort = sort;
+        if let Some(rows) = &mut self.rows {
+            rows.set_sort(sort);
+        }
         if let Some(search) = &mut self.search {
             let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
-            self.dirty |= search.set_sort(tree, sort);
-        } else if self.sort != sort {
-            self.sort = sort;
-            if let Some(rows) = &mut self.rows {
-                rows.set_sort(sort);
-                self.dirty = true;
-            }
+            search.set_sort(tree, sort);
+            self.search_viewport.first = 0;
+        } else {
+            self.viewport.first = 0;
         }
     }
 

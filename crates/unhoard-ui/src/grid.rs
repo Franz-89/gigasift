@@ -200,6 +200,32 @@ impl GridLayout {
             .then(|| ((point.y - self.body.top) / self.row_height) as usize)
     }
 
+    pub fn header_column_at(self, point: Point) -> Option<SortColumn> {
+        COLUMNS
+            .into_iter()
+            .zip(self.columns)
+            .find_map(|(column, rect)| {
+                rect.is_some_and(|rect| rect.contains(point))
+                    .then_some(column)
+            })
+    }
+
+    pub fn help_at(self, model: &Model, point: Point, measure: &mut Text) -> Option<Help> {
+        let index = self.slot_at(point)?;
+        let row = model.pages.row(index)?;
+        let anchor = self.row(index as u16);
+        let available = (self.columns[0]?.right - 8.0) - (self.arrow(anchor, row).right + 3.0);
+        let name = &row.cells.name;
+        let clipped = measure.width(name) > available;
+        let message = match (clipped, &row.folder_path) {
+            (true, Some(folder)) => format!("{name}\n{folder}"),
+            (true, None) => name.clone(),
+            (false, Some(folder)) => folder.clone(),
+            (false, None) => return None,
+        };
+        Some(Help { anchor, message })
+    }
+
     pub fn arrow(self, rect: Rect, row: &Row) -> Rect {
         let right = self.columns[0].map_or(rect.left, |column| column.right);
         let left = (rect.left + 6.0 + row.depth as f32 * 16.0).min((right - 44.0).max(rect.left));
@@ -212,9 +238,12 @@ pub(crate) fn padded(rect: Rect) -> Rect {
 }
 
 use crate::{
-    gfx::{Graphics, TextStyle},
+    chrome::focus_ring,
+    gfx::{Graphics, Text, TextStyle},
+    input::Focus,
     model::Model,
     theme::Theme,
+    tooltip::Help,
 };
 use unhoard_app::text::{TextKey, text};
 
@@ -225,11 +254,13 @@ impl GridLayout {
         model: &Model,
         theme: Theme,
     ) -> windows_core::Result<()> {
+        let mut current_visible = false;
         for index in 0..model.pages.visible_slots(self.limit) {
             let rect = self.row(index);
             let row = model.pages.row(usize::from(index));
             let current = row.is_some_and(|row| model.current == Some(row.key));
             if current {
+                current_visible = true;
                 let area = rect.inset(2.0, 1.0);
                 if !theme.high_contrast {
                     gfx.round(area, 6.0, theme.surface.mix(theme.accent, 0.13));
@@ -250,8 +281,14 @@ impl GridLayout {
             if let Some(row) = row {
                 self.paint_row(gfx, row, rect, model, theme)?;
             }
+            if current && model.focus == Focus::List {
+                focus_ring(gfx, rect.inset(1.0, 1.0), theme);
+            }
         }
         gfx.glass(self.header, 7.0, false);
+        if model.focus == Focus::List && !current_visible {
+            focus_ring(gfx, self.header, theme);
+        }
         for (index, column) in self.columns.into_iter().enumerate() {
             if let Some(rect) = column {
                 let key = match COLUMNS[index] {
@@ -266,12 +303,25 @@ impl GridLayout {
                 } else {
                     TextStyle::Header
                 };
-                gfx.styled(
-                    &text(model.locale, key),
-                    padded(rect),
-                    style,
-                    theme.secondary,
-                )?;
+                let mut label = padded(rect);
+                if model.sort.column == COLUMNS[index] {
+                    label.right -= 16.0;
+                    let mark = if model.sort.descending {
+                        "\u{2193}"
+                    } else {
+                        "\u{2191}"
+                    };
+                    gfx.styled(
+                        mark,
+                        Rect::new(label.right, rect.top, rect.right, rect.bottom),
+                        TextStyle::Center,
+                        theme.text,
+                    )?;
+                }
+                gfx.styled(&text(model.locale, key), label, style, theme.secondary)?;
+                if model.focus == Focus::Header(COLUMNS[index]) {
+                    focus_ring(gfx, rect.inset(2.0, 2.0), theme);
+                }
             }
         }
         paint_scrollbar(gfx, &model.pages.scroll, self.body, theme);

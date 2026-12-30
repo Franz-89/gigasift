@@ -8,6 +8,7 @@ use unhoard_core::tree::{NodeId, Tree};
 
 use crate::display::display_name;
 use crate::host::Host;
+use crate::session::RowMove;
 use crate::text::{Locale, format_date, format_share, format_size, grouped};
 
 #[cfg(test)]
@@ -95,6 +96,34 @@ impl Default for SortOrder {
 pub fn parent_share(allocated: u64, parent: u64) -> Option<u16> {
     let share = (u128::from(allocated) * 10_000).checked_div(u128::from(parent))?;
     Some(share.min(u128::from(u16::MAX)) as u16)
+}
+
+impl RowMove {
+    pub(crate) fn rank(self, rank: u64, total: u64, page: u16) -> Option<u64> {
+        let step = u64::from(page.max(1));
+        Some(
+            match self {
+                Self::Up => rank.saturating_sub(1),
+                Self::Down => rank + 1,
+                Self::PageUp => rank.saturating_sub(step),
+                Self::PageDown => rank + step,
+                Self::Home => 0,
+                Self::End => total.saturating_sub(1),
+                Self::Left | Self::Right => return None,
+            }
+            .min(total.saturating_sub(1)),
+        )
+    }
+}
+
+impl Viewport {
+    pub(crate) fn reveal(&mut self, rank: u64, total: u64) {
+        let limit = u64::from(self.limit.clamp(1, 256));
+        self.first = self
+            .first
+            .clamp(rank.saturating_sub(limit - 1), rank)
+            .min(total.saturating_sub(limit));
+    }
 }
 
 pub(crate) fn sort_value(
@@ -264,6 +293,106 @@ impl FolderRows {
         })
     }
 
+    pub(crate) fn node(&self, tree: &Tree, row: RowKey) -> Option<NodeId> {
+        let node = NodeId(row.slot);
+        (row.generation == self.generation
+            && node != tree.root()
+            && tree.contains(node)
+            && is_visible(tree, &self.folders.borrow(), node))
+        .then_some(node)
+    }
+
+    fn rank(&self, tree: &Tree, mut node: NodeId) -> u64 {
+        let mut rank = 0;
+        let mut folders = self.folders.borrow_mut();
+        while let Some(parent) = tree.parent(node) {
+            let folder = folders.get_mut(&parent).expect("visible row's parent");
+            folder.install_order(tree, parent, self.sort);
+            let order = &folder.orders[&self.sort.column];
+            let position = order.position(&folder.slots, node, self.sort.descending);
+            let extras = &folder.layout.as_ref().unwrap().extras;
+            rank += position as u64 + u64::from(extras.before(position));
+            rank += u64::from(parent != tree.root());
+            node = parent;
+        }
+        rank
+    }
+
+    fn reveal(&self, tree: &Tree, row: RowKey, viewport: &mut Viewport) {
+        let rank = self.rank(tree, NodeId(row.slot));
+        let total = self.folders.borrow()[&tree.root()].descendants;
+        viewport.reveal(rank, u64::from(total));
+    }
+
+    pub(crate) fn open_branch(
+        &mut self,
+        tree: &Tree,
+        row: Option<RowKey>,
+        toggle: bool,
+        viewport: &mut Viewport,
+    ) {
+        let Some(row) = row.or_else(|| self.current(tree)) else {
+            return;
+        };
+        let Some(node) = self.node(tree, row) else {
+            return;
+        };
+        if !tree.flags(node).contains(Flags::DIRECTORY) {
+            return;
+        }
+        let open = self.is_open(tree, node);
+        self.set_current(tree, row);
+        self.set_open(tree, row, !toggle || !open);
+        self.reveal(tree, row, viewport);
+    }
+
+    fn is_open(&self, tree: &Tree, node: NodeId) -> bool {
+        tree.parent(node).is_some_and(|parent| {
+            self.folders
+                .borrow()
+                .get(&parent)
+                .is_some_and(|folder| folder.expanded.contains_key(&node.0))
+        })
+    }
+
+    pub(crate) fn navigate(&mut self, tree: &Tree, movement: RowMove, viewport: &mut Viewport) {
+        let Some(row) = self.current(tree) else {
+            return;
+        };
+        let node = NodeId(row.slot);
+        let open = self.is_open(tree, node);
+        let total = u64::from(self.folders.borrow()[&tree.root()].descendants);
+        let target = match movement {
+            RowMove::Left if open => {
+                self.set_open(tree, row, false);
+                Some(node)
+            }
+            RowMove::Left => tree.parent(node).filter(|&parent| parent != tree.root()),
+            RowMove::Right if !open => self.set_open(tree, row, true).then_some(node),
+            RowMove::Right => {
+                let folder = self.folders.get_mut().get_mut(&node).expect("open branch");
+                folder.install_order(tree, node, self.sort);
+                folder.ordered_children().first().copied()
+            }
+            movement => {
+                let rank = self.rank(tree, node);
+                let next = movement.rank(rank, total, viewport.limit).unwrap();
+                let mut folders = self.folders.borrow_mut();
+                let path = self.seek(tree, &mut folders, next as u32);
+                let (parent, position) = path[path.len() - 1];
+                Some(folders[&parent].ordered_children()[position])
+            }
+        };
+        if let Some(node) = target {
+            let row = RowKey {
+                generation: self.generation,
+                slot: node.0,
+            };
+            self.set_current(tree, row);
+            self.reveal(tree, row, viewport);
+        }
+    }
+
     pub(crate) fn remember(&self, tree: &Tree) -> FolderMemory {
         let mut memory = FolderMemory {
             root: tree.name(tree.root()).to_vec(),
@@ -354,25 +483,7 @@ impl FolderRows {
             return page;
         }
 
-        let mut path = Vec::new();
-        let mut id = root;
-        let mut rank = request.first as u32;
-        loop {
-            let folder = folders.get_mut(&id).expect("open folder");
-            folder.install_order(tree, id, self.sort);
-            let (position, offset) = folder.layout.as_ref().unwrap().extras.locate(
-                folder.slots.len(),
-                rank,
-                #[cfg(test)]
-                &self.visits,
-            );
-            path.push((id, position + usize::from(offset != 0)));
-            if offset == 0 {
-                break;
-            }
-            id = folder.ordered_children()[position];
-            rank = offset - 1;
-        }
+        let mut path = self.seek(tree, &mut folders, request.first as u32);
 
         while page.rows.len() < count {
             let depth = path.len() as u32 - 1;
@@ -394,6 +505,34 @@ impl FolderRows {
             }
         }
         page
+    }
+
+    fn seek(
+        &self,
+        tree: &Tree,
+        folders: &mut HashMap<NodeId, Folder>,
+        mut rank: u32,
+    ) -> Vec<(NodeId, usize)> {
+        let mut path = Vec::new();
+        let mut id = tree.root();
+        loop {
+            let folder = folders.get_mut(&id).expect("open folder");
+            folder.install_order(tree, id, self.sort);
+            let (position, offset) = folder.layout.as_ref().unwrap().extras.locate(
+                folder.slots.len(),
+                rank,
+                #[cfg(test)]
+                &self.visits,
+            );
+            path.push((id, position + usize::from(offset != 0)));
+            if offset == 0 {
+                break;
+            }
+            id = folder.ordered_children()[position];
+            rank = offset - 1;
+        }
+
+        path
     }
 
     fn format_row(
@@ -657,6 +796,15 @@ impl Fenwick {
             }
             index += index.isolate_lowest_one();
         }
+    }
+
+    fn before(&self, mut end: usize) -> u32 {
+        let mut sum = 0;
+        while end != 0 {
+            sum += self.sums.get(&end).copied().unwrap_or(0);
+            end -= end.isolate_lowest_one();
+        }
+        sum
     }
 
     fn locate(

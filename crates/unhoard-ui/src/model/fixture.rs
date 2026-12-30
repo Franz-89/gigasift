@@ -31,6 +31,7 @@ struct Fixture {
     discard: bool,
     panic_on_refresh: bool,
     many_drives: bool,
+    wide_rows: Option<u64>,
 }
 
 impl Host for Fixture {
@@ -93,37 +94,44 @@ impl Host for Fixture {
             }
         }
         let mut builder = TreeBuilder::new(1, b"Sample archive from the winter workshop");
-        add(&mut builder, 2, 1, b"Studio", 0, true);
-        add(&mut builder, 3, 2, b"archive master", 48 << 30, false);
-        add(&mut builder, 4, 2, b"archive notes", 1 << 20, false);
-        add(&mut builder, 5, 1, b"Illustrations", 0, true);
-        add(&mut builder, 6, 5, b"Drawings", 4 << 30, false);
-        add(
-            &mut builder,
-            7,
-            1,
-            b"Reference and source materials for the winter workshop",
-            3 << 30,
-            false,
-        );
-        add(
-            &mut builder,
-            8,
-            1,
-            "Safe\u{202e}name".as_bytes(),
-            2 << 30,
-            false,
-        );
-        for id in 9..100 {
-            let name = format!("Sheet {:02}", id - 8);
+        if let Some(count) = self.wide_rows {
+            for id in 2..count + 2 {
+                let name = format!("Row {id:06}");
+                add(&mut builder, id, 1, name.as_bytes(), id, false);
+            }
+        } else {
+            add(&mut builder, 2, 1, b"Studio", 0, true);
+            add(&mut builder, 3, 2, b"archive master", 48 << 30, false);
+            add(&mut builder, 4, 2, b"archive notes", 1 << 20, false);
+            add(&mut builder, 5, 1, b"Illustrations", 0, true);
+            add(&mut builder, 6, 5, b"Drawings", 4 << 30, false);
             add(
                 &mut builder,
-                id,
+                7,
                 1,
-                name.as_bytes(),
-                (100 - id) << 20,
+                b"Reference and source materials for the winter workshop",
+                3 << 30,
                 false,
             );
+            add(
+                &mut builder,
+                8,
+                1,
+                "Safe\u{202e}name".as_bytes(),
+                2 << 30,
+                false,
+            );
+            for id in 9..100 {
+                let name = format!("Sheet {:02}", id - 8);
+                add(
+                    &mut builder,
+                    id,
+                    1,
+                    name.as_bytes(),
+                    (100 - id) << 20,
+                    false,
+                );
+            }
         }
         Ok(OpenedScan {
             target: target.clone(),
@@ -219,6 +227,16 @@ pub(super) fn controller() -> Controller {
 
 pub(super) fn controller_in(locale: Locale) -> Controller {
     create(locale, Fixture::default())
+}
+
+pub(super) fn wide_controller(count: u64) -> Controller {
+    create(
+        Locale::En,
+        Fixture {
+            wide_rows: Some(count),
+            ..Default::default()
+        },
+    )
 }
 
 pub(super) fn discarding_controller(locale: Locale) -> Controller {
@@ -318,8 +336,10 @@ fn pictures() {
     use crate::{
         chrome::{self, Layout, Pointer},
         gfx::{Graphics, Text},
+        input::Focus,
         metrics::{Dpi, Point, Rect},
         theme::{Color, Theme},
+        tooltip,
     };
     use std::{fs, io::BufWriter, path::Path};
     use windows::Win32::Foundation::HWND;
@@ -362,6 +382,13 @@ fn pictures() {
         });
         expand_studio(&mut controller);
         let folders = controller.model.clone();
+        let revision = folders.pages.shown.as_ref().unwrap().revision;
+        controller.sort(unhoard_app::SortColumn::Name);
+        until(&mut controller, |model| {
+            model.pages.shown.as_ref().unwrap().revision != revision
+        });
+        let sorted = controller.model.clone();
+        controller.sort(unhoard_app::SortColumn::Allocated);
         let now = Instant::now();
         controller.edit("archive".into(), now);
         controller.search_tick(now + SEARCH_PAUSE);
@@ -399,6 +426,10 @@ fn pictures() {
         until(&mut notice, |model| model.view.phase == Phase::Error);
         let scenes = [
             ("volumes", &volumes),
+            ("drives-choose-folder", &volumes),
+            ("focus-button", &folders),
+            ("sorted-name-ascending", &sorted),
+            ("tooltip", &folders),
             ("hover-button", &volumes),
             ("hover-drive", &many.model),
             ("seven-drives", &many.model),
@@ -417,12 +448,19 @@ fn pictures() {
                 for (scene, model) in scenes {
                     let width = if scene.ends_with("narrow") {
                         450.0
+                    } else if scene == "tooltip" {
+                        550.0
                     } else {
                         1000.0
                     };
                     let size = (dpi.pixels(width) as u32, dpi.pixels(670.0) as u32);
                     let layout = Layout::new(size, dpi, model, &mut measure);
                     let mut view = model.clone();
+                    if scene == "focus-button" {
+                        view.focus = Focus::Back;
+                    } else if scene == "drives-choose-folder" {
+                        view.focus = Focus::ChooseFolder;
+                    }
                     view.volumes.limit = layout.volume_limit;
                     view.pages.resize(layout.grid.limit);
                     if scene == "notice-full" {
@@ -455,6 +493,35 @@ fn pictures() {
                         pointer,
                     )
                     .unwrap();
+                    if scene == "tooltip" {
+                        let row = layout.grid.row(4);
+                        let point = Point {
+                            x: row.left + 10.0,
+                            y: (row.top + row.bottom) / 2.0,
+                        };
+                        let help = layout
+                            .help_at(&view, point, &mut measure)
+                            .or_else(|| {
+                                let rect = layout.status;
+                                let y = rect.top + 16.0;
+                                (rect.left as i32..rect.right as i32).find_map(|x| {
+                                    layout.help_at(&view, Point { x: x as f32, y }, &mut measure)
+                                })
+                            })
+                            .expect("fixture tooltip target");
+                        let mut delay = tooltip::Tooltip::default();
+                        let now = Instant::now();
+                        assert!(delay.hover(Some(help), now));
+                        assert!(!delay.fire(now));
+                        assert!(delay.fire(now + tooltip::DELAY));
+                        tooltip::paint(
+                            &mut graphics,
+                            &delay.visible().unwrap(),
+                            Rect::new(12.0, 48.0, width - 12.0, 666.0),
+                            theme,
+                        )
+                        .unwrap();
+                    }
                     let file = dir.join(format!("{scene}-{language}-{name}-{dpi_value}.bmp"));
                     let mut out = BufWriter::new(fs::File::create(file).unwrap());
                     graphics.write_bmp(&mut out).unwrap();
