@@ -23,7 +23,7 @@ use unhoard_actions::{
     Plan, Platform, Prepared, Status, Verdict, run,
 };
 use unhoard_archive::{
-    ErrorKind, Facts, Options, Survey, check_unchanged, create, estimate, survey,
+    ErrorKind, Estimate, Facts, Options, Survey, check_unchanged, create, estimate, survey,
 };
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
@@ -904,8 +904,9 @@ where
         }
         match checked {
             Ok(()) => Ok(Prepared { written }),
-            // `run` then tells it as cancelled, whatever the check made of it.
-            Err(_) if progress.is_cancelled() => Ok(Prepared { written }),
+            // `run` then tells it as cancelled, whatever the check made of it. Not with an
+            // unfinished archive still there: nothing but the refusal would say so.
+            Err(_) if progress.is_cancelled() && partial.is_none() => Ok(Prepared { written }),
             Err(why) => Err(match (archive, unfinished) {
                 (Some(archive), _) => Withheld::ArchiveStays {
                     archive: shown(&archive),
@@ -1004,11 +1005,21 @@ fn tell_of<R>(outcome: &mut Outcome<R>, plan: &Plan<'_>, left: &HashMap<NodeId, 
 }
 
 /// The path on the disk of the names of an item, the root first, with every name as it is.
-fn disk_path<N: AsRef<[u8]>>(names: &[N]) -> PathBuf {
+pub fn disk_path<N: AsRef<[u8]>>(names: &[N]) -> PathBuf {
     let mut names = names.iter().map(|name| os_name(name.as_ref()));
     let root: OsString = names.next().unwrap_or_default();
     let root = verbatim(Path::new(&root));
     PathBuf::from(names.fold(root, |folder, name| join(&folder, &name)))
+}
+
+/// How large [`operate`] would expect the zip of a folder to be, with the names of its path, the
+/// root first. It only reads, and fails as making the zip would for what a zip cannot keep.
+pub fn estimate_zip<N: AsRef<[u8]>>(
+    folder: &[N],
+    progress: &Progress,
+) -> Result<Estimate, unhoard_archive::Error> {
+    let survey = survey(&disk_path(folder), &ArchivePlatform, progress)?;
+    estimate(&survey, progress)
 }
 
 /// Makes the archive of a folder, and looks once more that the folder is still what is in it.
@@ -1406,9 +1417,18 @@ fn mismatch(why: kept::Altered) -> Mismatch {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The progress of the innermost work of this thread, for a test to wait until a cancel
+    /// has reached it.
+    static UNDER_WAY: std::cell::RefCell<std::sync::Weak<Progress>> = Default::default();
+}
+
 /// Runs `work` with a progress of its own, which is cancelled as soon as `outer` is.
 fn cancellable<T>(outer: &Progress, work: impl FnOnce(&Progress) -> T) -> T {
-    let inner = Progress::default();
+    let inner = Arc::new(Progress::default());
+    #[cfg(test)]
+    UNDER_WAY.set(Arc::downgrade(&inner));
     if outer.is_cancelled() {
         inner.cancel();
     }

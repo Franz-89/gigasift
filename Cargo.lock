@@ -172,6 +172,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lexopt"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -358,11 +364,18 @@ checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 name = "unhoard"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "embed-manifest",
+ "lexopt",
  "serde_json",
  "tempfile",
+ "unhoard-actions",
+ "unhoard-archive",
  "unhoard-core",
+ "unhoard-dupes",
+ "unhoard-rules",
  "unhoard-win",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -412,11 +425,14 @@ dependencies = [
 name = "unhoard-win"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "serde_json",
  "tempfile",
  "unhoard-actions",
  "unhoard-archive",
  "unhoard-core",
  "unhoard-dupes",
+ "unhoard-rules",
  "unhoard-win",
  "windows",
  "windows-core",

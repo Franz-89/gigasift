@@ -6,7 +6,7 @@ use common::{DAY, Fixture, NOW, Scene};
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 use unhoard_core::tree::NodeId;
-use unhoard_rules::{Answer, Place, PlaceKind, Question, RuleId};
+use unhoard_rules::{Answer, Level, Place, PlaceKind, Question, RuleId};
 
 fn temp(fixture: &mut Fixture, elements: &[&str]) -> Scene {
     let mut scene = fixture.build();
@@ -459,4 +459,51 @@ fn a_changed_tree_suggests_what_one_built_afresh_does() {
             .iter()
             .all(|s| s.rule != RuleId::VirtualMemory)
     );
+}
+
+#[test]
+fn nothing_synced_is_safe_or_shares_a_suggestion_with_what_is_not() {
+    let mut fixture = Fixture::new();
+    fixture.file("cloud/old", 10, 30).file("local/old", 10, 30);
+    let mut scene = fixture.build();
+    for folder in ["cloud", "local"] {
+        scene.place(folder, PlaceKind::Temp);
+    }
+    scene.place("cloud", PlaceKind::Synced);
+    for file in ["cloud/old", "local/old"] {
+        scene.unused(file);
+    }
+
+    let mut told: Vec<_> = scene
+        .suggest()
+        .suggestions
+        .iter()
+        .map(|s| (scene.paths(s), s.level, s.synced))
+        .collect();
+    told.sort();
+
+    assert_eq!(
+        told,
+        [
+            (vec!["cloud/old".to_string()], Level::Review, true),
+            (vec!["local/old".to_string()], Level::Safe, false),
+        ]
+    );
+}
+
+#[test]
+fn what_is_to_be_kept_is_not_proposed_and_keeps_nothing_else() {
+    let mut fixture = Fixture::new();
+    fixture
+        .file("Temp/holder/inside", 10, 30)
+        .file("Temp/free", 10, 30);
+    let mut scene = temp(&mut fixture, &["Temp/holder", "Temp/free"]);
+    assert_eq!(
+        scene.proposed(RuleId::TempFiles),
+        ["Temp/free", "Temp/holder"]
+    );
+
+    scene.kept = vec![scene.node("Temp/holder")];
+
+    assert_eq!(scene.proposed(RuleId::TempFiles), ["Temp/free"]);
 }

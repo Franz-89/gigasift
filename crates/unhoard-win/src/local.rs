@@ -1,7 +1,7 @@
 //! Where a path really leads, found without asking anything of a server.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::WindowsProgramming::{DRIVE_NO_ROOT_DIR, DRIVE_RE
 use crate::reparse::is_link;
 
 /// Links followed before giving up, as a loop would never end.
-const MOST_LINKS: u32 = 32;
+pub(crate) const MOST_LINKS: u32 = 32;
 /// The most a reparse point can hold.
 const REPARSE_BYTES: usize = 16 * 1024;
 
@@ -69,7 +69,7 @@ pub(crate) fn resolve_local(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-enum Root {
+pub(crate) enum Root {
     /// The root of a local volume, in the `\\?\` spelling.
     Folder(PathBuf),
     Substitute(PathBuf),
@@ -86,7 +86,7 @@ pub(crate) fn starts_on_server(path: &Path) -> io::Result<bool> {
 }
 
 /// The volume a path starts on, told without touching it.
-fn local_root(prefix: Option<Component<'_>>) -> io::Result<Root> {
+pub(crate) fn local_root(prefix: Option<Component<'_>>) -> io::Result<Root> {
     let Some(Component::Prefix(prefix)) = prefix else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
@@ -158,6 +158,12 @@ fn link_target(parent: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    target_of(&entry, parent, path)
+}
+
+/// Where `entry`, opened itself and not what it leads to, leads if it is a link: it is at `path`,
+/// in `parent`.
+pub(crate) fn target_of(entry: &File, parent: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
     if entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         return Ok(None);
     }
@@ -196,7 +202,7 @@ fn link_target(parent: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
 
 /// The name a junction or symbolic link leads to, and whether it is relative to its folder.
 /// `None` for other links and for data that does not hold together.
-fn substitute_name(tag: u32, data: &[u8]) -> Option<(Vec<u16>, bool)> {
+pub(crate) fn substitute_name(tag: u32, data: &[u8]) -> Option<(Vec<u16>, bool)> {
     let (names, relative) = match tag {
         IO_REPARSE_TAG_MOUNT_POINT => (16, false),
         IO_REPARSE_TAG_SYMLINK => (20, u32_at(data, 16)? & 1 != 0),
@@ -214,7 +220,7 @@ fn substitute_name(tag: u32, data: &[u8]) -> Option<(Vec<u16>, bool)> {
 }
 
 /// A relative link followed from the folder that holds it.
-fn joined(parent: &Path, name: &[u16]) -> PathBuf {
+pub(crate) fn joined(parent: &Path, name: &[u16]) -> PathBuf {
     let separator = u16::from(b'\\');
     let mut path = parent.to_path_buf();
     if name.first() == Some(&separator) {

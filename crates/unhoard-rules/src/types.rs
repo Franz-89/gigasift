@@ -18,6 +18,9 @@ pub struct Facts<'a> {
     /// Executable names; `None` if unknown.
     pub running: Option<&'a [&'a str]>,
     pub ignored: &'a [NodeId],
+    /// Nodes that whoever acts on a suggestion would refuse to remove: no rule proposes to
+    /// remove or zip one of them. What is inside or around one is judged on its own.
+    pub kept: &'a [NodeId],
     pub answers: &'a [Answer],
     /// Folders the scan could not read completely. Nothing that is or holds one
     /// is proposed by a rule that depends on the age of the content.
@@ -100,7 +103,9 @@ pub enum PlaceKind {
 }
 
 /// What only the disk can tell. The caller answers and calls
-/// [`suggest`](crate::suggest) again; without an answer the rule stays silent.
+/// [`suggest`](crate::suggest) again; without an answer the rule stays silent. A caller that
+/// gave up on [`InUse`](Question::InUse) for lack of time or effort says
+/// [`InUseUnknown`](Answer::InUseUnknown) instead.
 ///
 /// A rule that needs another reading of the disk, such as how far a program
 /// would shrink if compressed in place, adds its variant here and in
@@ -123,6 +128,11 @@ pub enum Question {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
     InUse(NodeId, bool),
+    /// Whether it is open was not found out, being more than the caller looks
+    /// through or has time for. What is proposed of it is to be reviewed, and
+    /// says that it was not checked. Not for what cannot be checked at all:
+    /// that gets no answer.
+    InUseUnknown(NodeId),
     Versioned(NodeId, bool),
     /// The expected size of the archive asked about. To be given again only
     /// while the question's `without` stays the same.
@@ -228,4 +238,7 @@ pub struct Evidence {
     /// Days since the latest change in any node; `None` if not known for all.
     /// For [`RuleId::Regenerable`], since the latest change in the projects.
     pub days_still: Option<u64>,
+    /// Nobody could tell whether a program is using the nodes. Never so for
+    /// what is [`Level::Safe`].
+    pub use_unchecked: bool,
 }

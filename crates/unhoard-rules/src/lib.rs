@@ -37,6 +37,7 @@
 //!             places: &[],
 //!             running: None,
 //!             ignored: &[],
+//!             kept: &[],
 //!             unreadable: &[],
 //!             answers: &answers,
 //!         },

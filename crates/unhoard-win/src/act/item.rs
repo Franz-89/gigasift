@@ -13,13 +13,14 @@ use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use unhoard_actions::{Entry, Failure, Kind, State};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Method;
+use unhoard_core::tree::{NodeId, Tree};
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND,
@@ -52,7 +53,7 @@ use crate::walk::{
 
 /// What the scan needed too. Being allowed to list a folder is also what makes Windows mind how
 /// the handle is shared: one that only asks about a folder does not keep it in its place.
-pub(super) const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+pub(crate) const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
 
 /// Stands for the id of what has none that fits the tree. It is one of those that a scan gives
 /// itself, which are never compared.
@@ -260,7 +261,7 @@ impl Grip {
 
 /// What tells an open file, folder or link from any other, also from one at the same path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Same {
+pub(crate) struct Same {
     /// `None` where the file system tells none.
     identity: Option<Identity>,
     /// Without an identity, the place of its entry on the disk. The date alone is not enough:
@@ -273,7 +274,7 @@ pub(super) struct Same {
 impl Same {
     /// Fails where nothing can tell: a server that gives no ids may give another place each
     /// time, or the same one for something else.
-    pub(super) fn of(file: &File) -> io::Result<Self> {
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
         let told = ask(file)?;
         let place = match told.identity {
             Some(_) => None,
@@ -379,9 +380,9 @@ pub(super) fn open_root(path: &OsStr) -> io::Result<(File, VolumeFacts)> {
 
 /// What an open file, folder or link says of itself. Nothing of its content is read, and so
 /// nothing is downloaded.
-pub(super) struct Told {
-    pub(super) identity: Option<Identity>,
-    pub(super) kind: Kind,
+pub(crate) struct Told {
+    pub(crate) identity: Option<Identity>,
+    pub(crate) kind: Kind,
     pub(super) logical: u64,
     /// As Windows counts: hundreds of nanoseconds since 1601.
     written: i64,
@@ -397,7 +398,7 @@ pub(super) struct Listed {
     pub(super) id: Option<[u8; 16]>,
 }
 
-pub(super) fn ask(file: &File) -> io::Result<Told> {
+pub(crate) fn ask(file: &File) -> io::Result<Told> {
     let basic = basic_info(file)?;
     let attributes = basic.FileAttributes;
     // Not asked for otherwise: a file system without links, such as exFAT, refuses the question.
@@ -461,7 +462,7 @@ fn journal_entry(file: &File) -> i64 {
 
 /// The tag of an open link and all that says where it leads, as the disk has it. `None` for what
 /// is not a link.
-pub(super) fn link_data(file: &File, kind: Kind) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn link_data(file: &File, kind: Kind) -> io::Result<Option<Vec<u8>>> {
     if kind != Kind::Link {
         return Ok(None);
     }
@@ -547,7 +548,7 @@ fn regrip_by(
 
 /// Where an open file is on its volume, spelled as on the disk: with the case each name has, and
 /// long names for short ones. For a file with several names, the one it was opened by.
-pub(super) fn place_of(file: &File) -> io::Result<Vec<u16>> {
+pub(crate) fn place_of(file: &File) -> io::Result<Vec<u16>> {
     path_of(file, VOLUME_NAME_NONE)
 }
 
@@ -577,7 +578,7 @@ pub(super) fn path_of(file: &File, volume: u32) -> io::Result<Vec<u16>> {
 }
 
 /// Makes the place of a folder that of its entry `name`.
-pub(super) fn descend(place: &mut Vec<u16>, name: &OsStr) {
+pub(crate) fn descend(place: &mut Vec<u16>, name: &OsStr) {
     let separator = u16::from(b'\\');
     if place.last() != Some(&separator) {
         place.push(separator);
@@ -613,7 +614,10 @@ fn exact_name(bytes: &[u8]) -> Result<OsString, Failure> {
     // Such a name can be on the disk, but most of Windows drops the ending and finds another
     // file by it.
     if matches!(bytes.last(), Some(b'.' | b' ')) {
-        return Err(refused("the name ends in a dot or a space"));
+        return Err(refused(
+            "a name in its path ends in a dot or a space, which most of Windows drops and so finds \
+             another file",
+        ));
     }
     // In a listing these stand for other characters, and no program of Windows can use them.
     if bytes.iter().any(|byte| b"*?<>\"".contains(byte)) {
@@ -621,6 +625,27 @@ fn exact_name(bytes: &[u8]) -> Result<OsString, Failure> {
     }
     child_name(&name).map_err(|_| refused("the name is not one of an entry"))?;
     Ok(name)
+}
+
+/// Why [`WinPlatform::open`] would refuse an entry by this name, or one in a folder of this name.
+pub fn unopenable(name: &[u8]) -> Option<String> {
+    exact_name(name).err().map(|why| match why {
+        Failure::Other(why) => why,
+        other => format!("{other:?}"),
+    })
+}
+
+/// [`unopenable`] of the entry and of every folder it lies in, also of those above the scanned one:
+/// a scan of the whole volume and one of a folder of it must not answer differently.
+pub fn unopenable_in(tree: &Tree, node: NodeId) -> Option<String> {
+    let path = tree.path(node);
+    let (root, below) = path.split_first()?;
+    let root = os_name(root);
+    let above = Path::new(&root).components().filter_map(|part| match part {
+        Component::Normal(name) => Some(name.as_encoded_bytes()),
+        _ => None,
+    });
+    above.chain(below.iter().copied()).find_map(unopenable)
 }
 
 pub(super) const CLOUD_ONLY: &str =
@@ -696,6 +721,12 @@ impl WinPlatform {
     /// one put in its place on purpose, with all of them equal, goes unnoticed.
     pub fn lasting_id(&self, file_id: u64) -> bool {
         self.lasting && file_id < INVENTED_MIN
+    }
+
+    /// Whether what [`recycle`](Self::recycle) moves can be found in the Bin again, without
+    /// which [`free`](crate::act::free) deletes none of it.
+    pub fn finds_again_in_bin(&self) -> bool {
+        self.lasting
     }
 
     /// As on a volume whose ids do not stay with their files.
@@ -814,7 +845,7 @@ impl WinPlatform {
     }
 
     /// Opens the root again, which must still be what it was.
-    fn hold_root(&self) -> Result<File, Failure> {
+    pub(super) fn hold_root(&self) -> Result<File, Failure> {
         let opened = open_root(&self.root).and_then(|(folder, facts)| {
             let mark = Mark::of(&folder, &facts)?;
             Ok((folder, mark))

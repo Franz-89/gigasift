@@ -336,3 +336,19 @@ fn a_place_nested_in_a_closed_area_opens_nothing() {
         }
     }
 }
+
+#[test]
+fn a_folder_whose_zip_is_there_or_that_is_to_be_kept_is_not_asked_about() {
+    let mut fixture = Fixture::new();
+    fixture
+        .file("work/zipped/deep/a", 200 * MIB, 500)
+        .file("work/Zipped.ZIP", 1, 500)
+        .file("work/kept/deep/b", 200 * MIB, 500)
+        // Keeps the folder around them from being the highest one.
+        .file("work/active", 1, 1);
+    let mut scene = fixture.build();
+    scene.kept = vec![scene.node("work/kept")];
+
+    // What is inside them is still looked at.
+    assert_eq!(folders(&scene), ["work/kept/deep", "work/zipped/deep"]);
+}

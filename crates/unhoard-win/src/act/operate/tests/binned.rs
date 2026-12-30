@@ -386,3 +386,12 @@ fn in_a_scan_inside_the_bin_nothing_is_a_copy() {
         assert_eq!(lost, [0], "{link}");
     }
 }
+
+/// The folder of the tests is on the system drive, which has a Bin. Only its kind and settings
+/// are read.
+#[test]
+fn a_fixed_disk_of_this_pc_has_a_bin() {
+    let disk = Disk::new(&[("a", TEXT)]);
+
+    assert!(disk.win.has_bin());
+}

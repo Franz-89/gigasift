@@ -21,11 +21,14 @@ use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_SYSTEM};
 
-mod system;
+pub(crate) mod system;
+pub(crate) use system::{
+    KnownFolders, Looked, entry, is_remote, known_folder, known_folders, resolve,
+};
 #[cfg(test)]
 mod tests;
 
-use system::{Looked, Walked, is_remote, resolve};
+use system::Walked;
 
 use crate::act::bin::is_taken_for_a_bin;
 use crate::volume::QuietErrors;
@@ -41,9 +44,14 @@ pub struct Protected {
     /// scan is inside one. They say nothing about what may be deleted: copies
     /// in them belong there.
     pub applications: Vec<NodeId>,
+    /// Whether what was scanned is a cloud service shown as a disk.
+    pub cloud_drive: bool,
     /// Which Bins of a share the search for copies has to leave out. Those of a volume of this
     /// computer are among the places.
     pub share: Share,
+    /// Whether the scanned folder is, or lies in, Windows, a folder of programs or an
+    /// installed program.
+    pub in_software: bool,
 }
 
 /// What a scan has to do with a share.
@@ -312,7 +320,7 @@ impl Finder {
         self.found.iter().any(|shield| {
             // One that the tree should have and lacks protects nothing.
             let there = || match shield.path.strip_prefix(&self.root) {
-                Ok(below) => !descend(tree, below).nodes.is_empty(),
+                Ok(below) => !descend(tree, names_of(below)).nodes.is_empty(),
                 // What lies beside the scanned folder is not freed by what frees that folder.
                 Err(_) => {
                     !self.concerns(path)
@@ -365,9 +373,19 @@ fn protect(tree: &Tree, root: &Path, source: &dyn Source) -> Result<Protected, P
     fixed_places(&mut finder, &pc);
     let at_volume_root = volume_places(&mut finder, &pc, &hops);
     user_places(&mut finder, &pc);
-    programs(&mut finder, &pc);
+    let in_program = programs(&mut finder, &pc);
+    let mut system_folders = pc.program_files.iter().chain([&pc.windows]);
+    let in_software = in_program
+        || system_folders.any(|folder| {
+            let real = finder.real(folder);
+            real.is_some_and(|(real, _)| finder.root.starts_with(real))
+        });
 
-    map(tree, finder, at_volume_root)
+    let protected = map(tree, finder, at_volume_root)?;
+    Ok(Protected {
+        in_software,
+        ..protected
+    })
 }
 
 /// Windows, the folders of programs and of the user, and the names of volumes.
@@ -506,8 +524,9 @@ fn user_places(finder: &mut Finder, pc: &Pc) {
 }
 
 /// The folders of registered programs, only inside `Program Files`: elsewhere,
-/// and on a folder around other places, one generic entry would lock too much.
-fn programs(finder: &mut Finder, pc: &Pc) {
+/// and on a folder around other places, one generic entry would lock too much. `true` if the
+/// scanned folder lies in the folder of an installed program, wherever that is.
+fn programs(finder: &mut Finder, pc: &Pc) -> bool {
     let roots: Vec<PathBuf> = pc
         .program_files
         .iter()
@@ -556,6 +575,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
                 .any(|&other| other != program.path && other.starts_with(&program.path))
         })
         .collect();
+    let in_program = installed.iter().any(|at| finder.root.starts_with(at));
     finder.found.extend(programs);
     finder.applications.extend(installed);
     // One that cannot be seen matters only if it may be a program folder, and
@@ -585,6 +605,7 @@ fn programs(finder: &mut Finder, pc: &Pc) {
         }));
     }
     finder.missing.extend(own.missing);
+    in_program
 }
 
 /// Whether what is at `path`, going by its text alone, may lie in `folder`: in any case,
@@ -659,7 +680,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
 
     for location in &finder.found {
         if let Ok(below) = location.path.strip_prefix(&finder.root) {
-            let Below { nodes, doubled } = descend(tree, below);
+            let Below { nodes, doubled } = descend(tree, names_of(below));
             if nodes.is_empty() {
                 if finder.covered(tree, &location.path) {
                     continue;
@@ -707,7 +728,7 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         .applications
         .iter()
         .flat_map(|path| match path.strip_prefix(&finder.root) {
-            Ok(below) => descend(tree, below).nodes,
+            Ok(below) => descend(tree, names_of(below)).nodes,
             Err(_) if finder.root.starts_with(path) => vec![tree.root()],
             Err(_) => Vec::new(),
         })
@@ -716,6 +737,11 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
     applications.dedup();
 
     let share = share_of(&finder);
+    // The one place that marks the scanned folder for what its volume is.
+    let cloud_drive = finder
+        .found
+        .iter()
+        .any(|at| !at.folder && at.kind == PlaceKind::Synced);
     missing.extend(finder.missing);
     missing.sort_unstable();
     missing.dedup();
@@ -723,7 +749,9 @@ fn map(tree: &Tree, finder: Finder, at_volume_root: bool) -> Result<Protected, P
         places,
         missing,
         applications,
+        cloud_drive,
         share,
+        in_software: false,
     })
 }
 
@@ -740,23 +768,26 @@ fn covers_content(finder: &Finder, location: &Location) -> bool {
     }
 }
 
-struct Below {
-    nodes: Vec<NodeId>,
+pub(crate) struct Below {
+    pub(crate) nodes: Vec<NodeId>,
     /// A name on the way is that of more than one entry, as in a tree read while a folder was
     /// being replaced.
-    doubled: bool,
+    pub(crate) doubled: bool,
 }
 
-/// The nodes at `below`, whose names are those of the disk, byte for byte.
-fn descend(tree: &Tree, below: &Path) -> Below {
+fn names_of(below: &Path) -> impl Iterator<Item = &[u8]> {
+    below.iter().map(OsStr::as_encoded_bytes)
+}
+
+/// The nodes below the root by these names, which are those of the disk, byte for byte.
+pub(crate) fn descend<'a>(tree: &Tree, names: impl Iterator<Item = &'a [u8]>) -> Below {
     let orphans = tree.orphans();
     let mut nodes = vec![tree.root()];
     let mut doubled = false;
-    for name in below {
+    for name in names {
         let named = |folder: NodeId| {
-            tree.children(folder).filter(|&child| {
-                Some(child) != orphans && tree.name(child) == name.as_encoded_bytes()
-            })
+            tree.children(folder)
+                .filter(|&child| Some(child) != orphans && tree.name(child) == name)
         };
         nodes = nodes.into_iter().flat_map(named).collect();
         doubled |= nodes.len() > 1;

@@ -78,11 +78,7 @@ impl Store {
             io::ErrorKind::NotFound => FullScanReason::NoSnapshot,
             _ => unusable,
         };
-        let user = private::current_user().map_err(reason)?;
-        let folder = private::open_folder(&self.dir, &user, false).map_err(reason)?;
-        let file = folder
-            .open_file(file_name(volume_id).as_ref(), &user)
-            .map_err(reason)?;
+        let file = open_private(&self.dir, &file_name(volume_id)).map_err(reason)?;
         let length = file.metadata().map_err(|_| unusable)?.len();
         if length > largest.min(available_memory() / MEMORY_PER_BYTE) {
             return Err(unusable);
@@ -96,33 +92,56 @@ impl Store {
 
     /// Replaces the saved scan of a volume in one step: if this fails the old one is intact.
     pub fn save(&self, tree: &Tree, meta: &SnapshotMeta) -> io::Result<()> {
-        let user = private::current_user()?;
-        let folder = private::open_folder(&self.dir, &user, true)?;
-        remove_leftovers(&folder, &user);
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let name = file_name(meta.volume_id);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let provisional = format!("{name}.{}-{nanos}-{count}.tmp", process::id());
-        let mut provisional = folder.create_file(provisional.as_ref(), &user)?;
-        snapshot::save(tree, meta, &mut provisional.file)?;
-        provisional.file.sync_all()?;
-        let name = OsStr::new(&name);
-        patiently(|| {
-            // Nothing that is not ours is replaced: no folder, link or file of another user.
-            // Another program of this user may still put a file of its own there before the
-            // rename; replacing that one is accepted, as the name is ours and nothing outside
-            // the folder is touched.
-            match folder.open_file(name, &user) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-            provisional.rename(name)
+        replace_private(&self.dir, &file_name(meta.volume_id), |file| {
+            snapshot::save(tree, meta, file)
         })
     }
+}
+
+/// Opens a file of a private folder such as `scans` for reading, making nothing. The folder
+/// above `dir` is taken to be the program's own too.
+pub(crate) fn open_private(dir: &Path, name: &str) -> io::Result<File> {
+    let user = private::current_user()?;
+    private::open_folder(dir, &user, false)?.open_file(name.as_ref(), &user)
+}
+
+/// Writes `name` of a private folder, making the folder if needed, and puts it in place in one
+/// step: if this fails the old file is intact. The folder above `dir` is taken to be the
+/// program's own too.
+///
+/// `name` is one of the program's own, of 64 UTF-16 units at most: a longer one fails only once
+/// the content is written. What a crash leaves behind is removed only for the names that
+/// [`is_provisional`] knows, so a new kind of file is added there.
+pub(crate) fn replace_private(
+    dir: &Path,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let user = private::current_user()?;
+    let folder = private::open_folder(dir, &user, true)?;
+    remove_leftovers(&folder, &user);
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let provisional = format!("{name}.{}-{nanos}-{count}.tmp", process::id());
+    let mut provisional = folder.create_file(provisional.as_ref(), &user)?;
+    write(&mut provisional.file)?;
+    provisional.file.sync_all()?;
+    let name = OsStr::new(name);
+    patiently(|| {
+        // Nothing that is not ours is replaced: no folder, link or file of another user.
+        // Another program of this user may still put a file of its own there before the
+        // rename; replacing that one is accepted, as the name is ours and nothing outside
+        // the folder is touched.
+        match folder.open_file(name, &user) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        provisional.rename(name)
+    })
 }
 
 /// Where [`hold_private`] would find `folder`, told without making anything and without
@@ -339,6 +358,7 @@ fn refreshed(
     Ok(Ok(Opened {
         outcome: ScanOutcome {
             unreadable: tree.skipped(),
+            unreadable_folders: Vec::new(),
             tree,
             meta,
             method: Method::FileIndex,
@@ -447,12 +467,13 @@ fn file_name(volume_id: u64) -> String {
     format!("{volume_id:016x}.unhd")
 }
 
-/// Whether the name is that of a provisional file of [`Store::save`].
+/// Whether the name is that of a provisional file of [`replace_private`], for a saved scan or
+/// saved fingerprints.
 fn is_provisional(name: &str) -> bool {
-    let Some((id, rest)) = name
-        .strip_suffix(".tmp")
-        .and_then(|name| name.split_once(".unhd."))
-    else {
+    let Some((id, rest)) = name.strip_suffix(".tmp").and_then(|name| {
+        name.split_once(".unhd.")
+            .or_else(|| name.split_once(".unhf."))
+    }) else {
         return false;
     };
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());

@@ -1,6 +1,9 @@
 #![cfg(windows)]
 
-use std::process::{Command, Output};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -25,8 +28,12 @@ fn volumes_json_lists_the_system_drive() {
     for line in warnings.lines() {
         assert!(line.starts_with("unhoard: warning: "), "{warnings}");
     }
-    let volumes: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    let system = volumes
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format"], 1);
+    assert_eq!(report["command"], "volumes");
+    let system = report["volumes"]
+        .as_array()
+        .unwrap()
         .iter()
         .find(|volume| volume["root"] == system_root().as_str())
         .expect("the system drive is listed");
@@ -72,6 +79,174 @@ fn volumes_prints_a_table() {
     assert!(system.contains("iB"), "{system}");
 }
 
+/// Runs `delete` with no terminal to answer at, and with the saved scans in `local`.
+///
+/// This is the real program on a real disk: every line here must be one that ends before anything
+/// is moved, which is with `--dry-run`, or without `--yes`, as nobody is there to say yes.
+fn delete(args: &[&str], local: &Path) -> Output {
+    let ends = args.contains(&"--dry-run") || !args.contains(&"--yes");
+    assert!(ends, "this would use the Recycle Bin of this PC: {args:?}");
+    removal("delete", args, local)
+}
+
+/// As [`delete`].
+fn zip(args: &[&str], local: &Path) -> Output {
+    let ends = args.contains(&"--dry-run") || !args.contains(&"--yes");
+    assert!(ends, "this would use the Recycle Bin of this PC: {args:?}");
+    removal("zip", args, local)
+}
+
+fn removal(command: &str, args: &[&str], local: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .arg(command)
+        .args(args)
+        .env("LOCALAPPDATA", local)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn zip_writes_nothing_on_every_way_that_ends_before_the_move() {
+    let folder = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let old = folder.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("a.txt"), vec![b'a'; 100_000]).unwrap();
+    let note = folder.path().join("note.txt");
+    std::fs::write(&note, "a note").unwrap();
+    let [old, note] = [&old, &note].map(|path| path.to_str().unwrap());
+    let run = |args: &[&str]| {
+        let output = zip(args, local.path());
+        let left = |folder: &str| std::fs::read_dir(folder).unwrap().count();
+        assert_eq!(left(folder.path().to_str().unwrap()), 2, "{args:?}");
+        assert_eq!(left(old), 1, "{args:?}");
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.code(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+
+    let (code, out, err) = run(&[old, note, "--dry-run", "--json"]);
+    assert_eq!(code, Some(3), "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["command"], "zip");
+    let items = report["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{report}");
+    assert_eq!(items[0]["action"], "zip");
+    assert!(
+        items[0]["zip_to"].as_str().unwrap().ends_with(r"\old.zip"),
+        "{report}"
+    );
+    let expected = items[0]["expected_size"].as_u64().unwrap();
+    assert!(expected > 0 && expected < 100_000, "{report}");
+    assert!(
+        report["refused"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("note.txt"),
+        "{report}"
+    );
+
+    // Nobody is there to say yes.
+    let (code, out, err) = run(&[old]);
+    assert_eq!(code, Some(4), "{err}");
+    assert!(out.starts_with("To zip."), "{out}");
+    assert!(err.contains("Nothing was done"), "{err}");
+
+    let (code, out, err) = run(&[old, "--permanently"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("--permanently needs a terminal"), "{err}");
+
+    assert_usage_error(&["zip"], "nothing to zip");
+}
+
+/// One test for all, so that an elevated run reads the index of the whole drive once.
+#[test]
+fn delete_leaves_everything_on_every_way_that_ends_before_the_move() {
+    let folder = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let old = folder.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("a.bin"), vec![1; 100_000]).unwrap();
+    std::fs::write(old.join("b.bin"), vec![1; 50_000]).unwrap();
+    let note = folder.path().join("note.txt");
+    std::fs::write(&note, "a note").unwrap();
+    let missing = folder.path().join("typo");
+    let [old, note, missing] = [&old, &note, &missing].map(|path| path.to_str().unwrap());
+    let run = |args: &[&str]| {
+        let output = delete(args, local.path());
+        let left = |folder: &str| std::fs::read_dir(folder).unwrap().count();
+        assert_eq!(left(folder.path().to_str().unwrap()), 2, "{args:?}");
+        assert_eq!(left(old), 2, "{args:?}");
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.code(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+
+    let (code, out, err) = run(&[old, note, "--dry-run", "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["command"], "delete");
+    assert_eq!(report["dry_run"], true);
+    let items = report["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{report}");
+    for (item, (name, files)) in items.iter().zip([(r"\old", 2), (r"\note.txt", 1)]) {
+        assert!(item["path"].as_str().unwrap().ends_with(name), "{item}");
+        assert_eq!(item["files"], files);
+        assert_eq!(item["action"], "recycle");
+        assert!(item["outcome"].is_null());
+    }
+    assert!(report["sums"]["to_bin"].as_u64().unwrap() >= 150_000);
+
+    // Nobody is there to say yes.
+    let (code, out, err) = run(&[old, note]);
+    assert_eq!(code, Some(4), "{err}");
+    assert!(out.starts_with("To the Recycle Bin:\n"), "{out}");
+    assert!(out.contains("2 files  ") && out.contains(r"\old"), "{out}");
+    assert!(err.contains("Nothing was done"), "{err}");
+
+    let (code, out, err) = run(&[old, missing, "--dry-run", "--yes"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.contains("Left as it is:\n"), "{out}");
+    assert!(err.contains("typo") && !err.contains(r"\old"), "{err}");
+
+    // Nothing that is there: nothing to scan either.
+    let (code, out, err) = run(&[missing, &system_root()]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.starts_with("Left as it is:\n"), "{out}");
+
+    let (code, out, err) = run(&[old, "--permanently"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("--permanently needs a terminal"), "{err}");
+}
+
+#[test]
+fn delete_does_not_take_wildcards() {
+    let local = tempfile::tempdir().unwrap();
+
+    let output = delete(&[r"C:\nowhere\*.tmp"], local.path());
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn wrong_lines_of_delete_are_told_with_the_usage() {
+    assert_usage_error(&["delete"], "nothing to delete");
+    assert_usage_error(&["delete", "--dry-run"], "nothing to delete");
+    assert_usage_error(&["delete", "x", "--force"], "--force");
+    assert_usage_error(
+        &["delete", "x", "--yes", "--permanently"],
+        "--permanently always asks",
+    );
+}
+
 fn assert_usage_error(args: &[&str], complaint: &str) {
     let output = unhoard(args);
 
@@ -95,17 +270,25 @@ fn wrong_usage_exits_with_2() {
 }
 
 #[test]
-fn help_with_extra_arguments_exits_with_2() {
-    assert_usage_error(&["--help", "--bogus"], "unexpected argument '--bogus'");
-    assert_usage_error(
+fn help_is_given_wherever_it_is_asked_for() {
+    for args in [
+        &["--help", "--bogus"][..],
+        &["--version", "--help"],
+        &["volumes", "--json", "--help"],
         &["volumes", "--help", "--bogus"],
-        "unexpected argument '--bogus'",
-    );
-    assert_usage_error(
-        &["volumes", "--help", "--json"],
-        "unexpected argument '--json'",
-    );
-    assert_usage_error(&["--version", "--help"], "unexpected argument '--help'");
+        &["scan", "a", "--help"],
+        &["scan", "--top", "1", "-h"],
+        &["delete", "a", "--help"],
+        &["zip", "a", "-h"],
+        &["duplicates", "a", "--delete", "--help"],
+        &["suggest", "a", "--help"],
+        &["log", "--top", "--help"],
+    ] {
+        let output = unhoard(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.starts_with("Usage:"), "{args:?}: {text}");
+    }
 }
 
 #[test]
@@ -158,6 +341,8 @@ fn scan_folder_json_has_all_fields() {
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stderr.is_empty());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format"], 1);
+    assert_eq!(report["command"], "scan");
     assert_eq!(report["method"], "walk");
     assert_eq!(report["full_scan_reason"], "requested");
     let stages = &report["stage_seconds"];
@@ -268,7 +453,7 @@ fn arguments_reach_the_terminal_without_control_characters() {
     for args in [&["a\u{1b}b"][..], &["scan", "x", "a\u{1b}b"]] {
         let text = String::from_utf8(unhoard(args).stderr).unwrap();
 
-        assert!(text.contains("'a?b'"), "{args:?}: {text:?}");
+        assert!(text.contains("'a<U+001B>b'"), "{args:?}: {text:?}");
         assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
     }
 }
@@ -284,7 +469,7 @@ fn the_reason_a_scan_failed_is_printed_without_control_characters() {
 
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.contains("a?b is not a folder"), "{text:?}");
+    assert!(text.contains("a<U+009B>b: it is a file"), "{text:?}");
     assert!(!text.contains('\u{9b}'), "{text:?}");
 }
 
@@ -329,4 +514,320 @@ fn reading_the_file_table_is_left_out_of_the_help_and_needs_a_drive() {
     let output = unhoard(&["bench-read", folder.path().to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn unknown_options_exit_with_2() {
+    assert_usage_error(&["volumes", "-x"], "unexpected argument '-x'");
+    assert_usage_error(&["volumes", "-hx"], "unexpected argument '-h'");
+    assert_usage_error(
+        &["volumes", "--json=yes"],
+        "unexpected argument '--json=yes'",
+    );
+    assert_usage_error(&["scan", "a", "--full=1"], "unexpected argument '--full=1'");
+    assert_usage_error(&["scan", "a", "-x"], "unexpected argument '-x'");
+}
+
+#[test]
+fn what_follows_two_dashes_is_a_path_and_not_an_option() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(folder.path().join("--json")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .args(["scan", "--", "--json"])
+        .current_dir(folder.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Scanned "), "{text}");
+    assert!(
+        text.lines().next().unwrap().contains("\\--json in "),
+        "{text}"
+    );
+}
+
+/// NTFS takes names that are not Unicode.
+#[test]
+fn a_folder_whose_name_is_not_unicode_is_scanned() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let odd = OsString::from_wide(&[u16::from(b'a'), 0xd800, u16::from(b'b')]);
+    let odd = folder.path().join(odd);
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("data"), b"1").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .arg("scan")
+        .arg(&odd)
+        .arg("--json")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["files"], 1);
+}
+
+/// The program with its saved scans and fingerprints in a folder of the test.
+fn unhoard_keeping_in(data: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .args(args)
+        .env("LOCALAPPDATA", data)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn duplicates_finds_two_copies_and_keeps_what_it_read_for_the_next_time() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(files.path().join(name), vec![7_u8; 2 << 20]).unwrap();
+    }
+    let folder = files.path().to_str().unwrap();
+
+    for run in 1..=2 {
+        let output = unhoard_keeping_in(data.path(), &["duplicates", folder, "--json"]);
+
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        // The temporary folder is application data, which is searched because it was chosen.
+        assert!(
+            errors.contains("warning: a search of a whole disk leaves this folder out"),
+            "{errors}"
+        );
+        assert_eq!(output.status.code(), Some(0), "run {run}: {errors}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["group_count"], 1, "run {run}: {errors}");
+        // A folder is walked, so not every name of its files is known.
+        assert_eq!(report["recoverable_at_most"], true);
+        let members = report["groups"][0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(members[0].as_str().unwrap().ends_with("\\one.bin"));
+    }
+    let saved = data.path().join("Unhoard").join("fingerprints");
+    assert_eq!(std::fs::read_dir(saved).unwrap().count(), 1);
+
+    let larger = unhoard_keeping_in(data.path(), &["duplicates", folder, "--min-size", "3MB"]);
+    assert_eq!(larger.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(larger.stdout).unwrap(),
+        "no duplicates found\n"
+    );
+}
+
+#[test]
+fn duplicates_says_why_it_does_not_search_a_folder_of_windows() {
+    let data = tempfile::tempdir().unwrap();
+    let cursors = format!("{}\\Cursors", std::env::var("SystemRoot").unwrap());
+
+    let output = unhoard_keeping_in(data.path(), &["duplicates", &cursors]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(errors.contains("nothing is searched here"), "{errors}");
+}
+
+/// With no terminal nobody can choose, which is told before the search, as that can take long.
+#[test]
+fn duplicates_delete_needs_a_terminal_and_searches_nothing_without_one() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(files.path().join(name), vec![7_u8; 2 << 20]).unwrap();
+    }
+    let folder = files.path().to_str().unwrap();
+
+    let output = unhoard_keeping_in(data.path(), &["duplicates", folder, "--delete"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(errors.contains("--delete needs a terminal"), "{errors}");
+    // No search, and no scan of it, was kept.
+    assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(files.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_file_is_told_once_to_be_no_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let file = folder.path().join("one.bin");
+    std::fs::write(&file, b"1").unwrap();
+    let file = file.to_str().unwrap();
+
+    for command in ["scan", "duplicates", "suggest"] {
+        let output = unhoard_keeping_in(data.path(), &[command, file, "--json"]);
+
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        assert!(output.stdout.is_empty(), "{command}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("unhoard: cannot scan {file}: it is a file, scan the folder that holds it\n"),
+            "{command}"
+        );
+    }
+}
+
+/// As the paths of the scan are written, so that one path has one spelling.
+#[test]
+fn a_typed_path_that_is_not_unicode_is_written_as_those_of_the_scan_are() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let odd = OsString::from_wide(&[u16::from(b'a'), 0xd800, u16::from(b'b')]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unhoard"))
+        .arg("delete")
+        .arg(folder.path().join(odd))
+        .args(["--dry-run", "--json"])
+        .env("LOCALAPPDATA", data.path())
+        .output()
+        .unwrap();
+
+    // Nothing at all could be done.
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let missing = report["missing"][0].as_str().unwrap();
+    assert!(missing.ends_with("\\a<U+D800>b"), "{missing}");
+}
+
+#[test]
+fn a_typed_name_that_ends_in_a_dot_is_refused_by_every_command() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    // The folder that Windows would take it for.
+    std::fs::create_dir(files.path().join("old")).unwrap();
+    std::fs::write(files.path().join("old").join("a.bin"), b"a").unwrap();
+    let typed = format!("{}\\old.", files.path().display());
+
+    for command in ["scan", "duplicates", "suggest"] {
+        let output = unhoard_keeping_in(data.path(), &[command, &typed]);
+
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{command}: {errors}");
+        assert!(output.stdout.is_empty(), "{command}");
+        assert!(errors.contains(r"write \\?\ before"), "{command}: {errors}");
+    }
+    let output = unhoard_keeping_in(data.path(), &["delete", &typed, "--dry-run", "--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["refused"][0]["reason"], "ends_in_dot_or_space",
+        "{report:#}"
+    );
+    assert_eq!(report["refused"][0]["path"], typed.as_str(), "{report:#}");
+
+    // What acts gives no advice that would only lead to the next refusal.
+    for line in [
+        &["delete", &typed, "--dry-run"][..],
+        &["zip", &typed, "--dry-run"],
+        &["duplicates", &typed, "--delete"],
+    ] {
+        let output = unhoard_keeping_in(data.path(), line);
+        let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&output.stderr));
+        assert!(said.contains("does not remove or zip"), "{line:?}: {said}");
+        assert!(!said.contains("write \\\\?\\"), "{line:?}: {said}");
+        assert_eq!(output.status.code(), Some(1), "{line:?}: {said}");
+    }
+}
+
+#[test]
+fn a_name_that_ends_in_a_dot_written_in_full_is_read_and_not_acted_on() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let folder = format!(r"\\?\{}\old.", files.path().display());
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(format!(r"{folder}\{name}"), vec![7_u8; 2 << 20]).unwrap();
+    }
+
+    for command in ["scan", "suggest", "duplicates"] {
+        let output = unhoard_keeping_in(data.path(), &[command, &folder, "--json"]);
+
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{command}: {errors}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        match command {
+            "scan" => assert_eq!(report["files"], 2, "{report:#}"),
+            "duplicates" => assert_eq!(report["group_count"], 1, "{report:#}"),
+            _ => assert_eq!(report["suggestions"].as_array().unwrap().len(), 0),
+        }
+    }
+
+    let file = format!(r"{folder}\one.bin");
+    let output = unhoard_keeping_in(data.path(), &["delete", &file, "--dry-run", "--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["refused"][0]["reason"], "unopenable_name",
+        "{report:#}"
+    );
+    let why = report["refused"][0]["detail"].as_str().unwrap();
+    assert!(why.contains("does not remove or zip"), "{why}");
+}
+
+#[test]
+fn a_path_that_windows_would_read_as_another_is_printed_so_that_it_is_taken_back() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let folder = files.path().display().to_string();
+    std::fs::create_dir(format!(r"\\?\{folder}\old.")).unwrap();
+    std::fs::write(format!(r"\\?\{folder}\old.\a.bin"), vec![1; 1 << 20]).unwrap();
+
+    let output = unhoard_keeping_in(data.path(), &["scan", &folder, "--json"]);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let paths: Vec<&str> = report["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(!paths.is_empty(), "{report:#}");
+    for path in paths {
+        assert!(
+            path.starts_with(r"\\?\") && path.contains(r"\old."),
+            "{path}"
+        );
+        assert!(std::fs::metadata(path).is_ok(), "{path}");
+    }
+}
+
+#[test]
+fn what_tools_keep_inside_projects_is_searched_only_when_it_is_what_was_chosen() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let git = files.path().join("project").join(".git");
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(git.join("objects").join(name), vec![7_u8; 2 << 20]).unwrap();
+    }
+    let groups = |folder: &std::path::Path| {
+        let folder = folder.to_str().unwrap();
+        let output = unhoard_keeping_in(data.path(), &["duplicates", folder, "--json"]);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        let said = errors.contains("keep inside projects");
+        (report["group_count"].as_u64().unwrap(), said)
+    };
+
+    assert_eq!(groups(files.path()), (0, true));
+    assert_eq!(groups(&git), (1, false));
+    assert_eq!(groups(&git.join("objects")), (1, false));
+}
+
+#[test]
+fn no_command_that_reads_takes_wildcards() {
+    let data = tempfile::tempdir().unwrap();
+    for command in ["scan", "suggest", "duplicates"] {
+        for path in [r"C:\nothing\*", r"\\?\C:\nothing\?"] {
+            let output = unhoard_keeping_in(data.path(), &[command, path]);
+
+            let told = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{command} {path}: {told}");
+            assert!(output.stdout.is_empty());
+            assert!(told.contains(path), "{told}");
+        }
+    }
 }

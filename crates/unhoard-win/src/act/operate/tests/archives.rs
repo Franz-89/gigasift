@@ -1,8 +1,12 @@
 //! The archive of a folder: made, refused, and what is left when it goes wrong.
 
+use std::sync::Weak;
+use std::time::Instant;
+
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 
 use super::*;
+use crate::act::operate::UNDER_WAY;
 use crate::act::{at, forget};
 use crate::walk::identity_of;
 
@@ -300,35 +304,93 @@ fn a_move_that_fails_after_the_archive_leaves_both_and_says_so() {
     assert_eq!(left, ["p/dir", "p/dir.zip"]);
 }
 
-#[test]
-fn cancelling_while_the_archive_is_made_leaves_nothing_behind() {
-    let disk = Disk::new(&[("p/dir/a", "aaaa"), ("q/dir/a", "aaaa")]);
+/// Cancels, and returns once the work under way has been told, or `false` if it never was. No
+/// length of sleep would be sure to be enough for that on a busy PC.
+fn cancel_the_work(progress: &Progress) -> bool {
+    progress.cancel();
+    let work = UNDER_WAY
+        .with_borrow(Weak::upgrade)
+        .expect("work under way");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !work.is_cancelled() && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    work.is_cancelled()
+}
+
+/// Zips `p/dir` and then `q/dir`, and cancels once the unfinished archive of the first is there.
+fn cancelled_halfway(disk: &Disk, remove: OnRemove<'_>) -> Outcome<PathBuf> {
     let progress = Progress::default();
     let once = AtomicBool::new(false);
+    let passed_on = AtomicBool::new(false);
     let archive = Archives {
         facts: Box::new(|_| {
-            if !once.swap(true, Ordering::Relaxed) {
-                progress.cancel();
-                // For the cancellation to reach the archive.
-                thread::sleep(Duration::from_millis(300));
+            if disk.names("p").len() == 2 && !once.swap(true, Ordering::Relaxed) {
+                passed_on.store(cancel_the_work(&progress), Ordering::Relaxed);
             }
             Ok(())
         }),
+        remove,
         ..Archives::default()
     };
     let plan = disk.plan(&[], &["p/dir", "q/dir"]);
     let stand = disk.stand(&[], &[]);
     let outcome = disk.operate_on(&plan, &stand, &archive, &[], &progress);
 
+    // Not inside `facts`, where the code under test catches a panic.
+    assert!(
+        passed_on.load(Ordering::Relaxed),
+        "the cancel did not reach the archive"
+    );
+    assert!(matches!(outcome.results[1].status, Status::NotReached));
+    assert!(matches!(outcome.stopped, Some(Stop::Cancelled)));
+    assert_eq!(outcome.written, 0);
+    outcome
+}
+
+#[test]
+fn cancelling_while_the_archive_is_made_leaves_nothing_behind() {
+    let disk = Disk::new(&[("p/dir/a", "aaaa"), ("q/dir/a", "aaaa")]);
+    let remove = Box::new(|file: &fs::File, path: &Path| ArchivePlatform.remove(file, path));
+    let outcome = cancelled_halfway(&disk, remove);
+
     assert!(
         matches!(outcome.results[0].status, Status::Skipped(Skip::Cancelled)),
         "{:?}",
         outcome.results
     );
-    assert!(matches!(outcome.results[1].status, Status::NotReached));
-    assert!(matches!(outcome.stopped, Some(Stop::Cancelled)));
     assert_eq!(disk.names("p"), ["dir"]);
-    assert_eq!(outcome.written, 0);
+}
+
+/// As when a virus scanner holds it at that instant.
+#[test]
+fn a_cancel_that_cannot_remove_the_unfinished_archive_tells_of_it() {
+    let disk = Disk::new(&[("p/dir/a", "aaaa"), ("q/dir/a", "aaaa")]);
+    let remove = Box::new(|_: &fs::File, _: &Path| Err(io::ErrorKind::PermissionDenied.into()));
+    let outcome = cancelled_halfway(&disk, remove);
+
+    let why = withheld(&outcome, 0);
+    let Withheld::Zip(error) = why else {
+        panic!("{why}");
+    };
+    assert!(
+        matches!(error.kind, unhoard_archive::ErrorKind::Cancelled),
+        "{why}"
+    );
+    let left = error.leftover.as_ref().unwrap();
+    assert!(left.ends_with("dir.zip.0.unhoard-partial"), "{why}");
+    assert_eq!(disk.names("p"), ["dir", "dir.zip.0.unhoard-partial"]);
+    assert_eq!(fs::read_to_string(disk.at("p/dir/a")).unwrap(), "aaaa");
+    let rescan: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
+    assert_eq!(rescan, ["p/dir.zip.0.unhoard-partial"]);
+    let history = read_journal(&disk.journal()).unwrap();
+    assert!(
+        matches!(&history.operations[0].ending,
+            Some(Ending::Skipped(Skip::Refused(text)))
+                if text.to_string().contains("dir.zip.0.unhoard-partial")),
+        "{:?}",
+        history.operations
+    );
 }
 
 #[test]
@@ -660,4 +722,53 @@ fn a_partial_archive_is_named_as_people_write_its_path() {
         panic!("{why}");
     };
     assert!(!file.to_string_lossy().starts_with(r"\\?\"), "{file:?}");
+}
+
+/// Files exchanged while the archive is made, and put back before the folder is looked at for the
+/// last time, get a folder moved with an archive that does not have them all. It is not deleted
+/// for good then.
+#[test]
+fn a_folder_whose_archive_has_other_files_than_it_stays_in_the_bin() {
+    let disk = folder();
+    let plan = disk.plan(&[], &["p/dir"]);
+    let (dir, a, aside) = (disk.at("p/dir"), disk.at("p/dir/a"), disk.at("p/aside"));
+    let other = disk.at("p/dir/other");
+    let stand = disk.stand(&[], &[]);
+    let mut opened = 0;
+    *stand.opening.borrow_mut() = Some(Box::new(|path: &Path| {
+        if !path.ends_with("p/dir") {
+            return;
+        }
+        opened += 1;
+        match opened {
+            // Held to be zipped.
+            2 => {
+                fs::rename(&a, &aside).unwrap();
+                fs::write(&other, "not reviewed").unwrap();
+            }
+            // Looked at once more, before it is moved.
+            3 => {
+                fs::remove_file(&other).unwrap();
+                fs::rename(&aside, &a).unwrap();
+            }
+            _ => {}
+        }
+    }));
+    let done = disk.operated_on(&plan, &[], &stand, &ArchivePlatform);
+    drop((plan, stand));
+    assert_eq!(in_bin(&done.outcome), 1, "{:?}", done.outcome.results);
+    let zipped = fs::read(dir.with_extension("zip")).unwrap();
+    assert!(zipped.windows(5).any(|name| name == b"other"));
+
+    let freed = disk.free(done);
+
+    let bin = disk.temp.path().join("bin/0");
+    assert!(bin.join("a").exists(), "{:?}", freed.results);
+    assert!(bin.join("sub/b").exists(), "{:?}", freed.results);
+    assert!(
+        matches!(&freed.results[0].status, Status::Failed(Failure::Other(why))
+            if why == "it does not hold the same as its archive"),
+        "{:?}",
+        freed.results
+    );
 }

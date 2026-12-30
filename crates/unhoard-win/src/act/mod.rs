@@ -22,18 +22,21 @@ use crate::walk::{absolute, narrow_id, verbatim};
 mod archive;
 mod bin;
 mod delete;
-mod dupes;
+pub(crate) mod dupes;
 mod hooks;
-mod item;
+pub(crate) mod item;
 mod operate;
 pub mod places;
 
-pub use archive::ArchivePlatform;
+pub use archive::{ArchivePlatform, NoArchive, no_archive};
 pub use bin::Receipt;
-pub use dupes::{DupeFile, DupeSource, excluded_from_duplicates};
+pub use dupes::{
+    ChosenFolder, DupeFile, DupeSource, LeftOut, excluded_from_chosen_folder,
+    excluded_from_duplicates,
+};
 pub use operate::{
     Altered, LostCopies, NotBegun, Operated, Released, SecondReview, Unkept, Withheld,
-    delete_for_good, free, journal_path, left_without_copy, operate,
+    delete_for_good, disk_path, estimate_zip, free, journal_path, left_without_copy, operate,
 };
 
 use bin::{Cards, Shell};
@@ -44,8 +47,8 @@ pub use hooks::{
     freeze_clock, list_as, misreport, mute_shell, no_journal, old_disk, refuse, refuse_with,
     refused_places, reopen_as, use_the_bin,
 };
-pub use item::Held;
 use item::Mark;
+pub use item::{Held, unopenable, unopenable_in};
 
 /// The disk that one tree was scanned from, as the actions on that tree see it.
 pub struct WinPlatform {

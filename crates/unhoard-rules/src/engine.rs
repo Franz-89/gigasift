@@ -22,6 +22,8 @@ pub(crate) struct Run<'a> {
     claims: Claims,
     /// Nodes an answer says are not open.
     closed: HashSet<NodeId>,
+    /// Nodes of which an answer says that it was not found out.
+    unchecked: HashSet<NodeId>,
     /// What answers say of Git; a yes holds over a no.
     versioned: HashMap<NodeId, bool>,
     /// Archive sizes answered; the largest holds.
@@ -59,6 +61,16 @@ pub(crate) struct Group {
     action: Action,
     /// One suggestion for each node.
     pub(crate) apart: bool,
+    /// See [`Evidence::use_unchecked`].
+    pub(crate) unchecked: bool,
+}
+
+/// What is known of whether a node is in use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Use {
+    Unused,
+    /// Nobody could tell.
+    Unchecked,
 }
 
 impl Group {
@@ -69,6 +81,7 @@ impl Group {
             app: None,
             action,
             apart: false,
+            unchecked: false,
         }
     }
 }
@@ -76,6 +89,7 @@ impl Group {
 impl<'a> Run<'a> {
     pub(crate) fn new(tree: &'a Tree, facts: &'a Facts<'a>) -> Self {
         let mut closed = HashSet::new();
+        let mut unchecked = HashSet::new();
         let mut versioned = HashMap::new();
         let mut archives = HashMap::new();
         let mut refused = HashSet::new();
@@ -86,6 +100,9 @@ impl<'a> Run<'a> {
                 }
                 // Marked in the index: it vetoes the folders above too.
                 Answer::InUse(_, true) => {}
+                Answer::InUseUnknown(node) => {
+                    unchecked.insert(node);
+                }
                 Answer::ZipRefused(folder) => {
                     refused.insert(folder);
                 }
@@ -105,6 +122,7 @@ impl<'a> Run<'a> {
             marks: index::marks(tree, facts),
             claims: Claims::default(),
             closed,
+            unchecked,
             versioned,
             archives,
             refused,
@@ -217,7 +235,9 @@ impl<'a> Run<'a> {
     pub(crate) fn may_be_zipped(&self, node: NodeId) -> bool {
         let mark = &self.marks[node.0 as usize];
         self.is_users_zone(node)
-            && !mark.has(index::PRIVATE | index::HOLDS_PLACE | index::IN_USE)
+            && !mark.has(
+                index::PRIVATE | index::HOLDS_PLACE | index::IN_USE | index::KEPT | index::ZIPPED,
+            )
             && !self.claims.covers(&mark.span())
     }
 
@@ -260,6 +280,7 @@ impl<'a> Run<'a> {
             evidence: Evidence {
                 app: None,
                 days_still: still.map(|age| (age / DAY).unsigned_abs()),
+                use_unchecked: false,
             },
             synced,
         });
@@ -288,7 +309,7 @@ impl<'a> Run<'a> {
 
     /// For rules that are not tied to a place; another profile stays closed.
     pub(crate) fn any_zone(&self, node: NodeId) -> Option<Candidate> {
-        self.outside_other_profiles(node, index::PLACE | index::IN_USE)
+        self.outside_other_profiles(node, index::PLACE | index::IN_USE | index::KEPT)
     }
 
     /// For what is only explained, which may well be open.
@@ -377,14 +398,18 @@ impl<'a> Run<'a> {
         })
     }
 
-    /// True if known to be unused; asks if nothing is known. A node with
+    /// What is known of the use of the node; asks if nothing is. A node with
     /// something open inside is no candidate, so it never gets here.
-    pub(crate) fn unused(&mut self, node: NodeId) -> bool {
-        let known = self.closed.contains(&node);
-        if !known {
-            self.outcome.questions.push(Question::InUse(node));
+    pub(crate) fn use_of(&mut self, node: NodeId) -> Option<Use> {
+        // The doubt wins over an answer that says unused.
+        if self.unchecked.contains(&node) {
+            return Some(Use::Unchecked);
         }
-        known
+        if self.closed.contains(&node) {
+            return Some(Use::Unused);
+        }
+        self.outcome.questions.push(Question::InUse(node));
+        None
     }
 
     pub(crate) fn propose(&mut self, group: Group, candidate: Candidate) {
@@ -400,9 +425,20 @@ impl<'a> Run<'a> {
         let mark = &self.marks[node.0 as usize];
         let synced = mark.has(index::SYNCED);
         self.claims.take(mark.span());
+        // Removed here, it is gone from the other devices too: never chosen in advance.
+        let level = match group.level {
+            Level::Safe if synced => Level::Review,
+            level => level,
+        };
 
         let same = |s: &Suggestion| {
-            (s.rule, s.level, s.evidence.app) == (group.rule, group.level, group.app)
+            (
+                s.rule,
+                s.level,
+                s.evidence.app,
+                s.evidence.use_unchecked,
+                s.synced,
+            ) == (group.rule, level, group.app, group.unchecked, synced)
         };
         let found = (!group.apart)
             .then(|| self.outcome.suggestions.iter().position(same))
@@ -410,7 +446,7 @@ impl<'a> Run<'a> {
         let at = found.unwrap_or_else(|| {
             self.outcome.suggestions.push(Suggestion {
                 rule: group.rule,
-                level: group.level,
+                level,
                 action: group.action,
                 nodes: Vec::new(),
                 bytes: 0,
@@ -418,8 +454,9 @@ impl<'a> Run<'a> {
                 evidence: Evidence {
                     app: group.app,
                     days_still: days,
+                    use_unchecked: group.unchecked,
                 },
-                synced: false,
+                synced,
             });
             self.outcome.suggestions.len() - 1
         });
@@ -428,7 +465,6 @@ impl<'a> Run<'a> {
         suggestion.bytes = suggestion.bytes.saturating_add(bytes);
         let still = suggestion.evidence.days_still.zip(days);
         suggestion.evidence.days_still = still.map(|(a, b)| a.min(b));
-        suggestion.synced |= synced;
     }
 
     pub(crate) fn finish(mut self) -> Outcome {

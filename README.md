@@ -1,17 +1,285 @@
 # Unhoard
 
-A fast disk space analyzer: it shows what fills a disk and helps you get the space back.
-Windows first, macOS later.
+Unhoard is a disk space analyzer: it shows what takes up the space on a disk and helps you get it
+back. It moves things to the Recycle Bin, can zip folders, and finds files with the same content.
 
-**Status: in development.** There is nothing to install yet. So far the repository holds
-the platform-independent file tree (`crates/unhoard-core`).
+**Status: in development.** It works on Windows, from the command line. There is no window yet and
+no macOS version. There is no installer and nothing to download: you build it from source.
 
-## Build and test
+## Build
 
-The Rust version is pinned in `rust-toolchain.toml`.
+You need Windows and Rust. The Rust version is pinned in `rust-toolchain.toml`.
 
 ```sh
-cargo build --release --workspace
+cargo build --release -p unhoard
+```
+
+The program is then `target\release\unhoard.exe`. The examples below call it `unhoard`.
+
+## Commands
+
+`unhoard --help` lists every command and option. Most commands take `--json`: see
+[docs/json.md](docs/json.md). The outputs below are shortened.
+
+A path must name one file or folder: `*` and `?` are not expanded.
+
+### volumes
+
+Lists the drives and how full they are.
+
+```text
+> unhoard volumes
+ROOT  LABEL   FILE SYSTEM  KIND   DISK      TOTAL       FREE
+C:\   System  NTFS         fixed  SSD   500.0 GiB  120.0 GiB
+D:\   Data    NTFS         fixed  HDD     2.0 TiB  800.0 GiB
+```
+
+### scan
+
+Measures a drive or a folder and lists what takes the most space. The scan is saved, so that the
+next one of the same drive can be faster; `--no-save` turns that off, and `--full` ignores what
+was saved. Only `scan` has these two: `suggest` and `duplicates` use a saved scan and save theirs.
+
+```text
+> unhoard scan D:\demo --top 3
+Scanned D:\demo in 0.0 s
+
+Method        folder by folder
+Size on disk  18.7 MiB
+File sizes    18.7 MiB
+Files         10
+Folders       6
+
+Largest entries:
+     8.7 MiB  D:\demo\backup
+     5.0 MiB  D:\demo\site
+     5.0 MiB  D:\demo\videos
+```
+
+### suggest
+
+Tells what could be removed and why. It removes nothing. For each suggestion it names the 5 largest
+paths, or as many as `--top` says. On a cloud drive nothing is suggested, as deleting there also
+deletes from the cloud; `duplicates` searches such a drive like any other.
+
+What is synced is never proposed as safe, only for you to judge: deleting it here deletes it on your
+other devices too. Nothing is proposed that `delete` or `zip` would refuse, and no zip where one
+with the name of the folder is already there. Of a temporary folder only what lies directly in it
+counts as temporary files: a folder further down that you look at is judged like any other. The
+estimates of the zips have one minute together, and what was not estimated is counted.
+
+```text
+> unhoard suggest D:\demo
+Only this folder was looked at, not a whole volume: temporary files, the Recycle Bin, caches and the like outside it are not judged.
+
+Safe to delete: 5.0 MiB
+
+  files a project can build again, 5.0 MiB
+    folders that can be built again, not in Git, of a Node project unchanged for more than 30 days, with its versions pinned or needing none, last changed 348 days ago
+    goes to the Recycle Bin, free once you empty it; build or install again before working on the project
+      D:\demo\site\node_modules
+
+Nothing was removed.
+To delete what is proposed for deletion:
+  unhoard delete <path>
+To look for copies of the same content:
+  unhoard duplicates <drive or folder>
+```
+
+### duplicates
+
+Finds files and folders with the same content. In each group one copy is proposed to stay, marked
+with `*`. Files under 1 MiB are left out unless `--min-size` says otherwise, and the 20 groups that
+give back the most are listed unless `--top` does. What tools keep inside projects, such as
+`node_modules`, build folders and `.git`, is not searched, unless it is the folder you give or one
+inside it.
+
+```text
+> unhoard duplicates D:\demo
+1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
+  * D:\demo\backup\holiday.mp4  (proposed to stay: it lies in the fewest folders, or has the shortest name, or comes first by name)
+    D:\demo\videos\holiday.mp4
+
+2 groups, at most 5.0 MiB recoverable in all
+```
+
+### duplicates --delete
+
+Asks which copy of each group stays, then lists the others and asks before it moves them to the
+Recycle Bin. It needs a terminal, as a person chooses: `--yes` is refused. It asks about the groups
+that would be listed. A copy that may not be removed stays, and says why. A group that lies in or
+around what was already chosen is left for a further run.
+
+```text
+> unhoard duplicates D:\demo --delete
+1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
+  1  D:\demo\backup\holiday.mp4  (proposed to stay: ...)
+  2  D:\demo\videos\holiday.mp4
+
+Which copy stays? Type its number, Enter to skip this group, or q to choose no more.
+```
+
+### delete
+
+Moves files and folders to the Recycle Bin. It first lists what it would move and asks you to type
+`yes`.
+
+```text
+> unhoard delete D:\demo\videos D:\demo\nothing C:\Windows --dry-run
+To the Recycle Bin:
+     5.0 MiB       2 files  D:\demo\videos
+
+Left as it is:
+  D:\demo\nothing
+      there is nothing by this path
+  C:\Windows
+      it is, or is inside, a protected system file or folder
+
+1 item, 5.0 MiB to the Recycle Bin. This frees no space until the Recycle Bin is emptied.
+Dry run: nothing was done.
+```
+
+### zip
+
+Makes a zip beside each folder, checks it, and only then moves the folder to the Recycle Bin. A
+file that already has the name of the zip is never replaced. A zip does not keep owners,
+permissions, or whether a file is read-only or hidden. A folder with something a zip cannot keep
+is refused. So is every folder on a network drive, and on a disk that keeps no time of the last
+change of a file, such as exFAT or FAT32: there a folder cannot be checked against its zip.
+
+Where the zip was written and the folder stayed, it says whether the zip can be relied on. It gives
+the command to remove the folder only where the zip was checked against it and only the Recycle
+Bin did not take it.
+
+```text
+> unhoard zip D:\demo\backup --dry-run
+To zip. Each folder goes to the Recycle Bin after its zip has been checked:
+     8.7 MiB       5 files  D:\demo\backup
+                            zip: D:\demo\backup.zip, about 6.2 MiB, saves about 2.5 MiB
+
+1 item, 8.7 MiB. About 6.2 MiB of zips will be written. The folders go to the Recycle Bin, so their space is free only once it is emptied.
+A zip does not keep owners, permissions, or whether a file is read-only or hidden.
+Dry run: nothing was done.
+```
+
+### log
+
+Lists what Unhoard did, the newest first.
+
+```text
+> unhoard log
+2026-12-29 15:08     1.0 MiB  D:\demo\old.iso
+    delete for good from the Recycle Bin, which cannot be undone: deleted for good
+2026-12-29 15:05     1.0 MiB  D:\demo\old.iso
+    move to the Recycle Bin: moved to the Recycle Bin, its space is not free yet
+```
+
+## Safety
+
+`delete`, `zip` and `duplicates --delete` follow the same rules.
+
+- **The list comes first.** Everything that will happen is listed before the question.
+- **The Recycle Bin is the default.** What is there can be restored as usual. Its space is free
+  only once the Recycle Bin is emptied.
+- **What the Recycle Bin cannot take stays where it is**, for example because it is too large or
+  only in the cloud.
+- **`--permanently`** moves to the Recycle Bin first. Then it asks whether to delete for good what
+  is there from this command, and, but for `zip`, what the Recycle Bin did not take. Each answer
+  must be `delete forever`. It needs a terminal.
+  On some disks, such as exFAT, what goes to the Recycle Bin cannot be found there again. It does
+  not ask about that: the list and the results say that it stays there, and emptying the Recycle
+  Bin frees it. The command then exits with 3, and so does its dry run.
+- **`--dry-run`** shows the list and does nothing.
+- **`--yes`** asks nothing. It does nothing at all if a path is missing or refused, if something
+  has a warning (a synced folder, content that may be only in the cloud), or if a drive lacks room
+  for the zips. It cannot be used with `--permanently` or with `duplicates --delete`.
+- **Without a terminal and without `--yes`**, nothing is done.
+- **Ctrl+C** stops as soon as it can. What was already done stays done.
+
+Never removed:
+
+- the root of a drive or of a volume;
+- the files of Windows, but for what is in its `Temp`, `Minidump` and `LiveKernelReports`, and
+  `MEMORY.DMP`;
+- installed programs under `Program Files`: their uninstaller removes them;
+- folders of other users;
+- the Recycle Bin and the other folders Windows keeps for itself on a drive;
+- Unhoard and its data.
+
+Some folders stay while what is in them may go: among them `Users`, your profile, `AppData`,
+`ProgramData`, `Program Files`, Desktop, Documents, Downloads, Pictures, Music and Videos. What
+holds something protected is refused too. For a link, only the link is removed, never its target.
+
+Synced folders are not protected: you get a warning, as removing there also removes from the cloud.
+
+The handling of the Recycle Bin is tested on Windows Server 2022 and 2025 and on Windows 11 on
+ARM. It has not been tried on Windows 10: see [docs/recycle-bin.md](docs/recycle-bin.md).
+
+## Names that end in a dot or a space
+
+Windows reads `D:\old.` as `D:\old`, so Unhoard takes no name that ends in a dot or a space as it
+is typed: it says so instead of choosing one of the two. `scan`, `suggest` and `duplicates` read such
+a name written with `\\?\` before the whole path, as in `\\?\D:\old.`. `delete`, `zip` and
+`duplicates --delete` do not remove or zip anything by such a name, nor what lies in a folder with
+one, however it is written: most of Windows drops the ending and finds another file by it. `suggest`
+proposes none of it, and `duplicates --delete` shows such a copy as one that stays, which cannot be
+the copy that the others are compared with. A path that the Windows Unhoard runs on would read as
+another one, as with such a name or, in some versions, that of a device such as `CON`, is printed with
+`\\?\` in front.
+
+## With and without administrator rights
+
+Unhoard runs without them. Run as administrator, on a local NTFS drive, it reads the file index
+of the drive instead of going folder by folder.
+
+| On one system drive of about 2.5 million entries | As administrator | Without |
+|---|---|---|
+| Full scan | 9.85 s (median of six) | 17.8 s (one run) |
+| Folders and files that could not be read | not given | 607 |
+| Used space that no entry accounts for | 0.74% | 5% |
+
+These numbers come from [docs/bench.md](docs/bench.md), which says how they were measured.
+
+Without the file index, or if something could not be read, Unhoard cannot know every name of a
+file. What `duplicates` says can be recovered, the question about deleting for good and the sum
+of what was freed then say "at most".
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. |
+| 1 | Failed: there is no result, or nothing was done. |
+| 2 | The command line was wrong. |
+| 3 | Partly done. |
+| 4 | Not confirmed, or stopped with Ctrl+C. |
+
+Not every command uses every code:
+
+| Command | 0 | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|---|
+| `volumes`, `log` | yes | yes | yes | | |
+| `scan`, `suggest`, `duplicates` | yes | yes | yes | | stopped |
+| `delete`, `zip`, `duplicates --delete` | yes | yes | yes | yes | yes |
+
+For `delete`, `zip` and `duplicates --delete`:
+
+A dry run exits as the real run would if all of it went well, so `--dry-run --yes` exits with 1 or
+4 where `--yes` would not go on.
+
+| Code | When |
+|---|---|
+| 0 | All that was asked was done, also if a question about deleting for good was answered with no. A dry run of such a run. |
+| 1 | Nothing was done: every item failed, was refused, was not taken by the Recycle Bin or is missing. `--yes` with something missing or refused. A dry run with nothing on its list. |
+| 2 | Also: `--permanently` without a terminal (not with `--dry-run`), `--yes` with `--permanently`, `*` or `?` in a path (also for `scan`, `suggest` and `duplicates`), `duplicates --delete` without a terminal. |
+| 3 | Some was done and some not, or the log lacks some of it. A dry run that lists something, with something else missing or refused. |
+| 4 | The answer was not `yes`, there is no terminal to answer at, `--yes` met a warning or too little room for the zips, nothing was moved and the question about deleting for good was answered with no, or Ctrl+C left something undone. |
+
+`duplicates` exits with 0 also if some files could not be read; it says how many.
+
+## Develop
+
+```sh
 cargo test --workspace
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -24,6 +292,12 @@ Once per clone, to refuse commits with unformatted Rust:
 ```sh
 git config core.hooksPath .githooks
 ```
+
+## Documents
+
+- [docs/json.md](docs/json.md): the JSON output, for scripts.
+- [docs/bench.md](docs/bench.md): speed and memory.
+- [docs/recycle-bin.md](docs/recycle-bin.md): how the Recycle Bin of Windows behaves.
 
 ## License
 

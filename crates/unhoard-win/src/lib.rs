@@ -9,10 +9,13 @@ compile_error!(
 );
 
 pub mod act;
+pub mod facts;
+pub mod fingerprints;
 #[cfg(test)]
 #[path = "../tests/support/junction.rs"]
 mod junction;
 mod local;
+pub mod locate;
 pub mod ntfs;
 mod relative;
 mod reparse;
