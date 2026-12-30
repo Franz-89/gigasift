@@ -7,7 +7,7 @@ use unhoard_core::tree::{NodeId, Tree};
 use crate::display::display_name;
 use crate::host::Host;
 use crate::rows::{Page, RowKey, SortOrder, Viewport, format_row, sort_value};
-use crate::session::SearchState;
+use crate::session::{RowMove, SearchState};
 use crate::text::Locale;
 
 pub(crate) const BATCH: u32 = 4096;
@@ -110,6 +110,9 @@ impl Search {
         self.next = end;
         self.state.running = end < tree.id_limit();
         self.state.limited = self.state.found > MAX_RESULTS as u64;
+        if !self.state.running && self.current.is_some_and(|row| self.node(row).is_none()) {
+            self.current = None;
+        }
         self.state
     }
 
@@ -165,18 +168,19 @@ impl Search {
         display_name(name).to_lowercase().contains(&self.query)
     }
 
-    pub(crate) fn set_sort(&mut self, tree: &Tree, sort: SortOrder) -> bool {
+    pub(crate) fn set_sort(&mut self, tree: &Tree, sort: SortOrder) {
         if self.sort == sort {
-            return false;
+            return;
         }
         self.sort = sort;
         if self.state.limited {
+            let current = self.current;
             self.restart(self.generation);
+            self.current = current;
         } else {
             self.matches
                 .sort_unstable_by(|&a, &b| compare_nodes(tree, sort, a, b));
         }
-        true
     }
 
     pub(crate) fn current(&mut self) -> Option<RowKey> {
@@ -187,6 +191,32 @@ impl Search {
             });
         }
         self.current
+    }
+
+    pub(crate) fn node(&self, row: RowKey) -> Option<NodeId> {
+        let node = NodeId(row.slot);
+        (row.generation == self.generation && self.matches.contains(&node)).then_some(node)
+    }
+
+    pub(crate) fn navigate(&mut self, movement: RowMove, viewport: &mut Viewport) {
+        let Some(current) = self.current() else {
+            return;
+        };
+        let total = self.matches.len() as u64;
+        let rank = self
+            .matches
+            .iter()
+            .position(|node| node.0 == current.slot)
+            .unwrap_or(0);
+        if total != 0
+            && let Some(rank) = movement.rank(rank as u64, total, viewport.limit)
+        {
+            self.current = Some(RowKey {
+                generation: self.generation,
+                slot: self.matches[rank as usize].0,
+            });
+            viewport.reveal(rank, total);
+        }
     }
 
     pub(crate) fn set_current(&mut self, row: RowKey) -> bool {
@@ -229,6 +259,7 @@ impl Search {
             Page {
                 generation: self.generation,
                 revision,
+                sort: self.sort,
                 first: request.first,
                 total,
                 rows,

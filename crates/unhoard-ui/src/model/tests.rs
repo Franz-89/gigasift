@@ -4,6 +4,7 @@ use unhoard_core::scan::{FullScanReason, Method};
 
 fn page(first: u64, total: u64) -> Page {
     Page {
+        sort: SortOrder::default(),
         first,
         total,
         generation: 1,
@@ -329,7 +330,7 @@ fn resize_shows_worker_failure_in_the_same_layout() {
 fn a_refresh_and_a_first_scan_leave_the_rows_as_they_are() {
     let mut controller = fixture::controller();
     fixture::open(&mut controller);
-    for reason in [FullScanReason::NoSnapshot, FullScanReason::Requested] {
+    for reason in [FullScanReason::NoSnapshot, FullScanReason::HistoryLost] {
         controller
             .model
             .view
@@ -353,5 +354,400 @@ fn return_refreshes_only_a_scan_that_can_read_its_changes() {
         let session = controller.model.view.session;
         controller.refresh(RefreshTrigger::Return, Instant::now() + RETURN_PAUSE);
         assert_eq!(controller.model.view.session, session + sessions);
+    }
+}
+
+#[test]
+fn rapid_keys_cross_many_pages_without_waiting_for_pages() {
+    use unhoard_app::RowMove::*;
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    controller.geometry(4, 8);
+    let initial = controller.model.current;
+    for movement in std::iter::repeat_n(Down, 36).chain([PageDown, Up]) {
+        controller.command(Command::Navigate(movement));
+    }
+    fixture::until(&mut controller, |model| {
+        model.current != initial && model.pages.shown.as_ref().unwrap().first == 37
+    });
+    assert_eq!(
+        controller.model.current,
+        controller.model.pages.row(2).map(|row| row.key)
+    );
+}
+
+#[test]
+fn keyboard_and_mouse_share_the_folder_intents() {
+    use crate::input::{Key, ROW_ACTIONS, key_intent, row_command, row_intent};
+    use unhoard_app::RowMove::{Left, Right};
+
+    let mut controller = fixture::controller_with_leading_rows(12);
+    fixture::open(&mut controller);
+    controller.model.focus = crate::input::Focus::List;
+    let folder = controller.model.pages.row(12).unwrap();
+    assert_eq!(folder.cells.name, "Studio");
+    let parent = folder.key;
+    let send = |controller: &mut Controller, movement| {
+        let intent = key_intent(Key::Move(movement), controller.model.input_state()).unwrap();
+        controller.command(row_command(intent).unwrap());
+    };
+    let revision = controller.model.pages.shown.as_ref().unwrap().revision;
+    controller.command(Command::SetCurrent(parent));
+    send(&mut controller, Right);
+    fixture::until(&mut controller, |model| {
+        model.pages.row(12).is_some_and(|row| row.open)
+    });
+    assert_eq!(controller.model.current, Some(parent));
+    assert_eq!(
+        controller.model.pages.shown.as_ref().unwrap().revision,
+        revision + 1
+    );
+    let child = controller.model.pages.row(13).unwrap().key;
+    send(&mut controller, Right);
+    fixture::until(&mut controller, |model| model.current == Some(child));
+    send(&mut controller, Left);
+    fixture::until(&mut controller, |model| model.current == Some(parent));
+    controller.command(row_command(row_intent(parent, true, false, false)).unwrap());
+    fixture::until(&mut controller, |model| {
+        model.pages.row(12).is_some_and(|row| !row.open)
+    });
+    assert_eq!(controller.model.current, Some(parent));
+    assert_eq!(
+        controller.model.pages.shown.as_ref().unwrap().revision,
+        revision + 2
+    );
+    assert_eq!(
+        key_intent(Key::ContextMenu, controller.model.input_state()),
+        Some(crate::input::InputIntent::RowMenu(None))
+    );
+    assert_eq!(ROW_ACTIONS, [PathAction::OpenInExplorer, PathAction::Copy]);
+}
+
+#[test]
+fn left_at_the_root_stays_on_the_top_level_row() {
+    use crate::input::{InputState, Key, key_intent, row_command, row_intent};
+    use unhoard_app::RowMove::*;
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let parent = controller.model.pages.row(0).unwrap().key;
+    let folder_input = InputState {
+        can_use_rows: true,
+        ..Default::default()
+    };
+    let send_key = |controller: &mut Controller, movement| {
+        let intent = key_intent(Key::Move(movement), folder_input).unwrap();
+        controller.command(row_command(intent).unwrap());
+    };
+    send_key(&mut controller, Right);
+    fixture::until(&mut controller, |model| model.pages.row(0).unwrap().open);
+    assert_eq!(controller.model.pages.shown.as_ref().unwrap().revision, 1);
+    let child = controller.model.pages.row(1).unwrap().key;
+    send_key(&mut controller, Right);
+    fixture::until(&mut controller, |model| model.current == Some(child));
+    send_key(&mut controller, Left);
+    fixture::until(&mut controller, |model| model.current == Some(parent));
+    send_key(&mut controller, Left);
+    send_key(&mut controller, Left);
+    fixture::until(&mut controller, |model| {
+        model.pages.shown.as_ref().unwrap().revision == 2
+    });
+    controller.command(row_command(row_intent(parent, true, false, false)).unwrap());
+    fixture::until(&mut controller, |model| model.pages.row(0).unwrap().open);
+    assert_eq!(controller.model.pages.shown.as_ref().unwrap().revision, 3);
+    send_key(&mut controller, Left);
+    fixture::until(&mut controller, |model| !model.pages.row(0).unwrap().open);
+    assert_eq!(controller.model.current, Some(parent));
+}
+
+#[test]
+fn home_and_end_seek_across_299997_rows() {
+    use unhoard_app::RowMove::*;
+    let mut controller = fixture::wide_controller(299_997);
+    fixture::open(&mut controller);
+    let first = controller.model.current;
+    controller.command(Command::Navigate(End));
+    fixture::until(&mut controller, |model| {
+        model.pages.shown.as_ref().unwrap().first == 299_972
+    });
+    assert_eq!(
+        controller.model.current,
+        controller.model.pages.row(24).map(|row| row.key)
+    );
+    controller.command(Command::Navigate(Home));
+    fixture::until(&mut controller, |model| model.current == first);
+    assert_eq!(controller.model.pages.shown.as_ref().unwrap().first, 0);
+}
+
+#[test]
+fn sorting_each_header_returns_to_the_top_and_keeps_the_current_row() {
+    use crate::{grid::COLUMNS, input::next_sort};
+    use unhoard_app::{RowMove, SortOrder};
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let current = controller.model.pages.row(3).unwrap().key;
+    controller.command(Command::SetCurrent(current));
+    fixture::until(&mut controller, |model| model.current == Some(current));
+    let mut sort = SortOrder::default();
+    for column in COLUMNS {
+        for _ in 0..2 {
+            controller.command(Command::Navigate(RowMove::End));
+            fixture::until(&mut controller, |model| {
+                model.pages.shown.as_ref().unwrap().first > 0
+            });
+            controller.command(Command::SetCurrent(current));
+            sort = next_sort(sort, column);
+            controller.command(Command::SetSort(sort));
+            fixture::until(&mut controller, |model| {
+                model.pages.shown.as_ref().unwrap().first == 0
+            });
+            assert_eq!(controller.model.current, Some(current));
+        }
+    }
+}
+
+#[test]
+fn retained_rows_keep_their_arrow_until_the_sorted_page_arrives() {
+    use unhoard_app::SortColumn;
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    fixture::until(&mut controller, |model| model.view.phase == Phase::Error);
+    assert!(controller.model.previous());
+    let before = controller.model.displayed_sort();
+    let first = controller.model.current;
+    controller.sort(SortColumn::Name);
+    controller.sort(SortColumn::Name);
+    controller.sort(SortColumn::Name);
+    assert_eq!(controller.model.displayed_sort(), before);
+    assert_eq!(controller.model.pages.row(0).unwrap().key, first.unwrap());
+    fixture::until(&mut controller, |model| {
+        model
+            .pages
+            .row(0)
+            .is_some_and(|row| row.cells.name == "Illustrations")
+    });
+    assert!(controller.model.previous());
+    assert_eq!(controller.model.current, first);
+    assert_eq!(controller.model.pages.shown.as_ref().unwrap().first, 0);
+    assert_eq!(
+        controller.model.displayed_sort(),
+        SortOrder {
+            column: SortColumn::Name,
+            descending: false
+        }
+    );
+}
+
+#[test]
+fn worker_stopped_disables_headers_and_picker_even_before_the_layout_changes() {
+    use crate::{
+        chrome::Layout,
+        gfx::Text,
+        input::Focus,
+        metrics::{Dpi, Point},
+    };
+    use unhoard_app::SortColumn;
+    let mut controller = fixture::stopped_controller();
+    let mut measure = Text::new().unwrap();
+    let layout = Layout::new((1000, 670), Dpi::new(96), &controller.model, &mut measure);
+    let header = layout.grid.columns[0].unwrap();
+    let picker = layout.choose_folder.unwrap();
+    assert!(
+        layout
+            .focus_order(&controller.model)
+            .contains(&Focus::ChooseFolder)
+    );
+    let before = controller.model.sort;
+    fixture::until(&mut controller, |model| {
+        model.view.error == Some(Problem::WorkerStopped)
+    });
+    for (focus, rect) in [
+        (Focus::Header(SortColumn::Name), header),
+        (Focus::ChooseFolder, picker),
+    ] {
+        controller.model.focus = focus;
+        assert!(layout.focused_hit(&controller.model).is_none());
+        assert!(!layout.focus_order(&controller.model).contains(&focus));
+        assert!(
+            layout
+                .hit(
+                    &controller.model,
+                    Point {
+                        x: rect.left + 5.0,
+                        y: rect.top + 5.0
+                    }
+                )
+                .is_none()
+        );
+    }
+    controller.sort(SortColumn::Name);
+    assert_eq!(controller.model.sort, before);
+}
+
+#[test]
+fn resizing_during_sort_keeps_the_sorted_page_at_the_top() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    controller.command(Command::Navigate(unhoard_app::RowMove::End));
+    fixture::until(&mut controller, |model| {
+        model.pages.shown.as_ref().unwrap().first > 0
+    });
+    controller.sort(unhoard_app::SortColumn::Name);
+    controller.geometry(26, 8);
+    fixture::until(&mut controller, |model| {
+        model.displayed_sort().column == unhoard_app::SortColumn::Name
+    });
+    assert_eq!(controller.model.pages.shown.as_ref().unwrap().first, 0);
+}
+
+#[test]
+fn a_successful_shell_request_clears_the_previous_failure() {
+    let mut controller = fixture::controller();
+    controller.shell_result(Err(TextKey::OpenInExplorerFailed));
+    assert_eq!(
+        controller.model.shell_notice,
+        Some(TextKey::OpenInExplorerFailed)
+    );
+    controller.shell_result(Ok(()));
+    assert_eq!(controller.model.shell_notice, None);
+}
+
+#[test]
+fn manual_refresh_clears_the_previous_shell_notice() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    controller.model.shell_notice = Some(TextKey::CopyPathFailed);
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    assert_eq!(controller.model.shell_notice, None);
+}
+
+#[test]
+fn disabled_search_is_skipped_in_both_tab_directions() {
+    use crate::input::{Focus::*, tab_focus};
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let mut model = controller.model;
+    let mut measure = crate::gfx::Text::new().unwrap();
+    let dpi = crate::metrics::Dpi::new(96);
+    let enabled =
+        crate::chrome::Layout::new((1000, 670), dpi, &model, &mut measure).focus_order(&model);
+    model.view.phase = Phase::Refreshing;
+    let disabled =
+        crate::chrome::Layout::new((1000, 670), dpi, &model, &mut measure).focus_order(&model);
+    assert_eq!(tab_focus(&enabled, ChooseFolder, false), Search);
+    assert_eq!(tab_focus(&disabled, ChooseFolder, false), Action);
+    assert_eq!(tab_focus(&disabled, Action, true), ChooseFolder);
+}
+
+#[test]
+fn closing_during_the_picker_discards_its_answer() {
+    assert_eq!(picker_result(false, Ok(Some(b"X:".to_vec()))), None);
+    assert_eq!(
+        picker_result(false, Err(std::io::ErrorKind::InvalidInput.into())),
+        None
+    );
+}
+
+#[test]
+fn a_cancelled_picker_changes_nothing_and_makes_no_refresh() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let before = controller.model.view.clone();
+    let now = Instant::now() + RETURN_PAUSE;
+    assert!(!controller.activated(true, now));
+    if let Some(result) = picker_result(true, Ok(None)) {
+        controller.open(result.expect("cancel is not a failure"));
+    }
+    assert!(controller.actions.0.is_empty());
+    assert_eq!(controller.model.view, before);
+    assert!(!controller.model.refreshing);
+    assert!(!controller.model.refresh_pending);
+    assert!(controller.activated(false, now));
+    assert!(controller.model.refreshing);
+}
+
+#[test]
+fn a_menu_cannot_act_after_its_row_disappears() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let parent = controller.model.pages.row(0).unwrap().key;
+    controller.command(Command::SetOpen {
+        row: parent,
+        open: true,
+    });
+    fixture::until(&mut controller, |model| model.pages.row(0).unwrap().open);
+    let child = controller.model.pages.row(1).unwrap().key;
+    let pending = MenuRow {
+        key: child,
+        session: controller.model.view.session,
+        visible: true,
+    };
+    controller.command(Command::SetOpen {
+        row: parent,
+        open: false,
+    });
+    fixture::until(&mut controller, |model| !model.pages.row(0).unwrap().open);
+    assert_eq!(
+        pending.command(&controller.model, unhoard_app::PathAction::Copy),
+        None
+    );
+}
+
+#[test]
+fn the_worker_returns_path_parts_for_a_live_row() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let row = controller.model.pages.row(0).unwrap().key;
+    controller.command(Command::RowPath {
+        row,
+        action: PathAction::OpenInExplorer,
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (_, _, mut requests) = controller.events(Instant::now());
+        if let Some(request) = requests.pop() {
+            assert_eq!(request.session, controller.model.view.session);
+            assert_eq!(request.action, PathAction::OpenInExplorer);
+            assert!(request.folder);
+            assert_eq!(
+                request.parts,
+                [
+                    b"Sample archive from the winter workshop".to_vec(),
+                    b"Studio".to_vec()
+                ]
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn sorting_waits_for_a_running_refresh() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    let before = controller.model.sort;
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    controller.model.pages.scroll.first = 5;
+    controller.sort(SortColumn::Name);
+    assert_eq!(controller.model.sort, before);
+    assert_eq!(controller.model.pages.scroll.first, 5);
+}
+
+#[test]
+fn focus_shows_in_an_active_window_after_a_key_and_always_in_the_search_field() {
+    let mut model = Model::new(Locale::En);
+    for (focus, keyboard, active, shown) in [
+        (Focus::Back, false, true, false),
+        (Focus::Back, true, true, true),
+        (Focus::Back, true, false, false),
+        (Focus::Search, false, true, true),
+        (Focus::Search, true, false, false),
+    ] {
+        model.focus = focus;
+        model.keyboard_focus = keyboard;
+        model.active = active;
+        assert_eq!(model.focus_indicator(focus), shown);
     }
 }

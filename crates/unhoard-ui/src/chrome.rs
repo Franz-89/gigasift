@@ -1,5 +1,5 @@
 use unhoard_app::{
-    Phase, Problem, SearchState,
+    Phase, Problem, SearchState, SortColumn,
     host::{ScanTarget, VolumeKey},
     text::{TextKey, space_status, text, volume_fill, volume_sizes},
 };
@@ -7,9 +7,11 @@ use unhoard_app::{
 use crate::{
     gfx::{Graphics, Text, TextStyle},
     grid::{GridLayout, bar, padded, paint_scrollbar},
+    input::Focus,
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, Model},
     theme::{Color, Theme},
+    tooltip::Help,
 };
 
 const GAP: f32 = 8.0;
@@ -24,6 +26,8 @@ const SEPARATOR: &str = "  ·  ";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hit {
     Back,
+    ChooseFolder,
+    Header(SortColumn),
     Refresh,
     Cancel,
     Retry,
@@ -41,6 +45,7 @@ pub(crate) struct Layout {
     top: Rect,
     back: Rect,
     heading: Rect,
+    pub choose_folder: Option<Rect>,
     pub action: Rect,
     action_kind: Hit,
     action_enabled: bool,
@@ -54,6 +59,7 @@ pub(crate) struct Layout {
     pub status: Rect,
     notice_lines: Vec<String>,
     status_lines: Vec<String>,
+    help: Vec<Help>,
     activity: Option<Rect>,
 }
 
@@ -99,7 +105,23 @@ impl Layout {
             controls.bottom,
         );
         let edit = search.inset(12.0, (search.height() - LINE) / 2.0);
-        let heading = Rect::new(back.right + GAP, back.top, search.left - GAP, back.bottom);
+        let button_width = measure
+            .styled_width(
+                &text(model.locale, TextKey::ChooseFolder),
+                TextStyle::Center,
+            )
+            .ceil()
+            + 24.0;
+        let choose_right = if model.folders() {
+            search.left - GAP
+        } else {
+            toolbar_action.left - GAP
+        };
+        let choose_left = choose_right - button_width;
+        let choose_folder = (model.choose || choose_left >= back.right + 112.0)
+            .then(|| Rect::new(choose_left, controls.top, choose_right, controls.bottom));
+        let heading_right = choose_folder.map_or(search.left, |rect| rect.left) - GAP;
+        let heading = Rect::new(back.right + GAP, back.top, heading_right, back.bottom);
         let action_kind = if model.cancellable() {
             Hit::Cancel
         } else if model.choose || model.folders() {
@@ -125,6 +147,29 @@ impl Layout {
             14.0 + status_lines.len() as f32 * LINE
         };
         let status = Rect::new(top.left, bottom - status_height, top.right, bottom);
+        let mut help = Vec::new();
+        if let Some(scan) = model.view.scan {
+            let unreadable = text(model.locale, TextKey::Unreadable(scan.unreadable));
+            let gap = scan
+                .used_bytes
+                .map(|used| space_status(model.locale, used, scan.allocated)[1].clone());
+            let left = status.left + STATUS_INSET;
+            for (index, label) in status_lines.iter().enumerate() {
+                let top = status.top + 7.0 + index as f32 * LINE;
+                for (label_part, key) in std::iter::once((&unreadable, TextKey::UnreadableHelp))
+                    .chain(gap.as_ref().map(|gap| (gap, TextKey::UnattributedHelp)))
+                {
+                    if let Some(start) = label.find(label_part) {
+                        let x = left + measure.width(&label[..start]);
+                        let right = left + measure.width(&label[..start + label_part.len()]);
+                        help.push(Help {
+                            anchor: Rect::new(x, top, right, top + LINE),
+                            message: text(model.locale, key),
+                        });
+                    }
+                }
+            }
+        }
         let notice_bottom = status.top - if status_height > 0.0 { GAP } else { 0.0 };
         let mut notice_lines = Vec::new();
         for key in model.notices() {
@@ -176,6 +221,7 @@ impl Layout {
             top,
             back,
             heading,
+            choose_folder,
             action,
             action_kind,
             action_enabled,
@@ -187,11 +233,14 @@ impl Layout {
             grid: GridLayout::new(
                 Rect::new(top.left, content_top, top.right, content_bottom),
                 dpi,
+                model.locale,
+                measure,
             ),
             notices,
             status,
             notice_lines,
             status_lines,
+            help,
             activity,
         }
     }
@@ -206,11 +255,78 @@ impl Layout {
         )
     }
 
+    pub fn focus_order(&self, model: &Model) -> Vec<Focus> {
+        [
+            (!model.choose).then_some(Focus::Back),
+            (self.choose_folder.is_some() && model.can_choose_folder())
+                .then_some(Focus::ChooseFolder),
+            model.can_search().then_some(Focus::Search),
+            self.action_enabled.then_some(Focus::Action),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            crate::grid::COLUMNS
+                .into_iter()
+                .zip(self.grid.columns)
+                .filter_map(|(column, rect)| {
+                    (model.can_sort() && rect.is_some()).then_some(Focus::Header(column))
+                }),
+        )
+        .chain(
+            (model.folders()
+                || model.choose
+                    && !model.view.volumes.volumes.is_empty()
+                    && model.view.error != Some(Problem::WorkerStopped))
+            .then_some(Focus::List),
+        )
+        .collect()
+    }
+
+    pub fn focused_hit(&self, model: &Model) -> Option<Hit> {
+        match model.focus {
+            Focus::Back if !model.choose => Some(Hit::Back),
+            Focus::ChooseFolder if self.choose_folder.is_some() && model.can_choose_folder() => {
+                Some(Hit::ChooseFolder)
+            }
+            Focus::Action if self.action_enabled => Some(self.action_kind),
+            Focus::Header(column)
+                if model.can_sort() && self.grid.columns[column as usize].is_some() =>
+            {
+                Some(Hit::Header(column))
+            }
+            Focus::List if model.choose => match model.volume_at(model.drive_current) {
+                Some(ScanTarget::Volume { key }) => Some(Hit::Drive(key)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn help_at(&self, model: &Model, point: Point, measure: &mut Text) -> Option<Help> {
+        self.help
+            .iter()
+            .find(|help| help.anchor.contains(point))
+            .cloned()
+            .or_else(|| {
+                model.folders().then_some(())?;
+                self.grid.help_at(model, point, measure)
+            })
+    }
+
     pub fn hit(&self, model: &Model, point: Point) -> Option<Hit> {
         if self.action.contains(point) && self.action_enabled {
             Some(self.action_kind)
         } else if self.back.contains(point) && !model.choose {
             Some(Hit::Back)
+        } else if model.can_choose_folder()
+            && self.choose_folder.is_some_and(|rect| rect.contains(point))
+        {
+            Some(Hit::ChooseFolder)
+        } else if model.can_sort()
+            && let Some(column) = self.grid.header_column_at(point)
+        {
+            Some(Hit::Header(column))
         } else if model.choose
             && self.volumes.contains(point)
             && model.view.error != Some(Problem::WorkerStopped)
@@ -334,7 +450,6 @@ pub(crate) fn paint(
     model: &Model,
     theme: Theme,
     native_search: bool,
-    search_focused: bool,
     pointer: Pointer,
 ) -> windows_core::Result<()> {
     gfx.begin(theme);
@@ -367,12 +482,28 @@ pub(crate) fn paint(
         paint_activity(gfx, card, model, theme)?;
     }
     paint_bottom(gfx, layout, theme)?;
-    paint_top(gfx, layout, model, theme, native_search, search_focused)?;
+    paint_top(gfx, layout, model, theme, native_search)?;
     let action_key = match layout.action_kind {
         Hit::Cancel => TextKey::Cancel,
         Hit::Retry => TextKey::ScanAgain,
         _ => TextKey::Refresh,
     };
+    if let Some(rect) = layout.choose_folder {
+        let visual = Visual::new(
+            Hit::ChooseFolder,
+            model.can_choose_folder(),
+            hovered,
+            pointer.pressed,
+        );
+        button(
+            gfx,
+            rect,
+            &text(model.locale, TextKey::ChooseFolder),
+            theme,
+            visual,
+            model.focus_indicator(Focus::ChooseFolder) && model.can_choose_folder(),
+        )?;
+    }
     let visual = Visual::new(
         layout.action_kind,
         layout.action_enabled,
@@ -385,6 +516,7 @@ pub(crate) fn paint(
         &text(model.locale, action_key),
         theme,
         visual,
+        model.focus_indicator(Focus::Action) && layout.action_enabled,
     )?;
     if !model.choose {
         let visual = Visual::new(Hit::Back, true, hovered, pointer.pressed);
@@ -394,9 +526,18 @@ pub(crate) fn paint(
             &text(model.locale, TextKey::Volumes),
             theme,
             visual,
+            model.focus_indicator(Focus::Back),
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn focus_color(theme: Theme, fill: Color, ink: Color) -> Color {
+    if theme.accent.contrast(fill) >= 3.0 {
+        theme.accent
+    } else {
+        ink
+    }
 }
 
 fn paint_top(
@@ -405,7 +546,6 @@ fn paint_top(
     model: &Model,
     theme: Theme,
     native_search: bool,
-    search_focused: bool,
 ) -> windows_core::Result<()> {
     let label = |key| text(model.locale, key);
     gfx.glass(layout.top, layout.top.height() / 2.0, true);
@@ -433,7 +573,10 @@ fn paint_top(
         );
         let mut heading = layout.heading;
         if !model.folders() {
-            heading.right = layout.top.right - GAP;
+            heading.right = layout
+                .choose_folder
+                .map_or(layout.top.right, |rect| rect.left)
+                - GAP;
         }
         gfx.styled(&title, heading, TextStyle::Header, theme.text)?;
     }
@@ -444,12 +587,9 @@ fn paint_top(
         } else {
             theme.background
         };
+        let search_focused = enabled && model.focus_indicator(Focus::Search);
         let rim = if search_focused {
-            if theme.high_contrast || theme.accent.contrast(fill) >= 3.0 {
-                theme.accent
-            } else {
-                theme.text
-            }
+            focus_color(theme, fill, theme.text)
         } else {
             theme.border
         };
@@ -536,9 +676,15 @@ fn button(
     label: &str,
     theme: Theme,
     visual: Visual,
+    focused: bool,
 ) -> windows_core::Result<()> {
     let (fill, rim, ink) = visual.colors(theme);
-    panel(gfx, rect, BUTTON_RADIUS, fill, rim, 1.0);
+    let (rim, stroke) = if focused {
+        (focus_color(theme, fill, ink), 2.0)
+    } else {
+        (rim, 1.0)
+    };
+    panel(gfx, rect, BUTTON_RADIUS, fill, rim, stroke);
     gfx.styled(label, padded(rect), TextStyle::Center, ink)
 }
 
@@ -576,7 +722,13 @@ fn paint_volumes(
                 pressed,
             );
             let (fill, rim, ink) = visual.colors(theme);
-            panel(gfx, card, CARD_RADIUS, fill, rim, 1.0);
+            let (rim, stroke) =
+                if model.focus_indicator(Focus::List) && model.drive_current == rank as u64 {
+                    (focus_color(theme, fill, ink), 2.0)
+                } else {
+                    (rim, 1.0)
+                };
+            panel(gfx, card, CARD_RADIUS, fill, rim, stroke);
             let name = if volume.label.is_empty() {
                 volume.root.clone()
             } else {
@@ -650,6 +802,16 @@ fn paint_volumes(
         } else {
             break;
         }
+    }
+    if model.focus_indicator(Focus::List)
+        && !(model.volumes.first..model.volumes.first + u64::from(layout.volume_limit))
+            .contains(&model.drive_current)
+    {
+        gfx.focus_ring(
+            layout.volumes,
+            CARD_RADIUS,
+            focus_color(theme, theme.background, theme.text),
+        );
     }
     paint_scrollbar(gfx, &model.volumes, layout.volumes, theme);
     Ok(())

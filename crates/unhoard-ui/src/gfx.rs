@@ -393,6 +393,17 @@ impl Graphics {
         );
     }
 
+    pub(crate) fn focus_ring(&mut self, rect: Rect, radius: f32, color: Color) {
+        let rect = self.to_pixels(rect);
+        glass::focus_ring(
+            &mut self.dib.surface(),
+            rect,
+            self.dpi.pixels(radius),
+            self.dpi.pixels(2.0),
+            pixel(color),
+        );
+    }
+
     pub(crate) fn width(&mut self, text: &str) -> f32 {
         self.text.width(text)
     }
@@ -603,7 +614,11 @@ impl Text {
     }
 
     pub(crate) fn width(&mut self, text: &str) -> f32 {
-        self.shape(text, 65_536.0, 20.0, TextStyle::Body)
+        self.styled_width(text, TextStyle::Body)
+    }
+
+    pub(crate) fn styled_width(&mut self, text: &str, style: TextStyle) -> f32 {
+        self.shape(text, 65_536.0, 20.0, style)
             .map_or(f32::INFINITY, |shaped| shaped.width)
     }
 
@@ -847,6 +862,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn button_focus_uses_a_rounded_accent_only_during_keyboard_navigation() {
+        use crate::{
+            chrome::{self, Layout},
+            input::Focus,
+            metrics::Point,
+            model::Model,
+        };
+        use unhoard_app::text::Locale;
+
+        let size = (950, 650);
+        let dpi = Dpi::new(96);
+        let mut frame = Graphics::new(HWND::default(), size, dpi).unwrap();
+        let mut measure = Text::new().unwrap();
+        let mut model = Model::new(Locale::En);
+        let layout = Layout::new(size, dpi, &model, &mut measure);
+        let button = layout.choose_folder.unwrap();
+        let accent = Color::rgb(0x0067c0);
+        for theme in [
+            Theme::build(false, accent, true, None),
+            Theme::build(
+                true,
+                accent,
+                false,
+                Some([0x000000, 0xffffff, 0xffff00].map(Color::rgb)),
+            ),
+        ] {
+            let mut draw = |focus, keyboard| {
+                model.focus = focus;
+                model.keyboard_focus = keyboard;
+                chrome::paint(
+                    &mut frame,
+                    &layout,
+                    &model,
+                    theme,
+                    false,
+                    Default::default(),
+                )
+                .unwrap();
+                let mut pixels = frame.dib.surface();
+                let points = [
+                    Point {
+                        x: button.left,
+                        y: button.top,
+                    },
+                    Point {
+                        x: (button.left + button.right) / 2.0,
+                        y: button.top + 1.0,
+                    },
+                ];
+                points.map(|p| pixels.row(dpi.pixels(p.y))[dpi.pixels(p.x) as usize])
+            };
+            let idle = draw(Focus::List, false);
+            assert_eq!(draw(Focus::ChooseFolder, false), idle);
+            let keyboard = draw(Focus::ChooseFolder, true);
+            assert_eq!(keyboard[0], idle[0]);
+            assert_eq!(keyboard[1], pixel(theme.accent));
+        }
+    }
+
+    #[test]
     fn repeated_zero_size_resize_keeps_the_surface() {
         let dpi = Dpi::new(96);
         let mut frame = Graphics::new(HWND::default(), (0, 0), dpi).unwrap();
@@ -869,7 +944,6 @@ mod tests {
             &model,
             theme,
             false,
-            false,
             Default::default(),
         )
         .unwrap();
@@ -889,7 +963,12 @@ mod tests {
         let dpi = Dpi::new(144);
         let mut frame = Graphics::new(HWND::default(), (960, 600), dpi).unwrap();
         let theme = Theme::build(true, Color::rgb(0x72b5ff), true, None);
-        let grid = GridLayout::new(Rect::new(12.0, 60.0, 628.0, 380.0), dpi);
+        let grid = GridLayout::new(
+            Rect::new(12.0, 60.0, 628.0, 380.0),
+            dpi,
+            Locale::En,
+            &mut Text::new().unwrap(),
+        );
         let mut model = Model::new(Locale::En);
         model.pages.scroll.total = 1;
 

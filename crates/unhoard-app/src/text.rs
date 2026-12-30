@@ -1,6 +1,6 @@
 //! Window labels and date formats.
 
-use unhoard_core::scan::{FullScanReason, Method};
+use unhoard_core::scan::Method;
 
 use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
@@ -20,6 +20,14 @@ pub enum TextKey {
     StartupFailed,
     Volumes,
     ChooseVolume,
+    ChooseFolder,
+    DiskFolderRequired,
+    OpenInExplorer,
+    CopyPath,
+    OpenInExplorerFailed,
+    CopyPathFailed,
+    UnattributedHelp,
+    UnreadableHelp,
     ListingVolumes,
     NoVolumes,
     Refresh,
@@ -44,7 +52,6 @@ pub enum TextKey {
     Modified,
     Phase(Phase),
     Method(Method),
-    FullScan(FullScanReason),
     SkippedVolume(VolumeSkipReason),
     Fallback(Problem),
     Problem(Problem),
@@ -62,6 +69,29 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         ),
         TextKey::Volumes => ("Dischi", "Drives"),
         TextKey::ChooseVolume => ("Scegli un disco.", "Choose a drive."),
+        TextKey::ChooseFolder => ("Scegli cartella…", "Choose folder…"),
+        TextKey::DiskFolderRequired => (
+            "Scegli una cartella su un disco.",
+            "Choose a folder on a drive.",
+        ),
+        TextKey::OpenInExplorer => ("Apri in Esplora file", "Open in File Explorer"),
+        TextKey::CopyPath => ("Copia percorso", "Copy path"),
+        TextKey::OpenInExplorerFailed => (
+            "Esplora file non ha potuto mostrare questo elemento.",
+            "File Explorer could not show this item.",
+        ),
+        TextKey::CopyPathFailed => (
+            "Non è stato possibile copiare il percorso.",
+            "Could not copy the path.",
+        ),
+        TextKey::UnattributedHelp => (
+            "È la differenza tra lo spazio usato sul disco e lo spazio attribuito ai file dall’analisi.",
+            "This is the difference between the space used on the drive and the space the scan attributed to files.",
+        ),
+        TextKey::UnreadableHelp => (
+            "Sono gli elementi che Unhoard non ha potuto leggere durante l’analisi.",
+            "These are the items Unhoard could not read during the scan.",
+        ),
         TextKey::ListingVolumes => ("Ricerca dei dischi…", "Looking for drives…"),
         TextKey::NoVolumes => (
             "Nessun disco trovato. Collega un disco e premi Aggiorna.",
@@ -128,33 +158,6 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::Phase(Phase::Error) => ("L’operazione si è interrotta.", "The operation stopped."),
         TextKey::Method(Method::FileIndex) => ("Analisi rapida", "Quick scan"),
         TextKey::Method(Method::Walk) => ("Analisi cartella per cartella", "Folder-by-folder scan"),
-        TextKey::FullScan(FullScanReason::NoSnapshot) => (
-            "È la prima analisi di questo disco.",
-            "This is the first scan of this drive.",
-        ),
-        TextKey::FullScan(FullScanReason::SnapshotUnusable) => (
-            "La copia salvata non si apre. Rifacciamo l’analisi.",
-            "The saved scan could not be opened. Scanning again.",
-        ),
-        TextKey::FullScan(FullScanReason::VolumeChanged) => (
-            "Il disco è cambiato. Rifacciamo l’analisi.",
-            "The drive changed. Scanning again.",
-        ),
-        TextKey::FullScan(FullScanReason::HistoryLost) => (
-            "Manca l’elenco delle modifiche. Rifacciamo l’analisi.",
-            "The list of changes is missing. Scanning again.",
-        ),
-        TextKey::FullScan(FullScanReason::TooManyChanges) => (
-            "Ci sono molte modifiche. Rifacciamo l’analisi.",
-            "Many files changed. Scanning again.",
-        ),
-        TextKey::FullScan(FullScanReason::Requested) => {
-            ("Analisi completa richiesta.", "A full scan was requested.")
-        }
-        TextKey::FullScan(FullScanReason::NotSupported) => (
-            "Questo disco richiede un’analisi completa.",
-            "This drive needs a full scan.",
-        ),
         TextKey::SkippedVolume(VolumeSkipReason::Locked) => (
             "Il disco è bloccato. Sbloccalo e riprova.",
             "The drive is locked. Unlock it and try again.",

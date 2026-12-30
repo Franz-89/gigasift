@@ -8,6 +8,7 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
     let (outbox, events) = mpsc::channel();
     let app = WindowApp {
         view: ViewState::default(),
+        sort: SortOrder::default(),
         shared: Arc::new(Shared::default()),
         actions,
         events,
@@ -35,6 +36,7 @@ fn page(request: u64) -> Event {
         request,
         query_revision: 0,
         page: Page {
+            sort: SortOrder::default(),
             generation: 1,
             revision: 0,
             first: request,
@@ -325,4 +327,37 @@ fn progress_reaches_the_window_and_old_progress_is_discarded() {
     tick(400, observer);
     expect_progress(&mut app, 2, 1, None);
     release_second.send(Err(HostError::Cancelled)).unwrap();
+}
+
+#[test]
+fn a_path_from_an_earlier_generation_is_discarded_in_the_same_session() {
+    let (mut app, _, outbox) = channels();
+    app.view.scan = Some(ScanInfo {
+        generation: 2,
+        method: Method::Walk,
+        full_scan_reason: None,
+        allocated: 0,
+        used_bytes: None,
+        files: 0,
+        folders: 0,
+        unreadable: 0,
+        scanned_at: 0,
+        local_scan_time: None,
+        saved_at: None,
+    });
+    let row = RowKey {
+        generation: 1,
+        slot: 12,
+    };
+    queue(
+        &outbox,
+        0,
+        Event::RowPath {
+            row,
+            parts: vec![b"old".to_vec()],
+            folder: false,
+            action: PathAction::Copy,
+        },
+    );
+    assert!(app.try_event().is_none());
 }

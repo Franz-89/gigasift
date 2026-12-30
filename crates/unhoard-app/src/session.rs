@@ -26,6 +26,27 @@ pub enum Command {
     SetOpen { row: RowKey, open: bool },
     SetSort(SortOrder),
     SetCurrent(RowKey),
+    Navigate(RowMove),
+    OpenBranch { row: Option<RowKey>, toggle: bool },
+    RowPath { row: RowKey, action: PathAction },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowMove {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathAction {
+    OpenInExplorer,
+    Copy,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,6 +162,12 @@ pub enum Event {
         scan: RetainedScan,
         error: Option<Problem>,
     },
+    RowPath {
+        row: RowKey,
+        parts: Vec<Vec<u8>>,
+        folder: bool,
+        action: PathAction,
+    },
     Stopped,
 }
 
@@ -184,6 +211,7 @@ impl ViewState {
 
 pub struct WindowApp {
     view: ViewState,
+    sort: SortOrder,
     shared: Arc<Shared>,
     actions: Sender<Action>,
     events: Receiver<Envelope>,
@@ -224,6 +252,7 @@ fn start_with_clock(
     )?;
     Ok(WindowApp {
         view: ViewState::default(),
+        sort: SortOrder::default(),
         shared,
         actions,
         events,
@@ -241,6 +270,7 @@ impl WindowApp {
             return Submit::Closed;
         }
         match &command {
+            Command::SetSort(sort) if *sort == self.sort => return Submit::Accepted,
             Command::Search { query }
                 if !query.trim().is_empty()
                     && (self.view.scan.is_none() || self.view.phase == Phase::Refreshing) =>
@@ -270,7 +300,11 @@ impl WindowApp {
             {
                 return Submit::Ignored;
             }
-            Command::SetOpen { .. } | Command::SetCurrent(_)
+            Command::SetOpen { .. }
+            | Command::SetCurrent(_)
+            | Command::Navigate(_)
+            | Command::OpenBranch { .. }
+            | Command::RowPath { .. }
                 if self.view.phase == Phase::Refreshing =>
             {
                 return Submit::Ignored;
@@ -291,7 +325,15 @@ impl WindowApp {
             Command::Search { query } => Some(!query.trim().is_empty()),
             _ => None,
         };
-        let request = self.request + u64::from(query.is_some());
+        let sort = match command {
+            Command::SetSort(sort) => Some(sort),
+            _ => None,
+        };
+        let moves_view = matches!(
+            command,
+            Command::Navigate(_) | Command::OpenBranch { .. } | Command::SetSort(_)
+        );
+        let request = self.request + u64::from(query.is_some() || moves_view);
         let query_revision = self.query_revision + u64::from(query.is_some());
         let refresh = command == Command::Refresh;
         let progress = (target.is_some() || refresh).then(|| Arc::new(Progress::default()));
@@ -326,6 +368,12 @@ impl WindowApp {
                 self.view.phase = Phase::Refreshing;
                 self.view.previous = self.view.page.is_some();
             }
+        }
+        if let Some(sort) = sort {
+            self.sort = sort;
+        }
+        if moves_view {
+            self.request = request;
         }
         if let Some(nonblank) = query {
             if nonblank {
@@ -374,6 +422,16 @@ impl WindowApp {
             }
             if let Event::Search { revision, .. } = &envelope.event
                 && *revision != self.query_revision
+            {
+                continue;
+            }
+            if let Event::RowPath { row, .. } = &envelope.event
+                && (self.view.previous
+                    || self.view.phase == Phase::Refreshing
+                    || self
+                        .view
+                        .scan
+                        .is_none_or(|scan| scan.generation != row.generation))
             {
                 continue;
             }
@@ -427,7 +485,7 @@ impl WindowApp {
 
     fn apply(&mut self, event: &Event) {
         match event {
-            Event::ActionSpace => {}
+            Event::ActionSpace | Event::RowPath { .. } => {}
             Event::Volumes { listing, elevated } => {
                 self.view.volumes = listing.clone();
                 self.view.elevated = *elevated;

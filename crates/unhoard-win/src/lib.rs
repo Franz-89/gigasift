@@ -28,6 +28,7 @@ pub mod scanner;
 #[cfg(test)]
 #[path = "../tests/support/setup.rs"]
 mod setup;
+pub mod shell;
 pub mod store;
 #[cfg(test)]
 #[path = "../tests/support/view.rs"]
