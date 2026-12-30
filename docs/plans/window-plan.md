@@ -38,10 +38,10 @@
 - **Usa** le firme esistenti `show::printable(text: &str) -> String`, `show::size(bytes: u64) -> String`, `show::text(name: &[u8]) -> String` e `cli::scan::unattributed(used: u64, allocated: u64) -> i128`, queste ultime due private.
 - **Produce** nel nuovo `unhoard_app::display` `pub fn printable(text: &str) -> String`, `pub fn spell_name(name: &[u8]) -> String`, `pub fn display_name(name: &[u8]) -> String`, `pub fn size(bytes: u64) -> String` e `pub fn unattributed(used: u64, allocated: u64) -> i128`.
 
-- [ ] **Passo 1:** Scrivere `disk_names_are_spelled_without_invisible_controls`. `display_name(b"a\x1b\xe2\x80\xaetxt\xed\xa0\x80")` vale `"a<U+001B><U+202E>txt<U+D800>"`, `spell_name` sullo stesso input conserva `U+001B` e `U+202E`, `size(1536)` vale `"1.5 KiB"` e `unattributed(1000, 4096)` vale `-3096`. Il test usa le nuove esportazioni, ancora assenti.
-- [ ] **Passo 2:** Implementare le cinque firme in `display.rs` spostando il codice della CLI e i suoi ausili privati. `display_name` combina la decodifica con la resa sicura. In `show.rs` delegare alle funzioni comuni, conservando il confine tra testo da mostrare e stringhe JSON. In `cli/scan.rs` importare `unattributed` e lasciare lì `largest`, che serve al riepilogo globale della CLI.
-- [ ] **Passo 3:** Aggiungere il job macOS per modifiche a `unhoard-app`, `unhoard-core` o alla configurazione Cargo condivisa. `cargo check -p unhoard-app` e `cargo test -p unhoard-app` passano su macOS. `cargo nextest run -p unhoard-app -p unhoard` passa sul runner Windows con gli stessi test della CLI.
-- [ ] **Passo 4:** Commit `Extract shared display helpers into unhoard-app`.
+- [x] **Passo 1:** Scrivere `disk_names_are_spelled_without_invisible_controls`. `display_name(b"a\x1b\xe2\x80\xaetxt\xed\xa0\x80")` vale `"a<U+001B><U+202E>txt<U+D800>"`, `spell_name` sullo stesso input conserva `U+001B` e `U+202E`, `size(1536)` vale `"1.5 KiB"` e `unattributed(1000, 4096)` vale `-3096`. Il test usa le nuove esportazioni, ancora assenti.
+- [x] **Passo 2:** Implementare le cinque firme in `display.rs` spostando il codice della CLI e i suoi ausili privati. `display_name` combina la decodifica con la resa sicura. In `show.rs` delegare alle funzioni comuni, conservando il confine tra testo da mostrare e stringhe JSON. In `cli/scan.rs` importare `unattributed` e lasciare lì `largest`, che serve al riepilogo globale della CLI.
+- [x] **Passo 3:** Aggiungere il job macOS per modifiche a `unhoard-app`, `unhoard-core` o alla configurazione Cargo condivisa. `cargo check -p unhoard-app` e `cargo test -p unhoard-app` passano su macOS. `cargo nextest run -p unhoard-app -p unhoard` passa sul runner Windows con gli stessi test della CLI.
+- [x] **Passo 4:** Commit `Extract shared display helpers into unhoard-app`.
 
 ### Task 1.2 — Contratto dei formati locali e catalogo
 

@@ -23,7 +23,8 @@ permissions:
 jobs:
   core-macos:
     name: Core tests (macOS)
-    runs-on: macos-latest
+    # arm64 runners were often unavailable.
+    runs-on: macos-15-intel
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
