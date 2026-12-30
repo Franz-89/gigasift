@@ -18,3 +18,60 @@ fn dates_and_labels_follow_the_window_language() {
     assert_eq!(text(Locale::It, TextKey::Folders), "Cartelle");
     assert_eq!(text(Locale::En, TextKey::Folders), "Folders");
 }
+
+#[test]
+fn signed_space_is_localized_and_keeps_its_sign() {
+    use unhoard_app::text::space_status;
+    assert_eq!(
+        space_status(Locale::En, 1024, 2048),
+        ["Used: 1.0 KiB", "Unattributed space: −1.0 KiB"]
+    );
+    assert_eq!(
+        space_status(Locale::It, 2048, 1024),
+        ["Usati: 2,0 KiB", "Spazio non attribuito: +1,0 KiB"]
+    );
+    assert_eq!(
+        space_status(Locale::En, 0, 0)[1],
+        "Unattributed space: +0 B"
+    );
+}
+
+#[test]
+fn window_names_drives_and_counts_matches() {
+    use unhoard_app::{SearchState, host::VolumeSkipReason};
+
+    assert_eq!(text(Locale::It, TextKey::Volumes), "Dischi");
+    assert_eq!(text(Locale::It, TextKey::ChooseVolume), "Scegli un disco.");
+    assert_eq!(
+        text(Locale::It, TextKey::SkippedVolume(VolumeSkipReason::Locked)),
+        "Il disco è bloccato. Sbloccalo e riprova."
+    );
+    let status = TextKey::SearchStatus(SearchState {
+        found: 2,
+        running: false,
+        limited: false,
+    });
+    assert_eq!(text(Locale::It, status), "Trovati: 2");
+    assert_eq!(text(Locale::En, status), "Found: 2");
+}
+
+#[test]
+fn problem_text_ends_with_a_sentence_when_the_scan_is_lost() {
+    use unhoard_app::{Problem, ViewState};
+
+    let view = ViewState {
+        error: Some(Problem::ReadFailed),
+        no_scan_to_show: true,
+        ..ViewState::default()
+    };
+    for (locale, sentence) in [
+        (Locale::En, "There is no scan to show."),
+        (Locale::It, "Non c’è nessuna analisi da mostrare."),
+    ] {
+        let problem = text(locale, TextKey::Problem(Problem::ReadFailed));
+        assert_eq!(
+            view.problem_text(locale),
+            Some(format!("{problem} {sentence}"))
+        );
+    }
+}

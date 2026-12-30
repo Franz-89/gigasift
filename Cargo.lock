@@ -434,6 +434,9 @@ name = "unhoard-ui"
 version = "0.1.0"
 dependencies = [
  "embed-manifest",
+ "unhoard-app",
+ "unhoard-core",
+ "unhoard-win",
  "windows",
  "windows-core",
  "windows-sys 0.101.0",

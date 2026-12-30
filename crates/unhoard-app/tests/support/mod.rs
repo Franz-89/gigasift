@@ -120,8 +120,10 @@ impl Host for FakeHost {
             .join("/")
     }
 
-    fn local_date(&self, _: i64) -> Option<LocalDateTime> {
-        self.1.fetch_add(1, Ordering::Relaxed);
+    fn local_date(&self, unix_seconds: i64) -> Option<LocalDateTime> {
+        if unix_seconds != SCANNED_AT {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
         None
     }
 }
@@ -268,6 +270,8 @@ pub fn pair() -> Tree {
     tree(&[(2, 1, b"a", false, 8192), (3, 1, b"z", false, 0)])
 }
 
+const SCANNED_AT: i64 = 21;
+
 pub fn opened(target: ScanTarget, tree: Tree, save_due: bool) -> OpenedScan {
     OpenedScan {
         target,
@@ -275,7 +279,7 @@ pub fn opened(target: ScanTarget, tree: Tree, save_due: bool) -> OpenedScan {
             tree,
             meta: SnapshotMeta {
                 volume_id: 1,
-                taken_at: 21,
+                taken_at: SCANNED_AT,
                 cursor: vec![],
             },
             method: Method::Walk,

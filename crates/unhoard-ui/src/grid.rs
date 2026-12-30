@@ -1,0 +1,499 @@
+use unhoard_app::{Page, Row, SortColumn, Viewport};
+
+use crate::metrics::{Dpi, Point, Rect};
+
+const ROW: f32 = 24.0;
+const HEADER: f32 = 28.0;
+const TRACK: f32 = 12.0;
+const WHEEL_DELTA: i32 = 120;
+
+pub fn viewport_for(first: u64, body_px: u32, dpi: u32) -> Viewport {
+    viewport(first, body_px, Dpi::new(dpi))
+}
+
+pub(crate) fn viewport(first: u64, body_px: u32, dpi: Dpi) -> Viewport {
+    Viewport {
+        first,
+        limit: body_px.div_ceil(dpi.pixels(ROW).max(1) as u32).min(256) as u16,
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Scroll {
+    pub first: u64,
+    pub total: u64,
+    pub limit: u16,
+    pub(crate) wheel: i32,
+    pub grab: Option<f32>,
+}
+
+impl Scroll {
+    pub fn end(&self) -> u64 {
+        // The last, partly visible row is still reachable.
+        self.total.saturating_sub(u64::from(self.limit.max(1)))
+    }
+
+    pub fn move_to(&mut self, rank: u64) -> bool {
+        let rank = rank.min(self.end());
+        let moved = rank != self.first;
+        self.first = rank;
+        moved
+    }
+
+    pub fn wheel(&mut self, delta: i32, lines: u32) -> bool {
+        let ticks = self.wheel + delta;
+        self.wheel = ticks % WHEEL_DELTA;
+        let steps = i64::from(ticks / WHEEL_DELTA);
+        let lines = if lines == u32::MAX {
+            u32::from(self.limit)
+        } else {
+            lines
+        };
+        self.move_to(self.first.saturating_add_signed(-steps * i64::from(lines)))
+    }
+
+    pub fn track(&self, body: Rect) -> Option<(Rect, Rect)> {
+        if self.end() == 0 || body.height() <= ROW {
+            return None;
+        }
+        let track = Rect::new(body.right - TRACK, body.top, body.right, body.bottom);
+        let height =
+            (track.height() * f32::from(self.limit) / self.total as f32).clamp(ROW, track.height());
+        let top =
+            track.top + (track.height() - height) * (self.first as f64 / self.end() as f64) as f32;
+        Some((
+            track,
+            Rect::new(track.left + 3.0, top, track.right - 2.0, top + height),
+        ))
+    }
+
+    pub fn drag(&mut self, body: Rect, y: f32) -> bool {
+        let Some((track, thumb)) = self.track(body) else {
+            return false;
+        };
+        let Some(grab) = self.grab else { return false };
+        let travel = track.height() - thumb.height();
+        if travel <= 0.0 {
+            return false;
+        }
+        // Quantize only the pointer position. Keep the rank arithmetic exact.
+        let units = (travel * 256.0).round().max(1.0) as u128;
+        let offset = ((y - grab - track.top).clamp(0.0, travel) * 256.0).round() as u128;
+        self.move_to(((u128::from(self.end()) * offset + units / 2) / units) as u64)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PageWindow {
+    pub scroll: Scroll,
+    pub shown: Option<Page>,
+}
+
+impl PageWindow {
+    pub fn request(&self) -> Viewport {
+        Viewport {
+            first: self.scroll.first,
+            limit: self.scroll.limit,
+        }
+    }
+
+    pub fn resize(&mut self, limit: u16) -> bool {
+        let changed = self.scroll.limit != limit;
+        self.scroll.limit = limit;
+        self.scroll.move_to(self.scroll.first) || changed
+    }
+
+    pub fn row(&self, slot: usize) -> Option<&Row> {
+        self.shown.as_ref()?.rows.get(slot)
+    }
+
+    fn visible_slots(&self, limit: u16) -> u16 {
+        let (first, total) = self
+            .shown
+            .as_ref()
+            .map_or((self.scroll.first, self.scroll.total), |page| {
+                (page.first, page.total)
+            });
+        total.saturating_sub(first).min(u64::from(limit)) as u16
+    }
+
+    // Returns a corrected viewport if a collapse or resize moved the end.
+    pub fn receive(&mut self, page: Page) -> bool {
+        if page.first != self.scroll.first {
+            return false;
+        }
+        self.scroll.total = page.total;
+        if self.scroll.move_to(page.first) {
+            return true;
+        }
+        self.shown = Some(page);
+        false
+    }
+
+    pub fn reset(&mut self) {
+        let limit = self.scroll.limit;
+        *self = Self::default();
+        self.scroll.limit = limit;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GridLayout {
+    pub header: Rect,
+    pub body: Rect,
+    pub columns: [Option<Rect>; 5],
+    pub row_height: f32,
+    pub limit: u16,
+}
+
+pub(crate) const COLUMNS: [SortColumn; 5] = [
+    SortColumn::Name,
+    SortColumn::Allocated,
+    SortColumn::Share,
+    SortColumn::Files,
+    SortColumn::Modified,
+];
+
+impl GridLayout {
+    pub fn new(bounds: Rect, dpi: Dpi) -> Self {
+        let top = dpi.pixels(bounds.top + HEADER);
+        let row_px = dpi.pixels(ROW).max(1);
+        let body_px = ((dpi.pixels(bounds.bottom) - top).max(0) / row_px).min(256) * row_px;
+        let bottom = top + body_px;
+        let header = Rect::new(bounds.left, bounds.top, bounds.right - TRACK, dpi.dips(top));
+        let body = Rect::new(bounds.left, header.bottom, bounds.right, dpi.dips(bottom));
+        let mut widths = [180.0, 112.0, 106.0, 90.0, 148.0];
+        let available = header.width();
+        for index in [4, 3, 2, 1] {
+            if widths.iter().sum::<f32>() > available {
+                widths[index] = 0.0;
+            }
+        }
+        widths[0] = (available - widths[1..].iter().sum::<f32>()).max(0.0);
+        let mut left = header.left;
+        let columns = widths.map(|width| {
+            let rect = Rect::new(left, header.top, left + width, header.bottom);
+            left += width;
+            (width > 0.0).then_some(rect)
+        });
+        Self {
+            header,
+            body,
+            columns,
+            row_height: dpi.dips(row_px),
+            limit: viewport(0, body_px as u32, dpi).limit,
+        }
+    }
+
+    pub fn row(self, index: u16) -> Rect {
+        let top = self.body.top + f32::from(index) * self.row_height;
+        Rect::new(
+            self.body.left,
+            top,
+            self.header.right,
+            top + self.row_height,
+        )
+    }
+
+    pub fn slot_at(self, point: Point) -> Option<usize> {
+        (self.body.contains(point) && point.x < self.header.right)
+            .then(|| ((point.y - self.body.top) / self.row_height) as usize)
+    }
+
+    pub fn arrow(self, rect: Rect, row: &Row) -> Rect {
+        let right = self.columns[0].map_or(rect.left, |column| column.right);
+        let left = (rect.left + 6.0 + row.depth as f32 * 16.0).min((right - 44.0).max(rect.left));
+        Rect::new(left, rect.top, (left + 20.0).min(right), rect.bottom)
+    }
+}
+
+pub(crate) fn padded(rect: Rect) -> Rect {
+    rect.inset(8.0, 0.0)
+}
+
+use crate::{
+    gfx::{Graphics, TextStyle},
+    model::Model,
+    theme::Theme,
+};
+use unhoard_app::text::{TextKey, text};
+
+impl GridLayout {
+    pub fn paint(
+        self,
+        gfx: &mut Graphics,
+        model: &Model,
+        theme: Theme,
+    ) -> windows_core::Result<()> {
+        for index in 0..model.pages.visible_slots(self.limit) {
+            let rect = self.row(index);
+            let row = model.pages.row(usize::from(index));
+            let current = row.is_some_and(|row| model.current == Some(row.key));
+            if current {
+                let area = rect.inset(2.0, 1.0);
+                if !theme.high_contrast {
+                    gfx.round(area, 6.0, theme.surface.mix(theme.accent, 0.13));
+                }
+                gfx.round(
+                    Rect::new(
+                        area.left,
+                        area.top + 3.0,
+                        area.left + 3.0,
+                        area.bottom - 3.0,
+                    ),
+                    1.5,
+                    theme.accent,
+                );
+            } else if index % 2 == 0 && !theme.high_contrast {
+                gfx.fill(rect, theme.background.mix(theme.surface, 0.35));
+            }
+            if let Some(row) = row {
+                self.paint_row(gfx, row, rect, model, theme)?;
+            }
+        }
+        gfx.glass(self.header, 7.0, false);
+        for (index, column) in self.columns.into_iter().enumerate() {
+            if let Some(rect) = column {
+                let key = match COLUMNS[index] {
+                    SortColumn::Name => TextKey::Name,
+                    SortColumn::Allocated => TextKey::Allocated,
+                    SortColumn::Share => TextKey::Share,
+                    SortColumn::Files => TextKey::Files,
+                    SortColumn::Modified => TextKey::Modified,
+                };
+                let style = if numeric(index) {
+                    TextStyle::NumericHeader
+                } else {
+                    TextStyle::Header
+                };
+                gfx.styled(
+                    &text(model.locale, key),
+                    padded(rect),
+                    style,
+                    theme.secondary,
+                )?;
+            }
+        }
+        paint_scrollbar(gfx, &model.pages.scroll, self.body, theme);
+        Ok(())
+    }
+
+    fn paint_row(
+        self,
+        gfx: &mut Graphics,
+        row: &Row,
+        rect: Rect,
+        model: &Model,
+        theme: Theme,
+    ) -> windows_core::Result<()> {
+        let color = if model.outdated() {
+            theme.secondary
+        } else {
+            theme.text
+        };
+        let cells = [
+            &row.cells.name,
+            &row.cells.allocated,
+            &row.cells.share,
+            &row.cells.files,
+            &row.cells.modified,
+        ];
+        for (index, column) in self.columns.into_iter().enumerate() {
+            let Some(column) = column else { continue };
+            let mut cell = padded(Rect::new(column.left, rect.top, column.right, rect.bottom));
+            if index == 0 {
+                let arrow = self.arrow(rect, row);
+                if row.expandable {
+                    chevron(gfx, arrow, row.open, self.body.bottom, color);
+                }
+                cell.left = arrow.right + 3.0;
+                let name = cells[index];
+                if let Some(path) = &row.folder_path {
+                    let name_width = gfx.width(name).ceil();
+                    let path_cell = Rect::new(
+                        cell.left + name_width + 8.0,
+                        cell.top,
+                        cell.right,
+                        cell.bottom,
+                    );
+                    if path_cell.width() >= 28.0
+                        && let Some(suffix) =
+                            path_tail(path, path_cell.width(), |text| gfx.width(text))
+                    {
+                        gfx.text(&suffix, path_cell, theme.secondary)?;
+                    }
+                }
+            } else if index == 2
+                && let Some(share) = row.share
+            {
+                let bar_rect = Rect::new(
+                    cell.left,
+                    cell.bottom - 5.0,
+                    cell.right,
+                    (cell.bottom - 2.0).min(self.body.bottom),
+                );
+                bar(gfx, bar_rect, f32::from(share) / 10_000.0, theme);
+                cell.bottom -= 3.0;
+            }
+            let style = if numeric(index) {
+                TextStyle::Numeric
+            } else {
+                TextStyle::Body
+            };
+            gfx.styled(cells[index], cell, style, color)?;
+        }
+        Ok(())
+    }
+}
+
+fn numeric(index: usize) -> bool {
+    (1..=3).contains(&index)
+}
+
+fn path_tail(path: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Option<String> {
+    let full = format!("· {path}");
+    if measure(&full) <= width {
+        return Some(full);
+    }
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let tail = if trimmed.is_empty() {
+        path.get(..1).unwrap_or(path)
+    } else {
+        trimmed
+    };
+    if tail != path {
+        let shortened = format!("· {tail}");
+        if measure(&shortened) <= width {
+            return Some(shortened);
+        }
+    }
+    let mut best = None;
+    for (index, _) in tail.rmatch_indices(['/', '\\']) {
+        let candidate = format!("· …{}", &tail[index..]);
+        if measure(&candidate) > width {
+            break;
+        }
+        best = Some(candidate);
+    }
+    if best.is_some() {
+        return best;
+    }
+    let leaf = tail.rsplit(['/', '\\']).next()?;
+    let starts: Vec<_> = leaf.char_indices().map(|(index, _)| index).collect();
+    let index = starts.partition_point(|&start| measure(&format!("· …{}", &leaf[start..])) > width);
+    starts
+        .get(index)
+        .map(|&start| format!("· …{}", &leaf[start..]))
+}
+
+fn chevron(gfx: &mut Graphics, rect: Rect, open: bool, bottom: f32, color: crate::theme::Color) {
+    let x = rect.left + rect.width() * 0.5;
+    let y = rect.top + rect.height() * 0.5;
+    for offset in -3i32..=3 {
+        let edge = (3 - offset.abs()) as f32;
+        let offset = offset as f32;
+        let (x, y) = if open {
+            (x + offset, y + edge - 2.0)
+        } else {
+            (x + edge - 2.0, y + offset)
+        };
+        gfx.fill(Rect::new(x, y, x + 1.5, (y + 1.5).min(bottom)), color);
+    }
+}
+
+pub(crate) fn bar(gfx: &mut Graphics, rect: Rect, fraction: f32, theme: Theme) {
+    gfx.fill(rect, theme.border);
+    let rect = if theme.high_contrast {
+        let inside = rect.inset(1.0, 0.75);
+        gfx.fill(inside, theme.surface);
+        inside
+    } else {
+        rect
+    };
+    let fill = Rect::new(
+        rect.left,
+        rect.top,
+        rect.left + rect.width() * fraction.clamp(0.0, 1.0),
+        rect.bottom,
+    );
+    gfx.fill(fill, theme.accent);
+}
+
+pub(crate) fn paint_scrollbar(gfx: &mut Graphics, scroll: &Scroll, body: Rect, theme: Theme) {
+    if let Some((track, thumb)) = scroll.track(body) {
+        gfx.round(track.inset(3.0, 0.0), 3.0, theme.surface);
+        gfx.round(
+            thumb,
+            3.0,
+            if scroll.grab.is_some() || theme.high_contrast {
+                theme.text
+            } else {
+                theme.secondary
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_slots_only_cover_ranks_in_the_shown_projection() {
+        let mut pages = PageWindow::default();
+        pages.resize(10);
+        assert_eq!(pages.visible_slots(10), 0);
+        pages.receive(Page {
+            first: 0,
+            total: 3,
+            generation: 1,
+            revision: 1,
+            rows: Vec::new(),
+        });
+        assert_eq!(pages.visible_slots(10), 3);
+        pages.scroll.total = 100;
+        pages.scroll.move_to(50);
+        assert_eq!(pages.visible_slots(10), 3);
+        pages.receive(Page {
+            first: 50,
+            total: 100,
+            generation: 1,
+            revision: 1,
+            rows: Vec::new(),
+        });
+        assert_eq!(pages.visible_slots(10), 10);
+    }
+
+    #[test]
+    fn long_search_paths_keep_the_last_folder() {
+        let measure = |text: &str| text.chars().count() as f32;
+        assert_eq!(
+            path_tail("Sample/Projects/Studio", 18.0, measure).as_deref(),
+            Some("· …/Studio")
+        );
+        assert_eq!(
+            path_tail("Sample/Projects/Studio", 8.0, measure).as_deref(),
+            Some("· …tudio")
+        );
+        assert_eq!(
+            path_tail("Sample/Projects/Studio", 60.0, measure).as_deref(),
+            Some("· Sample/Projects/Studio")
+        );
+    }
+
+    #[test]
+    fn narrow_search_paths_keep_the_mount_name_before_trailing_separators() {
+        let measure = |text: &str| text.chars().count() as f32;
+        for (path, width, expected) in [
+            (r"\\server\very-long-share\", 14.0, "· …-long-share"),
+            (r"\\?\Volume{sample}\", 10.0, "· …sample}"),
+            ("C:/Projects\\/", 12.0, "· …/Projects"),
+            (r"C:\", 4.0, "· C:"),
+            (r"C:\", 8.0, "· C:\\"),
+            ("/", 3.0, "· /"),
+            ("//", 3.0, "· /"),
+        ] {
+            assert_eq!(path_tail(path, width, measure).as_deref(), Some(expected));
+        }
+    }
+}

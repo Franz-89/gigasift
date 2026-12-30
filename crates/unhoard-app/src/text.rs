@@ -2,6 +2,7 @@
 
 use unhoard_core::scan::{FullScanReason, Method};
 
+use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
 use crate::session::{Phase, Problem, SearchState, Warning};
 
@@ -15,9 +16,27 @@ pub enum Locale {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextKey {
+    AppName,
+    StartupFailed,
+    Volumes,
+    ChooseVolume,
+    ListingVolumes,
+    NoVolumes,
+    Refresh,
+    Cancel,
+    ScanAgain,
+    FreeSpace(u64),
+    Items(u64),
+    Unreadable(u64),
+    LastScan(Option<LocalDateTime>),
+    PreviousRows,
+    LoadingRows,
+    NoRows,
+    Searching,
     Folders,
     Search,
     SearchStatus(SearchState),
+    SearchLimited,
     Name,
     Allocated,
     Share,
@@ -30,21 +49,76 @@ pub enum TextKey {
     Fallback(Problem),
     Problem(Problem),
     NoScanToShow,
+    NoScanHeading,
     Warning(Warning),
 }
 
 pub fn text(locale: Locale, key: TextKey) -> String {
     let (it, en) = match key {
+        TextKey::AppName => ("Unhoard", "Unhoard"),
+        TextKey::StartupFailed => (
+            "La finestra si è interrotta. Riapri Unhoard.",
+            "The window stopped. Reopen Unhoard.",
+        ),
+        TextKey::Volumes => ("Dischi", "Drives"),
+        TextKey::ChooseVolume => ("Scegli un disco.", "Choose a drive."),
+        TextKey::ListingVolumes => ("Ricerca dei dischi…", "Looking for drives…"),
+        TextKey::NoVolumes => (
+            "Nessun disco trovato. Collega un disco e premi Aggiorna.",
+            "No drives found. Connect a drive and press Refresh.",
+        ),
+        TextKey::Refresh => ("Aggiorna", "Refresh"),
+        TextKey::Cancel => ("Annulla", "Cancel"),
+        TextKey::ScanAgain => ("Avvia analisi", "Start scan"),
+        TextKey::FreeSpace(free) => {
+            let free = format_size(locale, free);
+            return match locale {
+                Locale::It => format!("Liberi: {free}"),
+                Locale::En => format!("Free: {free}"),
+            };
+        }
+        TextKey::Items(count) => {
+            let count = grouped(locale, count);
+            return match locale {
+                Locale::It => format!("Elementi: {count}"),
+                Locale::En => format!("Items: {count}"),
+            };
+        }
+        TextKey::Unreadable(count) => {
+            let count = grouped(locale, count);
+            return match locale {
+                Locale::It => format!("Non leggibili: {count}"),
+                Locale::En => format!("Unreadable: {count}"),
+            };
+        }
+        TextKey::LastScan(date) => {
+            let date = format_date(locale, date);
+            return match locale {
+                Locale::It => format!("Ultima analisi: {date}"),
+                Locale::En => format!("Last scan: {date}"),
+            };
+        }
+        TextKey::PreviousRows => (
+            "Righe dell’analisi precedente",
+            "Rows from the previous scan",
+        ),
+        TextKey::LoadingRows => ("Caricamento delle righe…", "Loading rows…"),
+        TextKey::NoRows => ("Nessun elemento.", "No items."),
+        TextKey::Searching => ("Ricerca in corso…", "Searching…"),
         TextKey::Folders => ("Cartelle", "Folders"),
         TextKey::Search => ("Cerca", "Search"),
         TextKey::SearchStatus(state) => return search_status(locale, state),
+        TextKey::SearchLimited => (
+            "Primi 10.000 nell’ordine scelto",
+            "First 10,000 in the chosen order",
+        ),
         TextKey::Name => ("Nome", "Name"),
         TextKey::Allocated => ("Spazio su disco", "Size on disk"),
         TextKey::Share => ("%", "%"),
         TextKey::Files => ("File", "Files"),
         TextKey::Modified => ("Modificato", "Modified"),
         TextKey::Phase(Phase::Choose) => (
-            "Scegli un volume o una cartella.",
+            "Scegli un disco o una cartella.",
             "Choose a drive or folder.",
         ),
         TextKey::Phase(Phase::Scanning) => ("Analisi in corso…", "Scanning…"),
@@ -55,7 +129,7 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::Method(Method::FileIndex) => ("Analisi rapida", "Quick scan"),
         TextKey::Method(Method::Walk) => ("Analisi cartella per cartella", "Folder-by-folder scan"),
         TextKey::FullScan(FullScanReason::NoSnapshot) => (
-            "È la prima analisi di questo volume.",
+            "È la prima analisi di questo disco.",
             "This is the first scan of this drive.",
         ),
         TextKey::FullScan(FullScanReason::SnapshotUnusable) => (
@@ -63,7 +137,7 @@ pub fn text(locale: Locale, key: TextKey) -> String {
             "The saved scan could not be opened. Scanning again.",
         ),
         TextKey::FullScan(FullScanReason::VolumeChanged) => (
-            "Il volume è cambiato. Rifacciamo l’analisi.",
+            "Il disco è cambiato. Rifacciamo l’analisi.",
             "The drive changed. Scanning again.",
         ),
         TextKey::FullScan(FullScanReason::HistoryLost) => (
@@ -78,19 +152,19 @@ pub fn text(locale: Locale, key: TextKey) -> String {
             ("Analisi completa richiesta.", "A full scan was requested.")
         }
         TextKey::FullScan(FullScanReason::NotSupported) => (
-            "Questo volume richiede un’analisi completa.",
+            "Questo disco richiede un’analisi completa.",
             "This drive needs a full scan.",
         ),
         TextKey::SkippedVolume(VolumeSkipReason::Locked) => (
-            "Il volume è bloccato. Sbloccalo e riprova.",
+            "Il disco è bloccato. Sbloccalo e riprova.",
             "The drive is locked. Unlock it and try again.",
         ),
         TextKey::SkippedVolume(VolumeSkipReason::NotResponding) => (
-            "Il volume non risponde. Controlla che sia collegato e riprova.",
+            "Il disco non risponde. Controlla che sia collegato e riprova.",
             "The drive is not responding. Check its connection and try again.",
         ),
         TextKey::SkippedVolume(VolumeSkipReason::Unreadable) => (
-            "Impossibile leggere il volume. Controlla il collegamento e riprova.",
+            "Impossibile leggere il disco. Controlla il collegamento e riprova.",
             "The drive could not be read. Check its connection and try again.",
         ),
         TextKey::Fallback(Problem::AccessDenied) => (
@@ -102,11 +176,11 @@ pub fn text(locale: Locale, key: TextKey) -> String {
             "The quick scan could not finish. The scan will continue folder by folder.",
         ),
         TextKey::Problem(Problem::NotFound) => (
-            "Il volume o la cartella non è disponibile. Scegline un altro.",
+            "Il disco o la cartella non è disponibile. Scegli un’altra posizione.",
             "The drive or folder is unavailable. Choose another one.",
         ),
         TextKey::Problem(Problem::VolumeChanged) => (
-            "Il volume è cambiato. Selezionalo di nuovo.",
+            "Il disco è cambiato. Selezionalo di nuovo.",
             "The drive changed. Select it again.",
         ),
         TextKey::Problem(Problem::InvalidPath) => (
@@ -118,11 +192,11 @@ pub fn text(locale: Locale, key: TextKey) -> String {
             "Access was denied. Check permissions or choose another folder.",
         ),
         TextKey::Problem(Problem::Unsupported) => (
-            "Impossibile analizzare questa posizione. Scegli un altro volume o cartella.",
+            "Impossibile analizzare questa posizione. Scegli un altro disco o cartella.",
             "This location cannot be scanned. Choose another drive or folder.",
         ),
         TextKey::Problem(Problem::ReadFailed) => (
-            "La lettura si è interrotta. Controlla il volume e riprova.",
+            "La lettura si è interrotta. Controlla il disco e riprova.",
             "Reading stopped. Check the drive and try again.",
         ),
         TextKey::Problem(Problem::RescanRequired) => (
@@ -134,9 +208,10 @@ pub fn text(locale: Locale, key: TextKey) -> String {
             "The app stopped the scan. Close and reopen the window.",
         ),
         TextKey::NoScanToShow => (
-            "Non c’è nulla da mostrare. Puoi avviare una nuova analisi.",
-            "There’s nothing to show. You can start a new scan.",
+            "Non c’è nessuna analisi da mostrare.",
+            "There is no scan to show.",
         ),
+        TextKey::NoScanHeading => ("Nessuna analisi da mostrare", "No scan to show"),
         TextKey::Warning(Warning::SaveFailed) => (
             "Impossibile salvare l’analisi. Il prossimo aggiornamento riproverà.",
             "The scan could not be saved. The next refresh will try again.",
@@ -149,23 +224,77 @@ pub fn text(locale: Locale, key: TextKey) -> String {
     .to_owned()
 }
 
+pub(crate) fn grouped(locale: Locale, value: u64) -> String {
+    let digits = value.to_string();
+    let separator = match locale {
+        Locale::It => '.',
+        Locale::En => ',',
+    };
+    let mut formatted = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push(separator);
+        }
+        formatted.push(digit);
+    }
+    formatted
+}
+
+pub fn format_size(locale: Locale, bytes: u64) -> String {
+    let mut formatted = display::size(bytes);
+    if locale == Locale::It
+        && let Some(decimal) = formatted.find('.')
+    {
+        formatted.replace_range(decimal..decimal + 1, ",");
+    }
+    formatted
+}
+
+fn used_space(locale: Locale, used: u64) -> String {
+    let used = format_size(locale, used);
+    match locale {
+        Locale::It => format!("Usati: {used}"),
+        Locale::En => format!("Used: {used}"),
+    }
+}
+
+pub fn volume_sizes(locale: Locale, total: u64, free: u64) -> [String; 2] {
+    [
+        format_size(locale, total),
+        used_space(locale, total.saturating_sub(free)),
+    ]
+}
+
+pub fn volume_fill(total: u64, free: u64) -> Option<u16> {
+    crate::parent_share(total.saturating_sub(free), total)
+}
+
+pub fn space_status(locale: Locale, used: u64, allocated: u64) -> [String; 2] {
+    let gap = unattributed(used, allocated);
+    let sign = if gap < 0 { '−' } else { '+' };
+    let gap = format_size(locale, gap.unsigned_abs() as u64);
+    [
+        used_space(locale, used),
+        match locale {
+            Locale::It => format!("Spazio non attribuito: {sign}{gap}"),
+            Locale::En => format!("Unattributed space: {sign}{gap}"),
+        },
+    ]
+}
+
 fn search_status(locale: Locale, state: SearchState) -> String {
-    let found = state.found;
+    let found = grouped(locale, state.found);
     let mut message = match locale {
-        Locale::It => format!("Trovati {found}"),
-        Locale::En => format!("Found {found}"),
+        Locale::It => format!("Trovati: {found}"),
+        Locale::En => format!("Found: {found}"),
     };
     if state.running {
-        message.push_str(match locale {
-            Locale::It => " · Ricerca in corso…",
-            Locale::En => " · Searching…",
-        });
+        message.push_str(" · ");
+        message.push_str(&text(locale, TextKey::Searching));
     }
     if state.limited {
-        message.push_str(match locale {
-            Locale::It => " · Primi 10.000 nell’ordine scelto",
-            Locale::En => " · First 10,000 in the chosen order",
-        });
+        message.push_str(" · ");
+        message.push_str(&text(locale, TextKey::SearchLimited));
     }
     message
 }

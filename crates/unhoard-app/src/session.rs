@@ -8,7 +8,7 @@ use std::thread::Thread;
 
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
-use crate::host::{Host, ScanTarget, VolumeListing};
+use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::text::{Locale, TextKey, text};
 use crate::worker::ProgressClock;
@@ -92,6 +92,7 @@ pub struct ScanInfo {
     pub folders: u64,
     pub unreadable: u64,
     pub scanned_at: i64,
+    pub local_scan_time: Option<LocalDateTime>,
     pub saved_at: Option<i64>,
 }
 
@@ -345,7 +346,15 @@ impl WindowApp {
     }
 
     pub fn try_event(&mut self) -> Option<Envelope> {
-        while let Ok(mut envelope) = self.events.try_recv() {
+        let mut remaining = usize::MAX;
+        self.try_event_in(&mut remaining)
+    }
+
+    /// Counts discarded events against the same budget as visible events.
+    pub fn try_event_in(&mut self, remaining: &mut usize) -> Option<Envelope> {
+        while *remaining > 0 {
+            let mut envelope = self.events.try_recv().ok()?;
+            *remaining -= 1;
             match envelope.event {
                 Event::ActionSpace | Event::Volumes { .. } | Event::Stopped => {
                     envelope.session = self.view.session;

@@ -101,6 +101,7 @@ fn queued_pages_and_ready_events_cannot_cross_sessions() {
         folders: 0,
         unreadable: 0,
         scanned_at: 0,
+        local_scan_time: None,
         saved_at: None,
     });
     queue(&outbox, 0, ready.clone());
