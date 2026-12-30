@@ -224,7 +224,7 @@ pub fn text(locale: Locale, key: TextKey) -> String {
     .to_owned()
 }
 
-fn grouped(locale: Locale, value: u64) -> String {
+pub(crate) fn grouped(locale: Locale, value: u64) -> String {
     let digits = value.to_string();
     let separator = match locale {
         Locale::It => '.',

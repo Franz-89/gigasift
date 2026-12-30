@@ -37,7 +37,7 @@ fn signed_space_is_localized_and_keeps_its_sign() {
 }
 
 #[test]
-fn round_two_window_names_drives_and_counts_matches() {
+fn window_names_drives_and_counts_matches() {
     use unhoard_app::{SearchState, host::VolumeSkipReason};
 
     assert_eq!(text(Locale::It, TextKey::Volumes), "Dischi");

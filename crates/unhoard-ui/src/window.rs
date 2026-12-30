@@ -1119,7 +1119,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_two_edit_returns_focus_to_the_parent_before_it_goes_away() {
+    fn edit_returns_focus_to_the_parent_before_it_goes_away() {
         assert!(SearchEdit::focus_parent(true, false, true));
         assert!(SearchEdit::focus_parent(true, true, false));
         assert!(!SearchEdit::focus_parent(false, false, false));
@@ -1127,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn round_two_edit_uses_the_same_font_family_as_directwrite() {
+    fn edit_uses_the_same_font_family_as_directwrite() {
         for variable in [false, true] {
             let native = windows_core::PCWSTR(SearchEdit::font_face(variable));
             let drawn = crate::gfx::ui_font_family(variable);
@@ -1137,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn round_two_unbound_window_drop_detaches_the_worker_wake() {
+    fn unbound_window_drop_detaches_the_worker_wake() {
         let wake = Arc::new(Wake::new(1usize as HWND));
         let window = Window {
             instance: null_mut(),

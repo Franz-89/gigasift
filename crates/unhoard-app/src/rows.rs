@@ -8,7 +8,7 @@ use unhoard_core::tree::{NodeId, Tree};
 
 use crate::display::display_name;
 use crate::host::Host;
-use crate::text::{Locale, format_date, format_share, format_size};
+use crate::text::{Locale, format_date, format_share, format_size, grouped};
 
 #[cfg(test)]
 mod tests;
@@ -451,7 +451,7 @@ pub(crate) fn format_row(
             name: display_name(tree.name(node)),
             allocated: format_size(locale, totals.allocated),
             share: format_share(locale, share),
-            files: totals.files.to_string(),
+            files: grouped(locale, totals.files),
             modified: format_date(locale, modified.and_then(|time| host.local_date(time))),
         },
     }

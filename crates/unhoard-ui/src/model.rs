@@ -8,6 +8,7 @@ use unhoard_app::{
     host::ScanTarget,
     text::{Locale, TextKey},
 };
+use unhoard_core::scan::{FullScanReason, Method};
 
 use crate::{
     background::EVENT_BATCH,
@@ -20,7 +21,8 @@ pub(crate) const SEARCH_PAUSE: Duration = Duration::from_millis(180);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RefreshState {
     pub has_target: bool,
-    pub valid_volume: bool,
+    /// A volume with a valid scan by its file index, so that its changes are read at once.
+    pub quick_volume: bool,
     pub busy: bool,
     pub since_refresh: Option<Duration>,
 }
@@ -45,7 +47,7 @@ pub fn on_refresh_trigger(state: RefreshState, trigger: RefreshTrigger) -> Refre
         RefreshTrigger::Manual if state.has_target && state.busy => Queue,
         RefreshTrigger::Manual if state.has_target => Start,
         RefreshTrigger::Return
-            if state.valid_volume
+            if state.quick_volume
                 && !state.busy
                 && state
                     .since_refresh
@@ -172,19 +174,28 @@ impl Model {
         let mut notices = Vec::new();
         if self.folders() {
             notices.extend(self.view.error.map(TextKey::Problem));
-            notices.extend(self.previous().then_some(TextKey::PreviousRows));
-            if matches!(self.view.phase, Phase::Refreshing | Phase::Saving) {
-                notices.push(TextKey::Phase(self.view.phase));
-            }
+            notices.extend(self.outdated().then_some(TextKey::PreviousRows));
         }
         notices.extend(self.view.warning.map(TextKey::Warning));
-        notices.extend(
+        notices.extend(self.view.fallback.map(TextKey::Fallback).or_else(|| {
             self.view
-                .fallback
-                .map(TextKey::Fallback)
-                .or_else(|| self.view.scan?.full_scan_reason.map(TextKey::FullScan)),
-        );
+                .scan?
+                .full_scan_reason
+                .filter(|reason| {
+                    // Nothing went wrong here.
+                    !matches!(
+                        reason,
+                        FullScanReason::NoSnapshot | FullScanReason::Requested
+                    )
+                })
+                .map(TextKey::FullScan)
+        }));
         notices
+    }
+
+    /// Old rows that no running refresh is about to replace.
+    pub fn outdated(&self) -> bool {
+        self.view.phase == Phase::Error && self.previous()
     }
 
     pub fn previous(&self) -> bool {
@@ -390,7 +401,11 @@ impl Controller {
         let model = &self.model;
         let state = RefreshState {
             has_target: !model.choose && model.view.target.is_some(),
-            valid_volume: model.folders()
+            quick_volume: !model.choose
+                && model
+                    .view
+                    .scan
+                    .is_some_and(|scan| scan.method == Method::FileIndex)
                 && model.view.error.is_none()
                 && matches!(model.view.target, Some(ScanTarget::Volume { .. })),
             busy: model.busy() || self.actions.0.contains(&Command::Refresh),

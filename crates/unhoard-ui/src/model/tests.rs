@@ -1,5 +1,6 @@
 use super::*;
 use unhoard_app::{Page, Viewport, host::VolumeSkipReason};
+use unhoard_core::scan::{FullScanReason, Method};
 
 fn page(first: u64, total: u64) -> Page {
     Page {
@@ -153,7 +154,7 @@ fn skipped_volume_has_a_reason_and_cannot_start_a_scan() {
 }
 
 #[test]
-fn round_two_clearing_search_restores_the_scrolled_view_after_geometry() {
+fn clearing_search_restores_the_scrolled_view_after_geometry() {
     let mut controller = fixture::controller();
     fixture::open(&mut controller);
     assert!(controller.model.pages.scroll.move_to(50));
@@ -183,7 +184,7 @@ fn round_two_clearing_search_restores_the_scrolled_view_after_geometry() {
 }
 
 #[test]
-fn round_two_return_pauses_after_open_and_coalesces_with_f5() {
+fn return_pauses_after_open_and_coalesces_with_f5() {
     let mut controller = fixture::controller();
     fixture::open(&mut controller);
     let now = Instant::now();
@@ -206,7 +207,7 @@ fn round_two_return_pauses_after_open_and_coalesces_with_f5() {
 }
 
 #[test]
-fn round_two_back_clears_refresh_state() {
+fn back_clears_refresh_state() {
     let mut controller = fixture::controller();
     fixture::open(&mut controller);
     controller.refresh(RefreshTrigger::Manual, Instant::now());
@@ -216,7 +217,7 @@ fn round_two_back_clears_refresh_state() {
 }
 
 #[test]
-fn round_two_back_hides_stale_scan_errors_but_keeps_worker_failure() {
+fn back_hides_stale_scan_errors_but_keeps_worker_failure() {
     for mut controller in [
         fixture::controller(),
         fixture::discarding_controller(Locale::En),
@@ -236,7 +237,7 @@ fn round_two_back_hides_stale_scan_errors_but_keeps_worker_failure() {
 }
 
 #[test]
-fn round_two_saving_has_a_notice_and_blocks_another_refresh() {
+fn saving_takes_no_space_from_the_rows_and_blocks_another_refresh() {
     use std::sync::atomic::Ordering;
     let (mut controller, gate) = fixture::saving_controller();
     fixture::open(&mut controller);
@@ -245,12 +246,12 @@ fn round_two_saving_has_a_notice_and_blocks_another_refresh() {
     let session = controller.model.view.session;
     controller.refresh(RefreshTrigger::Return, Instant::now() + RETURN_PAUSE);
     gate.store(true, Ordering::Release);
-    assert!(notices.contains(&unhoard_app::text::TextKey::Phase(Phase::Saving)));
+    assert!(notices.is_empty());
     assert_eq!(controller.model.view.session, session);
 }
 
 #[test]
-fn round_two_notice_takes_only_its_own_space_below_the_rows() {
+fn notice_takes_only_its_own_space_below_the_rows() {
     use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
     let mut controller = fixture::controller();
     fixture::open(&mut controller);
@@ -277,7 +278,7 @@ fn round_two_notice_takes_only_its_own_space_below_the_rows() {
 }
 
 #[test]
-fn round_two_italian_rows_use_decimal_commas() {
+fn italian_rows_use_decimal_commas() {
     let mut controller = fixture::controller_in(Locale::It);
     fixture::open(&mut controller);
     let row = controller.model.pages.row(0).unwrap();
@@ -322,4 +323,35 @@ fn resize_shows_worker_failure_in_the_same_layout() {
         y: layout.action.top + 1.0,
     };
     assert!(layout.hit(&controller.model, action).is_none());
+}
+
+#[test]
+fn a_refresh_and_a_first_scan_leave_the_rows_as_they_are() {
+    let mut controller = fixture::controller();
+    fixture::open(&mut controller);
+    for reason in [FullScanReason::NoSnapshot, FullScanReason::Requested] {
+        controller
+            .model
+            .view
+            .scan
+            .as_mut()
+            .unwrap()
+            .full_scan_reason = Some(reason);
+        assert!(controller.model.notices().is_empty());
+    }
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    assert_eq!(controller.model.view.phase, Phase::Refreshing);
+    assert!(controller.model.notices().is_empty());
+}
+
+#[test]
+fn return_refreshes_only_a_scan_that_can_read_its_changes() {
+    for (method, sessions) in [(Method::FileIndex, 1), (Method::Walk, 0)] {
+        let mut controller = fixture::controller();
+        fixture::open(&mut controller);
+        controller.model.view.scan.as_mut().unwrap().method = method;
+        let session = controller.model.view.session;
+        controller.refresh(RefreshTrigger::Return, Instant::now() + RETURN_PAUSE);
+        assert_eq!(controller.model.view.session, session + sessions);
+    }
 }

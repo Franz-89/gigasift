@@ -286,7 +286,7 @@ impl GridLayout {
         model: &Model,
         theme: Theme,
     ) -> windows_core::Result<()> {
-        let color = if model.previous() {
+        let color = if model.outdated() {
             theme.secondary
         } else {
             theme.text

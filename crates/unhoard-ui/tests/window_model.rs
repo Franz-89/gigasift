@@ -9,7 +9,7 @@ use unhoard_ui::{
 fn focus_and_f5_coalesce_without_reopening_a_dialog() {
     let ready = RefreshState {
         has_target: true,
-        valid_volume: true,
+        quick_volume: true,
         ..Default::default()
     };
     assert_eq!(on_refresh_trigger(ready, Manual), Start);
@@ -42,7 +42,7 @@ fn a_large_scroll_position_keeps_its_last_row() {
 fn return_refresh_respects_the_pause_and_requires_a_volume() {
     let volume = RefreshState {
         has_target: true,
-        valid_volume: true,
+        quick_volume: true,
         since_refresh: Some(Duration::from_secs(2)),
         ..Default::default()
     };
@@ -53,7 +53,7 @@ fn return_refresh_respects_the_pause_and_requires_a_volume() {
     };
     assert_eq!(on_refresh_trigger(settled, Return), Start);
     let folder = RefreshState {
-        valid_volume: false,
+        quick_volume: false,
         ..settled
     };
     assert_eq!(on_refresh_trigger(folder, Return), Ignore);

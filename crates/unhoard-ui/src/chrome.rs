@@ -264,6 +264,9 @@ fn status_lines(model: &Model, width: f32, measure: &mut Text) -> Vec<String> {
         ),
         (3, label(TextKey::LastScan(scan.local_scan_time))),
     ];
+    if model.busy() {
+        entries.insert(0, (9, label(TextKey::Phase(model.view.phase))));
+    }
     if let Some(used) = scan.used_bytes {
         let [used, gap] = space_status(model.locale, used, scan.allocated);
         entries.extend([(2, used), (1, gap)]);
