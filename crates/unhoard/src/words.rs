@@ -35,7 +35,7 @@ use unhoard_win::act::places::PlacesError;
 use unhoard_win::act::{Altered, LeftOut, NoArchive, NotBegun, Unkept, Withheld};
 use unhoard_win::locate;
 
-use crate::show::spelled;
+use crate::show::disk;
 
 #[cfg(test)]
 mod tests;
@@ -666,6 +666,34 @@ pub fn scan_not_saved(why: &str) -> String {
     format!("the scan was not saved: {why}")
 }
 
+pub const SAVING_SCAN: &str = "Saving the scan";
+pub const PREPARING_SEARCH: &str = "Preparing the search";
+pub const PROJECT_INTERNALS_LEFT_OUT: &str =
+    "what tools keep inside projects, such as node_modules, target and .git, was not searched";
+
+/// While nothing is to be counted: the seconds show that the work goes on.
+pub fn looking(seconds: u64) -> String {
+    format!("Looking for what could be removed: {seconds} s")
+}
+
+/// The estimate of a zip, `of` which there are, and how far it has got.
+pub fn estimating_zip(
+    number: usize,
+    of: usize,
+    entries: u64,
+    read: u64,
+    to_read: u64,
+    size: Sizes,
+) -> String {
+    let done = estimating(number, of);
+    if to_read > 0 {
+        format!("{done}, {} of {} read", size(read), size(to_read))
+    } else {
+        let entries = counted(entries, "entry", "entries");
+        format!("{done}, {entries} looked at")
+    }
+}
+
 /// Why nothing can be kept between runs.
 pub const NO_LOCAL_APP_DATA: &str = "LOCALAPPDATA does not name a folder";
 
@@ -772,7 +800,7 @@ pub fn withheld(why: &Withheld, size: Sizes) -> String {
         }
         Withheld::CopyUnread { path, why } => format!(
             "the copy that was to stay could not be checked, try again: {} {}",
-            spelled(path),
+            disk(path),
             altered(why)
         ),
         Withheld::Copy(why) => format!("this copy {}", mismatched(why)),
@@ -794,13 +822,13 @@ pub fn withheld(why: &Withheld, size: Sizes) -> String {
         }
         Withheld::Partial { file, why } => format!(
             "an unfinished zip is left, delete it: {} ({})",
-            spelled(file),
+            disk(file),
             withheld(why, size)
         ),
         Withheld::ArchiveStays { archive, why } => format!(
             "the zip was made but the folder was not moved, delete the zip before trying again: \
              {} ({})",
-            spelled(archive),
+            disk(archive),
             match &**why {
                 // Not "no zip was made" of the one that is named here.
                 Withheld::Zip(error) => archive_error(error, size),
@@ -836,12 +864,12 @@ pub fn unkept(why: &Unkept) -> String {
         }
         Unkept::Archive { path, why } => format!(
             "it stays in the Recycle Bin, as its zip {} {}",
-            spelled(path),
+            disk(path),
             altered(why)
         ),
         Unkept::Copy { path, why } => format!(
             "it stays in the Recycle Bin, as the copy that stayed, {}, {}",
-            spelled(path),
+            disk(path),
             altered(why)
         ),
     }
@@ -911,7 +939,7 @@ fn cannot_keep(total: u64, first: Option<(&Path, ZipReason)>) -> String {
     };
     // With one, it is that one; with more, it stands for the others.
     let join = if total == 1 { ":" } else { ", such as" };
-    format!("{text}{join} {} ({})", spelled(path), zip_reason(why))
+    format!("{text}{join} {} ({})", disk(path), zip_reason(why))
 }
 
 /// Why a zip was not made. Of the entries that cannot be kept only the first is told.
@@ -925,10 +953,10 @@ pub fn archive_error(error: &unhoard_archive::Error, size: Sizes) -> String {
         ErrorKind::Cancelled => "cancelled".to_owned(),
         ErrorKind::InUse(path) => format!(
             "another program is using a file, close it and try again: {}",
-            spelled(path)
+            disk(path)
         ),
         ErrorKind::Changed(path) => {
-            format!("something changed while being zipped: {}", spelled(path))
+            format!("something changed while being zipped: {}", disk(path))
         }
         ErrorKind::NoSpace { needed, free } => format!(
             "not enough free space for the zip: {} needed, {} free",
@@ -938,19 +966,19 @@ pub fn archive_error(error: &unhoard_archive::Error, size: Sizes) -> String {
         ErrorKind::DiskFull => "the disk is full, free some space and try again".to_owned(),
         ErrorKind::Exists(path) => format!(
             "a file is already there with the name of the zip, move it first: {}",
-            spelled(path)
+            disk(path)
         ),
         ErrorKind::Corrupt(path) => {
-            format!("the zip did not pass the check: {}", spelled(path))
+            format!("the zip did not pass the check: {}", disk(path))
         }
         ErrorKind::Io { path, source } => {
-            format!("could not read or write {}: {source}", spelled(path))
+            format!("could not read or write {}: {source}", disk(path))
         }
     };
     match &error.leftover {
         Some(path) => format!(
             "{text} (an unfinished file is left, delete it: {})",
-            spelled(path)
+            disk(path)
         ),
         None => text,
     }
@@ -1012,7 +1040,7 @@ pub fn not_begun(why: &NotBegun) -> String {
             path, refusal: why, ..
         } => format!(
             "something became protected, review the list again: {} ({})",
-            spelled(path),
+            disk(path),
             refusal(*why)
         ),
         NotBegun::Warned {
@@ -1021,7 +1049,7 @@ pub fn not_begun(why: &NotBegun) -> String {
             ..
         } => format!(
             "there is a new warning, review the list again: {} ({})",
-            spelled(path),
+            disk(path),
             warning(*found)
         ),
         NotBegun::Log(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1054,11 +1082,11 @@ pub fn places_error(why: &PlacesError) -> String {
         }
         PlacesError::Unreadable(path) => format!(
             "nothing can be done here, as a protected folder cannot be checked: {}",
-            spelled(path)
+            disk(path)
         ),
         PlacesError::NotInTree(path) => format!(
             "the scan is out of date, scan again: it lacks {}",
-            spelled(path)
+            disk(path)
         ),
     }
 }
@@ -1375,7 +1403,9 @@ pub fn what_happens(suggestion: &Suggestion) -> String {
         Proposed::EmptyRecycleBin | Proposed::Choose | Proposed::Explain => after,
     };
     match suggestion.synced {
-        true => format!("{text}; it is synced, so it is removed from the cloud too"),
+        true => format!(
+            "{text}; it is synced, so deleting it here deletes it on your other devices too"
+        ),
         false => text,
     }
 }
@@ -1391,6 +1421,7 @@ pub fn unlocated_name(error: &io::Error) -> &'static str {
         locate::Refusal::Nul => "null_character",
         locate::Refusal::Wildcard => "wildcard",
         locate::Refusal::Device => "device",
+        locate::Refusal::DotOrSpace => "ends_in_dot_or_space",
         locate::Refusal::Root => "volume_root",
         locate::Refusal::MountedVolume => "mounted_volume",
         locate::Refusal::NotAFolder => "not_a_folder",
@@ -1503,6 +1534,18 @@ pub fn not_asked(why: &str) -> String {
 }
 
 pub const NOT_ASKED_NAME: &str = "not_asked";
+/// What reading commands say of a typed name that Windows would take for another one.
+pub const WRITE_IN_FULL: &str = r"a name ends in a dot or a space, which Windows would leave out: write \\?\ before the whole path to mean the name as it is";
+
+/// Why an entry is left for its name.
+pub fn not_acted_on(why: &str) -> String {
+    format!("Unhoard does not remove or zip it: {why}")
+}
+
+/// Of a copy that can be neither removed nor relied on.
+pub const UNOPENABLE_STAYS: &str =
+    "that one cannot be the copy that stays: Unhoard cannot read it by its name";
+
 /// Of an entry that was refused for its name.
 pub const UNOPENABLE_NAME: &str = "unopenable_name";
 

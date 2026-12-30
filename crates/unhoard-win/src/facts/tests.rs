@@ -269,13 +269,17 @@ fn a_scan_inside_a_place_has_its_root_marked() {
     use PlaceKind::*;
     let sim = Sim::new();
     fs::create_dir_all(sim.at(r"Users\me\AppData\Local\Temp\job\part")).unwrap();
+    fs::create_dir_all(sim.at(r"Windows\Temp\job")).unwrap();
     fs::create_dir_all(sim.at(r"Users\me\AppData\Local\Vendor")).unwrap();
     fs::create_dir_all(sim.at(r"Users\me\AppData\LocalLow")).unwrap();
     let mine = format!(r"$Recycle.Bin\{USER}");
     let theirs = format!(r"$Recycle.Bin\{OTHER_USER}\deep");
     let mine_deep = format!(r"$Recycle.Bin\{USER}\deep");
     for (root, expected) in [
-        (r"Users\me\AppData\Local\Temp\job", vec![Temp]),
+        // Only what is at the first level of a temporary folder is judged.
+        (r"Users\me\AppData\Local\Temp\job", vec![]),
+        (r"Users\me\AppData\Local\Temp\job\part", vec![]),
+        (r"Windows\Temp\job", vec![]),
         (r"Users\me\AppData\Local\Temp", vec![Temp]),
         (r"Users\me\AppData\Local", vec![LocalData]),
         // Below a closed place its own rows would read from the wrong start.
@@ -1132,4 +1136,109 @@ fn measure_the_search_for_open_files() {
         assert_eq!(used(&entries, later), Ok(false));
         println!("{round}: {count} files in {:?}", start.elapsed());
     }
+}
+
+#[test]
+fn nothing_the_guard_would_refuse_is_proposed() {
+    let sim = Sim::new();
+    let temp = r"Users\me\AppData\Local\Temp";
+    for name in ["own.log", "held", "free.log"] {
+        let path = sim.at(temp).join(name);
+        if name == "held" {
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("tool.exe"), vec![1; 100_000]).unwrap();
+            age(&path.join("tool.exe"), 30);
+        } else {
+            fs::write(&path, vec![1; 100_000]).unwrap();
+        }
+        age(&path, 30);
+    }
+    let root = sim.at("");
+    let tree = scan(&root);
+    let at = |below: &str| node(&tree, &format!(r"{temp}\{below}"));
+    let protected = |node, kind| Guarded { node, kind };
+    let mut places = nothing_protected();
+    places.places = vec![
+        protected(at("own.log"), Guard::OwnData),
+        protected(at(r"held\tool.exe"), Guard::Program),
+    ];
+    let known = sim.gather(&tree, &root, &places);
+
+    let asked = known.with_facts(&[], |facts| suggest(&tree, facts));
+
+    assert_eq!(asked.questions, [Question::InUse(at("free.log"))]);
+}
+
+#[test]
+fn an_estimate_stops_at_its_time() {
+    let sim = Sim::new();
+    fs::create_dir(sim.at("still")).unwrap();
+    fs::write(sim.at(r"still\a.bin"), vec![1; 100_000]).unwrap();
+    let (tree, known) = sim.known("", nothing_protected());
+    let question = Question::ZipSaving {
+        folder: node(&tree, "still"),
+        without: Vec::new(),
+    };
+
+    assert_eq!(known.answer(&tree, &question, Instant::now()), None);
+
+    let counted = Arc::new(Progress::default());
+    let answer = known.answer_counted(&tree, &question, later(), &counted);
+    assert!(
+        matches!(answer, Some(Answer::ZipSaving { .. })),
+        "{answer:?}"
+    );
+    // What the line on the screen is told from.
+    assert!(counted.items() > 0);
+    assert_eq!(counted.bytes_done(), 100_000);
+}
+
+/// `zip` makes none on a network drive or on a disk that keeps no time of the last change.
+#[test]
+fn a_folder_that_no_zip_would_be_made_of_is_refused_before_it_is_read() {
+    let sim = Sim::new();
+    fs::create_dir(sim.at("still")).unwrap();
+    fs::write(sim.at(r"still\a.bin"), vec![1; 100_000]).unwrap();
+    let (tree, mut known) = sim.known("", nothing_protected());
+    let folder = node(&tree, "still");
+    let question = Question::ZipSaving {
+        folder,
+        without: Vec::new(),
+    };
+    known.no_zip = |_| true;
+    let counted = Progress::default();
+
+    let answer = known.answer_counted(&tree, &question, later(), &counted);
+
+    assert_eq!(answer, Some(Answer::ZipRefused(folder)));
+    assert_eq!(counted.items(), 0);
+}
+
+/// What `delete` would refuse for its name, or for that of a folder it lies in.
+#[test]
+fn nothing_by_a_name_that_cannot_be_opened_is_proposed() {
+    let sim = Sim::new();
+    let full = |below: &str| {
+        let temp = sim.at(r"Users\me\AppData\Local\Temp");
+        format!(r"\\?\{}\{below}", temp.display())
+    };
+    fs::create_dir(full("old.")).unwrap();
+    for below in [r"old.\inside.log", "dotted.log.", "free.log"] {
+        fs::write(full(below), vec![1; 100_000]).unwrap();
+        age(Path::new(&full(below)), 30);
+    }
+    age(Path::new(&full("old.")), 30);
+
+    let (tree, known) = sim.known("", nothing_protected());
+    let asked = known.with_facts(&[], |facts| suggest(&tree, facts));
+    let free = node(&tree, r"Users\me\AppData\Local\Temp\free.log");
+    assert_eq!(asked.questions, [Question::InUse(free)]);
+
+    // Also in all of a scan made inside such a folder.
+    let root = PathBuf::from(full("old."));
+    let tree = scan(&root);
+    let known = sim.gather(&tree, &root, &nothing_protected());
+    known.with_facts(&[], |facts| {
+        assert!(facts.kept.contains(&node(&tree, "inside.log")));
+    });
 }

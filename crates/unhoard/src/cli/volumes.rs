@@ -1,11 +1,12 @@
 //! `unhoard volumes`.
 
 use std::io::{self, Write};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use unhoard_win::volume::{DriveKind, SkipReason, SkippedVolume, Volume, survey_volumes};
 
-use crate::show::{envelope, printable, size};
+use crate::show::{disk, envelope, printable, size};
 
 pub fn run(json: bool, out: &mut impl Write) -> io::Result<()> {
     let survey = survey_volumes();
@@ -25,7 +26,7 @@ fn write_warnings(skipped: &[SkippedVolume], out: &mut impl Write) -> io::Result
             SkipReason::NotResponding => "not responding",
             SkipReason::Unreadable => "unreadable",
         };
-        let root = printable(&volume.root);
+        let root = printable(&disk(Path::new(&volume.root)));
         writeln!(out, "unhoard: warning: {root} left out: {reason}")?;
     }
     Ok(())
@@ -45,7 +46,7 @@ fn write_json(volumes: &[Volume], out: &mut impl Write) -> io::Result<()> {
         .iter()
         .map(|volume| {
             json!({
-                "root": volume.root,
+                "root": disk(Path::new(&volume.root)),
                 "label": volume.label,
                 "file_system": volume.file_system,
                 // A string: JSON readers that use doubles would round a 64-bit number.
@@ -75,17 +76,17 @@ fn write_table(volumes: &[Volume], out: &mut impl Write) -> io::Result<()> {
     .map(String::from);
     let rows: Vec<[String; 7]> = std::iter::once(header)
         .chain(volumes.iter().map(|volume| {
-            let disk = match volume.rotational {
+            let drive = match volume.rotational {
                 Some(true) => "HDD",
                 Some(false) => "SSD",
                 None => "-",
             };
             [
-                printable(&volume.root),
+                printable(&disk(Path::new(&volume.root))),
                 printable(&volume.label),
                 printable(&volume.file_system),
                 kind_name(volume.kind).to_string(),
-                disk.to_string(),
+                drive.to_string(),
                 size(volume.total),
                 size(volume.free),
             ]

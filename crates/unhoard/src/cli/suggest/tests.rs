@@ -71,6 +71,7 @@ fn rules<'a>(tree: &'a Tree, places: &'a [Place]) -> impl Fn(&[Answer]) -> Outco
                 places,
                 running: Some(&[]),
                 ignored: &[],
+                kept: &[],
                 answers,
                 unreadable: &[],
                 whole_volume: true,
@@ -84,16 +85,6 @@ fn temporary(tree: &Tree) -> [Place; 1] {
         node: node(tree, "Temp"),
         kind: PlaceKind::Temp,
     }]
-}
-
-/// A clock that each look moves on by `step`.
-fn clock(step: Duration) -> impl Fn() -> Instant {
-    let start = Instant::now();
-    let looked = Cell::new(0);
-    move || {
-        looked.set(looked.get() + 1);
-        start + step * looked.get()
-    }
 }
 
 /// Says of each that nobody uses it.
@@ -124,7 +115,7 @@ fn use_is_asked_at_once_of_the_most_bytes_for_each_entry_first() {
             asked.borrow_mut().push((nodes.to_vec(), until));
             free(nodes, until)
         },
-        |question| panic!("{question:?}"),
+        |question, _| panic!("{question:?}"),
         || start,
         || false,
     )
@@ -154,7 +145,7 @@ fn use_that_comes_up_past_the_time_is_still_put_to_what_reads_the_disk() {
             now.set(now.get() + IN_USE_TIME * 2);
             free(nodes, until)
         },
-        |question| panic!("{question:?}"),
+        |question, _| panic!("{question:?}"),
         || now.get(),
         || false,
     )
@@ -182,7 +173,7 @@ fn git_is_asked_before_the_time_for_use_begins() {
             assert_eq!(until, start + IN_USE_TIME * 2);
             Vec::new()
         },
-        |_| {
+        |_, _| {
             asked.borrow_mut().push("git");
             now.set(start + IN_USE_TIME);
             None
@@ -212,7 +203,7 @@ fn once_stopped_the_rules_are_not_run_again() {
             stop.set(true);
             free(nodes, until)
         },
-        |question| panic!("{question:?}"),
+        |question, _| panic!("{question:?}"),
         Instant::now,
         || stop.get(),
     );
@@ -250,7 +241,7 @@ fn a_question_without_an_answer_is_not_asked_again_and_the_asking_ends() {
             assert!(asked.get() <= 2, "asked again");
             Vec::new()
         },
-        |question| panic!("{question:?}"),
+        |question, _| panic!("{question:?}"),
         Instant::now,
         || false,
     )
@@ -282,17 +273,24 @@ fn zips_are_estimated_last_largest_first_and_not_past_their_time() {
     let versioned = Question::Versioned(node(&tree, "other"));
     let questions = vec![zip("one"), zip("two"), versioned.clone(), zip("three")];
     let asked = RefCell::new(Vec::new());
+    let start = Instant::now();
+    let time = Cell::new(start);
 
     let settled = settle(
         &tree,
         |_| outcome(questions.clone()),
         |nodes, _| panic!("{nodes:?}"),
-        |question| {
+        |question, until| {
             asked.borrow_mut().push(question.clone());
-            None
+            // Two estimates fit in the time of the zips. Each answers, the last one just then.
+            let &Question::ZipSaving { folder, .. } = question else {
+                return None;
+            };
+            assert_eq!(until, Some(start + ZIP_TIME));
+            time.set(time.get() + ZIP_TIME / 2);
+            Some(Answer::ZipRefused(folder))
         },
-        // Three looks at the clock fit in the time of the zips.
-        clock(ZIP_TIME / 3),
+        || time.get(),
         || false,
     )
     .unwrap();
@@ -310,7 +308,7 @@ fn nothing_is_asked_once_stopped() {
         &tree,
         rules(&tree, &places),
         |_, _| panic!("asked"),
-        |_| panic!("asked"),
+        |_, _| panic!("asked"),
         Instant::now,
         || true,
     );
@@ -458,7 +456,7 @@ fn what_is_to_be_removed_before_a_zip_is_said_before_it() {
             "then zip these:\n      T:\\project\n",
         ],
     );
-    assert!(text.contains("cloud"), "{text}");
+    assert!(text.contains("on your other devices too"), "{text}");
 }
 
 #[test]
@@ -632,7 +630,7 @@ fn what_lies_inside_something_suggested_is_not_counted_again() {
         &tree,
         rules(&tree, &places),
         free,
-        |_| None,
+        |_, _| None,
         Instant::now,
         || false,
     )
@@ -654,4 +652,58 @@ fn what_lies_inside_something_suggested_is_not_counted_again() {
             .count();
         assert_eq!(holders, 1, "{listed:?}");
     }
+}
+
+#[test]
+fn an_estimate_cut_short_at_the_time_is_counted() {
+    let tree = built(&[(r"one\a", MIB, 500)]);
+    let question = Question::ZipSaving {
+        folder: node(&tree, "one"),
+        without: Vec::new(),
+    };
+    let start = Instant::now();
+    let time = Cell::new(start);
+
+    let settled = settle(
+        &tree,
+        |_| outcome(vec![question.clone()]),
+        free,
+        |_, until| {
+            assert_eq!(until, Some(start + ZIP_TIME));
+            time.set(start + ZIP_TIME);
+            None
+        },
+        || time.get(),
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(settled.not_estimated, 1);
+}
+
+#[test]
+fn the_line_on_the_screen_moves() {
+    let start = Instant::now();
+    let looking = Doing::Looking(start);
+    let at = |seconds| looking.line(start + Duration::from_secs(seconds));
+    assert_eq!(at(0), "Looking for what could be removed: 0 s");
+    assert_eq!(at(12), "Looking for what could be removed: 12 s");
+
+    let counted = Arc::new(Progress::default());
+    let doing = Doing::Estimating {
+        number: 2,
+        of: 5,
+        counted: Arc::clone(&counted),
+    };
+    counted.add_items(1);
+    assert_eq!(
+        doing.line(start),
+        "Estimating zips: 2 of 5, 1 entry looked at"
+    );
+    counted.set_bytes_total(4 * MIB);
+    counted.add_bytes(MIB);
+    assert_eq!(
+        doing.line(start),
+        "Estimating zips: 2 of 5, 1.0 MiB of 4.0 MiB read"
+    );
 }

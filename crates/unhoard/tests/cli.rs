@@ -694,6 +694,130 @@ fn a_typed_path_that_is_not_unicode_is_written_as_those_of_the_scan_are() {
 }
 
 #[test]
+fn a_typed_name_that_ends_in_a_dot_is_refused_by_every_command() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    // The folder that Windows would take it for.
+    std::fs::create_dir(files.path().join("old")).unwrap();
+    std::fs::write(files.path().join("old").join("a.bin"), b"a").unwrap();
+    let typed = format!("{}\\old.", files.path().display());
+
+    for command in ["scan", "duplicates", "suggest"] {
+        let output = unhoard_keeping_in(data.path(), &[command, &typed]);
+
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{command}: {errors}");
+        assert!(output.stdout.is_empty(), "{command}");
+        assert!(errors.contains(r"write \\?\ before"), "{command}: {errors}");
+    }
+    let output = unhoard_keeping_in(data.path(), &["delete", &typed, "--dry-run", "--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["refused"][0]["reason"], "ends_in_dot_or_space",
+        "{report:#}"
+    );
+    assert_eq!(report["refused"][0]["path"], typed.as_str(), "{report:#}");
+
+    // What acts gives no advice that would only lead to the next refusal.
+    for line in [
+        &["delete", &typed, "--dry-run"][..],
+        &["zip", &typed, "--dry-run"],
+        &["duplicates", &typed, "--delete"],
+    ] {
+        let output = unhoard_keeping_in(data.path(), line);
+        let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&output.stderr));
+        assert!(said.contains("does not remove or zip"), "{line:?}: {said}");
+        assert!(!said.contains("write \\\\?\\"), "{line:?}: {said}");
+        assert_eq!(output.status.code(), Some(1), "{line:?}: {said}");
+    }
+}
+
+#[test]
+fn a_name_that_ends_in_a_dot_written_in_full_is_read_and_not_acted_on() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let folder = format!(r"\\?\{}\old.", files.path().display());
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(format!(r"{folder}\{name}"), vec![7_u8; 2 << 20]).unwrap();
+    }
+
+    for command in ["scan", "suggest", "duplicates"] {
+        let output = unhoard_keeping_in(data.path(), &[command, &folder, "--json"]);
+
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{command}: {errors}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        match command {
+            "scan" => assert_eq!(report["files"], 2, "{report:#}"),
+            "duplicates" => assert_eq!(report["group_count"], 1, "{report:#}"),
+            _ => assert_eq!(report["suggestions"].as_array().unwrap().len(), 0),
+        }
+    }
+
+    let file = format!(r"{folder}\one.bin");
+    let output = unhoard_keeping_in(data.path(), &["delete", &file, "--dry-run", "--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["refused"][0]["reason"], "unopenable_name",
+        "{report:#}"
+    );
+    let why = report["refused"][0]["detail"].as_str().unwrap();
+    assert!(why.contains("does not remove or zip"), "{why}");
+}
+
+#[test]
+fn a_path_that_windows_would_read_as_another_is_printed_so_that_it_is_taken_back() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let folder = files.path().display().to_string();
+    std::fs::create_dir(format!(r"\\?\{folder}\old.")).unwrap();
+    std::fs::write(format!(r"\\?\{folder}\old.\a.bin"), vec![1; 1 << 20]).unwrap();
+
+    let output = unhoard_keeping_in(data.path(), &["scan", &folder, "--json"]);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let paths: Vec<&str> = report["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(!paths.is_empty(), "{report:#}");
+    for path in paths {
+        assert!(
+            path.starts_with(r"\\?\") && path.contains(r"\old."),
+            "{path}"
+        );
+        assert!(std::fs::metadata(path).is_ok(), "{path}");
+    }
+}
+
+#[test]
+fn what_tools_keep_inside_projects_is_searched_only_when_it_is_what_was_chosen() {
+    let files = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let git = files.path().join("project").join(".git");
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    for name in ["one.bin", "two.bin"] {
+        std::fs::write(git.join("objects").join(name), vec![7_u8; 2 << 20]).unwrap();
+    }
+    let groups = |folder: &std::path::Path| {
+        let folder = folder.to_str().unwrap();
+        let output = unhoard_keeping_in(data.path(), &["duplicates", folder, "--json"]);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        let said = errors.contains("keep inside projects");
+        (report["group_count"].as_u64().unwrap(), said)
+    };
+
+    assert_eq!(groups(files.path()), (0, true));
+    assert_eq!(groups(&git), (1, false));
+    assert_eq!(groups(&git.join("objects")), (1, false));
+}
+
+#[test]
 fn no_command_that_reads_takes_wildcards() {
     let data = tempfile::tempdir().unwrap();
     for command in ["scan", "suggest", "duplicates"] {

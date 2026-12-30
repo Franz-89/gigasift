@@ -18,6 +18,9 @@ pub struct Facts<'a> {
     /// Executable names; `None` if unknown.
     pub running: Option<&'a [&'a str]>,
     pub ignored: &'a [NodeId],
+    /// Nodes that whoever acts on a suggestion would refuse to remove: no rule proposes to
+    /// remove or zip one of them. What is inside or around one is judged on its own.
+    pub kept: &'a [NodeId],
     pub answers: &'a [Answer],
     /// Folders the scan could not read completely. Nothing that is or holds one
     /// is proposed by a rule that depends on the age of the content.

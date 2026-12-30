@@ -11,6 +11,7 @@ use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Report as Search};
 use unhoard_win::act::WinPlatform;
+use unhoard_win::act::unopenable_in;
 use unhoard_win::scanner::Target;
 use unhoard_win::store::Opened;
 
@@ -177,14 +178,24 @@ fn choose<T: Talk, O: Write, W: Write>(
             continue;
         }
         let copies = ordered(tree, group);
+        // What cannot be opened by its name can neither go nor be compared with what goes.
+        let unopenable: Vec<Option<String>> = copies
+            .iter()
+            .map(|&(node, _)| unopenable_in(tree, node))
+            .collect();
         let refused: Vec<Option<String>> = copies
             .iter()
-            .map(|&(node, _)| match guard?.verdict(node) {
-                Verdict::Refused(why) => Some(words::refusal(why)),
-                _ => None,
+            .zip(&unopenable)
+            .map(|(&(node, _), name)| match name {
+                Some(why) => Some(words::not_acted_on(why)),
+                None => match guard?.verdict(node) {
+                    Verdict::Refused(why) => Some(words::refusal(why)),
+                    _ => None,
+                },
             })
             .collect();
-        let text = shown_group(shown_with, number + 1, group, &copies, &refused);
+        let proposed = unopenable.first().is_some_and(Option::is_none);
+        let text = shown_group(shown_with, number + 1, group, &copies, &refused, proposed);
         if let Err(error) = desk.list(&text, true) {
             return End::NotShown(error);
         }
@@ -209,7 +220,10 @@ fn choose<T: Talk, O: Write, W: Write>(
                     let place = typed.parse::<usize>().ok();
                     let place = place.and_then(|typed| typed.checked_sub(1));
                     if let Some(place) = place.filter(|&place| place < copies.len()) {
-                        break Some(place);
+                        if unopenable[place].is_none() {
+                            break Some(place);
+                        }
+                        desk.say(words::UNOPENABLE_STAYS);
                     }
                 }
             }
@@ -254,6 +268,7 @@ fn shown_group(
     group: &Group,
     copies: &[(NodeId, String)],
     refused: &[Option<String>],
+    proposed: bool,
 ) -> String {
     let each = tree.totals(group.keep).logical;
     let members = group.members.len();
@@ -262,7 +277,7 @@ fn shown_group(
     let mut text = format!("{number}. {heading}\n");
     for (place, ((node, path), refused)) in copies.iter().zip(refused).enumerate() {
         let mut row = format!("  {}  {}", place + 1, printable(path));
-        if place == 0 {
+        if place == 0 && proposed {
             row.push_str(&format!("  ({})", words::proposed_to_stay(group.reason)));
         }
         if let Some(why) = refused {

@@ -8,9 +8,11 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use unhoard_actions::PlaceKind as Guard;
+use unhoard_actions::{Guard, PlaceKind as Protects, Verdict};
 use unhoard_archive::{ErrorKind, Reason, estimate_without};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
@@ -22,12 +24,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
 
-use crate::act::ArchivePlatform;
 use crate::act::dupes::bins_below_the_root;
 use crate::act::places::{
     Below, KnownFolders, Looked, Protected, Share, descend, entry, is_remote, known_folder,
     known_folders, resolve,
 };
+use crate::act::{ArchivePlatform, no_archive, unopenable, unopenable_in};
 use crate::relative::{SHARE_ALL, open_at};
 use crate::store::current_user;
 use crate::volume::QuietErrors;
@@ -52,8 +54,12 @@ pub struct Known {
     cloud_drive: bool,
     whole_volume: bool,
     places: Vec<Place>,
+    /// What the actions would refuse to remove.
+    kept: Vec<NodeId>,
     running: Option<Vec<String>>,
     unreadable: Vec<NodeId>,
+    /// Whether no zip would be made of the folder at this path, whatever is in it.
+    no_zip: fn(&Path) -> bool,
     /// The indexes of the repositories that have been asked about.
     git: RefCell<git::Git>,
     /// What cancels an estimate that is running.
@@ -95,6 +101,9 @@ impl Known {
     ) -> io::Result<Self> {
         let real = real_root(root)?;
         let root = PathBuf::from(verbatim(&absolute(root)?));
+        // The very judge that whoever acts asks, so that the two cannot drift apart.
+        let guard = Guard::new(tree, &protected.places).map_err(io::Error::other)?;
+        let kept = kept(tree, &guard);
         Ok(Self {
             root,
             now: unix_now(),
@@ -102,8 +111,11 @@ impl Known {
             // A repository can lie above a share, on its server.
             whole_volume: protected.share == Share::No && real == volume,
             places: places(tree, &real, volume, protected, folders),
+            kept,
             running,
             unreadable: unreadable.to_vec(),
+            // What cannot be looked at fails where it is read, which tells why.
+            no_zip: |folder| no_archive(folder).ok().flatten().is_some(),
             git: RefCell::default(),
             stop: Arc::default(),
         })
@@ -133,6 +145,7 @@ impl Known {
             places: &self.places,
             running: running.as_deref(),
             ignored: &[],
+            kept: &self.kept,
             answers,
             unreadable: &self.unreadable,
             whole_volume: self.whole_volume,
@@ -143,8 +156,9 @@ impl Known {
     /// that cannot be told for certain: the rules then propose nothing that depends on it, and
     /// the question, which they go on asking, is not to be answered again.
     ///
-    /// `until` is when to stop asking about use: one time for all the questions of a run, so
-    /// that they cannot add up without end. The estimate of a zip does not stop for it.
+    /// `until` is when to stop asking about use, one time for all the questions of a run, so
+    /// that they cannot add up without end; for the estimate of a zip it is when to give it up,
+    /// with no answer.
     ///
     /// In use is what another program has open, runs or has mapped, or works in, as Windows
     /// tells it of each entry on NTFS and ReFS of this computer. For a folder with more than
@@ -152,6 +166,18 @@ impl Known {
     /// elsewhere, nor if it cannot be looked at, nor if what the scan found is not what is
     /// there now.
     pub fn answer(&self, tree: &Tree, question: &Question, until: Instant) -> Option<Answer> {
+        self.answer_counted(tree, question, until, &Progress::default())
+    }
+
+    /// [`Known::answer`], counting in `counted` what the estimate of a zip has looked at and
+    /// read. A new one for each question: it is cancelled when the estimate is given up.
+    pub fn answer_counted(
+        &self,
+        tree: &Tree,
+        question: &Question,
+        until: Instant,
+        counted: &Progress,
+    ) -> Option<Answer> {
         let _quiet = QuietErrors::new();
         match question {
             &Question::InUse(node) => self.answers_in_use(tree, &[node], until).pop(),
@@ -160,7 +186,9 @@ impl Known {
                 let tracked = self.git.borrow_mut().tracks(&path)?;
                 Some(Answer::Versioned(folder, tracked))
             }
-            Question::ZipSaving { folder, without } => self.zip(tree, *folder, without),
+            Question::ZipSaving { folder, without } => {
+                self.within(until, counted, || self.zip(tree, *folder, without, counted))
+            }
         }
     }
 
@@ -198,11 +226,46 @@ impl Known {
             .collect()
     }
 
-    fn zip(&self, tree: &Tree, folder: NodeId, without: &[NodeId]) -> Option<Answer> {
+    /// Runs `work`, cancelling `counted` past `until` or with [`Known::stopping_with`].
+    fn within<R>(&self, until: Instant, counted: &Progress, work: impl FnOnce() -> R) -> R {
+        let stop = &*self.stop;
+        let over = move || stop.is_cancelled() || Instant::now() >= until;
+        if over() {
+            counted.cancel();
+            return work();
+        }
+        thread::scope(|scope| {
+            // Dropped when the work ends, also by a panic, which ends the thread below.
+            let (working, ended) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                let waited = Duration::from_millis(50);
+                while ended.recv_timeout(waited) == Err(RecvTimeoutError::Timeout) {
+                    if over() {
+                        counted.cancel();
+                    }
+                }
+            });
+            let result = work();
+            drop(working);
+            result
+        })
+    }
+
+    fn zip(
+        &self,
+        tree: &Tree,
+        folder: NodeId,
+        without: &[NodeId],
+        counted: &Progress,
+    ) -> Option<Answer> {
         let path = self.path(tree, folder)?;
+        // Before anything of it is read: no zip would come of it.
+        if (self.no_zip)(&path) {
+            return Some(Answer::ZipRefused(folder));
+        }
         let without: Option<Vec<PathBuf>> =
             without.iter().map(|&node| self.path(tree, node)).collect();
-        match estimate_without(&path, &without?, &ArchivePlatform, &self.stop) {
+        match estimate_without(&path, &without?, &ArchivePlatform, counted) {
             Ok(estimate) => Some(Answer::ZipSaving {
                 folder,
                 archive_bytes: estimate.archive_bytes,
@@ -291,6 +354,22 @@ impl Known {
         });
         Some(path.into())
     }
+}
+
+/// What the actions would not remove: what `guard` refuses, and what is or lies in a name that
+/// nothing can be opened by.
+fn kept(tree: &Tree, guard: &Guard<'_>) -> Vec<NodeId> {
+    let mut kept = Vec::new();
+    let root = tree.root();
+    let mut stack = vec![(root, unopenable_in(tree, root).is_some())];
+    while let Some((node, above)) = stack.pop() {
+        let unopenable = above || (node != root && unopenable(tree.name(node)).is_some());
+        if unopenable || matches!(guard.verdict(node), Verdict::Refused(_)) {
+            kept.push(node);
+        }
+        stack.extend(tree.children(node).map(|child| (child, unopenable)));
+    }
+    kept
 }
 
 /// Downloads, the desktop and the temporary folders of the tree, for
@@ -440,8 +519,8 @@ impl Role {
 /// The paths of the rules start at their place, so a root further down cannot be called by the
 /// name of the place around it. Where that place is closed, the root is called another
 /// profile, which alone starts no rule of any kind: nothing proposed there is better than a
-/// wrong "safe". Temporary files are the exception: what is further down in a temporary folder
-/// is temporary too.
+/// wrong "safe". Temporary folders are the exception: their rule judges only what is at their
+/// first level, so a root further down is neither temporary nor closed.
 fn places(
     tree: &Tree,
     root: &Path,
@@ -555,10 +634,12 @@ fn places(
                 _ => false,
             })
         };
-        if role == Role::Place(Temp) {
-            add(vec![tree.root()], Temp);
-        } else if around.iter().any(|&(_, role)| role.closes())
-            || role == Role::Place(Profile) && root.strip_prefix(path).is_ok_and(private)
+        // Of temporary files only the first level is judged: strictly inside, that rule says
+        // nothing and the folder is judged as anywhere else, not closed by what Temp lies in.
+        let judged_as_anywhere = role == Role::Place(Temp);
+        if !judged_as_anywhere
+            && (around.iter().any(|&(_, role)| role.closes())
+                || role == Role::Place(Profile) && root.strip_prefix(path).is_ok_and(private))
         {
             add(vec![tree.root()], OtherProfile);
         }
@@ -567,8 +648,8 @@ fn places(
     // Already told by who protects them, and mapped to the tree.
     for place in &protected.places {
         match place.kind {
-            Guard::OtherProfile => add(vec![place.node], OtherProfile),
-            Guard::Synced => add(vec![place.node], Synced),
+            Protects::OtherProfile => add(vec![place.node], OtherProfile),
+            Protects::Synced => add(vec![place.node], Synced),
             _ => {}
         }
     }

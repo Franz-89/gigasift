@@ -582,3 +582,43 @@ fn a_choice_that_could_not_be_asked_says_so() {
     assert_eq!(ran.json()["stopped"], "not_asked");
     untouched(&pc);
 }
+
+/// Three copies, of which the one by the shortest name cannot be opened by it.
+fn a_copy_by_a_name_that_cannot_be_opened(disk: &mut Disk) {
+    for name in ["a.", "bb.bin", "ccc.bin"] {
+        disk.file(&format!(r"C:\dl\{name}"), 3 << 20);
+    }
+}
+
+#[test]
+fn a_copy_that_cannot_be_opened_by_its_name_is_shown_to_stay_before_the_choice() {
+    let pc = Pc::new(a_copy_by_a_name_that_cannot_be_opened);
+
+    let ran = duplicates(&pc, &[], &[""]);
+
+    let row = ran.out.lines().chain(ran.err.lines());
+    let row: Vec<_> = row.filter(|line| line.contains(r"\dl\a.")).collect();
+    assert_eq!(row.len(), 1, "{}{}", ran.out, ran.err);
+    assert!(row[0].contains("(stays: "), "{}", row[0]);
+    assert!(row[0].contains("ends in a dot or a space"), "{}", row[0]);
+    assert!(!row[0].contains("proposed to stay"), "{}", row[0]);
+}
+
+/// Nothing could be compared with it, so what was chosen beside it would all be refused.
+#[test]
+fn a_copy_that_cannot_be_opened_by_its_name_cannot_be_the_one_that_stays() {
+    let pc = Pc::new(a_copy_by_a_name_that_cannot_be_opened);
+
+    let ran = duplicates(&pc, &[], &["1", "2", "yes"]);
+
+    assert_eq!(pc.events(WHICH).len(), 2, "{}{}", ran.out, ran.err);
+    assert!(
+        ran.err.contains("cannot be the copy that stays"),
+        "{}",
+        ran.err
+    );
+    assert_eq!(ran.exit, 0, "{}{}", ran.out, ran.err);
+    assert!(is_there(&pc, r"C:\dl\a."));
+    assert!(is_there(&pc, r"C:\dl\bb.bin"));
+    assert!(!is_there(&pc, r"C:\dl\ccc.bin"));
+}
