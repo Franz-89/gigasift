@@ -4,6 +4,8 @@
 //! of the user can write it: it is kept private, and nothing in it is taken on trust.
 
 mod private;
+#[cfg(test)]
+mod tests;
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -16,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use unhoard_app::host::SaveHistory;
 use unhoard_core::scan::{
     FullScanReason, Method, PreparedRefresh, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
@@ -267,10 +270,21 @@ pub fn open_unsaved(
     progress: &Progress,
     on_fallback: impl Fn(&ScanError) + Send + Sync + 'static,
 ) -> Result<Opened, ScanError> {
+    open_unsaved_with_history(target, store, force_full, progress, on_fallback)
+        .map(|(opened, _)| opened)
+}
+
+pub(crate) fn open_unsaved_with_history(
+    target: &Target,
+    store: Option<&Store>,
+    force_full: bool,
+    progress: &Progress,
+    on_fallback: impl Fn(&ScanError) + Send + Sync + 'static,
+) -> Result<(Opened, SaveHistory), ScanError> {
     match target {
         Target::Volume(volume) if method_for(target, is_elevated()) == Method::FileIndex => {
             let scanner = NtfsScanner::new(volume).on_fallback(on_fallback);
-            reopen(volume, &scanner, store, force_full, progress)
+            reopen_with_history(volume, &scanner, store, force_full, progress)
         }
         // Nothing else can be refreshed, so there is nothing to look for.
         _ => {
@@ -281,6 +295,7 @@ pub fn open_unsaved(
             };
             let scanner = choose_scanner_telling(target, on_fallback);
             scan_anew(&*scanner, reason, Stages::default(), progress)
+                .map(|opened| (opened, SaveHistory::default()))
         }
     }
 }
@@ -293,6 +308,16 @@ pub fn reopen(
     force_full: bool,
     progress: &Progress,
 ) -> Result<Opened, ScanError> {
+    reopen_with_history(volume, scanner, store, force_full, progress).map(|(opened, _)| opened)
+}
+
+fn reopen_with_history(
+    volume: &Volume,
+    scanner: &dyn Scanner,
+    store: Option<&Store>,
+    force_full: bool,
+    progress: &Progress,
+) -> Result<(Opened, SaveHistory), ScanError> {
     check_cancelled(progress)?;
     let mut seconds = Stages::default();
     let reason = match store {
@@ -304,17 +329,19 @@ pub fn reopen(
         },
     };
     check_cancelled(progress)?;
-    scan_anew(scanner, reason, seconds, progress)
+    scan_anew(scanner, reason, seconds, progress).map(|opened| (opened, SaveHistory::default()))
 }
 
 /// The saved scan brought up to date, or why a full scan is needed instead.
+type Reopened = Result<(Opened, SaveHistory), FullScanReason>;
+
 fn refreshed(
     volume: &Volume,
     scanner: &dyn Scanner,
     store: &Store,
     seconds: &mut Stages,
     progress: &Progress,
-) -> Result<Result<Opened, FullScanReason>, ScanError> {
+) -> Result<Reopened, ScanError> {
     // Volumes without a serial number cannot be told apart.
     if volume.volume_id == 0 {
         return Ok(Err(FullScanReason::NoSnapshot));
@@ -353,9 +380,12 @@ fn refreshed(
     };
     check_cancelled(progress)?;
 
-    let many = changed.saturating_mul(100) > (tree.len() as u64) * SAVE_AGAIN_PERCENT;
-    let old = !(0..=SAVE_AGAIN_SECONDS).contains(&unix_now().saturating_sub(saved_at));
-    Ok(Ok(Opened {
+    let mut history = SaveHistory {
+        saved_at: Some(saved_at),
+        ..SaveHistory::default()
+    };
+    let save_due = save_after_refresh(&mut history, &tree, changed, false);
+    let opened = Opened {
         outcome: ScanOutcome {
             unreadable: tree.skipped(),
             unreadable_folders: Vec::new(),
@@ -365,9 +395,52 @@ fn refreshed(
         },
         full_scan_reason: None,
         seconds: *seconds,
-        save_due: many || old,
+        save_due,
         save_error: None,
-    }))
+    };
+    Ok(Ok((opened, history)))
+}
+
+pub(crate) fn save_after_refresh(
+    history: &mut SaveHistory,
+    tree: &Tree,
+    changed: u64,
+    was_due: bool,
+) -> bool {
+    history.changed = history.changed.saturating_add(changed);
+    let many = history.changed.saturating_mul(100) > (tree.len() as u64) * SAVE_AGAIN_PERCENT;
+    let old = history.saved_at.is_none_or(|saved_at| {
+        !(0..=SAVE_AGAIN_SECONDS).contains(&unix_now().saturating_sub(saved_at))
+    });
+    was_due || many || old
+}
+
+/// Refreshes the live cursor. The caller must validate an updated tree before using it.
+pub(crate) fn refresh_loaded(
+    scanner: &dyn Scanner,
+    opened: &mut Opened,
+    progress: &Progress,
+) -> Result<Refresh, ScanError> {
+    check_cancelled(progress)?;
+    let outcome = &mut opened.outcome;
+    let result = scanner.refresh(&mut outcome.tree, &mut outcome.meta, progress)?;
+    if matches!(result, Refresh::Updated { .. }) {
+        opened.full_scan_reason = None;
+        outcome.unreadable = outcome.tree.skipped();
+        outcome.unreadable_folders.clear();
+    }
+    Ok(result)
+}
+
+pub(crate) fn scan_replacing<T>(
+    old: T,
+    scanner: &dyn Scanner,
+    reason: FullScanReason,
+    progress: &Progress,
+) -> Result<Opened, ScanError> {
+    drop(old);
+    check_cancelled(progress)?;
+    scan_anew(scanner, reason, Stages::default(), progress)
 }
 
 fn scan_anew(
@@ -380,11 +453,7 @@ fn scan_anew(
     let mut outcome = scanner.scan(progress)?;
     seconds.scan = Some(started.elapsed().as_secs_f64());
     check_cancelled(progress)?;
-    // The folder ids of a folder scan are invented, and without a place in the journal
-    // there is nothing to resume from: neither could be refreshed.
-    let save_due = outcome.method == Method::FileIndex
-        && outcome.meta.volume_id != 0
-        && !outcome.meta.cursor.is_empty();
+    let save_due = can_save(&outcome);
     if save_due {
         // Only the tree is saved: what could not be read must be counted in it.
         let missing = outcome.unreadable.saturating_sub(outcome.tree.skipped());
@@ -397,6 +466,13 @@ fn scan_anew(
         save_due,
         save_error: None,
     })
+}
+
+pub(crate) fn can_save(outcome: &ScanOutcome) -> bool {
+    // Folder scans have invented ids, and without a cursor there is nothing to resume from.
+    outcome.method == Method::FileIndex
+        && outcome.meta.volume_id != 0
+        && !outcome.meta.cursor.is_empty()
 }
 
 fn check_cancelled(progress: &Progress) -> Result<(), ScanError> {

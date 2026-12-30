@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use unhoard_app::display::printable;
 use unhoard_app::host::{
-    Host, HostError, LocalDateTime, OpenedScan, ScanSignals, ScanTarget, SkippedVolume, VolumeInfo,
-    VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
+    Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget,
+    SkippedVolume, VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
 };
-use unhoard_core::scan::{Progress, ScanError};
+use unhoard_core::scan::{FullScanReason, Method, Progress, Refresh, ScanError, Scanner};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_BAD_UNIT, ERROR_DEV_NOT_EXIST,
     ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED, ERROR_DEVICE_UNREACHABLE, ERROR_FILE_INVALID,
@@ -25,14 +25,25 @@ use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use crate::act::places::system::{names_volume, same_name};
 use crate::display::{disk, joined, local_date};
 use crate::locate::loses_a_name;
-use crate::scanner::Target;
-use crate::store::{Opened, Store, open_unsaved};
+use crate::scanner::{NtfsScanner, Target};
+use crate::store::{
+    Opened, Store, can_save, open_unsaved_with_history, refresh_loaded, save_after_refresh,
+    scan_replacing,
+};
 use crate::volume::{self, DriveKind, SkipReason, Volume, VolumeSurvey};
 use crate::walk::{absolute, os_name};
 
 struct Choice {
     volume: Volume,
     mount: Option<OsString>,
+}
+
+impl Choice {
+    fn matches_volume_info(&self, volume: &Volume) -> bool {
+        volume.volume_id == self.volume.volume_id
+            && volume.kind == self.volume.kind
+            && volume.file_system == self.volume.file_system
+    }
 }
 
 /// Windows volume choices and the store for their scans.
@@ -106,9 +117,7 @@ impl WinHost {
             // A mount that was in a folder can now be an ordinary folder.
             return Err(HostError::NotFound);
         }
-        if current.volume_id != choice.volume.volume_id
-            || current.kind != choice.volume.kind
-            || current.file_system != choice.volume.file_system
+        if !choice.matches_volume_info(&current)
             || self.mount_id(&current) != choice.mount
             || (current.volume_id == 0 && choice.mount.is_none())
         {
@@ -120,46 +129,73 @@ impl WinHost {
     fn open(
         &self,
         target: &Target,
+        store: Option<&Store>,
         progress: &Progress,
         fallback: impl Fn(&ScanError) + Send + Sync + 'static,
-    ) -> Result<Opened, ScanError> {
+    ) -> Result<(Opened, SaveHistory), ScanError> {
         #[cfg(feature = "test-hooks")]
         if let Some(test) = &self.test {
-            return (test.open)(target, self.store.as_ref(), progress, Box::new(fallback));
+            let opened = (test.open)(target, store, progress, Box::new(fallback))?;
+            let history = SaveHistory {
+                saved_at: opened
+                    .full_scan_reason
+                    .is_none()
+                    .then_some(opened.outcome.meta.taken_at),
+                ..SaveHistory::default()
+            };
+            return Ok((opened, history));
         }
-        open_unsaved(target, self.store.as_ref(), false, progress, fallback)
+        open_unsaved_with_history(target, store, false, progress, fallback)
     }
 
-    fn open_target(
+    fn checked_scan(
         &self,
         choice: &ScanTarget,
         progress: &Progress,
-        fallback: impl Fn(&ScanError) + Send + Sync + 'static,
+        previous_serial: Option<u64>,
+        run: impl FnOnce(&Target) -> Result<(Opened, SaveHistory), HostError>,
     ) -> Result<OpenedScan, HostError> {
-        let target = match choice {
-            ScanTarget::Volume { key } => Target::Volume(self.chosen_volume(*key)?.0),
-            ScanTarget::Folder { path } => Target::Folder(folder_path(path)?),
-        };
         check_cancelled(progress)?;
-        let opened = self.open(&target, progress, fallback).map_err(scan_error)?;
-        check_cancelled(progress)?;
+        let result = (|| {
+            let target = match choice {
+                ScanTarget::Volume { key } => {
+                    let (volume, _) = self.chosen_volume(*key)?;
+                    if previous_serial.is_some_and(|id| !serials_match(volume.volume_id, id)) {
+                        return Err(HostError::VolumeChanged);
+                    }
+                    Target::Volume(volume)
+                }
+                ScanTarget::Folder { path } => Target::Folder(folder_path(path)?),
+            };
+            check_cancelled(progress)?;
+            let (opened, save_history) = run(&target)?;
+            check_cancelled(progress)?;
 
-        let used_bytes = if let ScanTarget::Volume { key } = choice {
-            let (volume, mount) = self.chosen_volume(*key)?;
-            if !serials_match(volume.volume_id, opened.outcome.meta.volume_id) {
-                return Err(HostError::VolumeChanged);
-            }
-            let substituted = mount.is_some_and(|id| id.as_encoded_bytes().starts_with(br"\??\"));
-            (!substituted).then(|| self.used_space(&volume))
-        } else {
-            None
-        };
-        Ok(OpenedScan {
-            outcome: opened.outcome,
-            full_scan_reason: opened.full_scan_reason,
-            used_bytes,
-            save_due: opened.save_due,
-        })
+            let used_bytes = if let ScanTarget::Volume { key } = choice {
+                let (volume, mount) = self.chosen_volume(*key)?;
+                let serial = opened.outcome.meta.volume_id;
+                if !serials_match(volume.volume_id, serial)
+                    || previous_serial.is_some_and(|id| !serials_match(id, serial))
+                {
+                    return Err(HostError::VolumeChanged);
+                }
+                let substituted =
+                    mount.is_some_and(|id| id.as_encoded_bytes().starts_with(br"\??\"));
+                (!substituted).then(|| self.used_space(&volume))
+            } else {
+                None
+            };
+            Ok(OpenedScan {
+                target: choice.clone(),
+                outcome: Some(opened.outcome),
+                full_scan_reason: opened.full_scan_reason,
+                used_bytes,
+                save_due: matches!(choice, ScanTarget::Volume { .. }) && opened.save_due,
+                save_history,
+            })
+        })();
+        check_cancelled(progress)?;
+        result
     }
 }
 
@@ -171,15 +207,25 @@ impl Default for WinHost {
 
 impl Host for WinHost {
     fn volumes(&mut self) -> VolumeListing {
-        self.choices.clear();
+        let mut previous = std::mem::take(&mut self.choices);
         let survey = self.survey();
         let volumes = survey
             .volumes
             .into_iter()
             .map(|volume| {
-                let info = volume_info(&volume);
                 let mount = self.mount_id(&volume);
-                self.choices.insert(info.key, Choice { volume, mount });
+                let key = previous
+                    .iter()
+                    .find(|(_, choice)| {
+                        choice.matches_volume_info(&volume)
+                            && mount == choice.mount
+                            && same_name(OsStr::new(&volume.root), OsStr::new(&choice.volume.root))
+                    })
+                    .map(|(&key, _)| key)
+                    .unwrap_or_else(new_volume_key);
+                previous.remove(&key);
+                let info = volume_info(&volume, key);
+                self.choices.insert(key, Choice { volume, mount });
                 info
             })
             .collect();
@@ -208,21 +254,80 @@ impl Host for WinHost {
         signals: ScanSignals,
     ) -> Result<OpenedScan, HostError> {
         let ScanSignals { progress, fallback } = signals;
-        check_cancelled(&progress)?;
-        let result = self.open_target(target, &progress, move |error| {
-            let _ = fallback.send(scan_error_ref(error));
-        });
-        check_cancelled(&progress)?;
-        result
+        self.checked_scan(target, &progress, None, |target| {
+            self.open(target, self.store.as_ref(), &progress, move |error| {
+                let _ = fallback.send(scan_error_ref(error));
+            })
+            .map_err(scan_error)
+        })
     }
 
-    fn save_scan(&mut self, scan: &OpenedScan) -> Result<(), HostError> {
+    fn refresh_scan(
+        &mut self,
+        target: &ScanTarget,
+        scan: &mut OpenedScan,
+        signals: ScanSignals,
+    ) -> Result<(), HostError> {
+        let ScanSignals { progress, fallback } = signals;
+        check_cancelled(&progress)?;
+        if target != &scan.target {
+            return Err(match target {
+                ScanTarget::Volume { .. } => HostError::VolumeChanged,
+                ScanTarget::Folder { .. } => HostError::InvalidPath,
+            });
+        }
+        let previous_serial = scan.outcome.as_ref().map(|outcome| outcome.meta.volume_id);
+        let result = self.checked_scan(target, &progress, previous_serial, |target| {
+            let tell = move |error: &ScanError| {
+                let _ = fallback.send(scan_error_ref(error));
+            };
+            if let Target::Volume(volume) = target
+                && scan.outcome.as_ref().is_some_and(|outcome| {
+                    outcome.method == Method::FileIndex && !outcome.meta.cursor.is_empty()
+                })
+            {
+                #[cfg(feature = "test-hooks")]
+                if let Some(index) = self.test.as_ref().and_then(|test| test.index.as_deref()) {
+                    return refresh_index(index, scan, &progress);
+                }
+                let index = NtfsScanner::new(volume).on_fallback(tell);
+                return refresh_index(&index, scan, &progress);
+            }
+            let (opened, _) = self
+                .open(target, None, &progress, tell)
+                .map_err(scan_error)?;
+            Ok((opened, SaveHistory::default()))
+        });
+        match result {
+            Ok(refreshed) => {
+                *scan = refreshed;
+                Ok(())
+            }
+            Err(error) => {
+                if scan.outcome.is_none() {
+                    scan.save_due = false;
+                    scan.save_history = SaveHistory::default();
+                    scan.used_bytes = None;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn save_scan(&mut self, scan: &mut OpenedScan) -> Result<(), HostError> {
         if scan.save_due
+            && matches!(scan.target, ScanTarget::Volume { .. })
             && let Some(store) = &self.store
+            && let Some(outcome) = &scan.outcome
         {
             store
-                .save(&scan.outcome.tree, &scan.outcome.meta)
+                .save(&outcome.tree, &outcome.meta)
                 .map_err(|error| HostError::SaveFailed(printable(&error.to_string())))?;
+            scan.save_due = false;
+            scan.save_history = SaveHistory {
+                saved_at: Some(outcome.meta.taken_at),
+                ..SaveHistory::default()
+            };
         }
         Ok(())
     }
@@ -236,15 +341,58 @@ impl Host for WinHost {
     }
 }
 
-fn volume_info(volume: &Volume) -> VolumeInfo {
+/// With an index scanner that gathers before committing, errors leave the tree untouched.
+fn refresh_index(
+    scanner: &dyn Scanner,
+    scan: &mut OpenedScan,
+    progress: &Progress,
+) -> Result<(Opened, SaveHistory), HostError> {
+    let mut opened = Opened {
+        outcome: scan.outcome.take().expect("an index scan is open"),
+        full_scan_reason: scan.full_scan_reason,
+        seconds: Default::default(),
+        save_due: scan.save_due,
+        save_error: None,
+    };
+    let mut history = scan.save_history;
+    match refresh_loaded(scanner, &mut opened, progress) {
+        Ok(Refresh::Updated { changed }) => {
+            scan.full_scan_reason = None;
+            let due =
+                save_after_refresh(&mut history, &opened.outcome.tree, changed, scan.save_due);
+            opened.save_due = due && can_save(&opened.outcome);
+            Ok((opened, history))
+        }
+        Ok(Refresh::FullScanNeeded(FullScanReason::VolumeChanged)) => {
+            scan.outcome = Some(opened.outcome);
+            Err(HostError::VolumeChanged)
+        }
+        Ok(Refresh::FullScanNeeded(reason)) => {
+            scan.full_scan_reason = Some(reason);
+            let replacement =
+                scan_replacing(opened, scanner, reason, progress).map_err(scan_error)?;
+            Ok((replacement, SaveHistory::default()))
+        }
+        Err(error) => {
+            scan.outcome = Some(opened.outcome);
+            Err(scan_error(error))
+        }
+    }
+}
+
+fn new_volume_key() -> VolumeKey {
     static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
     let token = NEXT_KEY
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |key| {
             key.checked_add(1)
         })
         .expect("volume keys exhausted");
+    VolumeKey::new(token)
+}
+
+fn volume_info(volume: &Volume, key: VolumeKey) -> VolumeInfo {
     VolumeInfo {
-        key: VolumeKey::new(token),
+        key,
         root: shown_root(&volume.root),
         label: printable(&volume.label),
         file_system: printable(&volume.file_system),
@@ -383,6 +531,7 @@ struct TestIo {
     volume_at: Box<VolumeAt>,
     used_space: Box<dyn Fn(&Volume) -> u64 + Send>,
     open: Box<Open>,
+    index: Option<Box<dyn Scanner + Send>>,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -405,7 +554,15 @@ impl WinHost {
             volume_at: Box::new(volume_at),
             used_space: Box::new(used_space),
             open: Box::new(open),
+            index: None,
         });
         host
+    }
+
+    /// Supplies a test index that, like the real one, leaves the tree untouched on error.
+    #[doc(hidden)]
+    pub fn with_test_index(mut self, index: impl Scanner + Send + 'static) -> Self {
+        self.test.as_mut().expect("test I/O is configured").index = Some(Box::new(index));
+        self
     }
 }
