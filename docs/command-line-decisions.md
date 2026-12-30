@@ -5,7 +5,8 @@ those in which the decisions were taken; the gaps are decisions on how the work 
 decision that a later one replaced or narrowed is told as it holds now.
 
 What the commands do and how to use them is in the [README](../README.md), and what `--json`
-prints in [json.md](json.md). Neither is repeated here.
+prints in [json.md](json.md). Neither is repeated here. What was decided about the actions
+themselves is in [windows-actions-decisions.md](windows-actions-decisions.md).
 
 ## What matters most
 
@@ -203,4 +204,22 @@ Besides those above (B14, B26, B28, B31, B32, B33, B41, B42):
 
 ## Tried by hand
 
-To be filled in after the trial.
+On 2026-12-30, on Windows 10 Pro 22H2 (19045), a person tried a release build of the command line
+as merged, on made-up files on a local NTFS system drive:
+
+- `delete` of a file and a folder: both went to the Recycle Bin, and the file was then restored from
+  there;
+- `zip` of a folder of 34 MiB: the zip was written beside it and the folder went to the Bin;
+- `duplicates --delete` with two groups: the chosen copies stayed and the other two went to the Bin;
+- `delete --permanently` of a file: it went to the Bin and was then deleted for good;
+- `log` listed all of this.
+
+All was found as it should be.
+
+Not tried by hand:
+
+- the trial commands of `xtask`, `try-actions` and `look-at`;
+- a run that is known to be as administrator, or known to be without those rights: it was not
+  recorded;
+- a network drive;
+- deleting for good what the Recycle Bin does not take.

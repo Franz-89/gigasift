@@ -213,7 +213,8 @@ holds something protected is refused too. For a link, only the link is removed, 
 Synced folders are not protected: you get a warning, as removing there also removes from the cloud.
 
 The handling of the Recycle Bin is tested on Windows Server 2022 and 2025 and on Windows 11 on
-ARM. It has not been tried on Windows 10: see [docs/recycle-bin.md](docs/recycle-bin.md).
+ARM. On Windows 10 it has had only a short trial by hand, on a local NTFS drive: see
+[docs/recycle-bin.md](docs/recycle-bin.md).
 
 ## Names that end in a dot or a space
 

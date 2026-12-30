@@ -12,8 +12,8 @@ NTFS on 100 GB. The built-in administrator, elevated, with Explorer running, and
 those rights (`without_rights`). The answers were the same on the three systems unless it is said
 otherwise.
 
-**What was not tried** is listed at the end. Windows 10 is the most important: for it all this is an
-assumption.
+**What was not tried** is listed at the end. Windows 10 is the most important: none of these experiments ran on it, so for it what
+follows is an assumption. Only a few ordinary moves were tried there by hand.
 
 ## In short
 
@@ -543,7 +543,10 @@ A folder open only for its attributes can be renamed all the same (`with_things_
 
 ## Not tried
 
-- **Windows 10**, and Windows 11 on x64.
+- **Windows 10** with these tests, and Windows 11 on x64. By hand, on Windows 10 Pro 22H2 (19045)
+  and a local NTFS system drive, `unhoard` moved made-up files and folders to the Bin, one file was
+  restored from there, and one was deleted for good from it. This says nothing about the cases above
+  in which something is refused or can be lost.
 - A user who is no administrator at all: only the administrator without the rights was. An
   administrator other than the owner of the session, and a user whose session is not the one
   Explorer runs in.
@@ -572,4 +575,5 @@ above.** `IFileOperation` is not used, not even as a fallback.
   here (version of the card, access of the folder, kind of volume) is refused with `NoBin::Unknown`,
   and the tests are repeated on new versions of Windows.
 - Windows 10 and a user without administrator rights are tried by hand, on a folder made for it,
-  before the first release that moves anything.
+  before the first release that moves anything. For Windows 10 a first trial was made (see above);
+  no trial is known to have been made without administrator rights.
