@@ -917,3 +917,22 @@ fn a_search_matches_a_name_whose_lowercase_expands() {
     query(&mut h, "i\u{307}x");
     assert_eq!(names(&finished(&mut h)), ["\u{130}X"]);
 }
+
+#[test]
+fn a_sort_queued_before_a_new_choice_never_reads_the_replaced_tree() {
+    for result in [Refresh::Cancel(true), Refresh::Replace(matching(1))] {
+        let mut h = Harness::new();
+        ready(&mut h, matching(20));
+        query(&mut h, "hit");
+        finished(&mut h);
+        let (_, release) = h.refresh();
+        h.submit(Command::SetSort(NAME_DESC));
+        h.submit(Command::Open(target(2)));
+        release.send(result).unwrap();
+        let (_, release) = h.open_call(&target(2));
+        release
+            .send(Ok(opened(target(2), matching(1), false)))
+            .unwrap();
+        assert_eq!(names(&h.ready()), ["hit00000"]);
+    }
+}

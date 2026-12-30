@@ -367,6 +367,9 @@ impl Worker<'_> {
             )
         };
         if !self.active(self.session) {
+            // Actions queued before the new choice must not read rows of a changed tree.
+            self.rows = None;
+            self.search = None;
             return;
         }
         let scan = self.scan.as_ref().expect("refresh target");
