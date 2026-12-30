@@ -242,8 +242,7 @@ impl WindowApp {
         match &command {
             Command::Search { query }
                 if !query.trim().is_empty()
-                    && (self.view.scan.is_none()
-                        || !matches!(self.view.phase, Phase::Ready | Phase::Saving)) =>
+                    && (self.view.scan.is_none() || self.view.phase == Phase::Refreshing) =>
             {
                 return Submit::Ignored;
             }
@@ -328,8 +327,7 @@ impl WindowApp {
             }
         }
         if let Some(nonblank) = query {
-            if nonblank || self.view.search.is_some() {
-                self.view.search = None;
+            if nonblank {
                 self.clear_page();
             }
             self.request = request;
@@ -355,23 +353,15 @@ impl WindowApp {
                 _ if envelope.session != self.view.session => continue,
                 _ => {}
             }
+            // A newer viewport gets a page for any tree that could send this one.
             if let Event::Page {
                 request,
                 query_revision,
-                page,
                 ..
             } = &envelope.event
+                && (*query_revision != self.query_revision || *request != self.request)
             {
-                // A failed refresh may leave this as the only page we can show.
-                let retained = self.view.phase == Phase::Refreshing
-                    && self
-                        .view
-                        .scan
-                        .is_some_and(|scan| scan.generation == page.generation);
-                if *query_revision != self.query_revision || (*request != self.request && !retained)
-                {
-                    continue;
-                }
+                continue;
             }
             if let Event::Search { revision, .. } = &envelope.event
                 && *revision != self.query_revision
@@ -402,7 +392,6 @@ impl WindowApp {
 
     fn clear_scan(&mut self) {
         self.view.scan = None;
-        self.view.search = None;
         self.clear_page();
         self.clear_notices();
     }
@@ -410,6 +399,7 @@ impl WindowApp {
     fn clear_page(&mut self) {
         self.view.page = None;
         self.view.current = None;
+        self.view.search = None;
         self.view.previous = false;
     }
 
@@ -444,19 +434,14 @@ impl WindowApp {
             Event::Progress(progress) => self.view.progress = Some(*progress),
             Event::Fallback(problem) => self.view.fallback = Some(*problem),
             Event::Ready(scan) => {
-                if self
+                self.view.previous = self
                     .view
                     .page
                     .as_ref()
-                    .is_some_and(|page| page.generation != scan.generation)
-                {
-                    self.view.search = None;
-                    self.clear_page();
-                }
+                    .is_some_and(|page| page.generation != scan.generation);
                 self.view.scan = Some(*scan);
                 self.view.phase = Phase::Ready;
                 self.view.progress = None;
-                self.view.previous = false;
             }
             Event::Page {
                 page,
@@ -506,7 +491,7 @@ impl WindowApp {
             Event::Stopped => {
                 self.clear_notices();
                 self.view.no_scan_to_show = false;
-                if self.view.search.take().is_some() {
+                if self.view.search.is_some() {
                     self.clear_page();
                 }
                 self.fail(Problem::WorkerStopped, self.view.page.is_some());

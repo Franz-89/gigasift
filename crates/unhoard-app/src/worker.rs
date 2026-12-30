@@ -145,15 +145,14 @@ impl Worker<'_> {
 
             if self.active(self.session) {
                 self.update_viewport();
-                if self.dirty && self.has_usable_rows() {
+                if self.dirty && self.rows.is_some() {
                     self.publish_page();
                     continue;
                 }
-                if self.has_usable_rows()
-                    && self
-                        .search
-                        .as_ref()
-                        .is_some_and(|search| search.state().running)
+                if self
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| search.state().running)
                 {
                     self.advance_search();
                     continue;
@@ -177,12 +176,10 @@ impl Worker<'_> {
         self.events.emit(self.session, event);
     }
 
-    fn has_usable_rows(&self) -> bool {
-        self.rows.is_some() && self.scan_error.is_none()
-    }
-
     fn can_change_rows(&self) -> bool {
-        self.has_usable_rows() && self.choice == self.shared.choice.load(Ordering::Acquire)
+        self.rows.is_some()
+            && self.scan_error.is_none()
+            && self.choice == self.shared.choice.load(Ordering::Acquire)
     }
 
     fn act(&mut self, action: Action) {
@@ -211,7 +208,7 @@ impl Worker<'_> {
             }
             Command::Search { query } if action.session == self.session => {
                 let blank = query.trim().is_empty();
-                if !blank && !self.can_change_rows() {
+                if !blank && self.rows.is_none() {
                     return;
                 }
                 self.apply_viewport(action.viewport);
@@ -220,9 +217,6 @@ impl Worker<'_> {
                 if blank {
                     self.search = None;
                     self.dirty = true;
-                    if self.rows.is_some() && self.scan_error.is_some() {
-                        self.publish_page();
-                    }
                 } else {
                     self.start_search(query);
                 }
@@ -260,14 +254,9 @@ impl Worker<'_> {
     }
 
     fn set_sort(&mut self, sort: SortOrder) {
-        let usable = self.has_usable_rows();
         if let Some(search) = &mut self.search {
-            if usable {
-                let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
-                self.dirty |= search.set_sort(tree, sort);
-            } else {
-                search.sort = sort;
-            }
+            let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
+            self.dirty |= search.set_sort(tree, sort);
         } else if self.sort != sort {
             self.sort = sort;
             if let Some(rows) = &mut self.rows {
@@ -395,9 +384,9 @@ impl Worker<'_> {
                 self.fail(problem(error), outcome.is_some() && self.rows.is_some());
             }
             (Err(_), Some(_)) if self.rows.is_some() => {
-                self.restore_retained_page();
+                let scan = self.publish_retained_page();
                 self.emit(Event::RefreshCancelled {
-                    scan: self.retained_scan(),
+                    scan,
                     error: self.scan_error,
                 });
             }
@@ -414,24 +403,13 @@ impl Worker<'_> {
         }
         self.scan_error = previous.then_some(problem);
         self.save_pending = false;
-        let previous = previous.then(|| {
-            self.restore_retained_page();
-            self.retained_scan()
-        });
+        let previous = previous.then(|| self.publish_retained_page());
         self.emit(Event::Failed { problem, previous });
     }
 
-    fn restore_retained_page(&mut self) {
-        if self.scan_error.is_some()
-            && let Some(search) = &mut self.search
-        {
-            search.stop();
-        }
+    fn publish_retained_page(&mut self) -> RetainedScan {
         self.update_viewport();
         self.publish_page();
-    }
-
-    fn retained_scan(&self) -> RetainedScan {
         let scan = self.scan.as_ref().expect("open scan");
         RetainedScan {
             saved_at: scan.save_history.saved_at,

@@ -79,10 +79,6 @@ impl Search {
         self.state = initial_state(&self.query);
     }
 
-    pub(crate) fn stop(&mut self) {
-        self.state.running = false;
-    }
-
     pub(crate) fn state(&self) -> SearchState {
         self.state
     }

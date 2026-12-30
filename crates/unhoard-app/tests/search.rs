@@ -3,7 +3,7 @@ mod support;
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use support::{Call, Harness, Refresh, opened, target, tree};
@@ -112,7 +112,8 @@ fn a_new_query_discards_the_old_batch() {
     release.send(()).unwrap();
     let release = gates.recv().unwrap();
     query(&mut h, "png");
-    assert!(h.app.view().page.is_none());
+    let pending = h.app.view();
+    assert!(pending.page.is_none() && pending.search.is_none());
     enabled.store(false, Ordering::Relaxed);
     release.send(()).unwrap();
     loop {
@@ -398,6 +399,66 @@ fn a_sort_change_reorders_results_and_keeps_the_current_row() {
 }
 
 #[test]
+fn sorting_a_running_search_below_the_limit_keeps_its_progress_and_current_row() {
+    let (mut h, gates, enabled) = gated(false);
+    ready(&mut h, matching(9000));
+    query(&mut h, "hit");
+    let batch = gates.recv().unwrap();
+    let before = h.until(|event| matches!(event, Event::Page { page, .. } if page.total > 0));
+    assert_eq!(before.search.unwrap().found, 4095);
+    assert!(before.search.unwrap().running && !before.search.unwrap().limited);
+    h.submit(Command::SetSort(NAME_DESC));
+    batch.send(()).unwrap();
+    let sorted = gates.recv().unwrap();
+    let reordered = h.until(|event| matches!(event, Event::Page { .. }));
+    assert_eq!(reordered.search, before.search);
+    assert_eq!(reordered.current, before.current);
+    assert_eq!(names(&reordered)[0], "hit04094");
+    enabled.store(false, Ordering::Relaxed);
+    sorted.send(()).unwrap();
+    let complete = finished(&mut h);
+    assert_eq!(complete.search.unwrap().found, 9000);
+    assert_eq!(complete.current, before.current);
+    assert_eq!(names(&complete)[0], "hit08999");
+}
+
+#[test]
+fn sorting_a_running_search_above_the_limit_restarts_and_evicts_the_current_row() {
+    let (mut h, gates, enabled) = gated(false);
+    ready(&mut h, matching(17_000));
+    query(&mut h, "hit");
+    for _ in 0..2 {
+        gates.recv().unwrap().send(()).unwrap();
+    }
+    let batch = gates.recv().unwrap();
+    let capped = h.until(|event| matches!(event, Event::Page { page, .. } if page.total == 10_000));
+    assert!(capped.search.unwrap().running && capped.search.unwrap().limited);
+    assert_eq!(capped.current, Some(h.row("hit00000").key));
+    h.submit(Command::SetSort(NAME_DESC));
+    batch.send(()).unwrap();
+    let batch = gates.recv().unwrap();
+    let restarted = h.until(|event| matches!(event, Event::Page { page, .. } if page.total == 0));
+    assert_eq!(restarted.search.unwrap().found, 0);
+    assert!(restarted.search.unwrap().running && !restarted.search.unwrap().limited);
+    assert_eq!(restarted.current, None);
+    let first = h.until(|event| matches!(event, Event::Page { page, .. } if page.total == 4095));
+    assert_eq!(first.current, Some(h.row("hit04094").key));
+    enabled.store(false, Ordering::Relaxed);
+    batch.send(()).unwrap();
+    let complete = finished(&mut h);
+    assert_eq!(complete.search.unwrap().found, 17_000);
+    assert!(complete.current.is_some());
+    assert_ne!(complete.current, first.current);
+    assert_eq!(names(&complete)[0], "hit16999");
+    h.submit(Command::Viewport(Viewport {
+        first: 9999,
+        limit: 1,
+    }));
+    let tail = h.until(|event| matches!(event, Event::Page { page, .. } if page.first == 9999));
+    assert_eq!(names(&tail), ["hit07000"]);
+}
+
+#[test]
 fn dropping_the_window_between_batches_releases_the_host() {
     let (mut h, gates, enabled) = gated(true);
     let (_, open) = h.open(&target(1));
@@ -433,9 +494,12 @@ fn clearing_during_a_search_returns_to_the_folder_viewport() {
     assert_eq!(names(&first), ["hit00000", "hit00001", "hit00002"]);
     assert!(first.search.unwrap().running);
     query(&mut h, "");
+    let waiting = h.app.view();
+    assert_eq!((waiting.page, waiting.search), (first.page, first.search));
     enabled.store(false, Ordering::Relaxed);
     release.send(()).unwrap();
-    let folders = h.until(|event| matches!(event, Event::Page { .. }));
+    assert!(matches!(h.event().event, Event::Page { .. }));
+    let folders = h.app.view();
     assert_eq!(folders.search, None);
     assert_eq!(folders.page.as_ref().unwrap().first, 600);
     assert_eq!(names(&folders), ["hit00600", "hit00601", "hit00602"]);
@@ -469,6 +533,29 @@ fn a_failed_refresh_keeps_the_completed_search_page_and_count() {
 }
 
 #[test]
+fn a_failed_refresh_before_the_first_batch_leaves_the_search_running() {
+    let (mut h, gates, enabled) = gated(true);
+    ready(&mut h, matching(2));
+    let ready = gates.recv().unwrap();
+    query(&mut h, "hit");
+    h.submit(Command::Refresh);
+    enabled.store(false, Ordering::Relaxed);
+    ready.send(()).unwrap();
+    let Call::Refresh(_, release) = h.calls.recv().unwrap() else {
+        panic!("expected a refresh");
+    };
+    release.send(Refresh::Fail).unwrap();
+    let error = h.until(|event| matches!(event, Event::Failed { .. }));
+    assert!(error.previous);
+    let search = error.search.unwrap();
+    assert_eq!(search.found, 0);
+    assert!(search.running);
+    let complete = finished(&mut h);
+    assert!(complete.previous);
+    assert_eq!(names(&complete), ["hit00000", "hit00001"]);
+}
+
+#[test]
 fn a_failed_refresh_keeps_results_even_if_the_last_batch_was_unread() {
     let (mut h, gates, enabled) = gated(false);
     ready(&mut h, matching(9000));
@@ -487,7 +574,8 @@ fn a_failed_refresh_keeps_results_even_if_the_last_batch_was_unread() {
     assert_eq!(page.generation, 1);
     assert_eq!(page.total, 4095);
     assert_eq!(after.search.unwrap().found, page.total);
-    assert!(!after.search.unwrap().running);
+    assert!(after.search.unwrap().running);
+    assert_eq!(finished(&mut h).search.unwrap().found, 9000);
 }
 
 #[test]
@@ -508,10 +596,14 @@ fn a_viewport_request_cannot_hide_the_result_of_a_failed_refresh() {
     h.submit(Command::Viewport(Viewport { first: 1, limit: 1 }));
     enabled.store(false, Ordering::Relaxed);
     retained.send(()).unwrap();
-    let after = h.until(|event| matches!(event, Event::Failed { .. }));
+    assert!(matches!(h.event().event, Event::Failed { .. }));
+    let after = h.app.view();
     assert!(after.previous);
     assert_eq!(after.page, before.page);
-    assert!(!after.search.unwrap().running);
+    assert!(after.search.unwrap().running);
+    let complete = finished(&mut h);
+    assert_eq!(complete.page.as_ref().unwrap().first, 1);
+    assert_eq!(names(&complete), ["hit00001"]);
 }
 
 #[test]
@@ -545,6 +637,12 @@ fn searches_end_when_an_unsuccessful_refresh_loses_the_tree() {
         release.send(result).unwrap();
         let lost = h.until(|event| matches!(event, Event::Failed { .. }));
         assert!(lost.search.is_none() && lost.page.is_none() && !lost.previous);
+        assert_eq!(
+            h.app.submit(Command::Search {
+                query: "hit".into()
+            }),
+            Submit::Ignored
+        );
         let (_, release) = h.refresh();
         release
             .send(Refresh::Replace(tree(&[(2, 1, b"other", false, 1)])))
@@ -556,26 +654,39 @@ fn searches_end_when_an_unsuccessful_refresh_loses_the_tree() {
 }
 
 #[test]
-fn a_search_submitted_after_a_retained_error_is_ignored() {
+fn a_new_search_can_read_the_tree_after_a_retained_error() {
     let mut h = Harness::new();
     ready(&mut h, matching(2));
     let (_, release) = h.refresh();
     release.send(Refresh::Fail).unwrap();
     h.until(|event| matches!(event, Event::Failed { .. }));
-    assert_eq!(
-        h.app.submit(Command::Search {
-            query: "hit".into()
-        }),
-        Submit::Ignored
-    );
-    let (_, release) = h.refresh();
-    release.send(Refresh::Keep).unwrap();
-    assert_eq!(names(&h.ready()), ["hit00000", "hit00001"]);
+    query(&mut h, "hit00001");
+    let pending = h.app.view();
+    assert!(pending.page.is_none() && pending.search.is_none());
+    let complete = finished(&mut h);
+    assert_eq!(complete.phase, Phase::Error);
+    assert!(complete.previous);
+    assert_eq!(names(&complete), ["hit00001"]);
 }
 
 #[test]
-fn clearing_a_search_during_a_retained_error_restores_the_folders() {
-    let mut h = Harness::new();
+fn clearing_a_search_then_scrolling_after_a_retained_error_shows_the_folders() {
+    let (arrive, gates) = mpsc::channel();
+    let pause_at = Arc::new(AtomicUsize::new(0));
+    let pause = Arc::clone(&pause_at);
+    let mut h = Harness::with_hooks(
+        || {},
+        move |formatted| {
+            let count = pause.load(Ordering::Relaxed);
+            if count != 0 && formatted.load(Ordering::Relaxed) == count {
+                pause.store(0, Ordering::Relaxed);
+                let (release, gate) = mpsc::channel();
+                if arrive.send(release).is_ok() {
+                    let _ = gate.recv();
+                }
+            }
+        },
+    );
     ready(
         &mut h,
         tree(&[(2, 1, b"hit", false, 1), (3, 1, b"other", false, 2)]),
@@ -584,13 +695,113 @@ fn clearing_a_search_during_a_retained_error_restores_the_folders() {
     finished(&mut h);
     let (_, release) = h.refresh();
     release.send(Refresh::Fail).unwrap();
-    h.until(|event| matches!(event, Event::Failed { .. }));
+    let before = h.until(|event| matches!(event, Event::Failed { .. }));
+    // Pause on the folder page wake, after both rows have been formatted.
+    pause_at.store(h.formatted.load(Ordering::Relaxed) + 2, Ordering::Relaxed);
     query(&mut h, "");
-    h.submit(Command::ListVolumes);
-    let restored = h.until(|event| matches!(event, Event::Volumes { .. }));
+    let folder_page = gates.recv().unwrap();
+    h.submit(Command::Viewport(Viewport { first: 1, limit: 1 }));
+    assert!(h.app.try_event().is_none());
+    let waiting = h.app.view();
+    assert_eq!((waiting.page, waiting.search), (before.page, before.search));
+    folder_page.send(()).unwrap();
+    let restored = h.until(|event| matches!(event, Event::Page { .. }));
     assert!(restored.previous);
     assert_eq!(restored.search, None);
-    assert_eq!(names(&restored), ["other", "hit"]);
+    assert_eq!(restored.page.as_ref().unwrap().first, 1);
+    assert_eq!(names(&restored), ["hit"]);
+}
+
+#[test]
+fn clearing_while_refreshing_keeps_the_search_until_the_folder_page_arrives() {
+    for result in [Refresh::Fail, Refresh::Cancel(false), Refresh::Keep] {
+        let after_error = matches!(result, Refresh::Cancel(false));
+        let mut h = Harness::new();
+        ready(&mut h, matching(2));
+        query(&mut h, "hit00001");
+        finished(&mut h);
+        if after_error {
+            let (_, release) = h.refresh();
+            release.send(Refresh::Fail).unwrap();
+            h.until(|event| matches!(event, Event::Failed { .. }));
+        }
+        let (_, release) = h.refresh();
+        let before = h.app.view();
+        assert_eq!(
+            h.app.submit(Command::Search {
+                query: "hit".into()
+            }),
+            Submit::Ignored
+        );
+        query(&mut h, "");
+        release.send(result).unwrap();
+        let waiting = h.until(|event| {
+            matches!(
+                event,
+                Event::Failed { .. } | Event::RefreshCancelled { .. } | Event::Ready(_)
+            )
+        });
+        assert!(waiting.previous);
+        assert_eq!((waiting.page, waiting.search), (before.page, before.search));
+        let restored = h.until(|event| matches!(event, Event::Page { .. }));
+        assert_eq!(restored.search, None);
+        assert_eq!(names(&restored), ["hit00000", "hit00001"]);
+    }
+}
+
+#[test]
+fn sorting_after_a_failed_refresh_reorders_folders_and_search_results() {
+    for searching in [true, false] {
+        let mut h = Harness::new();
+        ready(&mut h, matching(2));
+        if searching {
+            query(&mut h, "hit");
+            finished(&mut h);
+        }
+        let (_, release) = h.refresh();
+        release.send(Refresh::Fail).unwrap();
+        let before = h.until(|event| matches!(event, Event::Failed { .. }));
+        h.submit(Command::SetSort(NAME_DESC));
+        let (_, release) = h.refresh();
+        release.send(Refresh::Cancel(false)).unwrap();
+        let sorted = h.until(|event| matches!(event, Event::RefreshCancelled { .. }));
+        assert!(sorted.previous);
+        assert_eq!(names(&sorted), ["hit00001", "hit00000"]);
+        assert_eq!(sorted.current, before.current);
+        h.submit(Command::SetSort(SortOrder::default()));
+        let sorted = h.until(|event| matches!(event, Event::Page { .. }));
+        assert!(sorted.previous);
+        assert_eq!(names(&sorted), ["hit00000", "hit00001"]);
+    }
+}
+
+#[test]
+fn scrolling_folders_after_a_failed_refresh_publishes_the_requested_page() {
+    let mut h = Harness::new();
+    ready(
+        &mut h,
+        tree(&[
+            (2, 1, b"folder", true, 0),
+            (3, 2, b"child", false, 3),
+            (4, 1, b"file", false, 1),
+        ]),
+    );
+    let (_, release) = h.refresh();
+    release.send(Refresh::Fail).unwrap();
+    let before = h.until(|event| matches!(event, Event::Failed { .. }));
+    assert!(before.previous);
+    h.submit(Command::SetOpen {
+        row: h.row("folder").key,
+        open: true,
+    });
+    h.submit(Command::SetCurrent(h.row("file").key));
+    h.submit(Command::Viewport(Viewport { first: 1, limit: 1 }));
+    let scrolled = h.until(|event| matches!(event, Event::Page { .. }));
+    assert!(scrolled.previous);
+    assert_eq!(scrolled.current, before.current);
+    assert_eq!(scrolled.page.as_ref().unwrap().generation, 1);
+    assert_eq!(scrolled.page.as_ref().unwrap().first, 1);
+    assert_eq!(names(&scrolled), ["file"]);
 }
 
 #[test]
