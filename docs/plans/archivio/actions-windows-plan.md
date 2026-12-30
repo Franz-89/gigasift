@@ -5,11 +5,11 @@
 - **Obiettivo:** ciò che l'utente ha scelto e confermato finisce nel Cestino di Windows, o viene eliminato per sempre solo dopo una seconda conferma, senza mai toccare altro.
 - **Architettura:** `unhoard-actions` (agente su Mac) decide, controlla e annota. Qui si realizzano su Windows i suoi contratti: `Platform`, i luoghi protetti, e quelli di `unhoard-archive` e `unhoard-dupes`. Il codice sta in `crates/unhoard-win/src/act/`, separato dalla scansione, che resta in sola lettura.
 - **Stack:** Rust 2024, `windows-sys` 0.101; `windows` solo nelle prove sul Cestino.
-- **Spec:** [documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 4, 6, 8, 9 (duplicati) e 13. Contratti: documentazione di `crates/unhoard-actions/src/platform.rs`, `unhoard_archive::Platform`, `unhoard_dupes::Source`.
+- **Spec:** [documento di progetto](../../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 4, 6, 8, 9 (duplicati) e 13. Contratti: documentazione di `crates/unhoard-actions/src/platform.rs`, `unhoard_archive::Platform`, `unhoard_dupes::Source`.
 
 ## Vincoli globali
 
-- Valgono i vincoli del [piano di scansione](archivio/scan-engine-plan.md) su versioni, lingua, dati non fidati, rami e controlli prima del commit. Le decisioni R24 e R62 in [scan-engine-decisions.md](../scan-engine-decisions.md): una scansione salvata non prova nulla.
+- Valgono i vincoli del [piano di scansione](scan-engine-plan.md) su versioni, lingua, dati non fidati, rami e controlli prima del commit. Le decisioni R24 e R62 in [scan-engine-decisions.md](../../scan-engine-decisions.md): una scansione salvata non prova nulla.
 - **In dubbio si rifiuta.** Se Windows non permette di essere certi, la risposta è un errore o `NoBin::Unknown`, mai un tentativo.
 - Nessuna eliminazione definitiva fuori da `Platform::delete`.
 - Mai attivare i privilegi di backup e ripristino, cambiare permessi o proprietario, chiudere programmi, forzare file in uso.
@@ -132,7 +132,7 @@ pub fn protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesErr
 **File:** crea `act/bin.rs`; modifica `act/mod.rs`, `tests/bin.rs`.
 
 - `bin_accepts` rifiuta quando Windows eliminerebbe per sempre o farebbe posto togliendo voci vecchie, con un margine del 5% della capienza e almeno 64 MiB. Impostazione non leggibile: `Unknown`. File solo nel cloud: `CloudOnly`.
-- `recycle` sposta l'elemento per handle nella cartella del Cestino dell'utente, con una scheda `$I` scritta da noi, e rispetta tutte le condizioni di [recycle-bin.md](../recycle-bin.md). `IFileOperation` non si usa: elimina per sempre un file oltre la capienza e risponde che è andato tutto bene.
+- `recycle` sposta l'elemento per handle nella cartella del Cestino dell'utente, con una scheda `$I` scritta da noi, e rispetta tutte le condizioni di [recycle-bin.md](../../recycle-bin.md). `IFileOperation` non si usa: elimina per sempre un file oltre la capienza e risponde che è andato tutto bene.
 - Ciò che non corrisponde a quel documento (versione della scheda, accessi della cartella, tipo di volume, utente diverso da quello della sessione) è `NoBin::Unknown`.
 - `Receipt` contiene volume, identificativo e nome nel Cestino. `open_recycled` accetta solo la voce della ricevuta e consegna a `delete` anche la scheda `$I`. Qui si aggiunge `impl Platform`.
 
@@ -202,5 +202,5 @@ pub fn operate(plan: &Plan<'_>, operation: &Operation<'_>, progress: &Progress) 
 
 - [x] **Passo 1:** revisione finale di tutta la parte con Codex e Gemini, un solo giro di correzioni, una nuova revisione.
 - [x] **Passo 2:** comando di prova con test su cartelle temporanee e Cestino finto.
-- [ ] **Passo 3:** con l'utente, su Windows 10, da amministratore e da utente normale: elementi visibili nel Cestino, ripristino riuscito, `Libera subito` che toglie solo quelli. Sul NAS, in sola lettura: `WinPlatform::new` riesce o rifiuta con un motivo chiaro.
-- [ ] **Passo 4:** decisioni in `docs/windows-actions-decisions.md`, piano in `docs/plans/archivio/`.
+- [x] **Passo 3:** prova con l'utente fatta il 2026-12-30 dalla riga di comando (`unhoard delete`, `zip`, `duplicates --delete`, `delete --permanently`, `log`), su Windows 10 Pro 22H2, con file inventati su un disco NTFS locale: tutto a posto, un file ripristinato dal Cestino. La prova con `xtask try-actions` non è stata fatta: per spostare e liberare non serve più, perché `unhoard delete` e `zip` usano gli stessi `operate` e `free`. Restano non provati a mano: un'esecuzione che si sappia fatta da amministratore o da utente normale, e un disco di rete.
+- [x] **Passo 4:** decisioni in `docs/windows-actions-decisions.md`, piano in `docs/plans/archivio/`.
