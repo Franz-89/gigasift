@@ -153,10 +153,10 @@
 - **Lascia fuori** `integration/about.rs`, `integration/args.rs`, `integration/autostart.rs`, `integration/compact.rs`, `integration/explorer.rs`, `integration/ifeo.rs`, `integration/install.rs`, `integration/launch.rs`, `integration/run_task.rs`, `integration/self_update.rs`, `integration/tray.rs`, `views/diagnosis.rs`, `views/performance.rs`, `views/services.rs` e `views/startup.rs`.
 - **Lascia fuori** `strings/de.rs`, `strings/es.rs`, `strings/fr.rs`, `strings/ja.rs`, `strings/ko.rs`, `strings/pt_br.rs`, `strings/ru.rs` e `strings/zh_hans.rs`.
 
-- [ ] **Passo 1:** Scrivere `retained_paint_replays_the_damaged_pixels`: con DIB da `16 × 16`, un rettangolo di danno da `(2, 3)` a `(5, 7)` ricopia `12` pixel e lascia gli altri a `0x00112233`. A `144` DPI, `Dpi::pixels(24.0)` vale `36`. Verificare su superfici in memoria, con il nuovo percorso di presentazione ancora assente.
-- [ ] **Passo 2:** Implementare `run` in `window.rs`, `main` in `main.rs` e `present` in `gfx.rs`. Comporre un fotogramma trattenuto nel DIB e ridisegnare la regione danneggiata anche se lo stato è pulito. Mostrare subito l'interfaccia vuota, usare `BeginPaint` e `EndPaint` e ricreare la superficie dopo errore. Preservare stride, orientamento, ritaglio del testo e ordine del vetro. Applicare rettangolo e nuove metriche con `WM_DPICHANGED`.
-- [ ] **Passo 3:** Eseguire `cargo test -p unhoard-ui --lib` e `cargo build --release -p unhoard-ui`. Risultato atteso: test fuori schermo verdi ed eseguibile GUI con manifest `asInvoker` e Per-Monitor V2.
-- [ ] **Passo 4:** Commit `Add the native Windows rendering shell`.
+- [x] **Passo 1:** Scrivere `retained_paint_replays_the_damaged_pixels`: con DIB da `16 × 16`, un rettangolo di danno da `(2, 3)` a `(5, 7)` ricopia `12` pixel e lascia gli altri a `0x00112233`. A `144` DPI, `Dpi::pixels(24.0)` vale `36`. Verificare su superfici in memoria, con il nuovo percorso di presentazione ancora assente.
+- [x] **Passo 2:** Implementare `run` in `window.rs`, `main` in `main.rs` e `present` in `gfx.rs`. Comporre un fotogramma trattenuto nel DIB e ridisegnare la regione danneggiata anche se lo stato è pulito. Mostrare subito l'interfaccia vuota, usare `BeginPaint` e `EndPaint` e ricreare la superficie dopo errore. Preservare stride, orientamento, ritaglio del testo e ordine del vetro. Applicare rettangolo e nuove metriche con `WM_DPICHANGED`.
+- [x] **Passo 3:** Eseguire `cargo test -p unhoard-ui --lib` e `cargo build --release -p unhoard-ui`. Risultato atteso: test fuori schermo verdi ed eseguibile GUI con manifest `asInvoker` e Per-Monitor V2.
+- [x] **Passo 4:** Commit `Add the native Windows rendering shell`.
 
 ### Task 1.9 — Collegare volumi, Cartelle e aggiornamento alla finestra
 
