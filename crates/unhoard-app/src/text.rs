@@ -3,7 +3,7 @@
 use unhoard_core::scan::{FullScanReason, Method};
 
 use crate::host::{LocalDateTime, VolumeSkipReason};
-use crate::session::{Phase, Problem, Warning};
+use crate::session::{Phase, Problem, SearchState, Warning};
 
 const MISSING: &str = "—";
 
@@ -16,6 +16,8 @@ pub enum Locale {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextKey {
     Folders,
+    Search,
+    SearchStatus(SearchState),
     Name,
     Allocated,
     Share,
@@ -34,6 +36,8 @@ pub enum TextKey {
 pub fn text(locale: Locale, key: TextKey) -> String {
     let (it, en) = match key {
         TextKey::Folders => ("Cartelle", "Folders"),
+        TextKey::Search => ("Cerca", "Search"),
+        TextKey::SearchStatus(state) => return search_status(locale, state),
         TextKey::Name => ("Nome", "Name"),
         TextKey::Allocated => ("Spazio su disco", "Size on disk"),
         TextKey::Share => ("%", "%"),
@@ -143,6 +147,27 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         Locale::En => en,
     }
     .to_owned()
+}
+
+fn search_status(locale: Locale, state: SearchState) -> String {
+    let found = state.found;
+    let mut message = match locale {
+        Locale::It => format!("Trovati {found}"),
+        Locale::En => format!("Found {found}"),
+    };
+    if state.running {
+        message.push_str(match locale {
+            Locale::It => " · Ricerca in corso…",
+            Locale::En => " · Searching…",
+        });
+    }
+    if state.limited {
+        message.push_str(match locale {
+            Locale::It => " · Primi 10.000 nell’ordine scelto",
+            Locale::En => " · First 10,000 in the chosen order",
+        });
+    }
+    message
 }
 
 pub fn format_date(locale: Locale, local: Option<LocalDateTime>) -> String {

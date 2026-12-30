@@ -21,6 +21,7 @@ pub enum Command {
     Open(ScanTarget),
     Refresh,
     Cancel,
+    Search { query: String },
     Viewport(Viewport),
     SetOpen { row: RowKey, open: bool },
     SetSort(SortOrder),
@@ -72,6 +73,15 @@ pub struct ScanProgress {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SearchState {
+    /// All matches seen so far, including those beyond the result limit.
+    pub found: u64,
+    pub running: bool,
+    /// More than 10,000 matches were found. The first 10,000 in the chosen order are kept.
+    pub limited: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScanInfo {
     pub generation: u64,
     pub method: Method,
@@ -107,7 +117,15 @@ pub enum Event {
     Ready(ScanInfo),
     Page {
         request: u64,
+        query_revision: u64,
         page: Page,
+        current: Option<RowKey>,
+        /// Search status for this page's tree and query.
+        search: Option<SearchState>,
+    },
+    Search {
+        revision: u64,
+        state: SearchState,
         current: Option<RowKey>,
     },
     SaveFinished {
@@ -141,6 +159,7 @@ pub struct ViewState {
     pub scan: Option<ScanInfo>,
     pub page: Option<Page>,
     pub current: Option<RowKey>,
+    pub search: Option<SearchState>,
     /// The page is from before a refresh. Its row actions are suspended.
     pub previous: bool,
     pub progress: Option<ScanProgress>,
@@ -170,6 +189,8 @@ pub struct WindowApp {
     worker: Thread,
     progress: Option<Arc<Progress>>,
     request: u64,
+    query_revision: u64,
+    viewport: Option<ViewportRequest>,
 }
 
 /// Starts the worker. The wake function runs on a worker thread after an event
@@ -208,6 +229,8 @@ fn start_with_clock(
         worker,
         progress: None,
         request: 0,
+        query_revision: 0,
+        viewport: None,
     })
 }
 
@@ -216,18 +239,27 @@ impl WindowApp {
         if self.shared.closed.load(Ordering::Acquire) {
             return Submit::Closed;
         }
-        match command {
+        match &command {
+            Command::Search { query }
+                if !query.trim().is_empty()
+                    && (self.view.scan.is_none() || self.view.phase == Phase::Refreshing) =>
+            {
+                return Submit::Ignored;
+            }
             Command::Cancel => {
                 self.cancel();
                 return Submit::Accepted;
             }
             Command::Viewport(viewport) => {
                 self.request += 1;
-                *self.shared.viewport.lock().unwrap() = Some(ViewportRequest {
+                let viewport = Some(ViewportRequest {
                     session: self.view.session,
                     request: self.request,
-                    viewport,
+                    query_revision: self.query_revision,
+                    viewport: *viewport,
                 });
+                self.viewport = viewport;
+                *self.shared.viewport.lock().unwrap() = viewport;
                 self.worker.unpark();
                 return Submit::Accepted;
             }
@@ -254,6 +286,12 @@ impl WindowApp {
             Command::Open(target) => Some(target.clone()),
             _ => None,
         };
+        let query = match &command {
+            Command::Search { query } => Some(!query.trim().is_empty()),
+            _ => None,
+        };
+        let request = self.request + u64::from(query.is_some());
+        let query_revision = self.query_revision + u64::from(query.is_some());
         let refresh = command == Command::Refresh;
         let progress = (target.is_some() || refresh).then(|| Arc::new(Progress::default()));
         let session = self.view.session + u64::from(progress.is_some());
@@ -269,6 +307,9 @@ impl WindowApp {
             session,
             command,
             progress: progress.clone(),
+            request,
+            query_revision,
+            viewport: self.viewport,
         };
         if self.actions.send(action).is_err() {
             self.shared.action_taken();
@@ -284,6 +325,14 @@ impl WindowApp {
                 self.view.phase = Phase::Refreshing;
                 self.view.previous = self.view.page.is_some();
             }
+        }
+        if let Some(nonblank) = query {
+            if nonblank {
+                self.clear_page();
+            }
+            self.request = request;
+            self.query_revision = query_revision;
+            self.viewport = None;
         }
         self.worker.unpark();
         Submit::Accepted
@@ -304,8 +353,18 @@ impl WindowApp {
                 _ if envelope.session != self.view.session => continue,
                 _ => {}
             }
-            if let Event::Page { request, .. } = &envelope.event
-                && *request != self.request
+            // A newer viewport gets a page for any tree that could send this one.
+            if let Event::Page {
+                request,
+                query_revision,
+                ..
+            } = &envelope.event
+                && (*query_revision != self.query_revision || *request != self.request)
+            {
+                continue;
+            }
+            if let Event::Search { revision, .. } = &envelope.event
+                && *revision != self.query_revision
             {
                 continue;
             }
@@ -323,6 +382,7 @@ impl WindowApp {
         self.cancel();
         self.progress = Some(progress);
         self.request = 0;
+        self.viewport = None;
         self.view.session = session;
         self.view.progress = None;
         self.clear_notices();
@@ -332,10 +392,15 @@ impl WindowApp {
 
     fn clear_scan(&mut self) {
         self.view.scan = None;
+        self.clear_page();
+        self.clear_notices();
+    }
+
+    fn clear_page(&mut self) {
         self.view.page = None;
         self.view.current = None;
+        self.view.search = None;
         self.view.previous = false;
-        self.clear_notices();
     }
 
     fn clear_notices(&mut self) {
@@ -369,22 +434,32 @@ impl WindowApp {
             Event::Progress(progress) => self.view.progress = Some(*progress),
             Event::Fallback(problem) => self.view.fallback = Some(*problem),
             Event::Ready(scan) => {
-                if self
+                self.view.previous = self
                     .view
                     .page
                     .as_ref()
-                    .is_some_and(|page| page.generation != scan.generation)
-                {
-                    self.view.page = None;
-                    self.view.current = None;
-                }
+                    .is_some_and(|page| page.generation != scan.generation);
                 self.view.scan = Some(*scan);
                 self.view.phase = Phase::Ready;
                 self.view.progress = None;
-                self.view.previous = false;
             }
-            Event::Page { page, current, .. } => {
+            Event::Page {
+                page,
+                current,
+                search,
+                ..
+            } => {
                 self.view.page = Some(page.clone());
+                self.view.current = *current;
+                self.view.search = *search;
+                self.view.previous = matches!(self.view.phase, Phase::Refreshing | Phase::Error)
+                    && self
+                        .view
+                        .scan
+                        .is_some_and(|scan| scan.generation == page.generation);
+            }
+            Event::Search { state, current, .. } => {
+                self.view.search = Some(*state);
                 self.view.current = *current;
             }
             Event::SaveFinished { saved_at, warning } => {
@@ -416,6 +491,9 @@ impl WindowApp {
             Event::Stopped => {
                 self.clear_notices();
                 self.view.no_scan_to_show = false;
+                if self.view.search.is_some() {
+                    self.clear_page();
+                }
                 self.fail(Problem::WorkerStopped, self.view.page.is_some());
             }
         }
@@ -426,7 +504,7 @@ impl WindowApp {
             self.clear_scan();
         }
         self.view.phase = Phase::Error;
-        self.view.previous = previous;
+        self.view.previous = previous && self.view.page.is_some();
         self.view.progress = None;
         self.view.error = Some(problem);
     }
@@ -444,6 +522,9 @@ pub(crate) struct Action {
     pub session: u64,
     pub command: Command,
     pub progress: Option<Arc<Progress>>,
+    pub request: u64,
+    pub query_revision: u64,
+    pub viewport: Option<ViewportRequest>,
 }
 
 #[derive(Default)]
@@ -465,6 +546,7 @@ impl Shared {
 pub(crate) struct ViewportRequest {
     pub session: u64,
     pub request: u64,
+    pub query_revision: u64,
     pub viewport: Viewport,
 }
 

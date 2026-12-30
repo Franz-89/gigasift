@@ -36,7 +36,7 @@ pub enum Refresh {
     LoseTree(Result<(), HostError>),
 }
 
-struct FakeHost(Sender<Call>, Arc<AtomicUsize>);
+struct FakeHost(Sender<Call>, Arc<AtomicUsize>, Box<dyn Fn() + Send>);
 
 impl Drop for FakeHost {
     fn drop(&mut self) {
@@ -111,8 +111,13 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn display_path(&self, _: &[Vec<u8>]) -> String {
-        unreachable!()
+    fn display_path(&self, parts: &[Vec<u8>]) -> String {
+        (self.2)();
+        parts
+            .iter()
+            .map(|part| unhoard_app::display::display_name(part))
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
     fn local_date(&self, _: i64) -> Option<LocalDateTime> {
@@ -130,14 +135,23 @@ pub struct Harness {
 
 impl Harness {
     pub fn new() -> Self {
+        Self::with_hooks(|| {}, |_| {})
+    }
+
+    pub fn with_hooks(
+        path: impl Fn() + Send + 'static,
+        on_wake: impl Fn(&AtomicUsize) + Send + 'static,
+    ) -> Self {
         let (calls, receive) = mpsc::channel();
         let (wake, wakes) = mpsc::channel();
         let formatted = Arc::new(AtomicUsize::new(0));
+        let wake_formatted = Arc::clone(&formatted);
         let app = start_worker(
-            Box::new(FakeHost(calls, Arc::clone(&formatted))),
+            Box::new(FakeHost(calls, Arc::clone(&formatted), Box::new(path))),
             Locale::En,
             Box::new(move || {
                 let _ = wake.send(());
+                on_wake(&wake_formatted);
             }),
         )
         .unwrap();
