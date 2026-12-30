@@ -264,7 +264,7 @@ Unhoard si usa anche solo da terminale, senza finestra. **[Utente, 2026-12-28]**
 - **Stesse regole della finestra:** protezioni, controlli prima di agire e registro della sezione 8 sono le stesse funzioni, non una copia. Nessuna opzione le disattiva.
 - **Conferma:** `delete` e `zip` mostrano sempre l'elenco completo con lo spazio stimato e chiedono conferma. `--dry-run` si ferma all'elenco.
 - **Negli script:** senza un terminale a cui rispondere non si fa nulla, salvo `--yes`. Vale solo per percorsi scritti uno per uno, senza caratteri jolly interpretati da Unhoard, e solo verso il Cestino. Non esiste un comando che esegue tutti i suggerimenti.
-- **Eliminazione definitiva**, per ciò che il Cestino non accetta o per liberare subito lo spazio: solo dal terminale, con una seconda conferma da scrivere per esteso. `--yes` non basta mai.
+- **Eliminazione definitiva**, per ciò che il Cestino non accetta o per liberare subito lo spazio: solo da un terminale in cui si può rispondere, con una seconda conferma da scrivere per esteso. `--yes` non basta mai.
 - **Duplicati:** `delete` ricontrolla che resti almeno una copia uguale solo se l'elemento viene scelto dai gruppi appena mostrati (`unhoard duplicates --delete`, che chiede quale copia tenere).
 - **Risultati per altri programmi:** `--json` su ogni comando, con un numero di versione del formato. Dati su stdout, avvisi ed errori su stderr.
 - **Codici di uscita:** 0 riuscito, 1 errore, 2 comando sbagliato, 3 riuscito solo in parte, 4 annullato o senza conferma.
