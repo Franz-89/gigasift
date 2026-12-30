@@ -11,6 +11,7 @@ version = "0.1.0"
 [workspace.dependencies]
 crc32fast = "1"
 unhoard-actions = { path = "crates/unhoard-actions" }
+unhoard-app = { path = "crates/unhoard-app" }
 unhoard-archive = { path = "crates/unhoard-archive" }
 unhoard-core = { path = "crates/unhoard-core" }
 unhoard-dupes = { path = "crates/unhoard-dupes" }
