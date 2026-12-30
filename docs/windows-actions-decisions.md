@@ -396,7 +396,21 @@ is in the repository:
 - Encrypted and removable volumes; Storage Sense and Disk Cleanup; macOS with the archive platform.
 - Windows 10, and Windows 11 on x64, in CI.
 
-Tried by hand: to be filled in.
+Tried by hand, on 2026-12-30: the actions were used through the command line, a release build on
+Windows 10 Pro 22H2 (19045) and made-up files on a local NTFS system drive.
+
+- A file and a folder were moved to the Recycle Bin, and the file was restored from there.
+- A folder of 34 MiB was zipped, and it went to the Bin.
+- Of two groups of duplicates the chosen copies stayed and the other two files went to the Bin.
+- A file was moved to the Bin and then deleted for good.
+- The log listed all of this, and all was found as it should be.
+
+The trial with `cargo xtask try-actions` was not made. For moving and for freeing it is not needed
+any more: `unhoard delete` and `zip` use the same `operate` and `free`.
+
+What stays untried by hand: a run that is known to be as administrator, or known to be without
+those rights, as it was not recorded; a network drive, for which `look-at` was not run either; and
+`delete_for_good`, for what the Bin does not take.
 
 ## Left for later
 
