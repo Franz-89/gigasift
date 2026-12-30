@@ -1,0 +1,484 @@
+//! Serial work on the live scan.
+
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
+
+use unhoard_core::scan::Progress;
+
+use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
+use crate::rows::{FolderRows, SortOrder, Viewport};
+use crate::session::{
+    Action, Command, Envelope, Event, Phase, Problem, ScanInfo, ScanProgress, Shared, Warning,
+};
+use crate::text::Locale;
+
+const FIRST_PAGE: Viewport = Viewport {
+    first: 0,
+    limit: 256,
+};
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(crate) struct ProgressClock {
+    pub now: Box<dyn Fn() -> Duration + Send + Sync>,
+    pub wait: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Default for ProgressClock {
+    fn default() -> Self {
+        let started = Instant::now();
+        Self {
+            now: Box::new(move || started.elapsed()),
+            wait: Box::new(|| thread::park_timeout(PROGRESS_INTERVAL)),
+        }
+    }
+}
+
+pub(crate) fn start(
+    host: Box<dyn Host>,
+    locale: Locale,
+    inbox: Receiver<Action>,
+    outbox: Sender<Envelope>,
+    wake: Box<dyn Fn() + Send>,
+    shared: Arc<Shared>,
+    clock: ProgressClock,
+) -> io::Result<Thread> {
+    let handle = thread::Builder::new()
+        .name("unhoard-worker".into())
+        .spawn(move || {
+            let events = Publisher {
+                outbox,
+                wake: Mutex::new(wake),
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                Worker {
+                    host,
+                    locale,
+                    shared: &shared,
+                    events: &events,
+                    clock: &clock,
+                    session: 0,
+                    choice: 0,
+                    target: None,
+                    scan: None,
+                    rows: None,
+                    sort: SortOrder::default(),
+                    viewport: FIRST_PAGE,
+                    request: 0,
+                    dirty: false,
+                    usable: false,
+                    save_pending: false,
+                }
+                .run(inbox);
+            }));
+            let was_closed = shared.closed.swap(true, Ordering::AcqRel);
+            if result.is_err() && !was_closed {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    events.emit(0, Event::Stopped);
+                }));
+            }
+        })?;
+    Ok(handle.thread().clone())
+}
+
+struct Publisher {
+    outbox: Sender<Envelope>,
+    wake: Mutex<Box<dyn Fn() + Send>>,
+}
+
+impl Publisher {
+    fn emit(&self, session: u64, event: Event) {
+        if self.outbox.send(Envelope { session, event }).is_ok() {
+            let wake = self.wake.lock().unwrap_or_else(|error| error.into_inner());
+            wake();
+        }
+    }
+}
+
+struct Worker<'a> {
+    host: Box<dyn Host>,
+    locale: Locale,
+    shared: &'a Shared,
+    events: &'a Publisher,
+    clock: &'a ProgressClock,
+    session: u64,
+    choice: u64,
+    target: Option<ScanTarget>,
+    scan: Option<OpenedScan>,
+    rows: Option<FolderRows>,
+    sort: SortOrder,
+    viewport: Viewport,
+    request: u64,
+    dirty: bool,
+    usable: bool,
+    save_pending: bool,
+}
+
+impl Worker<'_> {
+    fn run(&mut self, inbox: Receiver<Action>) {
+        while !self.shared.closed.load(Ordering::Acquire) {
+            if let Ok(action) = inbox.try_recv() {
+                if self.shared.action_taken() {
+                    self.events.emit(0, Event::ActionSpace);
+                }
+                self.act(action);
+                continue;
+            }
+
+            if self.active(self.session) {
+                self.update_viewport();
+                if self.dirty && self.usable {
+                    self.publish_page();
+                    continue;
+                }
+                if self.save_pending {
+                    self.save();
+                    continue;
+                }
+            }
+            thread::park();
+        }
+    }
+
+    fn active(&self, session: u64) -> bool {
+        self.shared.session.load(Ordering::Acquire) == session
+            && !self.shared.closed.load(Ordering::Acquire)
+    }
+
+    fn emit(&self, event: Event) {
+        self.events.emit(self.session, event);
+    }
+
+    fn can_change_rows(&self) -> bool {
+        self.usable && self.choice == self.shared.choice.load(Ordering::Acquire)
+    }
+
+    fn act(&mut self, action: Action) {
+        let progress = || action.progress.expect("scan progress");
+        match action.command {
+            Command::ListVolumes => {
+                let listing = self.host.volumes();
+                let elevated = self.host.is_elevated();
+                self.events
+                    .emit(action.session, Event::Volumes { listing, elevated });
+            }
+            Command::Open(target) => {
+                self.session = action.session;
+                self.choice = action.session;
+                self.request = 0;
+                self.viewport = FIRST_PAGE;
+                self.open(target, progress(), false);
+            }
+            Command::Refresh => {
+                self.session = action.session;
+                self.request = 0;
+                self.refresh(progress());
+            }
+            Command::SetSort(sort) if self.sort != sort => {
+                self.sort = sort;
+                if let Some(rows) = &mut self.rows {
+                    rows.set_sort(sort);
+                    self.dirty = true;
+                }
+            }
+            Command::SetOpen { row, open } if self.can_change_rows() => {
+                let (rows, tree) = self.live_rows();
+                self.dirty |= rows.set_open(tree, row, open);
+            }
+            Command::SetCurrent(row) if self.can_change_rows() => {
+                let (rows, tree) = self.live_rows();
+                self.dirty |= rows.set_current(tree, row);
+            }
+            _ => {}
+        }
+    }
+
+    fn open(&mut self, target: ScanTarget, progress: Arc<Progress>, retry: bool) {
+        self.target = Some(target.clone());
+        self.scan = None;
+        self.rows = None;
+        self.usable = false;
+        self.save_pending = false;
+        let result = if !self.active(self.session) || progress.is_cancelled() {
+            Err(HostError::Cancelled)
+        } else {
+            watch(
+                self.events,
+                self.shared,
+                self.clock,
+                self.session,
+                &progress,
+                |signals| self.host.open_scan(&target, signals),
+            )
+        };
+        if !self.active(self.session) {
+            return;
+        }
+        match result {
+            result if progress.is_cancelled() || matches!(result, Err(HostError::Cancelled)) => {
+                if retry {
+                    self.fail(Problem::RescanRequired, false);
+                } else {
+                    self.target = None;
+                    self.emit(Event::Phase(Phase::Choose));
+                }
+            }
+            Ok(scan) if scan.outcome.is_some() => {
+                self.scan = Some(scan);
+                self.rows = Some(FolderRows::new(self.session, self.sort));
+                self.ready();
+            }
+            Ok(_) => self.fail(Problem::RescanRequired, false),
+            Err(error) => self.fail(problem(error), false),
+        }
+    }
+
+    fn refresh(&mut self, progress: Arc<Progress>) {
+        if !self.active(self.session) {
+            return;
+        }
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let Some(scan) = &mut self.scan else {
+            self.open(target, progress, true);
+            return;
+        };
+        let memory = scan
+            .outcome
+            .as_ref()
+            .zip(self.rows.as_ref())
+            .map(|(outcome, rows)| rows.remember(&outcome.tree));
+        let result = if progress.is_cancelled() {
+            Err(HostError::Cancelled)
+        } else {
+            watch(
+                self.events,
+                self.shared,
+                self.clock,
+                self.session,
+                &progress,
+                |signals| self.host.refresh_scan(&target, scan, signals),
+            )
+        };
+        if !self.active(self.session) {
+            return;
+        }
+        let scan = self.scan.as_ref().expect("refresh target");
+        match (result, &scan.outcome) {
+            (Ok(()), Some(outcome)) => {
+                self.rows = None;
+                let mut rows = FolderRows::new(self.session, self.sort);
+                if let Some(memory) = memory {
+                    rows.restore(&outcome.tree, memory);
+                }
+                self.rows = Some(rows);
+                self.ready();
+            }
+            (Err(error), outcome) if !progress.is_cancelled() && error != HostError::Cancelled => {
+                self.fail(problem(error), outcome.is_some());
+            }
+            (Err(_), Some(_)) => self.emit(Event::RefreshCancelled),
+            _ => self.fail(Problem::RescanRequired, false),
+        }
+    }
+
+    fn fail(&mut self, problem: Problem, previous: bool) {
+        if !previous {
+            self.rows = None;
+        }
+        self.usable = false;
+        self.save_pending = false;
+        self.emit(Event::Failed { problem, previous });
+    }
+
+    fn ready(&mut self) {
+        self.usable = true;
+        self.update_viewport();
+        self.publish_page();
+        let scan = self.scan.as_ref().expect("open scan");
+        let outcome = scan.outcome.as_ref().expect("live tree");
+        let totals = outcome.tree.totals(outcome.tree.root());
+        self.save_pending = scan.save_due;
+        self.emit(Event::Ready(ScanInfo {
+            generation: self.session,
+            method: outcome.method,
+            full_scan_reason: scan.full_scan_reason,
+            allocated: totals.allocated,
+            used_bytes: scan.used_bytes,
+            files: totals.files,
+            folders: totals.dirs.saturating_sub(1),
+            unreadable: outcome.unreadable,
+            scanned_at: outcome.meta.taken_at,
+            saved_at: scan.save_history.saved_at,
+        }));
+    }
+
+    fn update_viewport(&mut self) {
+        let latest = *self.shared.viewport.lock().unwrap();
+        if let Some(latest) = latest
+            && latest.session == self.session
+            && latest.request > self.request
+        {
+            self.request = latest.request;
+            self.viewport = latest.viewport;
+            self.dirty = true;
+        }
+    }
+
+    fn live_rows(&mut self) -> (&mut FolderRows, &unhoard_core::tree::Tree) {
+        let rows = self.rows.as_mut().expect("live rows");
+        let scan = self.scan.as_ref().expect("open scan");
+        let tree = &scan.outcome.as_ref().expect("live tree").tree;
+        (rows, tree)
+    }
+
+    fn publish_page(&mut self) {
+        self.dirty = false;
+        let rows = self.rows.as_mut().expect("live rows");
+        let scan = self.scan.as_ref().expect("open scan");
+        let tree = &scan.outcome.as_ref().expect("live tree").tree;
+        let current = rows.current(tree);
+        let page = rows.page(tree, self.viewport, self.host.as_ref(), self.locale);
+        self.emit(Event::Page {
+            request: self.request,
+            page,
+            current,
+        });
+    }
+
+    fn save(&mut self) {
+        self.save_pending = false;
+        self.emit(Event::Phase(Phase::Saving));
+        let scan = self.scan.as_mut().expect("open scan");
+        let warning = self.host.save_scan(scan).err().map(|_| Warning::SaveFailed);
+        let saved_at = scan.save_history.saved_at;
+        self.emit(Event::SaveFinished { saved_at, warning });
+    }
+}
+
+fn problem(error: HostError) -> Problem {
+    match error {
+        HostError::NotFound => Problem::NotFound,
+        HostError::VolumeChanged => Problem::VolumeChanged,
+        HostError::InvalidPath => Problem::InvalidPath,
+        HostError::AccessDenied => Problem::AccessDenied,
+        HostError::Unsupported(_) => Problem::Unsupported,
+        HostError::ReadFailed(_) | HostError::SaveFailed(_) => Problem::ReadFailed,
+        HostError::Cancelled => Problem::RescanRequired,
+    }
+}
+
+// The observer sees only scan signals. The host and tree stay on the worker.
+fn watch<T>(
+    events: &Publisher,
+    shared: &Shared,
+    clock: &ProgressClock,
+    session: u64,
+    progress: &Arc<Progress>,
+    scan: impl FnOnce(ScanSignals) -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    let done = AtomicBool::new(false);
+    let (fallback, reasons) = mpsc::channel();
+    let started = (clock.now)();
+    thread::scope(|scope| {
+        let done = &done;
+        let observer = scope.spawn(move || {
+            let mut sampler = ProgressSampler::default();
+            while !shared.closed.load(Ordering::Acquire) {
+                let finished = done.load(Ordering::Acquire);
+                for reason in reasons.try_iter() {
+                    events.emit(session, Event::Fallback(problem(reason)));
+                }
+                if finished {
+                    break;
+                }
+                if !progress.is_cancelled()
+                    && let Some(sample) =
+                        sampler.sample((clock.now)().saturating_sub(started), progress)
+                {
+                    events.emit(session, Event::Progress(sample));
+                }
+                (clock.wait)();
+            }
+        });
+        let _stop = StopObserver {
+            done,
+            thread: observer.thread().clone(),
+        };
+        scan(ScanSignals {
+            progress: Arc::clone(progress),
+            fallback,
+        })
+    })
+}
+
+struct StopObserver<'a> {
+    done: &'a AtomicBool,
+    thread: Thread,
+}
+
+impl Drop for StopObserver<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+#[derive(Default)]
+struct ProgressSampler {
+    last: Duration,
+}
+
+impl ProgressSampler {
+    fn sample(&mut self, now: Duration, progress: &Progress) -> Option<ScanProgress> {
+        if now.saturating_sub(self.last) < PROGRESS_INTERVAL {
+            return None;
+        }
+        self.last = now;
+        let total = progress.bytes_total();
+        Some(ScanProgress {
+            items: progress.items(),
+            bytes: (total > 0).then(|| (progress.bytes_done(), total)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_uses_the_supplied_clock_and_only_reports_known_bytes() {
+        let progress = Progress::default();
+        let mut sampler = ProgressSampler::default();
+        let mut millis = 99;
+        let mut sample = |millis| sampler.sample(Duration::from_millis(millis), &progress);
+        progress.add_items(5);
+        progress.add_bytes(10);
+        assert_eq!(sample(millis), None);
+        millis += 1;
+        assert_eq!(
+            sample(millis),
+            Some(ScanProgress {
+                items: 5,
+                bytes: None
+            })
+        );
+        progress.add_items(1);
+        progress.set_bytes_total(20);
+        assert_eq!(sample(199), None);
+        assert_eq!(
+            sample(200),
+            Some(ScanProgress {
+                items: 6,
+                bytes: Some((10, 20))
+            })
+        );
+        assert_eq!(sample(200), None);
+    }
+}

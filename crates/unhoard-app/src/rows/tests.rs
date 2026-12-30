@@ -102,6 +102,45 @@ fn page(rows: &FolderRows, tree: &Tree, first: u64, limit: u16) -> Page {
 }
 
 #[test]
+fn restoring_many_paths_reads_each_folder_listing_once() {
+    let mut builder = TreeBuilder::new(1, b"root");
+    add(&mut builder, 2, 1, b"wide", true, 0, 0);
+    for i in 0..300_000 {
+        let directory = i < 2048;
+        add(
+            &mut builder,
+            i + 3,
+            2,
+            format!("f{i:06}").as_bytes(),
+            directory,
+            0,
+            0,
+        );
+        if directory {
+            add(&mut builder, i + 300_003, i + 3, b"\xff", false, 1, 0);
+        }
+    }
+    let tree = builder.finish();
+    let row = |file_id| RowKey {
+        generation: 7,
+        slot: tree.nodes_of(file_id)[0].0,
+    };
+    let mut old = FolderRows::new(7, SortOrder::default());
+    assert!(old.set_open(&tree, row(2), true));
+    for id in 3..2051 {
+        assert!(old.set_open(&tree, row(id), true));
+    }
+    assert!(old.set_current(&tree, row(300_003)));
+    let memory = old.remember(&tree);
+    let mut new = FolderRows::new(8, SortOrder::default());
+    new.restore(&tree, memory);
+    assert_eq!(new.restored_listings, 2050);
+    assert_eq!(new.current(&tree), Some(key(row(300_003).slot)));
+    assert_eq!(page(&new, &tree, 0, 3).total, 302_049);
+    assert!(!new.set_open(&tree, row(3), false));
+}
+
+#[test]
 fn a_wide_folder_pages_without_resorting_or_walking_the_prefix() {
     let mut builder = TreeBuilder::new(1, b"root");
     add(&mut builder, 2, 1, b"wide", true, 0, i64::MIN);
@@ -143,25 +182,19 @@ fn a_wide_folder_pages_without_resorting_or_walking_the_prefix() {
     assert_eq!(rows.folders.borrow()[&NodeId(1)].sorts, 1);
 
     assert!(rows.set_open(&tree, key(1), false));
-    rows.set_sort(
-        &tree,
-        SortOrder {
-            column: SortColumn::Name,
-            descending: true,
-        },
-    );
+    rows.set_sort(SortOrder {
+        column: SortColumn::Name,
+        descending: true,
+    });
     assert_eq!(rows.folders.borrow()[&NodeId(1)].sorts, 1);
     assert!(rows.set_open(&tree, key(1), true));
     assert_eq!(page(&rows, &tree, 1, 1).rows[0].cells.name, "f299999");
-    rows.set_sort(
-        &tree,
-        SortOrder {
-            column: SortColumn::Name,
-            descending: false,
-        },
-    );
+    rows.set_sort(SortOrder {
+        column: SortColumn::Name,
+        descending: false,
+    });
     assert_eq!(page(&rows, &tree, 1, 1).rows[0].cells.name, "f000000");
-    rows.set_sort(&tree, SortOrder::default());
+    rows.set_sort(SortOrder::default());
     assert_eq!(rows.folders.borrow()[&NodeId(1)].sorts, 2);
 }
 
@@ -240,7 +273,7 @@ fn only_visible_branches_of_this_generation_can_change() {
     let reopened = page(&rows, &tree, 0, 256);
     assert_eq!(reopened.rows, opened.rows);
     assert!(reopened.revision > opened.revision);
-    rows.set_sort(&tree, SortOrder::default());
+    rows.set_sort(SortOrder::default());
     assert_eq!(page(&rows, &tree, 0, 256), reopened);
     for first in [4, u64::MAX] {
         let beyond = page(&rows, &tree, first, u16::MAX);
@@ -313,13 +346,10 @@ fn a_deep_branch_is_walked_without_recursion() {
     assert_eq!(last.rows.len(), 4);
     assert_eq!(last.rows[2].depth, DEPTH - 1);
     assert_eq!((last.rows[3].key, last.rows[3].depth), (key(DEPTH + 1), 0));
-    rows.set_sort(
-        &tree,
-        SortOrder {
-            column: SortColumn::Modified,
-            descending: true,
-        },
-    );
+    rows.set_sort(SortOrder {
+        column: SortColumn::Modified,
+        descending: true,
+    });
     assert!(rows.set_open(&tree, key(1), false));
     assert_eq!(page(&rows, &tree, 0, 64).total, 2);
     assert!(rows.set_open(&tree, key(1), true));
@@ -404,7 +434,7 @@ fn thousands_of_open_siblings_keep_rank_and_updates_indexed() {
             .sum::<usize>()
     };
     let before = sorts(&rows);
-    rows.set_sort(&tree, SortOrder::default());
+    rows.set_sort(SortOrder::default());
     assert_eq!(sorts(&rows), before);
     assert!(page(&rows, &tree, total, 4).rows.is_empty());
     assert_eq!(sorts(&rows), before);
@@ -415,13 +445,10 @@ fn thousands_of_open_siblings_keep_rank_and_updates_indexed() {
     assert_eq!(first.rows[3].depth, 1);
     assert_eq!(sorts(&rows), before + 3);
 
-    rows.set_sort(
-        &tree,
-        SortOrder {
-            column: SortColumn::Modified,
-            descending: true,
-        },
-    );
+    rows.set_sort(SortOrder {
+        column: SortColumn::Modified,
+        descending: true,
+    });
     assert_eq!(sorts(&rows), before + 3);
     assert_eq!(page(&rows, &tree, total - 4, 4).rows, end.rows);
     assert_eq!(sorts(&rows), before + 5);
@@ -548,7 +575,7 @@ fn random_pages_match_a_plain_flattening() {
                     column: COLUMNS[rng.below(COLUMNS.len())],
                     descending: rng.below(2) == 0,
                 };
-                rows.set_sort(&tree, sort);
+                rows.set_sort(sort);
                 if let Some((outer, inner)) = nested {
                     assert!(rows.set_open(&tree, key(outer.0), true));
                     assert!(rows.set_open(&tree, key(inner.0), false));
