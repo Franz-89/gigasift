@@ -431,7 +431,6 @@ fn clipboard_uses_ordinary_paths_when_they_reach_the_item() {
             r"\\Server\Share\file.txt",
         ),
         (r"\\server\share", "file ", r"\\?\UNC\server\share\file "),
-        (r"X:\work", "NUL.txt", r"\\?\X:\work\NUL.txt"),
     ] {
         let parts = [root.as_bytes().to_vec(), leaf.as_bytes().to_vec()];
         assert_eq!(
@@ -440,6 +439,17 @@ fn clipboard_uses_ordinary_paths_when_they_reach_the_item() {
             "{expected}"
         );
     }
+    // Windows 10 takes NUL.txt for a device in any folder, later versions only a bare NUL.
+    let ordinary = r"X:\work\NUL.txt";
+    let device = std::path::absolute(ordinary).unwrap() != Path::new(ordinary);
+    let prefix = if device { r"\\?\" } else { "" };
+    assert_eq!(
+        clipboard_text(&[br"X:\work".to_vec(), b"NUL.txt".to_vec()]),
+        format!("{prefix}{ordinary}")
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<_>>()
+    );
     for (length, prefix) in [(256, ""), (257, r"\\?\")] {
         let leaf = "a".repeat(length);
         let text = clipboard_text(&[b"X:\\".to_vec(), leaf.as_bytes().to_vec()]);
