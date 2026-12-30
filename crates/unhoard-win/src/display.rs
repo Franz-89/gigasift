@@ -2,27 +2,14 @@
 
 use std::path::{Component, Path, Prefix};
 
-use unhoard_app::display::{printable, spell_name};
-use unhoard_app::host::{Host, LocalDateTime};
+use unhoard_app::display::spell_name;
+use unhoard_app::host::LocalDateTime;
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx,
 };
 
 use crate::locate::loses_a_name;
-
-/// The Windows host for paths and local dates.
-pub struct WinHost;
-
-impl Host for WinHost {
-    fn display_path(&self, parts: &[Vec<u8>]) -> String {
-        printable(&joined(parts))
-    }
-
-    fn local_date(&self, unix_seconds: i64) -> Option<LocalDateTime> {
-        local_date(unix_seconds)
-    }
-}
 
 /// A disk path spelled as in JSON, ready to be typed back.
 pub fn disk(path: &Path) -> String {
@@ -109,10 +96,12 @@ fn local_date_in(
 
 #[cfg(test)]
 mod tests {
+    use unhoard_app::host::Host;
     use unhoard_app::text::{Locale, format_date};
     use windows_sys::Win32::System::Time::EnumDynamicTimeZoneInformation;
 
     use super::*;
+    use crate::app_host::WinHost;
 
     fn date_in(zone: &DYNAMIC_TIME_ZONE_INFORMATION, seconds: i64) -> String {
         match local_date_in(zone, seconds) {
@@ -222,7 +211,7 @@ mod tests {
     fn paths_for_people_show_invisible_characters() {
         let parts = [b"C:\\".to_vec(), b"a\x1b\xe2\x80\xaeb".to_vec()];
         let raw = "C:\\a\u{1b}\u{202e}b";
-        let host: &dyn Host = &WinHost;
+        let host: &dyn Host = &WinHost::with_store(None);
 
         assert_eq!(host.display_path(&parts), "C:\\a<U+001B><U+202E>b");
         assert_eq!(joined(&parts), raw);
@@ -231,7 +220,7 @@ mod tests {
 
     #[test]
     fn the_host_leaves_out_dates_outside_the_windows_range() {
-        let host: &dyn Host = &WinHost;
+        let host: &dyn Host = &WinHost::with_store(None);
 
         for seconds in [i64::MIN, -11_644_473_601, 1_000_000_000_000, i64::MAX] {
             assert_eq!(local_date(seconds), None);
