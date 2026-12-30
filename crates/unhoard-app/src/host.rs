@@ -6,6 +6,9 @@ use std::sync::mpsc::Sender;
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
 
 /// A choice in a volume listing, meaningful only to the host that issued it.
+/// A new listing keeps the key if the root, serial number, kind, file system
+/// and mount still identify the same volume. If the volume is gone or replaced
+/// in the new listing, the old key gives [`HostError::NotFound`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct VolumeKey(u64);
 
@@ -69,11 +72,22 @@ pub enum ScanTarget {
 /// The live scan stays with the worker.
 #[derive(Debug)]
 pub struct OpenedScan {
-    pub outcome: ScanOutcome,
+    pub target: ScanTarget,
+    /// Absent if a refresh discarded the tree.
+    pub outcome: Option<ScanOutcome>,
     pub full_scan_reason: Option<FullScanReason>,
     /// Space used on the whole volume, when known.
     pub used_bytes: Option<u64>,
     pub save_due: bool,
+    pub save_history: SaveHistory,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SaveHistory {
+    /// The saved scan's Unix timestamp, if known.
+    pub saved_at: Option<i64>,
+    /// Entries reported changed since the last save.
+    pub changed: u64,
 }
 
 pub struct ScanSignals {
@@ -115,8 +129,24 @@ pub trait Host: Send + 'static {
         signals: ScanSignals,
     ) -> Result<OpenedScan, HostError>;
 
-    /// Saves only if due and a store is configured.
-    fn save_scan(&mut self, scan: &OpenedScan) -> Result<(), HostError>;
+    /// Refreshes the same target. If an error leaves the old tree intact and usable,
+    /// the scan is unchanged. A walk or a refresh without a cursor keeps the old tree
+    /// until the new one is ready, so both can be in memory and cancellation leaves
+    /// the scan unchanged. A successful full scan starts with empty save history.
+    /// If an updated tree cannot be accepted, or a full scan fails after discarding
+    /// the old tree, `outcome` is `None`, used space and save history are cleared and
+    /// saving is disabled. The reason for a full scan is kept. A later refresh can
+    /// scan the target anew.
+    fn refresh_scan(
+        &mut self,
+        target: &ScanTarget,
+        scan: &mut OpenedScan,
+        signals: ScanSignals,
+    ) -> Result<(), HostError>;
+
+    /// Saves a usable scan if due and a store is configured. A successful write clears
+    /// `save_due` and resets the save history. A failed write leaves both unchanged.
+    fn save_scan(&mut self, scan: &mut OpenedScan) -> Result<(), HostError>;
 
     /// Path parts, root first, for display with invisible characters made visible.
     fn display_path(&self, parts: &[Vec<u8>]) -> String;

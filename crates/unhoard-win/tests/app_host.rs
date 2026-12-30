@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -8,11 +10,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use unhoard_app::host::{Host, HostError, ScanSignals, ScanTarget, VolumeSkipReason};
-use unhoard_core::scan::{FullScanReason, Method, Progress, ScanError, ScanOutcome};
+use unhoard_app::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget, VolumeSkipReason};
+use unhoard_core::record::{Flags, Link, Record};
+use unhoard_core::scan::{
+    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+};
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::TreeBuilder;
+use unhoard_core::tree::{Tree, TreeBuilder};
 use unhoard_win::app_host::WinHost;
 use unhoard_win::scanner::Target;
 use unhoard_win::store::{Opened, Stages, Store};
@@ -213,7 +219,7 @@ fn a_changed_saved_volume_reason_keeps_the_new_scan() {
     );
     let target = chosen(&mut host);
     let scan = host.open_scan(&target, signals().0).unwrap();
-    assert_eq!(scan.outcome.meta.volume_id, 17);
+    assert_eq!(scan.outcome.unwrap().meta.volume_id, 17);
     assert_eq!(scan.full_scan_reason, Some(FullScanReason::VolumeChanged));
 }
 
@@ -247,7 +253,7 @@ fn scan_serials_can_match_in_full_or_in_the_low_32_bits() {
         let target = chosen(&mut host);
         assert_eq!(
             host.open_scan(&target, signals().0)
-                .map(|scan| scan.outcome.meta.volume_id),
+                .map(|scan| scan.outcome.unwrap().meta.volume_id),
             if matches {
                 Ok(scanned_id)
             } else {
@@ -302,7 +308,7 @@ fn a_share_can_be_chosen_without_a_serial() {
     );
     let target = chosen(&mut host);
     let scan = host.open_scan(&target, signals().0).unwrap();
-    assert_eq!(scan.outcome.method, Method::Walk);
+    assert_eq!(scan.outcome.unwrap().method, Method::Walk);
 }
 
 #[test]
@@ -389,16 +395,452 @@ fn a_folder_walk_is_read_only() {
     fs::write(files.join("one"), b"a").unwrap();
     fs::write(files.join("two"), b"bc").unwrap();
     let mut host = WinHost::with_store(Some(store));
-    let scan = host.open_scan(&folder(&files), signals().0).unwrap();
-    let tree = &scan.outcome.tree;
-    assert_eq!(scan.outcome.method, Method::Walk);
+    let mut scan = host.open_scan(&folder(&files), signals().0).unwrap();
+    let outcome = scan.outcome.as_ref().unwrap();
+    let tree = &outcome.tree;
+    assert_eq!(outcome.method, Method::Walk);
     assert_eq!(tree.totals(tree.root()).files, 2);
     assert!(!scan.save_due);
     assert!(!dir.exists());
-    host.save_scan(&scan).unwrap();
+    host.save_scan(&mut scan).unwrap();
     assert!(!dir.exists());
     assert_eq!(fs::read(files.join("one")).unwrap(), b"a");
     assert_eq!(fs::read(files.join("two")).unwrap(), b"bc");
+}
+
+#[test]
+fn a_folder_refresh_walks_the_same_folder_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = temp.path().join("files");
+    fs::create_dir(&files).unwrap();
+    let store = store_at(temp.path());
+    let dir = store.dir.clone();
+    let mut host = WinHost::with_store(Some(store));
+    let target = folder(&files);
+    let mut scan = host.open_scan(&target, signals().0).unwrap();
+    fs::write(files.join("new"), b"new file").unwrap();
+
+    host.refresh_scan(&target, &mut scan, signals().0).unwrap();
+    let outcome = scan.outcome.as_ref().unwrap();
+    assert_eq!(outcome.method, Method::Walk);
+    assert_eq!(outcome.tree.totals(outcome.tree.root()).files, 1);
+    assert_eq!(scan.used_bytes, None);
+    assert!(!scan.save_due);
+    host.save_scan(&mut scan).unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
+fn a_walk_cannot_be_refreshed_as_another_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let reads = AtomicUsize::new(0);
+    let mut host = WinHost::with_test_io(
+        None,
+        || survey(volume(17, DriveKind::Fixed)),
+        |_| None,
+        |_| panic!("a volume should not be read"),
+        |_| panic!("a volume should not be measured"),
+        move |target, _, _, _| {
+            assert!(matches!(target, Target::Folder(_)));
+            assert_eq!(reads.fetch_add(1, Ordering::Relaxed), 0);
+            Ok(opened(Method::Walk, false))
+        },
+    )
+    .with_test_index(refresh_only(|_, _, _| {
+        panic!("the index should stay closed")
+    }));
+    let mut scan = host.open_scan(&folder(temp.path()), signals().0).unwrap();
+    let target = chosen(&mut host);
+
+    assert_eq!(
+        host.refresh_scan(&target, &mut scan, signals().0),
+        Err(HostError::VolumeChanged)
+    );
+    assert_eq!(scan.outcome.as_ref().unwrap().method, Method::Walk);
+}
+
+struct Index<R, S> {
+    refresh: R,
+    scan: S,
+}
+
+impl<R, S> Scanner for Index<R, S>
+where
+    R: Fn(&mut Tree, &mut SnapshotMeta, &Progress) -> Result<Refresh, ScanError>,
+    S: Fn(&Progress) -> Result<ScanOutcome, ScanError>,
+{
+    fn scan(&self, progress: &Progress) -> Result<ScanOutcome, ScanError> {
+        (self.scan)(progress)
+    }
+
+    fn refresh(
+        &self,
+        tree: &mut Tree,
+        meta: &mut SnapshotMeta,
+        progress: &Progress,
+    ) -> Result<Refresh, ScanError> {
+        (self.refresh)(tree, meta, progress)
+    }
+}
+
+fn refresh_only(
+    refresh: impl Fn(&mut Tree, &mut SnapshotMeta, &Progress) -> Result<Refresh, ScanError> + Send,
+) -> impl Scanner + Send {
+    Index {
+        refresh,
+        scan: |_: &Progress| panic!("a full scan should not run"),
+    }
+}
+
+fn tree_with_files(files: u64, allocated: u64) -> Tree {
+    let mut builder = TreeBuilder::new(5, br"T:\");
+    for file in 0..files {
+        builder.add(&Record {
+            file_id: 24 + file,
+            links: &[Link {
+                parent_id: 5,
+                name: file.to_string().as_bytes(),
+            }],
+            logical: allocated,
+            allocated,
+            modified: 0,
+            flags: Flags::default(),
+        });
+    }
+    builder.finish()
+}
+
+thread_local! {
+    static WATCHED_NAME: Cell<*const u8> = const { Cell::new(std::ptr::null()) };
+}
+
+struct TreeDropWatch;
+
+#[global_allocator]
+static ALLOCATOR: TreeDropWatch = TreeDropWatch;
+
+// SAFETY: Allocation and deallocation use System with the original arguments.
+unsafe impl GlobalAlloc for TreeDropWatch {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        let _ = WATCHED_NAME.try_with(|name| {
+            if name.get() == ptr.cast_const() {
+                name.set(std::ptr::null());
+            }
+        });
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn live_host(
+    volume_at: impl Fn(&Path) -> Result<Volume, ScanError> + Send + 'static,
+    index: impl Scanner + Send + 'static,
+) -> (WinHost, ScanTarget, OpenedScan) {
+    let mut host = WinHost::with_test_io(
+        None,
+        || survey(volume(17, DriveKind::Fixed)),
+        |_| None,
+        volume_at,
+        |volume| volume.total - volume.free,
+        |_, _, _, _| {
+            let mut first = opened(Method::FileIndex, false);
+            first.full_scan_reason = None;
+            first.outcome.tree = tree_with_files(999, 1);
+            first.outcome.meta.taken_at = now();
+            Ok(first)
+        },
+    )
+    .with_test_index(index);
+    let target = chosen(&mut host);
+    let scan = host.open_scan(&target, signals().0).unwrap();
+    (host, target, scan)
+}
+
+#[test]
+fn small_live_refreshes_add_up_and_keep_the_scan_due() {
+    for changes in [[11, 0, 0], [5, 6, 0]] {
+        let index = refresh_only(move |tree, meta, _| {
+            assert_eq!(tree.len(), 1000);
+            let cursor = meta.cursor[0];
+            meta.cursor[0] += 1;
+            meta.taken_at = now();
+            tree.add_skipped(1);
+            Ok(Refresh::Updated {
+                changed: changes[usize::from(cursor - 1)],
+            })
+        });
+        let (mut host, target, mut scan) = live_host(|_| Ok(volume(17, DriveKind::Fixed)), index);
+        for (i, due) in [changes[0] > 10, true, true].into_iter().enumerate() {
+            host.refresh_scan(&target, &mut scan, signals().0).unwrap();
+            let outcome = scan.outcome.as_ref().unwrap();
+            assert_eq!(outcome.meta.cursor, [i as u8 + 2]);
+            assert_eq!(outcome.unreadable, i as u64 + 1);
+            assert_eq!(scan.save_due, due);
+        }
+    }
+}
+
+#[test]
+fn a_live_refresh_checks_the_age_of_the_saved_scan() {
+    let index = refresh_only(|_, meta, _| {
+        meta.taken_at = now();
+        Ok(Refresh::Updated { changed: 0 })
+    });
+    let (mut host, target, mut scan) = live_host(|_| Ok(volume(17, DriveKind::Fixed)), index);
+    let saved_at = now() - 6 * 60 * 60 - 1;
+    scan.save_history.saved_at = Some(saved_at);
+
+    host.refresh_scan(&target, &mut scan, signals().0).unwrap();
+
+    assert!(scan.save_due);
+    assert_eq!(scan.save_history.saved_at, Some(saved_at));
+}
+
+#[test]
+fn lost_history_is_shown_after_a_full_scan() {
+    let scans = Arc::new(AtomicUsize::new(0));
+    let started = Arc::clone(&scans);
+    let index = Index {
+        refresh: |tree: &mut Tree, _: &mut SnapshotMeta, _: &Progress| {
+            // The root name starts the tree's name allocation.
+            WATCHED_NAME.set(tree.name(tree.root()).as_ptr());
+            Ok(Refresh::FullScanNeeded(FullScanReason::HistoryLost))
+        },
+        scan: move |_: &Progress| {
+            assert!(WATCHED_NAME.take().is_null(), "the old tree is still held");
+            started.fetch_add(1, Ordering::Relaxed);
+            let mut outcome = opened(Method::FileIndex, true).outcome;
+            outcome.tree = tree_with_files(2, 4096);
+            Ok(outcome)
+        },
+    };
+    let reads = AtomicUsize::new(0);
+    let (mut host, target, mut scan) = live_host(
+        move |_| {
+            let mut found = volume(17, DriveKind::Fixed);
+            if reads.fetch_add(1, Ordering::Relaxed) == 3 {
+                found.free = found.total - 8192;
+            }
+            Ok(found)
+        },
+        index,
+    );
+    scan.save_history.changed = 11;
+
+    host.refresh_scan(&target, &mut scan, signals().0).unwrap();
+
+    let tree = &scan.outcome.as_ref().unwrap().tree;
+    assert_eq!(tree.totals(tree.root()).allocated, 8192);
+    assert_eq!(scan.full_scan_reason, Some(FullScanReason::HistoryLost));
+    assert_eq!(scan.used_bytes, Some(8192));
+    assert_eq!(scans.load(Ordering::Relaxed), 1);
+    assert!(scan.save_due);
+    assert_eq!(scan.save_history.saved_at, None);
+    assert_eq!(scan.save_history.changed, 0);
+}
+
+#[test]
+fn an_index_volume_change_keeps_the_scan_without_scanning_again() {
+    let reads = AtomicUsize::new(0);
+    let (mut host, target, mut scan) = live_host(
+        move |_| {
+            assert!(reads.fetch_add(1, Ordering::Relaxed) < 3);
+            Ok(volume(17, DriveKind::Fixed))
+        },
+        refresh_only(|_, _, _| Ok(Refresh::FullScanNeeded(FullScanReason::VolumeChanged))),
+    );
+    scan.save_due = true;
+    scan.save_history.changed = 11;
+    let old = scan.outcome.as_ref().unwrap();
+    let number = old.tree.number();
+    let meta = old.meta.clone();
+
+    assert_eq!(
+        host.refresh_scan(&target, &mut scan, signals().0),
+        Err(HostError::VolumeChanged)
+    );
+    let outcome = scan.outcome.as_ref().unwrap();
+    assert_eq!(outcome.tree.number(), number);
+    assert_eq!(outcome.meta, meta);
+    assert_eq!(scan.full_scan_reason, None);
+    assert_eq!(scan.used_bytes, Some(8000));
+    assert!(scan.save_due);
+    assert_eq!(scan.save_history.saved_at, Some(meta.taken_at));
+    assert_eq!(scan.save_history.changed, 11);
+}
+
+#[test]
+fn cancelling_a_walk_or_cursorless_refresh_keeps_the_scan() {
+    for (folder_target, method) in [
+        (true, Method::Walk),
+        (false, Method::Walk),
+        (false, Method::FileIndex),
+    ] {
+        let opens = AtomicUsize::new(0);
+        let mut host = WinHost::with_test_io(
+            None,
+            || survey(volume(17, DriveKind::Fixed)),
+            |_| None,
+            |_| Ok(volume(17, DriveKind::Fixed)),
+            |_| 8192,
+            move |_, _, progress, _| {
+                if opens.fetch_add(1, Ordering::Relaxed) == 1 {
+                    progress.cancel();
+                }
+                let mut result = opened(method, false);
+                if method == Method::FileIndex {
+                    result.outcome.meta.cursor.clear();
+                }
+                Ok(result)
+            },
+        )
+        .with_test_index(refresh_only(|_, _, _| {
+            panic!("the index should stay closed")
+        }));
+        let target = if folder_target {
+            folder(Path::new(r"T:\folder"))
+        } else {
+            chosen(&mut host)
+        };
+        let mut scan = host.open_scan(&target, signals().0).unwrap();
+        let number = scan.outcome.as_ref().unwrap().tree.number();
+        scan.save_history.saved_at = Some(1);
+        scan.save_history.changed = 11;
+
+        assert_eq!(
+            host.refresh_scan(&target, &mut scan, signals().0),
+            Err(HostError::Cancelled)
+        );
+        assert_eq!(scan.outcome.as_ref().unwrap().tree.number(), number);
+        assert_eq!(scan.save_history.saved_at, Some(1));
+        assert_eq!(scan.save_history.changed, 11);
+
+        host.refresh_scan(&target, &mut scan, signals().0).unwrap();
+        assert_ne!(scan.outcome.as_ref().unwrap().tree.number(), number);
+        assert_eq!(scan.save_history.saved_at, None);
+        assert_eq!(scan.save_history.changed, 0);
+    }
+}
+
+#[test]
+fn a_failed_full_scan_keeps_no_discarded_tree() {
+    let index = Index {
+        refresh: |_: &mut Tree, _: &mut SnapshotMeta, _: &Progress| {
+            Ok(Refresh::FullScanNeeded(FullScanReason::HistoryLost))
+        },
+        scan: |_: &Progress| Err(ScanError::AccessDenied),
+    };
+    let (mut host, target, mut scan) = live_host(|_| Ok(volume(17, DriveKind::Fixed)), index);
+    let number = scan.outcome.as_ref().unwrap().tree.number();
+    scan.save_due = true;
+
+    assert_eq!(
+        host.refresh_scan(&target, &mut scan, signals().0),
+        Err(HostError::AccessDenied)
+    );
+    assert!(scan.outcome.is_none());
+    assert!(!scan.save_due);
+    assert_eq!(scan.used_bytes, None);
+    assert_eq!(scan.full_scan_reason, Some(FullScanReason::HistoryLost));
+    assert_eq!(scan.save_history.saved_at, None);
+
+    host.refresh_scan(&target, &mut scan, signals().0).unwrap();
+    assert_ne!(scan.outcome.as_ref().unwrap().tree.number(), number);
+    assert_eq!(scan.used_bytes, Some(8000));
+}
+
+#[test]
+fn cancellation_keeps_only_an_untouched_refresh() {
+    for when in 0..3 {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::clone(&calls);
+        let index = refresh_only(move |tree, _, progress| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            if when == 1 {
+                progress.cancel();
+                return Err(ScanError::Cancelled);
+            }
+            tree.add_skipped(1);
+            Ok(Refresh::Updated { changed: 1 })
+        });
+        let (signals, _) = signals();
+        let progress = Arc::clone(&signals.progress);
+        let reads = AtomicUsize::new(0);
+        let (mut host, target, mut scan) = live_host(
+            move |_| {
+                if reads.fetch_add(1, Ordering::Relaxed) == 3 && when == 2 {
+                    progress.cancel();
+                    return Err(ScanError::NotFound);
+                }
+                Ok(volume(17, DriveKind::Fixed))
+            },
+            index,
+        );
+        scan.save_due = true;
+        if when == 0 {
+            signals.progress.cancel();
+        }
+
+        assert_eq!(
+            host.refresh_scan(&target, &mut scan, signals),
+            Err(HostError::Cancelled)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(when != 0));
+        assert_eq!(
+            scan.outcome.as_ref().map(|outcome| outcome.tree.skipped()),
+            (when != 2).then_some(0)
+        );
+        assert_eq!(scan.save_due, when != 2);
+    }
+}
+
+#[test]
+fn refresh_checks_for_a_changed_or_missing_volume_before_and_after() {
+    for changed in [false, true] {
+        for during in [false, true] {
+            let reads = AtomicUsize::new(0);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ran = Arc::clone(&calls);
+            let (mut host, target, mut scan) = live_host(
+                move |_| match reads.fetch_add(1, Ordering::Relaxed) {
+                    i if i < 2 + usize::from(during) => Ok(volume(17, DriveKind::Fixed)),
+                    _ if changed => Ok(volume(18, DriveKind::Fixed)),
+                    _ => Err(ScanError::NotFound),
+                },
+                refresh_only(move |tree, _, _| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    tree.add_skipped(1);
+                    Ok(Refresh::Updated { changed: 1 })
+                }),
+            );
+            scan.save_due = true;
+            let error = if changed {
+                HostError::VolumeChanged
+            } else {
+                HostError::NotFound
+            };
+            assert_eq!(
+                host.refresh_scan(&target, &mut scan, signals().0),
+                Err(error)
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(during));
+            assert_eq!(
+                scan.outcome.as_ref().map(|outcome| outcome.tree.skipped()),
+                (!during).then_some(0)
+            );
+            assert_eq!(scan.save_due, !during);
+        }
+    }
 }
 
 #[test]
@@ -698,9 +1140,10 @@ fn saving_without_save_due_or_without_a_store_does_nothing() {
     for (store, due) in [(Some(Store { dir: dir.clone() }), false), (None, true)] {
         let mut host = host_for_saving(store, due);
         let target = chosen(&mut host);
-        let scan = host.open_scan(&target, signals().0).unwrap();
+        let mut scan = host.open_scan(&target, signals().0).unwrap();
         assert!(!dir.exists());
-        host.save_scan(&scan).unwrap();
+        host.save_scan(&mut scan).unwrap();
+        assert_eq!(scan.save_due, due);
         assert!(!dir.exists());
     }
 }
@@ -715,11 +1158,15 @@ fn a_failed_save_reports_save_failed() {
     };
     let mut host = host_for_saving(Some(store), true);
     let target = chosen(&mut host);
-    let scan = host.open_scan(&target, signals().0).unwrap();
+    let mut scan = host.open_scan(&target, signals().0).unwrap();
+    scan.save_history.changed = 11;
     assert!(matches!(
-        host.save_scan(&scan),
+        host.save_scan(&mut scan),
         Err(HostError::SaveFailed(_))
     ));
+    assert!(scan.save_due);
+    assert_eq!(scan.save_history.changed, 11);
+    assert_eq!(scan.save_history.saved_at, None);
 }
 
 #[test]
@@ -729,15 +1176,20 @@ fn a_due_scan_is_written_only_by_save_to_the_given_store() {
     let dir = store.dir.clone();
     let mut host = host_for_saving(Some(store), true);
     let target = chosen(&mut host);
-    let scan = host.open_scan(&target, signals().0).unwrap();
+    let mut scan = host.open_scan(&target, signals().0).unwrap();
     assert_eq!(scan.used_bytes, Some(8192));
     assert!(scan.save_due);
     assert!(!dir.exists());
+    scan.save_history.changed = 11;
+    let taken_at = scan.outcome.as_ref().unwrap().meta.taken_at;
 
-    host.save_scan(&scan).unwrap();
+    host.save_scan(&mut scan).unwrap();
+    assert!(!scan.save_due);
+    assert_eq!(scan.save_history.changed, 0);
+    assert_eq!(scan.save_history.saved_at, Some(taken_at));
 
     let (_, meta) = Store { dir }.load(17).unwrap();
-    assert_eq!(meta, scan.outcome.meta);
+    assert_eq!(meta, scan.outcome.unwrap().meta);
 }
 
 #[test]
@@ -762,9 +1214,51 @@ fn the_fallback_cause_arrives_before_the_scan_finishes() {
     );
     let target = chosen(&mut host);
     let scan = host.open_scan(&target, signals).unwrap();
-    assert_eq!(scan.outcome.method, Method::Walk);
-    assert_eq!(scan.outcome.unreadable, 3);
+    let outcome = scan.outcome.unwrap();
+    assert_eq!(outcome.method, Method::Walk);
+    assert_eq!(outcome.unreadable, 3);
     assert_eq!(scan.full_scan_reason, Some(FullScanReason::NoSnapshot));
+}
+
+#[test]
+fn a_listed_volume_keeps_its_key_until_it_disappears() {
+    let listings = AtomicUsize::new(0);
+    let mut host = WinHost::with_test_io(
+        None,
+        move || {
+            let mut found = volume(17, DriveKind::Fixed);
+            match listings.fetch_add(1, Ordering::Relaxed) {
+                1 => {
+                    found.label = "Renamed".into();
+                    found.free = 3000;
+                }
+                2 => {
+                    return VolumeSurvey {
+                        volumes: Vec::new(),
+                        skipped: Vec::new(),
+                    };
+                }
+                _ => {}
+            }
+            survey(found)
+        },
+        |_| Some("mount".into()),
+        |_| Ok(volume(17, DriveKind::Fixed)),
+        |_| 8192,
+        |_, _, _, _| Ok(opened(Method::Walk, false)),
+    );
+    let target = chosen(&mut host);
+    let mut scan = host.open_scan(&target, signals().0).unwrap();
+
+    assert_eq!(chosen(&mut host), target);
+    host.refresh_scan(&target, &mut scan, signals().0).unwrap();
+
+    assert!(host.volumes().volumes.is_empty());
+    assert_eq!(
+        host.refresh_scan(&target, &mut scan, signals().0),
+        Err(HostError::NotFound)
+    );
+    assert_ne!(chosen(&mut host), target);
 }
 
 #[test]
