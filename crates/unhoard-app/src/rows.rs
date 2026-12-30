@@ -37,6 +37,7 @@ impl Viewport {
 pub struct Page {
     pub generation: u64,
     pub revision: u64,
+    pub sort: SortOrder,
     pub first: u64,
     pub total: u64,
     pub rows: Vec<Row>,
@@ -475,6 +476,7 @@ impl FolderRows {
         let mut page = Page {
             generation: self.generation,
             revision: self.revision,
+            sort: self.sort,
             first: request.first,
             total,
             rows: Vec::with_capacity(count),

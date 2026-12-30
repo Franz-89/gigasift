@@ -154,15 +154,24 @@ pub(crate) const COLUMNS: [SortColumn; 5] = [
     SortColumn::Modified,
 ];
 
+const CELL_PAD: f32 = 8.0;
+const SORT_MARK: f32 = 16.0;
+
 impl GridLayout {
-    pub fn new(bounds: Rect, dpi: Dpi) -> Self {
+    pub fn new(bounds: Rect, dpi: Dpi, locale: Locale, measure: &mut Text) -> Self {
         let top = dpi.pixels(bounds.top + HEADER);
         let row_px = dpi.pixels(ROW).max(1);
         let body_px = ((dpi.pixels(bounds.bottom) - top).max(0) / row_px).min(256) * row_px;
         let bottom = top + body_px;
         let header = Rect::new(bounds.left, bounds.top, bounds.right - TRACK, dpi.dips(top));
         let body = Rect::new(bounds.left, header.bottom, bounds.right, dpi.dips(bottom));
-        let mut widths = [180.0, 112.0, 106.0, 90.0, 148.0];
+        let allocated =
+            measure.styled_width(&text(locale, TextKey::Allocated), TextStyle::NumericHeader);
+        // Leave one DIP for rounding the edges to physical pixels.
+        let allocated = (allocated + 2.0 * CELL_PAD + SORT_MARK + 1.0)
+            .ceil()
+            .max(112.0);
+        let mut widths = [180.0, allocated, 106.0, 90.0, 148.0];
         let available = header.width();
         for index in [4, 3, 2, 1] {
             if widths.iter().sum::<f32>() > available {
@@ -234,18 +243,26 @@ impl GridLayout {
 }
 
 pub(crate) fn padded(rect: Rect) -> Rect {
-    rect.inset(8.0, 0.0)
+    rect.inset(CELL_PAD, 0.0)
+}
+
+fn header_label(rect: Rect, sorted: bool) -> Rect {
+    let mut label = padded(rect);
+    if sorted {
+        label.right -= SORT_MARK;
+    }
+    label
 }
 
 use crate::{
-    chrome::focus_ring,
+    chrome::focus_color,
     gfx::{Graphics, Text, TextStyle},
     input::Focus,
     model::Model,
     theme::Theme,
     tooltip::Help,
 };
-use unhoard_app::text::{TextKey, text};
+use unhoard_app::text::{Locale, TextKey, text};
 
 impl GridLayout {
     pub fn paint(
@@ -255,6 +272,8 @@ impl GridLayout {
         theme: Theme,
     ) -> windows_core::Result<()> {
         let mut current_visible = false;
+        let list_focused = model.focus_indicator(Focus::List);
+        let current_fill = theme.surface.mix(theme.accent, 0.13);
         for index in 0..model.pages.visible_slots(self.limit) {
             let rect = self.row(index);
             let row = model.pages.row(usize::from(index));
@@ -263,7 +282,7 @@ impl GridLayout {
                 current_visible = true;
                 let area = rect.inset(2.0, 1.0);
                 if !theme.high_contrast {
-                    gfx.round(area, 6.0, theme.surface.mix(theme.accent, 0.13));
+                    gfx.round(area, 6.0, current_fill);
                 }
                 gfx.round(
                     Rect::new(
@@ -281,14 +300,25 @@ impl GridLayout {
             if let Some(row) = row {
                 self.paint_row(gfx, row, rect, model, theme)?;
             }
-            if current && model.focus == Focus::List {
-                focus_ring(gfx, rect.inset(1.0, 1.0), theme);
+            if current && list_focused {
+                let fill = if theme.high_contrast {
+                    theme.background
+                } else {
+                    current_fill
+                };
+                gfx.focus_ring(
+                    rect.inset(2.0, 1.0),
+                    6.0,
+                    focus_color(theme, fill, theme.text),
+                );
             }
         }
         gfx.glass(self.header, 7.0, false);
-        if model.focus == Focus::List && !current_visible {
-            focus_ring(gfx, self.header, theme);
+        let header_focus = focus_color(theme, theme.surface, theme.text);
+        if list_focused && !current_visible {
+            gfx.focus_ring(self.header, 7.0, header_focus);
         }
+        let sort = model.displayed_sort();
         for (index, column) in self.columns.into_iter().enumerate() {
             if let Some(rect) = column {
                 let key = match COLUMNS[index] {
@@ -303,10 +333,10 @@ impl GridLayout {
                 } else {
                     TextStyle::Header
                 };
-                let mut label = padded(rect);
-                if model.sort.column == COLUMNS[index] {
-                    label.right -= 16.0;
-                    let mark = if model.sort.descending {
+                let sorted = sort.column == COLUMNS[index];
+                let label = header_label(rect, sorted);
+                if sorted {
+                    let mark = if sort.descending {
                         "\u{2193}"
                     } else {
                         "\u{2191}"
@@ -319,8 +349,8 @@ impl GridLayout {
                     )?;
                 }
                 gfx.styled(&text(model.locale, key), label, style, theme.secondary)?;
-                if model.focus == Focus::Header(COLUMNS[index]) {
-                    focus_ring(gfx, rect.inset(2.0, 2.0), theme);
+                if model.focus_indicator(Focus::Header(COLUMNS[index])) && model.can_sort() {
+                    gfx.focus_ring(rect.inset(2.0, 2.0), 5.0, header_focus);
                 }
             }
         }
@@ -489,11 +519,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn allocated_header_fits_with_the_sort_arrow_at_each_width() {
+        use crate::chrome::Layout;
+        use unhoard_app::text::Locale;
+
+        let mut measure = Text::new().unwrap();
+        for locale in [Locale::It, Locale::En] {
+            let model = Model::new(locale);
+            let needed =
+                measure.styled_width(&text(locale, TextKey::Allocated), TextStyle::NumericHeader);
+            for dpi in [Dpi::new(96), Dpi::new(144), Dpi::new(192)] {
+                for width in (360..=1100).step_by(5) {
+                    let size = (dpi.pixels(width as f32) as u32, dpi.pixels(670.0) as u32);
+                    let grid = Layout::new(size, dpi, &model, &mut measure).grid;
+                    if let Some(column) = grid.columns[1] {
+                        assert!(
+                            header_label(column, true).width() >= needed,
+                            "{locale:?} at {width} DIP"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn empty_slots_only_cover_ranks_in_the_shown_projection() {
         let mut pages = PageWindow::default();
         pages.resize(10);
         assert_eq!(pages.visible_slots(10), 0);
         pages.receive(Page {
+            sort: Default::default(),
             first: 0,
             total: 3,
             generation: 1,
@@ -505,6 +561,7 @@ mod tests {
         pages.scroll.move_to(50);
         assert_eq!(pages.visible_slots(10), 3);
         pages.receive(Page {
+            sort: Default::default(),
             first: 50,
             total: 100,
             generation: 1,

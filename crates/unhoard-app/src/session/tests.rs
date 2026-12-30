@@ -36,6 +36,7 @@ fn page(request: u64) -> Event {
         request,
         query_revision: 0,
         page: Page {
+            sort: SortOrder::default(),
             generation: 1,
             revision: 0,
             first: request,

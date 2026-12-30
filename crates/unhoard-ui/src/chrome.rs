@@ -233,6 +233,8 @@ impl Layout {
             grid: GridLayout::new(
                 Rect::new(top.left, content_top, top.right, content_bottom),
                 dpi,
+                model.locale,
+                measure,
             ),
             notices,
             status,
@@ -256,7 +258,8 @@ impl Layout {
     pub fn focus_order(&self, model: &Model) -> Vec<Focus> {
         [
             (!model.choose).then_some(Focus::Back),
-            self.choose_folder.is_some().then_some(Focus::ChooseFolder),
+            (self.choose_folder.is_some() && model.can_choose_folder())
+                .then_some(Focus::ChooseFolder),
             model.can_search().then_some(Focus::Search),
             self.action_enabled.then_some(Focus::Action),
         ]
@@ -267,8 +270,7 @@ impl Layout {
                 .into_iter()
                 .zip(self.grid.columns)
                 .filter_map(|(column, rect)| {
-                    (model.folders() && !model.cancellable() && rect.is_some())
-                        .then_some(Focus::Header(column))
+                    (model.can_sort() && rect.is_some()).then_some(Focus::Header(column))
                 }),
         )
         .chain(
@@ -284,9 +286,13 @@ impl Layout {
     pub fn focused_hit(&self, model: &Model) -> Option<Hit> {
         match model.focus {
             Focus::Back if !model.choose => Some(Hit::Back),
-            Focus::ChooseFolder if self.choose_folder.is_some() => Some(Hit::ChooseFolder),
+            Focus::ChooseFolder if self.choose_folder.is_some() && model.can_choose_folder() => {
+                Some(Hit::ChooseFolder)
+            }
             Focus::Action if self.action_enabled => Some(self.action_kind),
-            Focus::Header(column) if model.folders() && !model.cancellable() => {
+            Focus::Header(column)
+                if model.can_sort() && self.grid.columns[column as usize].is_some() =>
+            {
                 Some(Hit::Header(column))
             }
             Focus::List if model.choose => match model.volume_at(model.drive_current) {
@@ -313,10 +319,11 @@ impl Layout {
             Some(self.action_kind)
         } else if self.back.contains(point) && !model.choose {
             Some(Hit::Back)
-        } else if self.choose_folder.is_some_and(|rect| rect.contains(point)) {
+        } else if model.can_choose_folder()
+            && self.choose_folder.is_some_and(|rect| rect.contains(point))
+        {
             Some(Hit::ChooseFolder)
-        } else if model.folders()
-            && !model.cancellable()
+        } else if model.can_sort()
             && let Some(column) = self.grid.header_column_at(point)
         {
             Some(Hit::Header(column))
@@ -443,7 +450,6 @@ pub(crate) fn paint(
     model: &Model,
     theme: Theme,
     native_search: bool,
-    search_focused: bool,
     pointer: Pointer,
 ) -> windows_core::Result<()> {
     gfx.begin(theme);
@@ -476,31 +482,27 @@ pub(crate) fn paint(
         paint_activity(gfx, card, model, theme)?;
     }
     paint_bottom(gfx, layout, theme)?;
-    paint_top(gfx, layout, model, theme, native_search, search_focused)?;
+    paint_top(gfx, layout, model, theme, native_search)?;
     let action_key = match layout.action_kind {
         Hit::Cancel => TextKey::Cancel,
         Hit::Retry => TextKey::ScanAgain,
         _ => TextKey::Refresh,
     };
     if let Some(rect) = layout.choose_folder {
-        let visual = Visual::new(Hit::ChooseFolder, true, hovered, pointer.pressed);
+        let visual = Visual::new(
+            Hit::ChooseFolder,
+            model.can_choose_folder(),
+            hovered,
+            pointer.pressed,
+        );
         button(
             gfx,
             rect,
             &text(model.locale, TextKey::ChooseFolder),
             theme,
             visual,
+            model.focus_indicator(Focus::ChooseFolder) && model.can_choose_folder(),
         )?;
-        if model.focus == Focus::ChooseFolder {
-            focus_ring(
-                gfx,
-                rect.inset(2.0, 2.0),
-                Theme {
-                    text: visual.colors(theme).2,
-                    ..theme
-                },
-            );
-        }
     }
     let visual = Visual::new(
         layout.action_kind,
@@ -514,17 +516,8 @@ pub(crate) fn paint(
         &text(model.locale, action_key),
         theme,
         visual,
+        model.focus_indicator(Focus::Action) && layout.action_enabled,
     )?;
-    if model.focus == Focus::Action && layout.action_enabled {
-        focus_ring(
-            gfx,
-            layout.action.inset(2.0, 2.0),
-            Theme {
-                text: visual.colors(theme).2,
-                ..theme
-            },
-        );
-    }
     if !model.choose {
         let visual = Visual::new(Hit::Back, true, hovered, pointer.pressed);
         button(
@@ -533,35 +526,17 @@ pub(crate) fn paint(
             &text(model.locale, TextKey::Volumes),
             theme,
             visual,
+            model.focus_indicator(Focus::Back),
         )?;
-        if model.focus == Focus::Back {
-            focus_ring(
-                gfx,
-                layout.back.inset(2.0, 2.0),
-                Theme {
-                    text: visual.colors(theme).2,
-                    ..theme
-                },
-            );
-        }
     }
     Ok(())
 }
 
-pub(crate) fn focus_ring(gfx: &mut Graphics, rect: Rect, theme: Theme) {
-    let Rect {
-        left,
-        top,
-        right,
-        bottom,
-    } = rect;
-    for edge in [
-        Rect::new(left, top, right, top + 2.0),
-        Rect::new(left, bottom - 2.0, right, bottom),
-        Rect::new(left, top, left + 2.0, bottom),
-        Rect::new(right - 2.0, top, right, bottom),
-    ] {
-        gfx.fill(edge, theme.text);
+pub(crate) fn focus_color(theme: Theme, fill: Color, ink: Color) -> Color {
+    if theme.accent.contrast(fill) >= 3.0 {
+        theme.accent
+    } else {
+        ink
     }
 }
 
@@ -571,7 +546,6 @@ fn paint_top(
     model: &Model,
     theme: Theme,
     native_search: bool,
-    search_focused: bool,
 ) -> windows_core::Result<()> {
     let label = |key| text(model.locale, key);
     gfx.glass(layout.top, layout.top.height() / 2.0, true);
@@ -613,12 +587,9 @@ fn paint_top(
         } else {
             theme.background
         };
+        let search_focused = enabled && model.focus_indicator(Focus::Search);
         let rim = if search_focused {
-            if theme.high_contrast || theme.accent.contrast(fill) >= 3.0 {
-                theme.accent
-            } else {
-                theme.text
-            }
+            focus_color(theme, fill, theme.text)
         } else {
             theme.border
         };
@@ -705,9 +676,15 @@ fn button(
     label: &str,
     theme: Theme,
     visual: Visual,
+    focused: bool,
 ) -> windows_core::Result<()> {
     let (fill, rim, ink) = visual.colors(theme);
-    panel(gfx, rect, BUTTON_RADIUS, fill, rim, 1.0);
+    let (rim, stroke) = if focused {
+        (focus_color(theme, fill, ink), 2.0)
+    } else {
+        (rim, 1.0)
+    };
+    panel(gfx, rect, BUTTON_RADIUS, fill, rim, stroke);
     gfx.styled(label, padded(rect), TextStyle::Center, ink)
 }
 
@@ -745,11 +722,13 @@ fn paint_volumes(
                 pressed,
             );
             let (fill, rim, ink) = visual.colors(theme);
-            panel(gfx, card, CARD_RADIUS, fill, rim, 1.0);
-            if model.focus == Focus::List && model.drive_current == rank as u64 {
-                // Use the focused card's ink, including the high-contrast pressed colors.
-                focus_ring(gfx, card.inset(3.0, 3.0), Theme { text: ink, ..theme });
-            }
+            let (rim, stroke) =
+                if model.focus_indicator(Focus::List) && model.drive_current == rank as u64 {
+                    (focus_color(theme, fill, ink), 2.0)
+                } else {
+                    (rim, 1.0)
+                };
+            panel(gfx, card, CARD_RADIUS, fill, rim, stroke);
             let name = if volume.label.is_empty() {
                 volume.root.clone()
             } else {
@@ -824,11 +803,15 @@ fn paint_volumes(
             break;
         }
     }
-    if model.focus == Focus::List
+    if model.focus_indicator(Focus::List)
         && !(model.volumes.first..model.volumes.first + u64::from(layout.volume_limit))
             .contains(&model.drive_current)
     {
-        focus_ring(gfx, layout.volumes, theme);
+        gfx.focus_ring(
+            layout.volumes,
+            CARD_RADIUS,
+            focus_color(theme, theme.background, theme.text),
+        );
     }
     paint_scrollbar(gfx, &model.volumes, layout.volumes, theme);
     Ok(())

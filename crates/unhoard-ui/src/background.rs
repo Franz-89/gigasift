@@ -76,14 +76,14 @@ pub(crate) struct ShellRequest {
 
 pub(crate) struct ShellService {
     inbox: mpsc::Sender<ShellRequest>,
-    pub notices: mpsc::Receiver<(u64, TextKey)>,
+    pub outcomes: mpsc::Receiver<(u64, Result<(), TextKey>)>,
     session: Arc<AtomicU64>,
 }
 
 impl ShellService {
     pub fn start(wake: Arc<Wake>) -> io::Result<Self> {
         let (inbox, requests) = mpsc::channel::<ShellRequest>();
-        let (outbox, notices) = mpsc::channel();
+        let (outbox, outcomes) = mpsc::channel();
         let session = Arc::new(AtomicU64::new(0));
         let live = Arc::clone(&session);
         thread::Builder::new()
@@ -102,14 +102,17 @@ impl ShellService {
                             (shell::copy_path(&request.parts), TextKey::CopyPathFailed)
                         }
                     };
-                    if result.is_err() && outbox.send((request.session, key)).is_ok() {
+                    if outbox
+                        .send((request.session, result.map_err(|_| key)))
+                        .is_ok()
+                    {
                         wake.post();
                     }
                 }
             })?;
         Ok(Self {
             inbox,
-            notices,
+            outcomes,
             session,
         })
     }

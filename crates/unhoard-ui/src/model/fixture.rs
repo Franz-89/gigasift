@@ -32,6 +32,7 @@ struct Fixture {
     panic_on_refresh: bool,
     many_drives: bool,
     wide_rows: Option<u64>,
+    leading_rows: u64,
 }
 
 impl Host for Fixture {
@@ -132,6 +133,10 @@ impl Host for Fixture {
                     false,
                 );
             }
+            for id in 100..100 + self.leading_rows {
+                let name = format!("Large file {id}");
+                add(&mut builder, id, 1, name.as_bytes(), 64 << 30, false);
+            }
         }
         Ok(OpenedScan {
             target: target.clone(),
@@ -221,7 +226,7 @@ fn create(locale: Locale, fixture: Fixture) -> Controller {
     Controller::new(start_worker(host, locale, Box::new(|| {})).unwrap(), locale)
 }
 
-pub(super) fn controller() -> Controller {
+pub(crate) fn controller() -> Controller {
     controller_in(Locale::En)
 }
 
@@ -234,6 +239,16 @@ pub(super) fn wide_controller(count: u64) -> Controller {
         Locale::En,
         Fixture {
             wide_rows: Some(count),
+            ..Default::default()
+        },
+    )
+}
+
+pub(super) fn controller_with_leading_rows(count: u64) -> Controller {
+    create(
+        Locale::En,
+        Fixture {
+            leading_rows: count,
             ..Default::default()
         },
     )
@@ -306,7 +321,7 @@ pub(super) fn until(controller: &mut Controller, ready: impl Fn(&Model) -> bool)
     }
 }
 
-pub(super) fn open(controller: &mut Controller) {
+pub(crate) fn open(controller: &mut Controller) {
     until(controller, |model| model.listed);
     controller.geometry(25, 8);
     controller.open(controller.model.volume_at(0).unwrap());
@@ -458,8 +473,13 @@ fn pictures() {
                     let mut view = model.clone();
                     if scene == "focus-button" {
                         view.focus = Focus::Back;
+                        view.keyboard_focus = true;
                     } else if scene == "drives-choose-folder" {
                         view.focus = Focus::ChooseFolder;
+                        view.keyboard_focus = true;
+                    } else if scene.starts_with("search") && view.can_search() {
+                        view.focus = Focus::Search;
+                        view.keyboard_focus = true;
                     }
                     view.volumes.limit = layout.volume_limit;
                     view.pages.resize(layout.grid.limit);
@@ -483,16 +503,7 @@ fn pictures() {
                         pressed: None,
                     };
                     let mut graphics = Graphics::new(HWND::default(), size, dpi).unwrap();
-                    chrome::paint(
-                        &mut graphics,
-                        &layout,
-                        &view,
-                        theme,
-                        false,
-                        scene.starts_with("search"),
-                        pointer,
-                    )
-                    .unwrap();
+                    chrome::paint(&mut graphics, &layout, &view, theme, false, pointer).unwrap();
                     if scene == "tooltip" {
                         let row = layout.grid.row(4);
                         let point = Point {
@@ -510,10 +521,9 @@ fn pictures() {
                             })
                             .expect("fixture tooltip target");
                         let mut delay = tooltip::Tooltip::default();
-                        let now = Instant::now();
-                        assert!(delay.hover(Some(help), now));
-                        assert!(!delay.fire(now));
-                        assert!(delay.fire(now + tooltip::DELAY));
+                        assert!(delay.hover(Some(help)));
+                        assert!(delay.visible().is_none());
+                        assert!(delay.fire());
                         tooltip::paint(
                             &mut graphics,
                             &delay.visible().unwrap(),
@@ -560,7 +570,6 @@ fn pictures() {
                 &layout,
                 &controller.model,
                 themes[0].1,
-                false,
                 false,
                 Pointer::default(),
             )

@@ -9,7 +9,7 @@ use unhoard_app::{
     host::ScanTarget,
     text::{Locale, TextKey},
 };
-use unhoard_core::scan::{FullScanReason, Method};
+use unhoard_core::scan::Method;
 
 use crate::{
     background::{EVENT_BATCH, ShellRequest},
@@ -155,6 +155,9 @@ pub(crate) struct Model {
     pub volumes: Scroll,
     pub drive_current: u64,
     pub focus: Focus,
+    pub keyboard_focus: bool,
+    /// The window has the input of the desktop.
+    pub active: bool,
     pub sort: SortOrder,
     pub shell_notice: Option<TextKey>,
     pub choose: bool,
@@ -177,7 +180,9 @@ impl Model {
             pages: PageWindow::default(),
             volumes: Scroll::default(),
             drive_current: 0,
-            focus: Focus::ChooseFolder,
+            focus: Focus::List,
+            keyboard_focus: false,
+            active: true,
             sort: SortOrder::default(),
             shell_notice: None,
             choose: true,
@@ -209,8 +214,39 @@ impl Model {
         self.folders() && !self.busy() && self.view.error != Some(Problem::WorkerStopped)
     }
 
+    pub fn can_choose_folder(&self) -> bool {
+        self.view.error != Some(Problem::WorkerStopped)
+    }
+
+    pub fn can_sort(&self) -> bool {
+        self.folders() && self.view.error != Some(Problem::WorkerStopped)
+    }
+
     pub fn can_use_rows(&self) -> bool {
         self.folders() && !self.previous() && !self.waiting_query
+    }
+
+    pub fn displayed_sort(&self) -> SortOrder {
+        self.pages
+            .shown
+            .as_ref()
+            .map_or(self.sort, |page| page.sort)
+    }
+
+    pub fn focus_indicator(&self, focus: Focus) -> bool {
+        self.active && self.focus == focus && (self.keyboard_focus || focus == Focus::Search)
+    }
+
+    pub fn input_state(&self) -> crate::input::InputState {
+        crate::input::InputState {
+            focus: self.focus,
+            drives: self.choose
+                && self.volume_at(self.drive_current).is_some()
+                && self.view.error != Some(Problem::WorkerStopped),
+            search: self.search_active,
+            can_search: self.can_search(),
+            can_use_rows: self.can_use_rows(),
+        }
     }
 
     pub fn row_slot(&self, key: RowKey) -> Option<usize> {
@@ -265,19 +301,7 @@ impl Model {
             notices.extend(self.outdated().then_some(TextKey::PreviousRows));
         }
         notices.extend(self.view.warning.map(TextKey::Warning));
-        notices.extend(self.view.fallback.map(TextKey::Fallback).or_else(|| {
-            self.view
-                .scan?
-                .full_scan_reason
-                .filter(|reason| {
-                    // Nothing went wrong here.
-                    !matches!(
-                        reason,
-                        FullScanReason::NoSnapshot | FullScanReason::Requested
-                    )
-                })
-                .map(TextKey::FullScan)
-        }));
+        notices.extend(self.view.fallback.map(TextKey::Fallback));
         notices
     }
 
@@ -407,6 +431,7 @@ impl Controller {
     fn submit(app: &mut WindowApp, model: &mut Model, command: Command) -> Submit {
         let opens = matches!(command, Command::Open(_));
         let refreshes = command == Command::Refresh;
+        let sorts = matches!(command, Command::SetSort(_));
         let changes_projection = matches!(command, Command::SetOpen { .. });
         let search = match &command {
             Command::Search { query } => Some(!query.trim().is_empty()),
@@ -427,10 +452,14 @@ impl Controller {
             model.refresh_pending = false;
         }
         if refreshes {
+            model.shell_notice = None;
             model.refreshing = true;
             if model.search_active {
                 model.pages.scroll.first = 0;
             }
+        }
+        if sorts {
+            model.pages.scroll.first = 0;
         }
         if let Some(active) = search {
             let scroll = &mut model.pages.scroll;
@@ -457,11 +486,15 @@ impl Controller {
     }
 
     pub fn sort(&mut self, column: SortColumn) {
-        self.model.sort = next_sort(self.model.sort, column);
-        self.command(Command::SetSort(self.model.sort));
+        // The rows on screen are about to be replaced. Their scroll must stay with them.
+        if self.model.can_sort() && !self.model.cancellable() {
+            self.model.sort = next_sort(self.model.sort, column);
+            self.command(Command::SetSort(self.model.sort));
+        }
     }
 
     pub fn open(&mut self, target: ScanTarget) {
+        self.model.focus = Focus::List;
         self.model.shell_notice = None;
         self.actions
             .0
@@ -471,6 +504,7 @@ impl Controller {
     }
 
     pub fn back(&mut self) {
+        self.model.focus = Focus::List;
         self.model.shell_notice = None;
         self.app.cancel();
         self.actions.0.clear();
@@ -488,9 +522,24 @@ impl Controller {
         }
     }
 
+    pub fn activated(&mut self, modal: bool, now: Instant) -> bool {
+        if modal {
+            return false;
+        }
+        self.refresh(RefreshTrigger::Return, now);
+        true
+    }
+
+    pub fn shell_result(&mut self, result: Result<(), TextKey>) {
+        self.model.shell_notice = result.err();
+    }
+
     pub fn refresh(&mut self, trigger: RefreshTrigger, now: Instant) {
         if self.model.view.error == Some(Problem::WorkerStopped) {
             return;
+        }
+        if trigger == RefreshTrigger::Manual {
+            self.model.shell_notice = None;
         }
         if self.model.choose && trigger == RefreshTrigger::Manual {
             if !self.actions.0.contains(&Command::ListVolumes) {
@@ -623,6 +672,6 @@ impl Controller {
 }
 
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;

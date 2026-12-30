@@ -3,10 +3,10 @@ use crate::{
     chrome::{self, Hit, Layout, Pointer},
     gfx::{Graphics, PixelRect, Text, ui_font_family},
     grid::Scroll,
-    input::{Focus, InputIntent, InputState, Key, key_intent, row_command, row_intent, tab_focus},
+    input::{Focus, InputIntent, Key, key_intent, row_command, row_intent, tab_focus},
     menus,
     metrics::{self as m, Dpi, Point, Rect},
-    model::{Controller, MenuRow, RefreshTrigger, picker_result},
+    model::{Controller, MenuRow, Model, RefreshTrigger, picker_result},
     theme::Theme,
     tooltip::{self, Tooltip},
 };
@@ -271,11 +271,20 @@ fn message_loop(hwnd: HWND, state: &State) -> io::Result<()> {
             0 => return Err(io::Error::other("The Unhoard window failed.")),
             _ => {}
         }
-        if (message.hwnd == hwnd || message.hwnd == state.edit.hwnd)
-            && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-            && handle_key(hwnd, state, message.wParam, message.lParam)
-        {
-            continue;
+        if message.hwnd == hwnd || message.hwnd == state.edit.hwnd {
+            match message.message {
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    if handle_key(hwnd, state, message.wParam, message.lParam) {
+                        continue;
+                    }
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK
+                | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN => {
+                    pointer_focus(hwnd, state);
+                }
+                _ => {}
+            }
         }
         // SAFETY: The message came from GetMessageW and stays live through dispatch.
         unsafe {
@@ -312,9 +321,21 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             paint(hwnd, state);
             return 0;
         }
-        WM_SIZE if wparam != SIZE_MINIMIZED as usize => {
-            if let Some(state) = state {
+        WM_SIZE if let Some(state) = state => {
+            if wparam == SIZE_MINIMIZED as usize {
+                hover_help(hwnd, state, None);
+            } else {
                 update(hwnd, state);
+            }
+        }
+        WM_ACTIVATE => {
+            if let Some(state) = state {
+                let active = wparam as u16 != WA_INACTIVE as u16;
+                state.controller.borrow_mut().model.active = active;
+                if !active {
+                    hover_help(hwnd, state, None);
+                }
+                redraw(hwnd, state);
             }
         }
         WM_MOVE => {
@@ -382,14 +403,15 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         }
         WM_ACTIVATEAPP
             if wparam != 0
-                && let Some(state) = state
-                && !state.modal.get() =>
+                && let Some(state) = state =>
         {
-            state
+            let refresh = state
                 .controller
                 .borrow_mut()
-                .refresh(RefreshTrigger::Return, Instant::now());
-            update(hwnd, state);
+                .activated(state.modal.get(), Instant::now());
+            if refresh {
+                update(hwnd, state);
+            }
         }
         WM_COMMAND
             if let Some(state) = state
@@ -415,9 +437,14 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             return 0;
         }
         EDIT_FOCUS if let Some(state) = state => {
-            position_edit(hwnd, state, false);
+            let search = state.controller.borrow().model.focus == Focus::Search;
+            position_edit(hwnd, state, search && can_focus_edit(hwnd, state));
             redraw(hwnd, state);
             return 0;
+        }
+        WM_SETFOCUS if state.is_some() => {
+            // SAFETY: Reconcile the edit after the parent has received focus.
+            unsafe { PostMessageW(hwnd, EDIT_FOCUS, 0, 0) };
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC
             if let Some(state) = state
@@ -458,7 +485,7 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             if wparam == TOOLTIP_TIMER
                 && let Some(state) = state =>
         {
-            if state.tooltip.borrow_mut().fire(Instant::now()) {
+            if state.tooltip.borrow_mut().fire() {
                 // SAFETY: This timer belongs to the callback's HWND.
                 unsafe { KillTimer(hwnd, TOOLTIP_TIMER) };
                 redraw(hwnd, state);
@@ -467,8 +494,12 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         }
         WM_CONTEXTMENU if let Some(state) = state => {
             if lparam == -1 {
-                apply_intent(hwnd, state, InputIntent::RowMenu(None), None);
-            } else {
+                let intent =
+                    keyboard_menu(wparam as HWND == hwnd, &state.controller.borrow().model);
+                if let Some(intent) = intent {
+                    apply_intent(hwnd, state, intent, None);
+                }
+            } else if wparam as HWND == hwnd {
                 let mut screen = POINT {
                     x: lparam as i16 as i32,
                     y: (lparam >> 16) as i16 as i32,
@@ -653,7 +684,6 @@ fn render(hwnd: HWND, dc: HDC, damage: PixelRect, state: &State) -> Option<Frame
             &model,
             key.theme,
             state.edit.shown.get(),
-            state.edit.focused.get(),
             state.pointer.get(),
         )?;
         let help = state.tooltip.borrow().visible();
@@ -709,25 +739,24 @@ fn drain_worker(hwnd: HWND, state: &State) {
     state.wake.begin_batch();
     let (mut changed, mut more, requests) = state.controller.borrow_mut().events(Instant::now());
     let session = sync_shell_session(state);
-    let mut notice = None;
-    for request in requests {
-        notice = state.shell.send(request).or(notice);
-    }
-    for (index, (request_session, key)) in state
+    for (index, (request_session, result)) in state
         .shell
-        .notices
+        .outcomes
         .try_iter()
         .take(crate::background::EVENT_BATCH)
         .enumerate()
     {
         more |= index + 1 == crate::background::EVENT_BATCH;
         if request_session == session {
-            notice = Some(key);
+            state.controller.borrow_mut().shell_result(result);
+            changed = true;
         }
     }
-    if let Some(key) = notice {
-        state.controller.borrow_mut().model.shell_notice = Some(key);
-        changed = true;
+    for request in requests {
+        if let Some(key) = state.shell.send(request) {
+            state.controller.borrow_mut().shell_result(Err(key));
+            changed = true;
+        }
     }
     if more {
         // A timer lets input and paint run before the next batch.
@@ -764,26 +793,46 @@ fn update(hwnd: HWND, state: &State) {
     sync_shell_session(state);
     if let Some(size) = client_size(hwnd) {
         let dpi = window_dpi(hwnd);
-        let layout = {
+        let (layout, focus_edit) = {
             let mut controller = state.controller.borrow_mut();
             let layout =
                 Layout::for_controller(size, dpi, &mut controller, &mut state.measure.borrow_mut());
-            let order = layout.focus_order(&controller.model);
-            let focus = controller.model.focus;
-            if !order.contains(&focus) {
-                controller.model.focus = order
-                    .iter()
-                    .copied()
-                    .find(|next| next.order() > focus.order())
-                    .unwrap_or_else(|| order.first().copied().unwrap_or_default());
-            }
-            layout
+            let focus_edit = recover_focus(&layout, &mut controller.model);
+            (layout, focus_edit)
         };
         state.layout.replace(Some(layout));
-        position_edit(hwnd, state, false);
-        hover_help(hwnd, state, state.pointer.get().point);
+        position_edit(hwnd, state, focus_edit && can_focus_edit(hwnd, state));
+        if state.tooltip.borrow().active() {
+            hover_help(hwnd, state, state.pointer.get().point);
+        }
     }
     redraw(hwnd, state);
+}
+
+fn keyboard_menu(from_window: bool, model: &Model) -> Option<InputIntent> {
+    // Let DefWindowProc generate the keyboard request instead of opening on keydown.
+    from_window
+        .then(|| key_intent(Key::ContextMenu, model.input_state()))
+        .flatten()
+}
+
+fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
+    let order = layout.focus_order(model);
+    let focus = model.focus;
+    // The list keeps the focus while it is empty, so that a key never lands on a button by itself.
+    if focus != Focus::List && !order.contains(&focus) {
+        model.focus = order
+            .iter()
+            .copied()
+            .find(|next| next.order() > focus.order())
+            .unwrap_or_else(|| order.first().copied().unwrap_or_default());
+    }
+    model.focus == Focus::Search
+}
+
+fn can_focus_edit(hwnd: HWND, state: &State) -> bool {
+    // SAFETY: GetFocus reads the focused HWND for this thread.
+    !state.modal.get() && !state.edit.focused.get() && unsafe { GetFocus() } == hwnd
 }
 
 fn position_edit(hwnd: HWND, state: &State, focus: bool) {
@@ -818,6 +867,7 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
     if state.modal.get() {
         return false;
     }
+    hover_help(hwnd, state, None);
     // SAFETY: GetKeyState reads the modifier state for the thread's current input.
     let down = |key| unsafe { GetKeyState(i32::from(key)) } < 0;
     let shift = down(VK_SHIFT);
@@ -833,8 +883,6 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
         VK_END => Key::Move(RowMove::End),
         VK_RETURN => Key::Enter,
         VK_SPACE => Key::Space,
-        VK_APPS => Key::ContextMenu,
-        VK_F10 if shift => Key::ContextMenu,
         VK_F if down(VK_CONTROL) => Key::Find,
         VK_ESCAPE => Key::Escape,
         VK_F5 => Key::Refresh,
@@ -843,31 +891,32 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
     if down(VK_MENU) {
         return false;
     }
-    let input = {
-        let controller = state.controller.borrow();
-        let model = &controller.model;
-        key_intent(
-            key,
-            InputState {
-                focus: model.focus,
-                drives: model.choose
-                    && model.volume_at(model.drive_current).is_some()
-                    && model.view.error != Some(unhoard_app::Problem::WorkerStopped),
-                search: model.search_active,
-                can_search: model.can_search(),
-                can_use_rows: model.can_use_rows(),
-            },
-        )
-    };
+    let input = key_intent(key, state.controller.borrow().model.input_state());
     if let Some(intent) = input {
         if lparam & (1 << 30) == 0
             || matches!(intent, InputIntent::Move(_) | InputIntent::Tab { .. })
         {
+            if matches!(
+                intent,
+                InputIntent::Tab { .. } | InputIntent::FocusSearch | InputIntent::Move(_)
+            ) && !std::mem::replace(
+                &mut state.controller.borrow_mut().model.keyboard_focus,
+                true,
+            ) {
+                redraw(hwnd, state);
+            }
             apply_intent(hwnd, state, intent, None);
         }
         true
     } else {
         false
+    }
+}
+
+fn pointer_focus(hwnd: HWND, state: &State) {
+    hover_help(hwnd, state, None);
+    if std::mem::take(&mut state.controller.borrow_mut().model.keyboard_focus) {
+        redraw(hwnd, state);
     }
 }
 
@@ -977,13 +1026,14 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
 }
 
 fn pick_folder(hwnd: HWND, state: &State) {
-    if state.modal.replace(true) {
+    if !state.controller.borrow().model.can_choose_folder() || state.modal.replace(true) {
         return;
     }
     hover_help(hwnd, state, None);
     let result = choose_folder(hwnd);
     state.modal.set(false);
-    if let Some(result) = picker_result(state.alive.get(), result) {
+    let can_open = state.alive.get() && state.controller.borrow().model.can_choose_folder();
+    if let Some(result) = picker_result(can_open, result) {
         {
             let mut controller = state.controller.borrow_mut();
             match result {
@@ -1075,15 +1125,13 @@ fn hover_help(hwnd: HWND, state: &State, point: Option<Point>) {
                 .as_ref()?
                 .help_at(model, point, &mut state.measure.borrow_mut())
         });
-    let (changed, due) = {
-        let mut tooltip = state.tooltip.borrow_mut();
-        (tooltip.hover(target, Instant::now()), tooltip.due())
-    };
+    let pending = target.is_some();
+    let changed = state.tooltip.borrow_mut().hover(target);
     if changed {
         // SAFETY: No state is borrowed. The timer belongs to the live window and posts messages.
         unsafe {
             KillTimer(hwnd, TOOLTIP_TIMER);
-            if due.is_some() {
+            if pending {
                 SetTimer(hwnd, TOOLTIP_TIMER, tooltip::DELAY.as_millis() as u32, None);
             }
         }
@@ -1166,8 +1214,8 @@ fn click(hwnd: HWND, state: &State, point: Point) {
             controller.model.focus = match hit {
                 Hit::Back => Focus::Back,
                 Hit::ChooseFolder => Focus::ChooseFolder,
-                Hit::Header(column) => Focus::Header(column),
-                Hit::Drive(_) => Focus::List,
+                // As in Explorer, the arrows go on moving the rows after a click on a header.
+                Hit::Header(_) | Hit::Drive(_) => Focus::List,
                 _ => Focus::Action,
             };
             if let Hit::Drive(key) = hit
@@ -1537,6 +1585,82 @@ impl Drop for SearchEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folders_model() -> crate::model::Model {
+        let mut model = crate::model::Model::new(Locale::En);
+        model.choose = false;
+        model.view.scan = Some(unhoard_app::ScanInfo {
+            generation: 1,
+            method: unhoard_core::scan::Method::FileIndex,
+            unreadable: 0,
+            allocated: 0,
+            used_bytes: None,
+            full_scan_reason: None,
+            files: 0,
+            folders: 0,
+            scanned_at: 0,
+            local_scan_time: None,
+            saved_at: None,
+        });
+        model
+    }
+
+    #[test]
+    fn keyboard_context_menu_accepts_only_the_list_of_the_main_window() {
+        let mut model = folders_model();
+        for focus in [
+            Focus::Back,
+            Focus::ChooseFolder,
+            Focus::Search,
+            Focus::Action,
+            Focus::Header(unhoard_app::SortColumn::Name),
+            Focus::List,
+        ] {
+            model.focus = focus;
+            assert_eq!(
+                keyboard_menu(true, &model),
+                (focus == Focus::List).then_some(InputIntent::RowMenu(None))
+            );
+            assert_eq!(keyboard_menu(false, &model), None);
+        }
+        model.choose = true;
+        assert_eq!(keyboard_menu(true, &model), None);
+    }
+
+    #[test]
+    fn disappearing_picker_moves_native_focus_to_search() {
+        let mut model = folders_model();
+        model.focus = Focus::ChooseFolder;
+        let dpi = Dpi::new(96);
+        let mut measure = Text::new().unwrap();
+        let wide = Layout::new((1000, 670), dpi, &model, &mut measure);
+        assert!(wide.choose_folder.is_some());
+        assert!(!recover_focus(&wide, &mut model));
+        let narrow = Layout::new((460, 670), dpi, &model, &mut measure);
+        assert!(narrow.choose_folder.is_none());
+        assert!(recover_focus(&narrow, &mut model));
+        assert_eq!(model.focus, Focus::Search);
+    }
+
+    #[test]
+    fn the_list_has_the_focus_at_the_start_and_on_every_new_screen() {
+        let mut controller = crate::model::fixture::controller();
+        let dpi = Dpi::new(96);
+        let mut measure = Text::new().unwrap();
+        let mut recovered = |controller: &mut Controller| {
+            let layout = Layout::new((1000, 670), dpi, &controller.model, &mut measure);
+            recover_focus(&layout, &mut controller.model);
+            controller.model.focus
+        };
+        controller.model.view.volumes.volumes.clear();
+        assert_eq!(recovered(&mut controller), Focus::List);
+        controller.model.focus = Focus::ChooseFolder;
+        crate::model::fixture::open(&mut controller);
+        assert_eq!(recovered(&mut controller), Focus::List);
+        controller.model.focus = Focus::Back;
+        controller.back();
+        assert_eq!(recovered(&mut controller), Focus::List);
+    }
 
     #[test]
     fn edit_returns_focus_to_the_parent_before_it_goes_away() {

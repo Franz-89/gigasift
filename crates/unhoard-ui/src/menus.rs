@@ -48,8 +48,9 @@ pub(crate) fn row_menu(window: HWND, point: POINT, locale: Locale) -> Option<Pat
             null(),
         )
     };
-    selected
-        .checked_sub(1)
-        .and_then(|index| ROW_ACTIONS.get(index as usize))
-        .copied()
+    if selected > 0 {
+        ROW_ACTIONS.get((selected - 1) as usize).copied()
+    } else {
+        None
+    }
 }

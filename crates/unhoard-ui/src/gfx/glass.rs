@@ -197,6 +197,27 @@ pub(super) fn solid(canvas: &mut Surface<'_>, rect: Px, r: i32, color: u32, cris
     }
 }
 
+pub(super) fn focus_ring(canvas: &mut Surface<'_>, rect: Px, radius: i32, stroke: i32, color: u32) {
+    let clip = canvas.bounds();
+    for offset in 0..stroke {
+        let inner = Px {
+            left: rect.left + offset,
+            top: rect.top + offset,
+            right: rect.right - offset,
+            bottom: rect.bottom - offset,
+        };
+        if !inner.intersect(clip).is_empty() {
+            outline(
+                canvas,
+                inner,
+                clip,
+                limit_radius(inner, radius - offset),
+                color,
+            );
+        }
+    }
+}
+
 fn outline(canvas: &mut Surface<'_>, rect: Px, clip: Px, r: i32, color: u32) {
     let a = rect.intersect(clip);
     for y in a.top..a.bottom {

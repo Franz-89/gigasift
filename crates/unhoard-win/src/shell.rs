@@ -1,15 +1,30 @@
 //! Read-only Shell and clipboard commands.
 
 use std::{
-    ffi::{OsString, c_void},
+    ffi::{OsStr, OsString, c_void},
     io,
     os::windows::ffi::{OsStrExt, OsStringExt},
-    path::Path,
+    path::{Component, Path, Prefix},
     ptr::{null, null_mut},
     slice,
 };
 
-use crate::{act::disk_path, walk::verbatim};
+use crate::{
+    act::{
+        disk_path,
+        places::system::{names_volume, same_name},
+    },
+    locate::loses_a_name,
+    walk::{os_name, verbatim},
+};
+use windows::Win32::{
+    Foundation::{ERROR_CANCELLED, HWND as ComWindow},
+    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    UI::Shell::{
+        FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
+        FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    },
+};
 use windows_sys::{
     Win32::{
         Foundation::{GlobalFree, HGLOBAL, HWND},
@@ -31,6 +46,20 @@ use windows_sys::{
 
 struct TaskMemory<T>(*mut T);
 
+impl TaskMemory<u16> {
+    fn path(&self) -> io::Result<OsString> {
+        if self.0.is_null() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: The Shell returned an owned, NUL-terminated UTF-16 string.
+        Ok(
+            unsafe {
+                OsString::from_wide(slice::from_raw_parts(self.0, lstrlenW(self.0) as usize))
+            },
+        )
+    }
+}
+
 impl<T> Drop for TaskMemory<T> {
     fn drop(&mut self) {
         // SAFETY: The Shell allocated this buffer with the COM task allocator.
@@ -50,35 +79,90 @@ fn file_system_path(id: &TaskMemory<ITEMIDLIST>) -> io::Result<OsString> {
     let mut name = TaskMemory::<u16>(null_mut());
     // SAFETY: The item ID is live and name is a writable output slot.
     status(unsafe { Shell::SHGetNameFromIDList(id.0, Shell::SIGDN_FILESYSPATH, &mut name.0) })?;
-    if name.0.is_null() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    // SAFETY: The Shell returned an owned, NUL-terminated UTF-16 string.
-    Ok(unsafe { OsString::from_wide(slice::from_raw_parts(name.0, lstrlenW(name.0) as usize)) })
+    name.path()
 }
 
 /// The calling thread owns the window and has initialized COM as an STA.
 pub fn choose_folder(owner: HWND) -> io::Result<Option<Vec<u8>>> {
-    let mut display = [0; 260];
-    let request = Shell::BROWSEINFOW {
-        hwndOwner: owner,
-        pszDisplayName: display.as_mut_ptr(),
-        ulFlags: Shell::BIF_NEWDIALOGSTYLE
-            | Shell::BIF_NONEWFOLDERBUTTON
-            | Shell::BIF_RETURNONLYFSDIRS
-            | Shell::BIF_EDITBOX,
-        ..Default::default()
-    };
-    // SAFETY: The request lives through the modal loop. It has no callback or borrowed UI data.
-    let id = TaskMemory(unsafe { Shell::SHBrowseForFolderW(&request) });
-    if id.0.is_null() {
-        return Ok(None);
+    let error = |e: windows::core::Error| io::Error::from_raw_os_error(e.code().0);
+    // SAFETY: The calling thread is an STA and no outer COM object is supplied.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.map_err(error)?;
+    // SAFETY: The dialog is live and owned by this STA.
+    let options = unsafe { dialog.GetOptions() }.map_err(error)?;
+    // SAFETY: The dialog is live and these flags apply to a file open dialog.
+    unsafe {
+        dialog.SetOptions(
+            options
+                | FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )
     }
-    let path = file_system_path(&id).map_err(|_| io::ErrorKind::InvalidInput)?;
-    if !Path::new(&path).is_absolute() || path.as_encoded_bytes().starts_with(br"\\.\") {
+    .map_err(error)?;
+    // SAFETY: The owner is live at entry. No callback or borrowed UI state enters the modal loop.
+    if let Err(failure) = unsafe { dialog.Show(Some(ComWindow(owner))) } {
+        if failure.code() == ERROR_CANCELLED.to_hresult() {
+            return Ok(None);
+        }
+        return Err(error(failure));
+    }
+    // SAFETY: Show succeeded. COM owns the returned item and transfers the path buffer.
+    let name = unsafe {
+        dialog
+            .GetResult()
+            .and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH))
+    }
+    .map_err(error)?;
+    picked_path(TaskMemory(name.0).path()?).map(Some)
+}
+
+fn picked_path(name: OsString) -> io::Result<Vec<u8>> {
+    let path = Path::new(&name);
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let disk = match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => path.is_absolute(),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            !server.is_empty() && !share.is_empty()
+        }
+        Prefix::Verbatim(volume) => {
+            names_volume(volume) && path.components().nth(1) == Some(Component::RootDir)
+        }
+        Prefix::DeviceNS(_) => false,
+    };
+    if !disk {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Ok(Some(path.into_encoded_bytes()))
+    Ok(if needs_verbatim(path) {
+        verbatim(path)
+    } else {
+        name
+    }
+    .into_encoded_bytes())
+}
+
+fn needs_verbatim(path: &Path) -> bool {
+    loses_a_name(path)
+        || std::path::absolute(path)
+            .is_ok_and(|full| full.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
+}
+
+fn ordinary_path(path: &OsStr) -> Option<OsString> {
+    let tail = path.as_encoded_bytes().strip_prefix(br"\\?\")?;
+    if tail
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+    {
+        let mut path = OsString::from(r"\\");
+        path.push(os_name(&tail[4..]));
+        Some(path)
+    } else {
+        (tail.get(1) == Some(&b':')).then(|| os_name(tail))
+    }
 }
 
 struct Apartment;
@@ -124,32 +208,21 @@ fn parse_item(path: &[u16], folder: bool) -> io::Result<TaskMemory<ITEMIDLIST>> 
 pub fn open_in_explorer(parts: &[Vec<u8>], folder: bool) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
     let path = shell_path(parts);
-    let id = parse_item(&path, folder).or_else(|error| {
-        // Some Shell parsers only accept the DOS or UNC spelling.
-        let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
-        let unc: Vec<_> = r"UNC\".encode_utf16().collect();
-        let dos = path.strip_prefix(prefix.as_slice()).ok_or(error)?;
-        let ordinary = if let Some(tail) = dos.strip_prefix(unc.as_slice()) {
-            [u16::from(b'\\'); 2]
-                .into_iter()
-                .chain(tail.iter().copied())
-                .collect()
-        } else if dos.get(1) == Some(&u16::from(b':')) {
-            dos.to_vec()
+    let parse = |spelling: &[u16]| -> io::Result<_> {
+        let id = parse_item(spelling, folder)?;
+        // The parser can silently normalize the spelling to another item.
+        if same_shell_path(&file_system_path(&id)?, &path) {
+            Ok(id)
         } else {
-            return Err(io::ErrorKind::NotFound.into());
-        };
-        parse_item(&ordinary, folder)
+            Err(io::ErrorKind::NotFound.into())
+        }
+    };
+    let id = parse(&path).or_else(|error| {
+        // Some Shell parsers only accept the DOS or UNC spelling.
+        let exact = OsString::from_wide(&path[..path.len() - 1]);
+        let ordinary = ordinary_path(&exact).ok_or(error)?;
+        parse(&ordinary.encode_wide().chain([0]).collect::<Vec<_>>())
     })?;
-    // Reject a Shell parser that silently normalized a name to another item.
-    let returned = file_system_path(&id)?;
-    if !verbatim(Path::new(&returned))
-        .encode_wide()
-        .chain([0])
-        .eq(path)
-    {
-        return Err(io::ErrorKind::NotFound.into());
-    }
     if !folder {
         // SAFETY: The absolute ID is live. A count of zero selects that single item.
         return status(unsafe { Shell::SHOpenFolderAndSelectItems(id.0, 0, null(), 0) });
@@ -169,8 +242,22 @@ pub fn open_in_explorer(parts: &[Vec<u8>], folder: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn same_shell_path(returned: &OsStr, path: &[u16]) -> bool {
+    let returned = verbatim(Path::new(returned));
+    let expected = OsString::from_wide(&path[..path.len() - 1]);
+    // Ordinal Windows comparison changes only case, including on raw UTF-16 names.
+    same_name(&returned, &expected)
+}
+
 fn clipboard_text(parts: &[Vec<u8>]) -> Vec<u16> {
-    shell_path(parts)
+    let path = disk_path(parts);
+    if let Some(ordinary) = ordinary_path(path.as_os_str())
+        && ordinary.encode_wide().count() < 260
+        && !needs_verbatim(Path::new(&ordinary))
+    {
+        return ordinary.encode_wide().chain([0]).collect();
+    }
+    path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 struct ClipboardOwner(HWND);
@@ -200,7 +287,7 @@ impl Drop for ClipboardData {
     }
 }
 
-/// Copies the verbatim UTF-16 path. Call off the UI thread.
+/// Copies the exact UTF-16 path. Call off the UI thread.
 pub fn copy_path(parts: &[Vec<u8>]) -> io::Result<()> {
     let text = clipboard_text(parts);
     // SAFETY: The system class is static. No creation payload or callback is passed.
@@ -269,4 +356,99 @@ fn shell_and_clipboard_keep_long_paths_trailing_dots_and_unpaired_surrogates() {
     expected.extend([0xd800, b'.' as u16, 0]);
     assert_eq!(shell_path(&parts), expected);
     assert_eq!(clipboard_text(&parts), expected);
+}
+
+#[cfg(test)]
+#[test]
+fn picker_preserves_names_windows_would_normalize() {
+    for (input, expected) in [
+        (r"X:\normal", r"X:\normal"),
+        (r"X:\dir.\child ", r"\\?\X:\dir.\child "),
+        (r"\\server\share\dir.", r"\\?\UNC\server\share\dir."),
+        (r"X:\work\NUL", r"\\?\X:\work\NUL"),
+    ] {
+        assert_eq!(
+            picked_path(input.into()).unwrap(),
+            expected.as_bytes(),
+            "{input}"
+        );
+    }
+    for invalid in [r"relative\dir", r"\\.\NUL", r"\\?\GLOBALROOT\Device"] {
+        assert!(picked_path(invalid.into()).is_err(), "{invalid}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explorer_compares_windows_case_without_losing_names() {
+    let input = |path: &str| {
+        verbatim(Path::new(path))
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    for (expected, returned) in [
+        (r"x:\café\item.", r"X:\CAFÉ\ITEM."),
+        (r"\\server\share\work\item ", r"\\SERVER\Share\WORK\Item "),
+    ] {
+        assert!(
+            same_shell_path(OsStr::new(returned), &input(expected)),
+            "{returned}"
+        );
+    }
+    let path = input(r"x:\café\item.");
+    for returned in [
+        r"X:\CAFÉ\ITEM",
+        r"X:\CAFE\ITEM.",
+        r"X:\CAFÉ\.\ITEM.",
+        r"X:\CAFÉ\\ITEM.",
+    ] {
+        assert!(!same_shell_path(OsStr::new(returned), &path), "{returned}");
+    }
+    let path: Vec<_> = input(r"x:\a")[..7]
+        .iter()
+        .copied()
+        .chain([0xd800, 0])
+        .collect();
+    for (unit, equal) in [(0xd800, true), (0xd801, false), (0xfffd, false)] {
+        let returned: Vec<_> = r"X:\".encode_utf16().chain([unit]).collect();
+        assert_eq!(
+            same_shell_path(&OsString::from_wide(&returned), &path),
+            equal
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_uses_ordinary_paths_when_they_reach_the_item() {
+    for (root, leaf, expected) in [
+        (r"X:\work", "file.txt", r"X:\work\file.txt"),
+        (r"\\?\X:\work", "file.txt", r"X:\work\file.txt"),
+        (
+            r"\\?\UNC\Server\Share",
+            "file.txt",
+            r"\\Server\Share\file.txt",
+        ),
+        (r"\\server\share", "file ", r"\\?\UNC\server\share\file "),
+        (r"X:\work", "NUL.txt", r"\\?\X:\work\NUL.txt"),
+    ] {
+        let parts = [root.as_bytes().to_vec(), leaf.as_bytes().to_vec()];
+        assert_eq!(
+            clipboard_text(&parts),
+            expected.encode_utf16().chain([0]).collect::<Vec<_>>(),
+            "{expected}"
+        );
+    }
+    for (length, prefix) in [(256, ""), (257, r"\\?\")] {
+        let leaf = "a".repeat(length);
+        let text = clipboard_text(&[b"X:\\".to_vec(), leaf.as_bytes().to_vec()]);
+        assert_eq!(
+            text,
+            format!(r"{prefix}X:\{leaf}")
+                .encode_utf16()
+                .chain([0])
+                .collect::<Vec<_>>()
+        );
+    }
 }

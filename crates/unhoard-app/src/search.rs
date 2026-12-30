@@ -168,9 +168,9 @@ impl Search {
         display_name(name).to_lowercase().contains(&self.query)
     }
 
-    pub(crate) fn set_sort(&mut self, tree: &Tree, sort: SortOrder) -> bool {
+    pub(crate) fn set_sort(&mut self, tree: &Tree, sort: SortOrder) {
         if self.sort == sort {
-            return false;
+            return;
         }
         self.sort = sort;
         if self.state.limited {
@@ -181,7 +181,6 @@ impl Search {
             self.matches
                 .sort_unstable_by(|&a, &b| compare_nodes(tree, sort, a, b));
         }
-        true
     }
 
     pub(crate) fn current(&mut self) -> Option<RowKey> {
@@ -260,6 +259,7 @@ impl Search {
             Page {
                 generation: self.generation,
                 revision,
+                sort: self.sort,
                 first: request.first,
                 total,
                 rows,

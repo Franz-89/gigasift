@@ -18,6 +18,11 @@ unhoard-archive.workspace = true
 unhoard-core.workspace = true
 unhoard-dupes.workspace = true
 unhoard-rules.workspace = true
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -55,13 +60,8 @@ windows-sys = { workspace = true, features = [
 serde_json = "1"
 tempfile = "3"
 unhoard-win = { path = ".", features = ["test-hooks"] }
-# Only for the experiments with the Recycle Bin, which has no other interface than COM.
-windows = { version = "0.101", features = [
-    "Win32_Foundation",
-    "Win32_System_Com",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_PropertiesSystem",
-] }
+# Extra COM interfaces for the Recycle Bin experiments.
+windows = { version = "0.101", features = ["Win32_UI_Shell_PropertiesSystem"] }
 # Named by what `windows::core::implement` generates.
 windows-core = "0.101"
 windows-sys = { workspace = true, features = [

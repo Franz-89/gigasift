@@ -2,7 +2,7 @@ use unhoard_app::{PathAction, RowMove, SortColumn, SortOrder};
 use unhoard_ui::input::{InputIntent, InputState, Key, ROW_ACTIONS, key_intent, next_sort};
 
 #[test]
-fn keyboard_and_mouse_share_the_folder_intents() {
+fn folder_keys_map_to_the_expected_intents() {
     let folders = InputState {
         can_use_rows: true,
         ..Default::default()
