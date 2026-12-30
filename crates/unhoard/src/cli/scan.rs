@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use unhoard_app::display::unattributed;
 use unhoard_core::scan::{FullScanReason, Method, ScanError};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_win::locate::{has_wildcard, loses_a_name};
@@ -248,12 +249,6 @@ fn largest(tree: &Tree, count: usize) -> Vec<NodeId> {
 
 pub(super) fn full_path(tree: &Tree, id: NodeId) -> String {
     joined(tree.path(id))
-}
-
-/// The space in use that no entry accounts for; negative if the entries add up to more than
-/// the volume uses.
-fn unattributed(used: u64, allocated: u64) -> i128 {
-    i128::from(used) - i128::from(allocated)
 }
 
 fn reason_name(reason: FullScanReason) -> &'static str {
