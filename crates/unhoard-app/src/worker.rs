@@ -13,7 +13,8 @@ use unhoard_core::scan::Progress;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::rows::{FolderRows, SortOrder, Viewport};
 use crate::session::{
-    Action, Command, Envelope, Event, Phase, Problem, ScanInfo, ScanProgress, Shared, Warning,
+    Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
+    Warning,
 };
 use crate::text::Locale;
 
@@ -70,8 +71,10 @@ pub(crate) fn start(
                     viewport: FIRST_PAGE,
                     request: 0,
                     dirty: false,
-                    usable: false,
                     save_pending: false,
+                    save_warning: None,
+                    fallback: None,
+                    scan_error: None,
                 }
                 .run(inbox);
             }));
@@ -114,8 +117,10 @@ struct Worker<'a> {
     viewport: Viewport,
     request: u64,
     dirty: bool,
-    usable: bool,
     save_pending: bool,
+    save_warning: Option<Warning>,
+    fallback: Option<Problem>,
+    scan_error: Option<Problem>,
 }
 
 impl Worker<'_> {
@@ -131,7 +136,7 @@ impl Worker<'_> {
 
             if self.active(self.session) {
                 self.update_viewport();
-                if self.dirty && self.usable {
+                if self.dirty && self.has_usable_rows() {
                     self.publish_page();
                     continue;
                 }
@@ -153,8 +158,12 @@ impl Worker<'_> {
         self.events.emit(self.session, event);
     }
 
+    fn has_usable_rows(&self) -> bool {
+        self.rows.is_some() && self.scan_error.is_none()
+    }
+
     fn can_change_rows(&self) -> bool {
-        self.usable && self.choice == self.shared.choice.load(Ordering::Acquire)
+        self.has_usable_rows() && self.choice == self.shared.choice.load(Ordering::Acquire)
     }
 
     fn act(&mut self, action: Action) {
@@ -163,8 +172,7 @@ impl Worker<'_> {
             Command::ListVolumes => {
                 let listing = self.host.volumes();
                 let elevated = self.host.is_elevated();
-                self.events
-                    .emit(action.session, Event::Volumes { listing, elevated });
+                self.events.emit(0, Event::Volumes { listing, elevated });
             }
             Command::Open(target) => {
                 self.session = action.session;
@@ -174,6 +182,7 @@ impl Worker<'_> {
                 self.open(target, progress(), false);
             }
             Command::Refresh => {
+                self.update_viewport();
                 self.session = action.session;
                 self.request = 0;
                 self.refresh(progress());
@@ -201,10 +210,12 @@ impl Worker<'_> {
         self.target = Some(target.clone());
         self.scan = None;
         self.rows = None;
-        self.usable = false;
         self.save_pending = false;
-        let result = if !self.active(self.session) || progress.is_cancelled() {
-            Err(HostError::Cancelled)
+        self.save_warning = None;
+        self.fallback = None;
+        self.scan_error = None;
+        let (result, fallback) = if !self.active(self.session) || progress.is_cancelled() {
+            (Err(HostError::Cancelled), None)
         } else {
             watch(
                 self.events,
@@ -230,7 +241,7 @@ impl Worker<'_> {
             Ok(scan) if scan.outcome.is_some() => {
                 self.scan = Some(scan);
                 self.rows = Some(FolderRows::new(self.session, self.sort));
-                self.ready();
+                self.ready(fallback);
             }
             Ok(_) => self.fail(Problem::RescanRequired, false),
             Err(error) => self.fail(problem(error), false),
@@ -253,8 +264,8 @@ impl Worker<'_> {
             .as_ref()
             .zip(self.rows.as_ref())
             .map(|(outcome, rows)| rows.remember(&outcome.tree));
-        let result = if progress.is_cancelled() {
-            Err(HostError::Cancelled)
+        let (result, fallback) = if progress.is_cancelled() {
+            (Err(HostError::Cancelled), None)
         } else {
             watch(
                 self.events,
@@ -277,12 +288,21 @@ impl Worker<'_> {
                     rows.restore(&outcome.tree, memory);
                 }
                 self.rows = Some(rows);
-                self.ready();
+                self.ready(fallback);
             }
             (Err(error), outcome) if !progress.is_cancelled() && error != HostError::Cancelled => {
                 self.fail(problem(error), outcome.is_some());
             }
-            (Err(_), Some(_)) => self.emit(Event::RefreshCancelled),
+            (Err(_), Some(_)) => {
+                if self.has_usable_rows() {
+                    self.update_viewport();
+                    self.publish_page();
+                }
+                self.emit(Event::RefreshCancelled {
+                    scan: self.retained_scan(),
+                    error: self.scan_error,
+                });
+            }
             _ => self.fail(Problem::RescanRequired, false),
         }
     }
@@ -290,14 +310,28 @@ impl Worker<'_> {
     fn fail(&mut self, problem: Problem, previous: bool) {
         if !previous {
             self.rows = None;
+            self.save_warning = None;
+            self.fallback = None;
         }
-        self.usable = false;
+        self.scan_error = previous.then_some(problem);
         self.save_pending = false;
+        let previous = previous.then(|| self.retained_scan());
         self.emit(Event::Failed { problem, previous });
     }
 
-    fn ready(&mut self) {
-        self.usable = true;
+    fn retained_scan(&self) -> RetainedScan {
+        let scan = self.scan.as_ref().expect("open scan");
+        RetainedScan {
+            saved_at: scan.save_history.saved_at,
+            warning: self.save_warning,
+            fallback: self.fallback,
+        }
+    }
+
+    fn ready(&mut self, fallback: Option<Problem>) {
+        self.save_warning = None;
+        self.fallback = fallback;
+        self.scan_error = None;
         self.update_viewport();
         self.publish_page();
         let scan = self.scan.as_ref().expect("open scan");
@@ -355,9 +389,12 @@ impl Worker<'_> {
         self.save_pending = false;
         self.emit(Event::Phase(Phase::Saving));
         let scan = self.scan.as_mut().expect("open scan");
-        let warning = self.host.save_scan(scan).err().map(|_| Warning::SaveFailed);
+        self.save_warning = self.host.save_scan(scan).err().map(|_| Warning::SaveFailed);
         let saved_at = scan.save_history.saved_at;
-        self.emit(Event::SaveFinished { saved_at, warning });
+        self.emit(Event::SaveFinished {
+            saved_at,
+            warning: self.save_warning,
+        });
     }
 }
 
@@ -381,7 +418,7 @@ fn watch<T>(
     session: u64,
     progress: &Arc<Progress>,
     scan: impl FnOnce(ScanSignals) -> Result<T, HostError>,
-) -> Result<T, HostError> {
+) -> (Result<T, HostError>, Option<Problem>) {
     let done = AtomicBool::new(false);
     let (fallback, reasons) = mpsc::channel();
     let started = (clock.now)();
@@ -389,10 +426,13 @@ fn watch<T>(
         let done = &done;
         let observer = scope.spawn(move || {
             let mut sampler = ProgressSampler::default();
+            let mut last_fallback = None;
             while !shared.closed.load(Ordering::Acquire) {
                 let finished = done.load(Ordering::Acquire);
                 for reason in reasons.try_iter() {
-                    events.emit(session, Event::Fallback(problem(reason)));
+                    let reason = problem(reason);
+                    last_fallback = Some(reason);
+                    events.emit(session, Event::Fallback(reason));
                 }
                 if finished {
                     break;
@@ -405,15 +445,18 @@ fn watch<T>(
                 }
                 (clock.wait)();
             }
+            last_fallback
         });
-        let _stop = StopObserver {
+        let stop = StopObserver {
             done,
             thread: observer.thread().clone(),
         };
-        scan(ScanSignals {
+        let result = scan(ScanSignals {
             progress: Arc::clone(progress),
             fallback,
-        })
+        });
+        drop(stop);
+        (result, observer.join().unwrap())
     })
 }
 

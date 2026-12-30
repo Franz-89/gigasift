@@ -117,7 +117,7 @@ fn cancelling_a_refresh_with_the_tree_kept_leaves_rows_usable() {
     h.app.cancel();
     assert!(scan.progress.is_cancelled());
     release.send(Refresh::Cancel(false)).unwrap();
-    let view = h.until(|event| matches!(event, Event::RefreshCancelled));
+    let view = h.until(|event| matches!(event, Event::RefreshCancelled { .. }));
     assert_eq!(view.page.unwrap(), before);
     assert!(!view.previous);
     assert_eq!(view.error, None);
@@ -135,7 +135,7 @@ fn cancelling_a_refresh_keeps_the_rows_when_a_read_error_arrives() {
     let (_, release) = h.refresh();
     h.app.cancel();
     release.send(Refresh::Fail).unwrap();
-    let view = h.until(|event| matches!(event, Event::RefreshCancelled));
+    let view = h.until(|event| matches!(event, Event::RefreshCancelled { .. }));
     assert_eq!(view.phase, Phase::Ready);
     assert_eq!(view.page, before);
     assert!(!view.previous);
@@ -555,6 +555,8 @@ fn cancelled_refresh_restores_the_previous_messages_and_rows() {
             release.send(Refresh::Fail).unwrap();
             before = h.until(|event| matches!(event, Event::Failed { .. }));
             assert_eq!(before.error, Some(Problem::ReadFailed));
+            assert_eq!(before.warning, Some(Warning::SaveFailed));
+            assert_eq!(before.fallback, Some(Problem::ReadFailed));
         }
         let (scan, release) = h.refresh();
         scan.fallback.send(HostError::AccessDenied).unwrap();
@@ -569,4 +571,192 @@ fn cancelled_refresh_restores_the_previous_messages_and_rows() {
     let (_, release) = h.refresh();
     release.send(Refresh::Keep).unwrap();
     assert_eq!(h.ready().current, Some(h.row("a").key));
+}
+
+#[test]
+fn a_cancelled_refresh_republishes_a_page_the_window_missed() {
+    let mut h = Harness::new();
+    let (_, release) = h.open(&target(1));
+    let folders = tree(&[
+        (2, 1, b"foo", true, 0),
+        (3, 2, b"child", false, 1),
+        (4, 1, b"z", false, 0),
+    ]);
+    release.send(Ok(opened(target(1), folders, true))).unwrap();
+    let save = h.save();
+    h.until(|event| matches!(event, Event::Phase(Phase::Saving)));
+    h.clear_wakes();
+    let foo = h.row("foo");
+    let current = h.row("z").key;
+    h.submit(Command::SetOpen {
+        row: foo.key,
+        open: true,
+    });
+    h.submit(Command::SetCurrent(current));
+    save.send(Ok(())).unwrap();
+    h.wait_for_wake(); // SaveFinished
+    h.wait_for_wake(); // Page
+    let view = h.until(|event| matches!(event, Event::SaveFinished { .. }));
+    assert_eq!(view.phase, Phase::Ready);
+    assert_eq!(view.current, Some(foo.key));
+    assert!(!h.row("foo").open);
+
+    let (_, release) = h.refresh();
+    h.app.cancel();
+    release.send(Refresh::Cancel(false)).unwrap();
+    let view = h.until(|event| matches!(event, Event::RefreshCancelled { .. }));
+    assert!(h.row("foo").open);
+    assert_eq!(view.current, Some(current));
+}
+
+#[test]
+fn a_cancelled_refresh_keeps_the_save_result_from_the_previous_session() {
+    let mut results = Vec::new();
+    for result in [Ok(()), Err(HostError::SaveFailed("test error".into()))] {
+        let mut h = Harness::new();
+        let (_, release) = h.open(&target(1));
+        release.send(Ok(opened(target(1), pair(), true))).unwrap();
+        let save = h.save();
+        let view = h.until(|event| matches!(event, Event::Phase(Phase::Saving)));
+        assert_eq!(view.warning, None);
+        assert_eq!(view.scan.unwrap().saved_at, None);
+        h.submit(Command::Refresh);
+        save.send(result).unwrap();
+        let Call::Refresh(_, release) = h.calls.recv().unwrap() else {
+            panic!("expected a refresh");
+        };
+        h.app.cancel();
+        release.send(Refresh::Cancel(false)).unwrap();
+        let view = h.until(|event| matches!(event, Event::RefreshCancelled { .. }));
+        results.push((view.scan.unwrap().saved_at, view.warning));
+    }
+    assert_eq!(
+        results,
+        [(Some(42), None), (None, Some(Warning::SaveFailed))]
+    );
+}
+
+#[test]
+fn a_failed_refresh_shows_the_notices_of_the_scan_it_kept() {
+    let mut h = Harness::new();
+    let (_, release) = h.open(&target(1));
+    release.send(Ok(opened(target(1), pair(), true))).unwrap();
+    h.save()
+        .send(Err(HostError::SaveFailed("test error".into())))
+        .unwrap();
+    let before = h.until(|event| matches!(event, Event::SaveFinished { .. }));
+    assert_eq!(before.warning, Some(Warning::SaveFailed));
+    assert_eq!(before.fallback, None);
+
+    let (scan, release) = h.refresh();
+    scan.fallback.send(HostError::AccessDenied).unwrap();
+    h.until(|event| matches!(event, Event::Fallback(Problem::AccessDenied)));
+    release.send(Refresh::Fail).unwrap();
+    let kept = h.until(|event| matches!(event, Event::Failed { .. }));
+    assert_eq!(kept.error, Some(Problem::ReadFailed));
+    assert_eq!(kept.page, before.page);
+    assert!(kept.previous);
+
+    let (scan, release) = h.refresh();
+    scan.fallback.send(HostError::AccessDenied).unwrap();
+    h.until(|event| matches!(event, Event::Fallback(Problem::AccessDenied)));
+    release
+        .send(Refresh::LoseTree(Err(HostError::ReadFailed(
+            "test error".into(),
+        ))))
+        .unwrap();
+    let lost = h.until(|event| matches!(event, Event::Failed { .. }));
+    assert!(lost.page.is_none() && lost.no_scan_to_show);
+
+    let (_, release) = h.open(&target(1));
+    release.send(Ok(opened(target(1), pair(), false))).unwrap();
+    h.ready();
+    let (scan, release) = h.refresh();
+    scan.fallback.send(HostError::AccessDenied).unwrap();
+    h.until(|event| matches!(event, Event::Fallback(Problem::AccessDenied)));
+    drop(release);
+    let stopped = h.until(|event| matches!(event, Event::Stopped));
+    assert_eq!(stopped.error, Some(Problem::WorkerStopped));
+    assert!(stopped.previous);
+
+    assert_eq!(
+        [
+            (kept.warning, kept.fallback),
+            (lost.warning, lost.fallback),
+            (stopped.warning, stopped.fallback),
+        ],
+        [
+            (Some(Warning::SaveFailed), None),
+            (None, None),
+            (None, None)
+        ],
+    );
+}
+
+#[test]
+fn a_viewport_requested_before_refresh_carries_over() {
+    let mut h = Harness::new();
+    let (_, release) = h.open(&target(1));
+    release.send(Ok(opened(target(1), pair(), true))).unwrap();
+    let save = h.save();
+    assert_eq!(h.ready().page.unwrap().first, 0);
+    h.submit(Command::Viewport(Viewport { first: 1, limit: 1 }));
+    h.submit(Command::Refresh);
+    save.send(Ok(())).unwrap();
+    let Call::Refresh(_, release) = h.calls.recv().unwrap() else {
+        panic!("expected a refresh");
+    };
+    release.send(Refresh::Keep).unwrap();
+    let page = h.ready().page.unwrap();
+    assert_eq!(page.first, 1);
+    assert_eq!(page.rows[0].cells.name, "z");
+}
+
+#[test]
+fn row_actions_during_refresh_are_ignored_even_if_it_is_cancelled() {
+    let mut h = Harness::new();
+    let (_, release) = h.open(&target(1));
+    let folders = tree(&[
+        (2, 1, b"foo", true, 0),
+        (3, 2, b"child", false, 1),
+        (4, 1, b"z", false, 0),
+    ]);
+    release.send(Ok(opened(target(1), folders, false))).unwrap();
+    let before = h.ready();
+    let foo = h.row("foo").key;
+    let z = h.row("z").key;
+
+    let (_, release) = h.refresh();
+    let open = h.app.submit(Command::SetOpen {
+        row: foo,
+        open: true,
+    });
+    let current = h.app.submit(Command::SetCurrent(z));
+    h.app.cancel();
+    release.send(Refresh::Cancel(false)).unwrap();
+    let after = h.until(|event| matches!(event, Event::RefreshCancelled { .. }));
+    assert_eq!([open, current], [Submit::Ignored, Submit::Ignored]);
+    assert_eq!(after.page, before.page);
+    assert_eq!(after.current, before.current);
+}
+
+#[test]
+fn a_volume_listing_survives_a_session_change() {
+    let mut h = Harness::new();
+    let (_, release) = h.open(&target(1));
+    release.send(Ok(opened(target(1), pair(), true))).unwrap();
+    let save = h.save();
+    assert!(!h.ready().elevated);
+    h.submit(Command::ListVolumes);
+    h.submit(Command::Refresh);
+    save.send(Ok(())).unwrap();
+    let Call::Refresh(_, release) = h.calls.recv().unwrap() else {
+        panic!("expected a refresh");
+    };
+    let envelope = h.app.try_event().expect("volume listing");
+    assert!(matches!(envelope.event, Event::Volumes { .. }));
+    assert_eq!(envelope.session, h.app.view().session);
+    assert!(h.app.view().elevated);
+    release.send(Refresh::Keep).unwrap();
+    h.ready();
 }

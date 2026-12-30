@@ -9,6 +9,6 @@ mod worker;
 
 pub use rows::{Page, Row, RowCells, RowKey, SortColumn, SortOrder, Viewport, parent_share};
 pub use session::{
-    Command, Envelope, Event, Phase, Problem, ScanInfo, ScanProgress, Submit, ViewState, Warning,
-    WindowApp, start_worker,
+    Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Submit,
+    ViewState, Warning, WindowApp, start_worker,
 };

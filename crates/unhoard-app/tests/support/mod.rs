@@ -196,6 +196,14 @@ impl Harness {
         }
     }
 
+    pub fn clear_wakes(&self) {
+        while self.wakes.try_recv().is_ok() {}
+    }
+
+    pub fn wait_for_wake(&self) {
+        self.wakes.recv().unwrap();
+    }
+
     pub fn until(&mut self, test: impl Fn(&Event) -> bool) -> ViewState {
         while !test(&self.event().event) {}
         self.app.view()

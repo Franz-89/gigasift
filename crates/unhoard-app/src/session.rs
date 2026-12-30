@@ -85,6 +85,14 @@ pub struct ScanInfo {
     pub saved_at: Option<i64>,
 }
 
+/// Save and fallback status of a scan kept after a refresh.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetainedScan {
+    pub saved_at: Option<i64>,
+    pub warning: Option<Warning>,
+    pub fallback: Option<Problem>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     /// There is room to retry an action in the queue.
@@ -108,9 +116,12 @@ pub enum Event {
     },
     Failed {
         problem: Problem,
-        previous: bool,
+        previous: Option<RetainedScan>,
     },
-    RefreshCancelled,
+    RefreshCancelled {
+        scan: RetainedScan,
+        error: Option<Problem>,
+    },
     Stopped,
 }
 
@@ -151,14 +162,6 @@ impl ViewState {
     }
 }
 
-struct BeforeRefresh {
-    phase: Phase,
-    previous: bool,
-    fallback: Option<Problem>,
-    warning: Option<Warning>,
-    error: Option<Problem>,
-}
-
 pub struct WindowApp {
     view: ViewState,
     shared: Arc<Shared>,
@@ -167,7 +170,6 @@ pub struct WindowApp {
     worker: Thread,
     progress: Option<Arc<Progress>>,
     request: u64,
-    before_refresh: Option<BeforeRefresh>,
 }
 
 /// Starts the worker. The wake function runs on a worker thread after an event
@@ -206,7 +208,6 @@ fn start_with_clock(
         worker,
         progress: None,
         request: 0,
-        before_refresh: None,
     })
 }
 
@@ -233,6 +234,11 @@ impl WindowApp {
             Command::Refresh
                 if self.view.target.is_none()
                     || matches!(self.view.phase, Phase::Scanning | Phase::Refreshing) =>
+            {
+                return Submit::Ignored;
+            }
+            Command::SetOpen { .. } | Command::SetCurrent(_)
+                if self.view.phase == Phase::Refreshing =>
             {
                 return Submit::Ignored;
             }
@@ -269,13 +275,6 @@ impl WindowApp {
             return Submit::Closed;
         }
         if let Some(progress) = progress {
-            self.before_refresh = refresh.then_some(BeforeRefresh {
-                phase: self.view.phase,
-                previous: self.view.previous,
-                fallback: self.view.fallback,
-                warning: self.view.warning,
-                error: self.view.error,
-            });
             self.begin(session, progress);
             if let Some(target) = target {
                 self.view.phase = Phase::Scanning;
@@ -299,7 +298,9 @@ impl WindowApp {
     pub fn try_event(&mut self) -> Option<Envelope> {
         while let Ok(mut envelope) = self.events.try_recv() {
             match envelope.event {
-                Event::ActionSpace | Event::Stopped => envelope.session = self.view.session,
+                Event::ActionSpace | Event::Volumes { .. } | Event::Stopped => {
+                    envelope.session = self.view.session;
+                }
                 _ if envelope.session != self.view.session => continue,
                 _ => {}
             }
@@ -324,8 +325,7 @@ impl WindowApp {
         self.request = 0;
         self.view.session = session;
         self.view.progress = None;
-        self.view.fallback = None;
-        self.view.warning = None;
+        self.clear_notices();
         self.view.error = None;
         self.view.no_scan_to_show = false;
     }
@@ -335,6 +335,20 @@ impl WindowApp {
         self.view.page = None;
         self.view.current = None;
         self.view.previous = false;
+        self.clear_notices();
+    }
+
+    fn clear_notices(&mut self) {
+        self.view.fallback = None;
+        self.view.warning = None;
+    }
+
+    fn apply_retained_scan(&mut self, retained: RetainedScan) {
+        if let Some(scan) = &mut self.view.scan {
+            scan.saved_at = retained.saved_at;
+        }
+        self.view.warning = retained.warning;
+        self.view.fallback = retained.fallback;
     }
 
     fn apply(&mut self, event: &Event) {
@@ -349,13 +363,12 @@ impl WindowApp {
                 if *phase == Phase::Choose {
                     self.view.target = None;
                     self.view.progress = None;
-                    self.view.fallback = None;
+                    self.clear_scan();
                 }
             }
             Event::Progress(progress) => self.view.progress = Some(*progress),
             Event::Fallback(problem) => self.view.fallback = Some(*problem),
             Event::Ready(scan) => {
-                self.before_refresh = None;
                 if self
                     .view
                     .page
@@ -382,25 +395,26 @@ impl WindowApp {
                 self.view.warning = *warning;
             }
             Event::Failed { problem, previous } => {
-                self.view.no_scan_to_show = self.before_refresh.take().is_some()
-                    && !previous
+                self.view.no_scan_to_show = self.view.phase == Phase::Refreshing
+                    && previous.is_none()
                     && *problem != Problem::RescanRequired;
-                self.fail(*problem, *previous);
+                if let Some(scan) = previous {
+                    self.apply_retained_scan(*scan);
+                }
+                self.fail(*problem, previous.is_some());
             }
-            Event::RefreshCancelled => {
-                let before = self.before_refresh.take().expect("refresh in progress");
-                self.view.phase = match before.phase {
-                    Phase::Saving => Phase::Ready,
-                    phase => phase,
-                };
-                self.view.previous = before.previous;
-                self.view.progress = None;
-                self.view.fallback = before.fallback;
-                self.view.warning = before.warning;
-                self.view.error = before.error;
+            Event::RefreshCancelled { scan, error } => {
+                self.apply_retained_scan(*scan);
+                if let Some(problem) = error {
+                    self.fail(*problem, true);
+                } else {
+                    self.view.phase = Phase::Ready;
+                    self.view.previous = false;
+                    self.view.progress = None;
+                }
             }
             Event::Stopped => {
-                self.before_refresh = None;
+                self.clear_notices();
                 self.view.no_scan_to_show = false;
                 self.fail(Problem::WorkerStopped, self.view.page.is_some());
             }

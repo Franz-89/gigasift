@@ -14,7 +14,6 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
         worker: std::thread::current(),
         progress: None,
         request: 0,
-        before_refresh: None,
     };
     (app, inbox, outbox)
 }
