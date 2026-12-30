@@ -2,11 +2,13 @@
 
 pub mod display;
 pub mod host;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "The worker will use the folder projection.")
-)]
 mod rows;
+mod session;
 pub mod text;
+mod worker;
 
 pub use rows::{Page, Row, RowCells, RowKey, SortColumn, SortOrder, Viewport, parent_share};
+pub use session::{
+    Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Submit,
+    ViewState, Warning, WindowApp, start_worker,
+};

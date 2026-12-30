@@ -92,7 +92,8 @@ pub struct SaveHistory {
 
 pub struct ScanSignals {
     pub progress: Arc<Progress>,
-    /// Tells why the scan switched to walking folders, before the walk starts.
+    /// Send the reason before switching to walking folders.
+    /// Reports belong to this scan, even if a newer one has been requested.
     pub fallback: Sender<HostError>,
 }
 

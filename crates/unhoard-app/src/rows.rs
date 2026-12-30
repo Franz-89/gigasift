@@ -111,7 +111,10 @@ pub(crate) struct FolderRows {
     generation: u64,
     revision: u64,
     sort: SortOrder,
+    current: Option<NodeId>,
     folders: RefCell<HashMap<NodeId, Folder>>,
+    #[cfg(test)]
+    restored_listings: usize,
     #[cfg(test)]
     visits: std::cell::Cell<usize>,
     #[cfg(test)]
@@ -124,7 +127,10 @@ impl FolderRows {
             generation,
             revision: 0,
             sort,
+            current: None,
             folders: RefCell::default(),
+            #[cfg(test)]
+            restored_listings: 0,
             #[cfg(test)]
             visits: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -149,12 +155,8 @@ impl FolderRows {
         if is_open(parent, node) == open || tree.children(node).next().is_none() {
             return false;
         }
-        let mut branch = parent;
-        while let Some(ancestor) = tree.parent(branch) {
-            if !is_open(ancestor, branch) {
-                return false;
-            }
-            branch = ancestor;
+        if !is_visible(tree, folders, node) {
+            return false;
         }
 
         let folder = folders
@@ -178,16 +180,123 @@ impl FolderRows {
             child = id;
             ancestor = tree.parent(id);
         }
+        if !open
+            && let Some(current) = self.current
+            && std::iter::successors(tree.parent(current), |&id| tree.parent(id))
+                .any(|id| id == node)
+        {
+            self.current = Some(node);
+        }
         self.revision += 1;
         true
     }
 
-    pub(crate) fn set_sort(&mut self, _tree: &Tree, sort: SortOrder) {
+    pub(crate) fn set_sort(&mut self, sort: SortOrder) {
         if self.sort == sort {
             return;
         }
         self.sort = sort;
         self.revision += 1;
+    }
+
+    pub(crate) fn set_current(&mut self, tree: &Tree, row: RowKey) -> bool {
+        let node = NodeId(row.slot);
+        if row.generation != self.generation
+            || node == tree.root()
+            || !tree.contains(node)
+            || self.current == Some(node)
+            || !is_visible(tree, self.folders.get_mut(), node)
+        {
+            return false;
+        }
+        self.current = Some(node);
+        true
+    }
+
+    pub(crate) fn current(&mut self, tree: &Tree) -> Option<RowKey> {
+        let node = self.current.or_else(|| {
+            let root = tree.root();
+            let folder = self
+                .folders
+                .get_mut()
+                .entry(root)
+                .or_insert_with(|| Folder::new(tree, root));
+            if folder.slots.is_empty() {
+                return None;
+            }
+            folder.install_order(tree, root, self.sort);
+            folder.ordered_children().first().copied()
+        })?;
+        self.current = Some(node);
+        Some(RowKey {
+            generation: self.generation,
+            slot: node.0,
+        })
+    }
+
+    pub(crate) fn remember(&self, tree: &Tree) -> FolderMemory {
+        let mut memory = FolderMemory {
+            root: tree.name(tree.root()).to_vec(),
+            paths: vec![SavedPath::default()],
+        };
+        for &slot in self
+            .folders
+            .borrow()
+            .values()
+            .flat_map(|folder| folder.expanded.keys())
+        {
+            memory.insert(&tree.path(NodeId(slot)), false);
+        }
+        if let Some(node) = self.current {
+            memory.insert(&tree.path(node), true);
+        }
+        memory
+    }
+
+    pub(crate) fn restore(&mut self, tree: &Tree, memory: FolderMemory) {
+        let folders = self.folders.get_mut();
+        folders.clear();
+        self.current = None;
+        if memory.root != tree.name(tree.root()) {
+            return;
+        }
+
+        let mut matched = vec![(tree.root(), 0, None)];
+        let mut index = 0;
+        while let Some(&(node, saved, _)) = matched.get(index) {
+            let path = &memory.paths[saved];
+            if path.current && node != tree.root() {
+                self.current = Some(node);
+            }
+            if path.open || !path.children.is_empty() {
+                let folder = Folder::new(tree, node);
+                #[cfg(test)]
+                {
+                    self.restored_listings += 1;
+                }
+                for &child in &folder.slots {
+                    if let Some(&next) = path.children.get(tree.name(child)) {
+                        matched.push((child, next, Some(node)));
+                    }
+                }
+                folders.insert(node, folder);
+            }
+            index += 1;
+        }
+
+        // Fill counts from the leaves up, including open branches under closed ones.
+        for (node, saved, parent) in matched.into_iter().rev() {
+            if memory.paths[saved].open
+                && let Some(parent) = parent
+                && let Some(folder) = folders.get(&node)
+                && folder.descendants > 0
+            {
+                let rows = folder.descendants;
+                let parent = folders.get_mut(&parent).expect("matched parent");
+                parent.expanded.insert(node.0, rows);
+                parent.descendants += rows;
+            }
+        }
     }
 
     pub(crate) fn page(
@@ -293,6 +402,52 @@ impl FolderRows {
                 modified: format_date(locale, modified.and_then(|time| host.local_date(time))),
             },
         }
+    }
+}
+
+fn is_visible(tree: &Tree, folders: &HashMap<NodeId, Folder>, mut node: NodeId) -> bool {
+    while let Some(parent) = tree.parent(node) {
+        let Some(grandparent) = tree.parent(parent) else {
+            break;
+        };
+        if !folders
+            .get(&grandparent)
+            .is_some_and(|folder| folder.expanded.contains_key(&parent.0))
+        {
+            return false;
+        }
+        node = parent;
+    }
+    true
+}
+
+pub(crate) struct FolderMemory {
+    root: Vec<u8>,
+    paths: Vec<SavedPath>,
+}
+
+#[derive(Default)]
+struct SavedPath {
+    children: HashMap<Vec<u8>, usize>,
+    open: bool,
+    current: bool,
+}
+
+impl FolderMemory {
+    fn insert(&mut self, path: &[&[u8]], current: bool) {
+        let mut index = 0;
+        for name in &path[1..] {
+            index = if let Some(&child) = self.paths[index].children.get(*name) {
+                child
+            } else {
+                let child = self.paths.len();
+                self.paths[index].children.insert(name.to_vec(), child);
+                self.paths.push(SavedPath::default());
+                child
+            };
+            self.paths[index].current |= current;
+        }
+        self.paths[index].open |= !current;
     }
 }
 
