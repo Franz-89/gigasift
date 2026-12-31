@@ -145,6 +145,7 @@ fn scan(target: &ScanTarget, signals: ScanSignals, refresh: bool) -> Result<Open
     let mut builder = TreeBuilder::new(1, root.as_bytes());
     progress.set_bytes_total(limit * 4096);
     for batch in 0..20 {
+        check()?;
         thread::sleep(Duration::from_millis(100));
         check()?;
         if refresh && batch == 4 && drive.is_some_and(|(index, _)| index == 1) {

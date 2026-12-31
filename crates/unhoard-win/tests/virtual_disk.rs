@@ -57,7 +57,7 @@ use unhoard_win::store::{Opened, Store, open};
 use unhoard_win::volume::{Volume, is_elevated, list_volumes, volume_of};
 use unhoard_win::walk::{WalkScanner, default_threads};
 use windows_sys::Win32::Foundation::{
-    ERROR_GEN_FAILURE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_READY,
+    ERROR_GEN_FAILURE, ERROR_HANDLE_EOF, ERROR_JOURNAL_NOT_ACTIVE, ERROR_MORE_DATA, ERROR_NOT_READY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DeleteVolumeMountPointW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
@@ -1086,13 +1086,31 @@ fn window_event(app: &mut WindowApp, wake: &Receiver<()>, matches: impl Fn(&Even
     }
 }
 
-fn open_window_volume(
-    root: &Path,
-    store: Option<Store>,
-    method: Method,
-) -> (WindowApp, Receiver<()>) {
+struct WindowWorker {
+    app: Option<WindowApp>,
+    wake: Receiver<()>,
+}
+
+impl Drop for WindowWorker {
+    fn drop(&mut self) {
+        drop(self.app.take());
+        // The worker owns the sender and can finish a pending save before stopping.
+        loop {
+            match self.wake.recv_timeout(Duration::from_secs(30)) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    window_cleanup(Err(io::Error::other("window worker did not stop")));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn open_window_volume(root: &Path, store: Option<Store>, method: Method) -> WindowWorker {
     let (wake, events) = mpsc::channel();
-    let mut app = start_worker(
+    let app = start_worker(
         Box::new(WinHost::with_store(store)),
         Locale::En,
         Box::new(move || {
@@ -1100,8 +1118,13 @@ fn open_window_volume(
         }),
     )
     .unwrap();
+    let mut worker = WindowWorker {
+        app: Some(app),
+        wake: events,
+    };
+    let app = worker.app.as_mut().unwrap();
     assert_eq!(app.submit(WindowCommand::ListVolumes), Submit::Accepted);
-    window_event(&mut app, &events, |event| {
+    window_event(app, &worker.wake, |event| {
         matches!(event, Event::Volumes { .. })
     });
     let view = app.view();
@@ -1118,9 +1141,9 @@ fn open_window_volume(
         app.submit(WindowCommand::Open(ScanTarget::Volume { key })),
         Submit::Accepted
     );
-    window_event(&mut app, &events, |event| matches!(event, Event::Ready(_)));
+    window_event(app, &worker.wake, |event| matches!(event, Event::Ready(_)));
     assert_eq!(app.view().scan.unwrap().method, method);
-    (app, events)
+    worker
 }
 
 fn window_sample(
@@ -1162,18 +1185,6 @@ fn window_sample(
     (folder.allocated, files)
 }
 
-fn close_window_worker(app: WindowApp, wake: Receiver<()>) {
-    drop(app);
-    // The worker owns the sender. Wait for any pending save before removing the store.
-    loop {
-        match wake.recv_timeout(Duration::from_secs(30)) {
-            Ok(()) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => panic!("window worker did not stop"),
-        }
-    }
-}
-
 fn check_window_refresh(root: &Path, sample: &Path, store: Store, method: Method) {
     let sample_name = sample.file_name().unwrap().to_str().unwrap();
     write_data(sample.join("first.bin"), 8192);
@@ -1181,27 +1192,27 @@ fn check_window_refresh(root: &Path, sample: &Path, store: Store, method: Method
     if method == Method::FileIndex {
         flush(root);
     }
-    let (mut app, wake) = open_window_volume(
+    let mut worker = open_window_volume(
         root,
         Some(Store {
             dir: store.dir.clone(),
         }),
         method,
     );
+    let app = worker.app.as_mut().unwrap();
+    let wake = &worker.wake;
     if method == Method::FileIndex {
-        window_event(&mut app, &wake, |event| {
-            matches!(
-                event,
-                Event::SaveFinished {
-                    warning: None,
-                    saved_at: Some(_)
-                }
-            )
+        window_event(app, wake, |event| {
+            let Event::SaveFinished { warning, saved_at } = event else {
+                return false;
+            };
+            assert!(warning.is_none() && saved_at.is_some(), "{event:?}");
+            true
         });
         let (_, meta) = store.load(volume_of(root).unwrap().volume_id).unwrap();
         assert!(!meta.cursor.is_empty());
     }
-    let (_, before) = window_sample(&mut app, &wake, sample_name);
+    let (_, before) = window_sample(app, wake, sample_name);
     assert_eq!(
         before
             .iter()
@@ -1215,12 +1226,12 @@ fn check_window_refresh(root: &Path, sample: &Path, store: Store, method: Method
         flush(root);
     }
     assert_eq!(app.submit(WindowCommand::Refresh), Submit::Accepted);
-    window_event(&mut app, &wake, |event| matches!(event, Event::Ready(_)));
+    window_event(app, wake, |event| matches!(event, Event::Ready(_)));
     assert_eq!(app.view().scan.unwrap().method, method);
     if method == Method::FileIndex {
         assert_eq!(app.view().scan.unwrap().full_scan_reason, None);
     }
-    let refreshed = window_sample(&mut app, &wake, sample_name);
+    let refreshed = window_sample(app, wake, sample_name);
     assert_eq!(
         refreshed
             .1
@@ -1229,18 +1240,50 @@ fn check_window_refresh(root: &Path, sample: &Path, store: Store, method: Method
             .collect::<Vec<_>>(),
         ["first.bin", "second.bin", "third.bin"]
     );
-    close_window_worker(app, wake);
-    let (mut full, wake) = open_window_volume(root, None, method);
-    assert_eq!(refreshed, window_sample(&mut full, &wake, sample_name));
-    close_window_worker(full, wake);
+    drop(worker);
+    let mut full = open_window_volume(root, None, method);
+    assert_eq!(
+        refreshed,
+        window_sample(full.app.as_mut().unwrap(), &full.wake, sample_name)
+    );
+}
+
+fn window_cleanup(result: io::Result<()>) {
+    if let Err(error) = result {
+        if thread::panicking() {
+            eprintln!("window test cleanup: {error}");
+        } else {
+            panic!("window test cleanup: {error}");
+        }
+    }
+}
+
+struct WindowTestFolder(PathBuf);
+
+impl Drop for WindowTestFolder {
+    fn drop(&mut self) {
+        window_cleanup(match fs::remove_dir_all(&self.0) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        });
+    }
+}
+
+struct WindowJournal;
+
+impl Drop for WindowJournal {
+    fn drop(&mut self) {
+        window_cleanup(remove_journal());
+    }
 }
 
 #[test]
 #[ignore = "needs a virtual disk, made only in CI"]
 fn window_host_refresh_matches_a_full_scan() {
     let (root, volume) = drive();
+    let store_root = root.join("window-store");
     let store = || Store {
-        dir: root.join("window-store"),
+        dir: store_root.join("scans"),
     };
     let unprivileged = root.join("window-no-admin");
     let restricted = env::args().any(|argument| argument == AS_STANDARD_USER);
@@ -1250,14 +1293,22 @@ fn window_host_refresh_matches_a_full_scan() {
         std::process::exit(PASSED as i32);
     }
     assert!(is_elevated());
-    let method = match volume.file_system.as_str() {
-        "NTFS" => {
-            create_journal();
-            Method::FileIndex
-        }
-        "exFAT" | "ReFS" => Method::Walk,
+    assert!(!store_root.try_exists().unwrap() && !unprivileged.try_exists().unwrap());
+    let (method, _journal_guard) = match volume.file_system.as_str() {
+        "NTFS" => match query_journal() {
+            Ok(_) => (Method::FileIndex, None),
+            Err(error) if error.raw_os_error() == Some(ERROR_JOURNAL_NOT_ACTIVE as i32) => {
+                create_journal();
+                (Method::FileIndex, Some(WindowJournal))
+            }
+            Err(error) => panic!("could not query the journal: {error}"),
+        },
+        "exFAT" | "ReFS" => (Method::Walk, None),
         _ => panic!("unexpected file system"),
     };
+    // The parent owns cleanup for both processes, including when the child exits early.
+    let _store_guard = WindowTestFolder(store_root.clone());
+    let _restricted_guard = WindowTestFolder(unprivileged.clone());
     // Leave room under the journal refresh limit for the sample and store writes.
     let padding = tempfile::tempdir_in(&root).unwrap();
     if method == Method::FileIndex {
@@ -1267,12 +1318,11 @@ fn window_host_refresh_matches_a_full_scan() {
     }
     let sample = tempfile::tempdir_in(&root).unwrap();
     check_window_refresh(&root, sample.path(), store(), method);
-    sample.close().unwrap();
     if method == Method::Walk {
-        assert!(!store().dir.exists());
+        assert!(!store_root.try_exists().unwrap());
         return;
     }
-    fs::remove_dir_all(store().dir).unwrap();
+    fs::remove_dir_all(&store_root).unwrap();
     new_folder(&unprivileged);
     assert!(
         Command::new("icacls")
@@ -1294,8 +1344,7 @@ fn window_host_refresh_matches_a_full_scan() {
         code, PASSED,
         "the window run without administrator rights failed"
     );
-    assert!(!store().dir.exists());
-    fs::remove_dir_all(unprivileged).unwrap();
+    assert!(!store_root.try_exists().unwrap());
 }
 
 /// A drive letter or a share that stands for a folder of the test disk, until this is dropped.
@@ -1525,18 +1574,25 @@ fn create_journal() {
 }
 
 fn journal() -> USN_JOURNAL_DATA_V0 {
+    query_journal().unwrap()
+}
+
+fn query_journal() -> io::Result<USN_JOURNAL_DATA_V0> {
     let mut buffer = [0u64; 16];
-    let written =
-        control::<()>(&made_volume(), FSCTL_QUERY_USN_JOURNAL, None, &mut buffer).unwrap();
+    let written = control::<()>(&made_volume(), FSCTL_QUERY_USN_JOURNAL, None, &mut buffer)?;
     assert!(written >= mem::size_of::<USN_JOURNAL_DATA_V0>());
     // SAFETY: filled by the call, aligned, and a structure of integers.
-    unsafe { ptr::read(buffer.as_ptr().cast()) }
+    Ok(unsafe { ptr::read(buffer.as_ptr().cast()) })
 }
 
 /// Returns once the journal is gone.
 fn delete_journal() {
+    remove_journal().unwrap();
+}
+
+fn remove_journal() -> io::Result<()> {
     let input = DELETE_USN_JOURNAL_DATA {
-        UsnJournalID: journal().UsnJournalID,
+        UsnJournalID: query_journal()?.UsnJournalID,
         DeleteFlags: USN_DELETE_FLAG_DELETE | USN_DELETE_FLAG_NOTIFY,
     };
     control(
@@ -1545,7 +1601,7 @@ fn delete_journal() {
         Some(&input),
         &mut [0u64; 1],
     )
-    .unwrap();
+    .map(|_| ())
 }
 
 /// What the test has on the disk while it keeps changing it. Every method does to the disk

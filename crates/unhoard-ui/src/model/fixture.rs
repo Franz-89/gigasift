@@ -825,6 +825,82 @@ fn accessible_drive_ranks_and_identity_survive_scrolling() {
 }
 
 #[test]
+#[ignore = "measures off-screen frames in release"]
+fn scrolling_frame_time() {
+    use crate::chrome::{self, Layout};
+    use crate::gfx::{Graphics, Text};
+    use crate::metrics::Dpi;
+    use crate::theme::{Color, Theme};
+    use unhoard_app::{Page, SortColumn, text::format_size};
+    use windows::Win32::{Foundation::HWND, Graphics::Gdi::GdiFlush};
+
+    if cfg!(debug_assertions)
+        || std::env::var_os("CI").is_some()
+        || std::env::var_os("GITHUB_ACTIONS").is_some()
+    {
+        return;
+    }
+    let mut controller = wide_controller(300_000);
+    open(&mut controller);
+    fn shown(model: &Model) -> &Page {
+        model.pages.shown.as_ref().unwrap()
+    }
+    let (dpi, mut text, size) = (Dpi::new(144), Text::new().unwrap(), (1650, 2502));
+    let layout = Layout::for_controller(size, dpi, &mut controller, &mut text);
+    assert_eq!(layout.grid.limit, 64);
+    until(&mut controller, |model| shown(model).rows.len() == 64);
+    let mut gfx = Graphics::new(HWND::default(), size, dpi).unwrap();
+    let theme = Theme::build(false, Color::rgb(0x0067c0), true, None);
+    let mut frame = |controller: &mut Controller| {
+        // Give the visible rows the variety of an archive with both files and folders.
+        for row in &mut controller.model.pages.shown.as_mut().unwrap().rows {
+            let rank = u64::from(row.key.parts().1);
+            row.allocated = (1 + rank * 131 % 300_000) * 4096;
+            row.is_directory = rank % 4 != 0;
+            row.expandable = row.is_directory;
+            row.files = if row.is_directory {
+                2 + rank * 13 % 997
+            } else {
+                1
+            };
+            row.cells.allocated = format_size(Locale::En, row.allocated);
+            row.cells.files = row.files.to_string();
+            let (minutes, days) = (rank % 1440, rank / 1440);
+            let (month, day, hour, minute) =
+                (1 + days / 28, 1 + days % 28, minutes / 60, minutes % 60);
+            row.cells.modified = format!("2020-{month:02}-{day:02} {hour:02}:{minute:02}");
+        }
+        let start = Instant::now();
+        let layout = Layout::for_controller(size, dpi, controller, &mut text);
+        let model = controller.model.clone();
+        chrome::paint(&mut gfx, &layout, &model, theme, false, Default::default()).unwrap();
+        // SAFETY: Flush only affects this thread's GDI batch.
+        assert!(unsafe { GdiFlush() }.as_bool());
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    frame(&mut controller);
+    let mut times = Vec::new();
+    for sample in 0..1000 {
+        let first = 300_000 - 64 - sample * 271;
+        assert!(controller.model.pages.scroll.move_to(first));
+        controller.request_page();
+        until(&mut controller, |model| shown(model).first == first);
+        times.push(frame(&mut controller));
+    }
+    controller.sort(SortColumn::Name);
+    until(&mut controller, |model| {
+        shown(model).sort.column == SortColumn::Name
+    });
+    let reordered = frame(&mut controller);
+    times.sort_unstable_by(f64::total_cmp);
+    let p = [499, 949, 989].map(|index| times[index]);
+    println!("Frame p50/p95/p99 {p:.3?} ms, reordered frame {reordered:.3} ms at 144 DPI");
+    if std::env::var_os("UNHOARD_MEASURE").is_some() {
+        assert!(p[1] <= 16.7, "frame p95 {:.3} ms exceeds 16.7 ms", p[1]);
+    }
+}
+
+#[test]
 #[ignore = "writes off-screen pictures"]
 fn pictures() {
     use crate::{

@@ -2,41 +2,38 @@
 
 ## Off-screen measurements
 
-The test sends 1,000 sequential requests for 64 rows from 300,000 synthetic siblings at 144 DPI.
-It starts at the last page and steps back by 271 rows. The page clock starts before submission and
-stops when the real worker's queued reply is installed in the window's page model. The frame clock
-covers composition into the reused off-screen bitmap through `GdiFlush`. Layout and screen
-presentation are outside that interval. The test warms up the renderer once before sampling.
+The page test sends 1,000 sequential requests for 64 rows out of 300,000 synthetic siblings. It
+starts at the last page and steps back by 271 rows. Each sample starts before the viewport request
+and ends when the worker's queued page is available through `WindowApp`. The cold page starts
+with an already built tree and includes opening the scan, the first sort and delivery of the page.
 
-The first sort is timed from allocating its ascending slots to allocating the inverse positions.
-The cold page starts with an already built tree and includes the initial worker request, sort and
-page delivery. The reordered frame starts after the new Name order arrives. Memory is the live Rust
-heap increase from before building the tree to after the first page, before creating the bitmap.
+The frame test uses the same scroll positions at 144 DPI with varied sizes, file counts and dates.
+It warms up once, then times from the start of layout to the end of composition in a reused
+1650 × 2502 off-screen bitmap, including `GdiFlush`. It also times the first frame after the Name
+sort arrives.
 
-In debug builds and CI, the test checks 1,000 pages, at most 64 rows per page, 64,000 formatted
-rows, zero extra wide orders, and zero disk-facing host calls during scrolling. It counts wide
-orders by their inverse-position allocation and checks this counter on both cold column orders.
-The app's wide-folder unit test also checks the sort and row-visit counters directly.
+The page test checks 1,000 pages with 64 rows each, 64,000 formatted rows, zero extra wide orders
+and zero disk-facing host calls during scrolling. It counts wide orders by the allocation of their
+inverse positions. Debug builds and CI check the counters without timing.
 
-On a Windows developer PC, run the scale test alone to measure. Set `UNHOARD_MEASURE=1` to enforce
-the p95 targets of 8 ms per page and 16.7 ms per frame.
+Run the tests separately on a Windows developer PC. Set `UNHOARD_MEASURE=1` to enforce the p95
+targets of 8 ms per page and 16.7 ms per frame.
 
 ```powershell
 $env:UNHOARD_MEASURE = '1'
-cargo test --release -p unhoard-ui --test scroll_scale -- --exact scrolling_at_scale_builds_only_the_requested_pages --nocapture
+cargo test --release -p unhoard-ui --test scroll_scale -- --nocapture
+cargo test --release -p unhoard-ui --lib model::fixture::scrolling_frame_time -- --ignored --exact --nocapture
 Remove-Item Env:UNHOARD_MEASURE
 ```
 
-| Check | Sandbox, Windows x64 10.0.19045, 144 DPI | Follow-up |
-| --- | --- | --- |
-| Page p50 / p95 / p99 | 0.171 / 0.216 / 0.259 ms | to be measured |
-| Frame p50 / p95 / p99 | 7.026 / 9.143 / 11.265 ms | to be measured |
-| First sort | 75.189 ms | to be measured |
-| Cold page | 84.173 ms | to be measured |
-| First frame after sorting by Name | 11.200 ms | to be measured |
-| Live Rust heap increase | 35,145,040 bytes | to be measured |
-| Visual compatibility on Windows 10 1809 and Windows 11 | to be measured | to be measured on ARM64 |
-| WinHost refresh on virtual NTFS, exFAT and ReFS | to be measured in GitHub Actions | |
+| Check | Desktop PC, Windows 10 x64 22H2 |
+| --- | --- |
+| Page p50 / p95 / p99 | 0.105 / 0.122 / 0.153 ms |
+| Cold page | 85.1 ms |
+| Frame p50 / p95 / p99 | 9.0 / 12.5 / 13.2 ms |
+| First frame after sorting by Name | 8.8 ms |
+
+The live window was observed at 323 MB after a scan of 2.4 million files.
 
 Run `virtual-disk.yml` with `only=scan` for the worker and WinHost check. The existing jobs run
 it on 4 KiB NTFS with and without administrator rights, and on exFAT and ReFS using folder walks.

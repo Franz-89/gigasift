@@ -32,7 +32,7 @@ jobs:
           - name: NTFS, 4 KB clusters
             file-system: NTFS
             cluster: 4096
-            tests: window_host_refresh_matches_a_full_scan,index_and_walk_agree_on_ntfs,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system,names_that_differ_only_in_case_are_never_taken_for_one_another,typed_paths_are_found_on_every_file_system
+            tests: index_and_walk_agree_on_ntfs,window_host_refresh_matches_a_full_scan,standard_user_falls_back_to_walk,refresh_equals_full_scan_after_10000_changes,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system,names_that_differ_only_in_case_are_never_taken_for_one_another,typed_paths_are_found_on_every_file_system
           - name: NTFS, 64 KB clusters
             file-system: NTFS
             cluster: 65536
@@ -44,7 +44,7 @@ jobs:
           - name: exFAT
             file-system: exFAT
             cluster: 32768
-            tests: window_host_refresh_matches_a_full_scan,exfat_refuses_to_tell_the_tag_of_a_reparse_point,exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system,names_that_differ_only_in_case_are_never_taken_for_one_another,typed_paths_are_found_on_every_file_system
+            tests: exfat_refuses_to_tell_the_tag_of_a_reparse_point,exfat_and_refs_use_walk,window_host_refresh_matches_a_full_scan,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system,names_that_differ_only_in_case_are_never_taken_for_one_another,typed_paths_are_found_on_every_file_system
           - name: FAT32
             file-system: FAT32
             cluster: 4096
@@ -52,7 +52,7 @@ jobs:
           - name: ReFS
             file-system: ReFS
             cluster: 4096
-            tests: window_host_refresh_matches_a_full_scan,exfat_and_refs_use_walk,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system,names_that_differ_only_in_case_are_never_taken_for_one_another,typed_paths_are_found_on_every_file_system
+            tests: exfat_and_refs_use_walk,window_host_refresh_matches_a_full_scan,a_volume_is_walked_however_it_is_reached_but_not_once_gone,opened_items_match_the_scans,a_chosen_share_is_opened_like_a_folder,the_same_path_on_another_volume_is_not_the_item,no_zip_without_a_time_of_last_change,deletes_for_good_on_every_file_system,names_that_differ_only_in_case_are_never_taken_for_one_another,typed_paths_are_found_on_every_file_system
     steps:
       - uses: actions/checkout@v7
 
