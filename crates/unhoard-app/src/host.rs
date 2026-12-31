@@ -3,10 +3,13 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use unhoard_actions::Request;
+use unhoard_actions::{Irrevocable, Request};
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
 
-use crate::removal::{RemovalConsent, RemovalError, RemovalMode, RemovalResult, ReviewDetails};
+use crate::removal::{
+    FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
+    ReviewDetails,
+};
 
 /// A choice in a volume listing, meaningful only to the host that issued it.
 /// A new listing keeps the key if the root, serial number, kind, file system
@@ -167,6 +170,21 @@ pub trait Host: Send + 'static {
         Err(RemovalError::Unavailable)
     }
 
+    /// Reviews one permanent action on what the last `remove` left, and carries it out only with
+    /// the consent returned by the callback. Returns whether the executor was called, with what
+    /// happened in `report`. An error without consent means that nothing was touched.
+    fn follow_up(
+        &mut self,
+        _scan: &OpenedScan,
+        _follow_up: FollowUp,
+        _report: &mut RemovalResult,
+        _progress: Arc<Progress>,
+        _review: &mut dyn FnMut(&FollowUpDetails) -> Option<Irrevocable>,
+    ) -> Result<bool, RemovalError> {
+        Err(RemovalError::Unavailable)
+    }
+
+    /// Forgets the last operation, so that no permanent action on it is possible any more.
     fn close_removal_result(&mut self) {}
 
     /// Path parts, root first, for display with invisible characters made visible.

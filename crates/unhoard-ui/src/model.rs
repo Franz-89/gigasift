@@ -7,7 +7,7 @@ use unhoard_app::{
     CheckState, Command, Event, PathAction, Phase, Problem, RowKey, RowMove, SortColumn, SortOrder,
     Submit, ViewState, WindowApp,
     host::ScanTarget,
-    removal::{RemovalError, RemovalMode, ReviewId},
+    removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     text::{Locale, TextKey, text},
 };
 use unhoard_core::scan::Method;
@@ -225,7 +225,7 @@ impl Model {
 
     pub fn cancellable(&self) -> bool {
         !self.choose
-            && !self.showing_result()
+            && !self.has_result()
             && matches!(self.view.phase, Phase::Scanning | Phase::Refreshing)
     }
 
@@ -439,6 +439,9 @@ impl Model {
     }
 
     fn clear_rows(&mut self) {
+        if let Some(review) = &mut self.review {
+            review.behind = None;
+        }
         self.close_review();
         self.clear_projection();
     }
@@ -505,6 +508,11 @@ impl Model {
             {
                 match result {
                     Ok(Some(_)) => {
+                        if self.has_result() {
+                            // The result of the operation, with what this action changed in it.
+                            self.close_review();
+                            self.review.as_mut().unwrap().renew();
+                        }
                         self.review.as_mut().unwrap().receive_result(
                             self.locale,
                             result_page.expect("published result page"),
@@ -562,11 +570,32 @@ impl Model {
     fn close_review(&mut self) {
         if let Some(review) = self.review.take() {
             self.focus = review.return_focus;
+            self.review = review.behind.map(|result| *result);
         }
     }
 
     pub fn showing_result(&self) -> bool {
         self.review.as_ref().is_some_and(Review::result)
+    }
+
+    /// Whether a result is open, also behind the list of a permanent action on it.
+    pub fn has_result(&self) -> bool {
+        self.showing_result()
+            || self
+                .review
+                .as_ref()
+                .is_some_and(|review| review.behind.is_some())
+    }
+
+    /// Whether the open result offers this permanent action now.
+    pub fn can_follow_up(&self, follow_up: FollowUp) -> bool {
+        let summary = self.review.as_ref().and_then(Review::summary);
+        summary.is_some_and(|summary| self.view.offers(summary, follow_up))
+    }
+
+    pub fn review_notice(&self) -> Option<String> {
+        let error = self.review_notice?;
+        Some(text(self.locale, TextKey::ReviewError(error)))
     }
 }
 
@@ -604,7 +633,7 @@ impl Controller {
         );
         let sorts = matches!(command, Command::SetSort(_));
         let changes_projection = matches!(command, Command::SetOpen { .. });
-        let starts_review = matches!(command, Command::Review { .. });
+        let starts_review = matches!(command, Command::Review { .. } | Command::FollowUp { .. });
         let closes_result = matches!(command, Command::CloseResult(_));
         let search = match &command {
             Command::Search { query } => Some(!query.trim().is_empty()),
@@ -625,6 +654,7 @@ impl Controller {
         }
         if closes_result {
             model.close_review();
+            model.review_notice = None;
         }
         if opens || refreshes {
             model.selection_notice = (model.view.selection.count > 0)
@@ -691,7 +721,7 @@ impl Controller {
     }
 
     pub fn open(&mut self, target: ScanTarget) {
-        if self.model.removing() || self.model.showing_result() {
+        if self.model.removing() || self.model.has_result() {
             return;
         }
         self.model.focus = Focus::List;
@@ -704,7 +734,7 @@ impl Controller {
     }
 
     pub fn back(&mut self) {
-        if self.model.removing() || self.model.showing_result() {
+        if self.model.removing() || self.model.has_result() {
             return;
         }
         self.model.focus = Focus::List;
@@ -721,12 +751,12 @@ impl Controller {
     }
 
     pub fn start_review(&mut self, mode: RemovalMode, row: Option<RowKey>) {
-        if self.model.showing_result() {
+        if self.model.has_result() {
             return;
         }
         let model = &mut self.model;
         let (generation, return_focus, row_if_empty) = if let Some(review) = &model.review {
-            if review.work.is_some() || review.mode == mode {
+            if review.work.is_some() || review.kind == mode.into() {
                 return;
             }
             let generation = model.view.scan.expect("review scan").generation;
@@ -752,12 +782,36 @@ impl Controller {
             !matches!(command, Command::Review { .. } | Command::ReviewPage { .. })
         });
         self.model.review_notice = None;
-        self.model.review = Some(Review::new(mode, return_focus, row_if_empty));
+        self.model.review = Some(Review::new(mode.into(), return_focus, row_if_empty));
         self.command(Command::Review {
             generation,
             mode,
             limit: 0,
             row_if_empty,
+        });
+    }
+
+    /// Asks for the list of a permanent action, over the result that offers it.
+    pub fn start_follow_up(&mut self, follow_up: FollowUp) {
+        let model = &mut self.model;
+        if !model.can_follow_up(follow_up) {
+            return;
+        }
+        let mut result = model.review.take().expect("open result");
+        let id = result.id.expect("result id");
+        // The page that it was waiting for is not received while the list is open.
+        result.forget_request();
+        let focus = Focus::Review(ReviewControl::FollowUp(follow_up));
+        let mut review = Review::new(ReviewKind::FollowUp(follow_up), focus, None);
+        review.behind = Some(Box::new(result));
+        model.review = Some(review);
+        model.review_notice = None;
+        model.focus = Focus::Review(ReviewControl::Back);
+        model.keyboard_focus = true;
+        self.command(Command::FollowUp {
+            result: id,
+            follow_up,
+            limit: 0,
         });
     }
 
@@ -777,7 +831,10 @@ impl Controller {
         self.actions.0.retain(|command| {
             !matches!(
                 command,
-                Command::Review { .. } | Command::ReviewPage { .. } | Command::AnswerReview { .. }
+                Command::Review { .. }
+                    | Command::FollowUp { .. }
+                    | Command::ReviewPage { .. }
+                    | Command::AnswerReview { .. }
             )
         });
         self.app.cancel_review();
@@ -887,7 +944,7 @@ impl Controller {
         if self.model.view.error == Some(Problem::WorkerStopped) {
             return;
         }
-        if self.model.showing_result() {
+        if self.model.has_result() {
             self.model.refresh_pending |= trigger == RefreshTrigger::Manual;
             return;
         }
@@ -1025,7 +1082,7 @@ impl Controller {
         }
         if self.model.refresh_pending
             && !self.model.busy()
-            && !self.model.showing_result()
+            && !self.model.has_result()
             && !self.actions.0.contains(&Command::Refresh)
         {
             self.model.refresh_pending = false;

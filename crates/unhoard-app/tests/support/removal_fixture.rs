@@ -16,6 +16,7 @@ use unhoard_core::tree::{NodeId, Tree};
 pub struct TestEngine<'a> {
     pub free: Cell<u64>,
     pub before_item: Option<&'a dyn Fn(usize)>,
+    pub final_fails: Cell<bool>,
 }
 
 impl RemovalEngine for TestEngine<'_> {
@@ -171,6 +172,9 @@ impl RemovalEngine for TestEngine<'_> {
         consent: Irrevocable,
         progress: &Progress,
     ) -> io::Result<Outcome<u64>> {
+        if self.final_fails.get() {
+            return Err(io::Error::other("test error"));
+        }
         Ok(unhoard_actions::delete_for_good(
             second,
             consent,
@@ -198,6 +202,11 @@ impl Ledger for Paper {
 pub struct Disk {
     pub moves: Cell<usize>,
     pub deletes: Cell<usize>,
+    /// Files that the Bin does not take, besides the folder.
+    pub refused: Vec<u64>,
+    /// What goes to the Bin and is not found there again.
+    pub no_receipt: Vec<u64>,
+    pub deleted: std::cell::RefCell<Vec<u64>>,
 }
 
 impl Disk {
@@ -254,7 +263,7 @@ impl unhoard_actions::Platform for Disk {
     }
 
     fn bin_accepts(&self, &file_id: &u64, _: &Size) -> Result<(), NoBin> {
-        if file_id == 3 {
+        if file_id == 3 || self.refused.contains(&file_id) {
             Err(NoBin::TooLarge)
         } else {
             Ok(())
@@ -263,7 +272,7 @@ impl unhoard_actions::Platform for Disk {
 
     fn recycle(&self, file_id: u64) -> Result<Option<u64>, RecycleError> {
         self.moves.set(self.moves.get() + 1);
-        Ok(Some(file_id))
+        Ok((!self.no_receipt.contains(&file_id)).then_some(file_id))
     }
 
     fn open_recycled(&self, &receipt: &u64) -> Result<u64, Failure> {
@@ -276,6 +285,7 @@ impl unhoard_actions::Platform for Disk {
         _: &mut dyn FnMut(&Entry<'_>) -> bool,
     ) -> Result<Deletion, Failure> {
         self.deletes.set(self.deletes.get() + 1);
+        self.deleted.borrow_mut().push(file_id);
         Ok(if file_id == 3 {
             Deletion::Partial { left: 1 }
         } else {

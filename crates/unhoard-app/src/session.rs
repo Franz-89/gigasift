@@ -9,7 +9,9 @@ use std::thread::Thread;
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
-use crate::removal::{RemovalError, RemovalMode, ResultPage, ReviewId, ReviewPage};
+use crate::removal::{
+    FollowUp, RemovalError, RemovalMode, ResultPage, ResultSummary, ReviewId, ReviewPage,
+};
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::selection::SelectionSummary;
 use crate::text::{Locale, TextKey, text};
@@ -61,6 +63,12 @@ pub enum Command {
         viewport: Viewport,
     },
     CloseResult(ReviewId),
+    /// Asks for the list of a permanent action on the operation of a result.
+    FollowUp {
+        result: ReviewId,
+        follow_up: FollowUp,
+        limit: u16,
+    },
     Navigate(RowMove),
     OpenBranch {
         row: Option<RowKey>,
@@ -268,6 +276,25 @@ impl ViewState {
         }
         Some(message)
     }
+
+    /// Whether a permanent action on the operation of the open result can be reviewed now.
+    pub fn can_follow_up(&self, follow_up: FollowUp) -> bool {
+        let result = self.result.as_ref();
+        result.is_some_and(|result| self.offers(&result.summary, follow_up))
+    }
+
+    /// As [`Self::can_follow_up`], for whoever keeps the result by itself.
+    pub fn offers(&self, summary: &ResultSummary, follow_up: FollowUp) -> bool {
+        let ready = matches!(self.phase, Phase::Ready | Phase::Saving) && !self.previous;
+        !self.result_refreshing
+            && self.phase != Phase::Refreshing
+            && self.scan.is_some()
+            && match follow_up {
+                FollowUp::FreeFromBin => summary.can_free > 0,
+                // Only a tree from after the operation tells what is there now.
+                FollowUp::DeleteSetAside => summary.can_delete > 0 && ready,
+            }
+    }
 }
 
 pub struct WindowApp {
@@ -339,13 +366,22 @@ impl WindowApp {
                     self.worker.unpark();
                     return Submit::Accepted;
                 }
-                Command::CloseResult(id) if id == result.id => {}
+                Command::CloseResult(id)
+                    if id == result.id && self.shared.review.load(Ordering::Acquire) == 0 => {}
+                Command::FollowUp {
+                    result: id,
+                    follow_up,
+                    ..
+                } if id == result.id
+                    && self.shared.review.load(Ordering::Acquire) == 0
+                    && self.view.can_follow_up(follow_up) => {}
+                Command::ReviewPage { .. } | Command::AnswerReview { .. } => {}
                 Command::ListVolumes | Command::Viewport(_) => {}
                 _ => return Submit::Ignored,
             }
         } else if matches!(
             command,
-            Command::CloseResult(_) | Command::ResultPage { .. }
+            Command::CloseResult(_) | Command::ResultPage { .. } | Command::FollowUp { .. }
         ) {
             return Submit::Ignored;
         }
@@ -450,7 +486,12 @@ impl WindowApp {
         let refresh = command == Command::Refresh;
         let progress = (target.is_some() || refresh).then(|| Arc::new(Progress::default()));
         let session = self.view.session + u64::from(progress.is_some());
-        let (review_id, action_progress) = if let Command::Review { generation, .. } = command {
+        let review = match command {
+            Command::Review { generation, .. } => Some(generation),
+            Command::FollowUp { .. } => Some(self.view.scan.map_or(0, |scan| scan.generation)),
+            _ => None,
+        };
+        let (review_id, action_progress) = if let Some(generation) = review {
             let id = ReviewId {
                 session,
                 generation,
@@ -756,7 +797,10 @@ impl WindowApp {
                 self.shared.review.store(0, Ordering::Release);
                 self.review = None;
                 self.view.review = None;
-                self.view.result = result.as_ref().ok().and_then(|page| page.clone());
+                // A permanent action that was left or failed to start changes no result.
+                if let Ok(Some(page)) = result {
+                    self.view.result = Some(page.clone());
+                }
                 if *refreshing {
                     self.progress = self.shared.refresh_progress.lock().unwrap().take();
                     self.view.result_refreshing = true;

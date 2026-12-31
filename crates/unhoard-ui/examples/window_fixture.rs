@@ -1,7 +1,9 @@
 #[cfg(windows)]
 use std::{io, sync::Arc, thread, time::Duration};
 #[cfg(windows)]
-use unhoard_actions::{Action, Failure, NoBin, PlaceKind, Request, Skip, Status, removal_changes};
+use unhoard_actions::{
+    Action, Failure, Irrevocable, NoBin, PlaceKind, Request, Skip, Status, removal_changes,
+};
 #[cfg(windows)]
 use unhoard_app::{
     display::display_name,
@@ -10,10 +12,10 @@ use unhoard_app::{
         VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
     },
     removal::{
-        RemovalConsent, RemovalError, RemovalMode, RemovalResult, ResultItem, ReviewDetails,
-        ReviewRefusal, describe_plan,
+        FinalItem, FollowUp, FollowUpDetails, ItemFate, RemovalConsent, RemovalError, RemovalMode,
+        RemovalResult, ResultItem, ReviewDetails, ReviewRefusal, ReviewRow, describe_plan,
     },
-    text::Locale,
+    text::{Locale, freed_fate},
 };
 #[cfg(windows)]
 use unhoard_core::{
@@ -55,6 +57,8 @@ fn main() {
 struct Fixture {
     edits: Vec<(ScanTarget, Vec<Change>)>,
     archives_created: u64,
+    /// What the last action put in the simulated Bin, and what that did not take.
+    last: Vec<FinalItem>,
 }
 
 #[cfg(windows)]
@@ -74,6 +78,15 @@ fn fixture_host() -> Box<dyn Host> {
 
 #[cfg(windows)]
 impl Fixture {
+    fn offer(&self, report: &mut RemovalResult) {
+        let count = |follow_up| {
+            let items = self.last.iter();
+            items.filter(|item| item.follow_up == follow_up).count() as u64
+        };
+        report.can_free = count(FollowUp::FreeFromBin);
+        report.can_delete = count(FollowUp::DeleteSetAside);
+    }
+
     fn scan_disk(
         &self,
         target: &ScanTarget,
@@ -189,6 +202,7 @@ impl Host for Fixture {
             executed: true,
             ..Default::default()
         };
+        self.last.clear();
         let mut moved = Vec::new();
         let mut archives = Vec::new();
         let mut cleared = Vec::with_capacity(items.len());
@@ -225,6 +239,24 @@ impl Host for Fixture {
                 result.in_bin += item.space;
             } else {
                 result.undone += 1;
+            }
+            let set_aside = match status {
+                Status::SetAside(why) => Some(why),
+                _ => None,
+            };
+            if in_bin || set_aside.is_some() {
+                self.last.push(FinalItem {
+                    follow_up: match set_aside {
+                        Some(_) => FollowUp::DeleteSetAside,
+                        None => FollowUp::FreeFromBin,
+                    },
+                    path: shown.path.clone(),
+                    space: item.space,
+                    is_directory: tree.flags(item.node).contains(Flags::DIRECTORY),
+                    zipped: matches!(item.action, Action::Zip { .. }),
+                    warnings: Vec::new(),
+                    refused_by_bin: set_aside,
+                });
             }
             let mut row = ResultItem::status(shown.path, &status);
             if let Action::Zip { archive } = item.action
@@ -276,10 +308,82 @@ impl Host for Fixture {
             .sum::<u64>();
         result.in_bin_at_most = !description.all_names && result.in_bin > 0;
         result.rows.extend(refused);
+        self.offer(&mut result);
         let mut changes = removal_changes(tree, moved.into_iter());
         changes.extend(archives);
         self.edits.push((scan.target.clone(), changes));
         Ok(Some(result))
+    }
+
+    fn follow_up(
+        &mut self,
+        scan: &OpenedScan,
+        follow_up: FollowUp,
+        report: &mut RemovalResult,
+        progress: Arc<Progress>,
+        review: &mut dyn FnMut(&FollowUpDetails) -> Option<Irrevocable>,
+    ) -> Result<bool, RemovalError> {
+        let chosen: Vec<_> = self
+            .last
+            .iter()
+            .filter(|item| item.follow_up == follow_up)
+            .cloned()
+            .collect();
+        let details = FollowUpDetails {
+            follow_up,
+            actions: chosen.len() as u64,
+            space: chosen.iter().map(|item| item.space).sum(),
+            rows: chosen.iter().cloned().map(ReviewRow::Final).collect(),
+            all_names: true,
+        };
+        if review(&details).is_none() {
+            return Ok(false);
+        }
+        report.begin_follow_up();
+        let tree = &scan.outcome.as_ref().unwrap().tree;
+        let mut deleted = Vec::new();
+        for item in &chosen {
+            for _ in 0..(150 / chosen.len()).max(10) {
+                if progress.is_cancelled() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if progress.is_cancelled() {
+                report.cancelled = true;
+                break;
+            }
+            let mut names = item.path.iter().skip(1);
+            deleted.extend(names.try_fold(tree.root(), |parent, name| {
+                tree.children(parent).find(|&node| tree.name(node) == name)
+            }));
+            let status = Status::Deleted;
+            report.update(&item.path, |row| {
+                row.follow(
+                    freed_fate(&status),
+                    ItemFate::from_bin(&status),
+                    &status,
+                    |_, _| None,
+                );
+            });
+            report.freed += item.space;
+            if follow_up == FollowUp::FreeFromBin {
+                report.in_bin = report.in_bin.saturating_sub(item.space);
+            }
+            self.last.retain(|kept| kept.path != item.path);
+            progress.add_items(1);
+        }
+        report.settle();
+        self.offer(report);
+        if follow_up == FollowUp::DeleteSetAside {
+            let changes = removal_changes(tree, deleted.into_iter());
+            self.edits.push((scan.target.clone(), changes));
+        }
+        Ok(true)
+    }
+
+    fn close_removal_result(&mut self) {
+        self.last.clear();
     }
 
     fn display_path(&self, parts: &[Vec<u8>]) -> String {

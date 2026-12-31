@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use unhoard_app::{
     Phase, RowKey, RowMove, Viewport,
-    removal::{RemovalMode, ResultPage, ResultTitle, ReviewId, ReviewPage},
+    removal::{FollowUp, RemovalMode, ResultPage, ResultSummary, ReviewId, ReviewKind, ReviewPage},
     text::{
         Locale, ReviewRowText, TextKey, result_figures, result_notes, result_title, review_row,
         review_summary, text,
@@ -10,7 +10,7 @@ use unhoard_app::{
 };
 
 use crate::{
-    chrome::{Hit, Pointer, Visual, button_lines, focus_color, line, wrap},
+    chrome::{Emphasis, Hit, Pointer, Visual, button_lines, focus_color, line, wrap},
     gfx::{Graphics, Text, TextStyle},
     grid::{Scroll, paint_scrollbar},
     input::{Focus, InputIntent, Key},
@@ -25,7 +25,12 @@ const ROW: f32 = 76.0;
 const LINE: f32 = 18.0;
 const NOTE_LINE: f32 = 16.0;
 const INSET: f32 = 16.0;
+const BUTTON: f32 = 34.0;
+/// Before what cannot be undone, so that the colour is not all that tells it.
+const WARNING: &str = "⚠  ";
+const GAP: f32 = 8.0;
 const MODES: [RemovalMode; 2] = [RemovalMode::Recycle, RemovalMode::Zip];
+const FOLLOW_UPS: [FollowUp; 2] = [FollowUp::FreeFromBin, FollowUp::DeleteSetAside];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ReviewControl {
@@ -35,6 +40,8 @@ pub enum ReviewControl {
     Confirm,
     Cancel,
     Close,
+    /// Opens the list of a permanent action.
+    FollowUp(FollowUp),
 }
 
 impl ReviewControl {
@@ -47,6 +54,8 @@ impl ReviewControl {
             Self::Confirm => 4,
             Self::Cancel => 5,
             Self::Close => 6,
+            Self::FollowUp(FollowUp::FreeFromBin) => 7,
+            Self::FollowUp(FollowUp::DeleteSetAside) => 8,
         }
     }
 }
@@ -70,6 +79,9 @@ pub(crate) fn review_intent(key: Key, state: ReviewInput) -> Option<InputIntent>
     if state.result {
         return match (key, state.focus) {
             (Key::Tab { backwards }, _) => Some(InputIntent::Tab { backwards }),
+            (Key::Enter | Key::Space, Focus::Review(FollowUp(follow_up))) => {
+                Some(press(FollowUp(follow_up)))
+            }
             (Key::Enter | Key::Escape | Key::AltLeft, _) | (Key::Space, Focus::Review(Close)) => {
                 Some(press(Close))
             }
@@ -107,7 +119,7 @@ struct ReviewData {
     confirm: String,
     shown: Option<Viewport>,
     rows: Arc<[ReviewRowText]>,
-    result: Option<ResultTitle>,
+    result: Option<ResultSummary>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,7 +136,7 @@ pub(crate) struct ReviewWork {
 
 #[derive(Clone)]
 pub(crate) struct Review {
-    pub mode: RemovalMode,
+    pub kind: ReviewKind,
     pub return_focus: Focus,
     pub row_if_empty: Option<RowKey>,
     pub scroll: Scroll,
@@ -133,12 +145,14 @@ pub(crate) struct Review {
     pub id: Option<ReviewId>,
     data: Option<ReviewData>,
     pending: Option<Viewport>,
+    /// The result that offered this permanent action.
+    pub behind: Option<Box<Review>>,
 }
 
 impl Review {
-    pub fn new(mode: RemovalMode, return_focus: Focus, row_if_empty: Option<RowKey>) -> Self {
+    pub fn new(kind: ReviewKind, return_focus: Focus, row_if_empty: Option<RowKey>) -> Self {
         Self {
-            mode,
+            kind,
             return_focus,
             row_if_empty,
             scroll: Scroll::default(),
@@ -147,6 +161,27 @@ impl Review {
             id: None,
             data: None,
             pending: None,
+            behind: None,
+        }
+    }
+
+    pub fn forget_request(&mut self) {
+        self.pending = None;
+    }
+
+    /// Lets the next page of a result replace all of it.
+    pub fn renew(&mut self) {
+        self.data = None;
+    }
+
+    pub fn summary(&self) -> Option<&ResultSummary> {
+        self.data.as_ref()?.result.as_ref()
+    }
+
+    fn follow_up(&self) -> Option<FollowUp> {
+        match self.kind {
+            ReviewKind::FollowUp(follow_up) => Some(follow_up),
+            ReviewKind::Remove(_) => None,
         }
     }
 
@@ -170,10 +205,11 @@ impl Review {
     }
 
     pub fn title(&self, locale: Locale) -> String {
-        self.data.as_ref().and_then(|data| data.result).map_or_else(
-            || text(locale, TextKey::Review),
-            |title| result_title(locale, title).into(),
-        )
+        match (self.summary(), self.follow_up()) {
+            (Some(summary), _) => result_title(locale, summary.title).into(),
+            (None, Some(follow_up)) => text(locale, TextKey::FollowUpTitle(follow_up)),
+            (None, None) => text(locale, TextKey::Review),
+        }
     }
 
     pub fn refresh_notice(&self, model: &Model) -> Option<String> {
@@ -181,13 +217,17 @@ impl Review {
             return None;
         }
         let key = if model.view.result_refreshing {
-            TextKey::ResultRefreshing
+            Some(TextKey::ResultRefreshing)
         } else if model.view.phase == Phase::Error {
-            TextKey::ResultRefreshFailed
+            Some(TextKey::ResultRefreshFailed)
         } else {
-            return None;
+            None
         };
-        Some(text(model.locale, key))
+        let notices = model.review_notice().into_iter();
+        let notices: Vec<_> = notices
+            .chain(key.map(|key| text(model.locale, key)))
+            .collect();
+        (!notices.is_empty()).then(|| notices.join(" "))
     }
 
     pub fn notice(&self, locale: Locale) -> String {
@@ -195,7 +235,7 @@ impl Review {
             text(
                 locale,
                 match work.stop {
-                    None => TextKey::RemovalStage(self.mode),
+                    None => TextKey::RemovalStage(self.kind),
                     Some(StopRequest::Cancel) => TextKey::RemovalStopping,
                     Some(StopRequest::Close) => TextKey::RemovalClosing,
                 },
@@ -204,6 +244,13 @@ impl Review {
             data.notes.join(" ")
         } else {
             text(locale, TextKey::ReviewPreparing)
+        }
+    }
+
+    fn back_label(&self) -> TextKey {
+        match self.follow_up() {
+            Some(_) => TextKey::FollowUpBack,
+            None => TextKey::ReviewBack,
         }
     }
 
@@ -248,8 +295,8 @@ impl Review {
         }
         self.data.get_or_insert_with(|| ReviewData {
             actions: page.actions,
-            notes: review_summary(locale, page.mode, &page.summary),
-            confirm: text(locale, TextKey::ReviewConfirm(page.mode, page.actions)),
+            notes: review_summary(locale, page.kind, &page.summary),
+            confirm: text(locale, TextKey::ReviewConfirm(page.kind, page.actions)),
             shown: None,
             rows: Arc::from([]),
             result: None,
@@ -284,7 +331,7 @@ impl Review {
                 confirm: String::new(),
                 shown: None,
                 rows: Arc::from([]),
-                result: Some(page.summary.title),
+                result: Some(page.summary),
             });
         }
         self.receive_rows(
@@ -356,6 +403,7 @@ pub(crate) struct ReviewLayout {
     confirm: Rect,
     confirm_lines: Vec<String>,
     confirm_label: String,
+    follow_ups: Vec<(FollowUp, Rect, bool)>,
     refresh_lines: Option<(Vec<String>, Rect)>,
 }
 
@@ -384,7 +432,7 @@ impl ReviewLayout {
                 })
             })
             .collect();
-        let notes_top = if result {
+        let notes_top = if result || review.follow_up().is_some() {
             title.bottom + 8.0
         } else {
             modes[0].bottom + 12.0
@@ -396,22 +444,60 @@ impl ReviewLayout {
             notes_top + 12.0 + note_lines.len() as f32 * NOTE_LINE,
         );
         let confirm_label = review.data.as_ref().map_or_else(
-            || text(locale, TextKey::ReviewConfirmPending(review.mode)),
+            || text(locale, TextKey::ReviewConfirmPending(review.kind)),
             |data| data.confirm.clone(),
         );
-        let confirm_width = (measure.styled_width(&confirm_label, TextStyle::Center) + 32.0)
-            .min(bounds.width() - 112.0)
-            .ceil();
-        let confirm_lines = wrap(&confirm_label, confirm_width - 16.0, |part| {
+        let mut button_width = |label: &str| {
+            let width = measure.styled_width(label, TextStyle::Center) + 32.0;
+            width.min(bounds.width()).ceil()
+        };
+        let back_width = match review.follow_up() {
+            Some(_) => button_width(&text(locale, TextKey::FollowUpBack)),
+            None => 100.0,
+        };
+        // Side by side with the button that closes, on more lines where there is no room.
+        let mut follow_ups = Vec::new();
+        let (mut left, mut lines) = (bounds.left + back_width + GAP, 1);
+        for follow_up in FOLLOW_UPS {
+            let count = review.summary().map_or(0, |summary| match follow_up {
+                FollowUp::FreeFromBin => summary.can_free,
+                FollowUp::DeleteSetAside => summary.can_delete,
+            });
+            if count == 0 {
+                continue;
+            }
+            let width = button_width(&text(locale, TextKey::FollowUp(follow_up)));
+            if left + width > bounds.right {
+                (left, lines) = (bounds.left, lines + 1);
+            }
+            let top = (lines - 1) as f32 * (BUTTON + GAP);
+            let rect = Rect::new(left, top, left + width, top + BUTTON);
+            follow_ups.push((follow_up, rect, model.can_follow_up(follow_up)));
+            left += width + GAP;
+        }
+        let more_lines = (lines - 1) as f32 * (BUTTON + GAP);
+        let mark = if review.follow_up().is_some() {
+            WARNING
+        } else {
+            ""
+        };
+        let marked = format!("{mark}{confirm_label}");
+        let confirm_width = button_width(&marked).min(bounds.width() - back_width - 12.0);
+        let confirm_lines = wrap(&marked, confirm_width - 16.0, |part| {
             measure.styled_width(part, TextStyle::Center)
         });
-        let button_height = (14.0 + confirm_lines.len() as f32 * LINE).max(34.0);
+        let button_height = (14.0 + confirm_lines.len() as f32 * LINE).max(BUTTON);
+        let bottom = bounds.bottom - more_lines;
         let back = Rect::new(
             bounds.left,
-            bounds.bottom - button_height,
-            bounds.left + 100.0,
-            bounds.bottom,
+            bottom - button_height,
+            bounds.left + back_width,
+            bottom,
         );
+        for (_, rect, _) in &mut follow_ups {
+            rect.top += back.top;
+            rect.bottom += back.top;
+        }
         let confirm = Rect::new(
             bounds.right - confirm_width,
             back.top,
@@ -462,6 +548,7 @@ impl ReviewLayout {
             confirm,
             confirm_lines,
             confirm_label,
+            follow_ups,
             refresh_lines,
         }
     }
@@ -500,39 +587,35 @@ impl ReviewLayout {
         })
     }
 
-    fn controls(&self, review: &Review) -> [(ReviewControl, Rect, bool); 5] {
-        let result = review.result();
-        [
-            (
-                ReviewControl::Mode(MODES[0]),
-                self.modes[0],
-                !result && review.work.is_none(),
-            ),
-            (
-                ReviewControl::Mode(MODES[1]),
-                self.modes[1],
-                !result && review.work.is_none(),
-            ),
-            (
-                ReviewControl::List,
-                self.body,
-                review.scroll.total > 0 && self.limit > 0 && review.work.is_none(),
-            ),
-            (
-                if result {
-                    ReviewControl::Close
-                } else {
-                    ReviewControl::Back
-                },
-                self.back,
-                true,
-            ),
-            (
-                ReviewControl::Confirm,
-                self.confirm,
-                review.confirmable().is_some(),
-            ),
-        ]
+    fn controls(&self, review: &Review) -> Vec<(ReviewControl, Rect, bool)> {
+        let idle = review.work.is_none();
+        let list = (
+            ReviewControl::List,
+            self.body,
+            review.scroll.total > 0 && self.limit > 0 && idle,
+        );
+        if review.result() {
+            let follow_ups = self.follow_ups.iter().map(|&(follow_up, rect, enabled)| {
+                (ReviewControl::FollowUp(follow_up), rect, enabled)
+            });
+            return [list, (ReviewControl::Close, self.back, true)]
+                .into_iter()
+                .chain(follow_ups)
+                .collect();
+        }
+        let modes = MODES
+            .into_iter()
+            .zip(self.modes)
+            .filter(|_| review.follow_up().is_none())
+            .map(|(mode, rect)| (ReviewControl::Mode(mode), rect, idle));
+        let confirm = review.confirmable().is_some();
+        modes
+            .chain([
+                list,
+                (ReviewControl::Back, self.back, true),
+                (ReviewControl::Confirm, self.confirm, confirm),
+            ])
+            .collect()
     }
 
     pub fn focus_order(&self, review: &Review) -> Vec<Focus> {
@@ -573,11 +656,15 @@ impl ReviewLayout {
                 .then_some(Hit::Review(control));
         }
         if review.result() {
-            return (control == ReviewControl::Close).then_some(Hit::Review(control));
+            return matches!(control, ReviewControl::Close | ReviewControl::FollowUp(_))
+                .then_some(Hit::Review(control));
         }
         match control {
             ReviewControl::Confirm => review.confirmable().map(Hit::ConfirmReview),
-            ReviewControl::List | ReviewControl::Cancel | ReviewControl::Close => None,
+            ReviewControl::List
+            | ReviewControl::Cancel
+            | ReviewControl::Close
+            | ReviewControl::FollowUp(_) => None,
             _ => Some(Hit::Review(control)),
         }
     }
@@ -628,7 +715,11 @@ impl ReviewLayout {
                 theme,
                 Visual::new(hit, work.stop.is_none(), hovered, pointer.pressed),
                 model.focus_indicator(Focus::Review(control)) && work.stop.is_none(),
-                work.stop.is_none(),
+                if work.stop.is_none() {
+                    Emphasis::Default
+                } else {
+                    Emphasis::Plain
+                },
             );
         }
         gfx.styled(
@@ -637,7 +728,7 @@ impl ReviewLayout {
             TextStyle::Title,
             theme.text,
         )?;
-        if !review.result() {
+        if !review.result() && review.follow_up().is_none() {
             gfx.text(
                 &text(locale, TextKey::ReviewModeChoice),
                 self.mode_label,
@@ -645,16 +736,20 @@ impl ReviewLayout {
             )?;
         }
         for (control, rect, enabled) in self.controls(review) {
-            if review.result() && !enabled {
-                continue;
-            }
             let labels = match control {
                 ReviewControl::Mode(mode) => &[format!(
                     "{}  {}",
-                    if review.mode == mode { "●" } else { "○" },
+                    if review.kind == mode.into() {
+                        "●"
+                    } else {
+                        "○"
+                    },
                     Self::mode_label(locale, mode)
                 )][..],
-                ReviewControl::Back => &[text(locale, TextKey::ReviewBack)][..],
+                ReviewControl::Back => &[text(locale, review.back_label())][..],
+                ReviewControl::FollowUp(follow_up) => {
+                    &[text(locale, TextKey::FollowUp(follow_up))][..]
+                }
                 ReviewControl::Close => &[text(locale, TextKey::ResultClose)][..],
                 ReviewControl::Confirm => &self.confirm_lines,
                 ReviewControl::List | ReviewControl::Cancel => continue,
@@ -670,7 +765,11 @@ impl ReviewLayout {
                 theme,
                 visual,
                 model.focus_indicator(Focus::Review(control)),
-                matches!(control, ReviewControl::Back | ReviewControl::Close),
+                match control {
+                    ReviewControl::Back | ReviewControl::Close => Emphasis::Default,
+                    ReviewControl::Confirm if review.follow_up().is_some() => Emphasis::Danger,
+                    _ => Emphasis::Plain,
+                },
             )?;
         }
         let message = if !review.prepared() {
@@ -866,7 +965,7 @@ impl ReviewLayout {
             title.detail = review.notice(locale);
         }
         let mut nodes = vec![title];
-        if !result {
+        if !result && review.follow_up().is_none() {
             nodes.push(AccessNode::new(
                 AccessId::ReviewModes,
                 AccessKind::Group,
@@ -879,9 +978,6 @@ impl ReviewLayout {
             ));
         }
         for (control, rect, enabled) in self.controls(review) {
-            if result && !enabled && control != ReviewControl::List {
-                continue;
-            }
             let (id, kind, name) = match control {
                 ReviewControl::Mode(mode) => (
                     AccessId::Control(Focus::Review(control)),
@@ -903,12 +999,17 @@ impl ReviewLayout {
                 ReviewControl::Back => (
                     AccessId::Control(Focus::Review(control)),
                     AccessKind::Button,
-                    text(locale, TextKey::ReviewBack),
+                    text(locale, review.back_label()),
                 ),
                 ReviewControl::Close => (
                     AccessId::ResultClose(review.id.unwrap()),
                     AccessKind::Button,
                     text(locale, TextKey::ResultClose),
+                ),
+                ReviewControl::FollowUp(follow_up) => (
+                    AccessId::Control(Focus::Review(control)),
+                    AccessKind::Button,
+                    text(locale, TextKey::FollowUp(follow_up)),
                 ),
                 ReviewControl::Cancel => continue,
                 ReviewControl::Confirm => (
@@ -923,7 +1024,8 @@ impl ReviewLayout {
             let mut node = AccessNode::new(id, kind, name, screen(rect));
             node.tab = Some(Focus::Review(control));
             node.enabled = enabled;
-            node.current = control == ReviewControl::Mode(review.mode);
+            node.current =
+                matches!(control, ReviewControl::Mode(mode) if review.kind == mode.into());
             if matches!(control, ReviewControl::Mode(_)) {
                 node.parent = AccessId::ReviewModes;
             }

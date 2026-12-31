@@ -62,6 +62,7 @@ fn cancel_keeps_the_window_responsive_and_stops_before_the_next_item() {
         let disk = Disk {
             moves: Cell::new(0),
             deletes: Cell::new(0),
+            ..Disk::default()
         };
         let engine = TestEngine {
             before_item: Some(&|at| {

@@ -1159,7 +1159,7 @@ fn paint_top(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Visual {
     Rest,
     Hover,
@@ -1178,6 +1178,16 @@ impl Visual {
         } else {
             Self::Hover
         }
+    }
+
+    fn danger(self) -> (Color, Color, Color) {
+        let (red, white) = (Color::rgb(0xb3261e), Color::rgb(0xffffff));
+        let fill = match self {
+            Self::Hover => red.mix(white, 0.1),
+            Self::Pressed => red.mix(Color::rgb(0x000000), 0.2),
+            Self::Rest | Self::Disabled => red,
+        };
+        (fill, fill, white)
     }
 
     fn colors(self, theme: Theme) -> (Color, Color, Color) {
@@ -1231,6 +1241,14 @@ fn button(
     gfx.styled(label, padded(rect), TextStyle::Center, ink)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Emphasis {
+    Plain,
+    Default,
+    /// What it does cannot be undone.
+    Danger,
+}
+
 pub(crate) fn button_lines(
     gfx: &mut Graphics,
     rect: Rect,
@@ -1238,12 +1256,17 @@ pub(crate) fn button_lines(
     theme: Theme,
     visual: Visual,
     focused: bool,
-    default: bool,
+    emphasis: Emphasis,
 ) -> windows_core::Result<()> {
-    let (fill, rim, ink) = visual.colors(theme);
+    let danger = emphasis == Emphasis::Danger && visual != Visual::Disabled;
+    let (fill, rim, ink) = if danger && !theme.high_contrast {
+        visual.danger()
+    } else {
+        visual.colors(theme)
+    };
     let (rim, stroke) = if focused {
         (focus_color(theme, fill, ink), 2.0)
-    } else if default {
+    } else if emphasis == Emphasis::Default || danger {
         (theme.text, 2.0)
     } else {
         (rim, 1.0)

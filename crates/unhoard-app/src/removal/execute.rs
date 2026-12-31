@@ -10,7 +10,7 @@ use unhoard_dupes::Group;
 
 use super::{
     Path, PreparedReview, RemovalEngine, RemovalError, RemovalMode, RemovalResult, ResultItem,
-    ResultMessage, ReviewDetails, ReviewRefusal, describe_existing_path, describe_path,
+    ReviewDetails, ReviewRefusal, describe_existing_path, describe_path, follow_up::stopped_at,
     has_all_names, item_status, prepare, zip_space_warnings,
 };
 
@@ -77,17 +77,7 @@ pub fn run_window_removal<E: RemovalEngine>(
         // A window removal by path has no duplicate groups chosen by the user.
         match engine.operate(platform, plan, &[], consent, progress) {
             Ok(operated) => *last_operation = Some(operated),
-            Err(error) => {
-                let (it, journal) = engine.explain_start_error(crate::text::Locale::It, &error);
-                let (en, _) = engine.explain_start_error(crate::text::Locale::En, &error);
-                result.journal_failed = journal;
-                let message = ResultMessage { it, en };
-                if journal {
-                    result.journal = Some(message);
-                } else {
-                    result.failure = Some(message);
-                }
-            }
+            Err(error) => result.not_begun(engine, &error),
         }
     }
 
@@ -118,38 +108,19 @@ pub fn run_window_removal<E: RemovalEngine>(
         result.in_bin_at_most = !all_names && result.in_bin > 0;
         result.cancelled = matches!(outcome.stopped, Some(Stop::Cancelled))
             || (result.undone > 0 && progress.is_cancelled());
-        if let Some(stop @ Stop::Ledger { unrecorded, .. }) = &outcome.stopped {
-            let not_reached = outcome
-                .results
-                .iter()
-                .position(|done| matches!(done.status, Status::NotReached));
-            let index = if *unrecorded {
-                not_reached.unwrap_or(outcome.results.len()).checked_sub(1)
-            } else {
-                not_reached
-            };
-            let path = index
-                .and_then(|index| result.rows.get(index))
-                .map(|row| row.path.as_slice());
-            result.journal_failed = true;
-            result.journal = Some(ResultMessage::new(|locale| {
-                crate::text::result_stop(locale, stop, path)
-            }));
+        if let Some(stop @ Stop::Ledger { .. }) = &outcome.stopped {
+            let statuses = outcome.results.iter().map(|done| &done.status);
+            let path = stopped_at(stop, statuses)
+                .and_then(|at| result.rows.get(at))
+                .map(|row| row.path.clone());
+            result.stop(stop, path.as_deref());
         }
     }
     if let Some(error) = last_operation
         .as_ref()
         .and_then(|operated| engine.journal_finish_error(operated))
     {
-        result.journal_failed = true;
-        let earlier = result.journal.take();
-        result.journal = Some(ResultMessage::new(|locale| {
-            let last = crate::text::result_journal_finish(locale, error);
-            match &earlier {
-                Some(first) => format!("{} {last}", first.get(locale)),
-                None => last,
-            }
-        }));
+        result.add_journal(|locale| crate::text::result_journal_finish(locale, error));
     }
     for included in plan.included() {
         let row = ResultItem::included(
@@ -179,6 +150,7 @@ pub fn run_window_removal<E: RemovalEngine>(
         ));
         result.undone += 1;
     }
+    result.offer(engine, platform, last_operation.as_ref());
     Ok(Some(result))
 }
 

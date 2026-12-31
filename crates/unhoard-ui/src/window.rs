@@ -1496,6 +1496,9 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
             Hit::Review(ReviewControl::Mode(mode)) => {
                 state.controller.borrow_mut().start_review(mode, None)
             }
+            Hit::Review(ReviewControl::FollowUp(follow_up)) => {
+                state.controller.borrow_mut().start_follow_up(follow_up)
+            }
             Hit::Review(_) => return,
             Hit::ConfirmReview(id) => state.controller.borrow_mut().confirm_review(id),
             Hit::ClearSelection(generation) => state

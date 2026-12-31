@@ -9,7 +9,8 @@ use support::{Call, Harness, Refresh, opened, pair, target, tree};
 use unhoard_actions::{NoZip, Reason};
 use unhoard_app::host::HostError;
 use unhoard_app::removal::{
-    ArchiveProblem, RemovalMode, ReviewPage, ReviewRefusal, ReviewRow, ZipSpaceWarning,
+    ArchiveProblem, FollowUp, RemovalMode, ReviewKind, ReviewPage, ReviewRefusal, ReviewRow,
+    ZipSpaceWarning,
 };
 use unhoard_app::{
     CheckState, Command, Event, Phase, Problem, SortColumn, SortOrder, Submit, Viewport, Warning,
@@ -232,6 +233,165 @@ fn the_refresh_after_an_action_stops_on_cancel_and_on_closing() {
             finish.send(Refresh::Cancel(false)).unwrap();
         }
     }
+}
+
+/// Opens a result with both permanent actions, over a list that is up to date.
+fn open_result(h: &mut Harness) -> unhoard_app::removal::ReviewId {
+    open_and_check(h, &[(2, 1, b"binned", false, 8192)], &["binned"]);
+    request_review(h, RemovalMode::Recycle);
+    let id = review_page(h).id;
+    h.submit(Command::AnswerReview { id, accept: true });
+    let Call::ExecutedResult(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected execution");
+    };
+    let report = unhoard_app::removal::RemovalResult {
+        executed: true,
+        can_free: 1,
+        can_delete: 1,
+        in_bin: 8192,
+        ..Default::default()
+    };
+    finish.send(Ok(report)).unwrap();
+    let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    assert!(
+        !view.can_follow_up(FollowUp::FreeFromBin),
+        "still refreshing"
+    );
+    refreshed(h, Refresh::Keep);
+    id
+}
+
+fn refreshed(h: &mut Harness, refresh: Refresh) {
+    let Call::Refresh(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("expected the refresh after the action");
+    };
+    finish.send(refresh).unwrap();
+    h.until(|event| matches!(event, Event::Ready(_) | Event::Failed { .. }));
+}
+
+fn follow_up(result: unhoard_app::removal::ReviewId, follow_up: FollowUp) -> Command {
+    Command::FollowUp {
+        result,
+        follow_up,
+        limit: 8,
+    }
+}
+
+#[test]
+fn each_permanent_action_has_its_own_list_and_consent() {
+    let mut h = Harness::with_result();
+    let result = open_result(&mut h);
+
+    // Left without an answer, the result is as it was.
+    h.submit(follow_up(result, FollowUp::FreeFromBin));
+    let free = review_page(&mut h);
+    assert_eq!(free.kind, ReviewKind::FollowUp(FollowUp::FreeFromBin));
+    assert_eq!(h.app.submit(Command::Refresh), Submit::Ignored);
+    assert_eq!(h.app.submit(Command::CloseResult(result)), Submit::Ignored);
+    h.submit(Command::AnswerReview {
+        id: free.id,
+        accept: false,
+    });
+    let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    assert_eq!(view.result.unwrap().summary.in_bin, 8192);
+
+    // The yes to a list that was left is worth nothing for the other one.
+    h.submit(follow_up(result, FollowUp::DeleteSetAside));
+    let delete = review_page(&mut h);
+    assert_ne!(delete.id, free.id);
+    let stale = Command::AnswerReview {
+        id: free.id,
+        accept: true,
+    };
+    assert_eq!(h.app.submit(stale), Submit::Ignored);
+    assert!(h.calls.try_recv().is_err());
+
+    let answer = Command::AnswerReview {
+        id: delete.id,
+        accept: true,
+    };
+    h.submit(answer.clone());
+    let Call::FollowedUp(FollowUp::DeleteSetAside, finish) =
+        h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the confirmed action");
+    };
+    let report = unhoard_app::removal::RemovalResult {
+        executed: true,
+        can_free: 1,
+        in_bin: 8192,
+        freed: 4096,
+        ..Default::default()
+    };
+    finish.send(Ok(report)).unwrap();
+    let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    let page = view.result.unwrap();
+    assert_eq!(page.id, result);
+    assert_eq!((page.summary.in_bin, page.summary.freed), (8192, 4096));
+    refreshed(&mut h, Refresh::Keep);
+    assert_eq!(h.app.submit(answer), Submit::Ignored);
+    assert_eq!(
+        h.app.submit(follow_up(result, FollowUp::DeleteSetAside)),
+        Submit::Ignored
+    );
+
+    h.submit(Command::CloseResult(result));
+    worker_fence(&mut h);
+    assert!(matches!(h.calls.try_recv(), Ok(Call::ResultClosed)));
+    assert_eq!(
+        h.app.submit(follow_up(result, FollowUp::FreeFromBin)),
+        Submit::Ignored
+    );
+}
+
+#[test]
+fn a_permanent_action_that_ends_badly_says_so_and_offers_nothing_more() {
+    let mut h = Harness::with_result();
+    let result = open_result(&mut h);
+    h.submit(follow_up(result, FollowUp::FreeFromBin));
+    let id = review_page(&mut h).id;
+    h.submit(Command::AnswerReview { id, accept: true });
+    let Call::FollowedUp(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("expected the confirmed action");
+    };
+    // The host panics as well when nobody answers it.
+    drop(finish);
+    let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    let summary = view.result.unwrap().summary;
+    assert!(summary.failure.is_some());
+    assert_eq!((summary.can_free, summary.can_delete), (0, 0));
+    assert!(matches!(
+        h.calls.recv_timeout(Duration::from_secs(5)),
+        Ok(Call::ResultClosed)
+    ));
+    refreshed(&mut h, Refresh::Fail);
+    assert!(!h.app.view().can_follow_up(FollowUp::DeleteSetAside));
+}
+
+#[test]
+fn an_old_list_offers_only_what_is_in_the_bin() {
+    let mut h = Harness::with_result();
+    open_and_check(&mut h, &[(2, 1, b"binned", false, 8192)], &["binned"]);
+    request_review(&mut h, RemovalMode::Recycle);
+    let id = review_page(&mut h).id;
+    h.submit(Command::AnswerReview { id, accept: true });
+    let Call::ExecutedResult(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected execution");
+    };
+    finish
+        .send(Ok(unhoard_app::removal::RemovalResult {
+            executed: true,
+            can_free: 1,
+            can_delete: 1,
+            ..Default::default()
+        }))
+        .unwrap();
+    refreshed(&mut h, Refresh::Fail);
+    let view = h.app.view();
+    assert!(view.can_follow_up(FollowUp::FreeFromBin));
+    assert!(!view.can_follow_up(FollowUp::DeleteSetAside));
 }
 
 #[test]
@@ -602,7 +762,10 @@ fn a_stale_or_repeated_confirmation_never_executes() {
     );
     let zip = review_page(&mut h);
     assert_ne!(zip.id, recycle.id);
-    assert_eq!((zip.mode, zip.total, zip.actions), (RemovalMode::Zip, 2, 1));
+    assert_eq!(
+        (zip.kind, zip.total, zip.actions),
+        (RemovalMode::Zip.into(), 2, 1)
+    );
     assert!(matches!(
         zip.rows.as_slice(),
         [

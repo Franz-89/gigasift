@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -14,7 +14,8 @@ use unhoard_app::{
         VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
     },
     removal::{
-        RemovalConsent, RemovalError, RemovalMode, RemovalResult, ResultItem, ReviewDetails,
+        FinalItem, FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode,
+        RemovalResult, ResultItem, ReviewDetails, ReviewKind, ReviewRefusal, ReviewRow,
     },
     start_worker,
 };
@@ -26,7 +27,7 @@ use unhoard_core::{
 };
 
 use super::*;
-use unhoard_actions::{PlaceKind, Request};
+use unhoard_actions::{Irrevocable, PlaceKind, Request};
 
 #[path = "../../examples/support/review.rs"]
 mod review_fixture;
@@ -42,6 +43,8 @@ struct ReviewFixture {
     fail_after_confirmation: bool,
     panic_after_confirmation: bool,
     result_rows: bool,
+    /// The last permanent actions that were confirmed.
+    followed: Arc<Mutex<Vec<FollowUp>>>,
 }
 
 #[derive(Default)]
@@ -58,6 +61,7 @@ pub(crate) struct Fixture {
     walk: bool,
     selection_folders: bool,
     removal: Option<ReviewFixture>,
+    refresh_works: bool,
 }
 
 impl Host for Fixture {
@@ -263,6 +267,9 @@ impl Host for Fixture {
         if self.discard {
             scan.outcome = None;
         }
+        if self.refresh_works {
+            return Ok(());
+        }
         Err(HostError::ReadFailed("fixture".into()))
     }
 
@@ -273,6 +280,27 @@ impl Host for Fixture {
             }
         }
         Ok(())
+    }
+
+    fn follow_up(
+        &mut self,
+        _: &OpenedScan,
+        follow_up: FollowUp,
+        report: &mut RemovalResult,
+        _: Arc<Progress>,
+        review: &mut dyn FnMut(&FollowUpDetails) -> Option<Irrevocable>,
+    ) -> Result<bool, RemovalError> {
+        if review(&follow_up_details(follow_up)).is_none() {
+            return Ok(false);
+        }
+        let fixture = self.removal.as_ref().unwrap();
+        fixture.followed.lock().unwrap().push(follow_up);
+        report.freed += 8192;
+        match follow_up {
+            FollowUp::FreeFromBin => report.can_free = 0,
+            FollowUp::DeleteSetAside => report.can_delete = 0,
+        }
+        Ok(true)
     }
 
     fn remove(
@@ -341,6 +369,8 @@ impl Host for Fixture {
                     undone,
                     rows,
                     executed: true,
+                    can_free: 1,
+                    can_delete: 1,
                     ..RemovalResult::default()
                 });
             }
@@ -712,6 +742,48 @@ fn check_named(controller: &mut Controller, name: &str) {
     });
 }
 
+/// The list of a permanent action, with something that it leaves out.
+fn follow_up_details(follow_up: FollowUp) -> FollowUpDetails {
+    let path = |name: &str| {
+        vec![
+            b"V:\\".to_vec(),
+            b"Winter workshop".to_vec(),
+            name.as_bytes().to_vec(),
+        ]
+    };
+    let aside = follow_up == FollowUp::DeleteSetAside;
+    let item = |name, space, is_directory, zipped| {
+        ReviewRow::Final(FinalItem {
+            follow_up,
+            path: path(name),
+            space,
+            is_directory,
+            zipped,
+            warnings: Vec::new(),
+            refused_by_bin: aside.then_some(unhoard_actions::NoBin::TooLarge),
+        })
+    };
+    let left_out = ReviewRow::Refused {
+        path: Some(path("Loose sketches.txt")),
+        reason: if aside {
+            ReviewRefusal::Lost(unhoard_actions::Loss::Changed)
+        } else {
+            ReviewRefusal::NoReceipt
+        },
+    };
+    FollowUpDetails {
+        follow_up,
+        rows: vec![
+            item("Project sketches", 24 << 20, aside, !aside),
+            item("Draft poster.png", 8 << 20, false, false),
+            left_out,
+        ],
+        actions: 2,
+        space: 32 << 20,
+        all_names: true,
+    }
+}
+
 fn ready_review(controller: &mut Controller) {
     show_review_rows(controller, 24);
 }
@@ -818,7 +890,51 @@ fn review_pictures(locale: Locale) -> [(&'static str, Model); 12] {
     ]
 }
 
-fn result_pictures(locale: Locale, base: &Model) -> [(&'static str, Model); 7] {
+fn follow_up_pictures(locale: Locale, base: &Model) -> Vec<(&'static str, Model)> {
+    use crate::{chrome::Layout, gfx::Text, metrics::Dpi, review::Review, review::ReviewWork};
+    use unhoard_app::Viewport;
+
+    let dpi = Dpi::new(96);
+    let mut measure = Text::new().unwrap();
+    let id = base.review.as_ref().unwrap().id.unwrap();
+    let mut pictures = Vec::new();
+    for (scene, follow_up) in [
+        ("final-free", FollowUp::FreeFromBin),
+        ("final-delete", FollowUp::DeleteSetAside),
+        ("final-delete-narrow", FollowUp::DeleteSetAside),
+    ] {
+        let mut model = base.clone();
+        model.focus = Focus::Review(ReviewControl::Back);
+        let details = follow_up_details(follow_up);
+        let page = |limit| details.page(id, Viewport { first: 0, limit });
+        let mut review = Review::new(ReviewKind::FollowUp(follow_up), model.focus, None);
+        review.id = Some(id);
+        review.receive(locale, page(0));
+        review.behind = model.review.take().map(Box::new);
+        model.review = Some(review);
+        let layout = Layout::new(picture_size(scene, dpi), dpi, &model, &mut measure);
+        let limit = layout.review.unwrap().limit;
+        assert!(limit > 0);
+        let review = model.review.as_mut().unwrap();
+        review.resize(limit);
+        review.receive(locale, page(limit));
+        assert!(review.confirmable().is_some());
+        pictures.push((scene, model));
+    }
+    let mut running = pictures[1].1.clone();
+    running.review.as_mut().unwrap().work = Some(ReviewWork {
+        items: 1,
+        stop: None,
+    });
+    running.focus = Focus::Review(ReviewControl::Cancel);
+    pictures.push(("final-running", running));
+    let mut focused = pictures[1].1.clone();
+    focused.focus = Focus::Review(ReviewControl::Confirm);
+    pictures.push(("final-focus-confirm", focused));
+    pictures
+}
+
+fn result_pictures(locale: Locale, base: &Model) -> [(&'static str, Model); 9] {
     use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
     use unhoard_actions::{Failure, NoBin, Skip, Status};
     use unhoard_app::{Viewport, removal::ResultMessage};
@@ -886,9 +1002,16 @@ fn result_pictures(locale: Locale, base: &Model) -> [(&'static str, Model); 7] {
         rows: vec![archive, zipped],
         ..RemovalResult::default()
     };
+    let offers = RemovalResult {
+        can_free: 1,
+        can_delete: 1,
+        ..partial.clone()
+    };
     let dpi = Dpi::new(96);
     let mut measure = Text::new().unwrap();
     [
+        ("result-offers", &offers, Phase::Ready),
+        ("result-offers-narrow", &offers, Phase::Ready),
         ("result-done", &all, Phase::Ready),
         ("result-partly-done", &partial, Phase::Ready),
         ("result-cancelled", &cancelled, Phase::Ready),
@@ -991,6 +1114,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
         .unwrap()
         .1;
     let results = result_pictures(locale, base);
+    let finals = follow_up_pictures(locale, &results[0].1);
     [
         ("volumes", volumes.clone()),
         ("drives-restart", restart.clone()),
@@ -1016,6 +1140,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     .into_iter()
     .chain(reviews)
     .chain(results)
+    .chain(finals)
     .collect()
 }
 
@@ -1447,6 +1572,102 @@ fn review_accessibility_reads_the_last_row_and_safe_full_path() {
         let after = snapshot(&controller.model, &mut measure);
         assert!(accessibility_intent(&after, AccessAction::Invoke(confirm)).is_none());
     }
+}
+
+#[test]
+fn permanent_prompts_focus_the_safe_button() {
+    use crate::{
+        input::{InputIntent, Key},
+        review::review_intent,
+        uia::{AccessAction, AccessId, accessibility_intent},
+    };
+
+    let followed = Arc::new(Mutex::new(Vec::new()));
+    let mut controller = create(
+        Locale::En,
+        Fixture {
+            wide_rows: Some(3),
+            refresh_works: true,
+            removal: Some(ReviewFixture {
+                result_rows: true,
+                followed: Arc::clone(&followed),
+                ..ReviewFixture::default()
+            }),
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    let row = controller.model.pages.row(0).unwrap().key;
+    controller.command(Command::ToggleChecked {
+        row,
+        make_current: false,
+    });
+    until(&mut controller, |model| model.view.selection.count == 1);
+    controller.start_review(RemovalMode::Recycle, None);
+    ready_review(&mut controller);
+    let result = controller.model.review.as_ref().unwrap().id.unwrap();
+    controller.confirm_review(result);
+    let mut expired = Vec::new();
+    for follow_up in [FollowUp::DeleteSetAside, FollowUp::FreeFromBin] {
+        until(&mut controller, |model| {
+            model.showing_result() && model.can_follow_up(follow_up)
+        });
+        let button = Focus::Review(ReviewControl::FollowUp(follow_up));
+        // The key that opened the last list, still held, opens nothing from the result.
+        assert_eq!(controller.model.focus, Focus::Review(ReviewControl::Close));
+        controller.model.focus = button;
+        let intent = review_intent(Key::Enter, controller.model.review_input().unwrap());
+        assert_eq!(intent, Some(InputIntent::Press(button)));
+        assert!(!intent.unwrap().accepts_repeat());
+        controller.start_follow_up(follow_up);
+        ready_review(&mut controller);
+
+        let id = controller.model.review.as_ref().unwrap().confirmable();
+        let id = id.unwrap();
+        assert_ne!(id, result);
+        assert_eq!(controller.model.focus, Focus::Review(ReviewControl::Back));
+        for key in [Key::Enter, Key::Space, Key::Escape, Key::AltLeft] {
+            assert_eq!(
+                review_intent(key, controller.model.review_input().unwrap()),
+                Some(InputIntent::Press(Focus::Review(ReviewControl::Back)))
+            );
+        }
+        controller.model.focus = Focus::Review(ReviewControl::Confirm);
+        let confirm = review_intent(Key::Enter, controller.model.review_input().unwrap());
+        assert_eq!(confirm, Some(InputIntent::ConfirmReview(id)));
+        assert!(!confirm.unwrap().accepts_repeat());
+        let snapshot = action_snapshot(&controller.model);
+        for &old in &expired {
+            let action = AccessAction::Invoke(AccessId::ReviewConfirm(old));
+            assert_eq!(accessibility_intent(&snapshot, action), None);
+        }
+
+        // Refreshing waits for the result to be closed, and going back finds it again.
+        controller.refresh(crate::model::RefreshTrigger::Manual, Instant::now());
+        controller.leave_review();
+        assert!(controller.model.showing_result());
+        assert_eq!(controller.model.focus, button);
+        controller.confirm_review(id);
+        expired.push(id);
+
+        controller.start_follow_up(follow_up);
+        ready_review(&mut controller);
+        controller.confirm_review(id);
+        assert!(!controller.model.removing());
+        let id = controller.model.review.as_ref().unwrap().id.unwrap();
+        controller.confirm_review(id);
+        assert!(controller.model.removing());
+        expired.push(id);
+        until(&mut controller, Model::showing_result);
+        let count = followed.lock().unwrap().len();
+        assert_eq!(followed.lock().unwrap()[count - 1], follow_up);
+        assert_eq!(count, expired.len() / 2);
+        assert!(!controller.model.can_follow_up(follow_up));
+        assert_eq!(controller.model.review.as_ref().unwrap().id, Some(result));
+        ready_review(&mut controller);
+    }
+    controller.close_result(Instant::now());
+    assert!(controller.model.review.is_none());
 }
 
 #[test]

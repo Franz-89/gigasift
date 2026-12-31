@@ -116,6 +116,149 @@ fn window_removal_moves_and_logs_the_reviewed_item() {
     );
 }
 
+/// The host of the window on a folder of the disk, as its worker calls it.
+struct Window {
+    host: unhoard_win::app_host::WinHost,
+    target: unhoard_app::host::ScanTarget,
+    scan: unhoard_app::host::OpenedScan,
+}
+
+impl Window {
+    fn new(disk: &Disk, folder: &Path) -> Self {
+        use unhoard_app::host::{Host, ScanTarget};
+
+        log_on_a_virtual_disk(disk);
+        use_the_bin();
+        let target = ScanTarget::Folder {
+            path: folder.as_os_str().as_encoded_bytes().to_vec(),
+        };
+        let mut host = unhoard_win::app_host::WinHost::with_store(None);
+        let scan = host.open_scan(&target, Self::signals()).unwrap();
+        Self { host, target, scan }
+    }
+
+    fn signals() -> unhoard_app::host::ScanSignals {
+        unhoard_app::host::ScanSignals {
+            progress: Arc::default(),
+            fallback: std::sync::mpsc::channel().0,
+        }
+    }
+
+    /// Moves a file to the Bin as an operation of its own, and refreshes as the worker does.
+    fn remove(&mut self, name: &str) -> unhoard_app::removal::RemovalResult {
+        use unhoard_app::host::Host;
+        use unhoard_app::removal::{RemovalConsent, RemovalMode};
+
+        let tree = &self.scan.outcome.as_ref().unwrap().tree;
+        let node = tree
+            .children(tree.root())
+            .find(|&node| tree.name(node) == name.as_bytes())
+            .unwrap();
+        let request = Request {
+            node,
+            choice: Choice::Recycle,
+        };
+        let report = self
+            .host
+            .remove(
+                &mut self.scan,
+                &[request],
+                RemovalMode::Recycle,
+                Arc::default(),
+                &mut |_| Some(RemovalConsent::confirmed_by_user()),
+            )
+            .unwrap()
+            .unwrap();
+        self.host
+            .refresh_scan(&self.target, &mut self.scan, Self::signals())
+            .unwrap();
+        report
+    }
+
+    /// Says yes only to a list with that one name.
+    fn follow_up(
+        &mut self,
+        follow_up: unhoard_app::removal::FollowUp,
+        report: &mut unhoard_app::removal::RemovalResult,
+        name: &str,
+        consent: bool,
+    ) -> bool {
+        use unhoard_app::host::Host;
+        use unhoard_app::removal::ReviewRow;
+
+        let progress = Arc::default();
+        let scan = &self.scan;
+        self.host
+            .follow_up(scan, follow_up, report, progress, &mut |details| {
+                assert_eq!(details.actions, 1);
+                assert!(matches!(&details.rows[..], [ReviewRow::Final(item)]
+                        if item.path.last().unwrap() == name.as_bytes()));
+                consent.then(Irrevocable::confirmed_by_user)
+            })
+            .unwrap()
+    }
+}
+
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn window_frees_only_what_its_last_operation_moved() {
+    use unhoard_app::removal::FollowUp::FreeFromBin;
+
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let earlier = written(folder.join("earlier.txt"), 8192);
+    let last = written(folder.join("last.txt"), 8192);
+    let mut window = Window::new(&disk, &folder);
+    window.remove("earlier.txt");
+    let mut report = window.remove("last.txt");
+    let both = [earlier.clone(), last.clone()];
+    assert_eq!(disk.fate(&both), Fate::in_bin(2));
+    if disk.file_system == "exFAT" {
+        // Its ids do not stay with the files: what is in the Bin cannot be known again for sure.
+        assert_eq!((report.can_free, report.can_delete), (0, 0));
+        return;
+    }
+    assert_eq!((report.can_free, report.can_delete), (1, 0));
+
+    assert!(!window.follow_up(FreeFromBin, &mut report, "last.txt", false));
+    assert_eq!(disk.fate(&both), Fate::in_bin(2));
+
+    assert!(window.follow_up(FreeFromBin, &mut report, "last.txt", true));
+    assert_eq!(disk.fate(&[earlier]), Fate::in_bin(1));
+    assert_eq!(disk.fate(&[last]).gone, 1);
+    assert_eq!((report.completed, report.undone, report.in_bin), (1, 0, 0));
+    assert!(report.freed >= 8192 && !report.journal_failed);
+    assert_eq!((report.can_free, report.can_delete), (0, 0));
+}
+
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn window_deletes_for_good_only_what_the_bin_refused() {
+    use unhoard_app::removal::FollowUp::DeleteSetAside;
+
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let earlier = written(folder.join("earlier.txt"), 8192);
+    let last = written(folder.join("last.txt"), 8192);
+    let neighbour = written(folder.join("neighbour.txt"), 25);
+    let mut window = Window::new(&disk, &folder);
+    window.remove("earlier.txt");
+    set_volume("NukeOnDelete", 1);
+    let mut report = window.remove("last.txt");
+    assert_eq!((report.can_free, report.can_delete), (0, 1));
+
+    assert!(!window.follow_up(DeleteSetAside, &mut report, "last.txt", false));
+    assert!(there(&last));
+
+    assert!(window.follow_up(DeleteSetAside, &mut report, "last.txt", true));
+    assert_eq!(disk.fate(&[last]).gone, 1);
+    assert_eq!(disk.fate(&[earlier]), Fate::in_bin(1));
+    assert!(there(&neighbour));
+    assert_eq!((report.completed, report.undone, report.in_bin), (1, 0, 0));
+    assert!(report.freed >= 8192 && !report.journal_failed);
+    assert_eq!((report.can_free, report.can_delete), (0, 0));
+}
+
 /// A folder of the disk, scanned.
 struct Scanned {
     folder: PathBuf,
