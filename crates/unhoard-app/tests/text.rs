@@ -1,3 +1,4 @@
+use unhoard_app::CheckState;
 use unhoard_app::host::LocalDateTime;
 use unhoard_app::removal::RemovalMode;
 use unhoard_app::suggest::Suggested;
@@ -161,6 +162,7 @@ const RULES: [RuleId; 20] = [
 fn suggested(rule: RuleId, level: Level, action: Action) -> Suggested {
     Suggested {
         index: 0,
+        check: CheckState::Empty,
         rule,
         level,
         action,

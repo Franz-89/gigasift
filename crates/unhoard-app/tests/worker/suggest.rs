@@ -1,10 +1,13 @@
 //! Suggestions looked for beside the view.
 
 use super::support::{CLOUD, Call, Harness, InUse, Refresh, opened, target, tree};
-use unhoard_app::suggest::{SeekStep, SuggestId, SuggestionPage, SuggestionRow, Suggestions};
-use unhoard_app::{Command, Event, Problem, SortColumn, SortOrder, Submit, Viewport};
+use unhoard_app::removal::RemovalMode;
+use unhoard_app::suggest::{
+    SeekStep, SuggestId, Suggested, SuggestionPage, SuggestionRow, Suggestions,
+};
+use unhoard_app::{CheckState, Command, Event, Problem, SortColumn, SortOrder, Submit, Viewport};
 use unhoard_core::tree::Tree;
-use unhoard_rules::Level;
+use unhoard_rules::{Level, RuleId};
 
 const MIB: u64 = 1 << 20;
 
@@ -18,12 +21,46 @@ fn sample() -> Tree {
 }
 
 fn ready(drive: u64) -> Harness {
+    ready_with(drive, sample())
+}
+
+fn ready_with(drive: u64, tree: Tree) -> Harness {
     let mut h = Harness::new();
     let target = target(drive);
     let (_, release) = h.open(&target);
-    release.send(Ok(opened(target, sample(), false))).unwrap();
+    release.send(Ok(opened(target, tree, false))).unwrap();
     h.ready();
     h
+}
+
+/// Looks for suggestions when nothing is in use.
+fn suggestions(h: &mut Harness) -> SuggestionPage {
+    h.submit(Command::Suggest { limit: 9 });
+    asked(h).send(InUse::No).unwrap();
+    found(h)
+}
+
+fn toggle(h: &mut Harness, id: SuggestId, index: u32, item: Option<u32>) -> SuggestionPage {
+    h.submit(Command::ToggleSuggestion { id, index, item });
+    found(h)
+}
+
+fn selected(h: &mut Harness) -> (u64, u64) {
+    h.submit(Command::ListVolumes);
+    let selection = h
+        .until(|event| matches!(event, Event::Volumes { .. }))
+        .selection;
+    (selection.count, selection.allocated)
+}
+
+fn suggested(page: &SuggestionPage, rule: RuleId) -> &Suggested {
+    page.rows
+        .iter()
+        .find_map(|row| match row {
+            SuggestionRow::Suggestion(suggested) if suggested.rule == rule => Some(suggested),
+            _ => None,
+        })
+        .unwrap()
 }
 
 fn asked(h: &Harness) -> std::sync::mpsc::Sender<InUse> {
@@ -80,7 +117,7 @@ fn pages_and_sorting_answer_while_suggestions_are_sought() {
         page.rows[..],
         [
             SuggestionRow::Level { level: Level::Safe, bytes, suggestions: 1 },
-            SuggestionRow::Suggestion(suggested),
+            SuggestionRow::Suggestion(ref suggested),
         ] if bytes == 4 * MIB && suggested.items == 2 && !suggested.open
     ));
 
@@ -201,4 +238,166 @@ fn a_search_that_panics_is_an_error_and_leaves_the_tree() {
     h.submit(Command::Suggest { limit: 9 });
     asked(&h).send(InUse::No).unwrap();
     assert_eq!(found(&mut h).summary.safe, 4 * MIB);
+}
+
+#[test]
+fn only_safe_suggestions_are_checked_and_only_once() {
+    let mut h = ready_with(
+        1,
+        tree(&[
+            (2, 1, b"Temp", true, 0),
+            (3, 2, b"small", false, MIB),
+            (4, 2, b"large", false, 3 * MIB),
+            (5, 1, b"old", false, 2 * MIB),
+        ]),
+    );
+    let page = suggestions(&mut h);
+    assert_eq!(page.summary.preselected, 2);
+    let temp = suggested(&page, RuleId::TempFiles);
+    let (index, old) = (temp.index, suggested(&page, RuleId::OldDownloads));
+    assert_eq!(
+        (&temp.check, &old.check),
+        (&CheckState::Checked, &CheckState::Empty)
+    );
+    let old = old.index;
+    assert_eq!(selected(&mut h), (2, 4 * MIB));
+
+    // One item less, and the group says so. Showing it again does not bring the item back.
+    let page = toggle(&mut h, page.id, index, Some(0));
+    assert_eq!(suggested(&page, RuleId::TempFiles).check, CheckState::Mixed);
+    h.submit(Command::SuggestPage {
+        id: page.id,
+        viewport: Viewport { first: 0, limit: 9 },
+    });
+    found(&mut h);
+    assert_eq!(selected(&mut h), (1, MIB));
+
+    // The box of the group fills it, then empties it.
+    let page = toggle(&mut h, page.id, index, None);
+    assert_eq!(
+        suggested(&page, RuleId::TempFiles).check,
+        CheckState::Checked
+    );
+    toggle(&mut h, page.id, index, None);
+    assert_eq!(selected(&mut h), (0, 0));
+
+    let page = toggle(&mut h, page.id, old, None);
+    assert_eq!(
+        suggested(&page, RuleId::OldDownloads).check,
+        CheckState::Checked
+    );
+    assert_eq!(selected(&mut h), (1, 2 * MIB));
+
+    // The boxes follow a selection that is emptied elsewhere.
+    h.submit(Command::ClearSelection {
+        generation: h.app.view().scan.unwrap().generation,
+    });
+    let page = found(&mut h);
+    assert_eq!(
+        suggested(&page, RuleId::OldDownloads).check,
+        CheckState::Empty
+    );
+}
+
+#[test]
+fn a_suggestion_inside_a_checked_folder_is_not_counted_twice() {
+    let mut h = ready(1);
+    let row = h.row("Temp").key;
+    h.submit(Command::ToggleChecked {
+        row,
+        make_current: false,
+    });
+    let page = suggestions(&mut h);
+    assert_eq!(page.summary.preselected, 0);
+    assert_eq!(selected(&mut h), (1, 4 * MIB));
+    let temp = suggested(&page, RuleId::TempFiles);
+    assert_eq!(temp.check, CheckState::Checked);
+
+    // Its box cannot take anything out of the folder, and says which one.
+    h.submit(Command::ToggleSuggestion {
+        id: page.id,
+        index: temp.index,
+        item: None,
+    });
+    h.until(|event| matches!(event, Event::Covered(text) if text.contains("Temp")));
+    assert_eq!(selected(&mut h), (1, 4 * MIB));
+}
+
+#[test]
+fn an_information_can_never_be_checked() {
+    let mut h = ready_with(
+        1,
+        tree(&[
+            (2, 1, b"Temp", true, 0),
+            (3, 2, b"small", false, MIB),
+            (4, 1, b"system", false, 8 * MIB),
+        ]),
+    );
+    let page = suggestions(&mut h);
+    let system = suggested(&page, RuleId::VirtualMemory);
+    assert_eq!(system.check, CheckState::Unavailable);
+    let index = system.index;
+    for item in [None, Some(0), Some(9)] {
+        toggle(&mut h, page.id, index, item);
+    }
+    assert_eq!(selected(&mut h), (1, MIB));
+}
+
+#[test]
+fn a_suggested_zip_leaves_the_selection_alone_and_waits_for_what_goes_first() {
+    let mut h = ready_with(
+        1,
+        tree(&[
+            (3, 1, b"still", true, 0),
+            (4, 3, b"child", false, 4096),
+            (5, 1, b"project", true, 0),
+            (6, 5, b"built", true, 0),
+            (7, 1, b"Temp", true, 0),
+            (8, 7, b"small", false, MIB),
+        ]),
+    );
+    let page = suggestions(&mut h);
+    let generation = h.app.view().scan.unwrap().generation;
+    let zips: Vec<_> = page
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            SuggestionRow::Suggestion(zip) if zip.rule == RuleId::StillFolders => {
+                Some((zip.index, zip.waits_for, zip.check.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(zips.len(), 2);
+    assert!(zips.iter().all(|zip| zip.2 == CheckState::Unavailable));
+    let zip = |waits: u64| Command::ReviewSuggestedZip {
+        generation,
+        id: page.id,
+        index: zips.iter().find(|zip| zip.1 == waits).unwrap().0,
+        limit: 9,
+    };
+
+    h.submit(zip(1));
+    h.until(|event| {
+        matches!(
+            event,
+            Event::ReviewFinished {
+                result: Ok(None),
+                ..
+            }
+        )
+    });
+    assert!(h.app.view().review.is_none());
+
+    h.submit(zip(0));
+    let view = h.until(|event| matches!(event, Event::ReviewPage(_)));
+    let review = view.review.unwrap();
+    assert_eq!((review.kind, review.actions), (RemovalMode::Zip.into(), 1));
+    h.submit(Command::AnswerReview {
+        id: review.id,
+        accept: false,
+    });
+    let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    assert!(matches!(view.suggestions, Suggestions::Found(_)));
+    assert_eq!(selected(&mut h), (1, MIB));
 }

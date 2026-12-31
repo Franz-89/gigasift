@@ -25,7 +25,10 @@ use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, Progress, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
-use unhoard_rules::{Answer, Facts, Outcome, Place, PlaceKind, Question, Thresholds};
+use unhoard_rules::{
+    Action as Proposed, Answer, Evidence, Facts, Level, Outcome, Place, PlaceKind, Question,
+    RuleId, Suggestion, Thresholds,
+};
 
 pub enum Call {
     Open(
@@ -54,6 +57,46 @@ pub enum InUse {
 
 /// The drive of a cloud service.
 pub const CLOUD: u64 = 77;
+
+/// Suggestions that the real rules make only of large or special items, told by the name.
+fn invented(tree: &Tree) -> impl Iterator<Item = Suggestion> + '_ {
+    tree.children(tree.root()).filter_map(|node| {
+        let (rule, level, action, after) = match tree.name(node) {
+            b"still" => (RuleId::StillFolders, Level::Review, Proposed::Zip, vec![]),
+            b"project" => {
+                let after = tree.children(node).collect();
+                (RuleId::StillFolders, Level::Review, Proposed::Zip, after)
+            }
+            b"old" => (
+                RuleId::OldDownloads,
+                Level::Review,
+                Proposed::Delete,
+                vec![],
+            ),
+            b"system" => (
+                RuleId::VirtualMemory,
+                Level::Info,
+                Proposed::Explain,
+                vec![],
+            ),
+            _ => return None,
+        };
+        Some(Suggestion {
+            rule,
+            level,
+            action,
+            nodes: vec![node],
+            bytes: tree.totals(node).allocated,
+            after,
+            evidence: Evidence {
+                app: None,
+                days_still: None,
+                use_unchecked: false,
+            },
+            synced: false,
+        })
+    })
+}
 
 struct FakeSuggester(Sender<Call>);
 
@@ -95,7 +138,7 @@ impl SuggestionFacts for FakeFacts {
                 kind: PlaceKind::Temp,
             })
             .collect();
-        unhoard_rules::suggest(
+        let mut outcome = unhoard_rules::suggest(
             tree,
             &Facts {
                 now: SCANNED_AT + 400 * 86_400,
@@ -109,7 +152,9 @@ impl SuggestionFacts for FakeFacts {
                 unreadable: &[],
                 whole_volume: true,
             },
-        )
+        );
+        outcome.suggestions.extend(invented(tree));
+        outcome
     }
 
     fn answers_in_use(&self, _: &Tree, nodes: &[NodeId], _: Instant) -> Vec<Answer> {

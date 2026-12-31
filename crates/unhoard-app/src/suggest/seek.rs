@@ -14,7 +14,9 @@ use super::{Settled, ZipCount, largest_first, settle, sum};
 use crate::Viewport;
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan};
+use crate::selection::{CheckState, Selection};
 use crate::session::Problem;
+use crate::text::Locale;
 
 /// Goes to the thread that looks for suggestions, away from the [`Host`].
 pub trait Suggester: Send {
@@ -91,6 +93,8 @@ pub struct SuggestionSummary {
     pub safe: u64,
     pub review: u64,
     pub info: u64,
+    /// The items that the end of the search put in the selection.
+    pub preselected: u64,
     /// The folders that could have been zipped and were not estimated in time.
     pub not_estimated: u64,
     /// A cloud service shown as a disk gets no suggestions.
@@ -119,6 +123,8 @@ pub enum SuggestionRow {
     Item {
         /// The [`Suggested::index`] it belongs to.
         suggestion: u32,
+        item: u32,
+        check: CheckState,
         name: String,
         path: String,
         bytes: u64,
@@ -126,9 +132,12 @@ pub enum SuggestionRow {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Suggested {
     pub index: u32,
+    /// [`CheckState::Unavailable`] for what is only explained and for a zip, which has a review
+    /// of its own.
+    pub check: CheckState,
     pub rule: RuleId,
     pub level: Level,
     pub action: Action,
@@ -166,6 +175,7 @@ impl Found {
                 safe: sum(suggestions, Level::Safe),
                 review: sum(suggestions, Level::Review),
                 info: sum(suggestions, Level::Info),
+                preselected: 0,
                 not_estimated: settled.not_estimated as u64,
                 cloud_drive: facts.cloud_drive(),
                 whole_volume: facts.whole_volume(),
@@ -213,13 +223,60 @@ impl Found {
         changed
     }
 
-    pub fn page(
+    /// Whether the selection may take what is suggested.
+    fn checkable(&self, index: usize) -> bool {
+        let suggestion = &self.settled.outcome.suggestions[index];
+        suggestion.level != Level::Info
+            && matches!(suggestion.action, Action::Delete | Action::Choose)
+    }
+
+    pub fn preselect(&mut self, tree: &Tree, selection: &mut Selection) {
+        for (index, suggestion) in self.settled.outcome.suggestions.iter().enumerate() {
+            if suggestion.level == Level::Safe && self.checkable(index) {
+                self.summary.preselected += selection.add_all(tree, &self.nodes[index]);
+            }
+        }
+    }
+
+    /// Of a whole suggestion or of one item. Fails with the checked folder around it.
+    pub fn toggle(
         &self,
-        id: SuggestId,
         tree: &Tree,
-        host: &dyn Host,
-        viewport: Viewport,
-    ) -> SuggestionPage {
+        selection: &mut Selection,
+        index: u32,
+        item: Option<u32>,
+    ) -> Result<(), NodeId> {
+        let index = index as usize;
+        let Some(nodes) = self.nodes.get(index).filter(|_| self.checkable(index)) else {
+            return Ok(());
+        };
+        match item {
+            Some(item) => match nodes.get(item as usize) {
+                Some(&node) => selection.toggle(tree, node),
+                None => Ok(()),
+            },
+            None if selection.check_all(tree, nodes) == CheckState::Checked => {
+                selection.remove_all(tree, nodes)
+            }
+            None => {
+                selection.add_all(tree, nodes);
+                Ok(())
+            }
+        }
+    }
+
+    /// The folders of a zip that has nothing to wait for.
+    pub fn zip(&self, index: u32) -> &[NodeId] {
+        let index = index as usize;
+        match self.settled.outcome.suggestions.get(index) {
+            Some(suggestion) if suggestion.action == Action::Zip && suggestion.after.is_empty() => {
+                &self.nodes[index]
+            }
+            _ => &[],
+        }
+    }
+
+    pub fn page(&self, id: SuggestId, shown_in: &Shown<'_>, viewport: Viewport) -> SuggestionPage {
         let total = self.rows.len() as u64;
         let count = Viewport {
             first: 0,
@@ -235,12 +292,18 @@ impl Found {
             total,
             rows: shown
                 .iter()
-                .map(|&place| self.row(tree, host, place))
+                .map(|&place| self.row(shown_in, place))
                 .collect(),
         }
     }
 
-    fn row(&self, tree: &Tree, host: &dyn Host, place: Place) -> SuggestionRow {
+    fn row(&self, shown: &Shown<'_>, place: Place) -> SuggestionRow {
+        let &Shown {
+            tree,
+            host,
+            selection,
+            locale,
+        } = shown;
         let suggestions = &self.settled.outcome.suggestions;
         match place {
             Place::Level(level) => SuggestionRow::Level {
@@ -259,6 +322,12 @@ impl Found {
                 let suggestion = &suggestions[index];
                 SuggestionRow::Suggestion(Suggested {
                     index: index as u32,
+                    check: match selection {
+                        Some(selection) if self.checkable(index) => {
+                            selection.check_all(tree, &self.nodes[index])
+                        }
+                        _ => CheckState::Unavailable,
+                    },
                     rule: suggestion.rule,
                     level: suggestion.level,
                     action: suggestion.action,
@@ -275,6 +344,13 @@ impl Found {
                 let path: Vec<_> = tree.path(node).into_iter().map(<[u8]>::to_vec).collect();
                 SuggestionRow::Item {
                     suggestion: index as u32,
+                    item: item as u32,
+                    check: match selection {
+                        Some(selection) if self.checkable(index) => {
+                            selection.check_node(tree, node, locale)
+                        }
+                        _ => CheckState::Unavailable,
+                    },
                     name: display_name(tree.name(node)),
                     path: host.display_path(&path),
                     bytes: tree.totals(node).allocated,
@@ -285,6 +361,14 @@ impl Found {
             }
         }
     }
+}
+
+/// What the rows are written from.
+pub(crate) struct Shown<'a> {
+    pub tree: &'a Tree,
+    pub host: &'a dyn Host,
+    pub selection: Option<&'a Selection>,
+    pub locale: Locale,
 }
 
 pub(crate) enum Seen {
