@@ -231,6 +231,22 @@ fn folder_cells_use_branch_totals_and_display_names() {
 }
 
 #[test]
+fn shares_inside_a_folder_are_of_the_whole_scan() {
+    let mut builder = TreeBuilder::new(1, b"root");
+    add(&mut builder, 2, 1, b"folder", true, 0, i64::MIN);
+    add(&mut builder, 3, 2, b"file", false, 25_000, i64::MIN);
+    add(&mut builder, 4, 2, b"tiny", false, 1, i64::MIN);
+    add(&mut builder, 5, 2, b"empty", false, 0, i64::MIN);
+    add(&mut builder, 6, 1, b"other", false, 74_999, i64::MIN);
+    let tree = builder.finish();
+    let mut rows = FolderRows::new(GENERATION, SortOrder::default());
+    assert!(rows.set_open(&tree, key(1), true));
+    let shown = page(&rows, &tree, 0, 9).rows;
+    let shares: Vec<_> = shown.iter().map(|row| row.cells.share.as_str()).collect();
+    assert_eq!(shares, ["74.99%", "25.00%", "25.00%", "<0.01%", "0.00%"]);
+}
+
+#[test]
 fn only_visible_branches_of_this_generation_can_change() {
     let mut builder = TreeBuilder::new(1, b"root");
     add(&mut builder, 2, 1, b"outer", true, 0, i64::MIN);
@@ -472,17 +488,14 @@ fn flatten(tree: &Tree, opened: &HashSet<NodeId>, sort: SortOrder, out: &mut Vec
 }
 
 fn sorted_children(tree: &Tree, parent: NodeId, sort: SortOrder) -> Vec<NodeId> {
-    let parent_size = tree.totals(parent).allocated;
     let mut children: Vec<_> = tree.children(parent).collect();
     children.sort_by(|&a, &b| {
         let left = tree.totals(a);
         let right = tree.totals(b);
-        let share = |bytes| (u128::from(bytes) * 10_000) / u128::from(parent_size.max(1));
         let by_name = tree.name(a).cmp(tree.name(b));
         let order = match sort.column {
             SortColumn::Name => by_name,
-            SortColumn::Allocated => left.allocated.cmp(&right.allocated),
-            SortColumn::Share => share(left.allocated).cmp(&share(right.allocated)),
+            SortColumn::Allocated | SortColumn::Share => left.allocated.cmp(&right.allocated),
             SortColumn::Files => left.files.cmp(&right.files),
             SortColumn::Modified => left.newest.cmp(&right.newest),
         };

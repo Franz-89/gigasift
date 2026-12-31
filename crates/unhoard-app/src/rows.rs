@@ -64,6 +64,7 @@ pub struct Row {
     /// The containing folder, for a search result's tooltip.
     pub folder_path: Option<String>,
     pub allocated: u64,
+    /// The part of the whole scan, in hundredths of a percent.
     pub share: Option<u16>,
     pub files: u64,
     pub modified: Option<i64>,
@@ -104,8 +105,8 @@ impl Default for SortOrder {
 }
 
 /// Hundredths of a percent, rounded down and capped at `u16::MAX`.
-pub fn parent_share(allocated: u64, parent: u64) -> Option<u16> {
-    let share = (u128::from(allocated) * 10_000).checked_div(u128::from(parent))?;
+pub fn share_of(part: u64, total: u64) -> Option<u16> {
+    let share = (u128::from(part) * 10_000).checked_div(u128::from(total))?;
     Some(share.min(u128::from(u16::MAX)) as u16)
 }
 
@@ -137,18 +138,11 @@ impl Viewport {
     }
 }
 
-pub(crate) fn sort_value(
-    tree: &Tree,
-    node: NodeId,
-    column: SortColumn,
-    parent_size: impl FnOnce() -> u64,
-) -> (i128, &[u8]) {
+pub(crate) fn sort_value(tree: &Tree, node: NodeId, column: SortColumn) -> (i128, &[u8]) {
     let value = match column {
         SortColumn::Name => return (0, tree.name(node)),
-        SortColumn::Allocated => i128::from(tree.totals(node).allocated),
-        SortColumn::Share => {
-            parent_share(tree.totals(node).allocated, parent_size()).map_or(-1, i128::from)
-        }
+        // Every share is of the whole scan, so both columns have the same order.
+        SortColumn::Allocated | SortColumn::Share => i128::from(tree.totals(node).allocated),
         SortColumn::Files => i128::from(tree.totals(node).files),
         SortColumn::Modified => i128::from(tree.totals(node).newest),
     };
@@ -233,7 +227,7 @@ impl FolderRows {
             .entry(node)
             .or_insert_with(|| Folder::new(tree, node));
         if open {
-            folder.install_order(tree, node, self.sort);
+            folder.install_order(tree, self.sort);
         } else {
             folder.layout = None;
         }
@@ -245,7 +239,7 @@ impl FolderRows {
         let mut ancestor = Some(parent);
         while let Some(id) = ancestor {
             let folder = folders.entry(id).or_insert_with(|| Folder::new(tree, id));
-            folder.install_order(tree, id, self.sort);
+            folder.install_order(tree, self.sort);
             folder.change_weight(child, change);
             child = id;
             ancestor = tree.parent(id);
@@ -294,7 +288,7 @@ impl FolderRows {
             if folder.slots.is_empty() {
                 return None;
             }
-            folder.install_order(tree, root, self.sort);
+            folder.install_order(tree, self.sort);
             folder.ordered_children().first().copied()
         })?;
         self.current = Some(node);
@@ -315,7 +309,7 @@ impl FolderRows {
         let mut folders = self.folders.borrow_mut();
         while let Some(parent) = tree.parent(node) {
             let folder = folders.get_mut(&parent).expect("visible row's parent");
-            folder.install_order(tree, parent, self.sort);
+            folder.install_order(tree, self.sort);
             let order = &folder.orders[&self.sort.column];
             let position = order.position(&folder.slots, node, self.sort.descending);
             let extras = &folder.layout.as_ref().unwrap().extras;
@@ -379,7 +373,7 @@ impl FolderRows {
             RowMove::Right if !open => self.set_open(tree, row, true).then_some(node),
             RowMove::Right => {
                 let folder = self.folders.get_mut().get_mut(&node).expect("open branch");
-                folder.install_order(tree, node, self.sort);
+                folder.install_order(tree, self.sort);
                 folder.ordered_children().first().copied()
             }
             movement => {
@@ -495,7 +489,7 @@ impl FolderRows {
             let depth = path.len() as u32 - 1;
             let (id, position) = path.last_mut().expect("rank within the view");
             let folder = folders.get_mut(id).expect("open folder");
-            folder.install_order(tree, *id, self.sort);
+            folder.install_order(tree, self.sort);
             #[cfg(test)]
             self.visits.set(self.visits.get() + 1);
             let Some(&node) = folder.ordered_children().get(*position) else {
@@ -523,7 +517,7 @@ impl FolderRows {
         let mut id = tree.root();
         loop {
             let folder = folders.get_mut(&id).expect("open folder");
-            folder.install_order(tree, id, self.sort);
+            folder.install_order(tree, self.sort);
             let (position, offset) = folder.layout.as_ref().unwrap().extras.locate(
                 folder.slots.len(),
                 rank,
@@ -575,8 +569,7 @@ pub(crate) fn format_row(
 ) -> Row {
     let node = NodeId(key.slot);
     let totals = tree.totals(node);
-    let parent = tree.parent(node).expect("the root is implicit");
-    let share = parent_share(totals.allocated, tree.totals(parent).allocated);
+    let share = share_of(totals.allocated, tree.totals(tree.root()).allocated);
     let modified = (totals.newest != i64::MIN).then_some(totals.newest);
     Row {
         key,
@@ -592,7 +585,7 @@ pub(crate) fn format_row(
         cells: RowCells {
             name: display_name(tree.name(node)),
             allocated: format_size(locale, totals.allocated),
-            share: format_share(locale, share),
+            share: format_share(locale, share, totals.allocated),
             files: grouped(locale, totals.files),
             modified: format_date(locale, modified.and_then(|time| host.local_date(time))),
         },
@@ -670,7 +663,7 @@ impl Folder {
         }
     }
 
-    fn install_order(&mut self, tree: &Tree, parent: NodeId, sort: SortOrder) {
+    fn install_order(&mut self, tree: &Tree, sort: SortOrder) {
         if self
             .layout
             .as_ref()
@@ -683,7 +676,7 @@ impl Folder {
             {
                 self.sorts += 1;
             }
-            ChildOrder::new(tree, parent, &self.slots, sort.column)
+            ChildOrder::new(tree, &self.slots, sort.column)
         });
         let mut extras = Fenwick::default();
         for (&slot, &rows) in &self.expanded {
@@ -718,9 +711,8 @@ struct ChildOrder {
 }
 
 impl ChildOrder {
-    fn new(tree: &Tree, parent: NodeId, slots: &[NodeId], column: SortColumn) -> Self {
-        let parent_size = tree.totals(parent).allocated;
-        let primary = |slot: u32| sort_value(tree, slots[slot as usize], column, || parent_size);
+    fn new(tree: &Tree, slots: &[NodeId], column: SortColumn) -> Self {
+        let primary = |slot: u32| sort_value(tree, slots[slot as usize], column);
         let mut ascending: Vec<_> = (0..slots.len() as u32).collect();
         ascending
             .sort_unstable_by_key(|&slot| (primary(slot), tree.name(slots[slot as usize]), slot));
