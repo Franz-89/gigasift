@@ -1,6 +1,9 @@
 use unhoard_app::host::LocalDateTime;
 use unhoard_app::removal::RemovalMode;
+use unhoard_app::suggest::Suggested;
 use unhoard_app::text::{Locale, TextKey, format_date, text};
+use unhoard_app::text::{level_title, suggestion_text};
+use unhoard_rules::{Action, Evidence, Level, RuleId, Thresholds};
 
 #[test]
 fn review_confirmation_names_the_operation_and_action_count() {
@@ -130,4 +133,94 @@ fn problem_text_ends_with_a_sentence_when_the_scan_is_lost() {
             Some(format!("{problem} {sentence}"))
         );
     }
+}
+
+const RULES: [RuleId; 20] = [
+    RuleId::TempFiles,
+    RuleId::BrowserCache,
+    RuleId::Thumbnails,
+    RuleId::GraphicsCache,
+    RuleId::CrashReports,
+    RuleId::AppCache,
+    RuleId::Installers,
+    RuleId::OldDownloads,
+    RuleId::PhoneBackup,
+    RuleId::RecycleBin,
+    RuleId::Regenerable,
+    RuleId::PackageCache,
+    RuleId::StillFolders,
+    RuleId::LargeFiles,
+    RuleId::VirtualMemory,
+    RuleId::Hibernation,
+    RuleId::PreviousWindows,
+    RuleId::WindowsComponents,
+    RuleId::WindowsUpdates,
+    RuleId::VirtualDisk,
+];
+
+fn suggested(rule: RuleId, level: Level, action: Action) -> Suggested {
+    Suggested {
+        index: 0,
+        rule,
+        level,
+        action,
+        bytes: 4096,
+        items: 1,
+        waits_for: 0,
+        evidence: Evidence {
+            app: None,
+            days_still: Some(400),
+            use_unchecked: false,
+        },
+        synced: false,
+        open: false,
+    }
+}
+
+#[test]
+fn every_rule_says_why_and_what_happens_in_both_languages() {
+    let thresholds = Thresholds::default();
+    for rule in RULES {
+        for level in [Level::Safe, Level::Review, Level::Info] {
+            for app in [None, Some("Docker"), Some("Chrome")] {
+                let mut suggested = suggested(rule, level, Action::Delete);
+                suggested.evidence.app = app;
+                let [it, en] = [Locale::It, Locale::En]
+                    .map(|locale| suggestion_text(locale, &suggested, &thresholds));
+                for text in [&it, &en] {
+                    for part in [&text.title, &text.why, &text.then] {
+                        assert!(!part.is_empty() && !part.contains(['{', '}']), "{part}");
+                        assert!(!part.starts_with(char::is_lowercase), "{part}");
+                    }
+                }
+                assert!(it.why != en.why && it.then != en.then, "{rule:?}");
+            }
+        }
+    }
+
+    let mut zip = suggested(RuleId::StillFolders, Level::Review, Action::Zip);
+    zip.waits_for = 2;
+    zip.synced = true;
+    let text = suggestion_text(Locale::En, &zip, &thresholds);
+    assert_eq!(
+        text.why,
+        "A folder of 100.0 MiB or more, unchanged for more than 365 days. A zip would shrink it \
+         by at least 30%. Last changed 400 days ago."
+    );
+    assert!(text.then.starts_with("First remove the folders inside"));
+    assert!(text.then.ends_with("from your other devices."));
+}
+
+#[test]
+fn an_unchecked_use_is_said_and_never_called_safe() {
+    let thresholds = Thresholds::default();
+    let mut unchecked = suggested(RuleId::TempFiles, Level::Review, Action::Delete);
+    unchecked.evidence.use_unchecked = true;
+    let text = suggestion_text(Locale::En, &unchecked, &thresholds);
+    assert_eq!(
+        text.why,
+        "Unchanged for at least 1 day. Could not check whether a program is using them."
+    );
+    let titles = [Level::Safe, Level::Review].map(|level| level_title(Locale::It, level));
+    assert_eq!(titles, ["Sicuri", "Da valutare"]);
 }

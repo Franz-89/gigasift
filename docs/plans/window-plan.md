@@ -510,7 +510,7 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Manca al motore della finestra** — Avanzamento e punti di annullamento durante i passaggi lunghi delle regole, esiti posseduti legati alla generazione e integrazione con la selezione. Riusare i fatti Windows, le stime zip e i livelli di `unhoard-rules`.
 - **Rischi principali** — Classificare come sicuro un temporaneo senza prova che sia libero, contare due volte lo stesso spazio, applicare una risposta vecchia o proporre dati cloud o di altri utenti.
 
-- [ ] **Passo preliminare:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
+- [x] **Passo preliminare:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
 
 ### Decisioni della tappa
 
@@ -545,12 +545,12 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 3.3: Motivo e conseguenza nelle due lingue
 
-- **File** — Modifica `crates/unhoard-app/src/text.rs`. Prova `crates/unhoard-app/tests/text.rs`.
+- **File** — Crea `crates/unhoard-app/src/text/suggestion.rs`. Modifica `crates/unhoard-app/src/text.rs`. Prova `crates/unhoard-app/tests/text.rs`.
 - **Produce** titolo, motivo, conseguenza e nome del livello per ogni `RuleId`, in italiano e inglese. La CLI conserva i suoi testi.
 
-- [ ] **Passo 1:** Scrivere `every_rule_says_why_and_what_happens_in_both_languages`, che percorre tutte le regole, e `an_unchecked_use_is_said_and_never_called_safe`.
-- [ ] **Passo 2:** Implementare i testi. Per gli elementi sincronizzati dire che si eliminano anche dal cloud.
-- [ ] **Passo 3:** Commit `Explain suggestions in both languages`.
+- [x] **Passo 1:** Scrivere `every_rule_says_why_and_what_happens_in_both_languages`, che percorre tutte le regole, e `an_unchecked_use_is_said_and_never_called_safe`.
+- [x] **Passo 2:** Implementare i testi. Per gli elementi sincronizzati dire che si eliminano anche dal cloud.
+- [x] **Passo 3:** Commit `Explain suggestions in both languages`.
 
 ### Task 3.4: Preselezione e passaggio alla revisione
 
