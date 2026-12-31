@@ -106,8 +106,52 @@ impl Selection {
         ancestors(tree, node).find(|parent| self.roots.contains(parent))
     }
 
+    /// Whether an action on the selection takes `node`.
+    pub(crate) fn holds(&self, tree: &Tree, node: NodeId) -> bool {
+        self.roots.contains(&node) || self.covering(tree, node).is_some()
+    }
+
+    /// The state of them all together.
+    pub(crate) fn check_all(&self, tree: &Tree, nodes: &[NodeId]) -> CheckState {
+        let held = nodes.iter().filter(|&&node| self.holds(tree, node)).count();
+        if held == nodes.len() {
+            CheckState::Checked
+        } else if held > 0 || nodes.iter().any(|node| self.below.contains_key(node)) {
+            CheckState::Mixed
+        } else {
+            CheckState::Empty
+        }
+    }
+
+    /// Checks those that are not yet. Returns how many.
+    pub(crate) fn add_all(&mut self, tree: &Tree, nodes: &[NodeId]) -> u64 {
+        let mut added = 0;
+        for &node in nodes {
+            if !self.holds(tree, node) {
+                added += u64::from(self.toggle(tree, node).is_ok());
+            }
+        }
+        added
+    }
+
+    /// Leaves none of them checked, or returns the checked folder around one that stays.
+    pub(crate) fn remove_all(&mut self, tree: &Tree, nodes: &[NodeId]) -> Result<(), NodeId> {
+        let mut around = None;
+        for &node in nodes {
+            if self.roots.contains(&node) {
+                self.remove(tree, node);
+            } else {
+                around = around.or(self.covering(tree, node));
+            }
+        }
+        around.map_or(Ok(()), Err)
+    }
+
     pub(crate) fn check(&self, tree: &Tree, row: RowKey, locale: Locale) -> CheckState {
-        let node = NodeId(row.parts().1);
+        self.check_node(tree, NodeId(row.parts().1), locale)
+    }
+
+    pub(crate) fn check_node(&self, tree: &Tree, node: NodeId, locale: Locale) -> CheckState {
         if self.roots.contains(&node) {
             CheckState::Checked
         } else if self.below.contains_key(&node) {

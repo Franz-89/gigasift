@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_rules::{Answer, Level, Outcome, Question, Suggestion};
 
-pub(crate) use seek::{Found, NoSuggester, Seen, run};
+pub(crate) use seek::{Found, NoSuggester, Seen, Shown, run};
 pub use seek::{
     SeekStep, SuggestId, Suggested, Suggester, SuggestionFacts, SuggestionPage, SuggestionRow,
     SuggestionSummary, Suggestions,

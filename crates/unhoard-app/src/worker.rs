@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use unhoard_actions::{History, Irrevocable};
+use unhoard_actions::{History, Irrevocable, Request};
 use unhoard_core::{scan::Progress, tree::Tree};
 
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::journal::JournalPage;
 use crate::removal::{
-    FollowUp, RemovalConsent, RemovalError, RemovalResult, ResultMessage, ResultPage,
+    FollowUp, RemovalConsent, RemovalError, RemovalMode, RemovalResult, ResultMessage, ResultPage,
     ResultSummary, ReviewId, ReviewPage, ReviewSummary,
 };
 use crate::rows::{FolderRows, RowKey, SortOrder, Viewport};
@@ -25,7 +25,7 @@ use crate::session::{
     Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
     ViewportRequest, Warning,
 };
-use crate::suggest::{self, Found, Seen, SuggestId, Suggestions};
+use crate::suggest::{self, Found, Seen, Shown, SuggestId, Suggestions};
 use crate::text::{Locale, TextKey, covered_selection, text};
 
 const FIRST_PAGE: Viewport = Viewport {
@@ -94,6 +94,8 @@ pub(crate) fn start(
                     journal: None,
                     seeking: None,
                     found: None,
+                    suggestion_viewport: FIRST_PAGE,
+                    checks_changed: false,
                     result: None,
                     restoring_search: false,
                 }
@@ -271,6 +273,9 @@ struct Worker<'a> {
     journal: Option<(ReviewId, Result<History, HostError>)>,
     seeking: Option<Seeking>,
     found: Option<(SuggestId, Found)>,
+    suggestion_viewport: Viewport,
+    /// The boxes of the suggestions may no longer be as last shown.
+    checks_changed: bool,
     restoring_search: bool,
 }
 
@@ -321,7 +326,7 @@ impl Worker<'_> {
                 .or_else(|| self.events.take_action(self.shared, &inbox))
             {
                 match action.command {
-                    Command::Review { .. } => {
+                    Command::Review { .. } | Command::ReviewSuggestedZip { .. } => {
                         self.stop_seeking();
                         self.review(action, &inbox, &mut next);
                     }
@@ -339,6 +344,11 @@ impl Worker<'_> {
                     result.publish_requested(self.shared, self.events);
                 }
                 self.update_viewport();
+                if std::mem::take(&mut self.checks_changed)
+                    && let Some((id, _)) = self.found
+                {
+                    self.emit_suggestions(id, self.suggestion_viewport);
+                }
                 if self.dirty && self.rows.is_some() {
                     self.publish_page();
                     continue;
@@ -365,14 +375,17 @@ impl Worker<'_> {
     }
 
     fn review(&mut self, action: Action, inbox: &Receiver<Action>, next: &mut Option<Action>) {
-        let Command::Review {
-            mode,
-            limit,
-            row_if_empty,
-            ..
-        } = action.command
-        else {
-            unreachable!();
+        let (mode, limit, row_if_empty, zip) = match action.command {
+            Command::Review {
+                mode,
+                limit,
+                row_if_empty,
+                ..
+            } => (mode, limit, row_if_empty, None),
+            Command::ReviewSuggestedZip {
+                id, index, limit, ..
+            } => (RemovalMode::Zip, limit, None, Some((id, index))),
+            _ => unreachable!(),
         };
         let id = action.review_id.expect("review id");
         let progress = action.progress.expect("review progress");
@@ -406,7 +419,17 @@ impl Worker<'_> {
                 );
                 return;
             };
-            let requests = selection.requests(id.generation, mode.choice());
+            let requests = match zip {
+                None => selection.requests(id.generation, mode.choice()),
+                Some((suggest_id, index)) => {
+                    let found = self.found.as_ref().filter(|(found_id, _)| {
+                        *found_id == suggest_id && id.generation == self.generation
+                    });
+                    let nodes = found.map_or(&[][..], |(_, found)| found.zip(index));
+                    let choice = mode.choice();
+                    nodes.iter().map(|&node| Request { node, choice }).collect()
+                }
+            };
             if !requests.is_empty() {
                 let scan = sole(self.scan.as_mut().expect("live scan"));
                 let call = ReviewCall {
@@ -647,7 +670,14 @@ impl Worker<'_> {
             let _ = seeking.thread.join();
         }
         let state = match end {
-            Ok(Some(found)) => {
+            Ok(Some(mut found)) => {
+                if let (Some(selection), Some(outcome)) = (
+                    &mut self.selection,
+                    self.scan.as_ref().and_then(|scan| scan.outcome.as_ref()),
+                ) {
+                    found.preselect(&outcome.tree, selection);
+                    self.dirty = true;
+                }
                 self.found = Some((id, found));
                 return self.emit_suggestions(id, Viewport { first: 0, limit });
             }
@@ -669,14 +699,40 @@ impl Worker<'_> {
         }
     }
 
-    fn emit_suggestions(&self, id: SuggestId, viewport: Viewport) {
+    fn toggle_suggestion(&mut self, id: SuggestId, index: u32, item: Option<u32>) {
+        let (Some((found_id, found)), Some(selection), Some(scan)) =
+            (&self.found, &mut self.selection, &self.scan)
+        else {
+            return;
+        };
+        let Some(outcome) = scan.outcome.as_ref().filter(|_| *found_id == id) else {
+            return;
+        };
+        let around = found.toggle(&outcome.tree, selection, index, item).err();
+        let covered = around
+            .map(|folder| covered_selection(self.locale, &display_name(outcome.tree.name(folder))));
+        self.dirty = true;
+        self.checks_changed = true;
+        if let Some(covered) = covered {
+            self.emit(Event::Covered(covered));
+        }
+    }
+
+    fn emit_suggestions(&mut self, id: SuggestId, viewport: Viewport) {
         let (Some((found_id, found)), Some(scan)) = (&self.found, &self.scan) else {
             return;
         };
         if *found_id == id
             && let Some(outcome) = &scan.outcome
         {
-            let page = found.page(id, &outcome.tree, self.host.as_ref(), viewport);
+            let shown = Shown {
+                tree: &outcome.tree,
+                host: self.host.as_ref(),
+                selection: self.selection.as_ref(),
+                locale: self.locale,
+            };
+            let page = found.page(id, &shown, viewport);
+            self.suggestion_viewport = viewport;
             self.emit(Event::Suggestions {
                 id,
                 state: Suggestions::Found(page),
@@ -736,6 +792,9 @@ impl Worker<'_> {
                 self.suggest(id, limit, progress());
             }
             Command::SuggestPage { id, viewport } => self.emit_suggestions(id, viewport),
+            Command::ToggleSuggestion { id, index, item } if self.active(action.session) => {
+                self.toggle_suggestion(id, index, item);
+            }
             Command::SetSuggestionOpen {
                 id,
                 index,
@@ -837,7 +896,9 @@ impl Worker<'_> {
             Command::ClearSelection { generation }
                 if action.session == self.session && self.active(action.session) =>
             {
-                self.dirty |= self.selection.as_mut().is_some_and(|s| s.clear(generation));
+                let cleared = self.selection.as_mut().is_some_and(|s| s.clear(generation));
+                self.dirty |= cleared;
+                self.checks_changed |= cleared;
             }
             _ => {}
         }
@@ -872,6 +933,7 @@ impl Worker<'_> {
             match selection.toggle(tree, node) {
                 Ok(()) => {
                     self.dirty = true;
+                    self.checks_changed = true;
                     if make_current {
                         self.set_current(row);
                     }

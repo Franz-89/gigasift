@@ -518,7 +518,7 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Avvio** — La ricerca parte alla prima apertura della scheda dopo una scansione, non da sola: può leggere il disco per circa un minuto e mezzo. Restano i limiti della CLI, 30 secondi per i file in uso e 60 per le stime zip. Si può annullare e rilanciare.
 - **Finestra sempre usabile** — Le regole girano su un thread di appoggio che prende in prestito l'albero. Nel frattempo il worker risponde soltanto ai comandi di lettura, come pagine, ordinamento e ricerca. Aggiornamento, cambio disco, revisione e chiusura annullano prima la ricerca e ne aspettano la fine.
 - **Selezione unica** — Alla fine della ricerca i Sicuri entrano nella selezione comune, una sola volta per ricerca, e un avviso dice quanti sono. Chi li toglie non li ritrova spuntati. `Da valutare` parte sempre senza spunte. `Solo informazione` non ha caselle.
-- **Una sola azione per revisione** — `Rivedi e libera` manda nel Cestino la selezione, come oggi. Gli zip suggeriti hanno un loro pulsante `Crea zip…` che apre la revisione zip di quel solo gruppo, senza toccare la selezione. Se prima vanno tolti dei file rigenerabili, il pulsante resta spento e il motivo lo dice.
+- **Una sola azione per revisione** — `Rivedi e libera` manda nel Cestino la selezione, come oggi. Gli zip suggeriti hanno un loro pulsante `Crea zip…` che apre la revisione zip di quel solo gruppo, senza aggiungervi la selezione. Come ogni azione eseguita, anche questa svuota la selezione perché l’albero cambia. Se prima vanno tolti dei file rigenerabili, il pulsante resta spento e il motivo lo dice.
 - **Cestino di Windows** — Il suggerimento mostra lo spazio e apre il Cestino in Windows. Unhoard non lo svuota: contiene anche cose messe lì da altri programmi.
 - **Spazio** — Tre totali separati, uno per livello. Quello informativo non si somma mai agli altri. Per uno zip si mostra il risparmio stimato.
 - **Dopo un'azione o F5** — I suggerimenti della generazione precedente spariscono e la scheda propone di cercare di nuovo.
@@ -554,13 +554,13 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 3.4: Preselezione e passaggio alla revisione
 
-- **File** — Modifica `crates/unhoard-app/src/{selection,session,worker}.rs`. Prova `crates/unhoard-app/tests/suggest.rs`.
+- **File** — Modifica `crates/unhoard-app/src/{selection,session,suggest,worker}.rs` e `suggest/seek.rs`. Prova `crates/unhoard-app/tests/worker/suggest.rs`.
 - **Produce** casella di gruppo a tre stati e casella per elemento sulla selezione comune, e `Command::ReviewSuggestedZip`.
 
-- [ ] **Passo 1:** Scrivere `only_safe_suggestions_are_checked_and_only_once`, `a_suggestion_inside_a_checked_folder_is_not_counted_twice` e `an_information_can_never_be_checked`.
-- [ ] **Passo 2:** Scrivere `a_suggested_zip_leaves_the_selection_alone_and_waits_for_what_goes_first`.
-- [ ] **Passo 3:** Implementare sopra `Selection`, con le stesse protezioni e la stessa revisione della tappa 2.
-- [ ] **Passo 4:** Commit `Select suggestions through the shared selection`.
+- [x] **Passo 1:** Scrivere `only_safe_suggestions_are_checked_and_only_once`, `a_suggestion_inside_a_checked_folder_is_not_counted_twice` e `an_information_can_never_be_checked`.
+- [x] **Passo 2:** Scrivere `a_suggested_zip_leaves_the_selection_alone_and_waits_for_what_goes_first`.
+- [x] **Passo 3:** Implementare sopra `Selection`, con le stesse protezioni e la stessa revisione della tappa 2.
+- [x] **Passo 4:** Commit `Select suggestions through the shared selection`.
 
 ### Task 3.5: Scheda Suggerimenti
 

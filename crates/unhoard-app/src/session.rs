@@ -90,6 +90,19 @@ pub enum Command {
         open: bool,
         viewport: Viewport,
     },
+    /// Of a suggestion, or of one of its items.
+    ToggleSuggestion {
+        id: SuggestId,
+        index: u32,
+        item: Option<u32>,
+    },
+    /// Reviews the zips of one suggestion, without the selection.
+    ReviewSuggestedZip {
+        generation: u64,
+        id: SuggestId,
+        index: u32,
+        limit: u16,
+    },
     /// Asks for the list of a permanent action on the operation of a result.
     FollowUp {
         result: ReviewId,
@@ -446,7 +459,10 @@ impl WindowApp {
             {
                 return Submit::Ignored;
             }
-            Command::SuggestPage { id, .. } | Command::SetSuggestionOpen { id, .. }
+            Command::SuggestPage { id, .. }
+            | Command::SetSuggestionOpen { id, .. }
+            | Command::ToggleSuggestion { id, .. }
+            | Command::ReviewSuggestedZip { id, .. }
                 if self.suggest.as_ref().is_none_or(|(open, _)| open != id) =>
             {
                 return Submit::Ignored;
@@ -470,7 +486,7 @@ impl WindowApp {
             {
                 return Submit::Ignored;
             }
-            Command::Review { generation, .. }
+            Command::Review { generation, .. } | Command::ReviewSuggestedZip { generation, .. }
                 if !matches!(self.view.phase, Phase::Ready | Phase::Saving)
                     || self
                         .view
@@ -493,7 +509,10 @@ impl WindowApp {
                     };
                 }
             }
-            Command::Open(_) | Command::Refresh | Command::Review { .. } => {
+            Command::Open(_)
+            | Command::Refresh
+            | Command::Review { .. }
+            | Command::ReviewSuggestedZip { .. } => {
                 if !self.invalidate_review() {
                     return Submit::Ignored;
                 }
@@ -541,7 +560,9 @@ impl WindowApp {
         let progress = (target.is_some() || refresh).then(|| Arc::new(Progress::default()));
         let session = self.view.session + u64::from(progress.is_some());
         let review = match command {
-            Command::Review { generation, .. } => Some(generation),
+            Command::Review { generation, .. } | Command::ReviewSuggestedZip { generation, .. } => {
+                Some(generation)
+            }
             Command::FollowUp { .. } => Some(self.view.scan.map_or(0, |scan| scan.generation)),
             _ => None,
         };
