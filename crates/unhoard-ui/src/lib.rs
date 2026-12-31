@@ -14,4 +14,7 @@ mod window;
 
 pub use grid::viewport_for;
 pub use model::{RefreshDecision, RefreshState, RefreshTrigger, on_refresh_trigger};
+pub use window::{
+    ElevationAction, ElevationInput, ElevationIntent, ElevationState, elevation_intent,
+};
 pub use window::{run, run_window};

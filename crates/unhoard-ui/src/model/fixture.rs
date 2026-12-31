@@ -33,6 +33,7 @@ struct Fixture {
     many_drives: bool,
     wide_rows: Option<u64>,
     leading_rows: u64,
+    walk: bool,
 }
 
 impl Host for Fixture {
@@ -147,7 +148,11 @@ impl Host for Fixture {
                     taken_at: 4,
                     cursor: vec![],
                 },
-                method: Method::FileIndex,
+                method: if self.walk {
+                    Method::Walk
+                } else {
+                    Method::FileIndex
+                },
                 unreadable: 2,
                 unreadable_folders: Vec::new(),
             }),
@@ -346,6 +351,43 @@ fn expand_studio(controller: &mut Controller) {
 }
 
 #[test]
+fn folder_scan_continues_during_a_prompt_and_can_start_after_refusal() {
+    use crate::{ElevationAction, ElevationInput, ElevationState, elevation_intent};
+
+    let gate = Arc::new(AtomicBool::new(false));
+    let mut controller = create(
+        Locale::En,
+        Fixture {
+            gate: Some(Arc::clone(&gate)),
+            walk: true,
+            ..Fixture::default()
+        },
+    );
+    let model = &mut controller.model;
+    let intent = elevation_intent(ElevationState::FirstStart, ElevationInput::Shown);
+    assert_eq!(intent.action, ElevationAction::Launch);
+    model.elevation = intent.state;
+    until(&mut controller, |model| model.listed);
+    controller.geometry(25, 8);
+    let target = controller.model.volume_at(0).unwrap();
+    controller.open(target.clone());
+    until(&mut controller, |model| model.view.progress.is_some());
+    gate.store(true, Ordering::Release);
+    until(&mut controller, |model| {
+        model.folders() && model.pages.shown.is_some()
+    });
+    assert_eq!(controller.model.view.scan.unwrap().method, Method::Walk);
+    assert_eq!(controller.model.elevation, ElevationState::Pending);
+    let intent = elevation_intent(controller.model.elevation, ElevationInput::Finished(false));
+    assert_eq!(intent.action, ElevationAction::None);
+    controller.model.elevation = intent.state;
+    controller.back();
+    open(&mut controller);
+    assert_eq!(controller.model.view.scan.unwrap().method, Method::Walk);
+    assert_eq!(controller.model.elevation, ElevationState::Ready);
+}
+
+#[test]
 #[ignore = "writes off-screen pictures"]
 fn pictures() {
     use crate::{
@@ -388,6 +430,8 @@ fn pictures() {
         until(&mut controller, |model| model.listed);
         controller.geometry(26, 7);
         let volumes = controller.model.clone();
+        let mut restart = volumes.clone();
+        restart.elevation = crate::ElevationState::Ready;
         controller.open(controller.model.volume_at(0).unwrap());
         until(&mut controller, |model| model.view.progress.is_some());
         let scanning = controller.model.clone();
@@ -441,6 +485,8 @@ fn pictures() {
         until(&mut notice, |model| model.view.phase == Phase::Error);
         let scenes = [
             ("volumes", &volumes),
+            ("drives-restart", &restart),
+            ("drives-restart-narrow", &restart),
             ("drives-choose-folder", &volumes),
             ("focus-button", &folders),
             ("sorted-name-ascending", &sorted),

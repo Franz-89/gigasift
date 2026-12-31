@@ -6,6 +6,7 @@ pub enum Focus {
     ChooseFolder,
     Search,
     Action,
+    Restart,
     Header(SortColumn),
     #[default]
     List,
@@ -18,8 +19,9 @@ impl Focus {
             Self::ChooseFolder => 1,
             Self::Search => 2,
             Self::Action => 3,
-            Self::Header(column) => 4 + column as u8,
-            Self::List => 9,
+            Self::Restart => 4,
+            Self::Header(column) => 5 + column as u8,
+            Self::List => 10,
         }
     }
 }
@@ -78,8 +80,10 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
         }
         Key::ContextMenu if list && state.can_use_rows => RowMenu(None),
         Key::Enter | Key::Space
-            if matches!(state.focus, Back | ChooseFolder | Action | Header(_))
-                || list && state.drives =>
+            if matches!(
+                state.focus,
+                Back | ChooseFolder | Action | Restart | Header(_)
+            ) || list && state.drives =>
         {
             Press(state.focus)
         }

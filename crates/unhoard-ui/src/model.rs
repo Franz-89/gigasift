@@ -149,6 +149,7 @@ impl MenuRow {
 
 #[derive(Clone)]
 pub(crate) struct Model {
+    pub elevation: crate::ElevationState,
     pub locale: Locale,
     pub view: ViewState,
     pub pages: PageWindow,
@@ -175,6 +176,7 @@ pub(crate) struct Model {
 impl Model {
     pub(crate) fn new(locale: Locale) -> Self {
         Self {
+            elevation: crate::ElevationState::Elevated,
             locale,
             view: ViewState::default(),
             pages: PageWindow::default(),
