@@ -58,7 +58,7 @@ pub struct FinalItem {
 }
 
 impl FollowUpDetails {
-    pub(crate) fn page(&self, id: super::ReviewId, viewport: crate::Viewport) -> ReviewPage {
+    pub fn page(&self, id: super::ReviewId, viewport: crate::Viewport) -> ReviewPage {
         let total = self.rows.len() as u64;
         let count = crate::Viewport {
             first: 0,

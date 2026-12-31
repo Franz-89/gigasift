@@ -9,7 +9,9 @@ use std::thread::Thread;
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
-use crate::removal::{FollowUp, RemovalError, RemovalMode, ResultPage, ReviewId, ReviewPage};
+use crate::removal::{
+    FollowUp, RemovalError, RemovalMode, ResultPage, ResultSummary, ReviewId, ReviewPage,
+};
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::selection::SelectionSummary;
 use crate::text::{Locale, TextKey, text};
@@ -277,17 +279,20 @@ impl ViewState {
 
     /// Whether a permanent action on the operation of the open result can be reviewed now.
     pub fn can_follow_up(&self, follow_up: FollowUp) -> bool {
-        let Some(result) = &self.result else {
-            return false;
-        };
+        let result = self.result.as_ref();
+        result.is_some_and(|result| self.offers(&result.summary, follow_up))
+    }
+
+    /// As [`Self::can_follow_up`], for whoever keeps the result by itself.
+    pub fn offers(&self, summary: &ResultSummary, follow_up: FollowUp) -> bool {
         let ready = matches!(self.phase, Phase::Ready | Phase::Saving) && !self.previous;
         !self.result_refreshing
             && self.phase != Phase::Refreshing
             && self.scan.is_some()
             && match follow_up {
-                FollowUp::FreeFromBin => result.summary.can_free > 0,
+                FollowUp::FreeFromBin => summary.can_free > 0,
                 // Only a tree from after the operation tells what is there now.
-                FollowUp::DeleteSetAside => result.summary.can_delete > 0 && ready,
+                FollowUp::DeleteSetAside => summary.can_delete > 0 && ready,
             }
     }
 }

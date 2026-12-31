@@ -1188,7 +1188,7 @@ pub fn result_title(locale: Locale, title: ResultTitle) -> &'static str {
 pub fn result_figures(locale: Locale, summary: &ResultSummary) -> [String; 3] {
     let estimate = |bytes, at_most| {
         let size = format_size(locale, bytes);
-        if at_most {
+        if at_most && bytes > 0 {
             format!("{} {size}", localized(locale, ("fino a", "up to")))
         } else {
             size
