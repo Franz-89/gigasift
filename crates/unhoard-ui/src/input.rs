@@ -10,6 +10,7 @@ pub enum Focus {
     Header(SortColumn),
     #[default]
     List,
+    ClearSelection,
 }
 
 impl Focus {
@@ -22,6 +23,7 @@ impl Focus {
             Self::Restart => 4,
             Self::Header(column) => 5 + column as u8,
             Self::List => 10,
+            Self::ClearSelection => 11,
         }
     }
 }
@@ -45,6 +47,7 @@ pub struct InputState {
     pub search: bool,
     pub can_search: bool,
     pub can_use_rows: bool,
+    pub current: Option<RowKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +65,8 @@ pub enum InputIntent {
     Refresh,
     Move(RowMove),
     Current(RowKey),
+    Check { row: RowKey, make_current: bool },
+    ClearSelection(u64),
     OpenBranch { row: Option<RowKey>, toggle: bool },
     RowMenu(Option<RowKey>),
     Sort(SortColumn),
@@ -88,7 +93,7 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
         Key::Enter | Key::Space
             if matches!(
                 state.focus,
-                Back | ChooseFolder | Action | Restart | Header(_)
+                Back | ChooseFolder | Action | Restart | Header(_) | Focus::ClearSelection
             ) || list && state.drives =>
         {
             Press(state.focus)
@@ -96,6 +101,10 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
         Key::Enter if list && state.can_use_rows && !state.search => OpenBranch {
             row: None,
             toggle: false,
+        },
+        Key::Space if list && state.can_use_rows => Check {
+            row: state.current?,
+            make_current: false,
         },
         _ => return None,
     })
@@ -117,6 +126,10 @@ pub(crate) fn row_command(intent: InputIntent) -> Option<Command> {
         InputIntent::Move(movement) => Some(Command::Navigate(movement)),
         InputIntent::Current(row) => Some(Command::SetCurrent(row)),
         InputIntent::SetOpen { row, open } => Some(Command::SetOpen { row, open }),
+        InputIntent::Check { row, make_current } => {
+            Some(Command::ToggleChecked { row, make_current })
+        }
+        InputIntent::ClearSelection(generation) => Some(Command::ClearSelection { generation }),
         InputIntent::OpenBranch { row, toggle } => Some(Command::OpenBranch { row, toggle }),
         _ => None,
     }

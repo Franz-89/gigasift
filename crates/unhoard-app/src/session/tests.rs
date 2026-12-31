@@ -44,6 +44,7 @@ fn page(request: u64) -> Event {
             rows: Vec::new(),
         },
         current: None,
+        selection: SelectionSummary::default(),
         search: None,
     }
 }

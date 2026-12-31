@@ -59,3 +59,21 @@ fn return_refresh_respects_the_pause_and_requires_a_volume() {
     assert_eq!(on_refresh_trigger(folder, Return), Ignore);
     assert_eq!(on_refresh_trigger(folder, Manual), Start);
 }
+
+#[test]
+fn returning_to_the_window_keeps_a_selection() {
+    let empty = RefreshState {
+        has_target: true,
+        quick_volume: true,
+        since_refresh: Some(Duration::from_secs(4)),
+        ..Default::default()
+    };
+    let selected = RefreshState {
+        has_selection: true,
+        ..empty
+    };
+    assert_eq!(on_refresh_trigger(selected, Return), Ignore);
+    assert_eq!(on_refresh_trigger(empty, Return), Start);
+    assert_eq!(on_refresh_trigger(selected, Manual), Start);
+    assert_eq!(on_refresh_trigger(empty, Manual), Start);
+}

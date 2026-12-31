@@ -8,6 +8,7 @@ use unhoard_core::tree::{NodeId, Tree};
 
 use crate::display::display_name;
 use crate::host::Host;
+use crate::selection::CheckState;
 use crate::session::RowMove;
 use crate::text::{Locale, format_date, format_share, format_size, grouped};
 
@@ -53,9 +54,18 @@ pub struct Page {
     pub rows: Vec<Row>,
 }
 
+impl Page {
+    pub fn suspend_checks(&mut self) {
+        for row in &mut self.rows {
+            row.check = CheckState::Unavailable;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
     pub key: RowKey,
+    pub check: CheckState,
     /// Children of the implicit root have depth zero.
     pub depth: u32,
     pub is_directory: bool,
@@ -573,6 +583,7 @@ pub(crate) fn format_row(
     let modified = (totals.newest != i64::MIN).then_some(totals.newest);
     Row {
         key,
+        check: CheckState::Unavailable,
         depth,
         is_directory: tree.flags(node).contains(Flags::DIRECTORY),
         expandable: folder_path.is_none() && tree.children(node).next().is_some(),

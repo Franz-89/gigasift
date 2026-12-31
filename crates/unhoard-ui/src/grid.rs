@@ -1,4 +1,4 @@
-use unhoard_app::{Page, Row, SortColumn, Viewport};
+use unhoard_app::{CheckState, Page, Row, SortColumn, Viewport};
 
 use crate::metrics::{Dpi, Point, Rect};
 
@@ -166,6 +166,8 @@ pub(crate) fn column_label(column: SortColumn) -> TextKey {
 
 const CELL_PAD: f32 = 8.0;
 const SORT_MARK: f32 = 16.0;
+const CHECK_SIZE: f32 = 16.0;
+const CHECK_COLUMN: f32 = 28.0;
 
 impl GridLayout {
     pub fn new(bounds: Rect, dpi: Dpi, locale: Locale, measure: &mut Text) -> Self {
@@ -183,14 +185,14 @@ impl GridLayout {
         let allocated = fit(TextKey::Allocated, 112.0);
         let share = fit(TextKey::Share, 106.0);
         let mut widths = [180.0, allocated, share, 90.0, 148.0];
-        let available = header.width();
+        let available = (header.width() - CHECK_COLUMN).max(0.0);
         for index in [4, 3, 2, 1] {
             if widths.iter().sum::<f32>() > available {
                 widths[index] = 0.0;
             }
         }
         widths[0] = (available - widths[1..].iter().sum::<f32>()).max(0.0);
-        let mut left = header.left;
+        let mut left = header.left + CHECK_COLUMN;
         let columns = widths.map(|width| {
             let rect = Rect::new(left, header.top, left + width, header.bottom);
             left += width;
@@ -220,6 +222,44 @@ impl GridLayout {
             .then(|| ((point.y - self.body.top) / self.row_height) as usize)
     }
 
+    pub fn checkbox(self, index: u16) -> Rect {
+        let row = self.row(index);
+        let left = row.left + (CHECK_COLUMN - CHECK_SIZE) / 2.0;
+        let top = row.top + (self.row_height - CHECK_SIZE) / 2.0;
+        Rect::new(left, top, left + CHECK_SIZE, top + CHECK_SIZE)
+    }
+
+    /// The whole column takes the click, as the box alone is small to hit.
+    fn in_check_column(self, point: Point) -> bool {
+        point.x < self.header.left + CHECK_COLUMN
+    }
+
+    pub fn row_intent(self, model: &Model, point: Point, double: bool) -> Option<InputIntent> {
+        let slot = self.slot_at(point)?;
+        let row = model.pages.row(slot)?;
+        if !model.can_use_rows() {
+            return None;
+        }
+        if self.in_check_column(point) {
+            return (!double && row.check != CheckState::Unavailable).then_some(
+                InputIntent::Check {
+                    row: row.key,
+                    make_current: true,
+                },
+            );
+        }
+        let arrow = self.arrow(self.row(slot as u16), row).contains(point);
+        if double && (!row.is_directory || arrow) {
+            return None;
+        }
+        Some(row_intent(
+            row.key,
+            row.expandable && arrow,
+            double,
+            model.search_active,
+        ))
+    }
+
     pub fn header_column_at(self, point: Point) -> Option<SortColumn> {
         COLUMNS
             .into_iter()
@@ -234,6 +274,15 @@ impl GridLayout {
         let index = self.slot_at(point)?;
         let row = model.pages.row(index)?;
         let anchor = self.row(index as u16);
+        if model.can_use_rows()
+            && let CheckState::Covered(message) = &row.check
+            && self.in_check_column(point)
+        {
+            return Some(Help {
+                anchor: self.checkbox(index as u16),
+                message: message.clone(),
+            });
+        }
         let available = (self.columns[0]?.right - 8.0) - (self.arrow(anchor, row).right + 3.0);
         let name = &row.cells.name;
         let clipped = measure.width(name) > available;
@@ -247,8 +296,9 @@ impl GridLayout {
     }
 
     pub fn arrow(self, rect: Rect, row: &Row) -> Rect {
-        let right = self.columns[0].map_or(rect.left, |column| column.right);
-        let left = (rect.left + 6.0 + row.depth as f32 * 16.0).min((right - 44.0).max(rect.left));
+        let start = rect.left + CHECK_COLUMN;
+        let right = self.columns[0].map_or(start, |column| column.right);
+        let left = (start + 6.0 + row.depth as f32 * 16.0).min((right - 44.0).max(start));
         Rect::new(left, rect.top, (left + 20.0).min(right), rect.bottom)
     }
 }
@@ -268,7 +318,7 @@ fn header_label(rect: Rect, sorted: bool) -> Rect {
 use crate::{
     chrome::focus_color,
     gfx::{Graphics, Text, TextStyle},
-    input::Focus,
+    input::{Focus, InputIntent, row_intent},
     model::Model,
     theme::Theme,
     tooltip::Help,
@@ -309,6 +359,9 @@ impl GridLayout {
                 gfx.fill(rect, theme.background.mix(theme.surface, 0.35));
             }
             if let Some(row) = row {
+                if model.can_use_rows() {
+                    paint_check(gfx, self.checkbox(index), &row.check, theme);
+                }
                 self.paint_row(gfx, row, rect, model, theme)?;
             }
             if current && list_focused {
@@ -428,6 +481,42 @@ impl GridLayout {
             gfx.styled(cells[index], cell, style, color)?;
         }
         Ok(())
+    }
+}
+
+fn paint_check(gfx: &mut Graphics, rect: Rect, check: &CheckState, theme: Theme) {
+    let (rim, fill, ink) = match check {
+        CheckState::Unavailable => return,
+        CheckState::Empty => (theme.secondary, theme.surface, theme.text),
+        CheckState::Checked | CheckState::Mixed => (
+            theme.accent,
+            theme.accent,
+            focus_color(theme, theme.accent, theme.surface),
+        ),
+        CheckState::Covered(_) => {
+            let ink = if theme.high_contrast {
+                theme.text
+            } else {
+                theme.secondary.mix(theme.surface, 0.32)
+            };
+            (ink, theme.surface, ink)
+        }
+    };
+    gfx.round(rect, 3.0, rim);
+    gfx.round(rect.inset(1.0, 1.0), 2.0, fill);
+    let (x, y) = (rect.left, rect.top);
+    match check {
+        CheckState::Mixed => gfx.fill(Rect::new(x + 4.0, y + 7.0, x + 12.0, y + 9.0), ink),
+        CheckState::Checked | CheckState::Covered(_) => {
+            for (dx, dy) in [7.0, 8.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0]
+                .into_iter()
+                .enumerate()
+            {
+                let left = x + 4.0 + dx as f32;
+                gfx.fill(Rect::new(left, y + dy, left + 1.5, y + dy + 2.0), ink);
+            }
+        }
+        _ => {}
     }
 }
 

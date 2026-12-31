@@ -35,6 +35,7 @@ pub(crate) struct Fixture {
     wide_rows: Option<u64>,
     leading_rows: u64,
     walk: bool,
+    selection_folders: bool,
 }
 
 impl Host for Fixture {
@@ -108,6 +109,11 @@ impl Host for Fixture {
             add(&mut builder, 4, 2, b"archive notes", 1 << 20, false);
             add(&mut builder, 5, 1, b"Illustrations", 0, true);
             add(&mut builder, 6, 5, b"Drawings", 4 << 30, false);
+            if self.selection_folders {
+                add(&mut builder, 100, 1, b"Templates", 0, true);
+                add(&mut builder, 101, 100, b"Patterns", 1 << 30, false);
+                add(&mut builder, 102, 5, b"Sketches", 1 << 20, false);
+            }
             add(
                 &mut builder,
                 7,
@@ -391,7 +397,55 @@ fn folder_scan_continues_during_a_prompt_and_can_start_after_refusal() {
     assert_eq!(controller.model.elevation, ElevationState::Ready);
 }
 
-fn picture_scenes(locale: Locale) -> [(&'static str, Model); 18] {
+fn selection_picture(locale: Locale) -> Model {
+    let mut controller = create(
+        locale,
+        Fixture {
+            selection_folders: true,
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    expand_studio(&mut controller);
+    let key = |model: &Model, name: &str| {
+        model
+            .pages
+            .shown
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|row| row.cells.name == name)
+            .unwrap()
+            .key
+    };
+    let parent = key(&controller.model, "Illustrations");
+    controller.command(Command::SetOpen {
+        row: parent,
+        open: true,
+    });
+    until(&mut controller, |model| {
+        model
+            .pages
+            .shown
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|row| row.key == parent && row.open)
+    });
+    for name in ["Studio", "Drawings", "Templates"] {
+        let row = key(&controller.model, name);
+        controller.command(Command::ToggleChecked {
+            row,
+            make_current: false,
+        });
+    }
+    until(&mut controller, |model| model.view.selection.count == 3);
+    controller.model
+}
+
+fn picture_scenes(locale: Locale) -> [(&'static str, Model); 20] {
     let gate = Arc::new(AtomicBool::new(false));
     let mut controller = create(
         locale,
@@ -456,6 +510,7 @@ fn picture_scenes(locale: Locale) -> [(&'static str, Model); 18] {
     expand_studio(&mut notice);
     notice.refresh(RefreshTrigger::Manual, Instant::now());
     until(&mut notice, |model| model.view.phase == Phase::Error);
+    let selection = selection_picture(locale);
     [
         ("volumes", volumes.clone()),
         ("drives-restart", restart.clone()),
@@ -469,6 +524,8 @@ fn picture_scenes(locale: Locale) -> [(&'static str, Model); 18] {
         ("seven-drives", many.model),
         ("scanning", scanning),
         ("folders", folders.clone()),
+        ("selection", selection.clone()),
+        ("selection-narrow", selection),
         ("search", search.clone()),
         ("search-narrow", search),
         ("failed-refresh", failed),
@@ -510,6 +567,77 @@ fn accessible_picture(
         view,
         layout.accessibility(model, dpi, (left, top), bounds, true, false),
     )
+}
+
+#[test]
+fn search_and_folders_share_the_same_check_state() {
+    use crate::{
+        chrome::Layout,
+        gfx::Text,
+        input::{Key, key_intent, row_command},
+        metrics::{Dpi, Point},
+    };
+    use unhoard_app::CheckState;
+
+    let mut controller = controller();
+    open(&mut controller);
+    controller.command(Command::Search {
+        query: "Studio".into(),
+    });
+    until(&mut controller, |model| {
+        model.search_active && !model.waiting_query && model.current.is_some()
+    });
+    let row = controller.model.current.unwrap();
+    let space = Command::ToggleChecked {
+        row,
+        make_current: false,
+    };
+    let click = Command::ToggleChecked {
+        row,
+        make_current: true,
+    };
+    let layout = Layout::new(
+        (850, 580),
+        Dpi::new(96),
+        &controller.model,
+        &mut Text::new().unwrap(),
+    );
+    let checkbox = layout.grid.checkbox(0);
+    let point = Point {
+        x: checkbox.left - 4.0,
+        y: checkbox.top - 2.0,
+    };
+    assert_eq!(
+        key_intent(Key::Space, controller.model.input_state()).and_then(row_command),
+        Some(space.clone())
+    );
+    assert_eq!(
+        layout
+            .grid
+            .row_intent(&controller.model, point, false)
+            .and_then(row_command),
+        Some(click.clone())
+    );
+    assert_eq!(layout.grid.row_intent(&controller.model, point, true), None);
+
+    controller.command(space);
+    until(&mut controller, |model| model.view.selection.count == 1);
+    assert_eq!(
+        controller.model.pages.row(0).unwrap().check,
+        CheckState::Checked
+    );
+    controller.command(click.clone());
+    until(&mut controller, |model| model.view.selection.count == 0);
+    controller.command(click);
+    until(&mut controller, |model| model.view.selection.count == 1);
+    controller.clear_search();
+    until(&mut controller, |model| !model.waiting_query);
+    let folder = controller.model.pages.row(0).unwrap();
+    assert_eq!(
+        (folder.key, &folder.check, folder.open),
+        (row, &CheckState::Checked, false)
+    );
+    assert_eq!(controller.model.view.selection.count, 1);
 }
 
 #[test]
@@ -737,7 +865,12 @@ fn accessibility_exposes_only_the_viewport_and_can_scroll_to_the_end() {
         model.pages.shown.as_ref().unwrap().first == 299_977
     });
     let snapshot = accessible_picture(&controller.model, &layout, dpi, size);
-    assert_eq!(snapshot.nodes.last().unwrap().position, 300_001);
+    let last = snapshot
+        .nodes
+        .iter()
+        .rfind(|node| node.kind == AccessKind::Row)
+        .unwrap();
+    assert_eq!(last.position, 300_001);
 }
 
 #[test]

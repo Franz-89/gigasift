@@ -130,7 +130,10 @@ fn rapid_typing_submits_only_the_latest_query() {
 fn failed_refresh_keeps_the_previous_rows_and_shows_the_error() {
     let mut controller = fixture::controller();
     fixture::open(&mut controller);
-    let before = controller.model.pages.shown.clone().unwrap();
+    let mut before = controller.model.pages.shown.clone().unwrap();
+    for row in &mut before.rows {
+        row.check = unhoard_app::CheckState::Unavailable;
+    }
     controller.refresh(RefreshTrigger::Manual, Instant::now());
     fixture::until(&mut controller, |model| model.view.phase == Phase::Error);
     assert!(controller.model.view.previous);

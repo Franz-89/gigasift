@@ -4,6 +4,7 @@ use unhoard_core::scan::Method;
 
 use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
+use crate::selection::SelectionSummary;
 use crate::session::{Phase, Problem, SearchState, Warning};
 
 const MISSING: &str = "—";
@@ -62,6 +63,9 @@ pub enum TextKey {
     Warning(Warning),
     AccessDescending(bool),
     AccessRefreshReady,
+    ClearSelection,
+    SelectionCleared,
+    SelectedItems(u64),
 }
 
 pub fn text(locale: Locale, key: TextKey) -> String {
@@ -69,6 +73,17 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::AccessDescending(true) => ("ordine decrescente", "descending order"),
         TextKey::AccessDescending(false) => ("ordine crescente", "ascending order"),
         TextKey::AccessRefreshReady => ("Aggiornamento completato.", "Refresh complete."),
+        TextKey::ClearSelection => ("Azzera selezione", "Clear selection"),
+        TextKey::SelectionCleared => ("Selezione azzerata.", "Selection cleared."),
+        TextKey::SelectedItems(count) => {
+            let count_text = grouped(locale, count);
+            return match (locale, count) {
+                (Locale::It, 1) => "1 elemento selezionato".into(),
+                (Locale::En, 1) => "1 item selected".into(),
+                (Locale::It, _) => format!("{count_text} elementi selezionati"),
+                (Locale::En, _) => format!("{count_text} items selected"),
+            };
+        }
         TextKey::AppName => ("Unhoard", "Unhoard"),
         TextKey::StartupFailed => (
             "La finestra si è interrotta. Riapri Unhoard.",
@@ -263,6 +278,32 @@ pub fn format_size(locale: Locale, bytes: u64) -> String {
         formatted.replace_range(decimal..decimal + 1, ",");
     }
     formatted
+}
+
+pub fn selection_status(locale: Locale, selection: SelectionSummary, total: u64) -> String {
+    let count = text(locale, TextKey::SelectedItems(selection.count));
+    let selected = format_size(locale, selection.allocated);
+    let total = format_size(locale, total);
+    let mut label = match locale {
+        Locale::It => format!("{count} · {selected} su {total} analizzati"),
+        Locale::En => format!("{count} · {selected} of {total} scanned"),
+    };
+    if let Some(share) = selection.share {
+        label.push_str(&format!(
+            " ({})",
+            format_share(locale, Some(share), selection.allocated)
+        ));
+    }
+    label
+}
+
+pub(crate) fn covered_selection(locale: Locale, folder: &str) -> String {
+    match locale {
+        Locale::It => format!(
+            "Incluso in {folder}. Togli la spunta a {folder} per scegliere le singole voci."
+        ),
+        Locale::En => format!("Included in {folder}. Uncheck {folder} to select individual items."),
+    }
 }
 
 fn used_space(locale: Locale, used: u64) -> String {

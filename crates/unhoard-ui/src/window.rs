@@ -3,7 +3,7 @@ use crate::{
     chrome::{self, Hit, Layout, Pointer},
     gfx::{Graphics, PixelRect, Text, ui_font_family},
     grid::Scroll,
-    input::{Focus, InputIntent, Key, key_intent, row_command, row_intent, tab_focus},
+    input::{Focus, InputIntent, Key, key_intent, row_command, tab_focus},
     menus,
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, MenuRow, Model, RefreshTrigger, picker_result},
@@ -986,6 +986,7 @@ fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
             },
             page: model.pages.shown.clone(),
             current: model.current,
+            selection: model.view.selection,
             progress: model.view.progress.filter(|_| !model.choose),
             scan: model.view.scan.filter(|_| !model.choose),
             search: model
@@ -1154,7 +1155,9 @@ fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
     let order = layout.focus_order(model);
     let focus = model.focus;
     // The list keeps the focus while it is empty, so that a key never lands on a button by itself.
-    if focus != Focus::List && !order.contains(&focus) {
+    if focus == Focus::ClearSelection && !order.contains(&focus) {
+        model.focus = Focus::List;
+    } else if focus != Focus::List && !order.contains(&focus) {
         model.focus = order
             .iter()
             .copied()
@@ -1397,6 +1400,10 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                 return apply_intent(hwnd, state, InputIntent::Sort(column), None);
             }
             Hit::Back => state.controller.borrow_mut().back(),
+            Hit::ClearSelection(generation) => state
+                .controller
+                .borrow_mut()
+                .command(Command::ClearSelection { generation }),
             Hit::Refresh | Hit::Retry => state
                 .controller
                 .borrow_mut()
@@ -1575,15 +1582,9 @@ fn double_click(hwnd: HWND, state: &State, point: Point) {
         let layout = state.layout.borrow();
         let controller = state.controller.borrow();
         let model = &controller.model;
-        (|| {
-            let grid = layout.as_ref()?.grid;
-            let index = grid.slot_at(point)?;
-            let row = model.pages.row(index)?;
-            (model.can_use_rows()
-                && row.is_directory
-                && !grid.arrow(grid.row(index as u16), row).contains(point))
-            .then(|| row_intent(row.key, false, true, model.search_active))
-        })()
+        layout
+            .as_ref()
+            .and_then(|layout| layout.grid.row_intent(model, point, true))
     };
     if let Some(intent) = intent {
         apply_intent(hwnd, state, intent, None);
@@ -1640,6 +1641,7 @@ fn click(hwnd: HWND, state: &State, point: Point) {
         if let Some(hit) = layout.hit(&controller.model, point) {
             controller.model.focus = match hit {
                 Hit::Back => Focus::Back,
+                Hit::ClearSelection(_) => Focus::ClearSelection,
                 Hit::ChooseFolder => Focus::ChooseFolder,
                 Hit::Restart => Focus::Restart,
                 // As in Explorer, the arrows go on moving the rows after a click on a header.
@@ -1776,16 +1778,8 @@ fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> boo
         }
         return capture;
     }
-    if model.can_use_rows()
-        && let Some(slot) = grid.slot_at(point)
-        && let Some(row) = model.pages.row(slot)
-    {
-        let branch_hit = row.expandable && grid.arrow(grid.row(slot as u16), row).contains(point);
-        if let Some(command) =
-            row_command(row_intent(row.key, branch_hit, false, model.search_active))
-        {
-            controller.command(command);
-        }
+    if let Some(command) = grid.row_intent(model, point, false).and_then(row_command) {
+        controller.command(command);
     }
     false
 }
@@ -2097,6 +2091,9 @@ mod tests {
         assert_eq!(recovered(&mut controller), Focus::List);
         controller.model.focus = Focus::ChooseFolder;
         crate::model::fixture::open(&mut controller);
+        assert_eq!(recovered(&mut controller), Focus::List);
+        // Its button goes away with the selection. Enter must not land on the way out.
+        controller.model.focus = Focus::ClearSelection;
         assert_eq!(recovered(&mut controller), Focus::List);
         controller.model.focus = Focus::Back;
         controller.back();

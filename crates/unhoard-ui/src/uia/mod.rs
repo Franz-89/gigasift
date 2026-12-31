@@ -168,6 +168,22 @@ impl Connection {
                 };
             }
         }
+        for (id, before, after) in events.toggled {
+            if self.bridge.check().is_err() {
+                break;
+            }
+            if let Ok(node) = providers::simple(&self.bridge, id) {
+                // SAFETY: The provider and both state variants are live for the call.
+                let _ = unsafe {
+                    UiaRaiseAutomationPropertyChangedEvent(
+                        &node,
+                        UIA_ToggleToggleStatePropertyId,
+                        &variant::variant_i32(before.0),
+                        &variant::variant_i32(after.0),
+                    )
+                };
+            }
+        }
         if let Some(message) = events.message
             && self.bridge.check().is_ok()
         {
@@ -208,6 +224,7 @@ pub(crate) struct Changes {
     focus: Option<AccessId>,
     selection: Option<AccessId>,
     expanded: Vec<(AccessId, bool)>,
+    toggled: Vec<(AccessId, ToggleState, ToggleState)>,
     message: Option<String>,
     progress: bool,
 }
@@ -261,6 +278,9 @@ impl Events {
         if snapshot.notices != old.notices && !snapshot.notices.is_empty() {
             messages.push(snapshot.notices.clone());
         }
+        if snapshot.checked_count != old.checked_count && messages.is_empty() {
+            messages.push(label(TextKey::SelectedItems(snapshot.checked_count)));
+        }
         if let Some(search) = snapshot.search
             && Some(search) != old.search
             && !search.running
@@ -294,6 +314,22 @@ impl Events {
                 })
                 .collect();
         }
+        let old_checks: HashMap<_, _> = old
+            .nodes
+            .iter()
+            .filter(|node| node.kind == AccessKind::CheckBox)
+            .map(|node| (node.id, providers::toggle_state(&node.check)))
+            .collect();
+        changes.toggled = snapshot
+            .nodes
+            .iter()
+            .filter(|node| node.kind == AccessKind::CheckBox)
+            .filter_map(|node| {
+                let before = *old_checks.get(&node.id)?;
+                let after = providers::toggle_state(&node.check);
+                (before != after).then_some((node.id, before, after))
+            })
+            .collect();
         if messages.is_empty()
             && self
                 .progress_at

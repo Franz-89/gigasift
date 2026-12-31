@@ -1,5 +1,5 @@
 use unhoard_app::{
-    Phase, RowKey, ScanProgress, ViewState, Viewport,
+    CheckState, Phase, RowKey, ScanProgress, ViewState, Viewport,
     host::VolumeKey,
     text::{Locale, TextKey, text},
 };
@@ -27,6 +27,8 @@ pub enum AccessId {
     Drive(VolumeKey),
     SkippedDrive(u64),
     Row(RowKey),
+    CheckBox(RowKey),
+    ClearSelection(u64),
     Text(u16),
 }
 
@@ -40,6 +42,7 @@ pub enum AccessKind {
     Tree,
     Drive,
     Row,
+    CheckBox,
     Text,
 }
 
@@ -56,6 +59,7 @@ pub struct AccessNode {
     pub level: u32,
     pub position: u64,
     pub open: Option<bool>,
+    pub check: CheckState,
     pub detail: String,
 }
 
@@ -73,6 +77,7 @@ impl AccessNode {
             level: 0,
             position: 0,
             open: None,
+            check: CheckState::Unavailable,
             detail: String::new(),
         }
     }
@@ -86,6 +91,7 @@ pub struct AccessLayout {
     pub viewport: Viewport,
     pub row_bounds: AccessBounds,
     pub row_height: i32,
+    pub check_bounds: Option<AccessBounds>,
     pub can_use_rows: bool,
     pub total_drives: u64,
     pub native_focus: bool,
@@ -109,6 +115,7 @@ pub struct AccessSnapshot {
     pub(crate) progress: Option<u64>,
     pub(crate) search: Option<unhoard_app::SearchState>,
     pub(crate) generation: Option<u64>,
+    pub(crate) checked_count: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,6 +123,7 @@ pub enum AccessAction {
     Focus(AccessId),
     Invoke(AccessId),
     Select(AccessId),
+    Toggle(AccessId),
     Open(AccessId, bool),
     Menu(AccessId),
     Scroll(AccessId, f64),
@@ -161,6 +169,29 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                     bottom: (top + layout.row_height).min(layout.row_bounds.bottom),
                     ..layout.row_bounds
                 };
+                let checkbox = layout
+                    .check_bounds
+                    .filter(|_| layout.can_use_rows && row.check != CheckState::Unavailable)
+                    .map(|bounds| {
+                        let mut node = AccessNode::new(
+                            AccessId::CheckBox(row.key),
+                            AccessKind::CheckBox,
+                            row.cells.name.clone(),
+                            AccessBounds {
+                                top: bounds.top + slot as i32 * layout.row_height,
+                                bottom: (bounds.bottom + slot as i32 * layout.row_height)
+                                    .min(layout.row_bounds.bottom),
+                                ..bounds
+                            },
+                        );
+                        node.parent = AccessId::Row(row.key);
+                        if let CheckState::Covered(message) = &row.check {
+                            node.enabled = false;
+                            node.detail.clone_from(message);
+                        }
+                        node.check = row.check;
+                        node
+                    });
                 let mut node = AccessNode::new(
                     AccessId::Row(row.key),
                     AccessKind::Row,
@@ -201,6 +232,7 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                 node.level = row.depth.saturating_add(1);
                 node.open = row.expandable.then_some(row.open);
                 nodes.push(node);
+                nodes.extend(checkbox);
             }
         }
         Some(AccessId::List { drives: true, .. }) => {
@@ -235,6 +267,7 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
         progress: scan_items(view.progress),
         search: view.search,
         generation: view.scan.map(|scan| scan.generation),
+        checked_count: view.selection.count,
     }
 }
 
@@ -250,6 +283,7 @@ impl AccessAction {
             Self::Focus(id)
             | Self::Invoke(id)
             | Self::Select(id)
+            | Self::Toggle(id)
             | Self::Open(id, _)
             | Self::Menu(id)
             | Self::Scroll(id, _)
@@ -310,9 +344,14 @@ pub fn accessibility_intent(
         (Focus(_), Root) => InputIntent::SetFocus(crate::input::Focus::List),
         (Focus(_), Row(key)) => InputIntent::FocusRow(key),
         (Select(_), Row(key)) => InputIntent::Current(key),
+        (Toggle(_), CheckBox(row)) => InputIntent::Check {
+            row,
+            make_current: false,
+        },
         (Focus(_) | Select(_), Drive(key)) => InputIntent::FocusDrive(key),
         (Focus(_), _) => InputIntent::SetFocus(node.tab?),
         (Invoke(_), Drive(key)) => InputIntent::OpenDrive(key),
+        (Invoke(_), ClearSelection(generation)) => InputIntent::ClearSelection(generation),
         (Invoke(_), _) if matches!(node.kind, AccessKind::Button | AccessKind::Header) => {
             InputIntent::Press(node.tab?)
         }

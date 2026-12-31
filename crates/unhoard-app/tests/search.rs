@@ -557,7 +557,7 @@ fn a_failed_refresh_keeps_the_completed_search_page_and_count() {
     release.send(Refresh::Fail).unwrap();
     let after = h.until(|event| matches!(event, Event::Failed { .. }));
     assert!(refreshing.previous && refreshing.page == before.page);
-    assert!(after.previous && after.page == before.page);
+    assert!(after.previous && after.page == support::suspended(before.page));
     assert_eq!(after.search, before.search);
 }
 
@@ -628,7 +628,7 @@ fn a_viewport_request_cannot_hide_the_result_of_a_failed_refresh() {
     assert!(matches!(h.event().event, Event::Failed { .. }));
     let after = h.app.view();
     assert!(after.previous);
-    assert_eq!(after.page, before.page);
+    assert_eq!(after.page, support::suspended(before.page));
     assert!(after.search.unwrap().running);
     let complete = finished(&mut h);
     assert_eq!(complete.page.as_ref().unwrap().first, 1);
@@ -771,7 +771,12 @@ fn clearing_while_refreshing_keeps_the_search_until_the_folder_page_arrives() {
             )
         });
         assert!(waiting.previous);
-        assert_eq!((waiting.page, waiting.search), (before.page, before.search));
+        let expected = if waiting.phase == Phase::Error {
+            support::suspended(before.page)
+        } else {
+            before.page
+        };
+        assert_eq!((waiting.page, waiting.search), (expected, before.search));
         let restored = h.until(|event| matches!(event, Event::Page { .. }));
         assert_eq!(restored.search, None);
         assert_eq!(names(&restored), ["hit00000", "hit00001"]);

@@ -49,6 +49,7 @@ fn snapshot(total: u64, limit: u16) -> AccessSnapshot {
             viewport: viewport_for(0, 24 * u32::from(limit), 96),
             row_bounds: body,
             row_height: 24,
+            check_bounds: None,
             can_use_rows: true,
             total_drives: 0,
             native_focus: false,

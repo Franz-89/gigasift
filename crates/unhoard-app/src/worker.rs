@@ -8,16 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use unhoard_core::scan::Progress;
+use unhoard_core::{scan::Progress, tree::Tree};
 
+use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
-use crate::rows::{FolderRows, SortOrder, Viewport};
+use crate::rows::{FolderRows, RowKey, SortOrder, Viewport};
 use crate::search::{BATCH, Search};
+use crate::selection::Selection;
 use crate::session::{
     Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
     ViewportRequest, Warning,
 };
-use crate::text::Locale;
+use crate::text::{Locale, covered_selection};
 
 const FIRST_PAGE: Viewport = Viewport {
     first: 0,
@@ -68,6 +70,7 @@ pub(crate) fn start(
                     target: None,
                     scan: None,
                     rows: None,
+                    selection: None,
                     sort: SortOrder::default(),
                     viewport: FIRST_PAGE,
                     search: None,
@@ -118,6 +121,7 @@ struct Worker<'a> {
     target: Option<ScanTarget>,
     scan: Option<OpenedScan>,
     rows: Option<FolderRows>,
+    selection: Option<Selection>,
     sort: SortOrder,
     viewport: Viewport,
     search: Option<Search>,
@@ -282,14 +286,56 @@ impl Worker<'_> {
                 self.dirty |= rows.set_open(tree, row, open);
             }
             Command::SetCurrent(row) if self.can_change_rows() => {
-                if let Some(search) = &mut self.search {
-                    self.dirty |= search.set_current(row);
-                } else {
-                    let (rows, tree) = self.live_rows();
-                    self.dirty |= rows.set_current(tree, row);
-                }
+                self.set_current(row);
+            }
+            Command::ToggleChecked { row, make_current }
+                if action.session == self.session
+                    && action.query_revision == self.query_revision
+                    && self.active(action.session) =>
+            {
+                self.toggle_checked(row, make_current);
+            }
+            Command::ClearSelection { generation }
+                if action.session == self.session && self.active(action.session) =>
+            {
+                self.dirty |= self.selection.as_mut().is_some_and(|s| s.clear(generation));
             }
             _ => {}
+        }
+    }
+
+    fn set_current(&mut self, row: RowKey) {
+        if let Some(search) = &mut self.search {
+            self.dirty |= search.set_current(row);
+        } else {
+            let (rows, tree) = self.live_rows();
+            self.dirty |= rows.set_current(tree, row);
+        }
+    }
+
+    fn toggle_checked(&mut self, row: RowKey, make_current: bool) {
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
+        let node = if let Some(search) = &self.search {
+            search.node(row)
+        } else {
+            self.rows.as_ref().unwrap().node(tree, row)
+        };
+        if let Some(node) = node {
+            match selection.toggle(tree, node) {
+                Ok(()) => {
+                    self.dirty = true;
+                    if make_current {
+                        self.set_current(row);
+                    }
+                }
+                Err(folder) => self.emit(Event::Covered(covered_selection(
+                    self.locale,
+                    &display_name(tree.name(folder)),
+                ))),
+            }
         }
     }
 
@@ -356,6 +402,7 @@ impl Worker<'_> {
         self.target = Some(target.clone());
         self.scan = None;
         self.rows = None;
+        self.selection = None;
         self.search = None;
         self.save_pending = false;
         self.save_warning = None;
@@ -396,6 +443,7 @@ impl Worker<'_> {
     }
 
     fn refresh(&mut self, progress: Arc<Progress>) {
+        self.selection = None;
         if !self.active(self.session) {
             return;
         }
@@ -444,6 +492,9 @@ impl Worker<'_> {
                 self.fail(problem(error), outcome.is_some() && self.rows.is_some());
             }
             (Err(_), Some(_)) if self.rows.is_some() => {
+                if self.scan_error.is_none() {
+                    self.selection = Some(Selection::new(self.rows.as_ref().unwrap().generation()));
+                }
                 let scan = self.publish_retained_page();
                 self.emit(Event::RefreshCancelled {
                     scan,
@@ -479,6 +530,7 @@ impl Worker<'_> {
     }
 
     fn ready(&mut self, fallback: Option<Problem>) {
+        self.selection = Some(Selection::new(self.session));
         self.save_warning = None;
         self.fallback = fallback;
         self.scan_error = None;
@@ -529,7 +581,7 @@ impl Worker<'_> {
         }
     }
 
-    fn live_rows(&mut self) -> (&mut FolderRows, &unhoard_core::tree::Tree) {
+    fn live_rows(&mut self) -> (&mut FolderRows, &Tree) {
         let rows = self.rows.as_mut().expect("live rows");
         let scan = self.scan.as_ref().expect("open scan");
         let tree = &scan.outcome.as_ref().expect("live tree").tree;
@@ -540,7 +592,7 @@ impl Worker<'_> {
         let rows = self.rows.as_mut().expect("live rows");
         let scan = self.scan.as_ref().expect("open scan");
         let tree = &scan.outcome.as_ref().expect("live tree").tree;
-        let (page, current) = if let Some(search) = &mut self.search {
+        let (mut page, current) = if let Some(search) = &mut self.search {
             self.search_page_revision += u64::from(self.dirty);
             search.page(
                 tree,
@@ -554,12 +606,22 @@ impl Worker<'_> {
             let page = rows.page(tree, self.viewport, self.host.as_ref(), self.locale);
             (page, current)
         };
+        let selection = self
+            .selection
+            .as_ref()
+            .map_or_else(Default::default, |selection| {
+                for row in &mut page.rows {
+                    row.check = selection.check(tree, row.key, self.locale);
+                }
+                selection.summary(tree.totals(tree.root()).allocated)
+            });
         self.dirty = false;
         self.emit(Event::Page {
             request: self.request,
             query_revision: self.query_revision,
             page,
             current,
+            selection,
             search: self.search.as_ref().map(Search::state),
         });
     }

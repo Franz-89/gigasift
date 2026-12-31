@@ -95,6 +95,7 @@ fn property(
         AccessKind::List => UIA_ListControlTypeId,
         AccessKind::Tree => UIA_TreeControlTypeId,
         AccessKind::Row => UIA_TreeItemControlTypeId,
+        AccessKind::CheckBox => UIA_CheckBoxControlTypeId,
         AccessKind::Text => UIA_TextControlTypeId,
     };
     if native_edit && !matches!(id, UIA_NamePropertyId | UIA_FrameworkIdPropertyId) {
@@ -102,6 +103,10 @@ fn property(
     }
     match id {
         UIA_NamePropertyId => variant_bstr(&node.name),
+        UIA_HelpTextPropertyId if node.kind == AccessKind::CheckBox => variant_bstr(&node.detail),
+        UIA_ToggleToggleStatePropertyId if node.kind == AccessKind::CheckBox => {
+            variant_i32(toggle_state(&node.check).0)
+        }
         UIA_ItemStatusPropertyId
             if matches!(node.kind, AccessKind::Window | AccessKind::Header) =>
         {
@@ -267,6 +272,7 @@ impl IRawElementProviderHwndOverride_Impl for Root_Impl {
     IScrollProvider,
     ISelectionProvider,
     ISelectionItemProvider,
+    IToggleProvider,
     Agile = false
 )]
 struct Node {
@@ -323,6 +329,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (UIA_ExpandCollapsePatternId, (AccessKind::Row, Some(_))) => {
                 pattern!(IExpandCollapseProvider)
             }
+            (UIA_TogglePatternId, (AccessKind::CheckBox, _)) => pattern!(IToggleProvider),
             (UIA_ScrollPatternId, (AccessKind::List | AccessKind::Tree, _)) => {
                 pattern!(IScrollProvider)
             }
@@ -375,10 +382,19 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
         let prefix = UiaAppendRuntimeId as i32;
         let split = |value: u64| [value as i32, (value >> 32) as i32];
         let id = match self.id {
-            AccessId::Row(key) => {
+            AccessId::Row(key) | AccessId::CheckBox(key) => {
                 let (generation, slot) = key.parts();
                 let [low, high] = split(generation);
-                return runtime_id(&[prefix, 0, low, high, slot as i32]);
+                let kind = if matches!(self.id, AccessId::Row(_)) {
+                    0
+                } else {
+                    5
+                };
+                return runtime_id(&[prefix, kind, low, high, slot as i32]);
+            }
+            AccessId::ClearSelection(generation) => {
+                let [low, high] = split(generation);
+                return runtime_id(&[prefix, 6, low, high]);
             }
             AccessId::Drive(key) => {
                 let mut hash = DefaultHasher::new();
@@ -426,6 +442,31 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
 impl IInvokeProvider_Impl for Node_Impl {
     fn Invoke(&self) -> Result<()> {
         self.bridge.queue(AccessAction::Invoke(self.id))
+    }
+}
+
+impl IToggleProvider_Impl for Node_Impl {
+    fn Toggle(&self) -> Result<()> {
+        self.bridge.queue(AccessAction::Toggle(self.id))
+    }
+
+    fn ToggleState(&self) -> Result<ToggleState> {
+        self.read(|_, node| {
+            if node.kind == AccessKind::CheckBox {
+                Ok(toggle_state(&node.check))
+            } else {
+                Err(invalid())
+            }
+        })
+    }
+}
+
+pub(super) fn toggle_state(check: &unhoard_app::CheckState) -> ToggleState {
+    use unhoard_app::CheckState::*;
+    match check {
+        Unavailable | Empty => ToggleState_Off,
+        Checked | Covered(_) => ToggleState_On,
+        Mixed => ToggleState_Indeterminate,
     }
 }
 

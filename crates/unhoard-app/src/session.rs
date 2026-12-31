@@ -10,6 +10,7 @@ use unhoard_core::scan::{FullScanReason, Method, Progress};
 
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
+use crate::selection::SelectionSummary;
 use crate::text::{Locale, TextKey, text};
 use crate::worker::ProgressClock;
 
@@ -26,6 +27,8 @@ pub enum Command {
     SetOpen { row: RowKey, open: bool },
     SetSort(SortOrder),
     SetCurrent(RowKey),
+    ToggleChecked { row: RowKey, make_current: bool },
+    ClearSelection { generation: u64 },
     Navigate(RowMove),
     OpenBranch { row: Option<RowKey>, toggle: bool },
     RowPath { row: RowKey, action: PathAction },
@@ -142,6 +145,7 @@ pub enum Event {
         query_revision: u64,
         page: Page,
         current: Option<RowKey>,
+        selection: SelectionSummary,
         /// Search status for this page's tree and query.
         search: Option<SearchState>,
     },
@@ -150,6 +154,7 @@ pub enum Event {
         state: SearchState,
         current: Option<RowKey>,
     },
+    Covered(String),
     SaveFinished {
         saved_at: Option<i64>,
         warning: Option<Warning>,
@@ -187,6 +192,7 @@ pub struct ViewState {
     pub scan: Option<ScanInfo>,
     pub page: Option<Page>,
     pub current: Option<RowKey>,
+    pub selection: SelectionSummary,
     pub search: Option<SearchState>,
     /// The page is from before a refresh. Its row actions are suspended.
     pub previous: bool,
@@ -302,6 +308,8 @@ impl WindowApp {
             }
             Command::SetOpen { .. }
             | Command::SetCurrent(_)
+            | Command::ToggleChecked { .. }
+            | Command::ClearSelection { .. }
             | Command::Navigate(_)
             | Command::OpenBranch { .. }
             | Command::RowPath { .. }
@@ -452,6 +460,9 @@ impl WindowApp {
         self.viewport = None;
         self.view.session = session;
         self.view.progress = None;
+        if self.view.selection.count > 0 {
+            self.suspend_selection();
+        }
         self.clear_notices();
         self.view.error = None;
         self.view.no_scan_to_show = false;
@@ -459,8 +470,16 @@ impl WindowApp {
 
     fn clear_scan(&mut self) {
         self.view.scan = None;
+        self.view.selection = SelectionSummary::default();
         self.clear_page();
         self.clear_notices();
+    }
+
+    fn suspend_selection(&mut self) {
+        self.view.selection = SelectionSummary::default();
+        if let Some(page) = &mut self.view.page {
+            page.suspend_checks();
+        }
     }
 
     fn clear_page(&mut self) {
@@ -485,7 +504,7 @@ impl WindowApp {
 
     fn apply(&mut self, event: &Event) {
         match event {
-            Event::ActionSpace | Event::RowPath { .. } => {}
+            Event::ActionSpace | Event::RowPath { .. } | Event::Covered(_) => {}
             Event::Volumes { listing, elevated } => {
                 self.view.volumes = listing.clone();
                 self.view.elevated = *elevated;
@@ -513,11 +532,13 @@ impl WindowApp {
             Event::Page {
                 page,
                 current,
+                selection,
                 search,
                 ..
             } => {
                 self.view.page = Some(page.clone());
                 self.view.current = *current;
+                self.view.selection = *selection;
                 self.view.search = *search;
                 self.view.previous = matches!(self.view.phase, Phase::Refreshing | Phase::Error)
                     && self
@@ -567,7 +588,9 @@ impl WindowApp {
     }
 
     fn fail(&mut self, problem: Problem, previous: bool) {
-        if !previous {
+        if previous {
+            self.suspend_selection();
+        } else {
             self.clear_scan();
         }
         self.view.phase = Phase::Error;

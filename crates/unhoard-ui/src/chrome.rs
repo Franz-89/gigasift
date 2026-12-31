@@ -1,7 +1,7 @@
 use unhoard_app::{
     Phase, Problem, SearchState, SortColumn,
     host::{ScanTarget, VolumeInfo, VolumeKey},
-    text::{TextKey, space_status, text, volume_fill, volume_sizes},
+    text::{TextKey, selection_status, space_status, text, volume_fill, volume_sizes},
 };
 
 use crate::{
@@ -35,6 +35,7 @@ pub(crate) enum Hit {
     Refresh,
     Cancel,
     Retry,
+    ClearSelection(u64),
     Drive(VolumeKey),
 }
 
@@ -70,6 +71,7 @@ pub(crate) struct Layout {
     pub grid: GridLayout,
     pub notices: Rect,
     pub status: Rect,
+    clear_selection: Option<(Rect, u64)>,
     notice_lines: Vec<String>,
     status_lines: Vec<String>,
     help: Vec<Help>,
@@ -152,16 +154,45 @@ impl Layout {
             _ => false,
         };
 
-        let status_lines = status_lines(model, top.width() - 2.0 * STATUS_INSET, measure);
+        let selection = model.selection_generation();
+        let status_width = top.width() - 2.0 * STATUS_INSET;
+        let status_lines = if selection.is_some() {
+            wrap(
+                &selection_status(
+                    model.locale,
+                    model.view.selection,
+                    model.view.scan.unwrap().allocated,
+                ),
+                status_width,
+                |line| measure.width(line),
+            )
+        } else {
+            status_lines(model, status_width, measure)
+        };
         let bottom = height - 8.0;
         let status_height = if status_lines.is_empty() {
             0.0
         } else {
             14.0 + status_lines.len() as f32 * LINE
         };
+        let status_height = status_height + if selection.is_some() { 36.0 } else { 0.0 };
         let status = Rect::new(top.left, bottom - status_height, top.right, bottom);
+        let clear_selection = selection.map(|generation| {
+            let width = measure
+                .styled_width(
+                    &text(model.locale, TextKey::ClearSelection),
+                    TextStyle::Center,
+                )
+                .ceil()
+                + 24.0;
+            let left = status.left + STATUS_INSET;
+            let rect = Rect::new(left, bottom - 35.0, left + width, bottom - 7.0);
+            (rect, generation)
+        });
         let mut help = Vec::new();
-        if let Some(scan) = model.view.scan {
+        if selection.is_none()
+            && let Some(scan) = model.view.scan
+        {
             let unreadable = text(model.locale, TextKey::Unreadable(scan.unreadable));
             let gap = scan
                 .used_bytes
@@ -185,12 +216,10 @@ impl Layout {
         }
         let notice_bottom = status.top - if status_height > 0.0 { GAP } else { 0.0 };
         let mut notice_lines = Vec::new();
-        for key in model.notices() {
-            notice_lines.extend(wrap(
-                &text(model.locale, key),
-                top.width() - 2.0 * CARD_INSET,
-                |line| measure.width(line),
-            ));
+        for message in model.notice_messages() {
+            notice_lines.extend(wrap(&message, top.width() - 2.0 * CARD_INSET, |line| {
+                measure.width(line)
+            }));
         }
         let notice_height = if notice_lines.is_empty() {
             0.0
@@ -285,6 +314,7 @@ impl Layout {
             ),
             notices,
             status,
+            clear_selection,
             notice_lines,
             status_lines,
             help,
@@ -434,6 +464,15 @@ impl Layout {
                 AccessKind::Tree,
             );
         }
+        if let Some((rect, generation)) = self.clear_selection {
+            control(
+                Focus::ClearSelection,
+                ClearSelection(generation),
+                rect,
+                TextKey::ClearSelection,
+                AccessKind::Button,
+            );
+        }
         let sort = model.displayed_sort();
         if let Some(node) = nodes
             .iter_mut()
@@ -498,12 +537,7 @@ impl Layout {
         } else {
             format!("{activity}{SEPARATOR}{}", self.status_lines.join(SEPARATOR))
         };
-        let notices = model
-            .notices()
-            .into_iter()
-            .map(label)
-            .collect::<Vec<_>>()
-            .join(SEPARATOR);
+        let notices = model.notice_messages().join(SEPARATOR);
         for (index, rect, name) in [
             (
                 0,
@@ -580,6 +614,7 @@ impl Layout {
                 ..bounds(self.grid.row(0), false)
             },
             row_height: dpi.pixels(self.grid.row_height),
+            check_bounds: Some(bounds(self.grid.checkbox(0), false)),
             can_use_rows: model.can_use_rows(),
             total_drives: model.volumes.total,
             native_focus,
@@ -616,6 +651,7 @@ impl Layout {
                     && model.view.error != Some(Problem::WorkerStopped))
             .then_some(Focus::List),
         )
+        .chain(self.clear_selection.map(|_| Focus::ClearSelection))
         .collect()
     }
 
@@ -626,6 +662,9 @@ impl Layout {
                 Some(Hit::ChooseFolder)
             }
             Focus::Action if self.action_enabled => Some(self.action_kind),
+            Focus::ClearSelection => self
+                .clear_selection
+                .map(|(_, generation)| Hit::ClearSelection(generation)),
             Focus::Restart
                 if self.restart.is_some() && model.elevation == ElevationState::Ready =>
             {
@@ -658,6 +697,10 @@ impl Layout {
     pub fn hit(&self, model: &Model, point: Point) -> Option<Hit> {
         if self.action.contains(point) && self.action_enabled {
             Some(self.action_kind)
+        } else if let Some((rect, generation)) = self.clear_selection
+            && rect.contains(point)
+        {
+            Some(Hit::ClearSelection(generation))
         } else if self.back.contains(point) && !model.choose {
             Some(Hit::Back)
         } else if model.can_choose_folder()
@@ -860,6 +903,21 @@ pub(crate) fn paint(
         paint_activity(gfx, card, model, theme)?;
     }
     paint_bottom(gfx, layout, theme)?;
+    if let Some((rect, generation)) = layout.clear_selection {
+        button(
+            gfx,
+            rect,
+            &text(model.locale, TextKey::ClearSelection),
+            theme,
+            Visual::new(
+                Hit::ClearSelection(generation),
+                true,
+                hovered,
+                pointer.pressed,
+            ),
+            model.focus_indicator(Focus::ClearSelection),
+        )?;
+    }
     paint_top(gfx, layout, model, theme, native_search)?;
     if let Some(rect) = layout.choose_folder {
         let visual = Visual::new(
@@ -1264,7 +1322,12 @@ fn paint_bottom(gfx: &mut Graphics, layout: &Layout, theme: Theme) -> windows_co
         }
     }
     if !layout.status_lines.is_empty() {
-        gfx.glass(layout.status, layout.status.height() / 2.0, true);
+        let radius = if layout.clear_selection.is_some() {
+            BUTTON_RADIUS
+        } else {
+            layout.status.height() / 2.0
+        };
+        gfx.glass(layout.status, radius, true);
         let inner = layout.status.inset(STATUS_INSET, 0.0);
         for (index, message) in layout.status_lines.iter().enumerate() {
             gfx.text(
