@@ -80,7 +80,11 @@ pub enum TextKey {
     ReviewModeChoice,
     ReviewList,
     ReviewPreparing,
-    ReviewExecuting,
+    RemovalStage(RemovalMode),
+    RemovalCount(u64, u64),
+    RemovalStopping,
+    RemovalClosing,
+    RemovalKeepsChanges,
     ReviewEmpty,
     ReviewError(RemovalError),
     ReviewConfirm(RemovalMode, u64),
@@ -103,14 +107,43 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::ReviewModeChoice => ("Azione", "Action"),
         TextKey::ReviewList => ("Elementi da rivedere", "Items to review"),
         TextKey::ReviewPreparing => ("Preparazione della lista…", "Preparing the list…"),
-        TextKey::ReviewExecuting => ("Conferma inviata…", "Confirmation sent…"),
         TextKey::ReviewEmpty => (
             "Niente da liberare in questo modo.",
             "Nothing to free this way.",
         ),
+        TextKey::RemovalStage(RemovalMode::Recycle) => {
+            ("Spostamento nel Cestino", "Moving to the Recycle Bin")
+        }
+        TextKey::RemovalStage(RemovalMode::Zip) => (
+            "Creazione e verifica dello zip",
+            "Creating and verifying the zip",
+        ),
+        TextKey::RemovalCount(done, total) => {
+            return match locale {
+                Locale::It => format!("{done} di {total} elementi esaminati"),
+                Locale::En => format!("{done} of {total} items processed"),
+            };
+        }
+        TextKey::RemovalStopping => ("Interruzione in corso…", "Stopping…"),
+        TextKey::RemovalClosing => (
+            "Chiusura al termine dell’interruzione…",
+            "Closing when the operation stops…",
+        ),
+        TextKey::RemovalKeepsChanges => (
+            "Le modifiche già effettuate restano.",
+            "Changes already made will stay in place.",
+        ),
+        TextKey::ReviewError(RemovalError::SourceChanged) => (
+            "Il disco è cambiato dopo l’analisi. Premi Aggiorna.",
+            "The drive changed after the scan. Press Refresh.",
+        ),
+        TextKey::ReviewError(RemovalError::Failed) => (
+            "L’azione si è interrotta per un errore. Le modifiche già effettuate restano.",
+            "An error stopped the action. Changes already made will stay in place.",
+        ),
         TextKey::ReviewError(RemovalError::Unavailable) => (
-            "Da questa finestra non si può ancora liberare spazio. Nessun file è stato toccato.",
-            "This window cannot free space yet. No file was touched.",
+            "Non è stato possibile preparare l’operazione. Nessun file è stato toccato.",
+            "The operation could not be prepared. No file was touched.",
         ),
         TextKey::ReviewError(RemovalError::Cancelled) => (
             "L’operazione è stata annullata.",
@@ -712,6 +745,10 @@ fn reason_text(locale: Locale, reason: Reason) -> String {
 fn review_refusal(locale: Locale, refusal: &ReviewRefusal) -> String {
     let reason = match refusal {
         ReviewRefusal::Plan(reason) => return reason_text(locale, *reason),
+        ReviewRefusal::Unopenable => (
+            "Il percorso non si può aprire.",
+            "The path cannot be opened.",
+        ),
         ReviewRefusal::ZipVolume(NoArchive::Network) => (
             "Sul disco di rete non è possibile escludere modifiche durante la creazione dello zip.",
             "On a network drive, changes during zip creation cannot be ruled out.",
@@ -954,4 +991,25 @@ pub(crate) fn format_share(locale: Locale, share: Option<u16>, allocated: u64) -
         return format!("<0{decimal}01%");
     }
     format!("{}{decimal}{:02}%", share / 100, share % 100)
+}
+
+pub fn removal_notice(locale: Locale, result: &crate::removal::RemovalResult) -> String {
+    let (done, undone) = (result.completed, result.undone);
+    let mut notice = match locale {
+        Locale::It => format!("Elementi completati: {done}. Elementi non completati: {undone}."),
+        Locale::En => format!("Items completed: {done}. Items not completed: {undone}."),
+    };
+    if result.cancelled {
+        notice.push_str(match locale {
+            Locale::It => " Operazione annullata. Le modifiche già effettuate restano.",
+            Locale::En => " Operation cancelled. Changes already made will stay in place.",
+        });
+    }
+    if result.journal_failed {
+        notice.push_str(match locale {
+            Locale::It => " Errore nel registro delle operazioni.",
+            Locale::En => " The operation journal reported an error.",
+        });
+    }
+    notice
 }

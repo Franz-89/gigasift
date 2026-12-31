@@ -12,7 +12,7 @@ use unhoard_core::{scan::Progress, tree::Tree};
 
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
-use crate::removal::{RemovalConsent, ReviewId, ReviewPage, ReviewSummary};
+use crate::removal::{RemovalConsent, RemovalError, ReviewId, ReviewPage, ReviewSummary};
 use crate::rows::{FolderRows, RowKey, SortOrder, Viewport};
 use crate::search::{BATCH, Search};
 use crate::selection::Selection;
@@ -241,7 +241,7 @@ impl Worker<'_> {
         let shared = self.shared;
         let events = self.events;
         let current = || shared.review_is_pending(id);
-        let mut error = None;
+        let mut result = Ok(None);
         if id.session == self.session
             && self.active(id.session)
             && self.can_change_rows()
@@ -257,38 +257,61 @@ impl Worker<'_> {
                 }
             }
             let Some(selection) = &mut self.selection else {
-                events.emit(id.session, Event::ReviewFinished { id, error });
+                events.emit(id.session, Event::ReviewFinished { id, result });
                 return;
             };
             let requests = selection.requests(id.generation, mode.choice());
             if !requests.is_empty() {
                 let scan = self.scan.as_mut().expect("live scan");
-                let result = self
-                    .host
-                    .remove(scan, &requests, mode, progress, &mut |review| {
-                        if !current() {
-                            return None;
-                        }
-                        let summary = ReviewSummary::from(review);
-                        let page = |viewport| {
-                            ReviewPage::from_review(review, &summary, id, mode, viewport)
-                        };
-                        events.emit(
-                            id.session,
-                            Event::ReviewPage(page(Viewport { first: 0, limit })),
-                        );
-                        let has_items = !review.prepared.plan.items().is_empty();
-                        let consent =
-                            events.wait_for_review(shared, inbox, id, has_items, page, next)?;
-                        // Even an action that stops halfway has changed what was selected.
-                        self.dirty |= selection.clear(id.generation);
-                        events.emit(id.session, Event::ReviewStarted { id });
-                        Some(consent)
-                    });
-                error = result.err();
+                let done = AtomicBool::new(false);
+                let clock = self.clock;
+                result = thread::scope(|scope| {
+                    let mut stop = None;
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        self.host.remove(
+                            scan,
+                            &requests,
+                            mode,
+                            Arc::clone(&progress),
+                            &mut |review| {
+                                if !current() {
+                                    return None;
+                                }
+                                let summary = ReviewSummary::from(review);
+                                let page = |viewport| {
+                                    ReviewPage::from_review(review, &summary, id, mode, viewport)
+                                };
+                                events.emit(
+                                    id.session,
+                                    Event::ReviewPage(page(Viewport { first: 0, limit })),
+                                );
+                                let has_items = !review.prepared.plan.items().is_empty();
+                                let consent = events
+                                    .wait_for_review(shared, inbox, id, has_items, page, next)?;
+                                // Even an action that stops halfway has changed what was selected.
+                                self.dirty |= selection.clear(id.generation);
+                                events.emit(id.session, Event::ReviewStarted { id });
+                                let progress = &progress;
+                                let baseline = progress.items();
+                                let done = &done;
+                                let observer = scope.spawn(move || {
+                                    watch_removal(events, clock, id, progress, baseline, done);
+                                });
+                                stop = Some(StopObserver {
+                                    done,
+                                    thread: observer.thread().clone(),
+                                });
+                                Some(consent)
+                            },
+                        )
+                    }))
+                    .unwrap_or(Err(RemovalError::Failed));
+                    drop(stop);
+                    result
+                });
             }
         }
-        events.emit(id.session, Event::ReviewFinished { id, error });
+        events.emit(id.session, Event::ReviewFinished { id, result });
     }
 
     fn active(&self, session: u64) -> bool {
@@ -833,17 +856,45 @@ impl Drop for StopObserver<'_> {
     }
 }
 
+fn watch_removal(
+    events: &Publisher,
+    clock: &ProgressClock,
+    id: ReviewId,
+    progress: &Progress,
+    baseline: u64,
+    done: &AtomicBool,
+) {
+    let started = (clock.now)();
+    let mut last_items = 0;
+    let mut sampler = ProgressSampler::default();
+    while !done.load(Ordering::Acquire) {
+        let items = progress.items().saturating_sub(baseline);
+        if items != last_items && sampler.due((clock.now)().saturating_sub(started)) {
+            last_items = items;
+            events.emit(id.session, Event::ReviewProgress { id, items });
+        }
+        (clock.wait)();
+    }
+}
+
 #[derive(Default)]
 struct ProgressSampler {
     last: Duration,
 }
 
 impl ProgressSampler {
-    fn sample(&mut self, now: Duration, progress: &Progress) -> Option<ScanProgress> {
+    fn due(&mut self, now: Duration) -> bool {
         if now.saturating_sub(self.last) < PROGRESS_INTERVAL {
-            return None;
+            return false;
         }
         self.last = now;
+        true
+    }
+
+    fn sample(&mut self, now: Duration, progress: &Progress) -> Option<ScanProgress> {
+        if !self.due(now) {
+            return None;
+        }
         let total = progress.bytes_total();
         Some(ScanProgress {
             items: progress.items(),

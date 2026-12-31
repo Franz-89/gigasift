@@ -9,7 +9,7 @@ use unhoard_app::{
         Host, HostError, LocalDateTime, OpenedScan, ScanSignals, ScanTarget, SkippedVolume,
         VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
     },
-    removal::{RemovalConsent, RemovalError, RemovalMode, ReviewDetails},
+    removal::{RemovalConsent, RemovalError, RemovalMode, RemovalResult, ReviewDetails},
     text::Locale,
 };
 #[cfg(windows)]
@@ -48,9 +48,7 @@ fn main() {
 
 #[cfg(windows)]
 #[derive(Default)]
-struct Fixture {
-    confirmed: usize,
-}
+struct Fixture {}
 
 #[cfg(windows)]
 const REVIEW_SAMPLE: u64 = 1_000_000;
@@ -125,7 +123,7 @@ impl Host for Fixture {
         mode: RemovalMode,
         progress: Arc<Progress>,
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
-    ) -> Result<(), RemovalError> {
+    ) -> Result<Option<RemovalResult>, RemovalError> {
         for _ in 0..15 {
             if progress.is_cancelled() {
                 return Err(RemovalError::Cancelled);
@@ -136,10 +134,35 @@ impl Host for Fixture {
             (REVIEW_SAMPLE + 4, PlaceKind::Locked),
             (REVIEW_SAMPLE + 6, PlaceKind::Synced),
         ];
-        self.confirmed += usize::from(review::offer(
-            scan, requests, &places, mode, &progress, review,
-        )?);
-        Ok(())
+        let mut actions = 0;
+        let mut refused = 0;
+        let confirmed = review::offer(scan, requests, &places, mode, &progress, &mut |details| {
+            actions = details.prepared.plan.items().len() as u64;
+            refused = (details.prepared.plan.refused().len() + details.zip_refusals.len()) as u64;
+            review(details)
+        })?;
+        if !confirmed {
+            return Ok(None);
+        }
+        let mut result = RemovalResult {
+            undone: actions + refused,
+            ..Default::default()
+        };
+        for item in 0..actions {
+            for _ in 0..(150 / actions).max(10) {
+                if progress.is_cancelled() {
+                    result.cancelled = true;
+                    return Ok(Some(result));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if item + 1 < actions {
+                result.completed += 1;
+                result.undone -= 1;
+            }
+            progress.add_items(1);
+        }
+        Ok(Some(result))
     }
 
     fn display_path(&self, parts: &[Vec<u8>]) -> String {

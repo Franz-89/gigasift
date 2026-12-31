@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use unhoard_actions::{Choice, Guard, Place, Request, UnknownPlace};
@@ -193,10 +193,7 @@ pub fn scan<E: Engine, T: Talk, O: Write, W: Write>(
         opened = open(engine, desk, &area.target, true);
     }
     let opened = opened?;
-    let root = match &area.target {
-        Target::Volume(volume) => Path::new(&volume.root),
-        Target::Folder(folder) => folder,
-    };
+    let root = area.target.root();
     let tree = &opened.outcome.tree;
     let places = engine.protected_places(tree, root);
     let places = places.map_err(Trouble::Places)?.places;

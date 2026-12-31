@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use unhoard_actions::Request;
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
 
-use crate::removal::{RemovalConsent, RemovalError, RemovalMode, ReviewDetails};
+use crate::removal::{RemovalConsent, RemovalError, RemovalMode, RemovalResult, ReviewDetails};
 
 /// A choice in a volume listing, meaningful only to the host that issued it.
 /// A new listing keeps the key if the root, serial number, kind, file system
@@ -161,7 +161,7 @@ pub trait Host: Send + 'static {
         _mode: RemovalMode,
         _progress: Arc<Progress>,
         _review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
-    ) -> Result<(), RemovalError> {
+    ) -> Result<Option<RemovalResult>, RemovalError> {
         Err(RemovalError::Unavailable)
     }
 

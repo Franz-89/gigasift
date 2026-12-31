@@ -58,6 +58,7 @@ pub fn offer(
     let warnings = zip_space_warnings(&engine, [&prepared]);
     Ok(review(&ReviewDetails {
         prepared: &prepared,
+        unopenable: &[],
         zip_refusals: &refusals,
         all_names: has_all_names(outcome),
         zip_space_warnings: &warnings,

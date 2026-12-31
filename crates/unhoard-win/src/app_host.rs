@@ -5,12 +5,17 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use unhoard_actions::Request;
 use unhoard_app::display::printable;
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget,
     SkippedVolume, VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
+};
+use unhoard_app::removal::{
+    RemovalConsent, RemovalError, RemovalMode, RemovalResult, ReviewDetails, run_window_removal,
 };
 use unhoard_core::scan::{FullScanReason, Method, Progress, Refresh, ScanError, Scanner};
 use windows_sys::Win32::Foundation::{
@@ -23,6 +28,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 use crate::act::places::system::{names_volume, same_name};
+use crate::act::{ChangedRoot, WinPlatform, item::Mark, places::protected_places};
+use crate::app_actions::WindowsActions;
 use crate::display::{disk, joined, local_date};
 use crate::locate::loses_a_name;
 use crate::scanner::{NtfsScanner, Target};
@@ -50,6 +57,7 @@ impl Choice {
 pub struct WinHost {
     store: Option<Store>,
     choices: HashMap<VolumeKey, Choice>,
+    scanned_root: Option<(u64, Mark)>,
     #[cfg(feature = "test-hooks")]
     test: Option<TestIo>,
 }
@@ -63,6 +71,7 @@ impl WinHost {
         Self {
             store,
             choices: HashMap::new(),
+            scanned_root: None,
             #[cfg(feature = "test-hooks")]
             test: None,
         }
@@ -154,7 +163,7 @@ impl WinHost {
         progress: &Progress,
         previous_serial: Option<u64>,
         run: impl FnOnce(&Target) -> Result<(Opened, SaveHistory), HostError>,
-    ) -> Result<OpenedScan, HostError> {
+    ) -> Result<(OpenedScan, Option<(u64, Mark)>), HostError> {
         check_cancelled(progress)?;
         let result = (|| {
             let target = match choice {
@@ -168,7 +177,16 @@ impl WinHost {
                 ScanTarget::Folder { path } => Target::Folder(folder_path(path)?),
             };
             check_cancelled(progress)?;
+            #[cfg(feature = "test-hooks")]
+            let mark = if self.test.is_some() {
+                None
+            } else {
+                WinPlatform::read_root_mark(target.root()).ok()
+            };
+            #[cfg(not(feature = "test-hooks"))]
+            let mark = WinPlatform::read_root_mark(target.root()).ok();
             let (opened, save_history) = run(&target)?;
+            let mark = mark.map(|mark| (opened.outcome.tree.number(), mark));
             check_cancelled(progress)?;
 
             let used_bytes = if let ScanTarget::Volume { key } = choice {
@@ -185,14 +203,17 @@ impl WinHost {
             } else {
                 None
             };
-            Ok(OpenedScan {
-                target: choice.clone(),
-                outcome: Some(opened.outcome),
-                full_scan_reason: opened.full_scan_reason,
-                used_bytes,
-                save_due: matches!(choice, ScanTarget::Volume { .. }) && opened.save_due,
-                save_history,
-            })
+            Ok((
+                OpenedScan {
+                    target: choice.clone(),
+                    outcome: Some(opened.outcome),
+                    full_scan_reason: opened.full_scan_reason,
+                    used_bytes,
+                    save_due: matches!(choice, ScanTarget::Volume { .. }) && opened.save_due,
+                    save_history,
+                },
+                mark,
+            ))
         })();
         check_cancelled(progress)?;
         result
@@ -254,12 +275,14 @@ impl Host for WinHost {
         signals: ScanSignals,
     ) -> Result<OpenedScan, HostError> {
         let ScanSignals { progress, fallback } = signals;
-        self.checked_scan(target, &progress, None, |target| {
+        let (scan, root) = self.checked_scan(target, &progress, None, |target| {
             self.open(target, self.store.as_ref(), &progress, move |error| {
                 let _ = fallback.send(scan_error_ref(error));
             })
             .map_err(scan_error)
-        })
+        })?;
+        self.scanned_root = root;
+        Ok(scan)
     }
 
     fn refresh_scan(
@@ -299,7 +322,8 @@ impl Host for WinHost {
             Ok((opened, SaveHistory::default()))
         });
         match result {
-            Ok(refreshed) => {
+            Ok((refreshed, root)) => {
+                self.scanned_root = root;
                 *scan = refreshed;
                 Ok(())
             }
@@ -330,6 +354,53 @@ impl Host for WinHost {
             };
         }
         Ok(())
+    }
+
+    fn remove(
+        &mut self,
+        scan: &mut OpenedScan,
+        requests: &[Request],
+        mode: RemovalMode,
+        progress: Arc<Progress>,
+        review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
+    ) -> Result<Option<RemovalResult>, RemovalError> {
+        let outcome = scan.outcome.as_ref().ok_or(RemovalError::Unavailable)?;
+        let target = match &scan.target {
+            ScanTarget::Volume { key } => {
+                let (volume, _) = self
+                    .chosen_volume(*key)
+                    .map_err(|_| RemovalError::SourceChanged)?;
+                Target::Volume(volume)
+            }
+            ScanTarget::Folder { path } => {
+                Target::Folder(folder_path(path).map_err(|_| RemovalError::SourceChanged)?)
+            }
+        };
+        let root = target.root();
+        let platform = WindowsActions::platform(root, outcome).map_err(|error| {
+            if error.get_ref().is_some_and(|e| e.is::<ChangedRoot>())
+                || error.kind() == io::ErrorKind::NotFound
+            {
+                RemovalError::SourceChanged
+            } else {
+                RemovalError::Unavailable
+            }
+        })?;
+        if self.scanned_root != Some((outcome.tree.number(), platform.root_mark())) {
+            return Err(RemovalError::SourceChanged);
+        }
+        let places =
+            protected_places(&outcome.tree, root).map_err(|_| RemovalError::Unavailable)?;
+        run_window_removal(
+            &WindowsActions,
+            &platform,
+            outcome,
+            &places.places,
+            requests,
+            mode,
+            &progress,
+            review,
+        )
     }
 
     fn display_path(&self, parts: &[Vec<u8>]) -> String {

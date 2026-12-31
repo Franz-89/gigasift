@@ -99,6 +99,7 @@ fn property(
         AccessKind::Row if matches!(node.id, AccessId::ReviewRow(..)) => UIA_ListItemControlTypeId,
         AccessKind::Row => UIA_TreeItemControlTypeId,
         AccessKind::CheckBox => UIA_CheckBoxControlTypeId,
+        AccessKind::Progress => UIA_ProgressBarControlTypeId,
         AccessKind::Text => UIA_TextControlTypeId,
     };
     if native_edit && !matches!(id, UIA_NamePropertyId | UIA_FrameworkIdPropertyId) {
@@ -118,7 +119,10 @@ fn property(
             variant_i32(toggle_state(&node.check).0)
         }
         UIA_ItemStatusPropertyId
-            if matches!(node.kind, AccessKind::Window | AccessKind::Header) =>
+            if matches!(
+                node.kind,
+                AccessKind::Window | AccessKind::Header | AccessKind::Progress
+            ) =>
         {
             variant_bstr(&node.detail)
         }
@@ -414,6 +418,7 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             }
             AccessId::ReviewModes => return runtime_id(&[prefix, 7]),
             AccessId::ReviewList => return runtime_id(&[prefix, 8]),
+            AccessId::RemovalProgress => return runtime_id(&[prefix, 11]),
             AccessId::ReviewConfirm(review) => {
                 let [low, high] = split(review.serial());
                 return runtime_id(&[prefix, 9, low, high]);

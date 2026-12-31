@@ -13,7 +13,7 @@ use unhoard_app::{
         Host, HostError, LocalDateTime, OpenedScan, ScanSignals, SkippedVolume, VolumeInfo,
         VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
     },
-    removal::{RemovalConsent, RemovalError, RemovalMode, ReviewDetails},
+    removal::{RemovalConsent, RemovalError, RemovalMode, RemovalResult, ReviewDetails},
     start_worker,
 };
 use unhoard_core::{
@@ -36,7 +36,9 @@ const LONG_FOLDER: &str =
 struct ReviewFixture {
     confirmations: Arc<AtomicUsize>,
     gate: Option<Arc<AtomicBool>>,
+    action_gate: Option<Arc<AtomicBool>>,
     fail_after_confirmation: bool,
+    panic_after_confirmation: bool,
 }
 
 #[derive(Default)]
@@ -271,7 +273,7 @@ impl Host for Fixture {
         mode: RemovalMode,
         progress: Arc<Progress>,
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
-    ) -> Result<(), RemovalError> {
+    ) -> Result<Option<RemovalResult>, RemovalError> {
         let fixture = self.removal.as_ref().ok_or(RemovalError::Unavailable)?;
         while fixture
             .gate
@@ -304,11 +306,24 @@ impl Host for Fixture {
         };
         if review_fixture::offer(scan, choices, places, mode, &progress, review)? {
             fixture.confirmations.fetch_add(1, Ordering::Release);
+            assert!(!fixture.panic_after_confirmation, "simulated action panic");
             if fixture.fail_after_confirmation {
                 return Err(RemovalError::Unavailable);
             }
+            if let Some(gate) = &fixture.action_gate {
+                progress.add_items(1);
+                while !gate.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                return Ok(Some(RemovalResult {
+                    completed: 1,
+                    cancelled: progress.is_cancelled(),
+                    ..RemovalResult::default()
+                }));
+            }
+            return Ok(Some(RemovalResult::default()));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn display_path(&self, parts: &[Vec<u8>]) -> String {
@@ -687,7 +702,7 @@ fn select_only_review_refusal(controller: &mut Controller) {
     until(controller, |model| model.view.selection.count == 1);
 }
 
-fn review_pictures(locale: Locale) -> [(&'static str, Model); 8] {
+fn review_pictures(locale: Locale) -> [(&'static str, Model); 12] {
     use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
 
     let dpi = Dpi::new(96);
@@ -733,8 +748,31 @@ fn review_pictures(locale: Locale) -> [(&'static str, Model); 8] {
     let shared = picture(&mut controller, "review-shared");
     controller.start_review(RemovalMode::Zip, None);
     let shared_zip = picture(&mut controller, "review-shared-zip");
+    let running = |scene, model: &Model, stop| {
+        let mut model = model.clone();
+        let review = model.review.as_mut().unwrap();
+        review.work = Some(crate::review::ReviewWork {
+            items: review.actions().saturating_sub(1).min(1),
+            stop,
+        });
+        model.focus = Focus::Review(crate::review::ReviewControl::Cancel);
+        model.view.selection = Default::default();
+        (scene, model)
+    };
+    use crate::review::StopRequest::{Cancel, Close};
     [
-        recycle, zip, compact, detail, empty, preparing, shared, shared_zip,
+        running("removal-running-bin", &shared.1, None),
+        running("removal-running-zip", &zip.1, None),
+        running("removal-stopping", &shared.1, Some(Cancel)),
+        running("removal-closing", &shared.1, Some(Close)),
+        recycle,
+        zip,
+        compact,
+        detail,
+        empty,
+        preparing,
+        shared,
+        shared_zip,
     ]
 }
 
@@ -845,6 +883,14 @@ fn picture_size(scene: &str, dpi: crate::metrics::Dpi) -> (u32, u32) {
         670.0
     };
     (dpi.pixels(width) as u32, dpi.pixels(height) as u32)
+}
+
+fn action_snapshot(model: &Model) -> Arc<crate::uia::AccessSnapshot> {
+    let dpi = crate::metrics::Dpi::new(96);
+    let size = (600, 450);
+    let mut measure = crate::gfx::Text::new().unwrap();
+    let layout = crate::chrome::Layout::new(size, dpi, model, &mut measure);
+    Arc::new(accessible_picture(model, &layout, dpi, size))
 }
 
 fn accessible_picture(
@@ -1025,12 +1071,145 @@ fn refresh_closes_the_review_and_runs_nothing() {
 }
 
 #[test]
-fn an_action_that_fails_after_confirmation_leaves_no_checks() {
+fn action_progress_announces_cancel_once() {
+    use crate::input::{InputIntent, Key};
+    use crate::review::{ReviewControl, review_intent};
+
+    let (mut controller, _) = review_controller(true);
+    controller.start_review(RemovalMode::Recycle, None);
+    ready_review(&mut controller);
+    let review = controller.model.review.as_mut().unwrap();
+    review.work = Some(Default::default());
+    controller.model.focus = Focus::Review(ReviewControl::Cancel);
+    let intent =
+        |controller: &Controller, key| review_intent(key, controller.model.review_input().unwrap());
+    for key in [Key::Enter, Key::Space, Key::Escape] {
+        assert_eq!(
+            intent(&controller, key),
+            Some(InputIntent::Press(Focus::Review(ReviewControl::Cancel)))
+        );
+    }
+    let mut access = crate::uia::Events::default();
+    let now = Instant::now();
+    let snapshot = |controller: &Controller| action_snapshot(&controller.model);
+    let first = snapshot(&controller);
+    assert_eq!(
+        first.focused,
+        Some(crate::uia::AccessId::Control(Focus::Review(
+            ReviewControl::Cancel
+        )))
+    );
+    assert_eq!(
+        first
+            .node(crate::uia::AccessId::RemovalProgress)
+            .unwrap()
+            .kind,
+        crate::uia::AccessKind::Progress
+    );
+    access.start(first, now);
+    let mut progress = 0;
+    for (index, ms) in [100, 200, 300, 1000, 1100].into_iter().enumerate() {
+        controller
+            .model
+            .review
+            .as_mut()
+            .unwrap()
+            .work
+            .as_mut()
+            .unwrap()
+            .items = index as u64 + 1;
+        if access
+            .observe(Some(snapshot(&controller)), now + Duration::from_millis(ms))
+            .progress
+        {
+            progress += 1;
+        }
+    }
+    assert_eq!(progress, 1);
+    controller.cancel();
+    let stopping = access.observe(
+        Some(snapshot(&controller)),
+        now + Duration::from_millis(1100),
+    );
+    assert!(stopping.message.as_deref().unwrap().contains("Stopping"));
+    let repeated = [Key::Enter, Key::Space, Key::Escape]
+        .into_iter()
+        .filter_map(|key| intent(&controller, key))
+        .count();
+    assert_eq!(repeated, 0);
+    assert!(
+        access
+            .observe(Some(snapshot(&controller)), now + Duration::from_secs(2))
+            .message
+            .is_none()
+    );
+}
+
+#[test]
+fn closing_cancels_the_action_and_waits_for_the_workers_result() {
+    let gate = Arc::new(AtomicBool::new(false));
     let mut controller = create(
         Locale::En,
         Fixture {
             removal: Some(ReviewFixture {
-                fail_after_confirmation: true,
+                action_gate: Some(Arc::clone(&gate)),
+                ..ReviewFixture::default()
+            }),
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    check_named(&mut controller, LONG_FOLDER);
+    until(&mut controller, |model| model.view.selection.count == 1);
+    controller.start_review(RemovalMode::Recycle, None);
+    ready_review(&mut controller);
+    let id = controller
+        .model
+        .review
+        .as_ref()
+        .unwrap()
+        .confirmable()
+        .unwrap();
+    controller.confirm_review(id);
+    until(&mut controller, |model| {
+        model
+            .review
+            .as_ref()
+            .and_then(|review| review.work)
+            .is_some_and(|work| work.items == 1)
+    });
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    controller.back();
+    controller.open(controller.model.view.target.clone().unwrap());
+    controller.start_review(RemovalMode::Zip, None);
+    assert_eq!(controller.model.review.as_ref().unwrap().id, Some(id));
+    let waits = controller.close_when_stopped();
+    let still_running = controller.model.removing();
+    gate.store(true, Ordering::Release);
+    assert!(waits && still_running && controller.model.closing);
+    until(&mut controller, |model| !model.removing());
+    assert_eq!(controller.model.view.selection.count, 0);
+    let notice = controller.model.removal_notice.as_deref().unwrap();
+    assert!(notice.contains("Items completed: 1. Items not completed: 0. Operation cancelled."));
+}
+
+#[test]
+fn an_action_that_fails_after_confirmation_leaves_no_checks() {
+    action_that_fails_after_confirmation_leaves_no_checks(false, RemovalError::Unavailable);
+}
+
+#[test]
+fn an_action_that_panics_after_confirmation_leaves_no_checks() {
+    action_that_fails_after_confirmation_leaves_no_checks(true, RemovalError::Failed);
+}
+
+fn action_that_fails_after_confirmation_leaves_no_checks(panic: bool, error: RemovalError) {
+    let mut controller = create(
+        Locale::En,
+        Fixture {
+            removal: Some(ReviewFixture {
+                fail_after_confirmation: !panic,
+                panic_after_confirmation: panic,
                 ..ReviewFixture::default()
             }),
             ..Fixture::default()
@@ -1051,10 +1230,8 @@ fn an_action_that_fails_after_confirmation_leaves_no_checks() {
     controller.confirm_review(id);
     until(&mut controller, |model| model.review.is_none());
     assert_eq!(controller.model.view.selection.count, 0);
-    assert_eq!(
-        controller.model.review_notice,
-        Some(RemovalError::Unavailable)
-    );
+    assert_eq!(controller.model.review_notice, Some(error));
+    assert!(controller.model.removal_notice.is_none());
 }
 
 #[test]

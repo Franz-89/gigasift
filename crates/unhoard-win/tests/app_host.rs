@@ -81,6 +81,64 @@ fn chosen(host: &mut WinHost) -> ScanTarget {
     }
 }
 
+#[test]
+fn removal_refuses_a_replaced_folder_on_the_same_volume_before_review() {
+    use unhoard_app::removal::{RemovalError, RemovalMode};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"original").unwrap();
+    let mut host = WinHost::with_store(None);
+    let mut opened = host.open_scan(&folder(&root), signals().0).unwrap();
+    fs::rename(&root, temp.path().join("original")).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"replacement").unwrap();
+    let result = host.remove(
+        &mut opened,
+        &[],
+        RemovalMode::Recycle,
+        Arc::new(Progress::default()),
+        &mut |_| panic!("a replaced source must not open a review"),
+    );
+    assert_eq!(result, Err(RemovalError::SourceChanged));
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"replacement");
+}
+
+#[test]
+fn removal_refuses_a_replaced_volume_before_review() {
+    use unhoard_app::removal::{RemovalError, RemovalMode};
+
+    let replaced = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&replaced);
+    let mut host = WinHost::with_test_io(
+        None,
+        || survey(volume(17, DriveKind::Fixed)),
+        |_| None,
+        move |_| {
+            Ok(volume(
+                if read.load(Ordering::Relaxed) { 18 } else { 17 },
+                DriveKind::Fixed,
+            ))
+        },
+        |_| 8192,
+        |_, _, _, _| Ok(opened(Method::FileIndex, false)),
+    );
+    let target = chosen(&mut host);
+    let mut scan = host.open_scan(&target, signals().0).unwrap();
+    replaced.store(true, Ordering::Relaxed);
+    assert_eq!(
+        host.remove(
+            &mut scan,
+            &[],
+            RemovalMode::Recycle,
+            Arc::new(Progress::default()),
+            &mut |_| panic!("a replaced volume must not open a review"),
+        ),
+        Err(RemovalError::SourceChanged)
+    );
+}
+
 fn opened(method: Method, save_due: bool) -> Opened {
     Opened {
         outcome: ScanOutcome {

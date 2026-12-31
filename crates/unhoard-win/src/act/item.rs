@@ -301,7 +301,7 @@ impl Same {
 
 /// What tells a root from another one at the same path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Mark {
+pub(crate) struct Mark {
     pub(super) volume: u64,
     folder: Same,
 }
@@ -330,6 +330,12 @@ impl Mark {
     pub(super) fn id(&self) -> Option<[u8; 16]> {
         self.folder.identity.map(|identity| identity.id)
     }
+}
+
+pub(super) fn marked_root(path: &OsStr) -> io::Result<(File, VolumeFacts, Mark)> {
+    let (folder, facts) = open_root(path)?;
+    let mark = Mark::of(&folder, &facts)?;
+    Ok((folder, facts, mark))
 }
 
 /// Where the entry of an open file is on the disk, on a file system without ids. A rename puts
@@ -846,11 +852,7 @@ impl WinPlatform {
 
     /// Opens the root again, which must still be what it was.
     pub(super) fn hold_root(&self) -> Result<File, Failure> {
-        let opened = open_root(&self.root).and_then(|(folder, facts)| {
-            let mark = Mark::of(&folder, &facts)?;
-            Ok((folder, mark))
-        });
-        let (folder, mark) = opened.map_err(|error| match failure(error) {
+        let (folder, _, mark) = marked_root(&self.root).map_err(|error| match failure(error) {
             // Not the item is missing, but what could tell.
             Failure::Missing => refused("what was scanned is no longer there"),
             other => other,

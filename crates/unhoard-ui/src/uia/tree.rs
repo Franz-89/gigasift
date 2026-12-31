@@ -34,6 +34,7 @@ pub enum AccessId {
     ReviewList,
     ReviewRow(ReviewId, u64),
     ReviewConfirm(ReviewId),
+    RemovalProgress,
     Text(u16),
 }
 
@@ -50,6 +51,7 @@ pub enum AccessKind {
     Drive,
     Row,
     CheckBox,
+    Progress,
     Text,
 }
 
@@ -349,7 +351,12 @@ pub fn accessibility_intent(
     use AccessId::*;
     let node = snapshot.node(action.target()).filter(|node| node.enabled)?;
     Some(match (action, node.id) {
-        (Focus(_), Root) => InputIntent::SetFocus(if snapshot.node(ReviewList).is_some() {
+        (Focus(_), Root) => InputIntent::SetFocus(if snapshot.node(RemovalProgress).is_some() {
+            snapshot
+                .node(Control(crate::input::Focus::Review(ReviewControl::Cancel)))
+                .filter(|node| node.enabled)?
+                .tab?
+        } else if snapshot.node(ReviewList).is_some() {
             crate::input::Focus::Review(ReviewControl::Back)
         } else {
             crate::input::Focus::List

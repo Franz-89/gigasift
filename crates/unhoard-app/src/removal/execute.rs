@@ -2,11 +2,97 @@ use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 
-use unhoard_actions::{Action, FinalPlan, Freeing, Guard, Irrevocable, Outcome, Stop};
-use unhoard_core::scan::Progress;
+use unhoard_actions::{
+    Action, FinalPlan, Freeing, Guard, Irrevocable, Outcome, Place, Request, Stop,
+};
+use unhoard_core::scan::{Progress, ScanOutcome};
 use unhoard_dupes::Group;
 
-use super::{Path, PreparedReview, RemovalEngine};
+use super::{
+    ItemFate, Path, PreparedReview, RemovalEngine, RemovalError, RemovalMode, RemovalResult,
+    ReviewDetails, has_all_names, item_status, prepare, zip_space_warnings,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_window_removal<E: RemovalEngine>(
+    engine: &E,
+    platform: &E::Platform,
+    scan: &ScanOutcome,
+    places: &[Place],
+    requests: &[Request],
+    mode: RemovalMode,
+    progress: &Progress,
+    review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
+) -> Result<Option<RemovalResult>, RemovalError> {
+    let tree = &scan.tree;
+    let guard = Guard::new(tree, places).map_err(|_| RemovalError::SourceChanged)?;
+    let mut unopenable = Vec::new();
+    let requests: Vec<_> = requests
+        .iter()
+        .copied()
+        .filter(|request| {
+            if tree.contains(request.node) && engine.unopenable(tree, request.node).is_some() {
+                unopenable.push(request.node);
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    let mut zip_refusals = Vec::new();
+    let prepared = prepare(
+        engine,
+        &guard,
+        &requests,
+        mode,
+        progress,
+        E::estimate,
+        |node, reason| zip_refusals.push((node, reason)),
+    )
+    .map_err(|_| RemovalError::Cancelled)?;
+    if progress.is_cancelled() {
+        return Err(RemovalError::Cancelled);
+    }
+    let warnings = zip_space_warnings(engine, [&prepared]);
+    let all_names = has_all_names(scan);
+    let Some(consent) = review(&ReviewDetails {
+        prepared: &prepared,
+        unopenable: &unopenable,
+        zip_refusals: &zip_refusals,
+        all_names,
+        zip_space_warnings: &warnings,
+    }) else {
+        return Ok(None);
+    };
+    let actions = prepared.plan.items().len();
+    let refused = prepared.plan.refused().len() + unopenable.len() + zip_refusals.len();
+    if progress.is_cancelled() {
+        return Ok(Some(RemovalResult {
+            undone: (actions + refused) as u64,
+            cancelled: true,
+            ..RemovalResult::default()
+        }));
+    }
+    // Like a CLI removal by path, the window has no duplicate groups chosen by the user.
+    let executed = execute_review(engine, platform, prepared, &[], consent, progress)
+        .map_err(|_| RemovalError::Failed)?;
+    let outcome = engine.outcome(&executed.operated);
+    let completed = (0..actions)
+        .filter(|&item| !ItemFate::of(item_status(outcome, item)).undone)
+        .count();
+    let mut result = RemovalResult {
+        completed: completed as u64,
+        undone: (actions - completed + refused) as u64,
+        cancelled: matches!(outcome.stopped, Some(Stop::Cancelled))
+            || (completed < actions && progress.is_cancelled()),
+        journal_failed: matches!(outcome.stopped, Some(Stop::Ledger { .. })),
+        rescan: outcome.rescan.clone(),
+        ..RemovalResult::default()
+    };
+    result.moved(outcome);
+    result.in_bin_at_most = !all_names && result.in_bin > 0;
+    Ok(Some(result))
+}
 
 /// Permission to carry out one shown plan.
 #[must_use]

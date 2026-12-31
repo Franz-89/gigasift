@@ -752,6 +752,12 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             wheel(hwnd, state, (wparam >> 16) as i16 as i32);
             return 0;
         }
+        WM_CLOSE if let Some(state) = state => {
+            if state.controller.borrow_mut().close_when_stopped() {
+                update(hwnd, state);
+                return 0;
+            }
+        }
         WM_DESTROY if let Some(state) = state => {
             state.alive.set(false);
             state.shell.session(0);
@@ -1063,6 +1069,16 @@ fn drain_worker(hwnd: HWND, state: &State) {
         apply_elevation(hwnd, state, ElevationInput::Finished(started));
     }
     let (mut changed, mut more, requests) = state.controller.borrow_mut().events(Instant::now());
+    let close = {
+        let controller = state.controller.borrow();
+        controller.model.closing && !controller.model.removing()
+    };
+    if close {
+        state.wake.finish_batch();
+        // SAFETY: The operation has returned and this callback owns the live main window.
+        unsafe { DestroyWindow(hwnd) };
+        return;
+    }
     let session = sync_shell_session(state);
     for (index, (request_session, result)) in state
         .shell
@@ -1161,7 +1177,7 @@ fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
     let order = layout.focus_order(model);
     let focus = model.focus;
     // The list keeps the focus while it is empty, so that a key never lands on a button by itself.
-    if model.review.is_some() && !order.contains(&focus) {
+    if !model.removing() && model.review.is_some() && !order.contains(&focus) {
         model.focus = Focus::Review(ReviewControl::Back);
     } else if matches!(focus, Focus::ClearSelection | Focus::ReviewSelection)
         && !order.contains(&focus)
@@ -1471,6 +1487,7 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                 .borrow_mut()
                 .start_review(RemovalMode::Recycle, None),
             Hit::Review(ReviewControl::Back) => state.controller.borrow_mut().leave_review(),
+            Hit::Review(ReviewControl::Cancel) => state.controller.borrow_mut().cancel(),
             Hit::Review(ReviewControl::Mode(mode)) => {
                 state.controller.borrow_mut().start_review(mode, None)
             }
@@ -1496,6 +1513,9 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
 }
 
 fn apply_elevation(hwnd: HWND, state: &State, input: ElevationInput) {
+    if state.controller.borrow().model.removing() && matches!(input, ElevationInput::Retry) {
+        return;
+    }
     let (action, changed) = {
         let mut controller = state.controller.borrow_mut();
         let previous = controller.model.elevation;
