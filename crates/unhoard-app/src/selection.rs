@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::iter::successors;
 
+use unhoard_actions::{Choice, Request};
 use unhoard_core::tree::{NodeId, Tree};
 
 use crate::display::display_name;
@@ -47,6 +48,19 @@ impl Selection {
         }
         *self = Self::new(generation);
         true
+    }
+
+    pub(crate) fn requests(&self, generation: u64, choice: Choice) -> Vec<Request> {
+        if self.generation != generation {
+            return Vec::new();
+        }
+        let mut requests: Vec<_> = self
+            .roots
+            .iter()
+            .map(|&node| Request { node, choice })
+            .collect();
+        requests.sort_unstable_by_key(|request| request.node.0);
+        requests
     }
 
     pub(crate) fn toggle(&mut self, tree: &Tree, node: NodeId) -> Result<(), NodeId> {

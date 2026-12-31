@@ -361,6 +361,39 @@ fn expand_studio(controller: &mut Controller) {
 }
 
 #[test]
+fn a_refused_elevation_keeps_the_two_selections_on_the_current_scan() {
+    use crate::{ElevationAction, ElevationInput, ElevationState, elevation_intent};
+
+    let mut controller = controller_in(Locale::En);
+    open(&mut controller);
+    expand_studio(&mut controller);
+    let page = controller.model.pages.shown.as_ref().unwrap();
+    let rows = page
+        .rows
+        .iter()
+        .filter(|row| row.depth == 1)
+        .take(2)
+        .map(|row| row.key)
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        controller.command(Command::ToggleChecked {
+            row,
+            make_current: false,
+        });
+    }
+    until(&mut controller, |model| model.view.selection.count == 2);
+    let generation = controller.model.view.scan.unwrap().generation;
+    let requested = elevation_intent(ElevationState::Ready, ElevationInput::Retry);
+    assert_eq!(requested.action, ElevationAction::Launch);
+    let declined = elevation_intent(requested.state, ElevationInput::Finished(false));
+    controller.model.elevation = declined.state;
+    assert_eq!(declined.action, ElevationAction::None);
+    assert_eq!(controller.model.view.scan.unwrap().generation, generation);
+    assert_eq!(controller.model.view.selection.count, 2);
+}
+
+#[test]
 fn folder_scan_continues_during_a_prompt_and_can_start_after_refusal() {
     use crate::{ElevationAction, ElevationInput, ElevationState, elevation_intent};
 

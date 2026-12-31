@@ -303,6 +303,11 @@ impl<'t> Plan<'t> {
     /// Disk space the whole plan frees once everything is gone for good, less
     /// the expected archives. Zero if the archives take as much or more.
     pub fn space(&self) -> u64 {
+        self.space_totals().1
+    }
+
+    /// Gross and net disk space recovered, before and after the expected archives.
+    pub fn space_totals(&self) -> (u64, u64) {
         let items = self.items.iter().map(|item| item.space);
         let gross = items
             .chain(self.shared.iter().map(|group| group.allocated))
@@ -312,7 +317,7 @@ impl<'t> Plan<'t> {
             .iter()
             .map(|item| item.action.archive())
             .fold(0, u64::saturating_add);
-        gross.saturating_sub(archives)
+        (gross, gross.saturating_sub(archives))
     }
 }
 

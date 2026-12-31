@@ -12,6 +12,7 @@ use unhoard_core::{scan::Progress, tree::Tree};
 
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
+use crate::removal::{RemovalConsent, RemovalError, ReviewId, ReviewPage, ReviewSummary};
 use crate::rows::{FolderRows, RowKey, SortOrder, Viewport};
 use crate::search::{BATCH, Search};
 use crate::selection::Selection;
@@ -108,6 +109,55 @@ impl Publisher {
             wake();
         }
     }
+
+    fn take_action(&self, shared: &Shared, inbox: &Receiver<Action>) -> Option<Action> {
+        let action = inbox.try_recv().ok()?;
+        if shared.action_taken() {
+            self.emit(0, Event::ActionSpace);
+        }
+        Some(action)
+    }
+
+    fn wait_for_review(
+        &self,
+        shared: &Shared,
+        inbox: &Receiver<Action>,
+        id: ReviewId,
+        has_items: bool,
+        page: impl Fn(Viewport) -> ReviewPage,
+        next: &mut Option<Action>,
+    ) -> Option<RemovalConsent> {
+        while shared.review_is_pending(id) {
+            let Some(action) = self.take_action(shared, inbox) else {
+                thread::park();
+                continue;
+            };
+            match action.command {
+                Command::ReviewPage {
+                    id: requested,
+                    viewport,
+                } => {
+                    if requested == id && shared.review_is_pending(id) {
+                        self.emit(id.session, Event::ReviewPage(page(viewport)));
+                    }
+                }
+                Command::AnswerReview {
+                    id: answered,
+                    accept,
+                } => {
+                    if answered == id && accept && has_items && shared.take_review(id) {
+                        return Some(RemovalConsent::confirmed_by_user());
+                    }
+                }
+                _ => {
+                    // This command may have arrived after invalidation and before the receive.
+                    *next = Some(action);
+                    return None;
+                }
+            }
+        }
+        None
+    }
 }
 
 struct Worker<'a> {
@@ -138,12 +188,17 @@ struct Worker<'a> {
 
 impl Worker<'_> {
     fn run(&mut self, inbox: Receiver<Action>) {
+        let mut next = None;
         while !self.shared.closed.load(Ordering::Acquire) {
-            if let Ok(action) = inbox.try_recv() {
-                if self.shared.action_taken() {
-                    self.events.emit(0, Event::ActionSpace);
+            if let Some(action) = next
+                .take()
+                .or_else(|| self.events.take_action(self.shared, &inbox))
+            {
+                if matches!(action.command, Command::Review { .. }) {
+                    self.review(action, &inbox, &mut next);
+                } else {
+                    self.act(action);
                 }
-                self.act(action);
                 continue;
             }
 
@@ -169,6 +224,56 @@ impl Worker<'_> {
             thread::park();
         }
         self.finish_pending_save();
+    }
+
+    fn review(&mut self, action: Action, inbox: &Receiver<Action>, next: &mut Option<Action>) {
+        let Command::Review { mode, .. } = action.command else {
+            unreachable!();
+        };
+        let id = action.review_id.expect("review id");
+        let progress = action.progress.expect("review progress");
+        let limit = action
+            .viewport
+            .map_or(FIRST_PAGE.limit, |request| request.viewport.limit);
+        let shared = self.shared;
+        let events = self.events;
+        let current = || shared.review_is_pending(id);
+        let mut error = None;
+        if id.session == self.session
+            && self.active(id.session)
+            && self.can_change_rows()
+            && current()
+            && let Some(selection) = &mut self.selection
+        {
+            let requests = selection.requests(id.generation, mode.choice());
+            if !requests.is_empty() {
+                let scan = self.scan.as_mut().expect("live scan");
+                error = self
+                    .host
+                    .remove(scan, &requests, mode, progress, &mut |review| {
+                        if !current() {
+                            return None;
+                        }
+                        let summary = ReviewSummary::from(review);
+                        let page = |viewport| {
+                            ReviewPage::from_review(review, &summary, id, mode, viewport)
+                        };
+                        events.emit(
+                            id.session,
+                            Event::ReviewPage(page(Viewport { first: 0, limit })),
+                        );
+                        let has_items = !review.prepared.plan.items().is_empty();
+                        let consent =
+                            events.wait_for_review(shared, inbox, id, has_items, page, next)?;
+                        self.dirty |= selection.clear(id.generation);
+                        events.emit(id.session, Event::ReviewStarted { id });
+                        Some(consent)
+                    })
+                    .err()
+                    .filter(|error| *error != RemovalError::Cancelled);
+            }
+        }
+        events.emit(id.session, Event::ReviewFinished { id, error });
     }
 
     fn active(&self, session: u64) -> bool {

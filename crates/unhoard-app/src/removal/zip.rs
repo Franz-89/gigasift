@@ -14,6 +14,15 @@ pub enum RemovalMode {
     Zip,
 }
 
+impl RemovalMode {
+    pub(crate) fn choice(self) -> Choice {
+        match self {
+            Self::Recycle => Choice::Recycle,
+            Self::Zip => Choice::Zip { archive: 0 },
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ZipRefusal {
     Volume(NoArchive),
@@ -52,10 +61,7 @@ pub fn prepare<'t, E: RemovalEngine>(
     mut estimate: impl FnMut(&E, &Path, &Progress) -> Result<u64, Error>,
     mut refuse: impl FnMut(NodeId, ZipRefusal),
 ) -> Result<PreparedReview<'t>, ReviewCancelled> {
-    let choice = match mode {
-        RemovalMode::Recycle => Choice::Recycle,
-        RemovalMode::Zip => Choice::Zip { archive: 0 },
-    };
+    let choice = mode.choice();
     let mut requests: Vec<_> = requests
         .iter()
         .map(|request| Request { choice, ..*request })
@@ -157,7 +163,7 @@ fn is_taken(
     names.contains(&zip)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ZipSpaceWarning {
     pub root: String,
     pub free: u64,

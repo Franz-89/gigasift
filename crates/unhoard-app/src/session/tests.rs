@@ -14,11 +14,67 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
         events,
         worker: std::thread::current(),
         progress: None,
+        review: None,
         request: 0,
         query_revision: 0,
         viewport: None,
     };
     (app, inbox, outbox)
+}
+
+#[test]
+fn an_answer_for_the_pending_id_is_ignored_before_its_page_is_seen() {
+    let (mut app, inbox, outbox) = channels();
+    app.view.scan = Some(ScanInfo {
+        generation: 1,
+        method: Method::Walk,
+        full_scan_reason: None,
+        allocated: 0,
+        used_bytes: None,
+        files: 0,
+        folders: 0,
+        unreadable: 0,
+        scanned_at: 0,
+        local_scan_time: None,
+        saved_at: None,
+    });
+    app.view.phase = Phase::Ready;
+    assert_eq!(
+        app.submit(Command::Review {
+            generation: 1,
+            mode: RemovalMode::Recycle
+        }),
+        Submit::Accepted
+    );
+    let id = inbox.try_recv().unwrap().review_id.unwrap();
+    let answer = Command::AnswerReview { id, accept: true };
+    let page = Event::ReviewPage(ReviewPage {
+        id,
+        mode: RemovalMode::Recycle,
+        first: 0,
+        total: 0,
+        actions: 0,
+        rows: Vec::new(),
+        summary: crate::removal::ReviewSummary {
+            gross_space: 0,
+            net_space: 0,
+            shared_groups: 0,
+            all_names: false,
+            zip_space_warnings: Vec::new(),
+        },
+    });
+    queue(&outbox, 0, page.clone());
+    assert_eq!(app.submit(answer.clone()), Submit::Ignored);
+    assert!(inbox.try_recv().is_err());
+    assert!(matches!(
+        app.try_event().unwrap().event,
+        Event::ReviewPage(_)
+    ));
+    assert_eq!(app.submit(answer), Submit::Accepted);
+    queue(&outbox, 0, page);
+    app.cancel();
+    assert!(app.try_event().is_none());
+    assert!(app.view().review.is_none());
 }
 
 fn target() -> ScanTarget {
@@ -170,6 +226,7 @@ fn a_queued_query_after_an_unsuccessful_open_does_not_survive_retry() {
                     request: 0,
                     query_revision: 0,
                     viewport: None,
+                    review_id: None,
                 })
                 .is_ok()
         );
