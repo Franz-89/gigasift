@@ -35,7 +35,7 @@ Remove-Item Env:UNHOARD_MEASURE
 
 The live window was observed at 323 MB after a scan of 2.4 million files.
 
-Run `virtual-disk.yml` with `only=scan` for the worker and WinHost check. The existing jobs run
+The worker and WinHost check passed on GitHub on 2026-12-31. Repeat it with `virtual-disk.yml` and `only=scan`. The existing jobs run
 it on 4 KiB NTFS with and without administrator rights, and on exFAT and ReFS using folder walks.
 
 ## Manual checks
