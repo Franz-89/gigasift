@@ -278,12 +278,7 @@ fn initial_state(query: &str) -> SearchState {
 }
 
 fn compare_nodes(tree: &Tree, sort: SortOrder, a: NodeId, b: NodeId) -> Ordering {
-    let value = |node| {
-        sort_value(tree, node, sort.column, || {
-            tree.totals(tree.parent(node).expect("search excludes the root"))
-                .allocated
-        })
-    };
+    let value = |node| sort_value(tree, node, sort.column);
     let primary = value(a).cmp(&value(b));
     let primary = if sort.descending {
         primary.reverse()

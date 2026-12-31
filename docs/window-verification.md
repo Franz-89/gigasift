@@ -51,20 +51,24 @@ cargo run --release -p unhoard-ui --example window_fixture
 Use `cargo run --release -p unhoard-ui` with a dedicated temporary sample folder for the Windows
 prompt and shell actions. Use the fixture or that folder for the Windows 10 1809 visual check.
 
+The user tried stage 1 on Windows 10 x64 on 2026-12-31. The report covers the whole trial, not
+each line: one fault, shares of the parent folder that put small files first, now fixed, and
+"everything else works". "Asked" marks what was on the list for that trial.
+
 | Check | Result |
 | --- | --- |
-| Change drives during a slow scan and cancel a scan | |
-| F5 finds a new file, and a refused refresh keeps the previous rows | |
-| Jump to the last row | |
-| Search, including visible control and direction escapes | |
-| Keyboard navigation and sorting | |
-| Narrator | |
-| High contrast | |
-| Light theme | |
-| Dark theme | |
-| 150% scaling and moving between two monitors | |
-| Accept the Windows administrator prompt | |
-| Refuse the Windows administrator prompt | |
-| Open in Explorer | |
-| Copy path | |
-| Choose a folder | |
+| Change drives during a slow scan and cancel a scan | Cancelling asked, no fault reported |
+| F5 finds a new file, and a refused refresh keeps the previous rows | Refused refresh tried with invented data |
+| Jump to the last row | Asked, no fault reported |
+| Search, including visible control and direction escapes | Search asked, no fault reported. Escapes covered by tests only |
+| Keyboard navigation and sorting | Sorting fault found and fixed, keyboard tried by the developer |
+| Narrator | Optional in the trial, no result reported |
+| High contrast | Not tried on the live window |
+| Light theme | Asked, no fault reported |
+| Dark theme | Asked, no fault reported |
+| 150% scaling and moving between two monitors | 150% tried, two monitors asked if present |
+| Accept the Windows administrator prompt | Asked, no fault reported |
+| Refuse the Windows administrator prompt | Asked, no fault reported |
+| Open in Explorer | Asked, no fault reported |
+| Copy path | Asked, no fault reported |
+| Choose a folder | Asked, no fault reported |

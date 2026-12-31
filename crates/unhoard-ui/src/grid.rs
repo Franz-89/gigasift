@@ -175,13 +175,14 @@ impl GridLayout {
         let bottom = top + body_px;
         let header = Rect::new(bounds.left, bounds.top, bounds.right - TRACK, dpi.dips(top));
         let body = Rect::new(bounds.left, header.bottom, bounds.right, dpi.dips(bottom));
-        let allocated =
-            measure.styled_width(&text(locale, TextKey::Allocated), TextStyle::NumericHeader);
-        // Leave one DIP for rounding the edges to physical pixels.
-        let allocated = (allocated + 2.0 * CELL_PAD + SORT_MARK + 1.0)
-            .ceil()
-            .max(112.0);
-        let mut widths = [180.0, allocated, 106.0, 90.0, 148.0];
+        let mut fit = |label, least: f32| {
+            let label = measure.styled_width(&text(locale, label), TextStyle::NumericHeader);
+            // Leave one DIP for rounding the edges to physical pixels.
+            (label + 2.0 * CELL_PAD + SORT_MARK + 1.0).ceil().max(least)
+        };
+        let allocated = fit(TextKey::Allocated, 112.0);
+        let share = fit(TextKey::Share, 106.0);
+        let mut widths = [180.0, allocated, share, 90.0, 148.0];
         let available = header.width();
         for index in [4, 3, 2, 1] {
             if widths.iter().sum::<f32>() > available {

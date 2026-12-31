@@ -156,7 +156,7 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         ),
         TextKey::Name => ("Nome", "Name"),
         TextKey::Allocated => ("Spazio su disco", "Size on disk"),
-        TextKey::Share => ("%", "%"),
+        TextKey::Share => ("% del totale", "% of total"),
         TextKey::Files => ("File", "Files"),
         TextKey::Modified => ("Modificato", "Modified"),
         TextKey::Phase(Phase::Choose) => (
@@ -281,7 +281,7 @@ pub fn volume_sizes(locale: Locale, total: u64, free: u64) -> [String; 2] {
 }
 
 pub fn volume_fill(total: u64, free: u64) -> Option<u16> {
-    crate::parent_share(total.saturating_sub(free), total)
+    crate::share_of(total.saturating_sub(free), total)
 }
 
 pub fn space_status(locale: Locale, used: u64, allocated: u64) -> [String; 2] {
@@ -331,7 +331,7 @@ pub fn format_date(locale: Locale, local: Option<LocalDateTime>) -> String {
     }
 }
 
-pub(crate) fn format_share(locale: Locale, share: Option<u16>) -> String {
+pub(crate) fn format_share(locale: Locale, share: Option<u16>, allocated: u64) -> String {
     let Some(share) = share else {
         return MISSING.to_owned();
     };
@@ -339,5 +339,8 @@ pub(crate) fn format_share(locale: Locale, share: Option<u16>) -> String {
         Locale::It => ',',
         Locale::En => '.',
     };
+    if share == 0 && allocated > 0 {
+        return format!("<0{decimal}01%");
+    }
     format!("{}{decimal}{:02}%", share / 100, share % 100)
 }

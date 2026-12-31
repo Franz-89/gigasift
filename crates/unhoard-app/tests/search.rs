@@ -403,6 +403,31 @@ fn a_sort_change_reorders_results_and_keeps_the_current_row() {
 }
 
 #[test]
+fn shares_use_the_whole_scan_so_results_sort_by_space() {
+    let mut h = Harness::new();
+    ready(
+        &mut h,
+        tree(&[
+            (2, 1, b"small", true, 0),
+            (3, 1, b"big", true, 0),
+            (4, 2, b"hit alone in its folder", false, 28),
+            (5, 3, b"hit beside a bigger file", false, 2_000),
+            (6, 3, b"other", false, 7_972),
+        ]),
+    );
+    query(&mut h, "hit");
+    finished(&mut h);
+    h.submit(Command::SetSort(SortOrder {
+        column: SortColumn::Share,
+        descending: true,
+    }));
+    let sorted = h.until(|event| matches!(event, Event::Page { .. }));
+    let rows: Vec<Row> = sorted.page.unwrap().rows;
+    let shown: Vec<_> = rows.iter().map(|row| (row.allocated, row.share)).collect();
+    assert_eq!(shown, [(2_000, Some(2_000)), (28, Some(28))]);
+}
+
+#[test]
 fn sorting_a_running_search_below_the_limit_keeps_its_progress_and_current_row() {
     let (mut h, gates, enabled) = gated(false);
     ready(&mut h, matching(9000));
