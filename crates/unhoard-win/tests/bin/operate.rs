@@ -211,9 +211,14 @@ fn window_frees_only_what_its_last_operation_moved() {
     let mut window = Window::new(&disk, &folder);
     window.remove("earlier.txt");
     let mut report = window.remove("last.txt");
-    assert_eq!((report.can_free, report.can_delete), (1, 0));
     let both = [earlier.clone(), last.clone()];
     assert_eq!(disk.fate(&both), Fate::in_bin(2));
+    if disk.file_system == "exFAT" {
+        // Its ids do not stay with the files: what is in the Bin cannot be known again for sure.
+        assert_eq!((report.can_free, report.can_delete), (0, 0));
+        return;
+    }
+    assert_eq!((report.can_free, report.can_delete), (1, 0));
 
     assert!(!window.follow_up(FreeFromBin, &mut report, "last.txt", false));
     assert_eq!(disk.fate(&both), Fate::in_bin(2));
