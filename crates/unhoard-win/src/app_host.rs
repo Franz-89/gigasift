@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use unhoard_actions::{Irrevocable, Place, Request};
+use unhoard_actions::{History, Irrevocable, Place, Request, read_journal};
 use unhoard_app::display::printable;
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget,
@@ -32,7 +32,7 @@ use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 use crate::act::places::system::{names_volume, same_name};
 use crate::act::{
-    ChangedRoot, Operated, Receipt, WinPlatform, item::Mark, places::protected_places,
+    ChangedRoot, Operated, Receipt, WinPlatform, item::Mark, journal_path, places::protected_places,
 };
 use crate::app_actions::WindowsActions;
 use crate::display::{disk, joined, local_date};
@@ -451,6 +451,11 @@ impl Host for WinHost {
             review,
             &mut self.last_operation,
         )
+    }
+
+    fn action_history(&self) -> Result<History, HostError> {
+        let path = journal_path().ok_or(HostError::NotFound)?;
+        read_journal(&path).map_err(|error| HostError::ReadFailed(error.to_string()))
     }
 
     fn close_removal_result(&mut self) {

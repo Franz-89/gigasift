@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use unhoard_app::{
-    Phase, RowKey, RowMove, Viewport,
+    JournalPage, Phase, RowKey, RowMove, Viewport,
     removal::{FollowUp, RemovalMode, ResultPage, ResultSummary, ReviewId, ReviewKind, ReviewPage},
     text::{
         Locale, ReviewRowText, TextKey, result_figures, result_notes, result_title, review_row,
@@ -147,6 +147,7 @@ pub(crate) struct Review {
     pending: Option<Viewport>,
     /// The result that offered this permanent action.
     pub behind: Option<Box<Review>>,
+    journal: bool,
 }
 
 impl Review {
@@ -162,7 +163,20 @@ impl Review {
             data: None,
             pending: None,
             behind: None,
+            journal: false,
         }
+    }
+
+    /// The journal of the operations, which is read and closed as a result is.
+    pub fn journal(return_focus: Focus) -> Self {
+        Self {
+            journal: true,
+            ..Self::new(RemovalMode::Recycle.into(), return_focus, None)
+        }
+    }
+
+    pub fn is_journal(&self) -> bool {
+        self.journal
     }
 
     pub fn forget_request(&mut self) {
@@ -201,10 +215,13 @@ impl Review {
     }
 
     pub fn result(&self) -> bool {
-        self.data.as_ref().is_some_and(|data| data.result.is_some())
+        self.journal || self.summary().is_some()
     }
 
     pub fn title(&self, locale: Locale) -> String {
+        if self.journal {
+            return text(locale, TextKey::Journal);
+        }
         match (self.summary(), self.follow_up()) {
             (Some(summary), _) => result_title(locale, summary.title).into(),
             (None, Some(follow_up)) => text(locale, TextKey::FollowUpTitle(follow_up)),
@@ -213,7 +230,7 @@ impl Review {
     }
 
     pub fn refresh_notice(&self, model: &Model) -> Option<String> {
-        if !self.result() {
+        if !self.result() || self.journal {
             return None;
         }
         let key = if model.view.result_refreshing {
@@ -307,6 +324,46 @@ impl Review {
             page.rows.len(),
             page.rows.iter().map(|row| review_row(locale, row)),
         );
+    }
+
+    pub fn receive_journal(&mut self, locale: Locale, page: JournalPage) {
+        if !self.journal || self.id != Some(page.id) {
+            return;
+        }
+        let state = if page.failed {
+            Some(TextKey::JournalUnreadable)
+        } else {
+            (page.total == 0).then_some(TextKey::JournalEmpty)
+        };
+        let damaged = (page.damaged > 0).then_some(TextKey::JournalDamaged(page.damaged));
+        self.data.get_or_insert_with(|| ReviewData {
+            actions: 0,
+            notes: state
+                .into_iter()
+                .chain(damaged)
+                .map(|key| text(locale, key))
+                .collect(),
+            confirm: String::new(),
+            shown: None,
+            rows: Arc::from([]),
+            result: None,
+        });
+        self.receive_rows(
+            page.first,
+            page.total,
+            page.rows.len(),
+            page.rows.into_iter(),
+        );
+    }
+
+    fn list_label(&self) -> TextKey {
+        if self.journal {
+            TextKey::JournalList
+        } else if self.result() {
+            TextKey::ResultList
+        } else {
+            TextKey::ReviewList
+        }
     }
 
     pub fn receive_result(&mut self, locale: Locale, page: ResultPage) {
@@ -441,7 +498,11 @@ impl ReviewLayout {
             bounds.left,
             notes_top,
             bounds.right,
-            notes_top + 12.0 + note_lines.len() as f32 * NOTE_LINE,
+            if review.journal && review.prepared() && note_lines.is_empty() {
+                notes_top
+            } else {
+                notes_top + 12.0 + note_lines.len() as f32 * NOTE_LINE
+            },
         );
         let confirm_label = review.data.as_ref().map_or_else(
             || text(locale, TextKey::ReviewConfirmPending(review.kind)),
@@ -805,12 +866,10 @@ impl ReviewLayout {
                 )?;
             }
         }
-        let label = if review.result() {
-            TextKey::ResultList
-        } else if review.actions() == 0 {
+        let label = if !review.result() && review.actions() == 0 {
             TextKey::ReviewEmpty
         } else {
-            TextKey::ReviewList
+            review.list_label()
         };
         gfx.text(&text(locale, label), self.list_label, theme.text)?;
         if review.scroll.total == 0 || self.limit == 0 {
@@ -987,14 +1046,7 @@ impl ReviewLayout {
                 ReviewControl::List => (
                     AccessId::ReviewList,
                     AccessKind::List,
-                    text(
-                        locale,
-                        if result {
-                            TextKey::ResultList
-                        } else {
-                            TextKey::ReviewList
-                        },
-                    ),
+                    text(locale, review.list_label()),
                 ),
                 ReviewControl::Back => (
                     AccessId::Control(Focus::Review(control)),
@@ -1035,7 +1087,9 @@ impl ReviewLayout {
             nodes.push(node);
         }
         if let Some(data) = &review.data {
-            nodes.push(heading(1, data.notes.join(" "), self.notes));
+            if !data.notes.is_empty() {
+                nodes.push(heading(1, data.notes.join(" "), self.notes));
+            }
             if let Some((lines, rect)) = &self.refresh_lines {
                 nodes.push(heading(3, lines.join(" "), *rect));
             }

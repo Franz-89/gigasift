@@ -14,6 +14,7 @@ use crate::input::ROW_ACTIONS;
 pub(crate) enum RowAction {
     Path(PathAction),
     Review(RemovalMode),
+    Journal,
 }
 
 struct Menu(HMENU);
@@ -30,6 +31,7 @@ pub(crate) fn row_menu(
     point: POINT,
     locale: Locale,
     can_review: bool,
+    can_open_journal: bool,
 ) -> Option<RowAction> {
     // SAFETY: CreatePopupMenu returns a new menu on success.
     let handle = unsafe { CreatePopupMenu() };
@@ -42,13 +44,14 @@ pub(crate) fn row_menu(
         TextKey::CopyPath,
         TextKey::DeleteMenu,
         TextKey::ZipMenu,
+        TextKey::Journal,
     ]
     .into_iter()
     .enumerate()
     {
         let label: Vec<_> = text(locale, key).encode_utf16().chain([0]).collect();
         let flags = MF_STRING
-            | if index >= 2 && !can_review {
+            | if matches!(index, 2 | 3) && !can_review || index == 4 && !can_open_journal {
                 MF_GRAYED
             } else {
                 0
@@ -73,6 +76,7 @@ pub(crate) fn row_menu(
         1 | 2 => Some(RowAction::Path(ROW_ACTIONS[(selected - 1) as usize])),
         3 if can_review => Some(RowAction::Review(RemovalMode::Recycle)),
         4 if can_review => Some(RowAction::Review(RemovalMode::Zip)),
+        5 if can_open_journal => Some(RowAction::Journal),
         _ => None,
     }
 }

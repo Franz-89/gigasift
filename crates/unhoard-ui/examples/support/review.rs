@@ -3,7 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use unhoard_actions::{FinalPlan, Guard, Irrevocable, Outcome, Place, PlaceKind, Plan, Request};
+use unhoard_actions::{
+    Action, Ending, FinalPlan, Guard, History, Irrevocable, Logged, NoBin, Outcome, Place,
+    PlaceKind, Plan, Request,
+};
 use unhoard_app::{
     host::OpenedScan,
     removal::{
@@ -17,6 +20,39 @@ use unhoard_core::{
     tree::{NodeId, Tree},
 };
 use unhoard_dupes::Group;
+
+/// Operations that nobody carried out, the oldest first.
+pub fn history() -> History {
+    let entry = |name: &str, action, ending| Logged {
+        started: 1_589_448_600,
+        ended: None,
+        path: ["V:", "Winter workshop", name]
+            .map(|part| part.as_bytes().to_vec())
+            .into(),
+        action,
+        size: 24 << 20,
+        ending,
+    };
+    let zip = Action::Zip { archive: 8 << 20 };
+    History {
+        operations: vec![
+            entry("Contact sheets", Action::Recycle, Some(Ending::InBin)),
+            entry("Workshop drafts", zip, Some(Ending::InBin)),
+            entry(
+                "Project sketches",
+                Action::Recycle,
+                Some(Ending::SetAside(NoBin::TooLarge)),
+            ),
+            entry(
+                "Project sketches",
+                Action::DeleteForGood,
+                Some(Ending::Partial { left: 3 }),
+            ),
+            entry("Contact\u{202e}sheets", Action::DeleteFromBin, None),
+        ],
+        damaged: 1,
+    }
+}
 
 pub fn offer(
     scan: &OpenedScan,

@@ -533,6 +533,11 @@ impl Model {
                     review.receive_result(self.locale, result_page.expect("published result page"));
                 }
             }
+            Event::JournalPage(page) => {
+                if let Some(review) = &mut self.review {
+                    review.receive_journal(self.locale, page.clone());
+                }
+            }
             Event::Stopped => self.closed(),
             _ => {}
         }
@@ -593,6 +598,13 @@ impl Model {
         summary.is_some_and(|summary| self.view.offers(summary, follow_up))
     }
 
+    pub fn can_open_journal(&self) -> bool {
+        self.review.is_none()
+            && (!self.choose || self.listed)
+            && !self.cancellable()
+            && self.view.error != Some(Problem::WorkerStopped)
+    }
+
     pub fn review_notice(&self) -> Option<String> {
         let error = self.review_notice?;
         Some(text(self.locale, TextKey::ReviewError(error)))
@@ -634,6 +646,7 @@ impl Controller {
         let sorts = matches!(command, Command::SetSort(_));
         let changes_projection = matches!(command, Command::SetOpen { .. });
         let starts_review = matches!(command, Command::Review { .. } | Command::FollowUp { .. });
+        let starts_journal = matches!(command, Command::Journal { .. });
         let closes_result = matches!(command, Command::CloseResult(_));
         let search = match &command {
             Command::Search { query } => Some(!query.trim().is_empty()),
@@ -651,6 +664,9 @@ impl Controller {
         }
         if starts_review && let Some(review) = &mut model.review {
             review.id = app.review_id();
+        }
+        if starts_journal && let Some(review) = &mut model.review {
+            review.id = app.journal_id();
         }
         if closes_result {
             model.close_review();
@@ -815,6 +831,29 @@ impl Controller {
         });
     }
 
+    pub fn open_journal(&mut self) {
+        let model = &mut self.model;
+        if !model.can_open_journal() {
+            return;
+        }
+        model.review = Some(Review::journal(model.focus));
+        model.focus = Focus::Review(ReviewControl::Close);
+        model.keyboard_focus = true;
+        self.command(Command::Journal { limit: 0 });
+        if self
+            .model
+            .review
+            .as_ref()
+            .is_some_and(|review| review.id.is_none())
+        {
+            // The queue is full: better nothing than a list that opens later by itself.
+            self.actions
+                .0
+                .retain(|command| !matches!(command, Command::Journal { .. }));
+            self.model.close_review();
+        }
+    }
+
     pub fn leave_review(&mut self) {
         if self.model.showing_result() {
             return;
@@ -844,8 +883,13 @@ impl Controller {
         if !self.model.showing_result() {
             return;
         }
+        let journal = self.model.review.as_ref().is_some_and(Review::is_journal);
         if self.model.view.error == Some(Problem::WorkerStopped) {
             self.model.close_review();
+        } else if journal {
+            let id = self.model.review.as_ref().and_then(|review| review.id);
+            self.model.close_review();
+            self.command(Command::CloseJournal(id.expect("journal id")));
         } else if let Some(id) = self.model.review.as_ref().and_then(|review| review.id) {
             self.command(Command::CloseResult(id));
         }
@@ -879,7 +923,9 @@ impl Controller {
         if let Some(review) = &mut self.model.review
             && let Some((id, viewport)) = review.request()
         {
-            let command = if review.result() {
+            let command = if review.is_journal() {
+                Command::JournalPage { id, viewport }
+            } else if review.result() {
                 Command::ResultPage { id, viewport }
             } else {
                 Command::ReviewPage { id, viewport }

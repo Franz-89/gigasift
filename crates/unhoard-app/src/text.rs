@@ -1,14 +1,15 @@
 //! Window labels and date formats.
 
 use unhoard_actions::{
-    Action, Failure, ItemWarning, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip, Status,
-    Stop, Warning as GuardWarning,
+    Action, Failure, ItemWarning, Logged, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip,
+    Status, Stop, Warning as GuardWarning,
 };
 use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
 
 use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
+use crate::journal;
 use crate::removal::{
     ArchiveProblem, FinalItem, FollowUp, NoArchive, RemovalError, RemovalLocation, RemovalMode,
     ResultItem, ResultSummary, ResultTitle, ReviewKind, ReviewRefusal, ReviewRow, ReviewSummary,
@@ -97,6 +98,11 @@ pub enum TextKey {
     FollowUpBack,
     ReviewDetails,
     ResultClose,
+    Journal,
+    JournalList,
+    JournalEmpty,
+    JournalUnreadable,
+    JournalDamaged(u64),
     ResultList,
     ResultRefreshing,
     ResultRefreshFailed,
@@ -119,6 +125,30 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::ReviewList => ("Elementi da rivedere", "Items to review"),
         TextKey::ReviewPreparing => ("Preparazione della lista…", "Preparing the list…"),
         TextKey::ResultClose => ("Chiudi", "Close"),
+        TextKey::Journal => ("Registro operazioni", "Operations journal"),
+        TextKey::JournalList => ("Operazioni, dalla più recente", "Operations, newest first"),
+        TextKey::JournalEmpty => ("Nessuna operazione registrata.", "No operations recorded."),
+        TextKey::JournalUnreadable => (
+            "Impossibile leggere il registro.",
+            "The journal could not be read.",
+        ),
+        TextKey::JournalDamaged(1) => (
+            "1 riga del registro è danneggiata e non compare nell’elenco.",
+            "1 line of the journal is damaged and is not listed.",
+        ),
+        TextKey::JournalDamaged(count) => {
+            let count = grouped(locale, count);
+            return match locale {
+                Locale::It => {
+                    format!(
+                        "{count} righe del registro sono danneggiate e non compaiono nell’elenco."
+                    )
+                }
+                Locale::En => {
+                    format!("{count} lines of the journal are damaged and are not listed.")
+                }
+            };
+        }
         TextKey::ResultList => ("Esito per elemento", "Result by item"),
         TextKey::ResultRefreshing => ("Aggiornamento dell’elenco…", "Refreshing the list…"),
         TextKey::ResultRefreshFailed => (
@@ -577,6 +607,53 @@ fn review_path(parts: &[Vec<u8>]) -> (String, String) {
         path.push_str(&name);
     }
     (name, path)
+}
+
+pub(crate) fn journal_row(
+    locale: Locale,
+    entry: &Logged,
+    started: Option<LocalDateTime>,
+) -> ReviewRowText {
+    let (name, path) = review_path(&entry.path);
+    let action = match entry.action {
+        Action::Recycle => ("Spostamento nel Cestino", "Move to the Recycle Bin"),
+        Action::Zip { .. } => (
+            "Creazione dello zip e spostamento nel Cestino",
+            "Create a zip and move to the Recycle Bin",
+        ),
+        Action::DeleteForGood => ("Eliminazione definitiva", "Permanent deletion"),
+        Action::DeleteFromBin => (
+            "Eliminazione definitiva dal Cestino",
+            "Permanent deletion from the Recycle Bin",
+        ),
+    };
+    let ended = journal::ended(entry);
+    let outcome = match &ended {
+        None => ("Esito non registrato", "Outcome not recorded"),
+        Some(Status::InBin | Status::Deleted) => ("Completata", "Done"),
+        Some(Status::Partial { .. }) => ("Completata in parte", "Partly done"),
+        Some(Status::SetAside(_) | Status::Skipped(_) | Status::NotReached) => {
+            ("Non eseguita", "Not carried out")
+        }
+        Some(Status::Failed(_)) => ("Esito incerto", "Outcome uncertain"),
+    };
+    let reason = ended.map(|status| result_reason(locale, &status, &|_, _| None));
+    let date = format_date(locale, started);
+    ReviewRowText {
+        name,
+        path,
+        action: format!(
+            "{} · {}",
+            localized(locale, action),
+            localized(locale, outcome)
+        ),
+        space: format_size(locale, entry.size),
+        detail: [date, reason.unwrap_or_default()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · "),
+    }
 }
 
 fn final_row(locale: Locale, item: &FinalItem) -> ReviewRowText {

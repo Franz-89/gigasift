@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use removal_fixture::TestEngine;
-use unhoard_actions::{Guard, Irrevocable, Request};
+use unhoard_actions::{Action, Ending, Guard, History, Irrevocable, Logged, NoBin, Request};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget, VolumeListing,
 };
@@ -72,6 +72,31 @@ impl Drop for FakeHost {
 impl Host for FakeHost {
     fn volumes(&mut self) -> VolumeListing {
         VolumeListing::default()
+    }
+
+    fn action_history(&self) -> Result<History, HostError> {
+        if !self.result_fixture {
+            return Err(HostError::ReadFailed("fixture".into()));
+        }
+        let entry = |name: &[u8], action, ending| Logged {
+            started: 1_589_448_600,
+            ended: None,
+            path: vec![b"root".to_vec(), name.to_vec()],
+            action,
+            size: 8192,
+            ending,
+        };
+        Ok(History {
+            operations: vec![
+                entry(
+                    b"older",
+                    Action::Recycle,
+                    Some(Ending::SetAside(NoBin::Full)),
+                ),
+                entry("a\u{202e}b".as_bytes(), Action::DeleteForGood, None),
+            ],
+            damaged: 1,
+        })
     }
 
     fn is_elevated(&self) -> bool {

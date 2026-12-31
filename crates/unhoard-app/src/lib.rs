@@ -2,6 +2,7 @@
 
 pub mod display;
 pub mod host;
+mod journal;
 pub mod removal;
 mod rows;
 mod search;
@@ -10,6 +11,7 @@ mod session;
 pub mod text;
 mod worker;
 
+pub use journal::JournalPage;
 pub use rows::{Page, Row, RowCells, RowKey, SortColumn, SortOrder, Viewport, share_of};
 pub use selection::{CheckState, SelectionSummary};
 pub use session::{

@@ -9,6 +9,7 @@ pub enum Focus {
     Search,
     Action,
     Restart,
+    Journal,
     Header(SortColumn),
     #[default]
     List,
@@ -29,7 +30,8 @@ impl Focus {
             Self::List => 10,
             Self::ClearSelection => 11,
             Self::ReviewSelection => 12,
-            Self::Review(control) => 13 + control.order(),
+            Self::Journal => 13,
+            Self::Review(control) => 14 + control.order(),
         }
     }
 }
