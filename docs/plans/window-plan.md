@@ -242,9 +242,266 @@
 - **Manca al motore della finestra** — Selezione incrementale con stato misto e deduplicazione tra genitori e figli, istantanea posseduta di revisione e gestione della sua scadenza. Riusare protezioni, verifica immediata dell'identità, Cestino, verifica zip e registro già presenti.
 - **Rischi principali** — File in uso, quota o Cestino disattivato, doppio conteggio, spazio libero insufficiente, modifica degli originali e annullamento tra scrittura e verifica.
 
-- [ ] **Passo 1:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
-- [ ] **Passo 2:** Estrarre la sequenza comune e verificare con un host finto il rifiuto, il risultato parziale, l'annullamento e l'aggiornamento. Eseguire i test CLI esistenti e quelli del Cestino sui dischi virtuali GitHub.
-- [ ] **Passo 3:** Provare con l'utente su cartelle temporanee dedicate una selezione annidata, un'anteprima, uno zip verificato, un annullamento e un elemento lasciato da parte.
+- [ ] **Passo 1:** Mostrare all'utente il dettaglio di questa tappa e avere il suo consenso.
+
+### Decisioni della tappa
+
+- **Una selezione per scansione.** Cartelle e ricerca condividono le caselle. F5 e il cambio di origine azzerano la selezione all'avvio e la barra lo dice. Finché c'è una selezione, una revisione o un esito aperto, l'aggiornamento automatico al ritorno sulla finestra non parte: chi va a controllare un file in Esplora file ritrova le sue spunte. Se l'aggiornamento fallisce e conserva le righe, queste restano consultabili con le azioni sospese fino a una scansione riuscita. Il riavvio come amministratore riparte dalla scelta del disco, con zero elementi selezionati.
+- **Una casella per elemento da trattare.** Selezionare una cartella copre tutto il ramo e assorbe le selezioni interne. La casella di un figlio coperto è spenta: un clic o Spazio non cambiano nulla e mostrano «Incluso in Bozze. Togli la spunta a Bozze per scegliere le singole voci». Lo stato misto indica che sono selezionate solo alcune voci sotto la cartella.
+- **Un'azione per revisione.** `Rivedi e libera` apre sul Cestino. `Crea zip verificati` prepara una revisione per la stessa selezione e indica le voci escluse. Questa scelta riusa il percorso dei due comandi CLI e rende esplicito il destino di ciascun elemento.
+- **Una conferma per ogni passaggio.** La prima conferma autorizza il piano mostrato. Le due eventuali conferme definitive valgono ciascuna per il proprio elenco e per l'operazione corrente. Il fuoco iniziale e il pulsante predefinito sono sempre quelli che riportano indietro o lasciano gli elementi dove sono.
+- **Tre cifre con significati distinti.** La selezione mostra lo spazio allocato nella scansione e la quota sull'intera origine analizzata. Il risultato distingue i byte stimati nel Cestino, quelli stimati liberati con l'eliminazione e la dimensione degli zip scritti.
+- **Un solo percorso Rust per CLI e finestra.** `unhoard-app` governa revisione, esecuzione ed esiti. `unhoard-win` parla con il sistema attraverso le protezioni e il registro esistenti. Il worker possiede host, albero e righe. La finestra disegna istantanee e invia comandi senza attendere il worker.
+
+### Schermate
+
+**Cartelle e risultati della ricerca**
+
+```text
+[V: Paper Moons ▾]  Cartelle   [Cerca per nome             ]  [Aggiorna]
+    Nome                         Spazio su disco   % del totale
+[−] ▾ Progetti
+[x]     ▸ Bozze                          8 MiB           8,00%
+[ ]     ▸ Da tenere
+[x] ▸ Modelli                            4 MiB           4,00%
+
+2 elementi selezionati · 12 MiB su 100 MiB analizzati (12,00%)
+[Azzera selezione]                                      [Rivedi e libera]
+```
+
+La ricerca usa le stesse caselle e mostra la cartella di provenienza. Un figlio coperto da una cartella selezionata espone anche «Incluso in Bozze». Spazio cambia la casella della riga corrente.
+
+**Rivedi e libera**
+
+```text
+Rivedi e libera · 2 elementi
+Azione  (•) Sposta nel Cestino  ( ) Crea zip verificati
+
+Percorso                         Azione prevista                Su disco
+V:\Progetti\Bozze                Sposta nel Cestino                8 MiB
+V:\Modelli                       Sposta nel Cestino                4 MiB
+
+Finché gli elementi sono nel Cestino, lo spazio resta occupato.
+[Indietro]                                           [Sposta nel Cestino]
+```
+
+In modalità zip, ogni riga ammessa mostra «Crea e verifica Bozze.zip, poi sposta gli originali nel Cestino», destinazione, stima e spazio necessario. La revisione avvisa che lo zip non conserva i permessi particolari. Le altre righe restano nell'elenco con «Resta dov'è» e il motivo. Una cartella selezionata è identificata come «Cartella intera, contenuto incluso». Il percorso completo è disponibile anche quando la colonna è stretta.
+
+**Seconda conferma per gli elementi nel Cestino**
+
+```text
+Libera subito lo spazio
+Dal Cestino verrà eliminato definitivamente:
+V:\Progetti\Bozze · circa 8 MiB
+
+Questa eliminazione non si può annullare.
+[Lascia nel Cestino]                               [Elimina dal Cestino]
+```
+
+**Seconda conferma per gli elementi messi da parte**
+
+```text
+Elimina definitivamente gli elementi messi da parte
+V:\Modelli · 4 MiB · Il Cestino non ha spazio sufficiente
+
+Gli elementi qui elencati verranno eliminati dalla posizione originale.
+Questa eliminazione non si può annullare.
+[Lascia dov'è]                                    [Elimina definitivamente]
+```
+
+**Avanzamento ed esito**
+
+```text
+Spostamento nel Cestino · 1 di 2 elementi esaminati           [Annulla]
+```
+
+Durante uno zip: «Creazione e verifica dello zip». Dopo Annulla: «Annullamento in corso». Al termine delle azioni: «Aggiornamento della vista». L'indicatore resta indeterminato quando il totale del lavoro interno è sconosciuto.
+
+```text
+Operazione completata in parte
+Nel Cestino       circa 8 MiB
+Spazio liberato   0 B
+
+V:\Progetti\Bozze    Nel Cestino
+V:\Modelli          Messo da parte · Il Cestino non ha spazio sufficiente
+
+Vista aggiornata
+[Libera subito lo spazio] [Rivedi gli elementi messi da parte] [Chiudi]
+```
+
+L'esito elenca anche gli zip rimasti accanto agli originali, le voci saltate e quelle non raggiunte. Se l'aggiornamento fallisce, l'esito dell'operazione resta visibile con «Vista non aggiornata. Premi F5 per riprovare» e le azioni definitive sono sospese.
+
+Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Produce**, i relativi tipi e varianti e i nomi dei nuovi test sono proposte per l'implementazione. Le firme in **Usa** sono quelle del checkout.
+
+### Task 2.1: Estrarre i dati di revisione dalla CLI
+
+- **Obiettivo** — Portare in `unhoard-app` la proiezione del piano e i criteri di contabilizzazione della scansione.
+- **File** — Crea `crates/unhoard-app/src/removal.rs` e `tests/removal.rs`. Modifica `lib.rs`, `Cargo.toml`, `Cargo.lock`, `.github/workflows/app-macos.yml` e `crates/unhoard/src/cli/remove/{report,scanned}.rs`.
+- **Interfacce — Usa** `Plan::items(&self) -> &[Item]`, `Plan::included(&self) -> &[Included]`, `Plan::refused(&self) -> &[Refused]`, `Plan::shared(&self) -> &[Shared]` e `Plan::space(&self) -> u64`.
+- **Interfacce — Produce** `pub fn describe_plan(plan: &Plan<'_>, all_names: bool) -> PlanDescription` e `pub fn has_all_names(outcome: &ScanOutcome) -> bool`.
+- **Decisioni** — `PlanDescription` conserva percorsi in byte, ordine, azioni, inclusioni, rifiuti, avvisi e quote condivise. Il valore lordo viene dai singoli elementi e dalle quote condivise. `Plan::space` dà la stima netta dopo la rimozione definitiva. `Report` continua a dare forma alle stringhe e al JSON CLI.
+
+- [ ] **Passo 1:** Scrivere `plan_description_keeps_included_refused_and_shared_rows`. Una cartella e un figlio esplicito producono `1` azione e `1` inclusione. Una voce protetta produce `1` rifiuto. Due nomi selezionati di un file allocato di `4096` byte in due voci producono `1` quota condivisa di `4096` byte e `4096` byte lordi complessivi.
+- [ ] **Passo 2:** Sostituire in `Report::plan` la derivazione dei dati con la proiezione comune, mantenendo ordine, indici, resa dei percorsi e spaziatura. `has_all_names` vale `true` per `FileIndex` con `0` non leggibili e `false` per `Walk` o `FileIndex` con `1` non leggibile.
+- [ ] **Passo 3:** Eseguire i test di rimozione CLI, compresi `a_plain_run_reads_like_this` e `json_is_one_object_with_everything_in_it`. Il primo mantiene stdout identico, stderr vuoto ed exit `0`. Su macOS deve passare `cargo nextest run -p unhoard-app`. Includere nei filtri del job le dipendenze condivise introdotte nei task 2.1–2.3.
+- [ ] **Passo 4:** Commit `Extract shared removal review data`.
+
+### Task 2.2: Estrarre preparazione, controlli e stime zip
+
+- **Obiettivo** — Far preparare alla CLI il piano comune conservando il comportamento di `delete`, `zip` e `duplicates --delete`.
+- **File** — Crea `crates/unhoard-app/src/removal/{engine,zip}.rs` e `crates/unhoard-win/src/app_actions.rs`. Modifica `crates/unhoard/src/cli/remove.rs`, `remove/{engine,zip,scanned,report}.rs`, il simulatore `remove/tests/pc.rs`, i manifest interessati e `Cargo.lock`.
+- **Interfacce — Usa** `Plan::new(guard: &Guard<'t>, requests: &[Request]) -> Self`, `unopenable_in(tree: &Tree, node: NodeId) -> Option<String>` e `estimate_zip<N: AsRef<[u8]>>(folder: &[N], progress: &Progress) -> Result<Estimate, unhoard_archive::Error>`.
+- **Interfacce — Produce** `pub fn prepare<'t, E: RemovalEngine>(engine: &E, guard: &Guard<'t>, requests: &[Request], mode: RemovalMode, progress: &Progress, estimate: impl FnMut(&E, &Tree, NodeId, &Progress) -> Result<u64, unhoard_archive::Error>) -> Result<PreparedReview<'t>, ReviewCancelled>` e `pub fn zip_space_needed(expected: u64) -> u64`.
+- **Decisioni** — Estrarre da `Engine` le operazioni comuni in `RemovalEngine`, mantenendo le chiamate Windows in un solo adattatore. La CLI conserva risoluzione dei nomi digitati, scansione, volumi, salvataggio pre-conferma e `watch`. `prepare` mantiene i rifiuti, la ricomparsa di una scelta interna se quella esterna è rifiutata, il controllo dei nomi concorrenti prima della lista e la stima sconosciuta. Il confronto dei nomi e le interrogazioni sul volume restano nell'adattatore, con la semantica Windows attuale.
+
+- [ ] **Passo 1:** Scrivere `zip_preflight_preserves_refusals_unknowns_and_space`. Con stima aggregata `1_048_576`, servono `537_971_916` byte. Con `537_971_915` disponibili compare `1` avviso, alla soglia `0`. Uno zip omonimo produce `1` rifiuto e `0` letture per stimare quell'elemento.
+- [ ] **Passo 2:** Trasferire la preparazione e l'aggregazione per volume. Conservare il controllo reale di spazio in `unhoard-archive`, prima della creazione e durante la scrittura. Trasportare i motivi strutturati fino alla CLI, che applica le stesse parole, la stessa conversione e lo stesso ordine.
+- [ ] **Passo 3:** Eseguire `a_plain_zip_reads_like_this`, `a_named_folder_inside_a_refused_one_is_zipped`, `a_zip_made_while_others_were_estimated_is_told_before_the_question` e `ctrl_c_while_estimating_does_nothing`. Per l'ultimo, exit `4` e `0` scritture, spostamenti o domande dopo l'annullamento.
+- [ ] **Passo 4:** Commit `Share removal and zip preparation`.
+
+### Task 2.3: Estrarre esecuzione, seconde revisioni ed esiti
+
+- **Obiettivo** — Far passare la CLI per la sequenza comune, comprese le due azioni definitive.
+- **File** — Modifica `crates/unhoard-app/src/removal.rs`, `removal/engine.rs`, `tests/removal.rs`, `crates/unhoard-win/src/app_actions.rs` e `crates/unhoard/src/cli/remove.rs`, `remove/{engine,report}.rs` e i relativi test CLI.
+- **Interfacce — Usa** `operate(platform: &WinPlatform, plan: &Plan<'_>, kept_copies: &[unhoard_dupes::Group], progress: &Progress) -> io::Result<Operated<Receipt>>`, `free(platform: &WinPlatform, operated: Operated<Receipt>, consent: Irrevocable, progress: &Progress) -> Released<Receipt>` e `delete_for_good(platform: &WinPlatform, review: SecondReview<'_>, consent: Irrevocable, progress: &Progress) -> io::Result<Outcome<Receipt>>`.
+- **Interfacce — Produce** `pub fn execute_review<E: RemovalEngine>(engine: &E, platform: &E::Platform, review: PreparedReview<'_>, groups: &[unhoard_dupes::Group], progress: &Progress) -> std::io::Result<E::Operated>` e `pub fn review_set_aside<'t, E: RemovalEngine>(engine: &E, operated: &E::Operated, guard: &Guard<'t>, platform: &E::Platform, named: &[usize], progress: &Progress) -> std::io::Result<PreparedFinal<E::Second<'t>>>`.
+- **Decisioni** — La CLI chiama le fasi comuni nei punti già delimitati da elenco, domande ed esiti. La revisione definitiva riusa le identità dell'operazione originale e la regola sulle copie nominate. L'esecuzione usa il piano già mostrato, con il consenso esplicito al confine tra ciascuna revisione e la sua azione. Le policy CLI per `--yes`, `--dry-run`, terminale, pipe chiuse e `--permanently` restano nel terminale. Le ricevute restano nel valore operativo.
+
+- [ ] **Passo 1:** Scrivere `shared_outcome_keeps_the_bin_and_freed_space_apart`. Mezzo di prova con `8192` byte spostati, `4096` messi da parte e `0` liberati. Dopo aver liberato solo la prima voce, i totali sono `0` nel Cestino e `8192` liberati. Un esito parziale senza misura certa aggiunge `0` al totale liberato e mantiene il dettaglio.
+- [ ] **Passo 2:** Trasferire esecuzione per piano, corrispondenza tra voci ed esiti, preparazione delle seconde liste, aggiornamento degli esiti e contabilità. Conservare i dettagli su zip pubblicato, residui, errori del registro e voci mai iniziate. Far emettere a `Report` gli stessi testi, JSON `format: 1` e codici a partire dai dati comuni.
+- [ ] **Passo 3:** Aggiungere `removal_transcripts_match_before_and_after_extraction` sul simulatore CLI. Confrontare stdout e stderr byte per byte e gli exit `0`, `1`, `2`, `3`, `4` acquisiti prima del cambio. Includere doppia conferma, pipe chiusa, zip con avviso, due volumi e `duplicates --delete`. Mantenere `permanently_asks_twice_more_with_a_list_for_each` e `ctrl_c_during_the_last_item_leaves_nothing_undone`.
+- [ ] **Passo 4:** Commit `Share removal execution and outcome handling`.
+
+### Task 2.4: Selezione incrementale in Cartelle e ricerca
+
+- **Obiettivo** — Collegare caselle, barra, tastiera e UI Automation alla stessa selezione del worker.
+- **File** — Crea `crates/unhoard-app/src/selection.rs` e `tests/selection.rs`. Modifica `rows.rs`, `session.rs`, `worker.rs`, `text.rs`, `crates/unhoard-ui/src/{model,chrome,grid,input,window}.rs` e `uia/{tree,providers,mod}.rs`.
+- **Interfacce — Usa** `RowKey::parts(self) -> (u64, u32)`, `Tree::totals(&self, id: NodeId) -> Totals`, `share_of(part: u64, total: u64) -> Option<u16>` e `accessibility_intent(snapshot: &AccessSnapshot, action: AccessAction) -> Option<InputIntent>`.
+- **Interfacce — Produce** `pub(crate) fn toggle(&mut self, tree: &Tree, row: RowKey) -> bool` e `pub(crate) fn summary(&self, total: u64) -> SelectionSummary` su `Selection`. Aggiunge `Command::ToggleChecked { row: RowKey }`, `Command::ClearSelection { generation: u64 }` e `Row::check: CheckState`.
+- **Decisioni** — Conservare le radici selezionate e un indice sparso lungo gli antenati. Una cartella grande usa il proprio totale e il costo dipende dagli antenati e dalle selezioni assorbite, senza enumerare il sottoramo. Applicare gli stati alle sole righe della pagina. Il conteggio è quello delle radici che arrivano in revisione. Per i nomi multipli la barra usa l'allocazione attribuita dall'albero e la revisione espone il recupero secondo `Plan`.
+
+- [ ] **Passo 1:** Scrivere `checking_a_parent_absorbs_its_child_without_walking_the_tree`. Su un totale di `32768` byte, figlio `4096` dà `1` elemento, `Some(1250)` e padre misto. Selezionare il padre da `8192` dà `1` elemento, `Some(2500)` e figlio incluso. Su `300_000` figli, selezionare il padre visita `0` figli non selezionati.
+- [ ] **Passo 2:** Scrivere `search_and_folders_share_the_same_check_state`. Spazio sul risultato e un clic sulla sua casella producono ciascuno `1` comando per la stessa chiave. Svuotare la query mantiene `1` selezione. Un doppio clic sulla casella produce al massimo `1` cambio e `0` aperture del ramo.
+- [ ] **Passo 3:** Esporre `TogglePattern` sulla casella, con `Off`, `On` e `Indeterminate`, distinto dalla selezione UIA della riga corrente. In `checkbox_pattern_distinguishes_current_checked_and_included`, selezionare la riga corrente lascia `0` spunte, il toggle sulla casella ne crea `1` e una casella inclusa o scaduta produce `0` comandi.
+- [ ] **Passo 4:** Aggiungere `has_selection: bool` a `RefreshState` e scrivere `returning_to_the_window_keeps_a_selection`. Con `1` elemento selezionato `on_refresh_trigger` con `RefreshTrigger::Return` dà `Ignore` anche dopo l'intervallo, con `0` dà `Start`. `Manual` dà `Start` in entrambi i casi.
+- [ ] **Passo 5:** Eseguire i test di selezione, input, accessibilità e scorrimento. Commit `Add shared folder and search checkboxes`.
+
+### Task 2.5: Legare revisione e conferma alla scansione
+
+- **Obiettivo** — Servire una revisione paginata dal worker e rendere inutilizzabili risposte o conferme superate.
+- **File** — Modifica `crates/unhoard-app/src/{host,session,worker,removal}.rs` e `tests/worker.rs`, con il simulatore in `tests/support/mod.rs`.
+- **Interfacce — Usa** `WindowApp::submit(&mut self, command: Command) -> Submit`, `WindowApp::try_event_in(&mut self, remaining: &mut usize) -> Option<Envelope>` e `WindowApp::cancel(&mut self)`.
+- **Interfacce — Produce** `fn remove(&mut self, scan: &mut OpenedScan, requests: &[Request], mode: RemovalMode, interaction: &mut dyn RemovalInteraction) -> Result<(), RemovalError>` su `Host`, con risposta predefinita di indisponibilità. Su `RemovalInteraction` introduce `fn review(&mut self, review: ReviewSnapshot) -> ReviewAnswer`. Aggiunge `Command::Review { generation: u64, mode: RemovalMode }`, `Command::ReviewPage { id: ReviewId, viewport: Viewport }` e `Command::AnswerReview { id: ReviewId, accept: bool }`.
+- **Decisioni** — Il piano resta sullo stack del worker e prende in prestito l'albero. Mentre aspetta la risposta il worker serve pagine, rifiuto e invalidazione dal canale esistente. `ReviewId` identifica sessione, generazione e singola revisione. Solo la pagina visibile attraversa il canale. Il riepilogo è posseduto, con righe e motivi tipizzati. F5 o cambio origine prima della conferma fanno scadere il piano. Il ritorno sulla finestra non aggiorna mentre una revisione o un esito sono aperti.
+
+- [ ] **Passo 1:** Scrivere `a_stale_or_repeated_confirmation_never_executes`. Una conferma prima della pubblicazione, una dopo F5, una della modalità precedente e una ripetuta producono complessivamente `0` ulteriori esecuzioni. Una conferma corrente produce `1` esecuzione.
+- [ ] **Passo 2:** Scrivere `refresh_drive_change_and_restart_clear_the_selection`. Da `2` selezioni, F5 riuscito, F5 fallito con albero conservato, F5 annullato, cambio volume e nuovo processo danno ciascuno `0` selezioni. Dopo F5 fallito le `2` vecchie righe sono ancora visibili e `ToggleChecked` e `Review` producono `0` azioni. Il rifiuto di UAC conserva le `2` selezioni se la scansione è ancora quella corrente.
+- [ ] **Passo 3:** Riutilizzare la coda e il risveglio esistenti. Una revisione da `300_001` righe con pagina da `24` pubblica `24` righe anche alla fine. Un ID scaduto riceve `0` pagine. La facciata distingue richiesta di pagina, ID della revisione e generazione della scansione.
+- [ ] **Passo 4:** Eseguire i test del worker con barriere e l'intera suite `unhoard-app` su macOS. Commit `Scope reviews and confirmations to the live scan`.
+
+### Task 2.6: Disegnare e rendere accessibile Rivedi e libera
+
+- **Obiettivo** — Mostrare l'intero piano scorribile, con la destinazione, gli avvisi e una conferma sicura.
+- **File** — Crea `crates/unhoard-ui/src/review.rs`. Modifica `model.rs`, `chrome.rs`, `grid.rs`, `input.rs`, `window.rs`, `menus.rs`, `uia/{tree,providers,mod}.rs`, `tests/accessibility.rs` e `crates/unhoard-app/src/text.rs`.
+- **Interfacce — Usa** `key_intent(key: Key, state: InputState) -> Option<InputIntent>`, `Controller::command(&mut self, command: Command)` e `accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSnapshot`.
+- **Interfacce — Produce** `pub(crate) fn review_intent(key: Key, state: ReviewInput) -> Option<InputIntent>` e i nuovi stati di fuoco per modalità, elenco, Indietro e conferma.
+- **Decisioni** — La revisione occupa il corpo della finestra e riusa scorrimento, tema e DPI. Tab e Shift+Tab percorrono i controlli, Su/Giù e Pagina Su/Giù percorrono l'elenco, Inizio/Fine raggiungono gli estremi, Esc torna indietro. Le azioni contestuali `Elimina…` e `Crea zip…` aprono la revisione per la riga se la selezione è vuota, altrimenti per la selezione visibile in barra. Passare da Cestino a zip rigenera la lista e invalida la conferma precedente.
+
+- [ ] **Passo 1:** Scrivere `review_starts_on_back_and_shows_every_disposition`. Con `4` selezioni di prova, mostrare `1` azione, `1` inclusione, `1` rifiuto per protezione e `1` rifiuto per incompatibilità. Il primo Invio e il primo Esc danno `0` esecuzioni. Il pulsante di conferma si disabilita se le azioni ammesse sono `0`.
+- [ ] **Passo 2:** Scrivere `review_accessibility_reads_the_last_row_and_safe_full_path`. Su `257` righe e pagina da `24`, Fine porta alla posizione `257` di `257`. Il nome accessibile e il dettaglio mostrano `a<U+202E>b` con `0` caratteri `U+202E` letterali. Uno switch di modalità impedisce l'invocazione sul vecchio pulsante UIA.
+- [ ] **Passo 3:** Provare tema chiaro, scuro e contrasto elevato fuori schermo, a `96` e `144` DPI. Il dettaglio conserva avvisi su cloud, permessi, nomi multipli e spazio quando il testo della riga viene accorciato.
+- [ ] **Passo 4:** Commit `Present the accessible removal review`.
+
+### Task 2.7: Collegare esecutore Windows, avanzamento e annullamento
+
+- **Obiettivo** — Preparare l'adattatore di produzione e mostrare lo stato del lavoro durante i passaggi lenti.
+- **File** — Modifica `crates/unhoard-win/src/{app_host,app_actions}.rs`, `crates/unhoard-app/src/{removal,worker,session,text}.rs`, `crates/unhoard-ui/src/{model,chrome,input,window}.rs`, `uia/{tree,providers,mod}.rs` e i test di host, worker e accessibilità.
+- **Interfacce — Usa** `protected_places(tree: &Tree, root: &Path) -> Result<Protected, PlacesError>`, `WinPlatform::new(root: &Path, tree: &Tree, volume_id: u64, method: Method) -> io::Result<Self>`, `Progress::items(&self) -> u64` e `Progress::is_cancelled(&self) -> bool`.
+- **Interfacce — Produce** `pub fn run_window_removal<E: RemovalEngine>(engine: &E, host: &mut dyn Host, scan: &mut OpenedScan, requests: &[Request], mode: RemovalMode, interaction: &mut dyn RemovalInteraction) -> Result<(), RemovalError>` e `fn work(&mut self, stage: RemovalStage, total: Option<u64>) -> Arc<Progress>` su `RemovalInteraction`.
+- **Decisioni** — `WinHost` riverifica l'origine selezionata, usa il percorso esatto della radice scansionata e crea la piattaforma per quell'albero. L'adattatore usa solo le operazioni pubbliche protette. L'osservatore vede i contatori e l'annullamento, mentre albero e host rimangono nel worker. Durante l'esecuzione F5 viene assorbito dall'aggiornamento finale. Cambio origine ed elevazione attendono la fine del lavoro. Chiudere la finestra chiede l'annullamento e rimanda la chiusura fino all'esito del worker, lasciando attivo il ciclo dei messaggi.
+
+- [ ] **Passo 1:** Scrivere `cancel_keeps_the_window_responsive_and_stops_before_the_next_item`. Su `3` voci, il primo spostamento riesce, l'annullamento avviene durante la seconda preparazione e la terza resta non raggiunta. Il simulatore registra `1` spostamento, `0` eliminazioni definitive e `0` chiamate di attesa sul thread grafico.
+- [ ] **Passo 2:** Associare progressi e token di annullamento alla singola fase. Per zip mostrare «Creazione e verifica dello zip» e il numero di elementi esaminati, dato che i byte di scrittura e rilettura usano contatori interni. UIA espone l'indicatore, il conteggio e Annulla. In `action_progress_announces_cancel_once` verificare `1` annuncio di annullamento, `0` altri comandi di annullamento dopo il primo e al massimo `1` annuncio di progresso al secondo.
+- [ ] **Passo 3:** Eseguire `can_be_cancelled_at_every_stage`, `cancelling_while_the_archive_is_made_leaves_nothing_behind` e `cancelling_once_the_archive_has_its_name_keeps_it_and_the_original`. Prima della pubblicazione, `0` zip finali e originali integri. Dopo la pubblicazione, `1` zip finale e originale ancora presente. Un temporaneo che il sistema non rimuove compare per nome nell'esito.
+- [ ] **Passo 4:** Commit `Connect guarded Windows actions and cancellation`.
+
+### Task 2.8: Mostrare il risultato e aggiornare davvero la vista
+
+- **Obiettivo** — Attivare Cestino e zip in produzione con un esito completo e una nuova proiezione dell'albero.
+- **File** — Modifica `crates/unhoard-app/src/{removal,worker,rows,search,session,text}.rs`, `crates/unhoard-win/src/app_host.rs`, `crates/unhoard-ui/src/{review,model,chrome,input,window}.rs`, `uia/{tree,providers,mod}.rs` e i test worker e UI.
+- **Interfacce — Usa** `Host::refresh_scan(&mut self, target: &ScanTarget, scan: &mut OpenedScan, signals: ScanSignals) -> Result<(), HostError>`, `FolderRows::remember(&self, tree: &Tree) -> FolderMemory` e `FolderRows::restore(&mut self, tree: &Tree, memory: FolderMemory)`.
+- **Interfacce — Produce** `fn refresh(&mut self, host: &mut dyn Host, scan: &mut OpenedScan) -> Result<(), HostError>` e `fn result(&mut self, result: RemovalResult) -> FollowUp` su `RemovalInteraction`. Aggiunge aggiornamento ed esito all'istantanea della finestra, con pagine per il dettaglio.
+- **Decisioni** — Dopo ogni fase confermata che ha chiamato l'esecutore, fare un solo aggiornamento con un token nuovo, anche dopo annullamento o errore. Riutilizzare il percorso F5 per cursore, nuova scansione, ripristino dei rami e riavvio della query. La generazione delle righe avanza a ogni aggiornamento riuscito, anche se la sessione dell'operazione è ancora aperta. Su errore conservare l'esito e mostrare le vecchie righe solo se l'host ha conservato l'albero. Gli avvisi del registro accompagnano il risultato, anche se l'ultimo errore è arrivato dopo una modifica riuscita.
+
+- [ ] **Passo 1:** Scrivere `partial_result_refreshes_the_tree_even_after_cancel`. Sul volume finto da `32768`, `8192` byte spostati, `4096` messi da parte e `0` liberati producono `1` aggiornamento. La vecchia chiave è rifiutata, la voce spostata sparisce dalla cartella d'origine e l'elenco recupera il ramo rimasto per percorso. Con aggiornamento fallito si conservano `8192` e `0` nell'esito, `0` caselle attive e `0` conferme definitive invocabili.
+- [ ] **Passo 2:** Scrivere `zip_result_reports_the_archive_separately_from_the_original`. Con originale da `8192` byte nel Cestino e zip da `2048` byte, la vista mostra `8192` nel Cestino, `0` liberati, `2048` di archivio e `1` nuovo zip nella cartella. Con originale rimasto dov'è, mostrare l'archivio e il motivo, anche se il recupero resta `0`.
+- [ ] **Passo 3:** Agganciare l'esito allo stato della finestra e al catalogo bilingue. UIA annuncia una volta l'esito e rende leggibili tutte le righe tramite scorrimento. Il fuoco va a Chiudi. La vista resta navigabile dopo la chiusura dell'esito e la selezione resta vuota.
+- [ ] **Passo 4:** Commit `Report action results and refresh the live view`.
+
+### Task 2.9: Aggiungere le due conferme definitive
+
+- **Obiettivo** — Consentire di liberare i soli elementi di questa operazione che il Cestino permette di ritrovare e di rivedere separatamente quelli messi da parte.
+- **File** — Modifica `crates/unhoard-app/src/{removal,session,worker,text}.rs`, `crates/unhoard-win/src/app_actions.rs`, `crates/unhoard-ui/src/{review,model,input,window}.rs`, `uia/{tree,providers}.rs` e i relativi test.
+- **Interfacce — Usa** `InBin::receipt(&self) -> Option<&R>`, `Operated::review_again<'t>(&self, guard: &Guard<'t>, platform: &WinPlatform, chosen: &[usize], progress: &Progress) -> io::Result<SecondReview<'t>>` e `Irrevocable::confirmed_by_user() -> Self`.
+- **Interfacce — Produce** `pub fn describe_bin_review<E: RemovalEngine>(engine: &E, platform: &E::Platform, operated: &E::Operated) -> BinReview` e `Command::FollowUp { id: OperationId, choice: FollowUp }`. Il comando apre la revisione corrispondente. `AnswerReview` conferma esclusivamente l'ID di quella revisione.
+- **Decisioni** — La finestra ottiene la seconda lista del Cestino dalle ricevute della stessa operazione. La funzione protetta verifica di nuovo ricevute, originali e l'eventuale zip da tenere. Per gli elementi messi da parte si usa l'albero appena aggiornato e un nuovo giudizio su protezioni, identità e avvisi. File cambiati, mancanti o protetti sono spiegati ed esclusi. Un rifiuto del Cestino durante uno zip conserva l'originale e segue l'esito zip esistente. Ciascuna conferma definitiva è spendibile una volta e ha il proprio aggiornamento finale.
+
+- [ ] **Passo 1:** Scrivere `free_now_only_uses_receipts_from_this_operation`. Con `1` ricevuta dell'operazione da `8192` byte, `1` sua voce senza ricevuta e `1` voce di un'operazione precedente, la lista confermabile contiene `1` voce. Il rifiuto produce `0` eliminazioni. La conferma produce `1` eliminazione, `8192` byte stimati liberati e nessuna modifica alle altre due.
+- [ ] **Passo 2:** Scrivere `set_aside_requires_a_fresh_list_and_its_own_consent`. Due voci da `4096` byte messe da parte, una sostituita prima della nuova scansione, danno `1` voce ammessa e `1` esclusa. Confermare la lista del Cestino non autorizza alcuna eliminazione dalla posizione originale. La conferma corrente elimina solo la voce ammessa e aggiunge `4096` byte stimati liberati. Rifiutare lascia entrambe dov'erano.
+- [ ] **Passo 3:** Scrivere `permanent_prompts_focus_the_safe_button`. In entrambi i dialoghi `1` Invio iniziale, `1` Esc o l'invocazione di un vecchio ID UIA danno `0` eliminazioni. Il lettore di schermo riceve l'avviso di irreversibilità e posizione, percorso e motivo di ogni riga. Verificare anche la scadenza degli ID alla chiusura dell'esito, su F5 e al cambio di unità.
+- [ ] **Passo 4:** Eseguire i test CLI sulle seconde conferme e sulla sostituzione di un elemento già nel Cestino. Commit `Require distinct consent for both permanent actions`.
+
+### Task 2.10: Rendere consultabile il registro delle operazioni
+
+- **Obiettivo** — Aprire dal menu il registro locale già usato da entrambe le interfacce.
+- **File** — Modifica `crates/unhoard-app/src/{host,worker,session,text}.rs`, `crates/unhoard-win/src/app_host.rs`, `crates/unhoard-ui/src/{menus,model,review,window}.rs` e `uia/tree.rs`, con test nel worker e nella finestra.
+- **Interfacce — Usa** `journal_path() -> Option<PathBuf>` e `read_journal(path: &Path) -> io::Result<History>`.
+- **Interfacce — Produce** `fn action_history(&self) -> Result<History, HostError>` su `Host`, `Command::ActionHistory` e un evento paginato con record posseduti da mostrare.
+- **Decisioni** — Il worker legge e formatta una pagina alla volta per la finestra, in ordine dal più recente. Mostrare data, percorso, azione, dimensione registrata ed esito. Una chiusura mancante appare come «Esito non registrato». Riutilizzare il contenitore di elenco del risultato e il catalogo bilingue.
+
+- [ ] **Passo 1:** Scrivere `history_shows_unfinished_entries_and_damaged_lines`. Con `2` operazioni di prova, `1` con esito mancante e `1` riga danneggiata, mostrare `2` righe, `1` indicazione di esito mancante e `1` avviso. Un registro assente mostra `0` righe e «Nessuna operazione registrata».
+- [ ] **Passo 2:** Collegare `Registro operazioni` a mouse, tastiera e UIA. Esc restituisce il fuoco al controllo di apertura. Provare nomi con controlli invisibili e lettura di un registro finto con `0` scritture.
+- [ ] **Passo 3:** Commit `Show the existing operations journal in the window`.
+
+### Task 2.11: Verificare la tappa e provarla con l'utente
+
+- **Obiettivo** — Coprire il flusso completo con dati inventati e verificare il vero Cestino soltanto nei job GitHub.
+- **File** — Modifica `crates/unhoard-ui/examples/window_fixture.rs`, `tests/scroll_scale.rs`, `crates/unhoard-win/tests/bin/{operate,program}.rs`, `.github/workflows/virtual-disk.yml` e `docs/window-verification.md`.
+- **Interfacce — Usa** `unhoard_ui::run_window(host: Box<dyn Host>, locale: Locale) -> std::io::Result<()>`, `TreeBuilder::new(root_file_id: u64, root_name: &[u8]) -> Self` e `Host::remove` introdotto nel task 2.5.
+- **Interfacce — Produce** un'implementazione finta di `Host::remove` e `Host::action_history` nell'esempio, mantenendo la firma di `fixture_host() -> Box<dyn Host>`.
+- **Decisioni** — L'esecutore finto usa la stessa sequenza comune e muta solo lo stato in memoria. Volumi e percorsi sono inventati, le azioni shell dell'esempio restano simulate o indisponibili e il registro è in memoria. I test Cestino usano il controllo del volume CI esistente, un processo isolato e file creati dal test.
+
+- [ ] **Passo 1:** Aggiungere a `window_fixture` una cartella annidata, un archivio con verifica lenta, una voce in uso, una protetta e una che il Cestino rifiuta. In `fixture_exercises_the_whole_removal_flow_in_memory` eseguire Cestino, zip verificato, annullamento, entrambe le conferme e aggiornamento fallito. Attesi `0` accessi al disco e `0` chiamate alla shell, con gli stessi conteggi dei task 2.8 e 2.9.
+- [ ] **Passo 2:** Aggiungere nel job Cestino `window_flow_moves_zips_and_frees_only_its_receipts`. Su NTFS, uno zip verificabile e `1` originale nel Cestino dopo la prima conferma. Dopo `Libera subito lo spazio` restano `1` zip e `1` sentinella di un'operazione separata nel Cestino. Aggiungere `window_flow_reviews_what_the_bin_refused` con `1` elemento rifiutato, `0` eliminazioni al rifiuto e `1` eliminazione solo dopo la relativa conferma. Riutilizzare la matrice esistente per gli altri file system e le prove con privilegi diversi.
+- [ ] **Passo 3:** Eseguire `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --profile ci`, il job macOS, `virtual-disk.yml` con `only=scan` e `only=bin` e `release-check.yml` con build ARM64. Ripetere la misura della fase 1 a `144` DPI con caselle visibili. Su `1000` pagine da `64` righe, attesi `64000` formattazioni, `0` ordinamenti aggiuntivi e `0` chiamate disco. Registrare separatamente i p95 di pagina e fotogramma, con gli obiettivi esistenti di `8 ms` e `16,7 ms`.
+- [ ] **Passo 4:** Commit `Verify the Windows removal workflow`.
+- [ ] **Passo 5:** Far provare `cargo run --release -p unhoard-ui --example window_fixture -- --locale it`. Con mouse, tastiera e Narratore, provare selezione annidata tra Cartelle e ricerca, entrambe le seconde conferme con un rifiuto e un'accettazione, zip annullato durante la verifica, aggiornamento fallito, registro, contrasto elevato e scala `150%`. Poi provare il programma vero su una cartella temporanea dedicata, con un elemento nel Cestino, uno zip e un ripristino da Windows. Registrare esiti e riscontro senza percorsi personali prima di chiudere la tappa.
+
+### Rischi e casi limite della tappa
+
+| Caso | Copertura |
+|---|---|
+| F5, cambio volume o doppio invio fanno agire su una riga riutilizzata | 2.5 · `a_stale_or_repeated_confirmation_never_executes` |
+| Tornando sulla finestra la selezione sparisce | 2.4 · `returning_to_the_window_keeps_a_selection` |
+| Dopo F5 fallito una casella vecchia sembra ancora utilizzabile | 2.5 · `refresh_drive_change_and_restart_clear_the_selection` |
+| Si contano due volte padre e figlio o due nomi dello stesso file | 2.4 · `checking_a_parent_absorbs_its_child_without_walking_the_tree` e 2.1 · `plan_description_keeps_included_refused_and_shared_rows` |
+| Un percorso ambiguo, protetto o sostituito raggiunge l'esecutore | 2.6 · `review_starts_on_back_and_shows_every_disposition` e 2.11 · `the_same_path_on_another_volume_is_not_the_item` |
+| Quota, Cestino disattivato o percorso troppo lungo fanno sparire un originale senza seconda conferma | 2.11 · `window_flow_reviews_what_the_bin_refused` e `ours::refused::what_the_bin_does_not_take_stays` |
+| Lo zip è omonimo o il volume si riempie durante la scrittura | 2.2 · `zip_preflight_preserves_refusals_unknowns_and_space` e 2.7 · `stops_when_the_free_space_runs_low_in_any_phase` |
+| L'annullamento durante la verifica lascia residui o un archivio già pubblicato | 2.7 · `can_be_cancelled_at_every_stage` e `cancelling_once_the_archive_has_its_name_keeps_it_and_the_original` |
+| Un file in uso viene forzato o le voci successive spariscono dal risultato | 2.7 · `a_file_open_for_writing_is_told_as_in_use` e 2.8 · `partial_result_refreshes_the_tree_even_after_cancel` |
+| Un elemento ripristinato, sostituito o di un'altra operazione viene eliminato dal Cestino | 2.9 · `free_now_only_uses_receipts_from_this_operation` e `what_changed_in_the_bin_stays_there_and_is_not_told_as_free` |
+| Invio o un comando UIA in ritardo confermano un'eliminazione definitiva | 2.9 · `permanent_prompts_focus_the_safe_button` e `set_aside_requires_a_fresh_list_and_its_own_consent` |
+
+### Fatti del codice da tenere presenti
+
+- Il piano della fase 1 mostra `start_worker` con due argomenti. La firma effettiva richiede anche il callback `wake`. Il task 2.5 si aggancia al risveglio esistente. `crates/unhoard-app/src/session.rs:227`
+- `Tree::number()` sopravvive agli aggiornamenti in memoria. La validità delle spunte richiede quindi la generazione della proiezione, distinta dal numero usato per legare il piano alla piattaforma. `crates/unhoard-core/src/tree.rs:372` · `crates/unhoard-app/src/worker.rs:436`
+- La specifica parla di rimuovere il temporaneo dopo errore o annullamento. Il codice può riportare un temporaneo residuo e può conservare lo zip finale se il controllo successivo o lo spostamento falliscono. Il risultato del task 2.8 mostra entrambi i casi. `crates/unhoard-archive/src/create.rs:154` · `crates/unhoard-actions/src/run.rs:221` · `crates/unhoard-win/src/act/operate.rs:1041`
+- Il rifiuto del Cestino durante uno zip è `Skipped(NoBin)`. Solo `SetAside` entra nella seconda revisione degli originali. La CLI verifica esplicitamente che una cartella da zippare rifiutata dal Cestino resti dov'è. `crates/unhoard-actions/src/run.rs:582` · `crates/unhoard/src/cli/remove/tests/zip.rs:448`
+- `Outcome::in_bin` e `Outcome::freed` sono stime dalla scansione. Una scansione per cartelle può ignorare altri nomi dello stesso file, e la dimensione dello zip pubblicato è la lunghezza dell'archivio. Il piano mostra i tre valori con queste qualifiche. `crates/unhoard-actions/src/run.rs:239` · `crates/unhoard-archive/src/create.rs:41`
+- Su una scansione per cartelle, `WinPlatform::new` non dispone dell'identità originaria della radice. Una sostituzione della radice sullo stesso volume prima di quella chiamata ricade sui controlli di identità dei singoli elementi. La revisione deve conservare i rifiuti che ne derivano. `crates/unhoard-win/src/act/mod.rs:90`
+- La revisione degli elementi messi da parte usa l'identità osservata durante la prima operazione. Se il ripiego cambia il metodo da indice a scansione per cartelle, gli ID delle sottocartelle possono cambiare e l'elemento può richiedere una nuova selezione. `crates/unhoard-win/src/act/operate/forgood.rs:82`
 
 ## Fase 3 — Suggerimenti
 
