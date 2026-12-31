@@ -396,6 +396,7 @@ dependencies = [
  "unhoard-archive",
  "unhoard-core",
  "unhoard-dupes",
+ "unhoard-rules",
 ]
 
 [[package]]
