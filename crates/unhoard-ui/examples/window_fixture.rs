@@ -16,6 +16,10 @@ use unhoard_core::{
     snapshot::SnapshotMeta,
     tree::TreeBuilder,
 };
+#[cfg(windows)]
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 
 #[cfg(windows)]
 fn main() -> io::Result<()> {
@@ -26,6 +30,8 @@ fn main() -> io::Result<()> {
         [flag, locale] if flag == "--locale" && locale == "it" => Locale::It,
         _ => return Err(io::Error::other("usage: window_fixture [--locale it|en]")),
     };
+    // SAFETY: No window exists yet. The program itself has this in its manifest, which examples lack.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     unhoard_ui::run_window(fixture_host(), locale)
 }
 
