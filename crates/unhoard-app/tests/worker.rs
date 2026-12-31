@@ -1,3 +1,5 @@
+#[path = "worker/suggest.rs"]
+mod suggest;
 mod support;
 
 use std::sync::Arc;

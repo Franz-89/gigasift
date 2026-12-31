@@ -15,6 +15,7 @@ use unhoard_app::removal::{
     FinalItem, FollowUp, FollowUpDetails, RemovalConsent, RemovalEngine, RemovalError, RemovalMode,
     RemovalResult, ReviewDetails, ReviewRow, has_all_names, prepare, zip_space_warnings,
 };
+use unhoard_app::suggest::{Suggester, SuggestionFacts};
 use unhoard_app::text::Locale;
 use unhoard_app::{
     Command, Envelope, Event, Page, Row, Submit, ViewState, WindowApp, start_worker,
@@ -24,6 +25,7 @@ use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, Progress, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
+use unhoard_rules::{Answer, Facts, Outcome, Place, PlaceKind, Question, Thresholds};
 
 pub enum Call {
     Open(
@@ -39,7 +41,95 @@ pub enum Call {
     /// What was confirmed, with where to send the report after it.
     FollowedUp(FollowUp, Sender<Result<RemovalResult, RemovalError>>),
     ResultClosed,
+    /// Whether what the rules ask about is in use, asked by a search with this stop.
+    InUse(Arc<Progress>, Sender<InUse>),
     Dropped,
+}
+
+pub enum InUse {
+    No,
+    Unknown,
+    Panic,
+}
+
+/// The drive of a cloud service.
+pub const CLOUD: u64 = 77;
+
+struct FakeSuggester(Sender<Call>);
+
+impl Suggester for FakeSuggester {
+    fn facts(
+        &self,
+        scan: &OpenedScan,
+        stop: Arc<Progress>,
+    ) -> Result<Box<dyn SuggestionFacts>, HostError> {
+        Ok(Box::new(FakeFacts {
+            calls: self.0.clone(),
+            stop,
+            cloud: scan.target == target(CLOUD),
+        }))
+    }
+}
+
+struct FakeFacts {
+    calls: Sender<Call>,
+    stop: Arc<Progress>,
+    cloud: bool,
+}
+
+impl SuggestionFacts for FakeFacts {
+    fn cloud_drive(&self) -> bool {
+        self.cloud
+    }
+
+    fn whole_volume(&self) -> bool {
+        true
+    }
+
+    fn suggest(&self, tree: &Tree, answers: &[Answer]) -> Outcome {
+        let places: Vec<_> = tree
+            .children(tree.root())
+            .filter(|&node| tree.name(node) == b"Temp")
+            .map(|node| Place {
+                node,
+                kind: PlaceKind::Temp,
+            })
+            .collect();
+        unhoard_rules::suggest(
+            tree,
+            &Facts {
+                now: SCANNED_AT + 400 * 86_400,
+                thresholds: Thresholds::default(),
+                cloud_drive: self.cloud,
+                places: &places,
+                running: Some(&[]),
+                ignored: &[],
+                kept: &[],
+                answers,
+                unreadable: &[],
+                whole_volume: true,
+            },
+        )
+    }
+
+    fn answers_in_use(&self, _: &Tree, nodes: &[NodeId], _: Instant) -> Vec<Answer> {
+        let (send, receive) = mpsc::channel();
+        let call = Call::InUse(Arc::clone(&self.stop), send);
+        self.calls.send(call).unwrap();
+        let answer = receive.recv_timeout(Duration::from_secs(15)).unwrap();
+        nodes
+            .iter()
+            .map(|&node| match answer {
+                InUse::No => Answer::InUse(node, false),
+                InUse::Unknown => Answer::InUseUnknown(node),
+                InUse::Panic => panic!("asked for by the test"),
+            })
+            .collect()
+    }
+
+    fn answer(&self, _: &Tree, _: &Question, _: Option<Instant>, _: &Progress) -> Option<Answer> {
+        None
+    }
 }
 
 pub enum Refresh {
@@ -72,6 +162,10 @@ impl Drop for FakeHost {
 impl Host for FakeHost {
     fn volumes(&mut self) -> VolumeListing {
         VolumeListing::default()
+    }
+
+    fn suggester(&self) -> Box<dyn Suggester> {
+        Box::new(FakeSuggester(self.calls.clone()))
     }
 
     fn action_history(&self) -> Result<History, HostError> {

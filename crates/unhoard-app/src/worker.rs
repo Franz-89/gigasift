@@ -25,6 +25,7 @@ use crate::session::{
     Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
     ViewportRequest, Warning,
 };
+use crate::suggest::{self, Found, Seen, SuggestId, Suggestions};
 use crate::text::{Locale, TextKey, covered_selection, text};
 
 const FIRST_PAGE: Viewport = Viewport {
@@ -91,6 +92,8 @@ pub(crate) fn start(
                     fallback: None,
                     scan_error: None,
                     journal: None,
+                    seeking: None,
+                    found: None,
                     result: None,
                     restoring_search: false,
                 }
@@ -248,7 +251,8 @@ struct Worker<'a> {
     generation: u64,
     choice: u64,
     target: Option<ScanTarget>,
-    scan: Option<OpenedScan>,
+    /// Shared only with the thread that looks for suggestions.
+    scan: Option<Arc<OpenedScan>>,
     rows: Option<FolderRows>,
     selection: Option<Selection>,
     sort: SortOrder,
@@ -265,7 +269,23 @@ struct Worker<'a> {
     scan_error: Option<Problem>,
     result: Option<ResultProjection>,
     journal: Option<(ReviewId, Result<History, HostError>)>,
+    seeking: Option<Seeking>,
+    found: Option<(SuggestId, Found)>,
     restoring_search: bool,
+}
+
+/// A search for suggestions on its own thread.
+struct Seeking {
+    id: SuggestId,
+    limit: u16,
+    stop: Arc<Progress>,
+    seen: Receiver<Seen>,
+    thread: thread::JoinHandle<()>,
+}
+
+/// The scan to change. The search has been stopped before.
+fn sole(scan: &mut Arc<OpenedScan>) -> &mut OpenedScan {
+    Arc::get_mut(scan).expect("nobody else has the scan")
 }
 
 struct ResultProjection {
@@ -295,13 +315,20 @@ impl Worker<'_> {
     fn run(&mut self, inbox: Receiver<Action>) {
         let mut next = None;
         while !self.shared.closed.load(Ordering::Acquire) {
+            self.follow_seeking();
             if let Some(action) = next
                 .take()
                 .or_else(|| self.events.take_action(self.shared, &inbox))
             {
                 match action.command {
-                    Command::Review { .. } => self.review(action, &inbox, &mut next),
-                    Command::FollowUp { .. } => self.follow_up(action, &inbox, &mut next),
+                    Command::Review { .. } => {
+                        self.stop_seeking();
+                        self.review(action, &inbox, &mut next);
+                    }
+                    Command::FollowUp { .. } => {
+                        self.stop_seeking();
+                        self.follow_up(action, &inbox, &mut next);
+                    }
                     _ => self.act(action),
                 }
                 continue;
@@ -330,6 +357,9 @@ impl Worker<'_> {
                 }
             }
             thread::park();
+        }
+        if let Some(seeking) = self.seeking.take() {
+            seeking.stop.cancel();
         }
         self.finish_pending_save();
     }
@@ -378,7 +408,7 @@ impl Worker<'_> {
             };
             let requests = selection.requests(id.generation, mode.choice());
             if !requests.is_empty() {
-                let scan = self.scan.as_mut().expect("live scan");
+                let scan = sole(self.scan.as_mut().expect("live scan"));
                 let call = ReviewCall {
                     events,
                     shared,
@@ -563,6 +593,97 @@ impl Worker<'_> {
             && self.choice == self.shared.choice.load(Ordering::Acquire)
     }
 
+    fn suggest(&mut self, id: SuggestId, limit: u16, stop: Arc<Progress>) {
+        // A save changes the scan, so none may be left for later.
+        self.finish_pending_save();
+        self.stop_seeking();
+        self.found = None;
+        let fail = |problem| Event::Suggestions {
+            id,
+            state: Suggestions::Failed(problem),
+        };
+        let Some(scan) = self.scan.as_ref().filter(|_| self.can_change_rows()) else {
+            return self.emit(fail(Problem::RescanRequired));
+        };
+        let (suggester, scan) = (self.host.suggester(), Arc::clone(scan));
+        let (send, seen) = mpsc::channel();
+        let (stopped, worker) = (Arc::clone(&stop), thread::current());
+        let thread = thread::Builder::new()
+            .name("unhoard-suggest".into())
+            .spawn(move || suggest::run(suggester, scan, stopped, &send, || worker.unpark()));
+        match thread {
+            Ok(thread) => {
+                self.seeking = Some(Seeking {
+                    id,
+                    limit,
+                    stop,
+                    seen,
+                    thread,
+                });
+            }
+            Err(_) => self.emit(fail(Problem::ReadFailed)),
+        }
+    }
+
+    fn follow_seeking(&mut self) {
+        let Some(seeking) = &self.seeking else {
+            return;
+        };
+        let (id, limit) = (seeking.id, seeking.limit);
+        let mut end = None;
+        for seen in seeking.seen.try_iter() {
+            match seen {
+                Seen::Step(step) => self.emit(Event::Suggestions {
+                    id,
+                    state: Suggestions::Seeking(step),
+                }),
+                Seen::End(found) => end = Some(found),
+            }
+        }
+        let Some(end) = end else {
+            return;
+        };
+        if let Some(seeking) = self.seeking.take() {
+            let _ = seeking.thread.join();
+        }
+        let state = match end {
+            Ok(Some(found)) => {
+                self.found = Some((id, found));
+                return self.emit_suggestions(id, Viewport { first: 0, limit });
+            }
+            Ok(None) => Suggestions::Stopped,
+            Err(error) => Suggestions::Failed(problem(error)),
+        };
+        self.emit(Event::Suggestions { id, state });
+    }
+
+    /// Waits for the thread to let go of the scan.
+    fn stop_seeking(&mut self) {
+        if let Some(seeking) = self.seeking.take() {
+            seeking.stop.cancel();
+            let _ = seeking.thread.join();
+            self.emit(Event::Suggestions {
+                id: seeking.id,
+                state: Suggestions::Stopped,
+            });
+        }
+    }
+
+    fn emit_suggestions(&self, id: SuggestId, viewport: Viewport) {
+        let (Some((found_id, found)), Some(scan)) = (&self.found, &self.scan) else {
+            return;
+        };
+        if *found_id == id
+            && let Some(outcome) = &scan.outcome
+        {
+            let page = found.page(id, &outcome.tree, self.host.as_ref(), viewport);
+            self.emit(Event::Suggestions {
+                id,
+                state: Suggestions::Found(page),
+            });
+        }
+    }
+
     fn emit_journal(&self, id: ReviewId, viewport: Viewport) {
         if let Some((_, history)) = self.journal.as_ref().filter(|(open, _)| *open == id) {
             let date = |seconds| self.host.local_date(seconds);
@@ -609,6 +730,24 @@ impl Worker<'_> {
             Command::JournalPage { id, viewport } => self.emit_journal(id, viewport),
             Command::CloseJournal(id) => {
                 self.journal.take_if(|(open, _)| *open == id);
+            }
+            Command::Suggest { limit } if action.session == self.session => {
+                let id = action.suggest_id.expect("suggest id");
+                self.suggest(id, limit, progress());
+            }
+            Command::SuggestPage { id, viewport } => self.emit_suggestions(id, viewport),
+            Command::SetSuggestionOpen {
+                id,
+                index,
+                open,
+                viewport,
+            } => {
+                if let Some((found_id, found)) = &mut self.found
+                    && *found_id == id
+                {
+                    found.set_open(index, open);
+                }
+                self.emit_suggestions(id, viewport);
             }
             Command::Search { query } if action.session == self.session => {
                 let blank = query.trim().is_empty();
@@ -808,6 +947,11 @@ impl Worker<'_> {
     fn open(&mut self, target: ScanTarget, progress: Arc<Progress>, retry: bool) {
         self.restoring_search = false;
         self.target = Some(target.clone());
+        // Another drive need not wait for a search on this one, which has its own hold on it.
+        if let Some(seeking) = self.seeking.take() {
+            seeking.stop.cancel();
+        }
+        self.found = None;
         self.scan = None;
         self.rows = None;
         self.selection = None;
@@ -842,7 +986,7 @@ impl Worker<'_> {
                 }
             }
             Ok(scan) if scan.outcome.is_some() => {
-                self.scan = Some(scan);
+                self.scan = Some(Arc::new(scan));
                 self.advance_generation();
                 self.rows = Some(FolderRows::new(self.generation, self.sort));
                 self.ready(fallback, false);
@@ -864,7 +1008,9 @@ impl Worker<'_> {
         let Some(target) = self.target.clone() else {
             return;
         };
-        let Some(scan) = &mut self.scan else {
+        self.stop_seeking();
+        self.found = None;
+        let Some(scan) = self.scan.as_mut().map(sole) else {
             self.open(target, progress, true);
             return;
         };
@@ -1066,7 +1212,7 @@ impl Worker<'_> {
     fn save(&mut self) {
         self.save_pending = false;
         self.emit(Event::Phase(Phase::Saving));
-        let scan = self.scan.as_mut().expect("open scan");
+        let scan = sole(self.scan.as_mut().expect("open scan"));
         self.save_warning = self.host.save_scan(scan).err().map(|_| Warning::SaveFailed);
         let saved_at = scan.save_history.saved_at;
         self.emit(Event::SaveFinished {

@@ -8,6 +8,7 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
     let (outbox, events) = mpsc::channel();
     let app = WindowApp {
         journal: None,
+        suggest: None,
         view: ViewState::default(),
         sort: SortOrder::default(),
         shared: Arc::new(Shared::default()),
@@ -230,6 +231,7 @@ fn a_queued_query_after_an_unsuccessful_open_does_not_survive_retry() {
                     query_revision: 0,
                     viewport: None,
                     review_id: None,
+                    suggest_id: None,
                 })
                 .is_ok()
         );

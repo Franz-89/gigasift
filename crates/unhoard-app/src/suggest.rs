@@ -1,11 +1,19 @@
 //! What the rules ask of the disk, put to it until nothing new comes up.
 
+mod seek;
+
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_rules::{Answer, Level, Outcome, Question, Suggestion};
+
+pub(crate) use seek::{Found, NoSuggester, Seen, run};
+pub use seek::{
+    SeekStep, SuggestId, Suggested, Suggester, SuggestionFacts, SuggestionPage, SuggestionRow,
+    SuggestionSummary, Suggestions,
+};
 
 /// How long all the questions about use may take together, from the first one.
 const IN_USE_TIME: Duration = Duration::from_secs(30);

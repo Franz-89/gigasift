@@ -10,6 +10,7 @@ use crate::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
     ReviewDetails,
 };
+use crate::suggest::{NoSuggester, Suggester};
 
 /// A choice in a volume listing, meaningful only to the host that issued it.
 /// A new listing keeps the key if the root, serial number, kind, file system
@@ -191,6 +192,11 @@ pub trait Host: Send + 'static {
     fn display_path(&self, parts: &[Vec<u8>]) -> String;
 
     /// The local date and time at `unix_seconds`, if it can be represented.
+    /// Who answers the rules, on a thread beside the one of the host.
+    fn suggester(&self) -> Box<dyn Suggester> {
+        Box::new(NoSuggester)
+    }
+
     /// Reads the journal of the operations, and never writes to it.
     fn action_history(&self) -> Result<History, HostError> {
         Err(HostError::Unsupported("no journal".into()))

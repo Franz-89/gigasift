@@ -535,13 +535,13 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 3.2: Cercare i suggerimenti accanto alla finestra
 
-- **File** — Modifica `crates/unhoard-app/src/{host,session,worker,suggest}.rs`. Prova in `crates/unhoard-app/tests/suggest.rs`.
+- **File** — Crea `crates/unhoard-app/src/suggest/seek.rs`. Modifica `crates/unhoard-app/src/{host,session,worker,suggest}.rs`. Prova in `crates/unhoard-app/tests/worker/suggest.rs`.
 - **Produce** `Host::suggester(&self) -> Box<dyn Suggester>`, con `Suggester: Send`, che nel thread di appoggio raccoglie i fatti e risponde alle domande. Comandi `Suggest`, `CancelSuggest` e `SuggestPage`. Evento con avanzamento e pagine possedute, legato a sessione, generazione e numero di ricerca.
 
-- [ ] **Passo 1:** Scrivere `pages_and_sorting_answer_while_suggestions_are_sought`, con una risposta finta trattenuta: la pagina arriva prima che la risposta sia rilasciata.
-- [ ] **Passo 2:** Scrivere `a_refresh_or_a_new_drive_stops_the_search_and_drops_its_answers`, `time_that_runs_out_leaves_review_and_never_safe` e `a_cloud_drive_gets_no_suggestions`.
-- [ ] **Passo 3:** Implementare e verificare che un panico del thread di appoggio diventi un errore mostrato, con l'albero intatto.
-- [ ] **Passo 4:** Commit `Seek suggestions beside the view`.
+- [x] **Passo 1:** Scrivere `pages_and_sorting_answer_while_suggestions_are_sought`, con una risposta finta trattenuta: la pagina arriva prima che la risposta sia rilasciata.
+- [x] **Passo 2:** Scrivere `a_refresh_or_a_new_drive_stops_the_search_and_drops_its_answers`, `time_that_runs_out_leaves_review_and_never_safe` e `a_cloud_drive_gets_no_suggestions`.
+- [x] **Passo 3:** Implementare e verificare che un panico del thread di appoggio diventi un errore mostrato, con l'albero intatto.
+- [x] **Passo 4:** Commit `Seek suggestions beside the view`.
 
 ### Task 3.3: Motivo e conseguenza nelle due lingue
 
