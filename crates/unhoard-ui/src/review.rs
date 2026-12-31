@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
 use unhoard_app::{
-    RowKey, RowMove, Viewport,
-    removal::{RemovalMode, ReviewId, ReviewPage},
-    text::{Locale, ReviewRowText, TextKey, review_row, review_summary, text},
+    Phase, RowKey, RowMove, Viewport,
+    removal::{RemovalMode, ResultPage, ResultTitle, ReviewId, ReviewPage},
+    text::{
+        Locale, ReviewRowText, TextKey, result_figures, result_notes, result_title, review_row,
+        review_summary, text,
+    },
 };
 
 use crate::{
@@ -31,6 +34,7 @@ pub enum ReviewControl {
     Back,
     Confirm,
     Cancel,
+    Close,
 }
 
 impl ReviewControl {
@@ -42,6 +46,7 @@ impl ReviewControl {
             Self::Back => 3,
             Self::Confirm => 4,
             Self::Cancel => 5,
+            Self::Close => 6,
         }
     }
 }
@@ -50,6 +55,7 @@ pub(crate) struct ReviewInput {
     pub focus: Focus,
     pub confirm: Option<ReviewId>,
     pub work: Option<ReviewWork>,
+    pub result: bool,
 }
 
 pub(crate) fn review_intent(key: Key, state: ReviewInput) -> Option<InputIntent> {
@@ -58,6 +64,18 @@ pub(crate) fn review_intent(key: Key, state: ReviewInput) -> Option<InputIntent>
     if let Some(work) = state.work {
         return match key {
             Key::Escape | Key::Enter | Key::Space if work.stop.is_none() => Some(press(Cancel)),
+            _ => None,
+        };
+    }
+    if state.result {
+        return match (key, state.focus) {
+            (Key::Tab { backwards }, _) => Some(InputIntent::Tab { backwards }),
+            (Key::Enter | Key::Escape | Key::AltLeft, _) | (Key::Space, Focus::Review(Close)) => {
+                Some(press(Close))
+            }
+            (Key::Space, Focus::Review(List)) => Some(InputIntent::ReviewDetails),
+            (Key::Move(movement), Focus::Review(List)) => Some(InputIntent::Move(movement)),
+            (Key::Refresh, _) => Some(InputIntent::Refresh),
             _ => None,
         };
     }
@@ -89,6 +107,7 @@ struct ReviewData {
     confirm: String,
     shown: Option<Viewport>,
     rows: Arc<[ReviewRowText]>,
+    result: Option<ResultTitle>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,6 +165,31 @@ impl Review {
         self.data.is_some()
     }
 
+    pub fn result(&self) -> bool {
+        self.data.as_ref().is_some_and(|data| data.result.is_some())
+    }
+
+    pub fn title(&self, locale: Locale) -> String {
+        self.data.as_ref().and_then(|data| data.result).map_or_else(
+            || text(locale, TextKey::Review),
+            |title| result_title(locale, title).into(),
+        )
+    }
+
+    pub fn refresh_notice(&self, model: &Model) -> Option<String> {
+        if !self.result() {
+            return None;
+        }
+        let key = if model.view.result_refreshing {
+            TextKey::ResultRefreshing
+        } else if model.view.phase == Phase::Error {
+            TextKey::ResultRefreshFailed
+        } else {
+            return None;
+        };
+        Some(text(model.locale, key))
+    }
+
     pub fn notice(&self, locale: Locale) -> String {
         if let Some(work) = self.work {
             text(
@@ -171,6 +215,7 @@ impl Review {
 
     pub fn confirmable(&self) -> Option<ReviewId> {
         (self.actions() > 0
+            && !self.result()
             && self.scroll.limit > 0
             && self.work.is_none()
             && self.pending.is_none()
@@ -198,30 +243,73 @@ impl Review {
     }
 
     pub fn receive(&mut self, locale: Locale, page: ReviewPage) {
-        if self.id != Some(page.id) || self.work.is_some() {
+        if self.id != Some(page.id) || self.work.is_some() || self.result() {
             return;
         }
-        let sent = self
-            .pending
-            .take()
-            .unwrap_or(Viewport { first: 0, limit: 0 });
-        self.scroll.total = page.total;
-        self.scroll.move_to(self.scroll.first);
-        let viewport = self.viewport();
-        let data = self.data.get_or_insert_with(|| ReviewData {
+        self.data.get_or_insert_with(|| ReviewData {
             actions: page.actions,
             notes: review_summary(locale, page.mode, &page.summary),
             confirm: text(locale, TextKey::ReviewConfirm(page.mode, page.actions)),
             shown: None,
             rows: Arc::from([]),
+            result: None,
         });
-        if sent.limit == viewport.limit && page.first == viewport.first {
-            data.shown = Some(viewport);
-            data.rows = page
-                .rows
-                .iter()
-                .map(|row| review_row(locale, row))
+        self.receive_rows(
+            page.first,
+            page.total,
+            page.rows.len(),
+            page.rows.iter().map(|row| review_row(locale, row)),
+        );
+    }
+
+    pub fn receive_result(&mut self, locale: Locale, page: ResultPage) {
+        if self.id != Some(page.id) {
+            return;
+        }
+        if !self.result() {
+            self.work = None;
+            self.scroll = Scroll {
+                limit: self.scroll.limit,
+                ..Scroll::default()
+            };
+            self.rank = 0;
+            self.pending = None;
+            let notes = result_figures(locale, &page.summary)
+                .into_iter()
+                .chain(result_notes(locale, &page.summary))
                 .collect();
+            self.data = Some(ReviewData {
+                actions: 0,
+                notes,
+                confirm: String::new(),
+                shown: None,
+                rows: Arc::from([]),
+                result: Some(page.summary.title),
+            });
+        }
+        self.receive_rows(
+            page.first,
+            page.total,
+            page.rows.len(),
+            page.rows.into_iter(),
+        );
+    }
+
+    fn receive_rows(
+        &mut self,
+        first: u64,
+        total: u64,
+        count: usize,
+        rows: impl Iterator<Item = ReviewRowText>,
+    ) {
+        self.pending = None;
+        self.scroll.total = total;
+        self.scroll.move_to(self.scroll.first);
+        let viewport = self.viewport();
+        if first == viewport.first && count as u64 == u64::from(viewport.limit).min(total - first) {
+            let data = self.data.as_mut().unwrap();
+            data.shown = Some(viewport);
+            data.rows = rows.collect();
         }
     }
 
@@ -268,16 +356,13 @@ pub(crate) struct ReviewLayout {
     confirm: Rect,
     confirm_lines: Vec<String>,
     confirm_label: String,
+    refresh_lines: Option<(Vec<String>, Rect)>,
 }
 
 impl ReviewLayout {
-    pub fn new(
-        bounds: Rect,
-        dpi: Dpi,
-        locale: Locale,
-        review: &Review,
-        measure: &mut Text,
-    ) -> Self {
+    pub fn new(bounds: Rect, dpi: Dpi, model: &Model, review: &Review, measure: &mut Text) -> Self {
+        let locale = model.locale;
+        let result = review.result();
         let title = line(bounds, 0.0, 32.0);
         let mode_label = line(bounds, 43.0, LINE);
         let modes = std::array::from_fn(|index| {
@@ -299,7 +384,11 @@ impl ReviewLayout {
                 })
             })
             .collect();
-        let notes_top = modes[0].bottom + 12.0;
+        let notes_top = if result {
+            title.bottom + 8.0
+        } else {
+            modes[0].bottom + 12.0
+        };
         let notes = Rect::new(
             bounds.left,
             notes_top,
@@ -329,7 +418,19 @@ impl ReviewLayout {
             bounds.right,
             back.bottom,
         );
-        let list_label = line(bounds, notes.bottom + 8.0 - bounds.top, LINE);
+        let refresh_lines = review.refresh_notice(model).map(|notice| {
+            let lines = wrap(&notice, bounds.width(), |part| measure.width(part));
+            let rect = line(
+                bounds,
+                notes.bottom + 5.0 - bounds.top,
+                lines.len() as f32 * LINE,
+            );
+            (lines, rect)
+        });
+        let heading_bottom = refresh_lines
+            .as_ref()
+            .map_or(notes.bottom, |(_, rect)| rect.bottom);
+        let list_label = line(bounds, heading_bottom + 8.0 - bounds.top, LINE);
         let body = Rect::new(
             bounds.left,
             list_label.bottom + 4.0,
@@ -361,6 +462,7 @@ impl ReviewLayout {
             confirm,
             confirm_lines,
             confirm_label,
+            refresh_lines,
         }
     }
 
@@ -399,23 +501,32 @@ impl ReviewLayout {
     }
 
     fn controls(&self, review: &Review) -> [(ReviewControl, Rect, bool); 5] {
+        let result = review.result();
         [
             (
                 ReviewControl::Mode(MODES[0]),
                 self.modes[0],
-                review.work.is_none(),
+                !result && review.work.is_none(),
             ),
             (
                 ReviewControl::Mode(MODES[1]),
                 self.modes[1],
-                review.work.is_none(),
+                !result && review.work.is_none(),
             ),
             (
                 ReviewControl::List,
                 self.body,
                 review.scroll.total > 0 && self.limit > 0 && review.work.is_none(),
             ),
-            (ReviewControl::Back, self.back, true),
+            (
+                if result {
+                    ReviewControl::Close
+                } else {
+                    ReviewControl::Back
+                },
+                self.back,
+                true,
+            ),
             (
                 ReviewControl::Confirm,
                 self.confirm,
@@ -461,9 +572,12 @@ impl ReviewLayout {
             return (control == ReviewControl::Cancel && work.stop.is_none())
                 .then_some(Hit::Review(control));
         }
+        if review.result() {
+            return (control == ReviewControl::Close).then_some(Hit::Review(control));
+        }
         match control {
             ReviewControl::Confirm => review.confirmable().map(Hit::ConfirmReview),
-            ReviewControl::List | ReviewControl::Cancel => None,
+            ReviewControl::List | ReviewControl::Cancel | ReviewControl::Close => None,
             _ => Some(Hit::Review(control)),
         }
     }
@@ -518,17 +632,22 @@ impl ReviewLayout {
             );
         }
         gfx.styled(
-            &text(locale, TextKey::Review),
+            &review.title(locale),
             self.title,
             TextStyle::Title,
             theme.text,
         )?;
-        gfx.text(
-            &text(locale, TextKey::ReviewModeChoice),
-            self.mode_label,
-            theme.secondary,
-        )?;
+        if !review.result() {
+            gfx.text(
+                &text(locale, TextKey::ReviewModeChoice),
+                self.mode_label,
+                theme.secondary,
+            )?;
+        }
         for (control, rect, enabled) in self.controls(review) {
+            if review.result() && !enabled {
+                continue;
+            }
             let labels = match control {
                 ReviewControl::Mode(mode) => &[format!(
                     "{}  {}",
@@ -536,6 +655,7 @@ impl ReviewLayout {
                     Self::mode_label(locale, mode)
                 )][..],
                 ReviewControl::Back => &[text(locale, TextKey::ReviewBack)][..],
+                ReviewControl::Close => &[text(locale, TextKey::ResultClose)][..],
                 ReviewControl::Confirm => &self.confirm_lines,
                 ReviewControl::List | ReviewControl::Cancel => continue,
             };
@@ -550,7 +670,7 @@ impl ReviewLayout {
                 theme,
                 visual,
                 model.focus_indicator(Focus::Review(control)),
-                control == ReviewControl::Back,
+                matches!(control, ReviewControl::Back | ReviewControl::Close),
             )?;
         }
         let message = if !review.prepared() {
@@ -577,7 +697,18 @@ impl ReviewLayout {
                 theme.text,
             )?;
         }
-        let label = if review.actions() == 0 {
+        if let Some((lines, rect)) = &self.refresh_lines {
+            for (index, label) in lines.iter().enumerate() {
+                gfx.text(
+                    label,
+                    line(*rect, index as f32 * LINE, LINE),
+                    theme.secondary,
+                )?;
+            }
+        }
+        let label = if review.result() {
+            TextKey::ResultList
+        } else if review.actions() == 0 {
             TextKey::ReviewEmpty
         } else {
             TextKey::ReviewList
@@ -625,7 +756,9 @@ impl ReviewLayout {
             };
             gfx.text(&row.action, line(content, action_top, LINE), theme.text)?;
             if self.row_height >= action_top + 2.0 * LINE {
-                let details = if row.detail.is_empty() {
+                let details = if row.space.is_empty() {
+                    row.detail.clone()
+                } else if row.detail.is_empty() {
                     row.space.clone()
                 } else {
                     format!("{}  ·  {}", row.space, row.detail)
@@ -648,7 +781,14 @@ impl ReviewLayout {
         }
         if review.rows().is_empty() {
             gfx.text(
-                &text(locale, TextKey::ReviewPreparing),
+                &text(
+                    locale,
+                    if review.result() {
+                        TextKey::LoadingRows
+                    } else {
+                        TextKey::ReviewPreparing
+                    },
+                ),
                 line(self.body.inset(12.0, 0.0), 7.0, LINE),
                 theme.text,
             )?;
@@ -719,18 +859,29 @@ impl ReviewLayout {
                 cancel,
             ];
         }
-        let mut nodes = vec![heading(0, text(locale, TextKey::Review), self.title)];
-        nodes.push(AccessNode::new(
-            AccessId::ReviewModes,
-            AccessKind::Group,
-            text(locale, TextKey::ReviewModeChoice),
-            screen(Rect {
-                bottom: self.modes[0].bottom,
-                right: self.modes[1].right,
-                ..self.mode_label
-            }),
-        ));
+        let result = review.result();
+        let mut title = heading(0, review.title(locale), self.title);
+        if result {
+            title.id = AccessId::RemovalResult(review.id.unwrap());
+            title.detail = review.notice(locale);
+        }
+        let mut nodes = vec![title];
+        if !result {
+            nodes.push(AccessNode::new(
+                AccessId::ReviewModes,
+                AccessKind::Group,
+                text(locale, TextKey::ReviewModeChoice),
+                screen(Rect {
+                    bottom: self.modes[0].bottom,
+                    right: self.modes[1].right,
+                    ..self.mode_label
+                }),
+            ));
+        }
         for (control, rect, enabled) in self.controls(review) {
+            if result && !enabled && control != ReviewControl::List {
+                continue;
+            }
             let (id, kind, name) = match control {
                 ReviewControl::Mode(mode) => (
                     AccessId::Control(Focus::Review(control)),
@@ -740,12 +891,24 @@ impl ReviewLayout {
                 ReviewControl::List => (
                     AccessId::ReviewList,
                     AccessKind::List,
-                    text(locale, TextKey::ReviewList),
+                    text(
+                        locale,
+                        if result {
+                            TextKey::ResultList
+                        } else {
+                            TextKey::ReviewList
+                        },
+                    ),
                 ),
                 ReviewControl::Back => (
                     AccessId::Control(Focus::Review(control)),
                     AccessKind::Button,
                     text(locale, TextKey::ReviewBack),
+                ),
+                ReviewControl::Close => (
+                    AccessId::ResultClose(review.id.unwrap()),
+                    AccessKind::Button,
+                    text(locale, TextKey::ResultClose),
                 ),
                 ReviewControl::Cancel => continue,
                 ReviewControl::Confirm => (
@@ -771,7 +934,10 @@ impl ReviewLayout {
         }
         if let Some(data) = &review.data {
             nodes.push(heading(1, data.notes.join(" "), self.notes));
-            if review.actions() == 0 {
+            if let Some((lines, rect)) = &self.refresh_lines {
+                nodes.push(heading(3, lines.join(" "), *rect));
+            }
+            if !result && review.actions() == 0 {
                 nodes.push(heading(
                     2,
                     text(locale, TextKey::ReviewEmpty),
@@ -781,8 +947,13 @@ impl ReviewLayout {
             for (slot, row) in review.rows().iter().take(self.limit as usize).enumerate() {
                 let rank = review.scroll.first + slot as u64;
                 let description = row.description();
+                let id = review.id.unwrap();
                 let mut node = AccessNode::new(
-                    AccessId::ReviewRow(review.id.unwrap(), rank),
+                    if result {
+                        AccessId::ResultRow(id, rank)
+                    } else {
+                        AccessId::ReviewRow(id, rank)
+                    },
                     AccessKind::Row,
                     [&row.name, &row.path, &description]
                         .into_iter()

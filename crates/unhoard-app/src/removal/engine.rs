@@ -8,6 +8,7 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Group;
 
 use super::{LostCopies, Released, RemovalConsent};
+use crate::text::{Locale, TextKey, text};
 
 /// Why no archive is made of anything on a volume.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +50,29 @@ pub trait RemovalEngine {
     fn has_bin(&self, platform: &Self::Platform) -> bool;
     /// The published archive of this item, even if the original stayed.
     fn archive(&self, operated: &Self::Operated, item: &[&[u8]]) -> Option<PathBuf>;
+    fn temporary_zip<'o>(
+        &self,
+        _operated: &'o Self::Operated,
+        _item: usize,
+    ) -> Option<&'o [Vec<u8>]> {
+        None
+    }
+    fn explain_refusal(
+        &self,
+        _locale: Locale,
+        _error: &(dyn std::error::Error + 'static),
+    ) -> Option<String> {
+        None
+    }
+    fn explain_start_error(&self, locale: Locale, _error: &io::Error) -> (String, bool) {
+        (
+            text(locale, TextKey::ReviewError(super::RemovalError::Failed)),
+            false,
+        )
+    }
+    fn journal_finish_error<'o>(&self, _operated: &'o Self::Operated) -> Option<&'o io::Error> {
+        None
+    }
 
     fn operate(
         &self,

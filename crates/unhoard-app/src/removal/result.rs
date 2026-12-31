@@ -1,6 +1,10 @@
+use std::path::PathBuf;
+
 use unhoard_actions::{Outcome, Skip, Status};
 
-use super::{Path, Released};
+use super::{Path, Released, ReviewId, ReviewRefusal};
+use crate::Viewport;
+use crate::text::{self, Locale, ReviewRowText};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RemovalLocation {
@@ -24,7 +28,10 @@ impl ItemFate {
             Status::InBin => InBin,
             Status::Deleted => Deleted,
             Status::SetAside(_) => SetAside,
-            _ => Other,
+            Status::Partial { .. }
+            | Status::Skipped(_)
+            | Status::Failed(_)
+            | Status::NotReached => Other,
         };
         let undone = !matches!(location, InBin | Deleted);
         let touched = !undone || matches!(status, Status::Partial { .. });
@@ -40,7 +47,11 @@ impl ItemFate {
         match status {
             Status::Skipped(Skip::Missing | Skip::Replaced) => {}
             Status::Skipped(_) | Status::NotReached => fate.location = RemovalLocation::InBin,
-            _ => {}
+            Status::InBin
+            | Status::Deleted
+            | Status::SetAside(_)
+            | Status::Partial { .. }
+            | Status::Failed(_) => {}
         }
         fate
     }
@@ -68,6 +79,211 @@ pub struct RemovalResult {
     pub journal_failed: bool,
     /// Paths the executor flagged for a fresh scan, including any remaining temporary zip.
     pub rescan: Vec<Path>,
+    pub executed: bool,
+    pub rows: Vec<ResultItem>,
+    pub journal: Option<ResultMessage>,
+    pub failure: Option<ResultMessage>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResultMessage {
+    pub(crate) it: String,
+    pub(crate) en: String,
+}
+
+impl ResultMessage {
+    pub fn new(render: impl Fn(Locale) -> String) -> Self {
+        Self {
+            it: render(Locale::It),
+            en: render(Locale::En),
+        }
+    }
+
+    pub(crate) fn get(&self, locale: Locale) -> &str {
+        match locale {
+            Locale::It => &self.it,
+            Locale::En => &self.en,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResultItem {
+    pub path: Path,
+    pub archive: Option<PathBuf>,
+    pub temporary: Option<Path>,
+    pub(crate) action: (&'static str, &'static str),
+    pub(crate) reason: ResultMessage,
+    pub(crate) undone: bool,
+    pub(crate) touched: bool,
+    failed: bool,
+}
+
+impl ResultItem {
+    pub fn status(path: Path, status: &Status) -> Self {
+        Self::with_status(path, status, |_, _| None)
+    }
+
+    pub(crate) fn with_status(
+        path: Path,
+        status: &Status,
+        explain: impl Fn(Locale, &(dyn std::error::Error + 'static)) -> Option<String>,
+    ) -> Self {
+        let ItemFate {
+            location,
+            undone,
+            touched,
+        } = ItemFate::of(status);
+        Self {
+            path,
+            archive: None,
+            temporary: None,
+            action: text::result_fate(location, status),
+            reason: ResultMessage::new(|locale| text::result_reason(locale, status, &explain)),
+            undone,
+            touched,
+            failed: matches!(status, Status::Failed(_)),
+        }
+    }
+
+    pub fn refused(path: Path, reason: &ReviewRefusal) -> Self {
+        Self {
+            path,
+            archive: None,
+            temporary: None,
+            action: text::RESULT_NOT_MOVED,
+            reason: ResultMessage::new(|locale| text::review_refusal(locale, reason)),
+            undone: true,
+            touched: false,
+            failed: false,
+        }
+    }
+
+    pub fn included(path: Path, parent: &Self) -> Self {
+        let mut row = parent.clone();
+        row.path = path;
+        row.archive = None;
+        row.temporary = None;
+        row.reason = ResultMessage::new(|locale| {
+            text::result_included(locale, &parent.path, parent.reason.get(locale))
+        });
+        row
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResultTitle {
+    Done,
+    Partial,
+    Cancelled,
+    Nothing,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResultSummary {
+    pub title: ResultTitle,
+    pub in_bin: u64,
+    pub in_bin_at_most: bool,
+    pub freed: u64,
+    pub freed_at_most: bool,
+    pub written: u64,
+    pub journal: Option<String>,
+    pub failure: Option<String>,
+    pub temporary: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResultPage {
+    pub id: ReviewId,
+    pub first: u64,
+    pub total: u64,
+    pub rows: Vec<ReviewRowText>,
+    pub summary: ResultSummary,
+}
+
+impl RemovalResult {
+    pub(crate) fn order_rows(&mut self) {
+        self.rows.sort_by_key(|row| !row.undone);
+    }
+
+    pub fn page(&self, id: ReviewId, locale: Locale, viewport: Viewport) -> ResultPage {
+        self.page_with_summary(id, locale, viewport, self.summary(locale))
+    }
+
+    pub(crate) fn summary(&self, locale: Locale) -> ResultSummary {
+        let temporary = self.rows.iter().any(|row| row.temporary.is_some());
+        let changed = self.completed > 0
+            || self.written > 0
+            || self
+                .rows
+                .iter()
+                .any(|row| row.touched || row.archive.is_some());
+        let title = if self.cancelled {
+            ResultTitle::Cancelled
+        } else if changed
+            && (self.undone > 0 || self.journal_failed || self.failure.is_some() || temporary)
+        {
+            ResultTitle::Partial
+        } else if changed {
+            ResultTitle::Done
+        } else if self.failure.is_some()
+            || self.journal_failed
+            || temporary
+            || self.rows.iter().any(|row| row.failed)
+        {
+            ResultTitle::Failed
+        } else {
+            ResultTitle::Nothing
+        };
+        ResultSummary {
+            title,
+            in_bin: self.in_bin,
+            in_bin_at_most: self.in_bin_at_most,
+            freed: self.freed,
+            freed_at_most: self.freed_at_most,
+            written: self.written,
+            journal: self
+                .journal
+                .as_ref()
+                .map(|message| message.get(locale).into())
+                .or_else(|| {
+                    self.journal_failed
+                        .then(|| text::text(locale, text::TextKey::ResultJournalFailed))
+                }),
+            failure: self
+                .failure
+                .as_ref()
+                .map(|message| message.get(locale).into()),
+            temporary,
+        }
+    }
+
+    pub(crate) fn page_with_summary(
+        &self,
+        id: ReviewId,
+        locale: Locale,
+        viewport: Viewport,
+        summary: ResultSummary,
+    ) -> ResultPage {
+        let total = self.rows.len() as u64;
+        let count = Viewport {
+            first: 0,
+            ..viewport
+        }
+        .count(total);
+        let first = viewport.first.min(total - count as u64);
+        ResultPage {
+            id,
+            first,
+            total,
+            rows: self.rows[first as usize..first as usize + count]
+                .iter()
+                .map(|row| text::result_row(locale, row))
+                .collect(),
+            summary,
+        }
+    }
 }
 
 impl RemovalResult {

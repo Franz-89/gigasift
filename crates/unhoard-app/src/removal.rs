@@ -21,7 +21,10 @@ pub use execute::{
     ExecutedReview, LostCopies, PreparedFinal, PublishedArchive, Released, RemovalConsent,
     execute_final, execute_review, review_set_aside, run_window_removal,
 };
-pub use result::{ItemFate, RemovalLocation, RemovalResult, item_status};
+pub use result::{
+    ItemFate, RemovalLocation, RemovalResult, ResultItem, ResultMessage, ResultPage, ResultSummary,
+    ResultTitle, item_status,
+};
 pub use zip::{
     PreparedReview, RemovalMode, ReviewCancelled, ZipRefusal, ZipSpaceWarning, prepare,
     zip_space_needed, zip_space_warnings,

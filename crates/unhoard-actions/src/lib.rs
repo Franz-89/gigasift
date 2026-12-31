@@ -114,5 +114,5 @@ pub use plan::{
 pub use platform::{Deletion, Entry, Failure, Kind, NoBin, Platform, RecycleError, Size, State};
 pub use run::{
     Before, Binned, Done, Ending, InBin, Intent, Ledger, Outcome, Prepared, SetAside, Skip, Status,
-    Stop, Ticket, run,
+    Stop, Ticket, removal_changes, run,
 };

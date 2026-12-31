@@ -81,6 +81,7 @@ fn cancel_keeps_the_window_responsive_and_stops_before_the_next_item() {
             RemovalMode::Recycle,
             &worker_progress,
             &mut |_| Some(RemovalConsent::confirmed_by_user()),
+            &mut None,
         )
         .unwrap()
         .unwrap();

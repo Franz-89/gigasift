@@ -64,6 +64,319 @@ fn open_and_check(h: &mut Harness, entries: &[(u64, u64, &[u8], bool, u64)], nam
 }
 
 #[test]
+fn partial_result_refreshes_the_tree_even_after_cancel() {
+    for fail in [false, true] {
+        let mut h = Harness::with_result();
+        open_and_check(
+            &mut h,
+            &[
+                (2, 1, b"binned", false, 8192),
+                (3, 1, b"aside", true, 0),
+                (4, 3, b"child", false, 4096),
+                (5, 1, b"untouched", false, 20480),
+            ],
+            &["binned", "aside"],
+        );
+        assert_eq!(h.app.view().scan.unwrap().allocated, 32768);
+        let old = h.row("aside").key;
+        h.submit(Command::SetOpen {
+            row: old,
+            open: true,
+        });
+        h.until(|event| matches!(event, Event::Page { page, .. } if page.total == 4));
+        request_review(&mut h, RemovalMode::Recycle);
+        let id = review_page(&mut h).id;
+        h.submit(Command::AnswerReview { id, accept: true });
+        let Call::ExecutedResult(action, finish) =
+            h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected execution");
+        };
+        h.submit(Command::Cancel);
+        assert!(action.is_cancelled());
+        finish
+            .send(Ok(unhoard_app::removal::RemovalResult {
+                in_bin: 8192,
+                completed: 1,
+                undone: 1,
+                cancelled: true,
+                executed: true,
+                rows: vec![
+                    unhoard_app::removal::ResultItem::status(
+                        vec![b"root".to_vec(), b"binned".to_vec()],
+                        &unhoard_actions::Status::InBin,
+                    ),
+                    unhoard_app::removal::ResultItem::status(
+                        vec![b"root".to_vec(), b"aside".to_vec()],
+                        &unhoard_actions::Status::SetAside(unhoard_actions::NoBin::Full),
+                    ),
+                ],
+                ..Default::default()
+            }))
+            .unwrap();
+        let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+        let result = view.result.unwrap();
+        assert_eq!((result.summary.in_bin, result.summary.freed), (8192, 0));
+        assert_eq!(
+            (result.rows[0].name.as_str(), result.rows[1].name.as_str()),
+            ("aside", "binned")
+        );
+        assert!(result.rows[0].detail.contains("full"));
+        assert_eq!(view.phase, Phase::Refreshing);
+        assert_eq!(h.app.submit(Command::Refresh), Submit::Ignored);
+        let Call::Refresh(signals, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected the post-action refresh");
+        };
+        assert!(!Arc::ptr_eq(&signals.progress, &action));
+        assert!(!signals.progress.is_cancelled());
+        finish
+            .send(if fail {
+                Refresh::Fail
+            } else {
+                Refresh::Replace(tree(&[
+                    (6, 1, b"aside", true, 0),
+                    (7, 6, b"child", false, 4096),
+                    (5, 1, b"untouched", false, 20480),
+                ]))
+            })
+            .unwrap();
+        let view = h.until(|event| matches!(event, Event::Ready(_) | Event::Failed { .. }));
+        let result = view.result.unwrap();
+        assert_eq!((result.summary.in_bin, result.summary.freed), (8192, 0));
+        assert_eq!(view.selection.count, 0);
+        assert_eq!(
+            h.app.submit(Command::AnswerReview { id, accept: true }),
+            Submit::Ignored
+        );
+        h.submit(Command::CloseResult(id));
+        worker_fence(&mut h);
+        assert!(matches!(h.calls.try_recv(), Ok(Call::ResultClosed)));
+        assert!(h.calls.try_recv().is_err(), "only one refresh");
+        if fail {
+            assert!(view.previous);
+            assert!(
+                view.page
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .all(|row| row.check == CheckState::Unavailable)
+            );
+        } else {
+            assert_ne!(h.row("aside").key.parts().0, old.parts().0);
+            assert!(h.row("aside").open);
+            assert_eq!(h.row("aside").allocated, 4096);
+            assert_eq!(h.row("child").cells.name, "child");
+            assert!(
+                view.page
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .all(|row| row.cells.name != "binned")
+            );
+        }
+        let _ = h.app.submit(Command::ToggleChecked {
+            row: old,
+            make_current: false,
+        });
+        worker_fence(&mut h);
+        assert_eq!(h.app.view().selection.count, 0);
+    }
+}
+
+#[test]
+fn the_refresh_after_an_action_stops_on_cancel_and_on_closing() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stop {
+        Cancel,
+        Close,
+        CloseBeforeTheResultArrives,
+    }
+    for stop in [Stop::Cancel, Stop::Close, Stop::CloseBeforeTheResultArrives] {
+        let mut h = Harness::with_result();
+        open_and_check(&mut h, &[(2, 1, b"binned", false, 8192)], &["binned"]);
+        request_review(&mut h, RemovalMode::Recycle);
+        let id = review_page(&mut h).id;
+        h.submit(Command::AnswerReview { id, accept: true });
+        let Call::ExecutedResult(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected execution");
+        };
+        finish
+            .send(Ok(unhoard_app::removal::RemovalResult {
+                executed: true,
+                ..Default::default()
+            }))
+            .unwrap();
+        if stop != Stop::CloseBeforeTheResultArrives {
+            h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+        }
+        let Call::Refresh(signals, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected the refresh after the action");
+        };
+        assert!(!signals.progress.is_cancelled());
+        if stop == Stop::Cancel {
+            h.app.cancel();
+            assert!(signals.progress.is_cancelled());
+            finish.send(Refresh::Cancel(false)).unwrap();
+            let view = h.until(|event| matches!(event, Event::Failed { .. }));
+            assert!(view.previous && view.result.is_some());
+        } else {
+            drop(h.app);
+            let started = std::time::Instant::now();
+            while !signals.progress.is_cancelled() {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            finish.send(Refresh::Cancel(false)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn zip_result_reports_the_archive_separately_from_the_original() {
+    use std::path::PathBuf;
+    use unhoard_actions::{NoBin, Skip, Status};
+    use unhoard_app::removal::{RemovalResult, ResultItem};
+
+    for moved in [true, false] {
+        let mut h = Harness::with_result();
+        open_and_check(&mut h, &[(2, 1, b"folder", true, 8192)], &["folder"]);
+        request_review(&mut h, RemovalMode::Zip);
+        let id = review_page(&mut h).id;
+        h.submit(Command::AnswerReview { id, accept: true });
+        let Call::ExecutedResult(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected execution");
+        };
+        let status = if moved {
+            Status::InBin
+        } else {
+            Status::Skipped(Skip::NoBin(NoBin::Full))
+        };
+        let mut item = ResultItem::status(vec![b"root".to_vec(), b"folder".to_vec()], &status);
+        item.archive = Some(PathBuf::from("folder.zip"));
+        finish
+            .send(Ok(RemovalResult {
+                in_bin: if moved { 8192 } else { 0 },
+                written: 2048,
+                completed: u64::from(moved),
+                undone: u64::from(!moved),
+                executed: true,
+                rows: vec![item],
+                ..Default::default()
+            }))
+            .unwrap();
+        let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+        let page = view.result.unwrap();
+        assert_eq!(
+            (
+                page.summary.in_bin,
+                page.summary.freed,
+                page.summary.written
+            ),
+            (if moved { 8192 } else { 0 }, 0, 2048)
+        );
+        assert!(page.rows[0].detail.contains("folder.zip"));
+        if !moved {
+            assert!(page.rows[0].detail.contains("full"));
+        }
+        let Call::Refresh(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected the post-action refresh");
+        };
+        let mut entries: Vec<(u64, u64, &[u8], bool, u64)> =
+            vec![(3, 1, b"folder.zip", false, 2048)];
+        entries.extend((!moved).then_some((2, 1, &b"folder"[..], true, 8192)));
+        finish.send(Refresh::Replace(tree(&entries))).unwrap();
+        let view = h.ready();
+        assert_eq!(
+            view.page
+                .unwrap()
+                .rows
+                .iter()
+                .filter(|row| row.cells.name == "folder.zip")
+                .count(),
+            1
+        );
+        h.submit(Command::CloseResult(id));
+    }
+}
+
+#[test]
+fn result_refresh_reruns_the_query_at_the_same_scroll_position() {
+    let mut h = Harness::with_result();
+    let names = (0..12)
+        .map(|id| format!("match-{id:02}"))
+        .collect::<Vec<_>>();
+    let entries = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (index as u64 + 2, 1, name.as_bytes(), false, 8192))
+        .collect::<Vec<_>>();
+    open_and_check(&mut h, &entries, &["match-00"]);
+    h.submit(Command::Search {
+        query: "match-".into(),
+    });
+    h.until(|event| matches!(event, Event::Search { state, .. } if !state.running));
+    let viewport = Viewport { first: 5, limit: 4 };
+    h.submit(Command::Viewport(viewport));
+    h.until(|event| matches!(event, Event::Page { page, .. } if page.first == 5));
+    request_review(&mut h, RemovalMode::Recycle);
+    let id = review_page(&mut h).id;
+    h.submit(Command::AnswerReview { id, accept: true });
+    let Call::ExecutedResult(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected execution");
+    };
+    finish
+        .send(Ok(unhoard_app::removal::RemovalResult {
+            executed: true,
+            completed: 1,
+            in_bin: 8192,
+            ..Default::default()
+        }))
+        .unwrap();
+    h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    let Call::Refresh(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("expected the post-action refresh");
+    };
+    finish.send(Refresh::Replace(tree(&entries[1..]))).unwrap();
+    h.ready();
+    h.submit(Command::CloseResult(id));
+    let view = h.until(|event| matches!(event, Event::Search { state, .. } if !state.running));
+    let page = view.page.unwrap();
+    assert_eq!((page.first, page.total, view.selection.count), (5, 11, 0));
+    assert_eq!(page.rows[0].cells.name, "match-06");
+}
+
+#[test]
+fn cancellation_before_the_executor_does_not_refresh() {
+    use unhoard_app::removal::{RemovalResult, ResultTitle};
+    let mut h = Harness::with_result();
+    open_and_check(&mut h, &[(2, 1, b"file", false, 8192)], &["file"]);
+    request_review(&mut h, RemovalMode::Recycle);
+    let id = review_page(&mut h).id;
+    h.submit(Command::AnswerReview { id, accept: true });
+    let Call::ExecutedResult(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected confirmation");
+    };
+    finish
+        .send(Ok(RemovalResult {
+            cancelled: true,
+            undone: 1,
+            ..Default::default()
+        }))
+        .unwrap();
+    let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    assert_eq!(view.phase, Phase::Ready);
+    assert_eq!(view.result.unwrap().summary.title, ResultTitle::Cancelled);
+    worker_fence(&mut h);
+    assert!(h.calls.try_recv().is_err());
+}
+
+#[test]
 fn zip_review_keeps_preflight_refusals_beside_accepted_folders() {
     let mut h = Harness::new();
     open_and_check(
@@ -194,21 +507,26 @@ fn consent_blocks_new_work(read_started: bool) {
     if !read_started {
         assert_eq!(h.event().event, Event::ReviewStarted { id });
     }
-    assert_eq!(
+    assert!(matches!(
         h.event().event,
         Event::ReviewFinished {
-            id,
-            result: Ok(Some(Default::default()))
-        }
-    );
+            id: finished,
+            result: Ok(Some(_)),
+            refreshing: true,
+        } if finished == id
+    ));
     assert!(matches!(
         h.calls.try_recv().unwrap(),
         Call::Executed(RemovalMode::Recycle)
     ));
+    let Call::Refresh(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("expected the post-action refresh");
+    };
+    finish.send(Refresh::Keep).unwrap();
+    h.ready();
     assert!(h.calls.try_recv().is_err());
 
-    h.refresh().1.send(Refresh::Keep).unwrap();
-    h.ready();
+    h.submit(Command::CloseResult(id));
 }
 
 #[test]
@@ -323,11 +641,16 @@ fn a_stale_or_repeated_confirmation_never_executes() {
     assert!(view.review.is_none());
     h.until(|event| matches!(event, Event::ReviewFinished { .. }));
     assert_eq!(h.app.submit(answer), Submit::Ignored);
-    worker_fence(&mut h);
     assert!(matches!(
-        h.calls.try_recv().unwrap(),
+        h.calls.recv_timeout(Duration::from_secs(5)).unwrap(),
         Call::Executed(RemovalMode::Zip)
     ));
+    let Call::Refresh(_, finish) = h.calls.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("expected the post-action refresh");
+    };
+    finish.send(Refresh::Keep).unwrap();
+    h.ready();
+    worker_fence(&mut h);
     assert!(h.calls.try_recv().is_err());
     assert_eq!(h.app.view().selection.count, 0);
 }

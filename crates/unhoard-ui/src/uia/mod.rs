@@ -268,7 +268,15 @@ impl Events {
         });
         let label = |key| text(snapshot.locale, key);
         let mut messages = Vec::new();
-        if snapshot.generation.is_some() && snapshot.generation != old.generation {
+        let result = snapshot
+            .nodes
+            .iter()
+            .find(|node| matches!(node.id, AccessId::RemovalResult(_)));
+        if let Some(result) = result {
+            if old.node(result.id).is_none() {
+                messages.push(format!("{}. {}", result.name, result.detail));
+            }
+        } else if snapshot.generation.is_some() && snapshot.generation != old.generation {
             messages.push(label(if old.generation.is_some() {
                 TextKey::AccessRefreshReady
             } else {

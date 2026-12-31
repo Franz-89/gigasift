@@ -344,7 +344,7 @@ impl Layout {
                 ReviewLayout::new(
                     Rect::new(22.0, 15.0, width - 22.0, height - 14.0),
                     dpi,
-                    model.locale,
+                    model,
                     review,
                     measure,
                 )
@@ -417,8 +417,12 @@ impl Layout {
                 list_total: review.scroll.total,
                 native_focus: false,
                 search_hit: None,
-                status: label(TextKey::Review),
-                notices: review.notice(model.locale),
+                status: review.title(model.locale),
+                notices: if review.result() {
+                    review.refresh_notice(model).unwrap_or_default()
+                } else {
+                    review.notice(model.locale)
+                },
             };
         }
         let mut nodes = Vec::new();

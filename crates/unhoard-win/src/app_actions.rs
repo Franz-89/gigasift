@@ -5,15 +5,16 @@ use std::path::{Path, PathBuf};
 
 use unhoard_actions::{FinalPlan, Guard, Irrevocable, Outcome, Plan};
 use unhoard_app::removal::{LostCopies, NoArchive, Released, RemovalConsent, RemovalEngine};
+use unhoard_app::text::{Locale, TextKey, archive_problem, failure_reason, text};
 use unhoard_archive::Error;
 use unhoard_core::scan::{Progress, ScanOutcome};
 use unhoard_core::tree::{NodeId, Tree};
 
-use unhoard_dupes::Group;
+use unhoard_dupes::{Group, Mismatch, VerifyError};
 
 use crate::act::{
-    Operated, Receipt, SecondReview, WinPlatform, delete_for_good, disk_path, estimate_zip_at,
-    free, left_without_copy, no_archive, operate, unopenable_in,
+    Altered, NotBegun, Operated, Receipt, SecondReview, WinPlatform, Withheld, delete_for_good,
+    disk_path, estimate_zip_at, free, left_without_copy, no_archive, operate, unopenable_in,
 };
 use crate::volume::volume_of;
 
@@ -82,6 +83,101 @@ impl RemovalEngine for WindowsActions {
         operated.archive(item)
     }
 
+    fn temporary_zip<'o>(
+        &self,
+        operated: &'o Operated<Receipt>,
+        item: usize,
+    ) -> Option<&'o [Vec<u8>]> {
+        operated.temporary_zips.get(&item).map(Vec::as_slice)
+    }
+
+    fn journal_finish_error<'o>(&self, operated: &'o Operated<Receipt>) -> Option<&'o io::Error> {
+        operated.journal_finish_error.as_ref()
+    }
+
+    fn explain_refusal(
+        &self,
+        locale: Locale,
+        error: &(dyn std::error::Error + 'static),
+    ) -> Option<String> {
+        error
+            .downcast_ref::<Withheld>()
+            .map(|why| withheld(locale, why))
+    }
+
+    fn explain_start_error(&self, locale: Locale, error: &io::Error) -> (String, bool) {
+        let say = |it, en| words(locale, it, en);
+        let (message, path) = match NotBegun::of(error) {
+            Some(NotBegun::Log(error)) => {
+                let mut message = match error.kind() {
+                    io::ErrorKind::WouldBlock => say(
+                        "Un’altra operazione sta usando il registro.",
+                        "Another operation is using the journal.",
+                    ),
+                    _ => say(
+                        "Impossibile scrivere nel registro delle operazioni.",
+                        "Could not write to the operation journal.",
+                    ),
+                }
+                .to_owned();
+                if let Some(code) = error.raw_os_error() {
+                    message.push_str(&format!(" ({} {code})", say("Codice", "Code")));
+                }
+                return (message, true);
+            }
+            Some(NotBegun::OtherScan | NotBegun::OtherDisk) => (
+                say(
+                    "La scansione o l’origine è cambiata. Rivedi la selezione.",
+                    "The scan or source changed. Review the selection again.",
+                ),
+                None,
+            ),
+            Some(NotBegun::OtherSearch) => (
+                say(
+                    "La ricerca dei duplicati va ripetuta.",
+                    "The duplicate search must be run again.",
+                ),
+                None,
+            ),
+            Some(NotBegun::Protected { path, .. }) => (
+                say(
+                    "Un elemento ora è protetto. Rivedi la selezione.",
+                    "An item is now protected. Review the selection again.",
+                ),
+                Some(path),
+            ),
+            Some(NotBegun::Warned { path, warning, .. }) => (
+                match warning {
+                    unhoard_actions::Warning::InSynced(_) => say(
+                        "Un elemento ora si trova in una cartella sincronizzata.",
+                        "An item is now in a synced folder.",
+                    ),
+                    unhoard_actions::Warning::HoldsSynced(_) => say(
+                        "Un elemento ora contiene una cartella sincronizzata.",
+                        "An item now contains a synced folder.",
+                    ),
+                },
+                Some(path),
+            ),
+            None => {
+                return (
+                    text(
+                        locale,
+                        TextKey::ReviewError(unhoard_app::removal::RemovalError::Failed),
+                    ),
+                    false,
+                );
+            }
+        };
+        (
+            path.map_or_else(
+                || message.into(),
+                |path| format!("{message} {}", shown_path(path)),
+            ),
+            false,
+        )
+    }
+
     fn operate(
         &self,
         platform: &WinPlatform,
@@ -134,5 +230,129 @@ impl RemovalEngine for WindowsActions {
         progress: &Progress,
     ) -> io::Result<Outcome<Receipt>> {
         delete_for_good(platform, second, consent, progress)
+    }
+}
+
+fn words<'a>(locale: Locale, it: &'a str, en: &'a str) -> &'a str {
+    match locale {
+        Locale::It => it,
+        Locale::En => en,
+    }
+}
+
+fn shown_path(path: &Path) -> String {
+    unhoard_app::display::display_name(path.as_os_str().as_encoded_bytes())
+}
+
+fn mismatch(locale: Locale, why: &Mismatch) -> &str {
+    let (it, en) = match why {
+        Mismatch::Changed => ("Il contenuto è cambiato.", "The contents changed."),
+        Mismatch::Missing => ("L’elemento non si trova più.", "The item is missing."),
+        Mismatch::Io(_) => (
+            "Impossibile leggere l’elemento.",
+            "The item could not be read.",
+        ),
+        Mismatch::ExtraData => (
+            "L’elemento contiene dati non verificati.",
+            "The item contains data that was not verified.",
+        ),
+        Mismatch::Listing => (
+            "I nomi nella cartella sono cambiati.",
+            "The names in the folder changed.",
+        ),
+    };
+    words(locale, it, en)
+}
+
+fn withheld(locale: Locale, why: &Withheld) -> String {
+    let say = |it, en| words(locale, it, en);
+    match why {
+        Withheld::NoCopyStays => say(
+            "Non rimarrebbe nessun’altra copia.",
+            "No other copy would remain.",
+        )
+        .into(),
+        Withheld::CopyGone => say(
+            "La copia da conservare è cambiata o non si trova più. Ripeti la revisione.",
+            "The copy to keep changed or is missing. Review again.",
+        )
+        .into(),
+        Withheld::CopyUnread { path, why } => {
+            let reason = match why {
+                Altered::Missing => say(
+                    "La copia da conservare non si trova più.",
+                    "The copy to keep is missing.",
+                ),
+                Altered::Changed => say(
+                    "La copia da conservare è cambiata.",
+                    "The copy to keep changed.",
+                ),
+                Altered::InUse => say(
+                    "La copia da conservare è in uso.",
+                    "The copy to keep is in use.",
+                ),
+                Altered::Untellable => say(
+                    "Il disco non permette di verificare la copia da conservare.",
+                    "The drive does not let us verify the copy to keep.",
+                ),
+                Altered::Unreadable(_) => say(
+                    "Impossibile leggere la copia da conservare.",
+                    "The copy to keep could not be read.",
+                ),
+            };
+            format!("{reason} {}", shown_path(path))
+        }
+        Withheld::Copy(why) => mismatch(locale, why).into(),
+        Withheld::Kept(why) => format!(
+            "{} {}",
+            say(
+                "Verifica della copia da conservare non riuscita.",
+                "Verification of the copy to keep failed."
+            ),
+            mismatch(locale, why),
+        ),
+        Withheld::Group(why) => match why {
+            VerifyError::Cancelled => say(
+                "Verifica dei duplicati annullata.",
+                "Duplicate verification was cancelled.",
+            )
+            .into(),
+            VerifyError::Keep(why) => mismatch(locale, why).into(),
+            VerifyError::KeepNotMember
+            | VerifyError::NothingDoomed
+            | VerifyError::Repeated(_)
+            | VerifyError::KeepDoomed
+            | VerifyError::NotMember(_)
+            | VerifyError::Nested(_) => say(
+                "La scelta delle copie non corrisponde al gruppo di duplicati.",
+                "The chosen copies do not match the duplicate group.",
+            )
+            .into(),
+        },
+        Withheld::Folder(why) => format!(
+            "{} {}",
+            say(
+                "Impossibile aprire la cartella.",
+                "The folder could not be opened."
+            ),
+            failure_reason(locale, why)
+        ),
+        Withheld::Unverifiable(_) => say(
+            "Il disco non permette di escludere modifiche durante la creazione dello zip.",
+            "This drive does not let us rule out changes while creating the zip.",
+        )
+        .into(),
+        Withheld::Zip(error) => archive_problem(locale, &(&error.kind).into()),
+        Withheld::Panicked(_) => say(
+            "Un errore ha interrotto il controllo.",
+            "An error stopped the check.",
+        )
+        .into(),
+        Withheld::NotHeld(_) => say(
+            "Impossibile proteggere lo zip da modifiche durante lo spostamento.",
+            "The zip could not be protected from changes during the move.",
+        )
+        .into(),
+        Withheld::Partial { why, .. } | Withheld::ArchiveStays { why, .. } => withheld(locale, why),
     }
 }

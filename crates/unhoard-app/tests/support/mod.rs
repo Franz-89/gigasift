@@ -35,6 +35,8 @@ pub enum Call {
     Save(Sender<Result<(), HostError>>),
     Estimating(Arc<Progress>, Sender<()>),
     Executed(RemovalMode),
+    ExecutedResult(Arc<Progress>, Sender<Result<RemovalResult, RemovalError>>),
+    ResultClosed,
     Dropped,
 }
 
@@ -56,6 +58,7 @@ struct FakeHost {
     on_path: Box<dyn Fn() + Send>,
     review_all: bool,
     block_estimate: bool,
+    result_fixture: bool,
 }
 
 impl Drop for FakeHost {
@@ -189,10 +192,29 @@ impl Host for FakeHost {
         })
         .is_some()
         {
+            if self.result_fixture {
+                let (send, receive) = mpsc::channel();
+                self.calls
+                    .send(Call::ExecutedResult(progress, send))
+                    .unwrap();
+                return receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .map(Some);
+            }
             self.calls.send(Call::Executed(mode)).unwrap();
-            return Ok(Some(RemovalResult::default()));
+            return Ok(Some(RemovalResult {
+                executed: true,
+                ..RemovalResult::default()
+            }));
         }
         Ok(None)
+    }
+
+    fn close_removal_result(&mut self) {
+        if self.result_fixture {
+            self.calls.send(Call::ResultClosed).unwrap();
+        }
     }
 
     fn display_path(&self, parts: &[Vec<u8>]) -> String {
@@ -230,15 +252,19 @@ impl Harness {
         path: impl Fn() + Send + 'static,
         on_wake: impl Fn(&AtomicUsize) + Send + 'static,
     ) -> Self {
-        Self::with_review_fixture(path, on_wake, false, false)
+        Self::with_review_fixture(path, on_wake, false, false, false)
+    }
+
+    pub fn with_result() -> Self {
+        Self::with_review_fixture(|| {}, |_| {}, false, false, true)
     }
 
     pub fn with_wide_review() -> Self {
-        Self::with_review_fixture(|| {}, |_| {}, true, false)
+        Self::with_review_fixture(|| {}, |_| {}, true, false, false)
     }
 
     pub fn with_blocked_estimate(on_wake: impl Fn(&AtomicUsize) + Send + 'static) -> Self {
-        Self::with_review_fixture(|| {}, on_wake, false, true)
+        Self::with_review_fixture(|| {}, on_wake, false, true, false)
     }
 
     fn with_review_fixture(
@@ -246,6 +272,7 @@ impl Harness {
         on_wake: impl Fn(&AtomicUsize) + Send + 'static,
         review_all: bool,
         block_estimate: bool,
+        result_fixture: bool,
     ) -> Self {
         let (calls, receive) = mpsc::channel();
         let (wake, wakes) = mpsc::channel();
@@ -260,6 +287,7 @@ impl Harness {
                 on_path: Box::new(path),
                 review_all,
                 block_estimate,
+                result_fixture,
             }),
             Locale::En,
             Box::new(move || {

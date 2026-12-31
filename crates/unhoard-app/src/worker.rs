@@ -12,7 +12,10 @@ use unhoard_core::{scan::Progress, tree::Tree};
 
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
-use crate::removal::{RemovalConsent, RemovalError, ReviewId, ReviewPage, ReviewSummary};
+use crate::removal::{
+    RemovalConsent, RemovalError, RemovalResult, ResultMessage, ResultPage, ResultSummary,
+    ReviewId, ReviewPage, ReviewSummary,
+};
 use crate::rows::{FolderRows, RowKey, SortOrder, Viewport};
 use crate::search::{BATCH, Search};
 use crate::selection::Selection;
@@ -20,7 +23,7 @@ use crate::session::{
     Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
     ViewportRequest, Warning,
 };
-use crate::text::{Locale, covered_selection};
+use crate::text::{Locale, TextKey, covered_selection, text};
 
 const FIRST_PAGE: Viewport = Viewport {
     first: 0,
@@ -67,6 +70,7 @@ pub(crate) fn start(
                     events: &events,
                     clock: &clock,
                     session: 0,
+                    generation: 0,
                     choice: 0,
                     target: None,
                     scan: None,
@@ -84,6 +88,8 @@ pub(crate) fn start(
                     save_warning: None,
                     fallback: None,
                     scan_error: None,
+                    result: None,
+                    restoring_search: false,
                 }
                 .run(inbox);
             }));
@@ -167,6 +173,7 @@ struct Worker<'a> {
     events: &'a Publisher,
     clock: &'a ProgressClock,
     session: u64,
+    generation: u64,
     choice: u64,
     target: Option<ScanTarget>,
     scan: Option<OpenedScan>,
@@ -184,6 +191,31 @@ struct Worker<'a> {
     save_warning: Option<Warning>,
     fallback: Option<Problem>,
     scan_error: Option<Problem>,
+    result: Option<ResultProjection>,
+    restoring_search: bool,
+}
+
+struct ResultProjection {
+    id: ReviewId,
+    report: RemovalResult,
+    summary: ResultSummary,
+    locale: Locale,
+}
+
+impl ResultProjection {
+    fn page(&self, viewport: Viewport) -> ResultPage {
+        self.report
+            .page_with_summary(self.id, self.locale, viewport, self.summary.clone())
+    }
+
+    fn publish_requested(&self, shared: &Shared, events: &Publisher) {
+        let request = shared.result_viewport.lock().unwrap().take();
+        if let Some((id, viewport)) = request
+            && id == self.id
+        {
+            events.emit(id.session, Event::ResultPage(self.page(viewport)));
+        }
+    }
 }
 
 impl Worker<'_> {
@@ -203,6 +235,9 @@ impl Worker<'_> {
             }
 
             if self.active(self.session) {
+                if let Some(result) = &self.result {
+                    result.publish_requested(self.shared, self.events);
+                }
                 self.update_viewport();
                 if self.dirty && self.rows.is_some() {
                     self.publish_page();
@@ -242,6 +277,7 @@ impl Worker<'_> {
         let events = self.events;
         let current = || shared.review_is_pending(id);
         let mut result = Ok(None);
+        let mut executing = false;
         if id.session == self.session
             && self.active(id.session)
             && self.can_change_rows()
@@ -257,7 +293,14 @@ impl Worker<'_> {
                 }
             }
             let Some(selection) = &mut self.selection else {
-                events.emit(id.session, Event::ReviewFinished { id, result });
+                events.emit(
+                    id.session,
+                    Event::ReviewFinished {
+                        id,
+                        result: Ok(None),
+                        refreshing: false,
+                    },
+                );
                 return;
             };
             let requests = selection.requests(id.generation, mode.choice());
@@ -301,6 +344,7 @@ impl Worker<'_> {
                                     done,
                                     thread: observer.thread().clone(),
                                 });
+                                executing = true;
                                 Some(consent)
                             },
                         )
@@ -311,7 +355,52 @@ impl Worker<'_> {
                 });
             }
         }
-        events.emit(id.session, Event::ReviewFinished { id, result });
+        let refresh = matches!(&result, Ok(Some(report)) if report.executed)
+            || (result.is_err() && executing);
+        let result = if refresh && let Err(error) = result {
+            Ok(Some(RemovalResult {
+                cancelled: error == RemovalError::Cancelled,
+                failure: Some(ResultMessage::new(|locale| {
+                    text(locale, TextKey::ReviewError(error))
+                })),
+                ..RemovalResult::default()
+            }))
+        } else {
+            result
+        };
+        let result = result.map(|report| {
+            report.map(|mut report| {
+                report.order_rows();
+                let summary = report.summary(self.locale);
+                let result = ResultProjection {
+                    id,
+                    report,
+                    summary,
+                    locale: self.locale,
+                };
+                let page = result.page(Viewport { first: 0, limit });
+                self.result = Some(result);
+                page
+            })
+        });
+        let progress = refresh.then(|| Arc::new(Progress::default()));
+        // The window takes it with the event, to be able to cancel.
+        shared
+            .refresh_progress
+            .lock()
+            .unwrap()
+            .clone_from(&progress);
+        events.emit(
+            id.session,
+            Event::ReviewFinished {
+                id,
+                result,
+                refreshing: refresh,
+            },
+        );
+        if let Some(progress) = progress {
+            self.refresh(progress, true);
+        }
     }
 
     fn active(&self, session: u64) -> bool {
@@ -338,6 +427,7 @@ impl Worker<'_> {
                 self.events.emit(0, Event::Volumes { listing, elevated });
             }
             Command::Open(target) => {
+                self.close_result();
                 self.finish_pending_save();
                 self.session = action.session;
                 self.choice = action.session;
@@ -351,7 +441,12 @@ impl Worker<'_> {
                 self.finish_pending_save();
                 self.session = action.session;
                 self.request = 0;
-                self.refresh(progress());
+                self.refresh(progress(), false);
+            }
+            Command::CloseResult(id)
+                if self.result.as_ref().is_some_and(|result| result.id == id) =>
+            {
+                self.close_result();
             }
             Command::Search { query } if action.session == self.session => {
                 let blank = query.trim().is_empty();
@@ -447,6 +542,12 @@ impl Worker<'_> {
         }
     }
 
+    fn close_result(&mut self) {
+        if self.result.take().is_some() {
+            self.host.close_removal_result();
+        }
+    }
+
     fn set_current(&mut self, row: RowKey) {
         if let Some(search) = &mut self.search {
             self.dirty |= search.set_current(row);
@@ -483,6 +584,7 @@ impl Worker<'_> {
     }
 
     fn start_search(&mut self, query: String) {
+        self.restoring_search = false;
         if self.search.is_none() {
             self.search_viewport = self.viewport;
         }
@@ -542,6 +644,7 @@ impl Worker<'_> {
     }
 
     fn open(&mut self, target: ScanTarget, progress: Arc<Progress>, retry: bool) {
+        self.restoring_search = false;
         self.target = Some(target.clone());
         self.scan = None;
         self.rows = None;
@@ -560,6 +663,7 @@ impl Worker<'_> {
                 self.clock,
                 self.session,
                 &progress,
+                || {},
                 |signals| self.host.open_scan(&target, signals),
             )
         };
@@ -577,15 +681,20 @@ impl Worker<'_> {
             }
             Ok(scan) if scan.outcome.is_some() => {
                 self.scan = Some(scan);
-                self.rows = Some(FolderRows::new(self.session, self.sort));
-                self.ready(fallback);
+                self.advance_generation();
+                self.rows = Some(FolderRows::new(self.generation, self.sort));
+                self.ready(fallback, false);
             }
             Ok(_) => self.fail(Problem::RescanRequired, false),
             Err(error) => self.fail(problem(error), false),
         }
     }
 
-    fn refresh(&mut self, progress: Arc<Progress>) {
+    fn advance_generation(&mut self) {
+        self.generation = (self.generation + 1).max(self.session);
+    }
+
+    fn refresh(&mut self, progress: Arc<Progress>, after_action: bool) {
         self.selection = None;
         if !self.active(self.session) {
             return;
@@ -611,6 +720,11 @@ impl Worker<'_> {
                 self.clock,
                 self.session,
                 &progress,
+                || {
+                    if let Some(result) = &self.result {
+                        result.publish_requested(self.shared, self.events);
+                    }
+                },
                 |signals| self.host.refresh_scan(&target, scan, signals),
             )
         };
@@ -623,15 +737,18 @@ impl Worker<'_> {
         let scan = self.scan.as_ref().expect("refresh target");
         match (result, &scan.outcome) {
             (Ok(()), Some(outcome)) => {
+                self.generation = (self.generation + 1).max(self.session);
                 self.rows = None;
-                let mut rows = FolderRows::new(self.session, self.sort);
+                let mut rows = FolderRows::new(self.generation, self.sort);
                 if let Some(memory) = memory {
                     rows.restore(&outcome.tree, memory);
                 }
                 self.rows = Some(rows);
-                self.ready(fallback);
+                self.ready(fallback, after_action);
             }
-            (Err(error), outcome) if !progress.is_cancelled() && error != HostError::Cancelled => {
+            (Err(error), outcome)
+                if after_action || (!progress.is_cancelled() && error != HostError::Cancelled) =>
+            {
                 self.fail(problem(error), outcome.is_some() && self.rows.is_some());
             }
             (Err(_), Some(_)) if self.rows.is_some() => {
@@ -672,14 +789,17 @@ impl Worker<'_> {
         }
     }
 
-    fn ready(&mut self, fallback: Option<Problem>) {
-        self.selection = Some(Selection::new(self.session));
+    fn ready(&mut self, fallback: Option<Problem>, after_action: bool) {
+        self.selection = Some(Selection::new(self.generation));
         self.save_warning = None;
         self.fallback = fallback;
         self.scan_error = None;
         if let Some(search) = &mut self.search {
-            search.restart(self.session);
-            self.search_viewport.first = 0;
+            search.restart(self.generation);
+            self.restoring_search = after_action && self.search_viewport.first > 0;
+            if !after_action {
+                self.search_viewport.first = 0;
+            }
         }
         self.update_viewport();
         self.dirty = true;
@@ -689,7 +809,7 @@ impl Worker<'_> {
         let totals = outcome.tree.totals(outcome.tree.root());
         self.save_pending = scan.save_due;
         self.emit(Event::Ready(ScanInfo {
-            generation: self.session,
+            generation: self.generation,
             method: outcome.method,
             full_scan_reason: scan.full_scan_reason,
             allocated: totals.allocated,
@@ -732,6 +852,18 @@ impl Worker<'_> {
     }
 
     fn publish_page(&mut self) {
+        if self.restoring_search {
+            let search = self.search.as_ref();
+            if search.is_some_and(|search| {
+                search.state().running
+                    && (search.len() as u64)
+                        < self.search_viewport.first + u64::from(self.search_viewport.limit)
+            }) {
+                self.dirty = false;
+                return;
+            }
+            self.restoring_search = false;
+        }
         let rows = self.rows.as_mut().expect("live rows");
         let scan = self.scan.as_ref().expect("open scan");
         let tree = &scan.outcome.as_ref().expect("live tree").tree;
@@ -801,6 +933,7 @@ fn watch<T>(
     clock: &ProgressClock,
     session: u64,
     progress: &Arc<Progress>,
+    poll: impl Fn() + Send,
     scan: impl FnOnce(ScanSignals) -> Result<T, HostError>,
 ) -> (Result<T, HostError>, Option<Problem>) {
     let done = AtomicBool::new(false);
@@ -812,6 +945,7 @@ fn watch<T>(
             let mut sampler = ProgressSampler::default();
             let mut last_fallback = None;
             while !shared.closed.load(Ordering::Acquire) {
+                poll();
                 let finished = done.load(Ordering::Acquire);
                 for reason in reasons.try_iter() {
                     let reason = problem(reason);
@@ -828,6 +962,9 @@ fn watch<T>(
                     events.emit(session, Event::Progress(sample));
                 }
                 (clock.wait)();
+            }
+            if shared.closed.load(Ordering::Acquire) {
+                progress.cancel();
             }
             last_fallback
         });
