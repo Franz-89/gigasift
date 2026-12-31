@@ -7,6 +7,7 @@ use crate::{
     menus,
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, MenuRow, Model, RefreshTrigger, picker_result},
+    review::{ReviewControl, review_intent},
     theme::Theme,
     tooltip::{self, Tooltip},
     uia::{self, AccessAction, AccessBounds, AccessSnapshot},
@@ -25,6 +26,7 @@ use std::{
 use unhoard_app::{
     Command, RowMove,
     host::{Host, ScanTarget},
+    removal::RemovalMode,
     start_worker,
     text::{Locale, TextKey, text},
 };
@@ -984,7 +986,11 @@ fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
             } else {
                 model.view.phase
             },
-            page: model.pages.shown.clone(),
+            page: model
+                .review
+                .is_none()
+                .then(|| model.pages.shown.clone())
+                .flatten(),
             current: model.current,
             selection: model.view.selection,
             progress: model.view.progress.filter(|_| !model.choose),
@@ -992,7 +998,7 @@ fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
             search: model
                 .view
                 .search
-                .filter(|_| model.search_active && !model.waiting_query),
+                .filter(|_| model.review.is_none() && model.search_active && !model.waiting_query),
             ..Default::default()
         };
         Arc::new(uia::accessibility_snapshot(view, layout))
@@ -1155,7 +1161,11 @@ fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
     let order = layout.focus_order(model);
     let focus = model.focus;
     // The list keeps the focus while it is empty, so that a key never lands on a button by itself.
-    if focus == Focus::ClearSelection && !order.contains(&focus) {
+    if model.review.is_some() && !order.contains(&focus) {
+        model.focus = Focus::Review(ReviewControl::Back);
+    } else if matches!(focus, Focus::ClearSelection | Focus::ReviewSelection)
+        && !order.contains(&focus)
+    {
         model.focus = Focus::List;
     } else if focus != Focus::List && !order.contains(&focus) {
         model.focus = order
@@ -1212,6 +1222,7 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
         VK_TAB => Key::Tab { backwards: shift },
         VK_UP => Key::Move(RowMove::Up),
         VK_DOWN => Key::Move(RowMove::Down),
+        VK_LEFT if down(VK_MENU) => Key::AltLeft,
         VK_LEFT => Key::Move(RowMove::Left),
         VK_RIGHT => Key::Move(RowMove::Right),
         VK_PRIOR => Key::Move(RowMove::PageUp),
@@ -1225,10 +1236,18 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
         VK_F5 => Key::Refresh,
         _ => return false,
     };
-    if down(VK_MENU) {
+    if down(VK_MENU) && key != Key::AltLeft {
         return false;
     }
-    let input = key_intent(key, state.controller.borrow().model.input_state());
+    let input = {
+        let controller = state.controller.borrow();
+        let model = &controller.model;
+        if let Some(review) = model.review_input() {
+            review_intent(key, review)
+        } else {
+            key_intent(key, model.input_state())
+        }
+    };
     if let Some(intent) = input {
         state.access_row_focus.set(None);
         if lparam & (1 << 30) == 0
@@ -1341,10 +1360,53 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
                     .command(Command::SetCurrent(row));
             }
         }
+        InputIntent::FocusReviewRow(id, rank) => {
+            let focused = {
+                let mut controller = state.controller.borrow_mut();
+                controller.model.review.as_mut().is_some_and(|review| {
+                    if review.id != Some(id)
+                        || rank
+                            .checked_sub(review.scroll.first)
+                            .is_none_or(|slot| slot >= review.rows().len() as u64)
+                    {
+                        return false;
+                    }
+                    review.rank = rank;
+                    true
+                })
+            };
+            if focused {
+                set_focus(hwnd, state, Focus::Review(ReviewControl::List));
+            }
+        }
+        InputIntent::ConfirmReview(id) => press(hwnd, state, Hit::ConfirmReview(id)),
+        InputIntent::ReviewDetails => {
+            let help =
+                {
+                    let controller = state.controller.borrow();
+                    let layout = state.layout.borrow();
+                    controller.model.review.as_ref().and_then(|review| {
+                        layout.as_ref()?.review.as_ref()?.help(review, review.rank)
+                    })
+                };
+            if let Some(help) = help {
+                let mut tooltip = state.tooltip.borrow_mut();
+                tooltip.hover(Some(help));
+                tooltip.fire();
+                drop(tooltip);
+                redraw(hwnd, state);
+            }
+        }
         InputIntent::ScrollTo(first) => {
             let moved = {
                 let mut controller = state.controller.borrow_mut();
-                if controller.model.choose {
+                if let Some(review) = &mut controller.model.review {
+                    let moved = review.scroll.move_to(first);
+                    if moved {
+                        controller.request_review_page();
+                    }
+                    moved
+                } else if controller.model.choose {
                     controller.model.volumes.move_to(first)
                 } else {
                     let moved = controller.model.pages.scroll.move_to(first);
@@ -1378,6 +1440,10 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
             update(hwnd, state);
         }
         InputIntent::RowMenu(row) => show_menu(hwnd, state, row, screen),
+        InputIntent::Move(movement) if state.controller.borrow().model.review.is_some() => {
+            state.controller.borrow_mut().move_review(movement);
+            redraw(hwnd, state);
+        }
         InputIntent::Move(movement) if state.controller.borrow().model.choose => {
             state.controller.borrow_mut().model.move_drive(movement);
             redraw(hwnd, state);
@@ -1400,6 +1466,16 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                 return apply_intent(hwnd, state, InputIntent::Sort(column), None);
             }
             Hit::Back => state.controller.borrow_mut().back(),
+            Hit::ReviewSelection => state
+                .controller
+                .borrow_mut()
+                .start_review(RemovalMode::Recycle, None),
+            Hit::Review(ReviewControl::Back) => state.controller.borrow_mut().leave_review(),
+            Hit::Review(ReviewControl::Mode(mode)) => {
+                state.controller.borrow_mut().start_review(mode, None)
+            }
+            Hit::Review(_) => return,
+            Hit::ConfirmReview(id) => state.controller.borrow_mut().confirm_review(id),
             Hit::ClearSelection(generation) => state
                 .controller
                 .borrow_mut()
@@ -1533,15 +1609,30 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
     }
     state.modal.set(true);
     hover_help(hwnd, state, None);
-    let action = menus::row_menu(hwnd, point, locale);
+    let can_review = state.controller.borrow().model.can_review_row(row.key);
+    let action = menus::row_menu(hwnd, point, locale, can_review);
     state.modal.set(false);
     if state.alive.get()
         && let Some(action) = action
     {
-        let mut controller = state.controller.borrow_mut();
-        if let Some(command) = row.command(&controller.model, action) {
-            controller.command(command);
+        {
+            let mut controller = state.controller.borrow_mut();
+            match action {
+                menus::RowAction::Path(action) => {
+                    if let Some(command) = row.command(&controller.model, action) {
+                        controller.command(command);
+                    }
+                }
+                menus::RowAction::Review(mode)
+                    if row.valid(&controller.model) && controller.model.can_review_row(row.key) =>
+                {
+                    controller.start_review(mode, Some(row.key));
+                }
+                menus::RowAction::Review(_) => return,
+            }
         }
+        arm_search(hwnd, state);
+        update(hwnd, state);
     }
 }
 
@@ -1552,7 +1643,13 @@ fn hover_help(hwnd: HWND, state: &State, point: Option<Point>) {
             let layout = state.layout.borrow();
             let controller = state.controller.borrow();
             let model = &controller.model;
-            if model.pages.scroll.grab.is_some() || model.volumes.grab.is_some() {
+            if model.pages.scroll.grab.is_some()
+                || model.volumes.grab.is_some()
+                || model
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| review.scroll.grab.is_some())
+            {
                 return None;
             }
             layout
@@ -1574,8 +1671,10 @@ fn hover_help(hwnd: HWND, state: &State, point: Option<Point>) {
 }
 
 fn double_click(hwnd: HWND, state: &State, point: Point) {
-    if hit_at(state, Some(point)).is_some() {
-        click(hwnd, state, point);
+    if let Some(hit) = hit_at(state, Some(point)) {
+        if !matches!(hit, Hit::ConfirmReview(_)) {
+            click(hwnd, state, point);
+        }
         return;
     }
     let intent = {
@@ -1609,7 +1708,13 @@ fn mouse_point(hwnd: HWND, packed: LPARAM) -> Point {
 fn wheel(hwnd: HWND, state: &State, delta: i32) {
     let moved = {
         let mut controller = state.controller.borrow_mut();
-        if controller.model.choose {
+        if let Some(review) = &mut controller.model.review {
+            let moved = review.scroll.wheel(delta, state.wheel_lines.get());
+            if moved {
+                controller.request_review_page();
+            }
+            moved
+        } else if controller.model.choose {
             controller
                 .model
                 .volumes
@@ -1642,6 +1747,9 @@ fn click(hwnd: HWND, state: &State, point: Point) {
             controller.model.focus = match hit {
                 Hit::Back => Focus::Back,
                 Hit::ClearSelection(_) => Focus::ClearSelection,
+                Hit::ReviewSelection => Focus::ReviewSelection,
+                Hit::Review(control) => Focus::Review(control),
+                Hit::ConfirmReview(_) => Focus::Review(ReviewControl::Confirm),
                 Hit::ChooseFolder => Focus::ChooseFolder,
                 Hit::Restart => Focus::Restart,
                 // As in Explorer, the arrows go on moving the rows after a click on a header.
@@ -1751,6 +1859,24 @@ fn take_pressed(state: &State) -> Option<Hit> {
 
 fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> bool {
     let model = &mut controller.model;
+    if let (Some(review), Some(layout)) = (&mut model.review, &layout.review) {
+        if let Some((track, thumb)) = review.scroll.track(layout.body)
+            && track.contains(point)
+        {
+            let old = review.scroll.first;
+            press_scrollbar(&mut review.scroll, thumb, point);
+            let capture = review.scroll.grab.is_some();
+            if old != review.scroll.first {
+                controller.request_review_page();
+            }
+            return capture;
+        }
+        if let Some(rank) = layout.rank_at(review, point) {
+            review.rank = rank;
+            model.focus = Focus::Review(ReviewControl::List);
+        }
+        return false;
+    }
     if model.choose {
         if let Some((track, thumb)) = model.volumes.track(layout.volumes)
             && track.contains(point)
@@ -1804,7 +1930,13 @@ fn drag(hwnd: HWND, state: &State, point: Point) {
             return;
         };
         let mut controller = state.controller.borrow_mut();
-        if controller.model.choose {
+        if let (Some(review), Some(layout)) = (&mut controller.model.review, &layout.review) {
+            let moved = review.scroll.drag(layout.body, point.y);
+            if moved {
+                controller.request_review_page();
+            }
+            moved
+        } else if controller.model.choose {
             controller.model.volumes.drag(layout.volumes, point.y)
         } else {
             let moved = controller
@@ -1828,7 +1960,12 @@ fn stop_drag(hwnd: HWND, state: &State) -> bool {
         let mut controller = state.controller.borrow_mut();
         let rows = controller.model.pages.scroll.grab.take().is_some();
         let volumes = controller.model.volumes.grab.take().is_some();
-        rows || volumes
+        let review = controller
+            .model
+            .review
+            .as_mut()
+            .is_some_and(|review| review.scroll.grab.take().is_some());
+        rows || volumes || review
     };
     if stopped {
         redraw(hwnd, state);

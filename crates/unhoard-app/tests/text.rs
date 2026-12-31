@@ -1,5 +1,31 @@
 use unhoard_app::host::LocalDateTime;
+use unhoard_app::removal::RemovalMode;
 use unhoard_app::text::{Locale, TextKey, format_date, text};
+
+#[test]
+fn review_confirmation_names_the_operation_and_action_count() {
+    let recycle = TextKey::ReviewConfirm(RemovalMode::Recycle, 3);
+    let zip = TextKey::ReviewConfirm(RemovalMode::Zip, 2);
+    assert_eq!(text(Locale::It, recycle), "Sposta 3 elementi nel Cestino");
+    assert_eq!(
+        text(Locale::It, zip),
+        "Crea 2 zip e sposta gli originali nel Cestino"
+    );
+    assert_eq!(text(Locale::En, recycle), "Move 3 items to the Recycle Bin");
+    assert_eq!(
+        text(Locale::En, zip),
+        "Create 2 zips and move originals to the Recycle Bin"
+    );
+    for (count, label) in [
+        (0, "Crea zip e sposta gli originali nel Cestino"),
+        (1, "Crea 1 zip e sposta l’originale nel Cestino"),
+    ] {
+        assert_eq!(
+            text(Locale::It, TextKey::ReviewConfirm(RemovalMode::Zip, count)),
+            label
+        );
+    }
+}
 
 #[test]
 fn selection_counts_and_space_are_localized() {

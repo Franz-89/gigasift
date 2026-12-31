@@ -66,11 +66,17 @@ pub struct ReviewDetails<'r, 't> {
 }
 
 /// One review of one scan. The serial is unique across workers in this process.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ReviewId {
     pub(crate) session: u64,
     pub(crate) generation: u64,
     pub(crate) serial: u64,
+}
+
+impl ReviewId {
+    pub fn serial(self) -> u64 {
+        self.serial
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

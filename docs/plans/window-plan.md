@@ -407,10 +407,10 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Interfacce — Produce** `pub(crate) fn review_intent(key: Key, state: ReviewInput) -> Option<InputIntent>` e i nuovi stati di fuoco per modalità, elenco, Indietro e conferma.
 - **Decisioni** — La revisione occupa il corpo della finestra e riusa scorrimento, tema e DPI. Tab e Shift+Tab percorrono i controlli, Su/Giù e Pagina Su/Giù percorrono l'elenco, Inizio/Fine raggiungono gli estremi, Esc torna indietro. Le azioni contestuali `Elimina…` e `Crea zip…` aprono la revisione per la riga se la selezione è vuota, altrimenti per la selezione visibile in barra. Passare da Cestino a zip rigenera la lista e invalida la conferma precedente.
 
-- [ ] **Passo 1:** Scrivere `review_starts_on_back_and_shows_every_disposition`. Con `4` selezioni di prova, mostrare `1` azione, `1` inclusione, `1` rifiuto per protezione e `1` rifiuto per incompatibilità. Il primo Invio e il primo Esc danno `0` esecuzioni. Il pulsante di conferma si disabilita se le azioni ammesse sono `0`.
-- [ ] **Passo 2:** Scrivere `review_accessibility_reads_the_last_row_and_safe_full_path`. Su `257` righe e pagina da `24`, Fine porta alla posizione `257` di `257`. Il nome accessibile e il dettaglio mostrano `a<U+202E>b` con `0` caratteri `U+202E` letterali. Uno switch di modalità impedisce l'invocazione sul vecchio pulsante UIA.
-- [ ] **Passo 3:** Provare tema chiaro, scuro e contrasto elevato fuori schermo, a `96` e `144` DPI. Il dettaglio conserva avvisi su cloud, permessi, nomi multipli e spazio quando il testo della riga viene accorciato.
-- [ ] **Passo 4:** Commit `Present the accessible removal review`.
+- [x] **Passo 1:** Scrivere `review_starts_on_back_and_shows_every_disposition`. Con `4` selezioni di prova, mostrare `1` azione, `1` inclusione, `1` rifiuto per protezione e `1` rifiuto per incompatibilità. Il primo Invio e il primo Esc danno `0` esecuzioni. Il pulsante di conferma si disabilita se le azioni ammesse sono `0`.
+- [x] **Passo 2:** Scrivere `review_accessibility_reads_the_last_row_and_safe_full_path`. Su `257` righe e pagina da `24`, Fine porta alla posizione `257` di `257`. Il nome accessibile e il dettaglio mostrano `a<U+202E>b` con `0` caratteri `U+202E` letterali. Uno switch di modalità impedisce l'invocazione sul vecchio pulsante UIA.
+- [x] **Passo 3:** Provare tema chiaro, scuro e contrasto elevato fuori schermo, a `96` e `144` DPI. Il dettaglio conserva avvisi su cloud, permessi, nomi multipli e spazio quando il testo della riga viene accorciato.
+- [x] **Passo 4:** Commit `Present the accessible removal review`.
 
 ### Task 2.7: Collegare esecutore Windows, avanzamento e annullamento
 

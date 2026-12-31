@@ -1,9 +1,17 @@
 //! Window labels and date formats.
 
+use unhoard_actions::{
+    Action, ItemWarning, NoZip, PlaceKind, Reason, Refusal, Warning as GuardWarning,
+};
+use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
 
 use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
+use crate::removal::{
+    ArchiveProblem, NoArchive, RemovalError, RemovalMode, ReviewRefusal, ReviewRow, ReviewSummary,
+    zip_space_needed,
+};
 use crate::selection::SelectionSummary;
 use crate::session::{Phase, Problem, SearchState, Warning};
 
@@ -66,6 +74,20 @@ pub enum TextKey {
     ClearSelection,
     SelectionCleared,
     SelectedItems(u64),
+    Review,
+    ReviewBack,
+    ReviewMode(RemovalMode),
+    ReviewModeChoice,
+    ReviewList,
+    ReviewPreparing,
+    ReviewExecuting,
+    ReviewEmpty,
+    ReviewError(RemovalError),
+    ReviewConfirm(RemovalMode, u64),
+    ReviewConfirmPending(RemovalMode),
+    ReviewDetails,
+    DeleteMenu,
+    ZipMenu,
 }
 
 pub fn text(locale: Locale, key: TextKey) -> String {
@@ -74,6 +96,37 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::AccessDescending(false) => ("ordine crescente", "ascending order"),
         TextKey::AccessRefreshReady => ("Aggiornamento completato.", "Refresh complete."),
         TextKey::ClearSelection => ("Azzera selezione", "Clear selection"),
+        TextKey::Review => ("Rivedi e libera", "Review and free"),
+        TextKey::ReviewBack => ("Indietro", "Back"),
+        TextKey::ReviewMode(RemovalMode::Recycle) => ("Cestino", "Recycle Bin"),
+        TextKey::ReviewMode(RemovalMode::Zip) => ("Zip", "Zip"),
+        TextKey::ReviewModeChoice => ("Azione", "Action"),
+        TextKey::ReviewList => ("Elementi da rivedere", "Items to review"),
+        TextKey::ReviewPreparing => ("Preparazione della lista…", "Preparing the list…"),
+        TextKey::ReviewExecuting => ("Conferma inviata…", "Confirmation sent…"),
+        TextKey::ReviewEmpty => (
+            "Niente da liberare in questo modo.",
+            "Nothing to free this way.",
+        ),
+        TextKey::ReviewError(RemovalError::Unavailable) => (
+            "Da questa finestra non si può ancora liberare spazio. Nessun file è stato toccato.",
+            "This window cannot free space yet. No file was touched.",
+        ),
+        TextKey::ReviewError(RemovalError::Cancelled) => (
+            "L’operazione è stata annullata.",
+            "The operation was cancelled.",
+        ),
+        TextKey::ReviewConfirm(mode, count) => return review_confirm(locale, mode, count),
+        TextKey::ReviewConfirmPending(RemovalMode::Recycle) => {
+            ("Sposta nel Cestino", "Move to the Recycle Bin")
+        }
+        TextKey::ReviewConfirmPending(RemovalMode::Zip) => (
+            "Crea zip e sposta gli originali nel Cestino",
+            "Create zips and move originals to the Recycle Bin",
+        ),
+        TextKey::ReviewDetails => ("Barra spaziatrice per i dettagli", "Space bar for details"),
+        TextKey::DeleteMenu => ("Elimina…", "Delete…"),
+        TextKey::ZipMenu => ("Crea zip…", "Create zip…"),
         TextKey::SelectionCleared => ("Selezione azzerata.", "Selection cleared."),
         TextKey::SelectedItems(count) => {
             let count_text = grouped(locale, count);
@@ -278,6 +331,523 @@ pub fn format_size(locale: Locale, bytes: u64) -> String {
         formatted.replace_range(decimal..decimal + 1, ",");
     }
     formatted
+}
+
+fn localized(locale: Locale, words: (&'static str, &'static str)) -> &'static str {
+    match locale {
+        Locale::It => words.0,
+        Locale::En => words.1,
+    }
+}
+
+fn review_confirm(locale: Locale, mode: RemovalMode, count: u64) -> String {
+    if count == 0 {
+        return text(locale, TextKey::ReviewConfirmPending(mode));
+    }
+    let number = grouped(locale, count);
+    match (locale, mode, count) {
+        (Locale::It, RemovalMode::Recycle, 1) => "Sposta 1 elemento nel Cestino".into(),
+        (Locale::En, RemovalMode::Recycle, 1) => "Move 1 item to the Recycle Bin".into(),
+        (Locale::It, RemovalMode::Recycle, _) => format!("Sposta {number} elementi nel Cestino"),
+        (Locale::En, RemovalMode::Recycle, _) => format!("Move {number} items to the Recycle Bin"),
+        (Locale::It, RemovalMode::Zip, 1) => "Crea 1 zip e sposta l’originale nel Cestino".into(),
+        (Locale::En, RemovalMode::Zip, 1) => {
+            "Create 1 zip and move the original to the Recycle Bin".into()
+        }
+        (Locale::It, RemovalMode::Zip, _) => {
+            format!("Crea {number} zip e sposta gli originali nel Cestino")
+        }
+        (Locale::En, RemovalMode::Zip, _) => {
+            format!("Create {number} zips and move originals to the Recycle Bin")
+        }
+    }
+}
+
+const ZIP_PERMISSIONS: (&str, &str) = (
+    "Lo zip perde proprietari, permessi e attributi di sola lettura o nascosti.",
+    "Zip omits ownership, permissions, read-only and hidden attributes.",
+);
+
+pub fn review_summary(locale: Locale, mode: RemovalMode, summary: &ReviewSummary) -> Vec<String> {
+    let net = format_size(locale, summary.net_space);
+    let mut notes = vec![
+        match (locale, mode) {
+            (Locale::It, RemovalMode::Recycle) => {
+                format!("Svuotando il Cestino si liberano circa {net}.")
+            }
+            (Locale::En, RemovalMode::Recycle) => {
+                format!("Emptying the Recycle Bin frees about {net}.")
+            }
+            (Locale::It, RemovalMode::Zip) => {
+                format!("Svuotando il Cestino si liberano circa {net}, tolti gli zip.")
+            }
+            (Locale::En, RemovalMode::Zip) => {
+                format!("Emptying the Recycle Bin frees about {net}, net of the zips.")
+            }
+        },
+        localized(
+            locale,
+            (
+                "Spostare nel Cestino non libera spazio finché non lo svuoti.",
+                "Moving items to the Recycle Bin frees no space until you empty it.",
+            ),
+        )
+        .into(),
+    ];
+    if !summary.all_names {
+        notes.push(
+            localized(
+                locale,
+                (
+                    "Può essere meno, se i file hanno altri nomi fuori dall’analisi.",
+                    "It may be less if files have other names outside the scan.",
+                ),
+            )
+            .into(),
+        );
+    }
+    if summary.shared_groups > 0 {
+        notes.push(localized(locale, (
+            "Lo spazio dei file con più nomi si libera solo dopo la rimozione di tutti i loro nomi.",
+            "Space used by files with several names is freed only after all their names are removed.",
+        )).into());
+    }
+    if mode == RemovalMode::Zip {
+        notes.push(localized(locale, ZIP_PERMISSIONS).into());
+        for warning in &summary.zip_space_warnings {
+            let root = display::printable(&warning.root);
+            let needed = format_size(locale, warning.needed);
+            let free = format_size(locale, warning.free);
+            notes.push(match locale {
+                Locale::It => format!("{root} · Spazio insufficiente per gli zip. Servono circa {needed}, liberi {free}."),
+                Locale::En => format!("{root} · Not enough space for zips. About {needed} needed, {free} free."),
+            });
+        }
+    }
+    notes
+}
+
+#[derive(Clone)]
+pub struct ReviewRowText {
+    pub name: String,
+    pub path: String,
+    pub action: String,
+    pub space: String,
+    pub detail: String,
+}
+
+impl ReviewRowText {
+    pub fn description(&self) -> String {
+        [&self.action, &self.space, &self.detail]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+fn review_path(parts: &[Vec<u8>]) -> (String, String) {
+    let mut path = String::new();
+    let mut name = String::new();
+    for part in parts {
+        if !path.is_empty() && !path.ends_with(['\\', '/']) {
+            path.push(std::path::MAIN_SEPARATOR);
+        }
+        name = display::display_name(part);
+        path.push_str(&name);
+    }
+    (name, path)
+}
+
+pub fn review_row(locale: Locale, row: &ReviewRow) -> ReviewRowText {
+    match row {
+        ReviewRow::Item { item, zip_estimate } => {
+            let (name, path) = review_path(&item.path);
+            let mut details: Vec<_> = item
+                .warnings
+                .iter()
+                .map(|&warning| item_warning(locale, warning).to_owned())
+                .collect();
+            if item.is_directory {
+                details.push(
+                    localized(
+                        locale,
+                        (
+                            "Cartella intera, contenuto incluso",
+                            "Entire folder, including its contents",
+                        ),
+                    )
+                    .into(),
+                );
+            }
+            let space = format_size(locale, item.space);
+            let space = match locale {
+                Locale::It => format!("Spazio recuperabile stimato {space}"),
+                Locale::En => format!("Estimated recoverable space {space}"),
+            };
+            let action = match item.action {
+                Action::Recycle => {
+                    localized(locale, ("Sposta nel Cestino", "Move to the Recycle Bin")).into()
+                }
+                Action::Zip { .. } => {
+                    if let Some(Ok(expected)) = zip_estimate {
+                        let needed = format_size(locale, zip_space_needed(*expected));
+                        let expected = format_size(locale, *expected);
+                        details.push(match locale {
+                            Locale::It => format!(
+                                "Zip stimato {expected}, spazio libero necessario circa {needed}"
+                            ),
+                            Locale::En => format!(
+                                "Estimated zip size {expected}, about {needed} free space needed"
+                            ),
+                        });
+                    } else {
+                        details.push(
+                            localized(
+                                locale,
+                                (
+                                    "Dimensione dello zip e spazio necessario non stimati",
+                                    "Zip size and required space are unknown",
+                                ),
+                            )
+                            .into(),
+                        );
+                        if let Some(Err(problem)) = zip_estimate {
+                            details.push(archive_problem(locale, problem));
+                        }
+                    }
+                    details.push(localized(locale, ZIP_PERMISSIONS).into());
+                    details.push(match locale {
+                        Locale::It => format!("Destinazione {path}.zip"),
+                        Locale::En => format!("Destination {path}.zip"),
+                    });
+                    details.push(localized(locale, (
+                        "Se il Cestino rifiuta gli originali, restano dove sono.",
+                        "If the Recycle Bin refuses the originals, they stay where they are.",
+                    )).into());
+                    localized(
+                        locale,
+                        (
+                            "Crea e verifica lo zip, poi sposta gli originali nel Cestino",
+                            "Create and verify the zip, then move originals to the Recycle Bin",
+                        ),
+                    )
+                    .into()
+                }
+                Action::DeleteForGood => {
+                    localized(locale, ("Elimina definitivamente", "Delete permanently")).into()
+                }
+                Action::DeleteFromBin => localized(
+                    locale,
+                    ("Elimina dal Cestino", "Delete from the Recycle Bin"),
+                )
+                .into(),
+            };
+            ReviewRowText {
+                name,
+                path,
+                action,
+                space,
+                detail: details.join(" · "),
+            }
+        }
+        ReviewRow::Included { path, in_item } => {
+            let (name, path) = review_path(path);
+            let (_, parent) = review_path(in_item);
+            ReviewRowText {
+                name,
+                path,
+                action: localized(
+                    locale,
+                    (
+                        "Incluso nella voce superiore",
+                        "Included in the parent item",
+                    ),
+                )
+                .into(),
+                space: localized(
+                    locale,
+                    (
+                        "Spazio conteggiato nella voce superiore",
+                        "Space counted in the parent item",
+                    ),
+                )
+                .into(),
+                detail: parent,
+            }
+        }
+        ReviewRow::Refused { path, reason } => {
+            let (name, path) = path.as_deref().map_or_else(
+                || {
+                    (
+                        localized(locale, ("Elemento senza percorso", "Item without a path"))
+                            .into(),
+                        String::new(),
+                    )
+                },
+                review_path,
+            );
+            ReviewRowText {
+                name,
+                path,
+                action: localized(locale, ("Resta dov’è", "Stays where it is")).into(),
+                space: localized(
+                    locale,
+                    ("Nessuno spazio recuperabile", "No space recovered"),
+                )
+                .into(),
+                detail: review_refusal(locale, reason),
+            }
+        }
+    }
+}
+
+fn item_warning(locale: Locale, warning: ItemWarning) -> &'static str {
+    localized(
+        locale,
+        match warning {
+            ItemWarning::Guard(GuardWarning::InSynced(_)) => (
+                "È sincronizzato: lo spostamento lo rimuove anche dal cloud.",
+                "It is synced, so moving it away removes it from the cloud too.",
+            ),
+            ItemWarning::Guard(GuardWarning::HoldsSynced(_)) => (
+                "Contiene una cartella sincronizzata. Spostarla la rimuove anche dal cloud.",
+                "It contains a synced folder. Moving it away removes it from the cloud too.",
+            ),
+            ItemWarning::CloudPlaceholder => (
+                "Parte del contenuto potrebbe essere solo nel cloud.",
+                "Some of its content may be only in the cloud.",
+            ),
+        },
+    )
+}
+
+fn place(locale: Locale, kind: PlaceKind) -> &'static str {
+    localized(
+        locale,
+        match kind {
+            PlaceKind::Locked => (
+                "un file o una cartella di sistema protetta",
+                "a protected system file or folder",
+            ),
+            PlaceKind::RootOnly | PlaceKind::FreeInside => (
+                "una cartella che deve restare, anche se il contenuto può essere rimosso",
+                "a folder that must stay, though its contents may be removed",
+            ),
+            PlaceKind::Program => (
+                "un programma installato da rimuovere con il suo programma di disinstallazione",
+                "an installed program to remove with its uninstaller",
+            ),
+            PlaceKind::OtherProfile => ("la cartella di un altro utente", "another user’s folder"),
+            PlaceKind::OwnData => ("Unhoard o i suoi dati", "Unhoard or its data"),
+            PlaceKind::Synced => ("una cartella sincronizzata", "a synced folder"),
+            PlaceKind::Free => ("un elemento rimovibile", "an item that may be removed"),
+        },
+    )
+}
+
+fn reason_text(locale: Locale, reason: Reason) -> String {
+    let reason = match reason {
+        Reason::Guard(Refusal::NotInTree) => (
+            "L’elemento non è nell’analisi.",
+            "The item is not in the scan.",
+        ),
+        Reason::Guard(Refusal::Root) => (
+            "È l’intera cartella analizzata. Analizza la cartella superiore.",
+            "It is the whole scanned folder. Scan the folder above it.",
+        ),
+        Reason::Guard(Refusal::Unplaced) => (
+            "L’analisi non sa dove si trova sul disco.",
+            "The scan does not know where it is on disk.",
+        ),
+        Reason::Guard(Refusal::Protected(found)) => {
+            let kind = place(locale, found.kind);
+            return match (locale, found.kind) {
+                (Locale::It, PlaceKind::RootOnly | PlaceKind::FreeInside) => {
+                    format!("L’elemento è {kind}.")
+                }
+                (Locale::En, PlaceKind::RootOnly | PlaceKind::FreeInside) => {
+                    format!("The item is {kind}.")
+                }
+                (Locale::It, _) => format!("L’elemento è o si trova in {kind}."),
+                (Locale::En, _) => format!("The item is, or is inside, {kind}."),
+            };
+        }
+        Reason::Guard(Refusal::Holds(found)) => {
+            let kind = place(locale, found.kind);
+            return match locale {
+                Locale::It => format!("L’elemento contiene {kind}."),
+                Locale::En => format!("The item contains {kind}."),
+            };
+        }
+        Reason::Guard(Refusal::ListedTwice) => (
+            "Una cartella si è spostata durante l’analisi. Ripeti l’analisi.",
+            "A folder moved during the scan. Scan again.",
+        ),
+        Reason::Conflict => (
+            "Sono stati richiesti sia lo spostamento nel Cestino sia lo zip. Scegli un’azione.",
+            "Both moving to the Recycle Bin and zipping were requested. Choose one.",
+        ),
+        Reason::CannotZip(NoZip::NotAFolder) => (
+            "Si può creare uno zip solo da una cartella.",
+            "You can zip only a folder.",
+        ),
+        Reason::CannotZip(NoZip::Link) => (
+            "È o contiene un collegamento che lo zip non conserverebbe.",
+            "It is or contains a link, which a zip would not keep.",
+        ),
+        Reason::CannotZip(NoZip::SeveralNames) => (
+            "Contiene un file con più nomi che lo zip non conserverebbe.",
+            "It contains a file with several names, which a zip would not keep.",
+        ),
+        Reason::CannotZip(NoZip::Cloud) => (
+            "Parte del contenuto potrebbe essere solo nel cloud. Scaricalo prima.",
+            "Some of its content may be only in the cloud. Download it first.",
+        ),
+    };
+    localized(locale, reason).into()
+}
+
+fn review_refusal(locale: Locale, refusal: &ReviewRefusal) -> String {
+    let reason = match refusal {
+        ReviewRefusal::Plan(reason) => return reason_text(locale, *reason),
+        ReviewRefusal::ZipVolume(NoArchive::Network) => (
+            "Sul disco di rete non è possibile escludere modifiche durante la creazione dello zip.",
+            "On a network drive, changes during zip creation cannot be ruled out.",
+        ),
+        ReviewRefusal::ZipVolume(NoArchive::NoChangeTime) => (
+            "Il disco non registra l’ora dell’ultima modifica dei file. Non è possibile escludere modifiche.",
+            "This drive does not record when a file last changed, so changes cannot be ruled out.",
+        ),
+        ReviewRefusal::ZipExists => (
+            "Esiste già un file con il nome dello zip. Spostalo prima.",
+            "A file already has the zip’s name. Move it first.",
+        ),
+        ReviewRefusal::ZipCannotKeep(problem) => return archive_problem(locale, problem),
+    };
+    localized(locale, reason).into()
+}
+
+fn archive_problem(locale: Locale, problem: &ArchiveProblem) -> String {
+    let disk = |path: &std::path::Path| display::display_name(path.as_os_str().as_encoded_bytes());
+    let (message, path) = match problem {
+        ArchiveProblem::Refused(refusals) => {
+            let count = grouped(locale, refusals.total());
+            let mut message = match (locale, refusals.total()) {
+                (Locale::It, 1) => "Lo zip non può conservare 1 elemento.".into(),
+                (Locale::En, 1) => "The zip cannot keep 1 item.".into(),
+                (Locale::It, _) => format!("Lo zip non può conservare {count} elementi."),
+                (Locale::En, _) => format!("The zip cannot keep {count} items."),
+            };
+            if let Some(first) = refusals.listed().first() {
+                let path = disk(&first.path);
+                let reason = zip_reason(locale, first.reason);
+                message.push_str(&format!(" {path} ({reason})"));
+            }
+            return message;
+        }
+        ArchiveProblem::Cancelled => (("Annullato.", "Cancelled."), None),
+        ArchiveProblem::InUse(path) => (
+            (
+                "Un altro programma sta usando un file. Chiudilo e riprova.",
+                "Another program is using a file. Close it and try again.",
+            ),
+            Some(path),
+        ),
+        ArchiveProblem::Changed(path) => (
+            (
+                "Un elemento è cambiato durante la preparazione dello zip.",
+                "Something changed during zip preparation.",
+            ),
+            Some(path),
+        ),
+        ArchiveProblem::NoSpace { needed, free } => {
+            let needed = format_size(locale, *needed);
+            let free = format_size(locale, *free);
+            return match locale {
+                Locale::It => format!(
+                    "Spazio insufficiente per lo zip. Servono {needed}, disponibili {free}."
+                ),
+                Locale::En => {
+                    format!("Not enough space for the zip. {needed} needed, {free} free.")
+                }
+            };
+        }
+        ArchiveProblem::DiskFull => (
+            (
+                "Il disco è pieno. Libera spazio e riprova.",
+                "The disk is full. Free some space and try again.",
+            ),
+            None,
+        ),
+        ArchiveProblem::Exists(path) => (
+            (
+                "Esiste già un file con il nome dello zip. Spostalo prima.",
+                "A file already has the zip’s name. Move it first.",
+            ),
+            Some(path),
+        ),
+        ArchiveProblem::Corrupt(path) => (
+            (
+                "Lo zip non ha superato la verifica.",
+                "The zip failed verification.",
+            ),
+            Some(path),
+        ),
+        ArchiveProblem::Io { path, code, .. } => {
+            let path = disk(path);
+            let mut message = match locale {
+                Locale::It => format!("Impossibile leggere o scrivere {path}."),
+                Locale::En => format!("Could not read or write {path}."),
+            };
+            if let Some(code) = code {
+                match locale {
+                    Locale::It => message.push_str(&format!(" (Codice {code})")),
+                    Locale::En => message.push_str(&format!(" (Code {code})")),
+                }
+            }
+            return message;
+        }
+    };
+    let mut message = localized(locale, message).to_owned();
+    if let Some(path) = path {
+        message.push(' ');
+        message.push_str(&disk(path));
+    }
+    message
+}
+
+fn zip_reason(locale: Locale, reason: ZipReason) -> &'static str {
+    localized(
+        locale,
+        match reason {
+            ZipReason::Link => ("un collegamento", "a link"),
+            ZipReason::SeveralNames => ("un file con più nomi", "a file with several names"),
+            ZipReason::Encrypted => ("elemento cifrato", "encrypted"),
+            ZipReason::Cloud => ("solo nel cloud", "only in the cloud"),
+            ZipReason::ExtraStreams => (
+                "contiene dati nascosti che lo zip perderebbe",
+                "holds hidden extra data that a zip would drop",
+            ),
+            ZipReason::NotUnicode => (
+                "il nome non è un testo valido",
+                "its name is not valid text",
+            ),
+            ZipReason::AmbiguousName => (
+                "il nome cambierebbe estraendo lo zip",
+                "its name would not come out of a zip as it is",
+            ),
+            ZipReason::Special => (
+                "non è un file né una cartella",
+                "neither a file nor a folder",
+            ),
+            ZipReason::NameTooLong => (
+                "il percorso è troppo lungo per uno zip",
+                "its path is too long for a zip",
+            ),
+        },
+    )
 }
 
 pub fn selection_status(locale: Locale, selection: SelectionSummary, total: u64) -> String {

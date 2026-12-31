@@ -8,6 +8,7 @@ pub mod input;
 mod menus;
 mod metrics;
 mod model;
+mod review;
 mod theme;
 mod tooltip;
 mod uia;

@@ -1,6 +1,7 @@
 use std::ptr::null;
 use unhoard_app::{
     PathAction,
+    removal::RemovalMode,
     text::{Locale, TextKey, text},
 };
 use windows_sys::Win32::{
@@ -9,6 +10,11 @@ use windows_sys::Win32::{
 };
 
 use crate::input::ROW_ACTIONS;
+
+pub(crate) enum RowAction {
+    Path(PathAction),
+    Review(RemovalMode),
+}
 
 struct Menu(HMENU);
 
@@ -19,21 +25,36 @@ impl Drop for Menu {
     }
 }
 
-pub(crate) fn row_menu(window: HWND, point: POINT, locale: Locale) -> Option<PathAction> {
+pub(crate) fn row_menu(
+    window: HWND,
+    point: POINT,
+    locale: Locale,
+    can_review: bool,
+) -> Option<RowAction> {
     // SAFETY: CreatePopupMenu returns a new menu on success.
     let handle = unsafe { CreatePopupMenu() };
     if handle.is_null() {
         return None;
     }
     let menu = Menu(handle);
-    for (index, action) in ROW_ACTIONS.into_iter().enumerate() {
-        let key = match action {
-            PathAction::OpenInExplorer => TextKey::OpenInExplorer,
-            PathAction::Copy => TextKey::CopyPath,
-        };
+    for (index, key) in [
+        TextKey::OpenInExplorer,
+        TextKey::CopyPath,
+        TextKey::DeleteMenu,
+        TextKey::ZipMenu,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let label: Vec<_> = text(locale, key).encode_utf16().chain([0]).collect();
+        let flags = MF_STRING
+            | if index >= 2 && !can_review {
+                MF_GRAYED
+            } else {
+                0
+            };
         // SAFETY: The menu is live and AppendMenuW copies the terminated label.
-        if unsafe { AppendMenuW(menu.0, MF_STRING, index + 1, label.as_ptr()) } == 0 {
+        if unsafe { AppendMenuW(menu.0, flags, index + 1, label.as_ptr()) } == 0 {
             return None;
         }
     }
@@ -48,9 +69,10 @@ pub(crate) fn row_menu(window: HWND, point: POINT, locale: Locale) -> Option<Pat
             null(),
         )
     };
-    if selected > 0 {
-        ROW_ACTIONS.get((selected - 1) as usize).copied()
-    } else {
-        None
+    match selected {
+        1 | 2 => Some(RowAction::Path(ROW_ACTIONS[(selected - 1) as usize])),
+        3 if can_review => Some(RowAction::Review(RemovalMode::Recycle)),
+        4 if can_review => Some(RowAction::Review(RemovalMode::Zip)),
+        _ => None,
     }
 }

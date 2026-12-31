@@ -8,7 +8,7 @@ use unhoard_core::tree::{NodeId, Tree};
 
 use super::{NoArchive, RemovalEngine};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RemovalMode {
     Recycle,
     Zip,

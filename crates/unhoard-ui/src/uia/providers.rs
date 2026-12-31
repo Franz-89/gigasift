@@ -89,11 +89,14 @@ fn property(
     let kind = match node.kind {
         AccessKind::Window => UIA_WindowControlTypeId,
         AccessKind::Button => UIA_ButtonControlTypeId,
+        AccessKind::Radio => UIA_RadioButtonControlTypeId,
+        AccessKind::Group => UIA_GroupControlTypeId,
         AccessKind::Drive => UIA_ListItemControlTypeId,
         AccessKind::Edit => UIA_EditControlTypeId,
         AccessKind::Header => UIA_HeaderItemControlTypeId,
         AccessKind::List => UIA_ListControlTypeId,
         AccessKind::Tree => UIA_TreeControlTypeId,
+        AccessKind::Row if matches!(node.id, AccessId::ReviewRow(..)) => UIA_ListItemControlTypeId,
         AccessKind::Row => UIA_TreeItemControlTypeId,
         AccessKind::CheckBox => UIA_CheckBoxControlTypeId,
         AccessKind::Text => UIA_TextControlTypeId,
@@ -103,7 +106,14 @@ fn property(
     }
     match id {
         UIA_NamePropertyId => variant_bstr(&node.name),
-        UIA_HelpTextPropertyId if node.kind == AccessKind::CheckBox => variant_bstr(&node.detail),
+        UIA_HelpTextPropertyId
+            if matches!(
+                node.id,
+                AccessId::CheckBox(_) | AccessId::ReviewList | AccessId::ReviewRow(..)
+            ) =>
+        {
+            variant_bstr(&node.detail)
+        }
         UIA_ToggleToggleStatePropertyId if node.kind == AccessKind::CheckBox => {
             variant_i32(toggle_state(&node.check).0)
         }
@@ -333,10 +343,16 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (UIA_ScrollPatternId, (AccessKind::List | AccessKind::Tree, _)) => {
                 pattern!(IScrollProvider)
             }
-            (UIA_SelectionPatternId, (AccessKind::List | AccessKind::Tree, _)) => {
+            (
+                UIA_SelectionPatternId,
+                (AccessKind::List | AccessKind::Tree | AccessKind::Group, _),
+            ) => {
                 pattern!(ISelectionProvider)
             }
-            (UIA_SelectionItemPatternId, (AccessKind::Drive | AccessKind::Row, _)) => {
+            (
+                UIA_SelectionItemPatternId,
+                (AccessKind::Drive | AccessKind::Row | AccessKind::Radio, _),
+            ) => {
                 pattern!(ISelectionItemProvider)
             }
             _ => no_element(),
@@ -396,6 +412,17 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
                 let [low, high] = split(generation);
                 return runtime_id(&[prefix, 6, low, high]);
             }
+            AccessId::ReviewModes => return runtime_id(&[prefix, 7]),
+            AccessId::ReviewList => return runtime_id(&[prefix, 8]),
+            AccessId::ReviewConfirm(review) => {
+                let [low, high] = split(review.serial());
+                return runtime_id(&[prefix, 9, low, high]);
+            }
+            AccessId::ReviewRow(review, rank) => {
+                let [low, high] = split(review.serial());
+                let [rank_low, rank_high] = split(rank);
+                return runtime_id(&[prefix, 10, low, high, rank_low, rank_high]);
+            }
             AccessId::Drive(key) => {
                 let mut hash = DefaultHasher::new();
                 key.hash(&mut hash);
@@ -412,10 +439,10 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             }
             AccessId::Control(Focus::Search) => return Ok(null_mut()),
             AccessId::Control(focus) => i32::from(focus.order()),
-            AccessId::Refresh => 11,
-            AccessId::Cancel => 12,
-            AccessId::Retry => 13,
-            AccessId::Text(slot) => 14 + i32::from(slot),
+            AccessId::Refresh => 20,
+            AccessId::Cancel => 21,
+            AccessId::Retry => 22,
+            AccessId::Text(slot) => 23 + i32::from(slot),
             AccessId::Root => return Ok(null_mut()),
         };
         runtime_id(&[prefix, 3, id])
@@ -574,7 +601,7 @@ impl ISelectionProvider_Impl for Node_Impl {
     }
 
     fn IsSelectionRequired(&self) -> Result<BOOL> {
-        self.read(|_, _| Ok(false.into()))
+        self.read(|_, node| Ok((node.kind == AccessKind::Group).into()))
     }
 }
 
