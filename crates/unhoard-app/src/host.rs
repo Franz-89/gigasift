@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use unhoard_actions::Request;
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
+
+use crate::removal::{RemovalConsent, RemovalError, RemovalMode, ReviewDetails};
 
 /// A choice in a volume listing, meaningful only to the host that issued it.
 /// A new listing keeps the key if the root, serial number, kind, file system
@@ -148,6 +151,19 @@ pub trait Host: Send + 'static {
     /// Saves a usable scan if due and a store is configured. A successful write clears
     /// `save_due` and resets the save history. A failed write leaves both unchanged.
     fn save_scan(&mut self, scan: &mut OpenedScan) -> Result<(), HostError>;
+
+    /// Prepares a plan from the live scan using cancellable progress. The host
+    /// may execute that plan only with the consent returned by the review callback.
+    fn remove(
+        &mut self,
+        _scan: &mut OpenedScan,
+        _requests: &[Request],
+        _mode: RemovalMode,
+        _progress: Arc<Progress>,
+        _review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
+    ) -> Result<(), RemovalError> {
+        Err(RemovalError::Unavailable)
+    }
 
     /// Path parts, root first, for display with invisible characters made visible.
     fn display_path(&self, parts: &[Vec<u8>]) -> String;

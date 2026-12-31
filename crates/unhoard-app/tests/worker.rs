@@ -1,11 +1,18 @@
 mod support;
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use support::{Call, Harness, Refresh, opened, pair, target, tree};
+use unhoard_actions::{NoZip, Reason};
 use unhoard_app::host::HostError;
+use unhoard_app::removal::{
+    ArchiveProblem, RemovalMode, ReviewPage, ReviewRefusal, ReviewRow, ZipSpaceWarning,
+};
 use unhoard_app::{
-    Command, Event, Phase, Problem, SortColumn, SortOrder, Submit, Viewport, Warning,
+    CheckState, Command, Event, Phase, Problem, SortColumn, SortOrder, Submit, Viewport, Warning,
 };
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
@@ -14,6 +21,514 @@ const NAME_DESC: SortOrder = SortOrder {
     column: SortColumn::Name,
     descending: true,
 };
+
+fn check_rows(h: &mut Harness, names: &[&str]) {
+    for name in names {
+        let row = h.row(name).key;
+        h.submit(Command::ToggleChecked {
+            row,
+            make_current: false,
+        });
+    }
+    h.until(|event| matches!(event, Event::Page { selection, .. } if selection.count == names.len() as u64));
+}
+
+fn request_review(h: &mut Harness, mode: RemovalMode) {
+    h.submit(Command::Review {
+        generation: h.app.view().scan.unwrap().generation,
+        mode,
+    });
+}
+
+fn review_page(h: &mut Harness) -> ReviewPage {
+    h.until(|event| matches!(event, Event::ReviewPage(_)))
+        .review
+        .unwrap()
+}
+
+fn worker_fence(h: &mut Harness) {
+    h.submit(Command::ListVolumes);
+    h.until(|event| matches!(event, Event::Volumes { .. }));
+}
+
+fn open_and_check(h: &mut Harness, entries: &[(u64, u64, &[u8], bool, u64)], names: &[&str]) {
+    let choice = target(1);
+    h.open(&choice)
+        .1
+        .send(Ok(opened(choice, tree(entries), false)))
+        .unwrap();
+    h.ready();
+    check_rows(h, names);
+}
+
+#[test]
+fn zip_review_keeps_preflight_refusals_beside_accepted_folders() {
+    let mut h = Harness::new();
+    open_and_check(
+        &mut h,
+        &[
+            (2, 1, b"taken", true, 0),
+            (3, 1, b"TAKEN.ZIP", false, 0),
+            (4, 1, b"ready", true, 0),
+            (5, 4, b"data", false, 2_097_152),
+            (6, 1, b"inner", true, 0),
+            (7, 6, b"data", false, 524_288),
+        ],
+        &["taken", "ready", "inner"],
+    );
+    request_review(&mut h, RemovalMode::Zip);
+    let page = review_page(&mut h);
+    assert_eq!((page.total, page.actions), (3, 2));
+    assert!(
+        matches!(
+            page.rows.as_slice(),
+            [
+                ReviewRow::Item { item: ready, zip_estimate: Some(Ok(524_288)) },
+                ReviewRow::Item { item: unknown, zip_estimate: Some(Err(ArchiveProblem::InUse(in_use))) },
+                ReviewRow::Refused { path: Some(taken), reason: ReviewRefusal::ZipExists },
+            ] if unknown.path.last().unwrap() == b"inner" && in_use == std::path::Path::new("inner")
+                && ready.path.last().unwrap() == b"ready" && taken.last().unwrap() == b"taken"
+        ),
+        "{:?}",
+        page.rows
+    );
+    assert_eq!(page.summary.gross_space, 2_621_440);
+    assert_eq!(page.summary.net_space, 1_572_864);
+    assert_eq!(page.summary.shared_groups, 0);
+    assert!(!page.summary.all_names);
+    assert_eq!(
+        page.summary.zip_space_warnings,
+        [ZipSpaceWarning {
+            root: "volume".into(),
+            free: 537_971_915,
+            needed: 537_971_916,
+        }]
+    );
+}
+
+#[test]
+fn going_back_during_an_estimate_cancels_preparation() {
+    let mut h = Harness::with_blocked_estimate(|_| {});
+    open_and_check(&mut h, &[(2, 1, b"folder", true, 0)], &["folder"]);
+    request_review(&mut h, RemovalMode::Zip);
+    let Call::Estimating(progress, release) =
+        h.calls.recv_timeout(Duration::from_secs(15)).unwrap()
+    else {
+        panic!("expected an estimate");
+    };
+    h.submit(Command::Cancel);
+    release.send(()).unwrap();
+    assert!(matches!(
+        h.event().event,
+        Event::ReviewFinished { error: None, .. }
+    ));
+    let view = h.app.view();
+    assert!(progress.is_cancelled());
+    assert_eq!(view.selection.count, 1);
+    assert!(view.review.is_none());
+    assert!(view.error.is_none());
+    worker_fence(&mut h);
+    assert!(h.calls.try_recv().is_err());
+}
+
+#[test]
+fn consent_blocks_new_work_before_review_started_is_read() {
+    consent_blocks_new_work(false);
+}
+
+#[test]
+fn consent_blocks_new_work_after_review_started_is_read() {
+    consent_blocks_new_work(true);
+}
+
+fn consent_blocks_new_work(read_started: bool) {
+    let (blocked, hit) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let arm = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&arm);
+    let mut h = Harness::with_hooks(
+        || {},
+        move |_| {
+            if gate.swap(false, Ordering::AcqRel) {
+                blocked.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
+            }
+        },
+    );
+    open_and_check(&mut h, &[(2, 1, b"folder", true, 0)], &["folder"]);
+    request_review(&mut h, RemovalMode::Recycle);
+    let id = review_page(&mut h).id;
+    let before = h.app.view();
+    h.settle();
+    arm.store(true, Ordering::Release);
+    h.submit(Command::AnswerReview { id, accept: true });
+    hit.recv_timeout(Duration::from_secs(15)).unwrap();
+    if read_started {
+        assert_eq!(h.event().event, Event::ReviewStarted { id });
+    }
+
+    let commands = [
+        Command::Review {
+            generation: before.scan.unwrap().generation,
+            mode: RemovalMode::Zip,
+        },
+        Command::Refresh,
+        Command::Open(target(2)),
+    ];
+    let results = commands.clone().map(|command| h.app.submit(command));
+    arm.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    assert_eq!(results, [Submit::Ignored, Submit::Ignored, Submit::Ignored]);
+    hit.recv_timeout(Duration::from_secs(15)).unwrap();
+    let results = commands.map(|command| h.app.submit(command));
+    release.send(()).unwrap();
+    assert_eq!(results, [Submit::Ignored, Submit::Ignored, Submit::Ignored]);
+    assert_eq!(h.app.view().session, before.session);
+    if !read_started {
+        assert_eq!(h.event().event, Event::ReviewStarted { id });
+    }
+    assert_eq!(h.event().event, Event::ReviewFinished { id, error: None });
+    assert!(matches!(
+        h.calls.try_recv().unwrap(),
+        Call::Executed(RemovalMode::Recycle)
+    ));
+    assert!(h.calls.try_recv().is_err());
+
+    h.refresh().1.send(Refresh::Keep).unwrap();
+    h.ready();
+}
+
+#[test]
+fn refresh_before_consent_is_taken_cancels_the_review() {
+    let (blocked, hit) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let arm = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&arm);
+    let mut h = Harness::with_blocked_estimate(move |_| {
+        if gate.swap(false, Ordering::AcqRel) {
+            blocked.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+    });
+    open_and_check(&mut h, &[(2, 1, b"folder", true, 0)], &["folder"]);
+    request_review(&mut h, RemovalMode::Zip);
+    let Call::Estimating(progress, estimate_done) =
+        h.calls.recv_timeout(Duration::from_secs(15)).unwrap()
+    else {
+        panic!("expected an estimate");
+    };
+    arm.store(true, Ordering::Release);
+    estimate_done.send(()).unwrap();
+    hit.recv_timeout(Duration::from_secs(15)).unwrap();
+    let id = review_page(&mut h).id;
+    h.submit(Command::AnswerReview { id, accept: true });
+    h.submit(Command::Refresh);
+    release.send(()).unwrap();
+    let Call::Refresh(_, refresh_done) = h.calls.recv_timeout(Duration::from_secs(15)).unwrap()
+    else {
+        panic!("expected a refresh before execution");
+    };
+    refresh_done.send(Refresh::Keep).unwrap();
+    assert_eq!(h.ready().selection.count, 0);
+    assert!(progress.is_cancelled());
+    assert!(h.calls.try_recv().is_err());
+}
+
+#[test]
+fn a_stale_or_repeated_confirmation_never_executes() {
+    let mut h = Harness::new();
+    let choice = target(1);
+    let folders = || tree(&[(2, 1, b"a", true, 8192), (3, 1, b"z", false, 0)]);
+    h.open(&choice)
+        .1
+        .send(Ok(opened(choice, folders(), false)))
+        .unwrap();
+    h.ready();
+    check_rows(&mut h, &["a", "z"]);
+
+    request_review(&mut h, RemovalMode::Recycle);
+    let old = review_page(&mut h);
+    let accept = Command::AnswerReview {
+        id: old.id,
+        accept: true,
+    };
+    h.refresh().1.send(Refresh::Keep).unwrap();
+    assert_eq!(h.app.submit(accept.clone()), Submit::Ignored);
+    assert!(h.app.view().review.is_none());
+    h.ready();
+    check_rows(&mut h, &["a", "z"]);
+
+    request_review(&mut h, RemovalMode::Recycle);
+    assert_eq!(h.app.submit(accept), Submit::Ignored);
+    let recycle = review_page(&mut h);
+    request_review(&mut h, RemovalMode::Zip);
+    assert_eq!(
+        h.app.submit(Command::AnswerReview {
+            id: recycle.id,
+            accept: true
+        }),
+        Submit::Ignored
+    );
+    let zip = review_page(&mut h);
+    assert_ne!(zip.id, recycle.id);
+    assert_eq!((zip.mode, zip.total, zip.actions), (RemovalMode::Zip, 2, 1));
+    assert!(matches!(
+        zip.rows.as_slice(),
+        [
+            ReviewRow::Item { .. },
+            ReviewRow::Refused {
+                reason: ReviewRefusal::Plan(Reason::CannotZip(NoZip::NotAFolder)),
+                ..
+            }
+        ]
+    ));
+    assert_eq!(
+        h.app.submit(Command::AnswerReview {
+            id: recycle.id,
+            accept: true
+        }),
+        Submit::Ignored
+    );
+    h.submit(Command::AnswerReview {
+        id: zip.id,
+        accept: false,
+    });
+    h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    assert_eq!(h.app.view().selection.count, 2);
+    assert!(h.calls.try_recv().is_err());
+
+    request_review(&mut h, RemovalMode::Zip);
+    let zip = review_page(&mut h);
+    let answer = Command::AnswerReview {
+        id: zip.id,
+        accept: true,
+    };
+    h.submit(answer.clone());
+    let _ = h.app.submit(answer.clone());
+    let view = h.until(|event| matches!(event, Event::ReviewStarted { .. }));
+    assert_eq!(view.selection.count, 0);
+    assert!(view.review.is_none());
+    h.until(|event| matches!(event, Event::ReviewFinished { .. }));
+    assert_eq!(h.app.submit(answer), Submit::Ignored);
+    worker_fence(&mut h);
+    assert!(matches!(
+        h.calls.try_recv().unwrap(),
+        Call::Executed(RemovalMode::Zip)
+    ));
+    assert!(h.calls.try_recv().is_err());
+}
+
+#[test]
+fn refresh_drive_change_and_restart_clear_the_selection() {
+    let mut h = Harness::new();
+    h.open(&target(1))
+        .1
+        .send(Ok(opened(target(1), pair(), false)))
+        .unwrap();
+    h.ready();
+    check_rows(&mut h, &["a", "z"]);
+    h.refresh().1.send(Refresh::Keep).unwrap();
+    assert_eq!(h.ready().selection.count, 0);
+
+    check_rows(&mut h, &["a", "z"]);
+    h.refresh().1.send(Refresh::Fail).unwrap();
+    let view = h.until(|event| matches!(event, Event::Failed { .. }));
+    assert_eq!(view.selection.count, 0);
+    let page = view.page.unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.rows.len(), 2);
+    assert!(
+        page.rows
+            .iter()
+            .all(|row| row.check == CheckState::Unavailable)
+    );
+    let _ = h.app.submit(Command::ToggleChecked {
+        row: page.rows[0].key,
+        make_current: false,
+    });
+    assert_eq!(
+        h.app.submit(Command::Review {
+            generation: page.generation,
+            mode: RemovalMode::Recycle
+        }),
+        Submit::Ignored
+    );
+    worker_fence(&mut h);
+    assert_eq!(h.app.view().selection.count, 0);
+    assert!(h.app.view().review.is_none());
+    assert!(h.calls.try_recv().is_err());
+
+    h.refresh().1.send(Refresh::Keep).unwrap();
+    h.ready();
+    check_rows(&mut h, &["a", "z"]);
+    let (scan, release) = h.refresh();
+    h.app.cancel();
+    assert!(scan.progress.is_cancelled());
+    release.send(Refresh::Cancel(false)).unwrap();
+    assert_eq!(
+        h.until(|event| matches!(event, Event::RefreshCancelled { .. }))
+            .selection
+            .count,
+        0
+    );
+
+    check_rows(&mut h, &["a", "z"]);
+    request_review(&mut h, RemovalMode::Recycle);
+    let old = review_page(&mut h);
+    let (_, release) = h.open(&target(2));
+    assert!(h.app.view().review.is_none());
+    release.send(Ok(opened(target(2), pair(), false))).unwrap();
+    assert_eq!(h.ready().selection.count, 0);
+    assert_eq!(
+        h.app.submit(Command::AnswerReview {
+            id: old.id,
+            accept: true
+        }),
+        Submit::Ignored
+    );
+
+    check_rows(&mut h, &["a", "z"]);
+    request_review(&mut h, RemovalMode::Recycle);
+    let before_restart = review_page(&mut h).id;
+    let Harness { app, calls, .. } = h;
+    drop(app);
+    assert!(matches!(
+        calls.recv_timeout(Duration::from_secs(15)).unwrap(),
+        Call::Dropped
+    ));
+    let mut restarted = Harness::new();
+    assert_eq!(restarted.app.view().selection.count, 0);
+    restarted
+        .open(&target(2))
+        .1
+        .send(Ok(opened(target(2), pair(), false)))
+        .unwrap();
+    assert_eq!(restarted.ready().selection.count, 0);
+    check_rows(&mut restarted, &["a", "z"]);
+    request_review(&mut restarted, RemovalMode::Recycle);
+    assert_ne!(review_page(&mut restarted).id, before_restart);
+    assert_eq!(
+        restarted.app.submit(Command::AnswerReview {
+            id: before_restart,
+            accept: true,
+        }),
+        Submit::Ignored
+    );
+    assert!(restarted.calls.try_recv().is_err());
+}
+
+#[test]
+fn a_large_review_sends_only_the_visible_page() {
+    let mut h = Harness::with_wide_review();
+    let choice = target(1);
+    let entries: Vec<_> = (2..=300_002)
+        .map(|id| (id, 1, b"entry".as_slice(), false, id))
+        .collect();
+    h.open(&choice)
+        .1
+        .send(Ok(opened(choice, tree(&entries), false)))
+        .unwrap();
+    h.ready();
+    h.submit(Command::Viewport(Viewport {
+        first: 0,
+        limit: 24,
+    }));
+    h.until(|event| matches!(event, Event::Page { page, .. } if page.rows.len() == 24));
+    check_rows(&mut h, &["entry"]);
+    request_review(&mut h, RemovalMode::Recycle);
+    let first = review_page(&mut h);
+    assert_eq!(
+        (first.first, first.total, first.rows.len()),
+        (0, 300_001, 24)
+    );
+    let last = Command::ReviewPage {
+        id: first.id,
+        viewport: Viewport {
+            first: 300_000,
+            limit: 24,
+        },
+    };
+    h.submit(last.clone());
+    let end = review_page(&mut h);
+    assert_eq!(
+        (end.first, end.total, end.rows.len()),
+        (299_977, 300_001, 24)
+    );
+    assert!(matches!(end.rows.last(), Some(ReviewRow::Item { item, .. }) if item.space == 300_002));
+    assert_eq!(first.summary, end.summary);
+
+    h.app.cancel();
+    assert_eq!(h.app.submit(last), Submit::Ignored);
+    worker_fence(&mut h);
+    assert!(h.app.view().review.is_none());
+    assert_eq!(h.app.view().selection.count, 1);
+    assert!(h.calls.try_recv().is_err());
+}
+
+#[test]
+fn a_full_review_queue_wakes_for_pages_and_refresh_without_confirming() {
+    let (blocked, hit) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let arm = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&arm);
+    let mut h = Harness::with_hooks(
+        || {},
+        move |_| {
+            if gate.swap(false, Ordering::AcqRel) {
+                blocked.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
+            }
+        },
+    );
+    h.open(&target(1))
+        .1
+        .send(Ok(opened(target(1), pair(), false)))
+        .unwrap();
+    h.ready();
+    check_rows(&mut h, &["a"]);
+    h.settle();
+    arm.store(true, Ordering::Release);
+    request_review(&mut h, RemovalMode::Recycle);
+    hit.recv_timeout(Duration::from_secs(15)).unwrap();
+    let id = review_page(&mut h).id;
+    let page = Command::ReviewPage {
+        id,
+        viewport: Viewport {
+            first: 0,
+            limit: 24,
+        },
+    };
+    for _ in 0..32 {
+        h.submit(page.clone());
+    }
+    assert_eq!(h.app.submit(page.clone()), Submit::Full(page.clone()));
+    release.send(()).unwrap();
+    h.until(|event| matches!(event, Event::ActionSpace));
+    for _ in 0..32 {
+        assert_eq!(review_page(&mut h).id, id);
+    }
+
+    h.settle();
+    arm.store(true, Ordering::Release);
+    h.submit(page.clone());
+    hit.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert_eq!(review_page(&mut h).id, id);
+    h.submit(Command::AnswerReview { id, accept: true });
+    for _ in 1..32 {
+        h.submit(page.clone());
+    }
+    assert_eq!(h.app.submit(page.clone()), Submit::Full(page));
+    assert_eq!(
+        h.app.submit(Command::Refresh),
+        Submit::Full(Command::Refresh)
+    );
+    release.send(()).unwrap();
+    h.until(|event| matches!(event, Event::ActionSpace));
+    h.refresh().1.send(Refresh::Keep).unwrap();
+    assert_eq!(h.ready().selection.count, 0);
+    assert!(h.app.view().review.is_none());
+    assert!(h.calls.try_recv().is_err());
+}
 
 #[test]
 fn a_late_scan_cannot_replace_the_new_session() {

@@ -9,12 +9,15 @@ use std::thread::Thread;
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
+use crate::removal::{RemovalError, RemovalMode, ReviewId, ReviewPage};
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
-use crate::selection::SelectionSummary;
+use crate::selection::{CheckState, SelectionSummary};
 use crate::text::{Locale, TextKey, text};
 use crate::worker::ProgressClock;
 
 const ACTION_CAPACITY: usize = 32;
+const REVIEW_TAKEN: u64 = u64::MAX;
+static NEXT_REVIEW: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -29,6 +32,9 @@ pub enum Command {
     SetCurrent(RowKey),
     ToggleChecked { row: RowKey, make_current: bool },
     ClearSelection { generation: u64 },
+    Review { generation: u64, mode: RemovalMode },
+    ReviewPage { id: ReviewId, viewport: Viewport },
+    AnswerReview { id: ReviewId, accept: bool },
     Navigate(RowMove),
     OpenBranch { row: Option<RowKey>, toggle: bool },
     RowPath { row: RowKey, action: PathAction },
@@ -155,6 +161,14 @@ pub enum Event {
         current: Option<RowKey>,
     },
     Covered(String),
+    ReviewPage(ReviewPage),
+    ReviewStarted {
+        id: ReviewId,
+    },
+    ReviewFinished {
+        id: ReviewId,
+        error: Option<RemovalError>,
+    },
     SaveFinished {
         saved_at: Option<i64>,
         warning: Option<Warning>,
@@ -193,6 +207,7 @@ pub struct ViewState {
     pub page: Option<Page>,
     pub current: Option<RowKey>,
     pub selection: SelectionSummary,
+    pub review: Option<ReviewPage>,
     pub search: Option<SearchState>,
     /// The page is from before a refresh. Its row actions are suspended.
     pub previous: bool,
@@ -223,6 +238,7 @@ pub struct WindowApp {
     events: Receiver<Envelope>,
     worker: Thread,
     progress: Option<Arc<Progress>>,
+    review: Option<(ReviewId, Arc<Progress>)>,
     request: u64,
     query_revision: u64,
     viewport: Option<ViewportRequest>,
@@ -264,6 +280,7 @@ fn start_with_clock(
         events,
         worker,
         progress: None,
+        review: None,
         request: 0,
         query_revision: 0,
         viewport: None,
@@ -306,6 +323,35 @@ impl WindowApp {
             {
                 return Submit::Ignored;
             }
+            Command::Review { generation, .. }
+                if !matches!(self.view.phase, Phase::Ready | Phase::Saving)
+                    || self
+                        .view
+                        .scan
+                        .is_none_or(|scan| scan.generation != *generation) =>
+            {
+                return Submit::Ignored;
+            }
+            Command::ReviewPage { id, .. } | Command::AnswerReview { id, .. } => {
+                if self.view.review.as_ref().is_none_or(|page| page.id != *id)
+                    || !self.shared.review_is_pending(*id)
+                {
+                    return Submit::Ignored;
+                }
+                if matches!(command, Command::AnswerReview { accept: false, .. }) {
+                    return if self.invalidate_review() {
+                        Submit::Accepted
+                    } else {
+                        Submit::Ignored
+                    };
+                }
+            }
+            Command::Open(_) | Command::Refresh | Command::Review { .. } => {
+                if !self.invalidate_review() {
+                    return Submit::Ignored;
+                }
+            }
+            _ if self.shared.review.load(Ordering::Acquire) != 0 => return Submit::Ignored,
             Command::SetOpen { .. }
             | Command::SetCurrent(_)
             | Command::ToggleChecked { .. }
@@ -346,6 +392,19 @@ impl WindowApp {
         let refresh = command == Command::Refresh;
         let progress = (target.is_some() || refresh).then(|| Arc::new(Progress::default()));
         let session = self.view.session + u64::from(progress.is_some());
+        let (review_id, action_progress) = if let Command::Review { generation, .. } = command {
+            let id = ReviewId {
+                session,
+                generation,
+                serial: NEXT_REVIEW.fetch_add(1, Ordering::Relaxed),
+            };
+            let progress = Arc::new(Progress::default());
+            self.review = Some((id, Arc::clone(&progress)));
+            self.shared.review.store(id.serial, Ordering::Release);
+            (Some(id), Some(progress))
+        } else {
+            (None, progress.clone())
+        };
         // The worker can take the action as soon as it is sent.
         if target.is_some() {
             self.shared.choice.store(session, Ordering::Release);
@@ -357,10 +416,11 @@ impl WindowApp {
         let action = Action {
             session,
             command,
-            progress: progress.clone(),
+            progress: action_progress,
             request,
             query_revision,
             viewport: self.viewport,
+            review_id,
         };
         if self.actions.send(action).is_err() {
             self.shared.action_taken();
@@ -396,9 +456,32 @@ impl WindowApp {
     }
 
     pub fn cancel(&mut self) {
+        if !self.invalidate_review()
+            && let Some((_, progress)) = &self.review
+        {
+            progress.cancel();
+        }
         if let Some(progress) = &self.progress {
             progress.cancel();
         }
+    }
+
+    fn invalidate_review(&mut self) -> bool {
+        if let Some((id, progress)) = &self.review {
+            if self.shared.review.compare_exchange(
+                id.serial,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) == Err(REVIEW_TAKEN)
+            {
+                return false;
+            }
+            progress.cancel();
+            self.view.review = None;
+            self.worker.unpark();
+        }
+        true
     }
 
     pub fn try_event(&mut self) -> Option<Envelope> {
@@ -433,6 +516,25 @@ impl WindowApp {
             {
                 continue;
             }
+            match &envelope.event {
+                Event::ReviewPage(page) if !self.shared.review_is_pending(page.id) => {
+                    continue;
+                }
+                Event::ReviewStarted { id } | Event::ReviewFinished { id, .. }
+                    if self
+                        .review
+                        .as_ref()
+                        .is_none_or(|(current, _)| current != id) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            if let Event::ReviewFinished { error, .. } = &mut envelope.event
+                && self.shared.review.load(Ordering::Acquire) == 0
+            {
+                *error = None;
+            }
             if let Event::RowPath { row, .. } = &envelope.event
                 && (self.view.previous
                     || self.view.phase == Phase::Refreshing
@@ -455,6 +557,7 @@ impl WindowApp {
 
     fn begin(&mut self, session: u64, progress: Arc<Progress>) {
         self.cancel();
+        self.review = None;
         self.progress = Some(progress);
         self.request = 0;
         self.viewport = None;
@@ -550,6 +653,21 @@ impl WindowApp {
                 self.view.search = Some(*state);
                 self.view.current = *current;
             }
+            Event::ReviewPage(page) => self.view.review = Some(page.clone()),
+            Event::ReviewStarted { .. } => {
+                self.view.review = None;
+                self.view.selection = SelectionSummary::default();
+                if let Some(page) = &mut self.view.page {
+                    for row in &mut page.rows {
+                        row.check = CheckState::Empty;
+                    }
+                }
+            }
+            Event::ReviewFinished { .. } => {
+                self.shared.review.store(0, Ordering::Release);
+                self.review = None;
+                self.view.review = None;
+            }
             Event::SaveFinished { saved_at, warning } => {
                 self.view.phase = Phase::Ready;
                 if let Some(scan) = &mut self.view.scan {
@@ -577,6 +695,8 @@ impl WindowApp {
                 }
             }
             Event::Stopped => {
+                self.cancel();
+                self.review = None;
                 self.clear_notices();
                 self.view.no_scan_to_show = false;
                 if self.view.search.is_some() {
@@ -602,8 +722,8 @@ impl WindowApp {
 
 impl Drop for WindowApp {
     fn drop(&mut self) {
-        self.shared.closed.store(true, Ordering::Release);
         self.cancel();
+        self.shared.closed.store(true, Ordering::Release);
         self.worker.unpark();
     }
 }
@@ -615,6 +735,7 @@ pub(crate) struct Action {
     pub request: u64,
     pub query_revision: u64,
     pub viewport: Option<ViewportRequest>,
+    pub review_id: Option<ReviewId>,
 }
 
 #[derive(Default)]
@@ -622,6 +743,8 @@ pub(crate) struct Shared {
     pub closed: AtomicBool,
     pub session: AtomicU64,
     pub choice: AtomicU64,
+    // Zero when idle, the serial while pending, and REVIEW_TAKEN until the window handles the result.
+    review: AtomicU64,
     pending: AtomicUsize,
     pub viewport: Mutex<Option<ViewportRequest>>,
 }
@@ -629,6 +752,16 @@ pub(crate) struct Shared {
 impl Shared {
     pub fn action_taken(&self) -> bool {
         self.pending.fetch_sub(1, Ordering::AcqRel) == ACTION_CAPACITY
+    }
+
+    pub fn review_is_pending(&self, id: ReviewId) -> bool {
+        self.review.load(Ordering::Acquire) == id.serial
+    }
+
+    pub fn take_review(&self, id: ReviewId) -> bool {
+        self.review
+            .compare_exchange(id.serial, REVIEW_TAKEN, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }
 

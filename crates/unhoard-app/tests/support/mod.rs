@@ -1,9 +1,19 @@
+mod removal_fixture;
+
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
+use removal_fixture::TestEngine;
+use unhoard_actions::{Guard, Request};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget, VolumeListing,
+};
+use unhoard_app::removal::{
+    RemovalConsent, RemovalEngine, RemovalError, RemovalMode, ReviewDetails, has_all_names,
+    prepare, zip_space_warnings,
 };
 use unhoard_app::text::Locale;
 use unhoard_app::{
@@ -11,7 +21,7 @@ use unhoard_app::{
 };
 use unhoard_core::change::Change;
 use unhoard_core::record::{Flags, Link, Record};
-use unhoard_core::scan::{Method, ScanOutcome};
+use unhoard_core::scan::{Method, Progress, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
@@ -23,6 +33,8 @@ pub enum Call {
     ),
     Refresh(ScanSignals, Sender<Refresh>),
     Save(Sender<Result<(), HostError>>),
+    Estimating(Arc<Progress>, Sender<()>),
+    Executed(RemovalMode),
     Dropped,
 }
 
@@ -38,11 +50,17 @@ pub enum Refresh {
     LoseTree(Result<(), HostError>),
 }
 
-struct FakeHost(Sender<Call>, Arc<AtomicUsize>, Box<dyn Fn() + Send>);
+struct FakeHost {
+    calls: Sender<Call>,
+    formatted: Arc<AtomicUsize>,
+    on_path: Box<dyn Fn() + Send>,
+    review_all: bool,
+    block_estimate: bool,
+}
 
 impl Drop for FakeHost {
     fn drop(&mut self) {
-        let _ = self.0.send(Call::Dropped);
+        let _ = self.calls.send(Call::Dropped);
     }
 }
 
@@ -61,7 +79,7 @@ impl Host for FakeHost {
         signals: ScanSignals,
     ) -> Result<OpenedScan, HostError> {
         let (send, receive) = mpsc::channel();
-        self.0
+        self.calls
             .send(Call::Open(target.clone(), signals, send))
             .unwrap();
         receive.recv().unwrap()
@@ -74,7 +92,7 @@ impl Host for FakeHost {
         signals: ScanSignals,
     ) -> Result<(), HostError> {
         let (send, receive) = mpsc::channel();
-        self.0.send(Call::Refresh(signals, send)).unwrap();
+        self.calls.send(Call::Refresh(signals, send)).unwrap();
         match receive.recv().unwrap() {
             Refresh::Keep => Ok(()),
             Refresh::Replace(tree) => {
@@ -106,15 +124,76 @@ impl Host for FakeHost {
 
     fn save_scan(&mut self, scan: &mut OpenedScan) -> Result<(), HostError> {
         let (send, receive) = mpsc::channel();
-        self.0.send(Call::Save(send)).unwrap();
+        self.calls.send(Call::Save(send)).unwrap();
         receive.recv().unwrap()?;
         scan.save_due = false;
         scan.save_history.saved_at = Some(42);
         Ok(())
     }
 
+    fn remove(
+        &mut self,
+        scan: &mut OpenedScan,
+        requests: &[Request],
+        mode: RemovalMode,
+        progress: Arc<Progress>,
+        review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
+    ) -> Result<(), RemovalError> {
+        let outcome = scan.outcome.as_ref().unwrap();
+        let tree = &outcome.tree;
+        let all;
+        let requests = if self.review_all {
+            all = tree
+                .children(tree.root())
+                .map(|node| Request {
+                    node,
+                    choice: requests[0].choice,
+                })
+                .collect::<Vec<_>>();
+            &all
+        } else {
+            requests
+        };
+        let guard = Guard::new(tree, &[]).unwrap();
+        let engine = TestEngine {
+            free: Cell::new(537_971_915),
+        };
+        let mut zip_refusals = Vec::new();
+        let prepared = prepare(
+            &engine,
+            &guard,
+            requests,
+            mode,
+            &progress,
+            |engine, folder, estimate_progress| {
+                if self.block_estimate {
+                    let (release, resume) = mpsc::channel();
+                    self.calls
+                        .send(Call::Estimating(Arc::clone(&progress), release))
+                        .unwrap();
+                    resume.recv_timeout(Duration::from_secs(15)).unwrap();
+                }
+                engine.estimate(folder, estimate_progress)
+            },
+            |node, reason| zip_refusals.push((node, reason)),
+        )
+        .map_err(|_| RemovalError::Cancelled)?;
+        let warnings = zip_space_warnings(&engine, [&prepared]);
+        if review(&ReviewDetails {
+            prepared: &prepared,
+            zip_refusals: &zip_refusals,
+            all_names: has_all_names(outcome),
+            zip_space_warnings: &warnings,
+        })
+        .is_some()
+        {
+            self.calls.send(Call::Executed(mode)).unwrap();
+        }
+        Ok(())
+    }
+
     fn display_path(&self, parts: &[Vec<u8>]) -> String {
-        (self.2)();
+        (self.on_path)();
         parts
             .iter()
             .map(|part| unhoard_app::display::display_name(part))
@@ -124,7 +203,7 @@ impl Host for FakeHost {
 
     fn local_date(&self, unix_seconds: i64) -> Option<LocalDateTime> {
         if unix_seconds != SCANNED_AT {
-            self.1.fetch_add(1, Ordering::Relaxed);
+            self.formatted.fetch_add(1, Ordering::Relaxed);
         }
         None
     }
@@ -134,6 +213,8 @@ pub struct Harness {
     pub app: WindowApp,
     pub calls: Receiver<Call>,
     wakes: Receiver<()>,
+    seen: usize,
+    woken: Arc<AtomicUsize>,
     pub formatted: Arc<AtomicUsize>,
 }
 
@@ -146,16 +227,42 @@ impl Harness {
         path: impl Fn() + Send + 'static,
         on_wake: impl Fn(&AtomicUsize) + Send + 'static,
     ) -> Self {
+        Self::with_review_fixture(path, on_wake, false, false)
+    }
+
+    pub fn with_wide_review() -> Self {
+        Self::with_review_fixture(|| {}, |_| {}, true, false)
+    }
+
+    pub fn with_blocked_estimate(on_wake: impl Fn(&AtomicUsize) + Send + 'static) -> Self {
+        Self::with_review_fixture(|| {}, on_wake, false, true)
+    }
+
+    fn with_review_fixture(
+        path: impl Fn() + Send + 'static,
+        on_wake: impl Fn(&AtomicUsize) + Send + 'static,
+        review_all: bool,
+        block_estimate: bool,
+    ) -> Self {
         let (calls, receive) = mpsc::channel();
         let (wake, wakes) = mpsc::channel();
         let formatted = Arc::new(AtomicUsize::new(0));
         let wake_formatted = Arc::clone(&formatted);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&woken);
         let app = start_worker(
-            Box::new(FakeHost(calls, Arc::clone(&formatted), Box::new(path))),
+            Box::new(FakeHost {
+                calls,
+                formatted: Arc::clone(&formatted),
+                on_path: Box::new(path),
+                review_all,
+                block_estimate,
+            }),
             Locale::En,
             Box::new(move || {
                 let _ = wake.send(());
                 on_wake(&wake_formatted);
+                count.fetch_add(1, Ordering::Release);
             }),
         )
         .unwrap();
@@ -163,6 +270,8 @@ impl Harness {
             app,
             calls: receive,
             wakes,
+            seen: 0,
+            woken,
             formatted,
         }
     }
@@ -207,10 +316,23 @@ impl Harness {
 
     pub fn event(&mut self) -> Envelope {
         loop {
-            if let Some(event) = self.app.try_event() {
+            let mut remaining = usize::MAX;
+            let event = self.app.try_event_in(&mut remaining);
+            self.seen += usize::MAX - remaining;
+            if let Some(event) = event {
                 return event;
             }
-            self.wakes.recv().unwrap();
+            self.wakes.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+    }
+
+    /// Waits until the wake hook has returned for every event read so far. An event can be read
+    /// before its wake, so a hook armed without this could stop on the one before.
+    pub fn settle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.woken.load(Ordering::Acquire) < self.seen {
+            assert!(Instant::now() < deadline, "a wake never returned");
+            std::thread::yield_now();
         }
     }
 
