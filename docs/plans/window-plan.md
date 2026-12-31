@@ -242,7 +242,7 @@
 - **Manca al motore della finestra** — Selezione incrementale con stato misto e deduplicazione tra genitori e figli, istantanea posseduta di revisione e gestione della sua scadenza. Riusare protezioni, verifica immediata dell'identità, Cestino, verifica zip e registro già presenti.
 - **Rischi principali** — File in uso, quota o Cestino disattivato, doppio conteggio, spazio libero insufficiente, modifica degli originali e annullamento tra scrittura e verifica.
 
-- [ ] **Passo 1:** Mostrare all'utente il dettaglio di questa tappa e avere il suo consenso.
+- [x] **Passo 1:** Mostrare all'utente il dettaglio di questa tappa e avere il suo consenso.
 
 ### Decisioni della tappa
 
@@ -341,10 +341,10 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Interfacce — Produce** `pub fn describe_plan(plan: &Plan<'_>, all_names: bool) -> PlanDescription` e `pub fn has_all_names(outcome: &ScanOutcome) -> bool`.
 - **Decisioni** — `PlanDescription` conserva percorsi in byte, ordine, azioni, inclusioni, rifiuti, avvisi e quote condivise. Il valore lordo viene dai singoli elementi e dalle quote condivise. `Plan::space` dà la stima netta dopo la rimozione definitiva. `Report` continua a dare forma alle stringhe e al JSON CLI.
 
-- [ ] **Passo 1:** Scrivere `plan_description_keeps_included_refused_and_shared_rows`. Una cartella e un figlio esplicito producono `1` azione e `1` inclusione. Una voce protetta produce `1` rifiuto. Due nomi selezionati di un file allocato di `4096` byte in due voci producono `1` quota condivisa di `4096` byte e `4096` byte lordi complessivi.
-- [ ] **Passo 2:** Sostituire in `Report::plan` la derivazione dei dati con la proiezione comune, mantenendo ordine, indici, resa dei percorsi e spaziatura. `has_all_names` vale `true` per `FileIndex` con `0` non leggibili e `false` per `Walk` o `FileIndex` con `1` non leggibile.
-- [ ] **Passo 3:** Eseguire i test di rimozione CLI, compresi `a_plain_run_reads_like_this` e `json_is_one_object_with_everything_in_it`. Il primo mantiene stdout identico, stderr vuoto ed exit `0`. Su macOS deve passare `cargo nextest run -p unhoard-app`. Includere nei filtri del job le dipendenze condivise introdotte nei task 2.1–2.3.
-- [ ] **Passo 4:** Commit `Extract shared removal review data`.
+- [x] **Passo 1:** Scrivere `plan_description_keeps_included_refused_and_shared_rows`. Una cartella e un figlio esplicito producono `1` azione e `1` inclusione. Una voce protetta produce `1` rifiuto. Due nomi selezionati di un file allocato di `4096` byte in due voci producono `1` quota condivisa di `4096` byte e `4096` byte lordi complessivi.
+- [x] **Passo 2:** Sostituire in `Report::plan` la derivazione dei dati con la proiezione comune, mantenendo ordine, indici, resa dei percorsi e spaziatura. `has_all_names` vale `true` per `FileIndex` con `0` non leggibili e `false` per `Walk` o `FileIndex` con `1` non leggibile.
+- [x] **Passo 3:** Eseguire i test di rimozione CLI, compresi `a_plain_run_reads_like_this` e `json_is_one_object_with_everything_in_it`. Il primo mantiene stdout identico, stderr vuoto ed exit `0`. Su macOS deve passare `cargo nextest run -p unhoard-app`. Includere nei filtri del job le dipendenze condivise introdotte nei task 2.1–2.3.
+- [x] **Passo 4:** Commit `Extract shared removal review data`.
 
 ### Task 2.2: Estrarre preparazione, controlli e stime zip
 

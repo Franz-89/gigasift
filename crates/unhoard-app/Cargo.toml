@@ -7,6 +7,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+unhoard-actions.workspace = true
 unhoard-core.workspace = true
 
 [lints]
