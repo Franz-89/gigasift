@@ -159,6 +159,7 @@ fn consent_blocks_new_work(read_started: bool) {
     request_review(&mut h, RemovalMode::Recycle);
     let id = review_page(&mut h).id;
     let before = h.app.view();
+    h.settle();
     arm.store(true, Ordering::Release);
     h.submit(Command::AnswerReview { id, accept: true });
     hit.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -485,6 +486,7 @@ fn a_full_review_queue_wakes_for_pages_and_refresh_without_confirming() {
         .unwrap();
     h.ready();
     check_rows(&mut h, &["a"]);
+    h.settle();
     arm.store(true, Ordering::Release);
     request_review(&mut h, RemovalMode::Recycle);
     hit.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -506,6 +508,7 @@ fn a_full_review_queue_wakes_for_pages_and_refresh_without_confirming() {
         assert_eq!(review_page(&mut h).id, id);
     }
 
+    h.settle();
     arm.store(true, Ordering::Release);
     h.submit(page.clone());
     hit.recv_timeout(Duration::from_secs(15)).unwrap();

@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use removal_fixture::TestEngine;
 use unhoard_actions::{Guard, Request};
@@ -213,6 +213,8 @@ pub struct Harness {
     pub app: WindowApp,
     pub calls: Receiver<Call>,
     wakes: Receiver<()>,
+    seen: usize,
+    woken: Arc<AtomicUsize>,
     pub formatted: Arc<AtomicUsize>,
 }
 
@@ -246,6 +248,8 @@ impl Harness {
         let (wake, wakes) = mpsc::channel();
         let formatted = Arc::new(AtomicUsize::new(0));
         let wake_formatted = Arc::clone(&formatted);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&woken);
         let app = start_worker(
             Box::new(FakeHost {
                 calls,
@@ -258,6 +262,7 @@ impl Harness {
             Box::new(move || {
                 let _ = wake.send(());
                 on_wake(&wake_formatted);
+                count.fetch_add(1, Ordering::Release);
             }),
         )
         .unwrap();
@@ -265,6 +270,8 @@ impl Harness {
             app,
             calls: receive,
             wakes,
+            seen: 0,
+            woken,
             formatted,
         }
     }
@@ -309,10 +316,23 @@ impl Harness {
 
     pub fn event(&mut self) -> Envelope {
         loop {
-            if let Some(event) = self.app.try_event() {
+            let mut remaining = usize::MAX;
+            let event = self.app.try_event_in(&mut remaining);
+            self.seen += usize::MAX - remaining;
+            if let Some(event) = event {
                 return event;
             }
             self.wakes.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+    }
+
+    /// Waits until the wake hook has returned for every event read so far. An event can be read
+    /// before its wake, so a hook armed without this could stop on the one before.
+    pub fn settle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.woken.load(Ordering::Acquire) < self.seen {
+            assert!(Instant::now() < deadline, "a wake never returned");
+            std::thread::yield_now();
         }
     }
 
