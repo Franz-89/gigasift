@@ -286,17 +286,18 @@ pub fn last_chance(
 
 /// Where the space of it all is now. What is in the Bin is never taken for free.
 pub fn sums(report: &Report) -> String {
-    let bytes = size(report.in_bin());
-    let in_bin = if report.in_bin_at_most {
+    let totals = report.totals();
+    let bytes = size(totals.in_bin);
+    let in_bin = if totals.in_bin_at_most {
         words::still_in_bin_at_most(&bytes)
-    } else if report.has(Now::InBin) || report.in_bin() > 0 {
+    } else if report.has(Now::InBin) || totals.in_bin > 0 {
         words::still_in_bin(&bytes)
     } else {
         words::NONE_IN_BIN.to_owned()
     };
-    let freed = match report.freed {
+    let freed = match totals.freed {
         0 => words::NONE_FREED.to_owned(),
-        bytes => words::freed(&size(bytes), report.freed_at_most),
+        bytes => words::freed(&size(bytes), totals.freed_at_most),
     };
     format!("\n{in_bin}\n{freed}\n")
 }

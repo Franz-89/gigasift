@@ -1,19 +1,120 @@
 use std::cell::Cell;
+use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+
 use unhoard_actions::{
-    Action, Choice, Guard, ItemWarning, Place, PlaceKind, Plan, Reason, Refusal, Request, Shared,
-    Warning,
+    Action, Choice, Deletion, Ending, Entry, Failure, FinalPlan, Guard, Intent, Irrevocable,
+    ItemWarning, Kind, Ledger, NoBin, Outcome, Place, PlaceKind, Plan, Prepared, Reason,
+    RecycleError, Refusal, Request, Shared, Size, State, Status, Ticket, Warning,
 };
 
 use unhoard_app::removal::{
-    NoArchive, RemovalEngine, RemovalMode, ZipRefusal, describe_plan, has_all_names, prepare,
-    zip_space_needed, zip_space_warnings,
+    ItemFate, LostCopies, NoArchive, Released, RemovalConsent, RemovalEngine, RemovalLocation,
+    RemovalMode, RemovalResult, ZipRefusal, describe_final, describe_plan, execute_final,
+    execute_review, has_all_names, item_status, prepare, review_set_aside, zip_space_needed,
+    zip_space_warnings,
 };
 use unhoard_archive::{Error, ErrorKind};
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, Progress, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
+
+#[test]
+fn shared_outcome_keeps_the_bin_and_freed_space_apart() {
+    let mut builder = TreeBuilder::new(1, b"root");
+    for (id, parent_id, name) in [(2, 1, &b"binned"[..]), (3, 1, b"aside"), (4, 3, b"child")] {
+        let state = Disk::state(id);
+        builder.add(&Record {
+            file_id: id,
+            links: &[Link { parent_id, name }],
+            flags: if state.kind == Kind::Directory {
+                Flags::DIRECTORY
+            } else {
+                Flags::default()
+            },
+            allocated: state.logical,
+            logical: state.logical,
+            modified: state.modified,
+        });
+    }
+    let tree = builder.finish();
+    let guard = Guard::new(&tree, &[]).unwrap();
+    let engine = TestEngine { free: Cell::new(0) };
+    let progress = Progress::default();
+    let requests = [2, 3].map(|id| Request {
+        node: tree.nodes_of(id)[0],
+        choice: Choice::Recycle,
+    });
+    let review = prepare(
+        &engine,
+        &guard,
+        &requests,
+        RemovalMode::Recycle,
+        &progress,
+        |_, _, _| unreachable!(),
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    let executed = execute_review(
+        &engine,
+        &Disk,
+        review,
+        &[],
+        RemovalConsent::confirmed_by_user(),
+        &progress,
+    )
+    .unwrap();
+
+    let mut result = RemovalResult::default();
+    result.moved(&executed.operated);
+    assert_eq!((result.in_bin, result.freed), (8192, 0));
+    let fates = [0, 1].map(|at| ItemFate::of(item_status(&executed.operated, at)).location);
+    assert_eq!(fates, [RemovalLocation::InBin, RemovalLocation::SetAside]);
+
+    let released = engine.free(
+        &Disk,
+        executed.operated,
+        Irrevocable::confirmed_by_user(),
+        &progress,
+    );
+    assert!(matches!(released.results.as_slice(), [row] if
+        row.path.last().unwrap() == b"binned" && matches!(row.status, Status::Deleted)));
+    result.released(&released, released.left.in_bin, true);
+    assert_eq!((result.in_bin, result.freed), (0, 8192));
+
+    let review = review_set_aside(
+        &engine,
+        &released.left,
+        &guard,
+        &Disk,
+        &[],
+        &progress,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    let description = describe_final(review.plan(&engine));
+    assert_eq!((description.items.len(), description.space), (1, 4096));
+    assert_eq!(description.items[0].path.last().unwrap(), b"aside");
+    let deleted = execute_final(
+        &engine,
+        &Disk,
+        review,
+        Irrevocable::confirmed_by_user(),
+        &progress,
+    )
+    .unwrap();
+    result.deleted(&deleted, false);
+    assert!(matches!(deleted.results.as_slice(), [row] if
+        matches!(row.status, Status::Partial { left: 1 })));
+    let fate = ItemFate::of(&deleted.results[0].status);
+    assert!(fate.touched && fate.undone);
+    assert_eq!(
+        (result.in_bin, result.freed, result.freed_at_most),
+        (0, 8192, false)
+    );
+}
 
 #[test]
 fn plan_description_keeps_included_refused_and_shared_rows() {
@@ -160,7 +261,7 @@ fn zip_preflight_preserves_refusals_unknowns_and_space() {
         node,
         choice: Choice::Recycle,
     });
-    let engine = ZipEngine {
+    let engine = TestEngine {
         free: Cell::new(537_971_915),
     };
     let mut refused = Vec::new();
@@ -208,11 +309,16 @@ fn zip_preflight_preserves_refusals_unknowns_and_space() {
     assert!(zip_space_warnings(&engine, [&review]).is_empty());
 }
 
-struct ZipEngine {
+struct TestEngine {
     free: Cell<u64>,
 }
 
-impl RemovalEngine for ZipEngine {
+impl RemovalEngine for TestEngine {
+    type Platform = Disk;
+    type Receipt = u64;
+    type Operated = Outcome<u64>;
+    type Second<'t> = FinalPlan<'t>;
+
     fn unopenable(&self, _: &Tree, _: NodeId) -> Option<String> {
         None
     }
@@ -248,5 +354,213 @@ impl RemovalEngine for ZipEngine {
         } else {
             Ok(524_288)
         }
+    }
+
+    fn left_without_copy_by(
+        &self,
+        _: &Disk,
+        _: &Plan<'_>,
+        _: &[unhoard_dupes::Group],
+    ) -> io::Result<Vec<usize>> {
+        Ok(Vec::new())
+    }
+
+    fn finds_again(&self, _: &Disk) -> bool {
+        true
+    }
+
+    fn has_bin(&self, _: &Disk) -> bool {
+        true
+    }
+
+    fn archive(&self, _: &Outcome<u64>, _: &[&[u8]]) -> Option<PathBuf> {
+        None
+    }
+
+    fn operate(
+        &self,
+        disk: &Disk,
+        plan: &Plan<'_>,
+        groups: &[unhoard_dupes::Group],
+        _: RemovalConsent,
+        progress: &Progress,
+    ) -> io::Result<Outcome<u64>> {
+        assert!(groups.is_empty());
+        Ok(unhoard_actions::run(
+            plan,
+            disk,
+            &mut |_| Ok(Prepared::default()),
+            &mut Paper,
+            progress,
+        ))
+    }
+
+    fn outcome<'o>(&self, operated: &'o Outcome<u64>) -> &'o Outcome<u64> {
+        operated
+    }
+
+    fn free(
+        &self,
+        disk: &Disk,
+        operated: Outcome<u64>,
+        consent: Irrevocable,
+        progress: &Progress,
+    ) -> Released<Outcome<u64>> {
+        let freed = unhoard_actions::free_now(
+            operated.bin,
+            consent,
+            disk,
+            &mut |_| Ok(()),
+            &mut Paper,
+            progress,
+        );
+        let remaining = freed.bin.items().iter().map(|item| item.space()).sum();
+        Released {
+            results: freed.results,
+            freed: freed.freed,
+            stopped: freed.stopped,
+            rescan: Vec::new(),
+            lacking: Vec::new(),
+            left: Outcome {
+                bin: freed.bin,
+                in_bin: remaining,
+                ..operated
+            },
+        }
+    }
+
+    fn review_again<'t>(
+        &self,
+        operated: &Outcome<u64>,
+        guard: &Guard<'t>,
+        disk: &Disk,
+        chosen: &[usize],
+        _: &Progress,
+    ) -> io::Result<FinalPlan<'t>> {
+        let items: Vec<_> = chosen
+            .iter()
+            .map(|&at| operated.set_aside[at].clone())
+            .collect();
+        Ok(unhoard_actions::review_set_aside(guard, &items, disk))
+    }
+
+    fn plan<'s, 't>(&self, second: &'s Self::Second<'t>) -> &'s FinalPlan<'t> {
+        second
+    }
+
+    fn left_without_copy(&self, _: &FinalPlan<'_>) -> Vec<LostCopies> {
+        Vec::new()
+    }
+
+    fn delete_for_good(
+        &self,
+        disk: &Disk,
+        second: FinalPlan<'_>,
+        consent: Irrevocable,
+        progress: &Progress,
+    ) -> io::Result<Outcome<u64>> {
+        Ok(unhoard_actions::delete_for_good(
+            second,
+            consent,
+            disk,
+            &mut |_| Ok(Prepared::default()),
+            &mut Paper,
+            progress,
+        ))
+    }
+}
+
+struct Paper;
+
+impl Ledger for Paper {
+    fn intend(&mut self, _: &Intent<'_>) -> io::Result<Ticket> {
+        Ok(Ticket(0))
+    }
+
+    fn settle(&mut self, _: Ticket, _: &Ending) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Disk;
+
+impl Disk {
+    fn state(file_id: u64) -> State {
+        let (kind, logical) = match file_id {
+            2 => (Kind::File, 8192),
+            3 => (Kind::Directory, 0),
+            4 => (Kind::File, 4096),
+            _ => unreachable!(),
+        };
+        State {
+            file_id,
+            kind,
+            logical,
+            modified: 0,
+            cloud: false,
+        }
+    }
+}
+
+impl unhoard_actions::Platform for Disk {
+    type Held = u64;
+    type Receipt = u64;
+
+    fn lasting_id(&self, _: u64) -> bool {
+        true
+    }
+
+    fn open(&self, path: &[&[u8]]) -> Result<u64, Failure> {
+        match path {
+            [b"root", b"binned"] => Ok(2),
+            [b"root", b"aside"] => Ok(3),
+            _ => Err(Failure::Missing),
+        }
+    }
+
+    fn state(&self, &file_id: &u64) -> Result<State, Failure> {
+        Ok(Self::state(file_id))
+    }
+
+    fn contents(
+        &self,
+        &file_id: &u64,
+        visit: &mut dyn FnMut(&Entry<'_>) -> ControlFlow<()>,
+    ) -> Result<(), Failure> {
+        assert_eq!(file_id, 3);
+        _ = visit(&Entry {
+            folder: 0,
+            name: b"child",
+            state: Self::state(4),
+        });
+        Ok(())
+    }
+
+    fn bin_accepts(&self, &file_id: &u64, _: &Size) -> Result<(), NoBin> {
+        if file_id == 3 {
+            Err(NoBin::TooLarge)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn recycle(&self, file_id: u64) -> Result<Option<u64>, RecycleError> {
+        Ok(Some(file_id))
+    }
+
+    fn open_recycled(&self, &receipt: &u64) -> Result<u64, Failure> {
+        Ok(receipt)
+    }
+
+    fn delete(
+        &self,
+        file_id: u64,
+        _: &mut dyn FnMut(&Entry<'_>) -> bool,
+    ) -> Result<Deletion, Failure> {
+        Ok(if file_id == 3 {
+            Deletion::Partial { left: 1 }
+        } else {
+            Deletion::Whole
+        })
     }
 }

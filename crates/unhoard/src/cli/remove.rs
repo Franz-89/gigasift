@@ -1,14 +1,13 @@
 //! `unhoard delete`: what is shown, asked and told, and in which order. What may go, and whether
 //! it is still what was shown, is for `unhoard-win` to say.
 
-use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
-use std::mem;
 use std::sync::Arc;
 
 use unhoard_actions::{Choice, Irrevocable, Refusal, Request};
 use unhoard_app::removal::{
-    PreparedReview, RemovalMode, ReviewCancelled, prepare, zip_space_warnings,
+    PreparedReview, RemovalConsent, RemovalEngine, RemovalMode, ReviewCancelled, execute_final,
+    execute_review, prepare, review_set_aside, zip_space_warnings,
 };
 use unhoard_core::scan::Progress;
 use unhoard_win::locate;
@@ -114,7 +113,7 @@ struct Acted<P, O> {
     operated: O,
 }
 
-type Done<E> = Acted<<E as Engine>::Platform, <E as Engine>::Operated>;
+type Done<E> = Acted<<E as RemovalEngine>::Platform, <E as RemovalEngine>::Operated>;
 
 /// The sequence for whatever is taken away: scan, list, question, move, and then with a question
 /// for each what cannot be undone.
@@ -210,35 +209,26 @@ fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
     let work = (desk.progress)();
     let mut operated: Vec<Option<(Group, E::Operated)>> = Vec::new();
     operated.resize_with(found.len(), || None);
-    for (place, group, review) in &plans {
-        let plan = &review.plan;
-        if plan.items().is_empty() || work.is_cancelled() {
+    for (place, group, review) in plans {
+        if review.plan.items().is_empty() || work.is_cancelled() {
             continue;
         }
-        let platform = &found[*place].scanned.platform;
+        let platform = &found[place].scanned.platform;
         let doing = match args.verb {
             Verb::Delete => words::MOVING,
             Verb::Zip => words::ZIPPING,
         };
+        let consent = RemovalConsent::confirmed_by_user();
         let done = watch(&work, doing, || {
-            engine.operate(platform, plan, groups, &work)
+            execute_review(engine, platform, review, groups, consent, &work)
         });
         match done {
             Ok(done) => {
-                let outcome = engine.outcome(&done);
-                report.moved(group, outcome);
-                for (at, (item, result)) in
-                    group.clone().zip(plan.items().iter().zip(&outcome.results))
-                {
-                    let names = plan.tree().path(item.node);
-                    if engine.archive(&done, &names).is_some() {
-                        report.made(at, result.written);
-                    }
-                }
-                operated[*place] = Some((group.clone(), done));
+                report.moved(&group, engine.outcome(&done.operated), &done.archives);
+                operated[place] = Some((group, done.operated));
             }
             Err(error) => {
-                report.not_begun(group, &error);
+                report.not_begun(&group, &error);
                 if work.is_cancelled() {
                     report.cancel();
                 }
@@ -250,7 +240,6 @@ fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
     }
     report.not_reached();
     // The trees go, which can be large: the disk is no longer as they have it.
-    drop(plans);
     let acted = found.into_iter().zip(operated);
     let acted = acted.filter_map(|(Found { scanned, .. }, operated)| {
         let (group, operated) = operated?;
@@ -532,14 +521,12 @@ fn free<E: Engine, T: Talk, O: Write, W: Write>(
             report.not_freed(&group);
             operated
         } else {
+            let consent = Irrevocable::confirmed_by_user();
             let freed = watch(&progress, words::DELETING, || {
-                let consent = Irrevocable::confirmed_by_user();
                 engine.free(&platform, operated, consent, &progress)
             });
             let in_bin = engine.outcome(&freed.left).in_bin;
-            let stopped = freed.stopped.as_ref();
-            report.freed(&group, &freed.results, freed.freed, in_bin, stopped);
-            report.lacking(&group, &freed.lacking);
+            report.freed(&group, &freed, in_bin);
             freed.left
         };
         left.push(Acted {
@@ -594,39 +581,23 @@ fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
                 continue;
             }
         };
-        let set_aside = &engine.outcome(operated).set_aside;
-        let mut chosen: Vec<usize> = (0..set_aside.len()).collect();
-        let reviewed = loop {
-            let second =
-                engine.review_again(operated, &guard, &scanned.platform, &chosen, &progress);
-            let Ok(second) = second else {
-                break second.map(|second| (second, Vec::new()));
-            };
-            let copies = engine.left_without_copy(&second);
-            let of_named = copies.iter().filter(|lost| named.contains(&lost.group));
-            let last: HashSet<_> = of_named.flat_map(|lost| &lost.items).collect();
-            if last.is_empty() {
-                break Ok((second, copies));
-            }
-            let is_last = |&at: &usize| last.iter().any(|path| set_aside[at].path() == **path);
-            let (mut out, mut stay): (Vec<_>, Vec<_>) = chosen.iter().copied().partition(is_last);
-            // In doubt nothing goes.
-            if out.is_empty() {
-                mem::swap(&mut out, &mut stay);
-            }
-            chosen = stay;
-            for at in out {
-                report.keep_last_copy(group, set_aside[at].path());
-            }
-        };
+        let reviewed = review_set_aside(
+            engine,
+            operated,
+            &guard,
+            &scanned.platform,
+            named,
+            &progress,
+            |path| report.keep_last_copy(group, path),
+        );
         match reviewed {
-            Ok((second, copies)) => {
-                lost.extend(copies.into_iter().map(|copies| {
+            Ok(second) => {
+                lost.extend(second.lost_copies.iter().map(|copies| {
                     let members = copies.members.iter();
                     let members = members.map(|names| joined(names.iter().map(Vec::as_slice)));
                     members.collect::<Vec<_>>()
                 }));
-                let last = report.review(group, engine.plan(&second), scanned.has_all_names());
+                let last = report.review(group, second.plan(engine), scanned.has_all_names());
                 seconds.push((group, &scanned.platform, second, last));
             }
             Err(_) if progress.is_cancelled() => return report.cancel(),
@@ -681,12 +652,12 @@ fn delete_set_aside<E: Engine, T: Talk, O: Write, W: Write>(
             report.not_deleted(&last);
             continue;
         }
+        let consent = Irrevocable::confirmed_by_user();
         let deleted = watch(&progress, words::DELETING, || {
-            let consent = Irrevocable::confirmed_by_user();
-            engine.delete_for_good(platform, second, consent, &progress)
+            execute_final(engine, platform, second, consent, &progress)
         });
         match deleted {
-            Ok(outcome) => report.deleted(&last, &outcome),
+            Ok(outcome) => report.deleted(group, &last, &outcome),
             Err(error) => {
                 report.not_begun(group, &error);
                 if progress.is_cancelled() {

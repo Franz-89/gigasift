@@ -4,17 +4,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use unhoard_actions::{FinalPlan, Freeing, Guard, Irrevocable, Outcome, Plan, Stop};
 use unhoard_app::removal::RemovalEngine;
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::Tree;
-use unhoard_dupes::Group;
+use unhoard_win::act::WinPlatform;
 use unhoard_win::act::places::{PlacesError, Protected, protected_places};
-use unhoard_win::act::{
-    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, free,
-    left_without_copy, operate,
-};
 pub use unhoard_win::app_actions::WindowsActions as Windows;
 use unhoard_win::locate::{Located, roots};
 use unhoard_win::scanner::{Target, method_for};
@@ -23,25 +18,7 @@ use unhoard_win::volume::{Volume, is_elevated, volume_of};
 
 use crate::words;
 
-/// What became of what was in the Bin, as in [`unhoard_win::act::Released`].
-pub struct Freed<O> {
-    pub results: Vec<Freeing>,
-    pub freed: u64,
-    pub stopped: Option<Stop>,
-    /// Why something of an item stayed, as its zip does not have it: where the item was, and that.
-    pub lacking: Vec<(Vec<Vec<u8>>, String)>,
-    pub left: O,
-}
-
-/// Each does what the function of the same name does.
 pub trait Engine: RemovalEngine {
-    /// The disk that one tree was scanned from.
-    type Platform;
-    type Receipt;
-    /// What an operation did, for the steps that can follow it.
-    type Operated;
-    type Second<'t>;
-
     fn roots(&self, paths: &[PathBuf]) -> (Vec<Located>, Vec<(PathBuf, io::Error)>);
     fn volume_of(&self, path: &Path) -> Result<Volume, ScanError>;
     /// With the rights this process has.
@@ -56,61 +33,9 @@ pub trait Engine: RemovalEngine {
     fn save(&self, tree: &Tree, meta: &SnapshotMeta) -> io::Result<()>;
     fn protected_places(&self, tree: &Tree, root: &Path) -> Result<Protected, PlacesError>;
     fn platform(&self, root: &Path, scan: &ScanOutcome) -> io::Result<Self::Platform>;
-
-    fn left_without_copy_by(
-        &self,
-        platform: &Self::Platform,
-        plan: &Plan<'_>,
-        groups: &[Group],
-    ) -> io::Result<Vec<usize>>;
-    /// Whether what goes to the Bin from this disk can be found there again, to delete it.
-    fn finds_again(&self, platform: &Self::Platform) -> bool;
-    /// Whether anything of this disk can go to a Bin.
-    fn has_bin(&self, platform: &Self::Platform) -> bool;
-    /// The zip made of the item with these names, as in [`Operated::archive`].
-    fn archive(&self, operated: &Self::Operated, item: &[&[u8]]) -> Option<PathBuf>;
-
-    fn operate(
-        &self,
-        platform: &Self::Platform,
-        plan: &Plan<'_>,
-        kept_copies: &[Group],
-        progress: &Progress,
-    ) -> io::Result<Self::Operated>;
-    fn outcome<'o>(&self, operated: &'o Self::Operated) -> &'o Outcome<Self::Receipt>;
-    fn free(
-        &self,
-        platform: &Self::Platform,
-        operated: Self::Operated,
-        consent: Irrevocable,
-        progress: &Progress,
-    ) -> Freed<Self::Operated>;
-
-    fn review_again<'t>(
-        &self,
-        operated: &Self::Operated,
-        guard: &Guard<'t>,
-        platform: &Self::Platform,
-        chosen: &[usize],
-        progress: &Progress,
-    ) -> io::Result<Self::Second<'t>>;
-    fn plan<'s, 't>(&self, second: &'s Self::Second<'t>) -> &'s FinalPlan<'t>;
-    fn left_without_copy(&self, second: &Self::Second<'_>) -> Vec<LostCopies>;
-    fn delete_for_good(
-        &self,
-        platform: &Self::Platform,
-        second: Self::Second<'_>,
-        consent: Irrevocable,
-        progress: &Progress,
-    ) -> io::Result<Outcome<Self::Receipt>>;
 }
 
 impl Engine for Windows {
-    type Platform = WinPlatform;
-    type Receipt = Receipt;
-    type Operated = Operated<Receipt>;
-    type Second<'t> = SecondReview<'t>;
-
     fn roots(&self, paths: &[PathBuf]) -> (Vec<Located>, Vec<(PathBuf, io::Error)>) {
         roots(paths)
     }
@@ -145,86 +70,5 @@ impl Engine for Windows {
 
     fn platform(&self, root: &Path, scan: &ScanOutcome) -> io::Result<WinPlatform> {
         WinPlatform::new(root, &scan.tree, scan.meta.volume_id, scan.method)
-    }
-
-    fn left_without_copy_by(
-        &self,
-        platform: &WinPlatform,
-        plan: &Plan<'_>,
-        groups: &[Group],
-    ) -> io::Result<Vec<usize>> {
-        left_without_copy(platform, plan, groups)
-    }
-
-    fn finds_again(&self, platform: &WinPlatform) -> bool {
-        platform.finds_again_in_bin()
-    }
-
-    fn has_bin(&self, platform: &WinPlatform) -> bool {
-        platform.has_bin()
-    }
-
-    fn archive(&self, operated: &Operated<Receipt>, item: &[&[u8]]) -> Option<PathBuf> {
-        operated.archive(item)
-    }
-
-    fn operate(
-        &self,
-        platform: &WinPlatform,
-        plan: &Plan<'_>,
-        kept_copies: &[Group],
-        progress: &Progress,
-    ) -> io::Result<Operated<Receipt>> {
-        operate(platform, plan, kept_copies, progress)
-    }
-
-    fn outcome<'o>(&self, operated: &'o Operated<Receipt>) -> &'o Outcome<Receipt> {
-        operated.outcome()
-    }
-
-    fn free(
-        &self,
-        platform: &WinPlatform,
-        operated: Operated<Receipt>,
-        consent: Irrevocable,
-        progress: &Progress,
-    ) -> Freed<Operated<Receipt>> {
-        let released = free(platform, operated, consent, progress);
-        Freed {
-            results: released.results,
-            freed: released.freed,
-            stopped: released.stopped,
-            lacking: released.lacking,
-            left: released.left,
-        }
-    }
-
-    fn review_again<'t>(
-        &self,
-        operated: &Operated<Receipt>,
-        guard: &Guard<'t>,
-        platform: &WinPlatform,
-        chosen: &[usize],
-        progress: &Progress,
-    ) -> io::Result<SecondReview<'t>> {
-        operated.review_again(guard, platform, chosen, progress)
-    }
-
-    fn plan<'s, 't>(&self, second: &'s Self::Second<'t>) -> &'s FinalPlan<'t> {
-        second.plan()
-    }
-
-    fn left_without_copy(&self, second: &SecondReview<'_>) -> Vec<LostCopies> {
-        second.left_without_copy()
-    }
-
-    fn delete_for_good(
-        &self,
-        platform: &WinPlatform,
-        second: SecondReview<'_>,
-        consent: Irrevocable,
-        progress: &Progress,
-    ) -> io::Result<Outcome<Receipt>> {
-        delete_for_good(platform, second, consent, progress)
     }
 }

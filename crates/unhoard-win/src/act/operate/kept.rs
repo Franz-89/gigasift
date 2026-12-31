@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use unhoard_actions::{
-    Action, Ending, Failure, Freeing, InBin, Intent, Irrevocable, Journal, Ledger, Outcome,
-    Platform, Status, Stop, Ticket, free_now,
+    Action, Ending, Failure, InBin, Intent, Irrevocable, Journal, Ledger, Outcome, Platform,
+    Status, Stop, Ticket, free_now,
 };
 use unhoard_core::scan::Progress;
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_NO_RECALL;
@@ -454,29 +454,8 @@ impl<R> Operated<R> {
     }
 }
 
-/// What became of the items of the Bin.
-#[derive(Debug)]
-pub struct Released<R> {
-    /// One for each item that was in the Bin, in the same order.
-    pub results: Vec<Freeing>,
-    /// Disk space freed, estimated from the scan.
-    pub freed: u64,
-    /// [`Stop::Ledger`] also if all was done and only the end of the log may be missing. After a
-    /// cancellation that is not told.
-    pub stopped: Option<Stop>,
-    /// What kept an item in the Bin by not being as the operation left it.
-    pub rescan: Vec<Vec<Vec<u8>>>,
-    /// The items that are [`Status::Partial`](unhoard_actions::Status::Partial) because something
-    /// in them got a stream or a reparse point while they were deleted, which their archive does
-    /// not have: where each was, and what has it. That is still in the Bin, and what had gone by
-    /// then is in the archive.
-    pub lacking: Vec<(Vec<Vec<u8>>, String)>,
-    /// The operation with what is still in the Bin, to try again with a new consent. Of its
-    /// [`outcome`](Operated::outcome) `bin` and `in_bin` tell what is there now, where an item
-    /// deleted in part counts with all its space; all the rest is as the operation left it,
-    /// `results` with what was in the Bin then.
-    pub left: Operated<R>,
-}
+/// What became of the items of the Bin, with the operation retaining what remains.
+pub type Released<R> = unhoard_app::removal::Released<Operated<R>>;
 
 /// Why an item stays in the Bin. It is the error of
 /// [`Skip::Refused`](unhoard_actions::Skip::Refused).

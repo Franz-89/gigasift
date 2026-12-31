@@ -1,14 +1,21 @@
-//! Data for reviewing a removal before it runs.
+//! Shared removal reviews, execution and outcomes.
 
-use unhoard_actions::{Action, ItemWarning, Plan, Reason, Shared};
+use unhoard_actions::{Action, FinalPlan, Item, ItemWarning, Lost, Plan, Reason, Shared};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{Method, ScanOutcome};
 use unhoard_core::tree::{NodeId, Tree};
 
 mod engine;
+mod execute;
+mod result;
 mod zip;
 
 pub use engine::{NoArchive, RemovalEngine};
+pub use execute::{
+    ExecutedReview, LostCopies, PreparedFinal, PublishedArchive, Released, RemovalConsent,
+    execute_final, execute_review, review_set_aside,
+};
+pub use result::{ItemFate, RemovalLocation, RemovalResult, item_status};
 pub use zip::{
     PreparedReview, RemovalMode, ReviewCancelled, ZipRefusal, ZipSpaceWarning, prepare,
     zip_space_needed, zip_space_warnings,
@@ -43,17 +50,7 @@ pub fn describe_plan(plan: &Plan<'_>, all_names: bool) -> PlanDescription {
     let items = plan
         .items()
         .iter()
-        .map(|item| {
-            let files = file_count(tree, item.node);
-            ItemDescription {
-                path: path(item.node),
-                action: item.action,
-                space: item.space,
-                files,
-                warnings: item.warnings.clone(),
-                is_directory: files.is_some() && tree.flags(item.node).contains(Flags::DIRECTORY),
-            }
-        })
+        .map(|item| describe_item(tree, item))
         .collect();
     let included = plan
         .included()
@@ -86,6 +83,56 @@ pub fn describe_plan(plan: &Plan<'_>, all_names: bool) -> PlanDescription {
         gross_space,
         net_space: plan.space(),
         all_names,
+    }
+}
+
+pub struct FinalDescription {
+    pub items: Vec<ItemDescription>,
+    pub included: Vec<(Path, usize)>,
+    pub refused: Vec<(Path, Reason)>,
+    pub lost: Vec<Lost>,
+    pub shared: Vec<Shared>,
+    pub space: u64,
+}
+
+pub fn describe_final(plan: &FinalPlan<'_>) -> FinalDescription {
+    let tree = plan.tree();
+    let path = |node| tree.path(node).into_iter().map(<[u8]>::to_vec).collect();
+    FinalDescription {
+        items: plan
+            .items()
+            .iter()
+            .map(|item| describe_item(tree, item))
+            .collect(),
+        included: plan
+            .included()
+            .iter()
+            .map(|held| (path(held.node), held.item))
+            .collect(),
+        refused: plan
+            .refused()
+            .iter()
+            .map(|refused| (path(refused.node), refused.reason))
+            .collect(),
+        lost: plan.lost().to_vec(),
+        shared: plan.shared().to_vec(),
+        space: plan.space(),
+    }
+}
+
+fn describe_item(tree: &Tree, item: &Item) -> ItemDescription {
+    let files = file_count(tree, item.node);
+    ItemDescription {
+        path: tree
+            .path(item.node)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect(),
+        action: item.action,
+        space: item.space,
+        files,
+        warnings: item.warnings.clone(),
+        is_directory: files.is_some() && tree.flags(item.node).contains(Flags::DIRECTORY),
     }
 }
 
