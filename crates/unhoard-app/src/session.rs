@@ -15,6 +15,7 @@ use crate::removal::{
 };
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::selection::SelectionSummary;
+use crate::suggest::{SeekStep, SuggestId, Suggestions};
 use crate::text::{Locale, TextKey, text};
 use crate::worker::ProgressClock;
 
@@ -73,6 +74,22 @@ pub enum Command {
         viewport: Viewport,
     },
     CloseJournal(ReviewId),
+    /// Looks for suggestions in the live scan, beside everything else.
+    Suggest {
+        limit: u16,
+    },
+    CancelSuggest,
+    SuggestPage {
+        id: SuggestId,
+        viewport: Viewport,
+    },
+    SetSuggestionOpen {
+        id: SuggestId,
+        /// [`Suggested::index`](crate::suggest::Suggested::index).
+        index: u32,
+        open: bool,
+        viewport: Viewport,
+    },
     /// Asks for the list of a permanent action on the operation of a result.
     FollowUp {
         result: ReviewId,
@@ -226,6 +243,10 @@ pub enum Event {
     },
     ResultPage(ResultPage),
     JournalPage(JournalPage),
+    Suggestions {
+        id: SuggestId,
+        state: Suggestions,
+    },
     SaveFinished {
         saved_at: Option<i64>,
         warning: Option<Warning>,
@@ -268,6 +289,7 @@ pub struct ViewState {
     pub result: Option<ResultPage>,
     pub result_refreshing: bool,
     pub search: Option<SearchState>,
+    pub suggestions: Suggestions,
     /// The page is from before a refresh. Its row actions are suspended.
     pub previous: bool,
     pub progress: Option<ScanProgress>,
@@ -317,6 +339,7 @@ pub struct WindowApp {
     worker: Thread,
     progress: Option<Arc<Progress>>,
     journal: Option<ReviewId>,
+    suggest: Option<(SuggestId, Arc<Progress>)>,
     review: Option<(ReviewId, Arc<Progress>)>,
     request: u64,
     query_revision: u64,
@@ -360,6 +383,7 @@ fn start_with_clock(
         worker,
         progress: None,
         journal: None,
+        suggest: None,
         review: None,
         request: 0,
         query_revision: 0,
@@ -409,6 +433,23 @@ impl WindowApp {
             Command::Cancel => {
                 self.cancel();
                 return Submit::Accepted;
+            }
+            Command::CancelSuggest => {
+                self.stop_seeking();
+                return Submit::Accepted;
+            }
+            Command::Suggest { .. }
+                if !matches!(self.view.phase, Phase::Ready | Phase::Saving)
+                    || self.view.scan.is_none()
+                    || self.view.previous
+                    || matches!(self.view.suggestions, Suggestions::Seeking(_)) =>
+            {
+                return Submit::Ignored;
+            }
+            Command::SuggestPage { id, .. } | Command::SetSuggestionOpen { id, .. }
+                if self.suggest.as_ref().is_none_or(|(open, _)| open != id) =>
+            {
+                return Submit::Ignored;
             }
             Command::Viewport(viewport) => {
                 self.request += 1;
@@ -504,6 +545,7 @@ impl WindowApp {
             Command::FollowUp { .. } => Some(self.view.scan.map_or(0, |scan| scan.generation)),
             _ => None,
         };
+        let mut suggest_id = None;
         let (review_id, action_progress) = if let Some(generation) = review {
             let id = ReviewId {
                 session,
@@ -514,6 +556,13 @@ impl WindowApp {
             self.review = Some((id, Arc::clone(&progress)));
             self.shared.review.store(id.serial, Ordering::Release);
             (Some(id), Some(progress))
+        } else if matches!(command, Command::Suggest { .. }) {
+            let progress = Arc::new(Progress::default());
+            let id = SuggestId(NEXT_REVIEW.fetch_add(1, Ordering::Relaxed));
+            self.suggest = Some((id, Arc::clone(&progress)));
+            self.view.suggestions = Suggestions::Seeking(SeekStep::Looking);
+            suggest_id = Some(id);
+            (None, Some(progress))
         } else if matches!(command, Command::Journal { .. }) {
             let id = ReviewId {
                 session,
@@ -541,6 +590,7 @@ impl WindowApp {
             query_revision,
             viewport: self.viewport,
             review_id,
+            suggest_id,
         };
         if self.actions.send(action).is_err() {
             self.shared.action_taken();
@@ -588,6 +638,24 @@ impl WindowApp {
         if let Some(progress) = &self.progress {
             progress.cancel();
         }
+        self.stop_seeking();
+    }
+
+    /// What was found stays.
+    fn stop_seeking(&mut self) {
+        if matches!(self.view.suggestions, Suggestions::Seeking(_))
+            && let Some((_, progress)) = self.suggest.take()
+        {
+            progress.cancel();
+            self.view.suggestions = Suggestions::Stopped;
+            self.worker.unpark();
+        }
+    }
+
+    fn clear_suggestions(&mut self) {
+        self.stop_seeking();
+        self.suggest = None;
+        self.view.suggestions = Suggestions::None;
     }
 
     pub fn cancel_removal(&self) {
@@ -676,6 +744,11 @@ impl WindowApp {
                 {
                     continue;
                 }
+                Event::Suggestions { id, .. }
+                    if self.suggest.as_ref().is_none_or(|(open, _)| open != id) =>
+                {
+                    continue;
+                }
                 Event::ResultPage(page)
                     if self
                         .view
@@ -717,6 +790,7 @@ impl WindowApp {
 
     fn begin(&mut self, session: u64, progress: Arc<Progress>) {
         self.cancel();
+        self.clear_suggestions();
         self.review = None;
         self.progress = Some(progress);
         self.request = 0;
@@ -733,6 +807,7 @@ impl WindowApp {
 
     fn clear_scan(&mut self) {
         self.view.scan = None;
+        self.clear_suggestions();
         self.view.selection = SelectionSummary::default();
         self.clear_page();
         self.clear_notices();
@@ -831,6 +906,7 @@ impl WindowApp {
                     self.view.result = Some(page.clone());
                 }
                 if *refreshing {
+                    self.clear_suggestions();
                     self.progress = self.shared.refresh_progress.lock().unwrap().take();
                     self.view.result_refreshing = true;
                     self.view.phase = Phase::Refreshing;
@@ -842,6 +918,7 @@ impl WindowApp {
             }
             Event::ResultPage(page) => self.view.result = Some(page.clone()),
             Event::JournalPage(_) => {}
+            Event::Suggestions { state, .. } => self.view.suggestions = state.clone(),
             Event::SaveFinished { saved_at, warning } => {
                 self.view.phase = Phase::Ready;
                 if let Some(scan) = &mut self.view.scan {
@@ -871,6 +948,7 @@ impl WindowApp {
             }
             Event::Stopped => {
                 self.cancel();
+                self.clear_suggestions();
                 self.review = None;
                 self.clear_notices();
                 self.view.no_scan_to_show = false;
@@ -912,6 +990,7 @@ pub(crate) struct Action {
     pub query_revision: u64,
     pub viewport: Option<ViewportRequest>,
     pub review_id: Option<ReviewId>,
+    pub suggest_id: Option<SuggestId>,
 }
 
 #[derive(Default)]
