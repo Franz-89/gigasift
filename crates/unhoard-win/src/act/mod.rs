@@ -47,8 +47,8 @@ pub use hooks::{
     freeze_clock, list_as, misreport, mute_shell, no_journal, old_disk, refuse, refuse_with,
     refused_places, reopen_as, use_the_bin,
 };
-use item::Mark;
 pub use item::{Held, unopenable, unopenable_in};
+use item::{Mark, marked_root};
 pub(crate) use operate::estimate_zip_at;
 
 /// The disk that one tree was scanned from, as the actions on that tree see it.
@@ -76,6 +76,15 @@ pub struct WinPlatform {
 }
 
 impl WinPlatform {
+    pub(crate) fn read_root_mark(root: &Path) -> io::Result<Mark> {
+        let _quiet = QuietErrors::new();
+        marked_root(&verbatim(&absolute(root)?)).map(|(_, _, mark)| mark)
+    }
+
+    pub(crate) fn root_mark(&self) -> Mark {
+        self.mark
+    }
+
     /// `root` is what was scanned. Fails if it is no longer the volume or folder of the scan.
     /// [`operate`] acts only through the platform made for the tree of the plan, which
     /// [`Tree::apply`] keeps the same: another scan needs another platform. [`free`] takes any
@@ -98,12 +107,11 @@ impl WinPlatform {
         if root.as_os_str().as_encoded_bytes() != root_name {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{} is not what was scanned", root.display()),
+                ChangedRoot(format!("{} is not what was scanned", root.display())),
             ));
         }
         let opened = verbatim(&root);
-        let (folder, facts) = item::open_root(&opened)?;
-        let mark = Mark::of(&folder, &facts)?;
+        let (folder, facts, mark) = marked_root(&opened)?;
         // Zero is what a volume without a number has, and so any other one like it.
         let same_volume = volume_id != 0 && facts.id == volume_id;
         let same_folder = match method {
@@ -111,10 +119,10 @@ impl WinPlatform {
             Method::Walk => true,
         };
         if !same_volume || !same_folder {
-            return Err(io::Error::other(format!(
+            return Err(io::Error::other(ChangedRoot(format!(
                 "{} is not the volume that was scanned",
                 root.display()
-            )));
+            ))));
         }
         Ok(Self {
             tree_number: tree.number(),
@@ -131,6 +139,17 @@ impl WinPlatform {
         })
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct ChangedRoot(String);
+
+impl std::fmt::Display for ChangedRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChangedRoot {}
 
 /// Each does what the function of the same name does, which says more.
 impl Platform for WinPlatform {

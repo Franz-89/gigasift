@@ -49,6 +49,73 @@ fn scan(folder: &Path) -> ScanOutcome {
     scanner.scan(&Progress::default()).unwrap()
 }
 
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn window_removal_moves_and_logs_the_reviewed_item() {
+    use unhoard_app::host::{Host, ScanSignals, ScanTarget};
+    use unhoard_app::removal::{RemovalConsent, RemovalMode};
+    use unhoard_win::app_host::WinHost;
+
+    let disk = Disk::new();
+    log_on_a_virtual_disk(&disk);
+    use_the_bin();
+    let folder = disk.folder();
+    let path = written(folder.join("window.txt"), 8192);
+    let target = ScanTarget::Folder {
+        path: folder.as_os_str().as_encoded_bytes().to_vec(),
+    };
+    let mut host = WinHost::with_store(None);
+    let progress = Arc::new(Progress::default());
+    let (fallback, _) = std::sync::mpsc::channel();
+    let mut scan = host
+        .open_scan(
+            &target,
+            ScanSignals {
+                progress: Arc::clone(&progress),
+                fallback,
+            },
+        )
+        .unwrap();
+    let tree = &scan.outcome.as_ref().unwrap().tree;
+    let root = tree.name(tree.root()).to_vec();
+    let request = Request {
+        node: tree.children(tree.root()).next().unwrap(),
+        choice: Choice::Recycle,
+    };
+    let result = host
+        .remove(
+            &mut scan,
+            &[request],
+            RemovalMode::Recycle,
+            progress,
+            &mut |review| {
+                assert_eq!(review.prepared.plan.items().len(), 1);
+                Some(RemovalConsent::confirmed_by_user())
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            result.completed,
+            result.undone,
+            result.cancelled,
+            result.journal_failed
+        ),
+        (1, 0, false, false)
+    );
+    assert_eq!(disk.fate(&[path]), Fate::in_bin(1));
+    let history = read_journal(&journal_path().unwrap()).unwrap();
+    let entries: Vec<_> = history
+        .operations
+        .iter()
+        .filter(|entry| entry.path.first() == Some(&root))
+        .collect();
+    assert!(
+        matches!(entries.as_slice(), [entry] if entry.path.last().unwrap() == b"window.txt" && matches!(entry.ending, Some(Ending::InBin)))
+    );
+}
+
 /// A folder of the disk, scanned.
 struct Scanned {
     folder: PathBuf,

@@ -12,11 +12,13 @@ use unhoard_archive::{Error, ErrorKind};
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 
-pub struct TestEngine {
+#[derive(Default)]
+pub struct TestEngine<'a> {
     pub free: Cell<u64>,
+    pub before_item: Option<&'a dyn Fn(usize)>,
 }
 
-impl RemovalEngine for TestEngine {
+impl RemovalEngine for TestEngine<'_> {
     type Platform = Disk;
     type Receipt = u64;
     type Operated = Outcome<u64>;
@@ -89,10 +91,17 @@ impl RemovalEngine for TestEngine {
         progress: &Progress,
     ) -> io::Result<Outcome<u64>> {
         assert!(groups.is_empty());
+        let mut at = 0;
         Ok(unhoard_actions::run(
             plan,
             disk,
-            &mut |_| Ok(Prepared::default()),
+            &mut |_| {
+                if let Some(before) = self.before_item {
+                    before(at);
+                }
+                at += 1;
+                Ok(Prepared::default())
+            },
             &mut Paper,
             progress,
         ))
@@ -185,7 +194,11 @@ impl Ledger for Paper {
     }
 }
 
-pub struct Disk;
+#[derive(Default)]
+pub struct Disk {
+    pub moves: Cell<usize>,
+    pub deletes: Cell<usize>,
+}
 
 impl Disk {
     pub fn state(file_id: u64) -> State {
@@ -217,6 +230,7 @@ impl unhoard_actions::Platform for Disk {
         match path {
             [b"root", b"binned"] => Ok(2),
             [b"root", b"aside"] => Ok(3),
+            [b"root", b"third"] => Ok(4),
             _ => Err(Failure::Missing),
         }
     }
@@ -248,6 +262,7 @@ impl unhoard_actions::Platform for Disk {
     }
 
     fn recycle(&self, file_id: u64) -> Result<Option<u64>, RecycleError> {
+        self.moves.set(self.moves.get() + 1);
         Ok(Some(file_id))
     }
 
@@ -260,6 +275,7 @@ impl unhoard_actions::Platform for Disk {
         file_id: u64,
         _: &mut dyn FnMut(&Entry<'_>) -> bool,
     ) -> Result<Deletion, Failure> {
+        self.deletes.set(self.deletes.get() + 1);
         Ok(if file_id == 3 {
             Deletion::Partial { left: 1 }
         } else {

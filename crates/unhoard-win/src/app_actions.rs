@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use unhoard_actions::{FinalPlan, Guard, Irrevocable, Outcome, Plan};
 use unhoard_app::removal::{LostCopies, NoArchive, Released, RemovalConsent, RemovalEngine};
 use unhoard_archive::Error;
-use unhoard_core::scan::Progress;
+use unhoard_core::scan::{Progress, ScanOutcome};
 use unhoard_core::tree::{NodeId, Tree};
 
 use unhoard_dupes::Group;
@@ -18,6 +18,12 @@ use crate::act::{
 use crate::volume::volume_of;
 
 pub struct WindowsActions;
+
+impl WindowsActions {
+    pub fn platform(root: &Path, scan: &ScanOutcome) -> io::Result<WinPlatform> {
+        WinPlatform::new(root, &scan.tree, scan.meta.volume_id, scan.method)
+    }
+}
 
 impl RemovalEngine for WindowsActions {
     type Platform = WinPlatform;

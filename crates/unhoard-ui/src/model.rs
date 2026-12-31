@@ -16,7 +16,7 @@ use crate::{
     background::{EVENT_BATCH, ShellRequest},
     grid::{PageWindow, Scroll},
     input::{Focus, next_sort},
-    review::{Review, ReviewControl, ReviewInput},
+    review::{Review, ReviewControl, ReviewInput, ReviewWork, StopRequest},
 };
 
 const RETURN_PAUSE: Duration = Duration::from_secs(3);
@@ -170,6 +170,8 @@ pub(crate) struct Model {
     pub sort: SortOrder,
     pub shell_notice: Option<TextKey>,
     review_notice: Option<RemovalError>,
+    removal_notice: Option<String>,
+    pub closing: bool,
     selection_notice: Option<String>,
     pub choose: bool,
     pub listed: bool,
@@ -199,6 +201,8 @@ impl Model {
             sort: SortOrder::default(),
             shell_notice: None,
             review_notice: None,
+            removal_notice: None,
+            closing: false,
             selection_notice: None,
             choose: true,
             listed: false,
@@ -214,7 +218,7 @@ impl Model {
     }
 
     pub fn busy(&self) -> bool {
-        !self.choose && (self.cancellable() || self.view.phase == Phase::Saving)
+        !self.choose && (self.removing() || self.cancellable() || self.view.phase == Phase::Saving)
     }
 
     pub fn cancellable(&self) -> bool {
@@ -233,11 +237,14 @@ impl Model {
     }
 
     pub fn can_choose_folder(&self) -> bool {
-        self.view.error != Some(Problem::WorkerStopped)
+        !self.removing() && self.view.error != Some(Problem::WorkerStopped)
     }
 
     pub fn can_sort(&self) -> bool {
-        self.folders() && !self.cancellable() && self.view.error != Some(Problem::WorkerStopped)
+        self.folders()
+            && !self.removing()
+            && !self.cancellable()
+            && self.view.error != Some(Problem::WorkerStopped)
     }
 
     pub fn can_use_rows(&self) -> bool {
@@ -274,10 +281,17 @@ impl Model {
                     || self.row_slot(key).is_none() && self.current == Some(key))
     }
 
+    pub fn removing(&self) -> bool {
+        self.review
+            .as_ref()
+            .is_some_and(|review| review.work.is_some())
+    }
+
     pub fn review_input(&self) -> Option<ReviewInput> {
         Some(ReviewInput {
             focus: self.focus,
             confirm: self.review.as_ref()?.confirmable(),
+            work: self.review.as_ref()?.work,
         })
     }
 
@@ -369,6 +383,7 @@ impl Model {
             .map(|key| text(self.locale, key))
             .collect();
         messages.extend(self.selection_notice.clone());
+        messages.extend(self.removal_notice.clone());
         messages
     }
 
@@ -418,6 +433,7 @@ impl Model {
     fn clear_rows(&mut self) {
         self.close_review();
         self.review_notice = None;
+        self.removal_notice = None;
         self.pages.reset();
         self.current = None;
         self.search_active = false;
@@ -453,14 +469,34 @@ impl Model {
                     review.receive(self.locale, review_page.expect("published review page"));
                 }
             }
-            Event::ReviewFinished { id, error }
+            Event::ReviewStarted { .. } => {
+                self.selection_notice = None;
+                if let Some(page) = &mut self.pages.shown {
+                    page.suspend_checks();
+                }
+            }
+            Event::ReviewProgress { id, items } => {
+                if let Some(review) = self.review.as_mut().filter(|review| review.id == Some(*id))
+                    && let Some(work) = &mut review.work
+                {
+                    work.items = *items;
+                }
+            }
+            Event::ReviewFinished { id, result }
                 if self
                     .review
                     .as_ref()
                     .is_some_and(|review| review.id == Some(*id)) =>
             {
                 self.close_review();
-                self.review_notice = *error;
+                match result {
+                    Ok(Some(result)) => {
+                        self.removal_notice =
+                            Some(unhoard_app::text::removal_notice(self.locale, result));
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.review_notice = Some(*error),
+                }
             }
             Event::Stopped => self.closed(),
             _ => {}
@@ -579,6 +615,7 @@ impl Controller {
             model.close_review();
             model.shell_notice = None;
             model.review_notice = None;
+            model.removal_notice = None;
             model.refreshing = true;
             if model.search_active {
                 model.pages.scroll.first = 0;
@@ -620,6 +657,9 @@ impl Controller {
     }
 
     pub fn open(&mut self, target: ScanTarget) {
+        if self.model.removing() {
+            return;
+        }
         self.model.focus = Focus::List;
         self.model.shell_notice = None;
         self.actions
@@ -630,6 +670,9 @@ impl Controller {
     }
 
     pub fn back(&mut self) {
+        if self.model.removing() {
+            return;
+        }
         self.model.focus = Focus::List;
         self.model.shell_notice = None;
         self.model.selection_notice = None;
@@ -646,7 +689,7 @@ impl Controller {
     pub fn start_review(&mut self, mode: RemovalMode, row: Option<RowKey>) {
         let model = &mut self.model;
         let (generation, return_focus, row_if_empty) = if let Some(review) = &model.review {
-            if review.submitted || review.mode == mode {
+            if review.work.is_some() || review.mode == mode {
                 return;
             }
             let generation = model.view.scan.expect("review scan").generation;
@@ -672,6 +715,7 @@ impl Controller {
             !matches!(command, Command::Review { .. } | Command::ReviewPage { .. })
         });
         self.model.review_notice = None;
+        self.model.removal_notice = None;
         self.model.review = Some(Review::new(mode, return_focus, row_if_empty));
         self.command(Command::Review {
             generation,
@@ -686,7 +730,7 @@ impl Controller {
             .model
             .review
             .as_ref()
-            .is_some_and(|review| review.submitted)
+            .is_some_and(|review| review.work.is_some())
         {
             return;
         }
@@ -704,8 +748,9 @@ impl Controller {
         if let Some(review) = &mut self.model.review
             && review.confirmable() == Some(id)
         {
-            review.submitted = true;
-            self.model.focus = Focus::Review(ReviewControl::Back);
+            review.work = Some(ReviewWork::default());
+            self.model.keyboard_focus = true;
+            self.model.focus = Focus::Review(ReviewControl::Cancel);
             self.command(Command::AnswerReview { id, accept: true });
         }
     }
@@ -731,8 +776,35 @@ impl Controller {
     }
 
     pub fn cancel(&mut self) {
-        if self.app.submit(Command::Cancel) == Submit::Closed {
+        if self.model.removing() {
+            self.stop_removal(StopRequest::Cancel);
+        } else if self.app.submit(Command::Cancel) == Submit::Closed {
             self.model.closed();
+        }
+    }
+
+    pub fn close_when_stopped(&mut self) -> bool {
+        if !self.model.removing() {
+            return false;
+        }
+        self.model.closing = true;
+        self.stop_removal(StopRequest::Close);
+        true
+    }
+
+    fn stop_removal(&mut self, stop: StopRequest) {
+        if let Some(work) = self
+            .model
+            .review
+            .as_mut()
+            .and_then(|review| review.work.as_mut())
+        {
+            if work.stop.is_none() {
+                self.app.cancel_removal();
+            }
+            if work.stop.is_none() || stop == StopRequest::Close {
+                work.stop = Some(stop);
+            }
         }
     }
 
@@ -758,7 +830,7 @@ impl Controller {
                 .model
                 .review
                 .as_ref()
-                .is_some_and(|review| review.submitted)
+                .is_some_and(|review| review.work.is_some())
             {
                 return;
             }

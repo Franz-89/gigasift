@@ -19,7 +19,7 @@ mod zip;
 pub use engine::{NoArchive, RemovalEngine};
 pub use execute::{
     ExecutedReview, LostCopies, PreparedFinal, PublishedArchive, Released, RemovalConsent,
-    execute_final, execute_review, review_set_aside,
+    execute_final, execute_review, review_set_aside, run_window_removal,
 };
 pub use result::{ItemFate, RemovalLocation, RemovalResult, item_status};
 pub use zip::{
@@ -55,11 +55,14 @@ pub struct ItemDescription {
 pub enum RemovalError {
     Unavailable,
     Cancelled,
+    SourceChanged,
+    Failed,
 }
 
 /// Preparation data lent by the host while the worker serves the review.
 pub struct ReviewDetails<'r, 't> {
     pub prepared: &'r PreparedReview<'t>,
+    pub unopenable: &'r [NodeId],
     pub zip_refusals: &'r [(NodeId, ZipRefusal)],
     pub all_names: bool,
     pub zip_space_warnings: &'r [ZipSpaceWarning],
@@ -132,6 +135,7 @@ pub enum ReviewRow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReviewRefusal {
     Plan(Reason),
+    Unopenable,
     ZipVolume(NoArchive),
     ZipExists,
     ZipCannotKeep(ArchiveProblem),
@@ -202,8 +206,11 @@ impl ReviewPage {
         let items = plan.items();
         let included = plan.included();
         let refused = plan.refused();
-        let total =
-            (items.len() + included.len() + refused.len() + review.zip_refusals.len()) as u64;
+        let total = (items.len()
+            + included.len()
+            + refused.len()
+            + review.zip_refusals.len()
+            + review.unopenable.len()) as u64;
         let count = Viewport {
             first: 0,
             ..viewport
@@ -235,9 +242,15 @@ impl ReviewPage {
                     let index = index - items.len() - included.len();
                     let (node, reason) = if let Some(row) = refused.get(index) {
                         (row.node, ReviewRefusal::Plan(row.reason))
-                    } else {
-                        let (node, reason) = &review.zip_refusals[index - refused.len()];
+                    } else if let Some((node, reason)) =
+                        review.zip_refusals.get(index - refused.len())
+                    {
                         (*node, reason.into())
+                    } else {
+                        (
+                            review.unopenable[index - refused.len() - review.zip_refusals.len()],
+                            ReviewRefusal::Unopenable,
+                        )
                     };
                     ReviewRow::Refused {
                         path: describe_existing_path(tree, node),

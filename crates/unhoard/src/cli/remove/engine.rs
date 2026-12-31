@@ -69,6 +69,6 @@ impl Engine for Windows {
     }
 
     fn platform(&self, root: &Path, scan: &ScanOutcome) -> io::Result<WinPlatform> {
-        WinPlatform::new(root, &scan.tree, scan.meta.volume_id, scan.method)
+        Windows::platform(root, scan)
     }
 }

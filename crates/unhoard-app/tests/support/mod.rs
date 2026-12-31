@@ -12,8 +12,8 @@ use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget, VolumeListing,
 };
 use unhoard_app::removal::{
-    RemovalConsent, RemovalEngine, RemovalError, RemovalMode, ReviewDetails, has_all_names,
-    prepare, zip_space_warnings,
+    RemovalConsent, RemovalEngine, RemovalError, RemovalMode, RemovalResult, ReviewDetails,
+    has_all_names, prepare, zip_space_warnings,
 };
 use unhoard_app::text::Locale;
 use unhoard_app::{
@@ -138,7 +138,7 @@ impl Host for FakeHost {
         mode: RemovalMode,
         progress: Arc<Progress>,
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
-    ) -> Result<(), RemovalError> {
+    ) -> Result<Option<RemovalResult>, RemovalError> {
         let outcome = scan.outcome.as_ref().unwrap();
         let tree = &outcome.tree;
         let all;
@@ -157,6 +157,7 @@ impl Host for FakeHost {
         let guard = Guard::new(tree, &[]).unwrap();
         let engine = TestEngine {
             free: Cell::new(537_971_915),
+            ..TestEngine::default()
         };
         let mut zip_refusals = Vec::new();
         let prepared = prepare(
@@ -181,6 +182,7 @@ impl Host for FakeHost {
         let warnings = zip_space_warnings(&engine, [&prepared]);
         if review(&ReviewDetails {
             prepared: &prepared,
+            unopenable: &[],
             zip_refusals: &zip_refusals,
             all_names: has_all_names(outcome),
             zip_space_warnings: &warnings,
@@ -188,8 +190,9 @@ impl Host for FakeHost {
         .is_some()
         {
             self.calls.send(Call::Executed(mode)).unwrap();
+            return Ok(Some(RemovalResult::default()));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn display_path(&self, parts: &[Vec<u8>]) -> String {

@@ -1,6 +1,6 @@
 //! Which way of scanning suits a target, and the fast one for NTFS volumes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +35,15 @@ const PACE_ROTATIONAL: Pace = Pace {
 pub enum Target {
     Volume(Volume),
     Folder(PathBuf),
+}
+
+impl Target {
+    pub fn root(&self) -> &Path {
+        match self {
+            Self::Volume(volume) => Path::new(&volume.root),
+            Self::Folder(folder) => folder,
+        }
+    }
 }
 
 /// How a target is scanned, if nothing unexpected is found on the way.

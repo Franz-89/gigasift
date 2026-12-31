@@ -1,6 +1,6 @@
 use unhoard_actions::{Outcome, Skip, Status};
 
-use super::Released;
+use super::{Path, Released};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RemovalLocation {
@@ -55,13 +55,19 @@ pub fn item_status<R>(outcome: &Outcome<R>, item: usize) -> &Status {
 }
 
 /// Space accounting for one reviewed plan across its confirmed actions.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RemovalResult {
     pub in_bin: u64,
     pub freed: u64,
     pub written: u64,
     pub in_bin_at_most: bool,
     pub freed_at_most: bool,
+    pub completed: u64,
+    pub undone: u64,
+    pub cancelled: bool,
+    pub journal_failed: bool,
+    /// Paths the executor flagged for a fresh scan, including any remaining temporary zip.
+    pub rescan: Vec<Path>,
 }
 
 impl RemovalResult {
@@ -71,6 +77,11 @@ impl RemovalResult {
         self.written = self.written.saturating_add(other.written);
         self.in_bin_at_most |= other.in_bin_at_most;
         self.freed_at_most |= other.freed_at_most;
+        self.completed = self.completed.saturating_add(other.completed);
+        self.undone = self.undone.saturating_add(other.undone);
+        self.cancelled |= other.cancelled;
+        self.journal_failed |= other.journal_failed;
+        self.rescan.extend(other.rescan.iter().cloned());
     }
 
     pub fn moved<R>(&mut self, outcome: &Outcome<R>) {

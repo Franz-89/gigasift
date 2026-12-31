@@ -225,8 +225,8 @@ pub(crate) struct Changes {
     selection: Option<AccessId>,
     expanded: Vec<(AccessId, bool)>,
     toggled: Vec<(AccessId, ToggleState, ToggleState)>,
-    message: Option<String>,
-    progress: bool,
+    pub(crate) message: Option<String>,
+    pub(crate) progress: bool,
 }
 
 #[derive(Default)]
@@ -337,7 +337,18 @@ impl Events {
                 .progress_at
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
         {
-            if let Some(search) = snapshot
+            let cancel = AccessId::Control(crate::input::Focus::Review(
+                crate::review::ReviewControl::Cancel,
+            ));
+            if let Some(node) = snapshot.node(AccessId::RemovalProgress) {
+                if snapshot.node(cancel).is_some_and(|button| button.enabled)
+                    && old
+                        .node(node.id)
+                        .is_some_and(|old| old.detail != node.detail)
+                {
+                    messages.push(node.detail.clone());
+                }
+            } else if let Some(search) = snapshot
                 .search
                 .filter(|search| search.running && Some(*search) != old.search)
             {

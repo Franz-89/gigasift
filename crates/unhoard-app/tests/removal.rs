@@ -23,6 +23,91 @@ use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::TreeBuilder;
 
 #[test]
+fn cancel_keeps_the_window_responsive_and_stops_before_the_next_item() {
+    let mut builder = TreeBuilder::new(1, b"root");
+    for (id, name) in [(2, &b"binned"[..]), (3, b"aside"), (4, b"third")] {
+        builder.add(&Record {
+            file_id: id,
+            links: &[Link { parent_id: 1, name }],
+            flags: if id == 3 {
+                Flags::DIRECTORY
+            } else {
+                Flags::default()
+            },
+            allocated: Disk::state(id).logical,
+            logical: Disk::state(id).logical,
+            modified: 0,
+        });
+    }
+    let scan = ScanOutcome {
+        tree: builder.finish(),
+        meta: SnapshotMeta {
+            volume_id: 1,
+            taken_at: 0,
+            cursor: vec![],
+        },
+        method: Method::Walk,
+        unreadable: 0,
+        unreadable_folders: vec![],
+    };
+    let requests = [2, 3, 4].map(|id| Request {
+        node: scan.tree.nodes_of(id)[0],
+        choice: Choice::Recycle,
+    });
+    let (preparing, second) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let progress = std::sync::Arc::new(Progress::default());
+    let worker_progress = progress.clone();
+    let worker = std::thread::spawn(move || {
+        let disk = Disk {
+            moves: Cell::new(0),
+            deletes: Cell::new(0),
+        };
+        let engine = TestEngine {
+            before_item: Some(&|at| {
+                if at == 1 {
+                    preparing.send(disk.moves.get()).unwrap();
+                    resume.recv().unwrap();
+                }
+            }),
+            ..TestEngine::default()
+        };
+        let result = unhoard_app::removal::run_window_removal(
+            &engine,
+            &disk,
+            &scan,
+            &[],
+            &requests,
+            RemovalMode::Recycle,
+            &worker_progress,
+            &mut |_| Some(RemovalConsent::confirmed_by_user()),
+        )
+        .unwrap()
+        .unwrap();
+        (result, disk.moves.get(), disk.deletes.get())
+    });
+    assert_eq!(
+        second
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        1
+    );
+    progress.cancel();
+    release.send(()).unwrap();
+    let (result, moved, deleted) = worker.join().unwrap();
+    assert_eq!(
+        (
+            moved,
+            deleted,
+            result.completed,
+            result.undone,
+            result.cancelled
+        ),
+        (1, 0, 1, 2, true)
+    );
+}
+
+#[test]
 fn shared_outcome_keeps_the_bin_and_freed_space_apart() {
     let mut builder = TreeBuilder::new(1, b"root");
     for (id, parent_id, name) in [(2, 1, &b"binned"[..]), (3, 1, b"aside"), (4, 3, b"child")] {
@@ -42,7 +127,10 @@ fn shared_outcome_keeps_the_bin_and_freed_space_apart() {
     }
     let tree = builder.finish();
     let guard = Guard::new(&tree, &[]).unwrap();
-    let engine = TestEngine { free: Cell::new(0) };
+    let engine = TestEngine {
+        free: Cell::new(0),
+        ..TestEngine::default()
+    };
     let progress = Progress::default();
     let requests = [2, 3].map(|id| Request {
         node: tree.nodes_of(id)[0],
@@ -60,7 +148,7 @@ fn shared_outcome_keeps_the_bin_and_freed_space_apart() {
     .unwrap();
     let executed = execute_review(
         &engine,
-        &Disk,
+        &Disk::default(),
         review,
         &[],
         RemovalConsent::confirmed_by_user(),
@@ -75,7 +163,7 @@ fn shared_outcome_keeps_the_bin_and_freed_space_apart() {
     assert_eq!(fates, [RemovalLocation::InBin, RemovalLocation::SetAside]);
 
     let released = engine.free(
-        &Disk,
+        &Disk::default(),
         executed.operated,
         Irrevocable::confirmed_by_user(),
         &progress,
@@ -89,7 +177,7 @@ fn shared_outcome_keeps_the_bin_and_freed_space_apart() {
         &engine,
         &released.left,
         &guard,
-        &Disk,
+        &Disk::default(),
         &[],
         &progress,
         |_| unreachable!(),
@@ -100,7 +188,7 @@ fn shared_outcome_keeps_the_bin_and_freed_space_apart() {
     assert_eq!(description.items[0].path.last().unwrap(), b"aside");
     let deleted = execute_final(
         &engine,
-        &Disk,
+        &Disk::default(),
         review,
         Irrevocable::confirmed_by_user(),
         &progress,
@@ -264,6 +352,7 @@ fn zip_preflight_preserves_refusals_unknowns_and_space() {
     });
     let engine = TestEngine {
         free: Cell::new(537_971_915),
+        ..TestEngine::default()
     };
     let mut refused = Vec::new();
     let mut estimated = Vec::new();

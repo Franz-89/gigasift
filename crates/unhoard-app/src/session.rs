@@ -9,7 +9,7 @@ use std::thread::Thread;
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
-use crate::removal::{RemovalError, RemovalMode, ReviewId, ReviewPage};
+use crate::removal::{RemovalError, RemovalMode, RemovalResult, ReviewId, ReviewPage};
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::selection::SelectionSummary;
 use crate::text::{Locale, TextKey, text};
@@ -192,9 +192,13 @@ pub enum Event {
     ReviewStarted {
         id: ReviewId,
     },
+    ReviewProgress {
+        id: ReviewId,
+        items: u64,
+    },
     ReviewFinished {
         id: ReviewId,
-        error: Option<RemovalError>,
+        result: Result<Option<RemovalResult>, RemovalError>,
     },
     SaveFinished {
         saved_at: Option<i64>,
@@ -493,6 +497,12 @@ impl WindowApp {
         }
     }
 
+    pub fn cancel_removal(&self) {
+        if let Some((_, progress)) = &self.review {
+            progress.cancel();
+        }
+    }
+
     pub fn cancel_review(&mut self) {
         self.invalidate_review();
     }
@@ -555,7 +565,9 @@ impl WindowApp {
                 Event::ReviewPage(page) if !self.shared.review_is_pending(page.id) => {
                     continue;
                 }
-                Event::ReviewStarted { id } | Event::ReviewFinished { id, .. }
+                Event::ReviewStarted { id }
+                | Event::ReviewProgress { id, .. }
+                | Event::ReviewFinished { id, .. }
                     if self
                         .review
                         .as_ref()
@@ -565,10 +577,10 @@ impl WindowApp {
                 }
                 _ => {}
             }
-            if let Event::ReviewFinished { error, .. } = &mut envelope.event
+            if let Event::ReviewFinished { result, .. } = &mut envelope.event
                 && self.shared.review.load(Ordering::Acquire) == 0
             {
-                *error = None;
+                *result = Ok(None);
             }
             if let Event::RowPath { row, .. } = &envelope.event
                 && (self.view.previous
@@ -691,8 +703,9 @@ impl WindowApp {
             Event::ReviewPage(page) => self.view.review = Some(page.clone()),
             Event::ReviewStarted { .. } => {
                 self.view.review = None;
-                self.view.selection = SelectionSummary::default();
+                self.suspend_selection();
             }
+            Event::ReviewProgress { .. } => {}
             Event::ReviewFinished { .. } => {
                 self.shared.review.store(0, Ordering::Release);
                 self.review = None;

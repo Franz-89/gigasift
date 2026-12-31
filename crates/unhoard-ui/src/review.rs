@@ -30,6 +30,7 @@ pub enum ReviewControl {
     List,
     Back,
     Confirm,
+    Cancel,
 }
 
 impl ReviewControl {
@@ -40,6 +41,7 @@ impl ReviewControl {
             Self::List => 2,
             Self::Back => 3,
             Self::Confirm => 4,
+            Self::Cancel => 5,
         }
     }
 }
@@ -47,11 +49,18 @@ impl ReviewControl {
 pub(crate) struct ReviewInput {
     pub focus: Focus,
     pub confirm: Option<ReviewId>,
+    pub work: Option<ReviewWork>,
 }
 
 pub(crate) fn review_intent(key: Key, state: ReviewInput) -> Option<InputIntent> {
     use ReviewControl::*;
     let press = |control| InputIntent::Press(Focus::Review(control));
+    if let Some(work) = state.work {
+        return match key {
+            Key::Escape | Key::Enter | Key::Space if work.stop.is_none() => Some(press(Cancel)),
+            _ => None,
+        };
+    }
     Some(match (key, state.focus) {
         (Key::Tab { backwards }, _) => InputIntent::Tab { backwards },
         (Key::Escape | Key::AltLeft, _) => press(Back),
@@ -82,6 +91,18 @@ struct ReviewData {
     rows: Arc<[ReviewRowText]>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StopRequest {
+    Cancel,
+    Close,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReviewWork {
+    pub items: u64,
+    pub stop: Option<StopRequest>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Review {
     pub mode: RemovalMode,
@@ -89,7 +110,7 @@ pub(crate) struct Review {
     pub row_if_empty: Option<RowKey>,
     pub scroll: Scroll,
     pub rank: u64,
-    pub submitted: bool,
+    pub work: Option<ReviewWork>,
     pub id: Option<ReviewId>,
     data: Option<ReviewData>,
     pending: Option<Viewport>,
@@ -103,7 +124,7 @@ impl Review {
             row_if_empty,
             scroll: Scroll::default(),
             rank: 0,
-            submitted: false,
+            work: None,
             id: None,
             data: None,
             pending: None,
@@ -126,8 +147,15 @@ impl Review {
     }
 
     pub fn notice(&self, locale: Locale) -> String {
-        if self.submitted {
-            text(locale, TextKey::ReviewExecuting)
+        if let Some(work) = self.work {
+            text(
+                locale,
+                match work.stop {
+                    None => TextKey::RemovalStage(self.mode),
+                    Some(StopRequest::Cancel) => TextKey::RemovalStopping,
+                    Some(StopRequest::Close) => TextKey::RemovalClosing,
+                },
+            )
         } else if let Some(data) = &self.data {
             data.notes.join(" ")
         } else {
@@ -144,7 +172,7 @@ impl Review {
     pub fn confirmable(&self) -> Option<ReviewId> {
         (self.actions() > 0
             && self.scroll.limit > 0
-            && !self.submitted
+            && self.work.is_none()
             && self.pending.is_none()
             && self.shown())
         .then_some(self.id)
@@ -152,7 +180,7 @@ impl Review {
     }
 
     pub fn rows(&self) -> &[ReviewRowText] {
-        if self.shown() && !self.submitted {
+        if self.shown() && self.work.is_none() {
             &self.data.as_ref().unwrap().rows
         } else {
             &[]
@@ -161,7 +189,7 @@ impl Review {
 
     pub fn request(&mut self) -> Option<(ReviewId, Viewport)> {
         let id = self.id?;
-        if self.data.is_none() || self.submitted || self.pending.is_some() || self.shown() {
+        if self.data.is_none() || self.work.is_some() || self.pending.is_some() || self.shown() {
             return None;
         }
         let viewport = self.viewport();
@@ -170,7 +198,7 @@ impl Review {
     }
 
     pub fn receive(&mut self, locale: Locale, page: ReviewPage) {
-        if self.id != Some(page.id) || self.submitted {
+        if self.id != Some(page.id) || self.work.is_some() {
             return;
         }
         let sent = self
@@ -375,17 +403,17 @@ impl ReviewLayout {
             (
                 ReviewControl::Mode(MODES[0]),
                 self.modes[0],
-                !review.submitted,
+                review.work.is_none(),
             ),
             (
                 ReviewControl::Mode(MODES[1]),
                 self.modes[1],
-                !review.submitted,
+                review.work.is_none(),
             ),
             (
                 ReviewControl::List,
                 self.body,
-                review.scroll.total > 0 && self.limit > 0 && !review.submitted,
+                review.scroll.total > 0 && self.limit > 0 && review.work.is_none(),
             ),
             (ReviewControl::Back, self.back, true),
             (
@@ -397,6 +425,14 @@ impl ReviewLayout {
     }
 
     pub fn focus_order(&self, review: &Review) -> Vec<Focus> {
+        if let Some(work) = review.work {
+            return work
+                .stop
+                .is_none()
+                .then_some(Focus::Review(ReviewControl::Cancel))
+                .into_iter()
+                .collect();
+        }
         self.controls(review)
             .into_iter()
             .filter(|(_, _, enabled)| *enabled)
@@ -405,6 +441,13 @@ impl ReviewLayout {
     }
 
     pub fn hit(&self, review: &Review, point: Point) -> Option<Hit> {
+        if review.work.is_some() {
+            return self
+                .cancel_button()
+                .contains(point)
+                .then(|| Self::focus_hit(review, ReviewControl::Cancel))
+                .flatten();
+        }
         self.controls(review)
             .into_iter()
             .find(|(control, rect, enabled)| {
@@ -414,10 +457,13 @@ impl ReviewLayout {
     }
 
     pub fn focus_hit(review: &Review, control: ReviewControl) -> Option<Hit> {
+        if let Some(work) = review.work {
+            return (control == ReviewControl::Cancel && work.stop.is_none())
+                .then_some(Hit::Review(control));
+        }
         match control {
             ReviewControl::Confirm => review.confirmable().map(Hit::ConfirmReview),
-            ReviewControl::Mode(_) if review.submitted => None,
-            ReviewControl::List => None,
+            ReviewControl::List | ReviewControl::Cancel => None,
             _ => Some(Hit::Review(control)),
         }
     }
@@ -436,6 +482,41 @@ impl ReviewLayout {
     ) -> windows_core::Result<()> {
         let locale = model.locale;
         let hovered = pointer.point.and_then(|point| self.hit(review, point));
+        if let Some(work) = review.work {
+            let count = text(locale, TextKey::RemovalCount(work.items, review.actions()));
+            let label = review.notice(locale);
+            let area = self.work_area();
+            let heading = line(area, 20.0, 40.0);
+            let count_line = line(area, 72.0, 22.0);
+            let bar = line(area, 105.0, 6.0);
+            gfx.styled(&label, heading, TextStyle::Title, theme.text)?;
+            gfx.text(&count, count_line, theme.text)?;
+            gfx.fill(bar, theme.surface);
+            let fraction = work.items.min(review.actions()) as f32 / review.actions().max(1) as f32;
+            gfx.fill(
+                Rect {
+                    right: bar.left + bar.width() * fraction,
+                    ..bar
+                },
+                theme.accent,
+            );
+            gfx.text(
+                &text(locale, TextKey::RemovalKeepsChanges),
+                line(area, 126.0, 30.0),
+                theme.secondary,
+            )?;
+            let control = ReviewControl::Cancel;
+            let hit = Hit::Review(control);
+            return button_lines(
+                gfx,
+                self.cancel_button(),
+                &[text(locale, TextKey::Cancel)],
+                theme,
+                Visual::new(hit, work.stop.is_none(), hovered, pointer.pressed),
+                model.focus_indicator(Focus::Review(control)) && work.stop.is_none(),
+                work.stop.is_none(),
+            );
+        }
         gfx.styled(
             &text(locale, TextKey::Review),
             self.title,
@@ -456,7 +537,7 @@ impl ReviewLayout {
                 )][..],
                 ReviewControl::Back => &[text(locale, TextKey::ReviewBack)][..],
                 ReviewControl::Confirm => &self.confirm_lines,
-                ReviewControl::List => continue,
+                ReviewControl::List | ReviewControl::Cancel => continue,
             };
             let hit = Self::focus_hit(review, control);
             let visual = hit.map_or(Visual::Disabled, |hit| {
@@ -472,9 +553,7 @@ impl ReviewLayout {
                 control == ReviewControl::Back,
             )?;
         }
-        let message = if review.submitted {
-            Some(TextKey::ReviewExecuting)
-        } else if !review.prepared() {
+        let message = if !review.prepared() {
             Some(TextKey::ReviewPreparing)
         } else {
             None
@@ -578,6 +657,25 @@ impl ReviewLayout {
         Ok(())
     }
 
+    fn work_area(&self) -> Rect {
+        let width = self.title.width().min(560.0);
+        let left = self.title.left + (self.title.width() - width) / 2.0;
+        let top = self.title.top + ((self.back.bottom - self.title.top - 218.0) / 2.0).max(0.0);
+        Rect::new(left, top, left + width, top + 218.0)
+    }
+
+    fn cancel_button(&self) -> Rect {
+        let area = self.work_area();
+        line(
+            Rect {
+                right: area.left + 100.0,
+                ..area
+            },
+            174.0,
+            34.0,
+        )
+    }
+
     pub fn access_nodes(
         &self,
         model: &Model,
@@ -593,6 +691,34 @@ impl ReviewLayout {
                 screen(bounds),
             )
         };
+        if let Some(work) = review.work {
+            let area = self.work_area();
+            let mut progress = AccessNode::new(
+                AccessId::RemovalProgress,
+                AccessKind::Progress,
+                review.notice(locale),
+                screen(line(area, 20.0, 91.0)),
+            );
+            progress.detail = text(locale, TextKey::RemovalCount(work.items, review.actions()));
+            let focus = Focus::Review(ReviewControl::Cancel);
+            let mut cancel = AccessNode::new(
+                AccessId::Control(focus),
+                AccessKind::Button,
+                text(locale, TextKey::Cancel),
+                screen(self.cancel_button()),
+            );
+            cancel.enabled = work.stop.is_none();
+            cancel.tab = cancel.enabled.then_some(focus);
+            return vec![
+                progress,
+                heading(
+                    1,
+                    text(locale, TextKey::RemovalKeepsChanges),
+                    line(area, 126.0, 30.0),
+                ),
+                cancel,
+            ];
+        }
         let mut nodes = vec![heading(0, text(locale, TextKey::Review), self.title)];
         nodes.push(AccessNode::new(
             AccessId::ReviewModes,
@@ -621,6 +747,7 @@ impl ReviewLayout {
                     AccessKind::Button,
                     text(locale, TextKey::ReviewBack),
                 ),
+                ReviewControl::Cancel => continue,
                 ReviewControl::Confirm => (
                     review.id.map_or(
                         AccessId::Control(Focus::Review(control)),

@@ -122,7 +122,10 @@ fn going_back_during_an_estimate_cancels_preparation() {
     release.send(()).unwrap();
     assert!(matches!(
         h.event().event,
-        Event::ReviewFinished { error: None, .. }
+        Event::ReviewFinished {
+            result: Ok(None),
+            ..
+        }
     ));
     let view = h.app.view();
     assert!(progress.is_cancelled());
@@ -191,7 +194,13 @@ fn consent_blocks_new_work(read_started: bool) {
     if !read_started {
         assert_eq!(h.event().event, Event::ReviewStarted { id });
     }
-    assert_eq!(h.event().event, Event::ReviewFinished { id, error: None });
+    assert_eq!(
+        h.event().event,
+        Event::ReviewFinished {
+            id,
+            result: Ok(Some(Default::default()))
+        }
+    );
     assert!(matches!(
         h.calls.try_recv().unwrap(),
         Call::Executed(RemovalMode::Recycle)
