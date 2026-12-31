@@ -13,7 +13,7 @@ use unhoard_actions::{
     Item, Kind, Ledger, NoBin, Outcome, Place, PlaceKind, Plan, Platform, Prepared, RecycleError,
     Size, State, Ticket,
 };
-use unhoard_app::removal::RemovalEngine;
+use unhoard_app::removal::{Released, RemovalConsent, RemovalEngine};
 use unhoard_archive::ErrorKind;
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
@@ -27,7 +27,7 @@ use unhoard_win::scanner::{Target, method_for};
 use unhoard_win::store::{Opened, Stages};
 use unhoard_win::volume::{DriveKind, Volume};
 
-use crate::cli::remove::engine::{Engine, Freed, Windows};
+use crate::cli::remove::engine::{Engine, Windows};
 use crate::terminal::{Interrupts, Talk};
 
 type Entries = BTreeMap<String, State>;
@@ -487,59 +487,7 @@ impl Pc {
     }
 }
 
-impl RemovalEngine for &Pc {
-    fn unopenable(&self, tree: &Tree, node: NodeId) -> Option<String> {
-        Windows.unopenable(tree, node)
-    }
-
-    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
-        path(&tree.path(node)).into()
-    }
-
-    fn zip_name_key(&self, name: &[u8]) -> String {
-        Windows.zip_name_key(name)
-    }
-
-    fn zip_exists(&self, destination: &Path) -> bool {
-        let destination = destination.to_str().unwrap();
-        let disk = self.disk.borrow();
-        disk.entries
-            .keys()
-            .any(|at| at.eq_ignore_ascii_case(destination))
-    }
-
-    fn no_archive(&self, folder: &Path) -> Option<NoArchive> {
-        self.no_zips.get(&drive(folder)).copied()
-    }
-
-    fn zip_volume(&self, folder: &Path) -> Option<(String, u64)> {
-        let volume = self.volume_of(folder).ok()?;
-        Some((volume.root, volume.free))
-    }
-
-    /// Half of what the folder holds.
-    fn estimate(&self, folder: &Path, progress: &Progress) -> Result<u64, unhoard_archive::Error> {
-        let folder = folder.to_str().unwrap();
-        self.note(format!("estimate {folder}"));
-        if progress.is_cancelled() {
-            return Err(ErrorKind::Cancelled.into());
-        }
-        if self.unfit.contains(folder) {
-            return Err(ErrorKind::Refused(Default::default()).into());
-        }
-        if self.untold.contains(folder) {
-            return Err(ErrorKind::InUse(folder.into()).into());
-        }
-        Ok(self.holds(folder) / 2)
-    }
-}
-
 impl<'a> Engine for &'a Pc {
-    type Platform = Mounted<'a>;
-    type Receipt = u64;
-    type Operated = Operated;
-    type Second<'t> = FinalPlan<'t>;
-
     /// One for each drive, with the folder around the items.
     fn roots(&self, paths: &[PathBuf]) -> (Vec<Located>, Vec<(PathBuf, io::Error)>) {
         let mut drives: Vec<Located> = Vec::new();
@@ -677,6 +625,58 @@ impl<'a> Engine for &'a Pc {
         let none = self.no_bins.contains(&drive(root));
         Ok(Mounted(self, !self.no_finding.contains(&drive(root)), none))
     }
+}
+
+impl<'a> RemovalEngine for &'a Pc {
+    type Platform = Mounted<'a>;
+    type Receipt = u64;
+    type Operated = Operated;
+    type Second<'t> = FinalPlan<'t>;
+
+    fn unopenable(&self, tree: &Tree, node: NodeId) -> Option<String> {
+        Windows.unopenable(tree, node)
+    }
+
+    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
+        path(&tree.path(node)).into()
+    }
+
+    fn zip_name_key(&self, name: &[u8]) -> String {
+        Windows.zip_name_key(name)
+    }
+
+    fn zip_exists(&self, destination: &Path) -> bool {
+        let destination = destination.to_str().unwrap();
+        let disk = self.disk.borrow();
+        disk.entries
+            .keys()
+            .any(|at| at.eq_ignore_ascii_case(destination))
+    }
+
+    fn no_archive(&self, folder: &Path) -> Option<NoArchive> {
+        self.no_zips.get(&drive(folder)).copied()
+    }
+
+    fn zip_volume(&self, folder: &Path) -> Option<(String, u64)> {
+        let volume = self.volume_of(folder).ok()?;
+        Some((volume.root, volume.free))
+    }
+
+    /// Half of what the folder holds.
+    fn estimate(&self, folder: &Path, progress: &Progress) -> Result<u64, unhoard_archive::Error> {
+        let folder = folder.to_str().unwrap();
+        self.note(format!("estimate {folder}"));
+        if progress.is_cancelled() {
+            return Err(ErrorKind::Cancelled.into());
+        }
+        if self.unfit.contains(folder) {
+            return Err(ErrorKind::Refused(Default::default()).into());
+        }
+        if self.untold.contains(folder) {
+            return Err(ErrorKind::InUse(folder.into()).into());
+        }
+        Ok(self.holds(folder) / 2)
+    }
 
     fn left_without_copy_by(
         &self,
@@ -719,6 +719,7 @@ impl<'a> Engine for &'a Pc {
         platform: &Mounted<'a>,
         plan: &Plan<'_>,
         kept_copies: &[Group],
+        _consent: RemovalConsent,
         progress: &Progress,
     ) -> io::Result<Operated> {
         let root = plan.tree().name(plan.tree().root());
@@ -801,7 +802,7 @@ impl<'a> Engine for &'a Pc {
         operated: Operated,
         consent: Irrevocable,
         progress: &Progress,
-    ) -> Freed<Operated> {
+    ) -> Released<Operated> {
         self.note(format!("free {}", operated.root));
         let Operated {
             outcome,
@@ -836,7 +837,8 @@ impl<'a> Engine for &'a Pc {
             &mut Paper(self),
             progress,
         );
-        Freed {
+        Released {
+            rescan: Vec::new(),
             lacking,
             results: freed.results,
             freed: freed.freed,

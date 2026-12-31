@@ -11,6 +11,7 @@ use pc::{Disk, Pc, Person, Screen};
 mod ending;
 mod of_copies;
 mod pc;
+mod transcripts;
 mod unable;
 mod zip;
 
@@ -1339,8 +1340,11 @@ fn the_last_list_and_the_results_have_what_goes_with_an_item() {
         let choice = Choice::Recycle;
         let plan = Plan::new(&guard, &[Request { node, choice }]);
         let group = report.plan(&plan, false);
-        let operated = pc.operate(&platform, &plan, &[], &progress).unwrap();
-        report.moved(&group, pc.outcome(&operated));
+        let consent = RemovalConsent::confirmed_by_user();
+        let operated = pc
+            .operate(&platform, &plan, &[], consent, &progress)
+            .unwrap();
+        report.moved(&group, pc.outcome(&operated), &[]);
         aside.extend(pc.outcome(&operated).set_aside.iter().cloned());
     }
     let second = unhoard_actions::review_set_aside(&guard, &aside, &platform);

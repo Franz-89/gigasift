@@ -7,6 +7,8 @@ use std::hash::RandomState;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+pub use unhoard_app::removal::LostCopies;
+
 use unhoard_actions::{Deletion, Entry, NoBin, RecycleError, Size, State, review_set_aside};
 
 use super::super::item::Stamped;
@@ -147,17 +149,6 @@ impl<R> Operated<R> {
             origin,
         })
     }
-}
-
-/// A group of duplicates of which the second review takes a copy and leaves none.
-#[derive(PartialEq, Eq, Debug)]
-pub struct LostCopies {
-    /// The place of the group in the list that was given to [`operate`].
-    pub group: usize,
-    /// The paths of the items of the plan that take from the group, the root first.
-    pub items: Vec<Vec<Vec<u8>>>,
-    /// The paths of the members that they take, or take something of.
-    pub members: Vec<Vec<Vec<u8>>>,
 }
 
 /// Deletes for good the items of a second review, which nothing brings back: what

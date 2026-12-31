@@ -48,7 +48,7 @@ impl Source for Content<'_> {
 }
 
 /// `unhoard duplicates C:\dl --delete`, followed by `line`.
-fn duplicates(pc: &Pc, line: &[&str], answers: &[&'static str]) -> Ran {
+pub(super) fn duplicates(pc: &Pc, line: &[&str], answers: &[&'static str]) -> Ran {
     let folder = Target::Folder(PathBuf::from(r"C:\dl"));
     duplicates_of(pc, folder, line, answers)
 }
@@ -102,7 +102,7 @@ fn duplicates_of(pc: &Pc, target: Target, line: &[&str], answers: &[&'static str
 const WHICH: &str = "ask Which copy stays?";
 
 /// Two pairs, the one that gives back more shown first, and a file with no copy.
-fn pairs(disk: &mut Disk) {
+pub(super) fn pairs(disk: &mut Disk) {
     disk.file(r"C:\dl\big.iso", 3 << 20);
     disk.file(r"C:\dl\big copy.iso", 3 << 20);
     disk.file(r"C:\dl\song.mp3", 1 << 20);

@@ -7,10 +7,12 @@ use std::ops::Range;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use unhoard_actions::{
-    Action, FinalPlan, Freeing, Item, ItemWarning, Outcome, Plan, Skip, Status, Stop,
+use unhoard_actions::{Action, FinalPlan, ItemWarning, Outcome, Plan, Skip, Status, Stop};
+pub use unhoard_app::removal::RemovalLocation as Now;
+use unhoard_app::removal::{
+    ItemFate, PreparedReview, PublishedArchive, Released, RemovalResult, describe_final,
+    describe_plan, item_status,
 };
-use unhoard_app::removal::{PreparedReview, describe_plan, file_count};
 use unhoard_archive::ErrorKind;
 use unhoard_win::act::Withheld;
 use unhoard_win::locate::Refusal;
@@ -27,17 +29,6 @@ type Names = Vec<Vec<u8>>;
 /// The items of one plan, by their place in [`Report::items`].
 pub type Group = Range<usize>;
 
-/// Where an item is now.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Now {
-    InBin,
-    Deleted,
-    /// Where it was, as the Bin did not take it.
-    SetAside,
-    /// Where it was, or as its text tells.
-    Other,
-}
-
 #[derive(Clone, Debug)]
 pub struct Fate {
     pub now: Now,
@@ -53,43 +44,33 @@ pub struct Fate {
 
 impl Fate {
     fn of(status: &Status, context: Context) -> Self {
-        let now = match status {
-            Status::InBin => Now::InBin,
-            Status::Deleted => Now::Deleted,
-            Status::SetAside(_) => Now::SetAside,
-            Status::Partial { .. }
-            | Status::Skipped(_)
-            | Status::Failed(_)
-            | Status::NotReached => Now::Other,
-        };
-        let undone = !matches!(now, Now::InBin | Now::Deleted);
-        let touched = !undone || matches!(status, Status::Partial { .. });
-        Self {
-            now,
-            outcome: words::status_name(status),
-            reason: words::status_reason_name(status),
-            text: undone.then(|| words::status(status, context, size)),
-            undone,
-            touched,
-        }
+        Self::describe(status, context, ItemFate::of(status))
     }
 
     /// Of an item of the Bin that was to be deleted for good. What was not acted on is still there.
     fn of_freeing(status: &Status) -> Self {
-        let fate = Self::of(status, Context::Bin);
-        let stays = match status {
-            Status::Skipped(why) => !matches!(why, Skip::Missing | Skip::Replaced),
-            Status::NotReached => true,
-            _ => false,
-        };
-        if !stays {
-            return fate;
-        }
+        Self::describe(status, Context::Bin, ItemFate::from_bin(status))
+    }
+
+    fn describe(status: &Status, context: Context, fate: ItemFate) -> Self {
+        let outcome = words::status_name(status);
+        let reason = words::status_reason_name(status);
+        let stays = fate.location == Now::InBin && fate.undone;
         Self {
-            now: Now::InBin,
-            outcome: words::status_name(&Status::InBin),
-            reason: fate.reason.or(Some(fate.outcome)),
-            ..fate
+            now: fate.location,
+            outcome: if stays {
+                words::status_name(&Status::InBin)
+            } else {
+                outcome
+            },
+            reason: if stays {
+                reason.or(Some(outcome))
+            } else {
+                reason
+            },
+            text: fate.undone.then(|| words::status(status, context, size)),
+            undone: fate.undone,
+            touched: fate.touched,
         }
     }
 
@@ -222,18 +203,13 @@ pub struct Report {
     /// As they were typed.
     pub missing: Vec<String>,
     pub to_bin: u64,
-    /// What each group has in the Bin, by its first item.
-    in_bin: BTreeMap<usize, u64>,
+    /// Each group's results, by its first item.
+    results: BTreeMap<usize, RemovalResult>,
     /// The items that could be moved to the Bin but not deleted from there.
     pub not_found_again: Vec<usize>,
     /// The groups of `in_bin` that cannot be found there again, by their first item, and so are
     /// not deleted from there.
     held_back: Vec<usize>,
-    /// Something in it is no longer whole, or could not be looked at.
-    pub in_bin_at_most: bool,
-    pub freed: u64,
-    /// A file of it can have a name that no scan saw, which keeps its space.
-    pub freed_at_most: bool,
     pub dry_run: bool,
     permanently: bool,
     /// The volumes that have too little room for the zips, as told to a person.
@@ -243,10 +219,6 @@ pub struct Report {
     log_failed: bool,
     /// What went wrong with the log, not told yet.
     complaints: Vec<String>,
-}
-
-fn owned(path: &[&[u8]]) -> Names {
-    path.iter().map(|name| name.to_vec()).collect()
 }
 
 impl Report {
@@ -338,7 +310,7 @@ impl Report {
     }
 
     /// A zip that was written, whatever then became of its folder.
-    pub fn made(&mut self, at: usize, size: u64) {
+    fn made(&mut self, at: usize, size: u64) {
         let entry = &mut self.items[at];
         if let Some(wanted) = &mut entry.zip {
             wanted.made = Some(size);
@@ -349,26 +321,29 @@ impl Report {
 
     /// The place of an item of the group, which is added if the group does not have it: nothing
     /// that was done may go untold.
-    fn at(&mut self, group: &Group, path: &Names) -> usize {
+    fn at(&mut self, group: &Group, path: Names) -> usize {
         let next = self.items.len();
-        let place = (group.start, path.clone());
-        let at = *self.places.entry(place).or_insert(next);
-        if at == next {
-            self.items.push(Entry {
-                path: joined(path.iter().map(Vec::as_slice)),
-                action: None,
-                size: 0,
-                files: None,
-                warnings: Vec::new(),
-                fate: None,
-                touched: false,
-                was_in_bin: false,
-                left_out: false,
-                zip: None,
-                sure: false,
-            });
-        }
-        at
+        let place = (group.start, path);
+        let slot = match self.places.entry(place) {
+            std::collections::hash_map::Entry::Occupied(slot) => return *slot.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot,
+        };
+        let path = joined(&slot.key().1);
+        slot.insert(next);
+        self.items.push(Entry {
+            path,
+            action: None,
+            size: 0,
+            files: None,
+            warnings: Vec::new(),
+            fate: None,
+            touched: false,
+            was_in_bin: false,
+            left_out: false,
+            zip: None,
+            sure: false,
+        });
+        next
     }
 
     fn settle(&mut self, at: usize, fate: Fate) {
@@ -378,47 +353,40 @@ impl Report {
         entry.fate = Some(fate);
     }
 
-    pub fn moved<R>(&mut self, group: &Group, outcome: &Outcome<R>) {
-        for (at, done) in group.clone().zip(&outcome.results) {
-            self.settle(at, Fate::of(&done.status, Context::Scan));
+    pub fn moved<R>(&mut self, group: &Group, outcome: &Outcome<R>, archives: &[PublishedArchive]) {
+        for (place, at) in group.clone().enumerate() {
+            let status = item_status(outcome, place);
+            self.settle(at, Fate::of(status, Context::Scan));
             if let Some(zip) = &mut self.items[at].zip {
-                zip.beside = beside(&done.status);
+                zip.beside = beside(status);
             }
         }
-        self.in_bin.insert(group.start, outcome.in_bin);
+        for archive in archives {
+            self.made(group.start + archive.item, archive.bytes);
+        }
+        self.results.entry(group.start).or_default().moved(outcome);
         self.stop(outcome.stopped.as_ref());
     }
 
-    /// `in_bin` is what the group still has in the Bin.
-    pub fn freed(
-        &mut self,
-        group: &Group,
-        results: &[Freeing],
-        freed: u64,
-        in_bin: u64,
-        stopped: Option<&Stop>,
-    ) {
-        for done in results {
-            let at = self.at(group, &done.path);
-            let fate = Fate::of_freeing(&done.status);
-            self.settle_freeing(at, fate);
-            self.in_bin_at_most |= !matches!(
-                done.status,
-                Status::Deleted
-                    | Status::NotReached
-                    | Status::Skipped(Skip::Missing | Skip::Cancelled)
-            );
+    pub fn freed<O>(&mut self, group: &Group, released: &Released<O>, in_bin: u64) {
+        for done in &released.results {
+            let at = self.at(group, done.path.clone());
+            self.settle_freeing(at, Fate::of_freeing(&done.status));
         }
-        self.in_bin.insert(group.start, in_bin);
-        self.add_freed(freed, self.items[group.start].sure);
-        self.stop(stopped);
+        self.results.entry(group.start).or_default().released(
+            released,
+            in_bin,
+            self.items[group.start].sure,
+        );
+        self.stop(released.stopped.as_ref());
+        self.lacking(group, &released.lacking);
     }
 
     /// Why something of an item stayed in the Bin after the rest had gone: its zip does not have
     /// it.
-    pub fn lacking(&mut self, group: &Group, lacking: &[(Names, String)]) {
+    fn lacking(&mut self, group: &Group, lacking: &[(Names, String)]) {
         for (path, why) in lacking {
-            let at = self.at(group, path);
+            let at = self.at(group, path.clone());
             if let Some(fate) = &mut self.items[at].fate {
                 fate.text = Some(words::lacking(fate.text.as_deref(), why));
             }
@@ -431,16 +399,10 @@ impl Report {
         self.settle(at, fate);
     }
 
-    fn add_freed(&mut self, bytes: u64, sure: bool) {
-        self.freed = self.freed.saturating_add(bytes);
-        self.freed_at_most |= !sure && bytes > 0;
-    }
-
-    /// Whether emptying what is in the Bin may free less than [`in_bin`](Self::in_bin).
+    /// Whether emptying what is in the Bin may free less than the current estimate.
     pub fn frees_at_most(&self) -> bool {
-        let mut groups = self.in_bin.iter();
-        groups.any(|(&first, &bytes)| {
-            bytes > 0 && !self.items[first].sure && !self.held_back.contains(&first)
+        self.results.iter().any(|(&first, result)| {
+            result.in_bin > 0 && !self.items[first].sure && !self.held_back.contains(&first)
         })
     }
 
@@ -483,9 +445,9 @@ impl Report {
     /// What is in the Bin and can be deleted from there.
     pub fn to_free(&self) -> u64 {
         let held = self.held_back.iter();
-        let held = held.filter_map(|first| self.in_bin.get(first).copied());
+        let held = held.filter_map(|first| self.results.get(first).map(|result| result.in_bin));
         let held = held.fold(0, u64::saturating_add);
-        self.in_bin().saturating_sub(held)
+        self.totals().in_bin.saturating_sub(held)
     }
 
     /// Nobody could be asked about what is in the Bin.
@@ -499,42 +461,41 @@ impl Report {
     /// Takes over what the second review found: the figures and warnings of now, and what is left
     /// out of it.
     pub fn review(&mut self, group: &Group, plan: &FinalPlan<'_>, sure: bool) -> Last {
-        let tree = plan.tree();
+        let review = describe_final(plan);
         let mut last = Last {
-            space: plan.space(),
+            space: review.space,
             sure,
             ..Last::default()
         };
-        for item in plan.items() {
-            let at = self.at(group, &owned(&tree.path(item.node)));
-            let Item {
-                space, warnings, ..
-            } = item;
+        for item in review.items {
+            let at = self.at(group, item.path);
             let entry = &mut self.items[at];
-            entry.size = *space;
-            entry.files = file_count(tree, item.node);
-            entry.warnings.clone_from(warnings);
+            entry.size = item.space;
+            entry.files = item.files;
+            entry.warnings = item.warnings;
             last.items.push(at);
         }
-        for held in plan.included() {
-            let at = self.at(group, &owned(&tree.path(held.node)));
-            last.included.push((at, held.item));
+        for (path, item) in review.included {
+            let at = self.at(group, path);
+            last.included.push((at, item));
         }
-        let shared = plan.shared().iter();
-        let shared = shared.map(|group| SharedSpace {
-            size: group.allocated,
-            items: group.items.iter().map(|&item| last.items[item]).collect(),
-        });
-        last.shared = shared.collect();
+        last.shared = review
+            .shared
+            .into_iter()
+            .map(|group| SharedSpace {
+                size: group.allocated,
+                items: group.items.iter().map(|&item| last.items[item]).collect(),
+            })
+            .collect();
         let skipped = words::status_name(&Status::Skipped(Skip::Changed));
-        for refused in plan.refused() {
-            let at = self.at(group, &owned(&tree.path(refused.node)));
-            let name = words::refused_name(refused.reason);
-            let text = words::untouched(&words::refused(refused.reason));
+        for (path, reason) in review.refused {
+            let at = self.at(group, path);
+            let name = words::refused_name(reason);
+            let text = words::untouched(&words::refused(reason));
             self.leave_out(at, Fate::left(skipped, name, text));
         }
-        for lost in plan.lost() {
-            let at = self.at(group, &lost.path);
+        for lost in review.lost {
+            let at = self.at(group, lost.path);
             let text = words::untouched(words::loss(lost.why));
             self.leave_out(at, Fate::left(skipped, words::loss_name(lost.why), text));
         }
@@ -543,7 +504,7 @@ impl Report {
 
     /// What was set aside and stays, as deleting it for good would take the last copy.
     pub fn keep_last_copy(&mut self, group: &Group, path: &[Vec<u8>]) {
-        let at = self.at(group, &path.to_vec());
+        let at = self.at(group, path.to_vec());
         let why = words::untouched(words::LAST_COPY_CHANGED);
         let skipped = words::status_name(&Status::Skipped(Skip::Changed));
         self.leave_out(at, Fate::left(skipped, words::LAST_COPY_NAME, why));
@@ -569,16 +530,18 @@ impl Report {
         }
     }
 
-    pub fn deleted<R>(&mut self, last: &Last, outcome: &Outcome<R>) {
-        let results = &outcome.results;
-        let of = |place: usize| Fate::of(&results[place].status, Context::Scan);
+    pub fn deleted<R>(&mut self, group: &Group, last: &Last, outcome: &Outcome<R>) {
+        let of = |place| Fate::of(item_status(outcome, place), Context::Scan);
         for (place, &at) in last.items.iter().enumerate() {
             self.settle_last(at, of(place));
         }
         for &(at, place) in &last.included {
             self.settle_last(at, of(place));
         }
-        self.add_freed(outcome.freed, last.sure);
+        self.results
+            .entry(group.start)
+            .or_default()
+            .deleted(outcome, last.sure);
         self.stop(outcome.stopped.as_ref());
     }
 
@@ -673,8 +636,12 @@ impl Report {
         self.stopped.get_or_insert(words::NOT_ASKED_NAME);
     }
 
-    pub fn in_bin(&self) -> u64 {
-        self.in_bin.values().copied().fold(0, u64::saturating_add)
+    pub fn totals(&self) -> RemovalResult {
+        let mut totals = RemovalResult::default();
+        for group in self.results.values() {
+            totals.accumulate(group);
+        }
+        totals
     }
 
     pub fn is_at(&self, at: usize, now: Now) -> bool {
@@ -733,6 +700,7 @@ impl Report {
         // Nothing but a lack of consent ends a run so without having stopped it on the way.
         let unconfirmed = (exit == Exit::NotConfirmed).then_some(words::NOT_CONFIRMED_NAME);
         let zips = self.verb == Verb::Zip;
+        let totals = self.totals();
         let path = |&at: &usize| json!(self.items[at].path);
         let items = self.items.iter().map(|entry| {
             let warnings = entry.warnings.iter();
@@ -781,10 +749,10 @@ impl Report {
                     "sums",
                     json!({
                         "to_bin": self.to_bin,
-                        "in_bin": self.in_bin(),
-                        "in_bin_at_most": self.in_bin_at_most,
-                        "freed": self.freed,
-                        "freed_at_most": self.freed_at_most,
+                        "in_bin": totals.in_bin,
+                        "in_bin_at_most": totals.in_bin_at_most,
+                        "freed": totals.freed,
+                        "freed_at_most": totals.freed_at_most,
                     }),
                 ),
                 ("stopped", json!(self.stopped.or(unconfirmed))),
