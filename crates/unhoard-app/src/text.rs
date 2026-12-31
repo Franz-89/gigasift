@@ -21,6 +21,8 @@ pub enum TextKey {
     Volumes,
     ChooseVolume,
     ChooseFolder,
+    RestartAsAdmin,
+    RestartAsAdminHelp,
     DiskFolderRequired,
     OpenInExplorer,
     CopyPath,
@@ -70,6 +72,11 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::Volumes => ("Dischi", "Drives"),
         TextKey::ChooseVolume => ("Scegli un disco.", "Choose a drive."),
         TextKey::ChooseFolder => ("Scegli cartella…", "Choose folder…"),
+        TextKey::RestartAsAdmin => ("Riavvia come amministratore", "Restart as administrator"),
+        TextKey::RestartAsAdminHelp => (
+            "Abilita l’analisi rapida su NTFS.",
+            "Enables quick scans on NTFS.",
+        ),
         TextKey::DiskFolderRequired => (
             "Scegli una cartella su un disco.",
             "Choose a folder on a drive.",

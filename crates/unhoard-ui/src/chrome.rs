@@ -5,6 +5,7 @@ use unhoard_app::{
 };
 
 use crate::{
+    ElevationState,
     gfx::{Graphics, Text, TextStyle},
     grid::{GridLayout, bar, padded, paint_scrollbar},
     input::Focus,
@@ -27,6 +28,7 @@ const SEPARATOR: &str = "  ·  ";
 pub(crate) enum Hit {
     Back,
     ChooseFolder,
+    Restart,
     Header(SortColumn),
     Refresh,
     Cancel,
@@ -40,17 +42,25 @@ pub(crate) struct Pointer {
     pub pressed: Option<Hit>,
 }
 
+#[derive(Clone, Copy)]
+struct RestartLayout {
+    button: Rect,
+    help: Rect,
+}
+
 #[derive(Clone)]
 pub(crate) struct Layout {
     top: Rect,
     back: Rect,
     heading: Rect,
     pub choose_folder: Option<Rect>,
+    restart: Option<RestartLayout>,
     pub action: Rect,
     action_kind: Hit,
     action_enabled: bool,
     pub search: Rect,
     pub edit: Rect,
+    volume_heading: Rect,
     pub volumes: Rect,
     pub volume_height: f32,
     pub volume_limit: u16,
@@ -193,7 +203,38 @@ impl Layout {
         let content_top = m::TOP + GAP;
         let content_bottom = notices.top - if notice_height > 0.0 { GAP } else { 0.0 };
         let volume_height = dpi.dips(dpi.pixels(VOLUME_HEIGHT));
-        let volume_top = content_top + 29.0;
+        let volume_heading = line(top, content_top - top.top, 26.0);
+        let drive_controls_top = content_top + 29.0;
+        let restart = (model.choose && model.elevation != ElevationState::Elevated).then(|| {
+            let width = measure
+                .styled_width(
+                    &text(model.locale, TextKey::RestartAsAdmin),
+                    TextStyle::Center,
+                )
+                .ceil()
+                + 24.0;
+            let button = Rect::new(
+                top.left,
+                drive_controls_top,
+                (top.left + width).min(top.right),
+                drive_controls_top + 32.0,
+            );
+            let help_width = measure.width(&text(model.locale, TextKey::RestartAsAdminHelp));
+            let help = if button.right + 12.0 + help_width <= top.right {
+                Rect::new(
+                    button.right + 12.0,
+                    button.top + 7.0,
+                    top.right,
+                    button.top + 7.0 + LINE,
+                )
+            } else {
+                line(top, button.bottom + 4.0 - top.top, LINE)
+            };
+            RestartLayout { button, help }
+        });
+        let volume_top = restart.map_or(drive_controls_top, |restart| {
+            restart.button.bottom.max(restart.help.bottom) + GAP
+        });
         let volume_limit = ((content_bottom - volume_top) / volume_height)
             .floor()
             .max(0.0) as u16;
@@ -222,11 +263,13 @@ impl Layout {
             back,
             heading,
             choose_folder,
+            restart,
             action,
             action_kind,
             action_enabled,
             search,
             edit,
+            volume_heading,
             volumes,
             volume_height,
             volume_limit,
@@ -262,6 +305,8 @@ impl Layout {
                 .then_some(Focus::ChooseFolder),
             model.can_search().then_some(Focus::Search),
             self.action_enabled.then_some(Focus::Action),
+            (self.restart.is_some() && model.elevation == ElevationState::Ready)
+                .then_some(Focus::Restart),
         ]
         .into_iter()
         .flatten()
@@ -290,6 +335,11 @@ impl Layout {
                 Some(Hit::ChooseFolder)
             }
             Focus::Action if self.action_enabled => Some(self.action_kind),
+            Focus::Restart
+                if self.restart.is_some() && model.elevation == ElevationState::Ready =>
+            {
+                Some(Hit::Restart)
+            }
             Focus::Header(column)
                 if model.can_sort() && self.grid.columns[column as usize].is_some() =>
             {
@@ -323,6 +373,12 @@ impl Layout {
             && self.choose_folder.is_some_and(|rect| rect.contains(point))
         {
             Some(Hit::ChooseFolder)
+        } else if model.elevation == ElevationState::Ready
+            && self
+                .restart
+                .is_some_and(|restart| restart.button.contains(point))
+        {
+            Some(Hit::Restart)
         } else if model.can_sort()
             && let Some(column) = self.grid.header_column_at(point)
         {
@@ -705,10 +761,31 @@ fn paint_volumes(
     };
     gfx.styled(
         &text(model.locale, key),
-        line(layout.volumes, -29.0, 26.0),
+        layout.volume_heading,
         TextStyle::Header,
         theme.secondary,
     )?;
+    if let Some(restart) = layout.restart {
+        let visual = Visual::new(
+            Hit::Restart,
+            model.elevation == ElevationState::Ready,
+            hovered,
+            pressed,
+        );
+        button(
+            gfx,
+            restart.button,
+            &text(model.locale, TextKey::RestartAsAdmin),
+            theme,
+            visual,
+            model.focus_indicator(Focus::Restart),
+        )?;
+        gfx.text(
+            &text(model.locale, TextKey::RestartAsAdminHelp),
+            restart.help,
+            theme.secondary,
+        )?;
+    }
     let listing = &model.view.volumes;
     for index in 0..layout.volume_limit {
         let rank = (model.volumes.first + u64::from(index)) as usize;
@@ -912,6 +989,42 @@ fn line(rect: Rect, offset: f32, height: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ElevationState, input::tab_focus};
+    use unhoard_app::text::Locale;
+
+    #[test]
+    fn restart_is_tabbable_without_crowding_the_narrow_drive_picker() {
+        let mut measure = Text::new().unwrap();
+        let dpi = Dpi::new(144);
+        for locale in [Locale::En, Locale::It] {
+            let mut model = Model::new(locale);
+            model.listed = true;
+            model.elevation = ElevationState::Ready;
+            let layout = Layout::new((675, 540), dpi, &model, &mut measure);
+            let restart = layout.restart.expect("restart button");
+            let order = layout.focus_order(&model);
+            assert_eq!(tab_focus(&order, Focus::Action, false), Focus::Restart);
+            assert_eq!(tab_focus(&order, Focus::Restart, true), Focus::Action);
+            model.focus = Focus::Restart;
+            assert!(matches!(layout.focused_hit(&model), Some(Hit::Restart)));
+            assert!(restart.button.left >= 0.0 && restart.button.right <= 450.0);
+            assert!(layout.choose_folder.unwrap().right <= layout.action.left);
+            assert!(restart.button.top >= layout.action.bottom);
+            assert!(
+                restart.help.width() >= measure.width(&text(locale, TextKey::RestartAsAdminHelp))
+            );
+            assert!(restart.button.bottom.max(restart.help.bottom) <= layout.volumes.top);
+            assert!(layout.volume_limit > 0);
+        }
+    }
+
+    #[test]
+    fn elevated_drive_picker_has_no_restart_button() {
+        let model = Model::new(Locale::En);
+        let layout = Layout::new((450, 400), Dpi::new(96), &model, &mut Text::new().unwrap());
+        assert!(layout.restart.is_none());
+        assert!(!layout.focus_order(&model).contains(&Focus::Restart));
+    }
 
     #[test]
     fn status_uses_two_lines_before_dropping_the_lowest_priority() {

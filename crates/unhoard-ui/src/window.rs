@@ -12,10 +12,12 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
+    ffi::OsString,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::{null, null_mut},
-    sync::Arc,
+    sync::{Arc, mpsc},
+    thread,
     time::Instant,
 };
 use unhoard_app::{
@@ -24,7 +26,13 @@ use unhoard_app::{
     start_worker,
     text::{Locale, TextKey, text},
 };
-use unhoard_win::{app_host::WinHost, shell::choose_folder};
+use unhoard_win::{
+    app_host::WinHost,
+    elevation::{
+        Instance, RestartArgs, RestartResult, activation_message, restart_elevated, start_instance,
+    },
+    shell::choose_folder,
+};
 use windows::Win32::Foundation::HWND as GraphicsWindow;
 use windows_sys::{
     Win32::{
@@ -53,11 +61,52 @@ use windows_sys::{
     w,
 };
 
-const CLASS: PCWSTR = w!("Unhoard.MainWindow");
 const SEARCH_TIMER: usize = 1;
 const WORK_TIMER: usize = 2;
 const TOOLTIP_TIMER: usize = 3;
 const EDIT_FOCUS: u32 = WM_APP + 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ElevationState {
+    #[default]
+    Elevated,
+    FirstStart,
+    Ready,
+    Pending,
+    Closing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElevationInput {
+    Shown,
+    Retry,
+    Finished(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElevationAction {
+    None,
+    Launch,
+    Close,
+}
+
+pub struct ElevationIntent {
+    pub state: ElevationState,
+    pub action: ElevationAction,
+}
+
+pub fn elevation_intent(state: ElevationState, input: ElevationInput) -> ElevationIntent {
+    use ElevationInput::*;
+    use ElevationState::*;
+
+    let (state, action) = match (state, input) {
+        (FirstStart, Shown) | (Ready, Retry) => (Pending, ElevationAction::Launch),
+        (Pending, Finished(false)) => (Ready, ElevationAction::None),
+        (Pending, Finished(true)) => (Closing, ElevationAction::Close),
+        _ => (state, ElevationAction::None),
+    };
+    ElevationIntent { state, action }
+}
 
 struct Apartment;
 
@@ -82,12 +131,13 @@ impl Drop for Apartment {
 struct Window {
     instance: HINSTANCE,
     hwnd: HWND,
+    class: Vec<u16>,
     wake: Option<Arc<Wake>>,
 }
 
 impl Window {
-    fn create(title: &[u16]) -> io::Result<Self> {
-        // SAFETY: The names are static wide strings and the class is initialized.
+    fn create(title: &[u16], name: Vec<u16>) -> io::Result<Self> {
+        // SAFETY: The names are terminated wide strings and the class is initialized.
         unsafe {
             let instance = GetModuleHandleW(null());
             if instance.is_null() {
@@ -103,7 +153,7 @@ impl Window {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 hCursor: cursor,
-                lpszClassName: CLASS,
+                lpszClassName: name.as_ptr(),
                 ..Default::default()
             };
             if RegisterClassExW(&class) == 0 {
@@ -112,12 +162,13 @@ impl Window {
             let mut window = Self {
                 instance,
                 hwnd: null_mut(),
+                class: name,
                 wake: None,
             };
             let dpi = Dpi::new(GetDpiForSystem());
             window.hwnd = CreateWindowExW(
                 0,
-                CLASS,
+                window.class.as_ptr(),
                 title.as_ptr(),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
@@ -148,7 +199,7 @@ impl Drop for Window {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
             }
-            UnregisterClassW(CLASS, self.instance);
+            UnregisterClassW(self.class.as_ptr(), self.instance);
         }
     }
 }
@@ -162,6 +213,10 @@ struct State {
     monitor: Cell<HMONITOR>,
     controller: RefCell<Controller>,
     shell: ShellService,
+    restart: Option<RestartArgs>,
+    restart_send: mpsc::Sender<bool>,
+    restart_recv: mpsc::Receiver<bool>,
+    activation: u32,
     alive: Cell<bool>,
     modal: Cell<bool>,
     tooltip: RefCell<Tooltip>,
@@ -191,7 +246,7 @@ struct Frame {
     graphics: Graphics,
 }
 
-pub fn run() -> io::Result<()> {
+pub fn run(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     // SAFETY: This reads the user's UI language and needs no buffer.
     let lang = unsafe { GetUserDefaultUILanguage() };
     let locale = if lang & 0x03ff == 0x10 {
@@ -199,21 +254,51 @@ pub fn run() -> io::Result<()> {
     } else {
         Locale::En
     };
-    run_window(Box::new(WinHost::new()), locale)
-        .map_err(|error| io::Error::new(error.kind(), text(locale, TextKey::StartupFailed)))
+    let startup_error =
+        |error: io::Error| io::Error::new(error.kind(), text(locale, TextKey::StartupFailed));
+    let Some(instance) = start_instance(args).map_err(startup_error)? else {
+        return Ok(());
+    };
+    run_window_inner(Box::new(WinHost::new()), locale, Some(&instance)).map_err(startup_error)
 }
 
+/// Run with a supplied host, which a restarted executable cannot reconstruct.
 pub fn run_window(host: Box<dyn Host>, locale: Locale) -> io::Result<()> {
+    run_window_inner(host, locale, None)
+}
+
+fn run_window_inner(
+    host: Box<dyn Host>,
+    locale: Locale,
+    instance: Option<&Instance>,
+) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
     let theme = Theme::current();
-    let mut window = Window::create(&wide(&text(locale, TextKey::AppName)))?;
+    let class = instance.map_or_else(
+        || wide("Unhoard.HostWindow"),
+        |owner| owner.window_class().to_vec(),
+    );
+    let mut window = Window::create(&wide(&text(locale, TextKey::AppName)), class)?;
     let hwnd = window.hwnd;
     let measure = Text::new().map_err(io::Error::other)?;
     let edit = SearchEdit::new(hwnd, window.instance, measure.variable_font())?;
     let wake = Arc::new(Wake::new(hwnd));
     window.wake = Some(Arc::clone(&wake));
     let worker_wake = Arc::clone(&wake);
+    let elevation = match instance {
+        Some(instance) if !host.is_elevated() => {
+            if instance.from_handover() {
+                ElevationState::Ready
+            } else {
+                ElevationState::FirstStart
+            }
+        }
+        _ => ElevationState::Elevated,
+    };
     let app = start_worker(host, locale, Box::new(move || worker_wake.post()))?;
+    let mut controller = Controller::new(app, locale);
+    controller.model.elevation = elevation;
+    let (restart_send, restart_recv) = mpsc::channel();
     let state = State {
         theme: Cell::new(theme),
         frame: Cell::new(None),
@@ -221,8 +306,14 @@ pub fn run_window(host: Box<dyn Host>, locale: Locale) -> io::Result<()> {
         paint_failed: Cell::new(false),
         display_generation: Cell::new(0),
         monitor: Cell::new(null_mut()),
-        controller: RefCell::new(Controller::new(app, locale)),
+        controller: RefCell::new(controller),
         shell: ShellService::start(Arc::clone(&wake))?,
+        restart: instance
+            .filter(|_| elevation != ElevationState::Elevated)
+            .map(Instance::restart_args),
+        restart_send,
+        restart_recv,
+        activation: instance.map_or(0, |_| activation_message()),
         alive: Cell::new(true),
         modal: Cell::new(false),
         tooltip: RefCell::new(Tooltip::default()),
@@ -247,6 +338,10 @@ pub fn run_window(host: Box<dyn Host>, locale: Locale) -> io::Result<()> {
             return Err(io::Error::from_raw_os_error(error as i32));
         }
     }
+    if state.activation != 0 {
+        // SAFETY: The live window accepts only the registered, payload-free activation message.
+        unsafe { ChangeWindowMessageFilterEx(hwnd, state.activation, MSGFLT_ALLOW, null_mut()) };
+    }
     // SAFETY: The HWND is live and the flag selects its nearest monitor.
     state
         .monitor
@@ -258,6 +353,7 @@ pub fn run_window(host: Box<dyn Host>, locale: Locale) -> io::Result<()> {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
     }
+    apply_elevation(hwnd, &state, ElevationInput::Shown);
     message_loop(hwnd, &state)
 }
 
@@ -316,6 +412,21 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
     // SAFETY: The value is null or points to the state installed by run on this thread.
     let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State).as_ref() };
     match message {
+        id if let Some(state) = state
+            && id != 0
+            && id == state.activation
+            && wparam == 0
+            && lparam == 0 =>
+        {
+            // SAFETY: This thread owns the live window and holds no model borrow.
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            return 0;
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             paint(hwnd, state);
@@ -737,6 +848,9 @@ fn redraw(hwnd: HWND, state: &State) {
 
 fn drain_worker(hwnd: HWND, state: &State) {
     state.wake.begin_batch();
+    if let Ok(started) = state.restart_recv.try_recv() {
+        apply_elevation(hwnd, state, ElevationInput::Finished(started));
+    }
     let (mut changed, mut more, requests) = state.controller.borrow_mut().events(Instant::now());
     let session = sync_shell_session(state);
     for (index, (request_session, result)) in state
@@ -1006,6 +1120,7 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
         let now = Instant::now();
         match hit {
             Hit::ChooseFolder => return pick_folder(hwnd, state),
+            Hit::Restart => return apply_elevation(hwnd, state, ElevationInput::Retry),
             Hit::Header(column) => {
                 return apply_intent(hwnd, state, InputIntent::Sort(column), None);
             }
@@ -1023,6 +1138,45 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
     }
     arm_search(hwnd, state);
     update(hwnd, state);
+}
+
+fn apply_elevation(hwnd: HWND, state: &State, input: ElevationInput) {
+    let (action, changed) = {
+        let mut controller = state.controller.borrow_mut();
+        let previous = controller.model.elevation;
+        let intent = elevation_intent(previous, input);
+        controller.model.elevation = intent.state;
+        (intent.action, previous != intent.state)
+    };
+    match action {
+        ElevationAction::Launch => {
+            let args = state.restart.clone().expect("the instance can restart");
+            let outbox = state.restart_send.clone();
+            let wake = Arc::clone(&state.wake);
+            if thread::Builder::new()
+                .name("unhoard-elevation".into())
+                .spawn(move || {
+                    let started = matches!(restart_elevated(args), Ok(RestartResult::Started));
+                    if outbox.send(started).is_ok() {
+                        wake.post();
+                    }
+                })
+                .is_err()
+            {
+                apply_elevation(hwnd, state, ElevationInput::Finished(false));
+                return;
+            }
+        }
+        ElevationAction::Close => {
+            // SAFETY: This is the live main window's usual close message, with no payload.
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            return;
+        }
+        ElevationAction::None => {}
+    }
+    if changed {
+        update(hwnd, state);
+    }
 }
 
 fn pick_folder(hwnd: HWND, state: &State) {
@@ -1214,6 +1368,7 @@ fn click(hwnd: HWND, state: &State, point: Point) {
             controller.model.focus = match hit {
                 Hit::Back => Focus::Back,
                 Hit::ChooseFolder => Focus::ChooseFolder,
+                Hit::Restart => Focus::Restart,
                 // As in Explorer, the arrows go on moving the rows after a click on a header.
                 Hit::Header(_) | Hit::Drive(_) => Focus::List,
                 _ => Focus::Action,
@@ -1686,6 +1841,7 @@ mod tests {
         let window = Window {
             instance: null_mut(),
             hwnd: null_mut(),
+            class: wide("Unhoard.HostWindow"),
             wake: Some(Arc::clone(&wake)),
         };
         assert!(wake.attached());
