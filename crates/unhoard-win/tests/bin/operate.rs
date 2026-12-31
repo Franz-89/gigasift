@@ -146,8 +146,16 @@ impl Window {
 
     /// Moves a file to the Bin as an operation of its own, and refreshes as the worker does.
     fn remove(&mut self, name: &str) -> unhoard_app::removal::RemovalResult {
+        self.act_on(name, unhoard_app::removal::RemovalMode::Recycle)
+    }
+
+    fn act_on(
+        &mut self,
+        name: &str,
+        mode: unhoard_app::removal::RemovalMode,
+    ) -> unhoard_app::removal::RemovalResult {
         use unhoard_app::host::Host;
-        use unhoard_app::removal::{RemovalConsent, RemovalMode};
+        use unhoard_app::removal::RemovalConsent;
 
         let tree = &self.scan.outcome.as_ref().unwrap().tree;
         let node = tree
@@ -163,7 +171,7 @@ impl Window {
             .remove(
                 &mut self.scan,
                 &[request],
-                RemovalMode::Recycle,
+                mode,
                 Arc::default(),
                 &mut |_| Some(RemovalConsent::confirmed_by_user()),
             )
@@ -257,6 +265,47 @@ fn window_deletes_for_good_only_what_the_bin_refused() {
     assert_eq!((report.completed, report.undone, report.in_bin), (1, 0, 0));
     assert!(report.freed >= 8192 && !report.journal_failed);
     assert_eq!((report.can_free, report.can_delete), (0, 0));
+}
+
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn window_flow_moves_zips_and_frees_only_its_receipts() {
+    use unhoard_app::removal::{FollowUp::FreeFromBin, RemovalMode};
+
+    let disk = Disk::new();
+    let folder = disk.folder();
+    selection(&folder);
+    let sentinel = written(folder.join("sentinel.txt"), 8192);
+    let original = folder.join("zipped");
+    let zip = folder.join("zipped.zip");
+    let mut window = Window::new(&disk, &folder);
+    window.remove("sentinel.txt");
+    let mut report = window.act_on("zipped", RemovalMode::Zip);
+    if disk.file_system == "exFAT" {
+        // It keeps no time of the last change, so nothing is zipped there.
+        assert_eq!((report.completed, report.can_free), (0, 0));
+        assert!(there(&original) && !there(&zip));
+        return;
+    }
+    assert_eq!((report.completed, report.undone), (1, 0));
+    assert_eq!((report.can_free, report.can_delete), (1, 0));
+    assert!(there(&zip) && !there(&original) && report.written > 0);
+    let archived = snapshot(&zip);
+    let in_bin = |path: &Path| {
+        let entries = disk.entries().into_iter();
+        entries
+            .filter(|entry| entry.original == path.to_str().unwrap())
+            .count()
+    };
+    assert_eq!((in_bin(&original), in_bin(&sentinel)), (1, 1));
+
+    assert!(!window.follow_up(FreeFromBin, &mut report, "zipped", false));
+    assert_eq!((in_bin(&original), in_bin(&sentinel)), (1, 1));
+
+    assert!(window.follow_up(FreeFromBin, &mut report, "zipped", true));
+    assert_eq!((in_bin(&original), in_bin(&sentinel)), (0, 1));
+    assert!(snapshot(&zip) == archived);
+    assert_eq!((report.can_free, report.in_bin), (0, 0));
 }
 
 /// A folder of the disk, scanned.

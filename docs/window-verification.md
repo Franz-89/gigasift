@@ -28,15 +28,35 @@ Remove-Item Env:UNHOARD_MEASURE
 
 | Check | Desktop PC, Windows 10 x64 22H2 |
 | --- | --- |
-| Page p50 / p95 / p99 | 0.105 / 0.122 / 0.153 ms |
-| Cold page | 85.1 ms |
-| Frame p50 / p95 / p99 | 9.0 / 12.5 / 13.2 ms |
+| Page p50 / p95 / p99 | 0.105 / 0.144 / 0.170 ms |
+| Cold page | 80.6 ms |
+| Frame p50 / p95 / p99 | 9.3 / 12.9 / 13.8 ms |
 | First frame after sorting by Name | 8.8 ms |
+
+Measured on 2026-12-31, with the check boxes of stage 2 in every row.
 
 The live window was observed at 323 MB after a scan of 2.4 million files.
 
 The worker and WinHost check passed on GitHub on 2026-12-31. Repeat it with `virtual-disk.yml` and `only=scan`. The existing jobs run
 it on 4 KiB NTFS with and without administrator rights, and on exFAT and ReFS using folder walks.
+
+## Removal on a real Recycle Bin
+
+The Bin jobs of `virtual-disk.yml` (`only=bin`) call the window's host as its worker does, on
+virtual disks with NTFS, ReFS and exFAT. They never run on a developer's PC.
+
+| Test | What it shows |
+| --- | --- |
+| `window_removal_moves_and_logs_the_reviewed_item` | One item goes to the Bin and to the journal |
+| `window_frees_only_what_its_last_operation_moved` | Emptying asks first and leaves what an earlier operation moved |
+| `window_flow_moves_zips_and_frees_only_its_receipts` | The original of a zip is freed, the zip and an earlier item stay |
+| `window_deletes_for_good_only_what_the_bin_refused` | Nothing is deleted at the refusal, one item only after its own yes |
+
+exFAT keeps neither lasting file ids nor the time of the last change. There the window offers no
+emptying of the Bin and zips nothing, and the tests check that.
+
+`fixture_exercises_the_whole_removal_flow_in_memory` goes through the same steps, a cancelled zip
+and a failed refresh on the invented disks of the demo.
 
 ## Manual checks
 
@@ -72,3 +92,21 @@ each line: one fault, shares of the parent folder that put small files first, no
 | Open in Explorer | Asked, no fault reported |
 | Copy path | Asked, no fault reported |
 | Choose a folder | Asked, no fault reported |
+
+### Stage 2, removal
+
+To be tried by the user, first with the demo and then with the program on a dedicated temporary
+folder.
+
+| Check | Result |
+| --- | --- |
+| Nested selection kept between folders and search | Not tried yet |
+| Both permanent actions, refused once and accepted once | Not tried yet |
+| Zip cancelled while it runs | Not tried yet |
+| Refused refresh after an action, on Weather Kites | Not tried yet |
+| Operations journal by button and by row menu | Not tried yet |
+| Keyboard only | Not tried yet |
+| Narrator | Not tried yet |
+| High contrast | Not tried yet |
+| 150% scaling | Not tried yet |
+| Real program: one item to the Bin, one zip, one restore from Windows | Not tried yet |

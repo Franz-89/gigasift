@@ -192,7 +192,7 @@ impl Host for Fixture {
             if progress.is_cancelled() {
                 return Err(RemovalError::Cancelled);
             }
-            thread::sleep(Duration::from_millis(20));
+            pause(Duration::from_millis(20));
         }
         let places = [
             (REVIEW_SAMPLE + 4, PlaceKind::Locked),
@@ -238,7 +238,7 @@ impl Host for Fixture {
                 if progress.is_cancelled() {
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                pause(Duration::from_millis(20));
             }
             let cancelled = progress.is_cancelled();
             result.cancelled |= cancelled;
@@ -375,7 +375,7 @@ impl Host for Fixture {
                 if progress.is_cancelled() {
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                pause(Duration::from_millis(20));
             }
             if progress.is_cancelled() {
                 report.cancelled = true;
@@ -440,6 +440,151 @@ impl Host for Fixture {
             minute: 30,
         })
     }
+}
+
+/// What makes the demo slow enough to be watched. The tests need not wait for it.
+#[cfg(windows)]
+fn pause(time: Duration) {
+    if !cfg!(test) {
+        thread::sleep(time);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn fixture_exercises_the_whole_removal_flow_in_memory() {
+    use unhoard_actions::Choice;
+
+    struct Demo {
+        host: Fixture,
+        target: ScanTarget,
+        opened: OpenedScan,
+    }
+
+    impl Demo {
+        fn signals() -> ScanSignals {
+            ScanSignals {
+                progress: Arc::default(),
+                fallback: std::sync::mpsc::channel().0,
+            }
+        }
+
+        fn new(drive: u64) -> Self {
+            let mut host = Fixture::default();
+            let key = VolumeKey::new(drive);
+            let target = ScanTarget::Volume { key };
+            let opened = host.open_scan(&target, Self::signals()).unwrap();
+            Self {
+                host,
+                target,
+                opened,
+            }
+        }
+
+        fn there(&self, offset: u64) -> bool {
+            let tree = &self.opened.outcome.as_ref().unwrap().tree;
+            !tree.nodes_of(REVIEW_SAMPLE + offset).is_empty()
+        }
+
+        /// The files with these offsets from the first sample. `None` if the person said no.
+        fn remove(
+            &mut self,
+            offsets: &[u64],
+            mode: RemovalMode,
+            answer: impl Fn(&Progress) -> bool,
+        ) -> Option<RemovalResult> {
+            let tree = &self.opened.outcome.as_ref().unwrap().tree;
+            let requests: Vec<_> = offsets
+                .iter()
+                .map(|offset| Request {
+                    node: tree.nodes_of(REVIEW_SAMPLE + offset)[0],
+                    choice: Choice::Recycle,
+                })
+                .collect();
+            let progress = Arc::new(Progress::default());
+            let asked = Arc::clone(&progress);
+            let review = &mut |_: &ReviewDetails<'_, '_>| {
+                answer(&asked).then(RemovalConsent::confirmed_by_user)
+            };
+            self.host
+                .remove(&mut self.opened, &requests, mode, progress, review)
+                .unwrap()
+        }
+
+        fn follow_up(&mut self, kind: FollowUp, report: &mut RemovalResult, yes: bool) -> bool {
+            let review = &mut |details: &FollowUpDetails| {
+                assert_eq!(details.actions, 1);
+                yes.then(Irrevocable::confirmed_by_user)
+            };
+            self.host
+                .follow_up(&self.opened, kind, report, Arc::default(), review)
+                .unwrap()
+        }
+
+        fn refresh(&mut self) -> Result<(), HostError> {
+            self.host
+                .refresh_scan(&self.target, &mut self.opened, Self::signals())
+        }
+    }
+
+    let counts = |report: &RemovalResult| (report.completed, report.can_free, report.can_delete);
+    let yes = |_: &Progress| true;
+    let mut demo = Demo::new(2);
+
+    // A no at the first list changes nothing.
+    assert!(demo.remove(&[8], RemovalMode::Recycle, |_| false).is_none());
+    assert!(demo.host.edits.is_empty() && demo.host.history.operations.is_empty());
+
+    // A nested file goes to the Bin, which refuses the last one. The protected folder stays.
+    let mut report = demo.remove(&[1, 4, 8], RemovalMode::Recycle, yes).unwrap();
+    assert_eq!(counts(&report), (1, 1, 1));
+    // The one set aside, the protected folder and the file that the demo adds from it.
+    assert_eq!(report.undone, 3);
+    demo.refresh().unwrap();
+    assert!(!demo.there(1) && demo.there(4) && demo.there(8));
+
+    // Each of the two permanent actions deletes only after its own yes.
+    for kind in [FollowUp::FreeFromBin, FollowUp::DeleteSetAside] {
+        let freed = report.freed;
+        assert!(!demo.follow_up(kind, &mut report, false));
+        assert_eq!(report.freed, freed);
+        assert!(demo.follow_up(kind, &mut report, true));
+        assert!(report.freed > freed);
+    }
+    assert_eq!((report.can_free, report.can_delete), (0, 0));
+    demo.refresh().unwrap();
+    assert!(!demo.there(8));
+
+    // What is in use stays, and so does all that a cancelled zip had not reached.
+    let report = demo.remove(&[2], RemovalMode::Recycle, yes).unwrap();
+    assert_eq!((counts(&report), report.undone), ((0, 0, 0), 1));
+    let stop = |progress: &Progress| {
+        progress.cancel();
+        true
+    };
+    let report = demo.remove(&[0], RemovalMode::Zip, stop).unwrap();
+    assert!(report.cancelled && report.written == 0);
+    assert_eq!(counts(&report), (0, 0, 0));
+    let report = demo.remove(&[0], RemovalMode::Zip, yes).unwrap();
+    assert!(report.completed == 1 && report.written > 0 && report.in_bin == 0);
+    demo.refresh().unwrap();
+    assert!(!demo.there(0) && demo.there(2) && demo.there(100));
+
+    // Two of the first action, one for each permanent one, one in use and one zip.
+    let history = demo.host.action_history().unwrap();
+    assert_eq!(history.operations.len(), 6);
+    assert!(
+        history
+            .operations
+            .iter()
+            .all(|entry| entry.ending.is_some())
+    );
+
+    // The result does not depend on a refresh that fails.
+    let mut demo = Demo::new(1);
+    let report = demo.remove(&[8], RemovalMode::Recycle, yes).unwrap();
+    assert_eq!(counts(&report), (1, 1, 0));
+    assert!(matches!(demo.refresh(), Err(HostError::AccessDenied)));
 }
 
 #[cfg(all(test, windows))]
@@ -566,7 +711,7 @@ fn scan(target: &ScanTarget, signals: ScanSignals, refresh: bool) -> Result<Open
     progress.set_bytes_total(limit * 4096);
     for batch in 0..20 {
         check()?;
-        thread::sleep(Duration::from_millis(100));
+        pause(Duration::from_millis(100));
         check()?;
         if refresh && batch == 4 && drive.is_some_and(|(index, _)| index == 1) {
             return Err(HostError::AccessDenied);
