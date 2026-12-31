@@ -1,11 +1,15 @@
 //! Window labels and date formats.
 
+mod suggestion;
+
 use unhoard_actions::{
     Action, Failure, ItemWarning, Logged, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip,
     Status, Stop, Warning as GuardWarning,
 };
 use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
+
+pub use suggestion::{SuggestionText, level_title, suggestion_text};
 
 use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
