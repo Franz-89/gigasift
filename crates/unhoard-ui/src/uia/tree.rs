@@ -1,6 +1,7 @@
 use unhoard_app::{
     CheckState, Phase, RowKey, ScanProgress, ViewState, Viewport,
     host::VolumeKey,
+    removal::ReviewId,
     text::{Locale, TextKey, text},
 };
 
@@ -29,6 +30,10 @@ pub enum AccessId {
     Row(RowKey),
     CheckBox(RowKey),
     ClearSelection(u64),
+    ReviewModes,
+    ReviewList,
+    ReviewRow(ReviewId, u64),
+    ReviewConfirm(ReviewId),
     Text(u16),
 }
 
@@ -36,6 +41,8 @@ pub enum AccessId {
 pub enum AccessKind {
     Window,
     Button,
+    Radio,
+    Group,
     Edit,
     Header,
     List,
@@ -93,7 +100,7 @@ pub struct AccessLayout {
     pub row_height: i32,
     pub check_bounds: Option<AccessBounds>,
     pub can_use_rows: bool,
-    pub total_drives: u64,
+    pub list_total: u64,
     pub native_focus: bool,
     pub search_hit: Option<AccessBounds>,
     pub status: String,
@@ -134,7 +141,7 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
     let list = layout
         .nodes
         .iter()
-        .find(|node| node.tab == Some(Focus::List))
+        .find(|node| matches!(node.kind, AccessKind::Tree | AccessKind::List))
         .map(|node| node.id);
     let mut nodes = vec![AccessNode::new(
         AccessId::Root,
@@ -235,8 +242,8 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                 nodes.extend(checkbox);
             }
         }
-        Some(AccessId::List { drives: true, .. }) => {
-            total = layout.total_drives;
+        Some(AccessId::List { drives: true, .. } | AccessId::ReviewList) => {
+            total = layout.list_total;
         }
         _ => {}
     }
@@ -337,12 +344,18 @@ pub fn accessibility_intent(
     snapshot: &AccessSnapshot,
     action: AccessAction,
 ) -> Option<InputIntent> {
+    use crate::review::ReviewControl;
     use AccessAction::*;
     use AccessId::*;
     let node = snapshot.node(action.target()).filter(|node| node.enabled)?;
     Some(match (action, node.id) {
-        (Focus(_), Root) => InputIntent::SetFocus(crate::input::Focus::List),
+        (Focus(_), Root) => InputIntent::SetFocus(if snapshot.node(ReviewList).is_some() {
+            crate::input::Focus::Review(ReviewControl::Back)
+        } else {
+            crate::input::Focus::List
+        }),
         (Focus(_), Row(key)) => InputIntent::FocusRow(key),
+        (Focus(_) | Select(_), ReviewRow(id, rank)) => InputIntent::FocusReviewRow(id, rank),
         (Select(_), Row(key)) => InputIntent::Current(key),
         (Toggle(_), CheckBox(row)) => InputIntent::Check {
             row,
@@ -352,17 +365,21 @@ pub fn accessibility_intent(
         (Focus(_), _) => InputIntent::SetFocus(node.tab?),
         (Invoke(_), Drive(key)) => InputIntent::OpenDrive(key),
         (Invoke(_), ClearSelection(generation)) => InputIntent::ClearSelection(generation),
+        (Invoke(_), ReviewConfirm(id)) => InputIntent::ConfirmReview(id),
+        (Select(_), Control(crate::input::Focus::Review(ReviewControl::Mode(_)))) => {
+            InputIntent::Press(node.tab?)
+        }
         (Invoke(_), _) if matches!(node.kind, AccessKind::Button | AccessKind::Header) => {
             InputIntent::Press(node.tab?)
         }
         (Open(_, open), Row(key)) if node.open.is_some() => InputIntent::SetOpen { row: key, open },
         (Menu(_), Row(key)) => InputIntent::RowMenu(Some(key)),
-        (Scroll(_, percent), List { .. }) if (0.0..=100.0).contains(&percent) => {
+        (Scroll(_, percent), List { .. } | ReviewList) if (0.0..=100.0).contains(&percent) => {
             InputIntent::ScrollTo(
                 (snapshot.scroll().end() as f64 * (percent / 100.0)).round() as u64
             )
         }
-        (ScrollBy(_, amount), List { .. }) => InputIntent::ScrollTo(
+        (ScrollBy(_, amount), List { .. } | ReviewList) => InputIntent::ScrollTo(
             snapshot
                 .viewport
                 .first

@@ -50,6 +50,10 @@ impl Selection {
         true
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
     pub(crate) fn requests(&self, generation: u64, choice: Choice) -> Vec<Request> {
         if self.generation != generation {
             return Vec::new();

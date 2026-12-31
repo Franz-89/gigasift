@@ -25,7 +25,7 @@ fn snapshot(row: AccessId, items: u64) -> Arc<AccessSnapshot> {
             row_height: 24,
             check_bounds: None,
             can_use_rows: false,
-            total_drives: 0,
+            list_total: 0,
             native_focus: false,
             search_hit: None,
             status: String::new(),

@@ -12,7 +12,7 @@ use unhoard_core::{scan::Progress, tree::Tree};
 
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
-use crate::removal::{RemovalConsent, RemovalError, ReviewId, ReviewPage, ReviewSummary};
+use crate::removal::{RemovalConsent, ReviewId, ReviewPage, ReviewSummary};
 use crate::rows::{FolderRows, RowKey, SortOrder, Viewport};
 use crate::search::{BATCH, Search};
 use crate::selection::Selection;
@@ -227,14 +227,17 @@ impl Worker<'_> {
     }
 
     fn review(&mut self, action: Action, inbox: &Receiver<Action>, next: &mut Option<Action>) {
-        let Command::Review { mode, .. } = action.command else {
+        let Command::Review {
+            mode,
+            limit,
+            row_if_empty,
+            ..
+        } = action.command
+        else {
             unreachable!();
         };
         let id = action.review_id.expect("review id");
         let progress = action.progress.expect("review progress");
-        let limit = action
-            .viewport
-            .map_or(FIRST_PAGE.limit, |request| request.viewport.limit);
         let shared = self.shared;
         let events = self.events;
         let current = || shared.review_is_pending(id);
@@ -243,12 +246,24 @@ impl Worker<'_> {
             && self.active(id.session)
             && self.can_change_rows()
             && current()
-            && let Some(selection) = &mut self.selection
         {
+            if let Some(row) = row_if_empty
+                && self.selection.as_ref().is_some_and(Selection::is_empty)
+            {
+                self.toggle_checked(row, false);
+                if self.dirty {
+                    self.update_viewport();
+                    self.publish_page();
+                }
+            }
+            let Some(selection) = &mut self.selection else {
+                events.emit(id.session, Event::ReviewFinished { id, error });
+                return;
+            };
             let requests = selection.requests(id.generation, mode.choice());
             if !requests.is_empty() {
                 let scan = self.scan.as_mut().expect("live scan");
-                error = self
+                let result = self
                     .host
                     .remove(scan, &requests, mode, progress, &mut |review| {
                         if !current() {
@@ -265,12 +280,12 @@ impl Worker<'_> {
                         let has_items = !review.prepared.plan.items().is_empty();
                         let consent =
                             events.wait_for_review(shared, inbox, id, has_items, page, next)?;
+                        // Even an action that stops halfway has changed what was selected.
                         self.dirty |= selection.clear(id.generation);
                         events.emit(id.session, Event::ReviewStarted { id });
                         Some(consent)
-                    })
-                    .err()
-                    .filter(|error| *error != RemovalError::Cancelled);
+                    });
+                error = result.err();
             }
         }
         events.emit(id.session, Event::ReviewFinished { id, error });

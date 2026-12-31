@@ -11,7 +11,7 @@ use unhoard_core::scan::{FullScanReason, Method, Progress};
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::removal::{RemovalError, RemovalMode, ReviewId, ReviewPage};
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
-use crate::selection::{CheckState, SelectionSummary};
+use crate::selection::SelectionSummary;
 use crate::text::{Locale, TextKey, text};
 use crate::worker::ProgressClock;
 
@@ -25,19 +25,46 @@ pub enum Command {
     Open(ScanTarget),
     Refresh,
     Cancel,
-    Search { query: String },
+    Search {
+        query: String,
+    },
     Viewport(Viewport),
-    SetOpen { row: RowKey, open: bool },
+    SetOpen {
+        row: RowKey,
+        open: bool,
+    },
     SetSort(SortOrder),
     SetCurrent(RowKey),
-    ToggleChecked { row: RowKey, make_current: bool },
-    ClearSelection { generation: u64 },
-    Review { generation: u64, mode: RemovalMode },
-    ReviewPage { id: ReviewId, viewport: Viewport },
-    AnswerReview { id: ReviewId, accept: bool },
+    ToggleChecked {
+        row: RowKey,
+        make_current: bool,
+    },
+    ClearSelection {
+        generation: u64,
+    },
+    Review {
+        generation: u64,
+        mode: RemovalMode,
+        limit: u16,
+        row_if_empty: Option<RowKey>,
+    },
+    ReviewPage {
+        id: ReviewId,
+        viewport: Viewport,
+    },
+    AnswerReview {
+        id: ReviewId,
+        accept: bool,
+    },
     Navigate(RowMove),
-    OpenBranch { row: Option<RowKey>, toggle: bool },
-    RowPath { row: RowKey, action: PathAction },
+    OpenBranch {
+        row: Option<RowKey>,
+        toggle: bool,
+    },
+    RowPath {
+        row: RowKey,
+        action: PathAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -466,6 +493,14 @@ impl WindowApp {
         }
     }
 
+    pub fn cancel_review(&mut self) {
+        self.invalidate_review();
+    }
+
+    pub fn review_id(&self) -> Option<ReviewId> {
+        self.review.as_ref().map(|(id, _)| *id)
+    }
+
     fn invalidate_review(&mut self) -> bool {
         if let Some((id, progress)) = &self.review {
             if self.shared.review.compare_exchange(
@@ -657,11 +692,6 @@ impl WindowApp {
             Event::ReviewStarted { .. } => {
                 self.view.review = None;
                 self.view.selection = SelectionSummary::default();
-                if let Some(page) = &mut self.view.page {
-                    for row in &mut page.rows {
-                        row.check = CheckState::Empty;
-                    }
-                }
             }
             Event::ReviewFinished { .. } => {
                 self.shared.review.store(0, Ordering::Release);

@@ -1,4 +1,6 @@
-use unhoard_app::{Command, PathAction, RowKey, RowMove, SortColumn, SortOrder};
+use unhoard_app::{Command, PathAction, RowKey, RowMove, SortColumn, SortOrder, removal::ReviewId};
+
+pub use crate::review::ReviewControl;
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum Focus {
@@ -11,6 +13,8 @@ pub enum Focus {
     #[default]
     List,
     ClearSelection,
+    ReviewSelection,
+    Review(ReviewControl),
 }
 
 impl Focus {
@@ -24,6 +28,8 @@ impl Focus {
             Self::Header(column) => 5 + column as u8,
             Self::List => 10,
             Self::ClearSelection => 11,
+            Self::ReviewSelection => 12,
+            Self::Review(control) => 13 + control.order(),
         }
     }
 }
@@ -37,6 +43,7 @@ pub enum Key {
     ContextMenu,
     Find,
     Escape,
+    AltLeft,
     Refresh,
 }
 
@@ -55,6 +62,9 @@ pub enum InputIntent {
     Tab { backwards: bool },
     Press(Focus),
     ScrollTo(u64),
+    ConfirmReview(ReviewId),
+    FocusReviewRow(ReviewId, u64),
+    ReviewDetails,
     SetFocus(Focus),
     FocusDrive(unhoard_app::host::VolumeKey),
     OpenDrive(unhoard_app::host::VolumeKey),
@@ -93,7 +103,12 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
         Key::Enter | Key::Space
             if matches!(
                 state.focus,
-                Back | ChooseFolder | Action | Restart | Header(_) | Focus::ClearSelection
+                Back | ChooseFolder
+                    | Action
+                    | Restart
+                    | Header(_)
+                    | Focus::ClearSelection
+                    | ReviewSelection
             ) || list && state.drives =>
         {
             Press(state.focus)

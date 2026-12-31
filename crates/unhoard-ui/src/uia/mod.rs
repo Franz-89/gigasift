@@ -260,10 +260,12 @@ impl Events {
                 .flatten(),
             ..Default::default()
         };
-        let current =
-            |s: &AccessSnapshot| s.nodes.iter().find(|node| node.current).map(|node| node.id);
-        changes.selection = current(&snapshot)
-            .filter(|id| Some(*id) != current(&old) && changes.focus != Some(*id));
+        changes.selection = snapshot.nodes.iter().find_map(|node| {
+            (node.current
+                && changes.focus != Some(node.id)
+                && old.node(node.id).is_none_or(|old| !old.current))
+            .then_some(node.id)
+        });
         let label = |key| text(snapshot.locale, key);
         let mut messages = Vec::new();
         if snapshot.generation.is_some() && snapshot.generation != old.generation {

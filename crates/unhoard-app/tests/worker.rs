@@ -37,6 +37,8 @@ fn request_review(h: &mut Harness, mode: RemovalMode) {
     h.submit(Command::Review {
         generation: h.app.view().scan.unwrap().generation,
         mode,
+        limit: 24,
+        row_if_empty: None,
     });
 }
 
@@ -171,6 +173,8 @@ fn consent_blocks_new_work(read_started: bool) {
         Command::Review {
             generation: before.scan.unwrap().generation,
             mode: RemovalMode::Zip,
+            limit: 24,
+            row_if_empty: None,
         },
         Command::Refresh,
         Command::Open(target(2)),
@@ -316,6 +320,7 @@ fn a_stale_or_repeated_confirmation_never_executes() {
         Call::Executed(RemovalMode::Zip)
     ));
     assert!(h.calls.try_recv().is_err());
+    assert_eq!(h.app.view().selection.count, 0);
 }
 
 #[test]
@@ -349,7 +354,9 @@ fn refresh_drive_change_and_restart_clear_the_selection() {
     assert_eq!(
         h.app.submit(Command::Review {
             generation: page.generation,
-            mode: RemovalMode::Recycle
+            mode: RemovalMode::Recycle,
+            limit: 24,
+            row_if_empty: None,
         }),
         Submit::Ignored
     );

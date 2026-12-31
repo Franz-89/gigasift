@@ -1,6 +1,7 @@
 use unhoard_app::{
     Phase, Problem, SearchState, SortColumn,
     host::{ScanTarget, VolumeInfo, VolumeKey},
+    removal::ReviewId,
     text::{TextKey, selection_status, space_status, text, volume_fill, volume_sizes},
 };
 
@@ -11,6 +12,7 @@ use crate::{
     input::Focus,
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, Model},
+    review::{ReviewControl, ReviewLayout},
     theme::{Color, Theme},
     tooltip::Help,
     uia::scan_items,
@@ -36,6 +38,9 @@ pub(crate) enum Hit {
     Cancel,
     Retry,
     ClearSelection(u64),
+    ReviewSelection,
+    Review(ReviewControl),
+    ConfirmReview(ReviewId),
     Drive(VolumeKey),
 }
 
@@ -72,6 +77,8 @@ pub(crate) struct Layout {
     pub notices: Rect,
     pub status: Rect,
     clear_selection: Option<(Rect, u64)>,
+    review_selection: Option<Rect>,
+    pub review: Option<ReviewLayout>,
     notice_lines: Vec<String>,
     status_lines: Vec<String>,
     help: Vec<Help>,
@@ -87,7 +94,11 @@ impl Layout {
     ) -> Self {
         let error = controller.model.view.error;
         let mut layout = Self::new(size, dpi, &controller.model, measure);
-        controller.geometry(layout.grid.limit, layout.volume_limit);
+        if let Some(review) = &layout.review {
+            controller.review_geometry(review.limit);
+        } else {
+            controller.geometry(layout.grid.limit, layout.volume_limit);
+        }
         if controller.model.view.error != error {
             // A failed viewport request adds a notice that changes the row capacity.
             layout = Self::new(size, dpi, &controller.model, measure);
@@ -188,6 +199,19 @@ impl Layout {
             let left = status.left + STATUS_INSET;
             let rect = Rect::new(left, bottom - 35.0, left + width, bottom - 7.0);
             (rect, generation)
+        });
+        let review_selection = clear_selection.map(|(clear, _)| {
+            let width = measure
+                .styled_width(&text(model.locale, TextKey::Review), TextStyle::Center)
+                .ceil()
+                + 24.0;
+            let right = status.right - STATUS_INSET;
+            Rect::new(
+                (right - width).max(clear.right + GAP),
+                clear.top,
+                right,
+                clear.bottom,
+            )
         });
         let mut help = Vec::new();
         if selection.is_none()
@@ -315,6 +339,16 @@ impl Layout {
             notices,
             status,
             clear_selection,
+            review_selection,
+            review: model.review.as_ref().map(|review| {
+                ReviewLayout::new(
+                    Rect::new(22.0, 15.0, width - 22.0, height - 14.0),
+                    dpi,
+                    model.locale,
+                    review,
+                    measure,
+                )
+            }),
             notice_lines,
             status_lines,
             help,
@@ -366,6 +400,27 @@ impl Layout {
             }
         };
         let label = |key| text(model.locale, key);
+        if let (Some(layout), Some(review)) = (&self.review, &model.review) {
+            return AccessLayout {
+                locale: model.locale,
+                window,
+                nodes: layout.access_nodes(model, review, |rect| bounds(rect, false)),
+                focus: focus.then_some(model.focus),
+                viewport: unhoard_app::Viewport {
+                    first: review.scroll.first,
+                    limit: layout.limit,
+                },
+                row_bounds: bounds(layout.body, false),
+                row_height: 0,
+                check_bounds: None,
+                can_use_rows: false,
+                list_total: review.scroll.total,
+                native_focus: false,
+                search_hit: None,
+                status: label(TextKey::Review),
+                notices: review.notice(model.locale),
+            };
+        }
         let mut nodes = Vec::new();
         let order = self.focus_order(model);
         let list = List {
@@ -470,6 +525,15 @@ impl Layout {
                 ClearSelection(generation),
                 rect,
                 TextKey::ClearSelection,
+                AccessKind::Button,
+            );
+        }
+        if let Some(rect) = self.review_selection {
+            control(
+                Focus::ReviewSelection,
+                Control(Focus::ReviewSelection),
+                rect,
+                TextKey::Review,
                 AccessKind::Button,
             );
         }
@@ -616,7 +680,7 @@ impl Layout {
             row_height: dpi.pixels(self.grid.row_height),
             check_bounds: Some(bounds(self.grid.checkbox(0), false)),
             can_use_rows: model.can_use_rows(),
-            total_drives: model.volumes.total,
+            list_total: model.volumes.total,
             native_focus,
             search_hit: model.can_search().then(|| bounds(self.search, false)),
             status,
@@ -625,6 +689,9 @@ impl Layout {
     }
 
     pub fn focus_order(&self, model: &Model) -> Vec<Focus> {
+        if let (Some(layout), Some(review)) = (&self.review, &model.review) {
+            return layout.focus_order(review);
+        }
         [
             (!model.choose).then_some(Focus::Back),
             (self.choose_folder.is_some() && model.can_choose_folder())
@@ -652,10 +719,20 @@ impl Layout {
             .then_some(Focus::List),
         )
         .chain(self.clear_selection.map(|_| Focus::ClearSelection))
+        .chain(
+            (self.review_selection.is_some() && model.can_review())
+                .then_some(Focus::ReviewSelection),
+        )
         .collect()
     }
 
     pub fn focus_hit(&self, model: &Model, focus: Focus) -> Option<Hit> {
+        if let Some(review) = &model.review {
+            return match focus {
+                Focus::Review(control) => ReviewLayout::focus_hit(review, control),
+                _ => None,
+            };
+        }
         match focus {
             Focus::Back if !model.choose => Some(Hit::Back),
             Focus::ChooseFolder if self.choose_folder.is_some() && model.can_choose_folder() => {
@@ -665,6 +742,7 @@ impl Layout {
             Focus::ClearSelection => self
                 .clear_selection
                 .map(|(_, generation)| Hit::ClearSelection(generation)),
+            Focus::ReviewSelection if model.can_review() => Some(Hit::ReviewSelection),
             Focus::Restart
                 if self.restart.is_some() && model.elevation == ElevationState::Ready =>
             {
@@ -684,6 +762,9 @@ impl Layout {
     }
 
     pub fn help_at(&self, model: &Model, point: Point, measure: &mut Text) -> Option<Help> {
+        if let (Some(layout), Some(review)) = (&self.review, &model.review) {
+            return layout.help(review, layout.rank_at(review, point)?);
+        }
         self.help
             .iter()
             .find(|help| help.anchor.contains(point))
@@ -695,8 +776,17 @@ impl Layout {
     }
 
     pub fn hit(&self, model: &Model, point: Point) -> Option<Hit> {
+        if let (Some(layout), Some(review)) = (&self.review, &model.review) {
+            return layout.hit(review, point);
+        }
         if self.action.contains(point) && self.action_enabled {
             Some(self.action_kind)
+        } else if model.can_review()
+            && self
+                .review_selection
+                .is_some_and(|rect| rect.contains(point))
+        {
+            Some(Hit::ReviewSelection)
         } else if let Some((rect, generation)) = self.clear_selection
             && rect.contains(point)
         {
@@ -774,7 +864,7 @@ fn volume_labels(model: &Model, volume: &VolumeInfo) -> [String; 4] {
     [name, total, used, free]
 }
 
-fn wrap(message: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+pub(crate) fn wrap(message: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in message.split_whitespace() {
@@ -882,6 +972,9 @@ pub(crate) fn paint(
     pointer: Pointer,
 ) -> windows_core::Result<()> {
     gfx.begin(theme);
+    if let (Some(layout), Some(review)) = (&layout.review, &model.review) {
+        return layout.paint(gfx, model, review, theme, pointer);
+    }
     let hovered = pointer.point.and_then(|point| layout.hit(model, point));
     if model.choose {
         paint_volumes(gfx, layout, model, theme, hovered, pointer.pressed)?;
@@ -916,6 +1009,21 @@ pub(crate) fn paint(
                 pointer.pressed,
             ),
             model.focus_indicator(Focus::ClearSelection),
+        )?;
+    }
+    if let Some(rect) = layout.review_selection {
+        button(
+            gfx,
+            rect,
+            &text(model.locale, TextKey::Review),
+            theme,
+            Visual::new(
+                Hit::ReviewSelection,
+                model.can_review(),
+                hovered,
+                pointer.pressed,
+            ),
+            model.focus_indicator(Focus::ReviewSelection),
         )?;
     }
     paint_top(gfx, layout, model, theme, native_search)?;
@@ -1048,7 +1156,7 @@ fn paint_top(
 }
 
 #[derive(Clone, Copy)]
-enum Visual {
+pub(crate) enum Visual {
     Rest,
     Hover,
     Pressed,
@@ -1056,7 +1164,7 @@ enum Visual {
 }
 
 impl Visual {
-    fn new(hit: Hit, enabled: bool, hovered: Option<Hit>, pressed: Option<Hit>) -> Self {
+    pub(crate) fn new(hit: Hit, enabled: bool, hovered: Option<Hit>, pressed: Option<Hit>) -> Self {
         if !enabled {
             Self::Disabled
         } else if hovered != Some(hit) {
@@ -1117,6 +1225,36 @@ fn button(
     };
     panel(gfx, rect, BUTTON_RADIUS, fill, rim, stroke);
     gfx.styled(label, padded(rect), TextStyle::Center, ink)
+}
+
+pub(crate) fn button_lines(
+    gfx: &mut Graphics,
+    rect: Rect,
+    labels: &[String],
+    theme: Theme,
+    visual: Visual,
+    focused: bool,
+    default: bool,
+) -> windows_core::Result<()> {
+    let (fill, rim, ink) = visual.colors(theme);
+    let (rim, stroke) = if focused {
+        (focus_color(theme, fill, ink), 2.0)
+    } else if default {
+        (theme.text, 2.0)
+    } else {
+        (rim, 1.0)
+    };
+    panel(gfx, rect, BUTTON_RADIUS, fill, rim, stroke);
+    let offset = (rect.height() - labels.len() as f32 * LINE) / 2.0;
+    for (index, label) in labels.iter().enumerate() {
+        gfx.styled(
+            label,
+            line(rect, offset + index as f32 * LINE, LINE),
+            TextStyle::Center,
+            ink,
+        )?;
+    }
+    Ok(())
 }
 
 fn paint_volumes(
@@ -1340,7 +1478,7 @@ fn paint_bottom(gfx: &mut Graphics, layout: &Layout, theme: Theme) -> windows_co
     Ok(())
 }
 
-fn line(rect: Rect, offset: f32, height: f32) -> Rect {
+pub(crate) fn line(rect: Rect, offset: f32, height: f32) -> Rect {
     Rect::new(
         rect.left,
         rect.top + offset,

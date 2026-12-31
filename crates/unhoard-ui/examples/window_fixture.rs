@@ -1,5 +1,7 @@
 #[cfg(windows)]
-use std::{io, thread, time::Duration};
+use std::{io, sync::Arc, thread, time::Duration};
+#[cfg(windows)]
+use unhoard_actions::{PlaceKind, Request};
 #[cfg(windows)]
 use unhoard_app::{
     display::display_name,
@@ -7,15 +9,19 @@ use unhoard_app::{
         Host, HostError, LocalDateTime, OpenedScan, ScanSignals, ScanTarget, SkippedVolume,
         VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
     },
+    removal::{RemovalConsent, RemovalError, RemovalMode, ReviewDetails},
     text::Locale,
 };
 #[cfg(windows)]
 use unhoard_core::{
     record::{Flags, Link, Record},
-    scan::{Method, ScanOutcome},
+    scan::{Method, Progress, ScanOutcome},
     snapshot::SnapshotMeta,
     tree::TreeBuilder,
 };
+#[cfg(windows)]
+#[path = "support/review.rs"]
+mod review;
 #[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -41,7 +47,13 @@ fn main() {
 }
 
 #[cfg(windows)]
-struct Fixture;
+#[derive(Default)]
+struct Fixture {
+    confirmed: usize,
+}
+
+#[cfg(windows)]
+const REVIEW_SAMPLE: u64 = 1_000_000;
 
 #[cfg(windows)]
 const DRIVES: [(&str, &str, &str); 3] = [
@@ -52,7 +64,7 @@ const DRIVES: [(&str, &str, &str); 3] = [
 
 #[cfg(windows)]
 fn fixture_host() -> Box<dyn Host> {
-    Box::new(Fixture)
+    Box::new(Fixture::default())
 }
 
 #[cfg(windows)]
@@ -106,6 +118,30 @@ impl Host for Fixture {
         Ok(())
     }
 
+    fn remove(
+        &mut self,
+        scan: &mut OpenedScan,
+        requests: &[Request],
+        mode: RemovalMode,
+        progress: Arc<Progress>,
+        review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
+    ) -> Result<(), RemovalError> {
+        for _ in 0..15 {
+            if progress.is_cancelled() {
+                return Err(RemovalError::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let places = [
+            (REVIEW_SAMPLE + 4, PlaceKind::Locked),
+            (REVIEW_SAMPLE + 6, PlaceKind::Synced),
+        ];
+        self.confirmed += usize::from(review::offer(
+            scan, requests, &places, mode, &progress, review,
+        )?);
+        Ok(())
+    }
+
     fn display_path(&self, parts: &[Vec<u8>]) -> String {
         parts
             .iter()
@@ -149,6 +185,63 @@ fn scan(target: &ScanTarget, signals: ScanSignals, refresh: bool) -> Result<Open
     let limit = if wide { 300_000 } else { 200 };
     let root = drive.map_or("Sample folder", |(_, (root, _, _))| root);
     let mut builder = TreeBuilder::new(1, root.as_bytes());
+    for (offset, parent, name, size, flags) in [
+        (
+            0,
+            1,
+            "Winter workshop illustrations and original source materials for the travelling exhibition",
+            0,
+            Flags::DIRECTORY,
+        ),
+        (1, REVIEW_SAMPLE, "Plate proofs", 6 << 30, Flags::default()),
+        (2, 1, "Delivery copy in use", 0, Flags::DIRECTORY),
+        (
+            3,
+            REVIEW_SAMPLE + 2,
+            "Catalog plates",
+            3 << 30,
+            Flags::default(),
+        ),
+        (4, 1, "Protected studio files", 0, Flags::DIRECTORY),
+        (5, REVIEW_SAMPLE + 4, "Settings", 2 << 30, Flags::default()),
+        (6, 1, "Cloud working copies", 0, Flags::DIRECTORY),
+        (7, REVIEW_SAMPLE + 6, "Synced proof", 1 << 30, Flags::CLOUD),
+        (
+            8,
+            1,
+            "Single contact sheet.jpg",
+            512 << 20,
+            Flags::default(),
+        ),
+        (9, 1, "Shared prints", 0, Flags::DIRECTORY),
+        (10, 1, "Reference prints", 0, Flags::DIRECTORY),
+    ] {
+        add(
+            &mut builder,
+            REVIEW_SAMPLE + offset,
+            parent,
+            name.as_bytes(),
+            size,
+            flags,
+        );
+    }
+    builder.add(&Record {
+        file_id: REVIEW_SAMPLE + 11,
+        links: &[
+            Link {
+                parent_id: REVIEW_SAMPLE + 9,
+                name: b"Print.png",
+            },
+            Link {
+                parent_id: REVIEW_SAMPLE + 10,
+                name: b"Reference.png",
+            },
+        ],
+        logical: 768 << 20,
+        allocated: 768 << 20,
+        modified: 1_589_448_600,
+        flags: Flags::default(),
+    });
     progress.set_bytes_total(limit * 4096);
     for batch in 0..20 {
         check()?;

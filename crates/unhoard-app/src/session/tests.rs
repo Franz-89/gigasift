@@ -42,7 +42,9 @@ fn an_answer_for_the_pending_id_is_ignored_before_its_page_is_seen() {
     assert_eq!(
         app.submit(Command::Review {
             generation: 1,
-            mode: RemovalMode::Recycle
+            mode: RemovalMode::Recycle,
+            limit: 24,
+            row_if_empty: None,
         }),
         Submit::Accepted
     );

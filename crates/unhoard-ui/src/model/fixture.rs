@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -13,16 +13,31 @@ use unhoard_app::{
         Host, HostError, LocalDateTime, OpenedScan, ScanSignals, SkippedVolume, VolumeInfo,
         VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
     },
+    removal::{RemovalConsent, RemovalError, RemovalMode, ReviewDetails},
     start_worker,
 };
 use unhoard_core::{
     record::{Flags, Link, Record},
-    scan::{Method, ScanOutcome},
+    scan::{Method, Progress, ScanOutcome},
     snapshot::SnapshotMeta,
     tree::TreeBuilder,
 };
 
 use super::*;
+use unhoard_actions::{PlaceKind, Request};
+
+#[path = "../../examples/support/review.rs"]
+mod review_fixture;
+
+const LONG_FOLDER: &str =
+    "Winter workshop illustrations and original source materials for the travelling exhibition";
+
+#[derive(Default)]
+struct ReviewFixture {
+    confirmations: Arc<AtomicUsize>,
+    gate: Option<Arc<AtomicBool>>,
+    fail_after_confirmation: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct Fixture {
@@ -36,6 +51,7 @@ pub(crate) struct Fixture {
     leading_rows: u64,
     walk: bool,
     selection_folders: bool,
+    removal: Option<ReviewFixture>,
 }
 
 impl Host for Fixture {
@@ -100,9 +116,62 @@ impl Host for Fixture {
         let mut builder = TreeBuilder::new(1, b"Sample archive from the winter workshop");
         if let Some(count) = self.wide_rows {
             for id in 2..count + 2 {
-                let name = format!("Row {id:06}");
+                let name = if self.removal.is_some() && id == count + 1 {
+                    "a\u{202e}b".into()
+                } else {
+                    format!("Row {id:06}")
+                };
                 add(&mut builder, id, 1, name.as_bytes(), id, false);
             }
+        } else if self.removal.is_some() {
+            add(&mut builder, 2, 1, LONG_FOLDER.as_bytes(), 0, true);
+            add(&mut builder, 3, 2, b"Plate proofs", 8 << 20, false);
+            add(
+                &mut builder,
+                4,
+                1,
+                b"Protected working files",
+                4 << 20,
+                false,
+            );
+            add(
+                &mut builder,
+                5,
+                1,
+                b"Single contact sheet.jpg",
+                2 << 20,
+                false,
+            );
+            builder.add(&Record {
+                file_id: 6,
+                links: &[Link {
+                    parent_id: 1,
+                    name: b"Working copy in the cloud",
+                }],
+                logical: 1 << 20,
+                allocated: 1 << 20,
+                modified: 3,
+                flags: Flags::CLOUD,
+            });
+            add(&mut builder, 7, 1, b"Shared prints", 0, true);
+            add(&mut builder, 8, 1, b"Reference prints", 0, true);
+            builder.add(&Record {
+                file_id: 9,
+                links: &[
+                    Link {
+                        parent_id: 7,
+                        name: b"Print.png",
+                    },
+                    Link {
+                        parent_id: 8,
+                        name: b"Reference.png",
+                    },
+                ],
+                logical: 4 << 20,
+                allocated: 4 << 20,
+                modified: 3,
+                flags: Flags::default(),
+            });
         } else {
             add(&mut builder, 2, 1, b"Studio", 0, true);
             add(&mut builder, 3, 2, b"archive master", 48 << 30, false);
@@ -190,6 +259,53 @@ impl Host for Fixture {
         if let Some(gate) = &self.save_gate {
             while !gate.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(
+        &mut self,
+        scan: &mut OpenedScan,
+        requests: &[Request],
+        mode: RemovalMode,
+        progress: Arc<Progress>,
+        review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
+    ) -> Result<(), RemovalError> {
+        let fixture = self.removal.as_ref().ok_or(RemovalError::Unavailable)?;
+        while fixture
+            .gate
+            .as_ref()
+            .is_some_and(|gate| !gate.load(Ordering::Acquire))
+        {
+            if progress.is_cancelled() {
+                return Err(RemovalError::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let wide;
+        let wide_place;
+        let (choices, places) = if let Some(count) = self.wide_rows {
+            let tree = &scan.outcome.as_ref().unwrap().tree;
+            wide = tree
+                .children(tree.root())
+                .map(|node| Request {
+                    node,
+                    ..requests[0]
+                })
+                .collect::<Vec<_>>();
+            wide_place = [(count + 1, PlaceKind::Locked)];
+            (wide.as_slice(), wide_place.as_slice())
+        } else {
+            (
+                requests,
+                &[(4, PlaceKind::Locked), (2, PlaceKind::Synced)][..],
+            )
+        };
+        if review_fixture::offer(scan, choices, places, mode, &progress, review)? {
+            fixture.confirmations.fetch_add(1, Ordering::Release);
+            if fixture.fail_after_confirmation {
+                return Err(RemovalError::Unavailable);
             }
         }
         Ok(())
@@ -478,7 +594,151 @@ fn selection_picture(locale: Locale) -> Model {
     controller.model
 }
 
-fn picture_scenes(locale: Locale) -> [(&'static str, Model); 20] {
+fn review_fixture_controller(
+    locale: Locale,
+    wide: bool,
+    gate: Option<Arc<AtomicBool>>,
+) -> (Controller, Arc<AtomicUsize>) {
+    let confirmations = Arc::new(AtomicUsize::new(0));
+    let mut controller = create(
+        locale,
+        Fixture {
+            wide_rows: wide.then_some(257),
+            removal: Some(ReviewFixture {
+                confirmations: Arc::clone(&confirmations),
+                gate,
+                ..ReviewFixture::default()
+            }),
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    if wide {
+        let row = controller.model.pages.row(0).unwrap().key;
+        controller.command(Command::ToggleChecked {
+            row,
+            make_current: false,
+        });
+        until(&mut controller, |model| model.view.selection.count == 1);
+    } else {
+        for name in [
+            LONG_FOLDER,
+            "Protected working files",
+            "Single contact sheet.jpg",
+        ] {
+            check_named(&mut controller, name);
+        }
+        until(&mut controller, |model| model.view.selection.count == 3);
+    }
+    (controller, confirmations)
+}
+
+fn review_controller(wide: bool) -> (Controller, Arc<AtomicUsize>) {
+    review_fixture_controller(Locale::En, wide, None)
+}
+
+fn check_named(controller: &mut Controller, name: &str) {
+    let row = controller
+        .model
+        .pages
+        .shown
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .find(|row| row.cells.name == name)
+        .unwrap()
+        .key;
+    controller.command(Command::ToggleChecked {
+        row,
+        make_current: false,
+    });
+}
+
+fn ready_review(controller: &mut Controller) {
+    show_review_rows(controller, 24);
+}
+
+fn show_review_rows(controller: &mut Controller, limit: u16) {
+    until(controller, |model| {
+        model
+            .review
+            .as_ref()
+            .is_some_and(|review| review.prepared())
+    });
+    controller.review_geometry(limit);
+    until(controller, |model| {
+        model
+            .review
+            .as_ref()
+            .is_some_and(|review| !review.rows().is_empty())
+    });
+}
+
+fn clear_review_selection(controller: &mut Controller) {
+    let generation = controller.model.selection_generation().unwrap();
+    controller.command(Command::ClearSelection { generation });
+    until(controller, |model| model.view.selection.count == 0);
+}
+
+fn select_only_review_refusal(controller: &mut Controller) {
+    clear_review_selection(controller);
+    check_named(controller, "Single contact sheet.jpg");
+    until(controller, |model| model.view.selection.count == 1);
+}
+
+fn review_pictures(locale: Locale) -> [(&'static str, Model); 8] {
+    use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
+
+    let dpi = Dpi::new(96);
+    let mut measure = Text::new().unwrap();
+    let mut picture = |controller: &mut Controller, scene| {
+        until(controller, |model| {
+            model
+                .review
+                .as_ref()
+                .is_some_and(|review| review.prepared())
+        });
+        let layout = Layout::new(
+            picture_size(scene, dpi),
+            dpi,
+            &controller.model,
+            &mut measure,
+        );
+        show_review_rows(controller, layout.review.unwrap().limit);
+        (scene, controller.model.clone())
+    };
+    let gate = Arc::new(AtomicBool::new(false));
+    let (mut controller, _) = review_fixture_controller(locale, false, Some(Arc::clone(&gate)));
+    check_named(&mut controller, "Working copy in the cloud");
+    until(&mut controller, |model| model.view.selection.count == 4);
+    controller.start_review(RemovalMode::Recycle, None);
+    let preparing = ("review-preparing", controller.model.clone());
+    gate.store(true, Ordering::Release);
+    let recycle = picture(&mut controller, "review-recycle");
+    controller.start_review(RemovalMode::Zip, None);
+    let zip = picture(&mut controller, "review-zip");
+    let compact = picture(&mut controller, "review-compact-narrow");
+    let detail = picture(&mut controller, "review-detail-narrow");
+    controller.leave_review();
+    select_only_review_refusal(&mut controller);
+    controller.start_review(RemovalMode::Zip, None);
+    let empty = picture(&mut controller, "review-empty");
+    controller.leave_review();
+    clear_review_selection(&mut controller);
+    check_named(&mut controller, "Shared prints");
+    check_named(&mut controller, "Reference prints");
+    until(&mut controller, |model| model.view.selection.count == 2);
+    controller.start_review(RemovalMode::Recycle, None);
+    let shared = picture(&mut controller, "review-shared");
+    controller.start_review(RemovalMode::Zip, None);
+    let shared_zip = picture(&mut controller, "review-shared-zip");
+    [
+        recycle, zip, compact, detail, empty, preparing, shared, shared_zip,
+    ]
+}
+
+fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     let gate = Arc::new(AtomicBool::new(false));
     let mut controller = create(
         locale,
@@ -566,6 +826,9 @@ fn picture_scenes(locale: Locale) -> [(&'static str, Model); 20] {
         ("no-scan", empty),
         ("narrow", folders),
     ]
+    .into_iter()
+    .chain(review_pictures(locale))
+    .collect()
 }
 
 fn picture_size(scene: &str, dpi: crate::metrics::Dpi) -> (u32, u32) {
@@ -576,7 +839,12 @@ fn picture_size(scene: &str, dpi: crate::metrics::Dpi) -> (u32, u32) {
     } else {
         1000.0
     };
-    (dpi.pixels(width) as u32, dpi.pixels(670.0) as u32)
+    let height = if scene == "review-compact-narrow" {
+        360.0
+    } else {
+        670.0
+    };
+    (dpi.pixels(width) as u32, dpi.pixels(height) as u32)
 }
 
 fn accessible_picture(
@@ -600,6 +868,253 @@ fn accessible_picture(
         view,
         layout.accessibility(model, dpi, (left, top), bounds, true, false),
     )
+}
+
+#[test]
+fn review_starts_on_back_and_shows_every_disposition() {
+    use crate::input::{InputIntent, Key};
+    use crate::review::{ReviewControl, review_intent};
+    use unhoard_app::removal::RemovalMode;
+
+    let (mut controller, confirmations) = review_controller(false);
+    controller.start_review(RemovalMode::Zip, None);
+    assert_eq!(controller.model.focus, Focus::Review(ReviewControl::Back));
+    ready_review(&mut controller);
+    let review = controller.model.review.as_ref().unwrap();
+    assert_eq!(review.scroll.total, 4);
+    assert_eq!(review.actions(), 1);
+    assert!(review.rows()[0].action.contains("verify"));
+    assert!(review.rows()[1].action.contains("Included"));
+    assert!(
+        review.rows()[2..]
+            .iter()
+            .all(|row| row.action == "Stays where it is")
+    );
+    assert!(
+        review.rows()[2..]
+            .iter()
+            .any(|row| row.detail.contains("protected"))
+    );
+    assert!(
+        review.rows()[2..]
+            .iter()
+            .any(|row| row.detail.contains("only a folder"))
+    );
+
+    for key in [Key::Enter, Key::Escape] {
+        assert_eq!(
+            review_intent(key, controller.model.review_input().unwrap()),
+            Some(InputIntent::Press(Focus::Review(ReviewControl::Back)))
+        );
+        controller.leave_review();
+        assert_eq!(controller.model.view.selection.count, 3);
+        assert_eq!(confirmations.load(Ordering::Acquire), 0);
+        controller.start_review(RemovalMode::Zip, None);
+        ready_review(&mut controller);
+    }
+
+    controller.leave_review();
+    select_only_review_refusal(&mut controller);
+    controller.start_review(RemovalMode::Zip, None);
+    ready_review(&mut controller);
+    let review = controller.model.review.as_ref().unwrap();
+    assert_eq!(review.actions(), 0);
+    assert!(review.confirmable().is_none());
+    assert_eq!(confirmations.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn unavailable_review_keeps_the_search_scroll_and_context_selection() {
+    let mut controller = controller();
+    open(&mut controller);
+    let now = Instant::now();
+    controller.edit("Sheet".into(), now);
+    controller.search_tick(now + SEARCH_PAUSE);
+    until(&mut controller, |model| {
+        model.view.search.is_some_and(|search| !search.running)
+    });
+    controller.model.pages.scroll.move_to(20);
+    controller.request_page();
+    until(&mut controller, |model| {
+        model
+            .pages
+            .shown
+            .as_ref()
+            .is_some_and(|page| page.first == 20)
+    });
+    let row = controller.model.pages.row(0).unwrap().key;
+    assert_eq!(controller.model.view.selection.count, 0);
+    controller.start_review(RemovalMode::Recycle, Some(row));
+    assert!(
+        controller
+            .model
+            .review
+            .as_ref()
+            .unwrap()
+            .confirmable()
+            .is_none()
+    );
+    until(&mut controller, |model| model.review.is_none());
+    assert_eq!(
+        controller.model.review_notice,
+        Some(RemovalError::Unavailable)
+    );
+    assert_eq!(controller.model.pages.scroll.first, 20);
+    assert_eq!(controller.model.search_text, "Sheet");
+    assert!(controller.model.search_active);
+    assert_eq!(controller.model.view.selection.count, 1);
+    assert_eq!(
+        controller.model.pages.row(0).unwrap().check,
+        CheckState::Checked
+    );
+}
+
+#[test]
+fn leaving_preparation_allows_another_review_and_one_fake_confirmation() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let (mut controller, confirmations) =
+        review_fixture_controller(Locale::En, false, Some(Arc::clone(&gate)));
+    controller.start_review(RemovalMode::Recycle, None);
+    let pending = controller.model.review.as_ref().unwrap();
+    assert!(!pending.prepared());
+    let old = pending.id.unwrap();
+    controller.leave_review();
+    assert_eq!(controller.model.view.selection.count, 3);
+    gate.store(true, Ordering::Release);
+    controller.start_review(RemovalMode::Recycle, None);
+    ready_review(&mut controller);
+    let id = controller
+        .model
+        .review
+        .as_ref()
+        .unwrap()
+        .confirmable()
+        .unwrap();
+    controller.confirm_review(old);
+    assert_eq!(
+        controller.model.review.as_ref().unwrap().confirmable(),
+        Some(id)
+    );
+    controller.confirm_review(id);
+    controller.confirm_review(id);
+    until(&mut controller, |model| {
+        model.review.is_none() && model.view.selection.count == 0
+    });
+    assert_eq!(confirmations.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn refresh_closes_the_review_and_runs_nothing() {
+    let (mut controller, confirmations) = review_controller(false);
+    controller.start_review(RemovalMode::Recycle, None);
+    ready_review(&mut controller);
+    let id = controller
+        .model
+        .review
+        .as_ref()
+        .unwrap()
+        .confirmable()
+        .unwrap();
+    controller.command(Command::Refresh);
+    assert!(controller.model.review.is_none());
+    controller.confirm_review(id);
+    until(&mut controller, |model| model.view.phase == Phase::Error);
+    assert!(controller.model.review.is_none());
+    assert_eq!(controller.model.view.selection.count, 0);
+    assert_eq!(confirmations.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn an_action_that_fails_after_confirmation_leaves_no_checks() {
+    let mut controller = create(
+        Locale::En,
+        Fixture {
+            removal: Some(ReviewFixture {
+                fail_after_confirmation: true,
+                ..ReviewFixture::default()
+            }),
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    check_named(&mut controller, LONG_FOLDER);
+    until(&mut controller, |model| model.view.selection.count == 1);
+    controller.start_review(RemovalMode::Recycle, None);
+    ready_review(&mut controller);
+    let id = controller
+        .model
+        .review
+        .as_ref()
+        .unwrap()
+        .confirmable()
+        .unwrap();
+    controller.confirm_review(id);
+    until(&mut controller, |model| model.review.is_none());
+    assert_eq!(controller.model.view.selection.count, 0);
+    assert_eq!(
+        controller.model.review_notice,
+        Some(RemovalError::Unavailable)
+    );
+}
+
+#[test]
+fn review_accessibility_reads_the_last_row_and_safe_full_path() {
+    use crate::{
+        chrome::Layout,
+        gfx::Text,
+        metrics::Dpi,
+        review::ReviewControl,
+        uia::{AccessAction, AccessId, accessibility_intent},
+    };
+    use unhoard_app::{RowMove, removal::RemovalMode};
+
+    let (mut controller, _) = review_controller(true);
+    controller.start_review(RemovalMode::Recycle, None);
+    ready_review(&mut controller);
+    assert_eq!(controller.model.review.as_ref().unwrap().rows().len(), 24);
+    controller.model.focus = Focus::Review(ReviewControl::List);
+    controller.move_review(RowMove::End);
+    assert!(
+        controller
+            .model
+            .review
+            .as_ref()
+            .unwrap()
+            .confirmable()
+            .is_none()
+    );
+    ready_review(&mut controller);
+    let dpi = Dpi::new(96);
+    let size = (1000, 2400);
+    let mut measure = Text::new().unwrap();
+    let snapshot = |model: &Model, measure: &mut Text| {
+        let layout = Layout::new(size, dpi, model, measure);
+        accessible_picture(model, &layout, dpi, size)
+    };
+    let before = snapshot(&controller.model, &mut measure);
+    let row = before.node(before.focused.unwrap()).unwrap();
+    assert_eq!((row.position, before.total), (257, 257));
+    for label in [&row.name, &row.detail] {
+        assert!(label.contains("a<U+202E>b"), "{label}");
+        assert_eq!(label.matches('\u{202e}').count(), 0);
+    }
+    let confirm = before
+        .nodes
+        .iter()
+        .find_map(|node| match node.id {
+            AccessId::ReviewConfirm(_) => Some(node.id),
+            _ => None,
+        })
+        .unwrap();
+    assert!(accessibility_intent(&before, AccessAction::Invoke(confirm)).is_some());
+    controller.start_review(RemovalMode::Zip, None);
+    for ready in [false, true] {
+        if ready {
+            ready_review(&mut controller);
+        }
+        let after = snapshot(&controller.model, &mut measure);
+        assert!(accessibility_intent(&after, AccessAction::Invoke(confirm)).is_none());
+    }
 }
 
 #[test]
@@ -1108,7 +1623,16 @@ fn pictures() {
                     let size = picture_size(scene, dpi);
                     let layout = Layout::new(size, dpi, model, &mut measure);
                     let mut view = model.clone();
-                    if scene == "focus-button" {
+                    if scene == "review-detail-narrow" {
+                        view.focus = Focus::Review(ReviewControl::List);
+                    } else if scene == "review-compact-narrow" {
+                        let review = layout.review.as_ref().unwrap();
+                        assert!(
+                            review.limit > 0,
+                            "{locale:?} {dpi:?}, list begins at {}",
+                            review.body.top
+                        );
+                    } else if scene == "focus-button" {
                         view.focus = Focus::Back;
                         view.keyboard_focus = true;
                     } else if scene == "drives-choose-folder" {
@@ -1141,6 +1665,27 @@ fn pictures() {
                     };
                     let mut graphics = Graphics::new(HWND::default(), size, dpi).unwrap();
                     chrome::paint(&mut graphics, &layout, &view, theme, false, pointer).unwrap();
+                    if scene == "review-detail-narrow" {
+                        let help = layout
+                            .review
+                            .as_ref()
+                            .unwrap()
+                            .help(view.review.as_ref().unwrap(), 0)
+                            .unwrap();
+                        assert!(help.message.contains(LONG_FOLDER));
+                        tooltip::paint(
+                            &mut graphics,
+                            &help,
+                            Rect::new(
+                                12.0,
+                                0.0,
+                                dpi.dips(size.0 as i32) - 12.0,
+                                dpi.dips(size.1 as i32),
+                            ),
+                            theme,
+                        )
+                        .unwrap();
+                    }
                     if scene == "tooltip" {
                         let row = layout.grid.row(4);
                         let point = Point {
