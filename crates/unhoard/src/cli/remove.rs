@@ -6,9 +6,11 @@ use std::io::{self, IsTerminal, Write};
 use std::mem;
 use std::sync::Arc;
 
-use unhoard_actions::{Choice, Irrevocable, Plan, Refusal, Request};
+use unhoard_actions::{Choice, Irrevocable, Refusal, Request};
+use unhoard_app::removal::{
+    PreparedReview, RemovalMode, ReviewCancelled, prepare, zip_space_warnings,
+};
 use unhoard_core::scan::Progress;
-use unhoard_win::act::unopenable_in;
 use unhoard_win::locate;
 
 use super::args::{RemoveArgs, Verb};
@@ -174,16 +176,22 @@ fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
     let mut plans = Vec::new();
     for (place, found) in found.iter().enumerate() {
         match planned(engine, desk, &mut report, found) {
-            Ok(Some((group, plan))) => plans.push((place, group, plan)),
+            Ok(Some((group, review))) => plans.push((place, group, review)),
             Ok(None) => {}
-            Err(zip::Cancelled) => {
+            Err(ReviewCancelled) => {
                 report.cancel();
                 desk.say(words::CANCELLED_EARLY);
                 return finish(&report, desk, Exit::NotConfirmed);
             }
         }
     }
-    zip::check_space(engine, &mut report);
+    for warning in zip_space_warnings(engine, plans.iter().map(|(.., review)| review)) {
+        report.short_of_space(words::short_of_space(
+            &warning.root,
+            &size(warning.free),
+            &size(warning.needed),
+        ));
+    }
     if args.permanently {
         for (place, group, _) in &plans {
             let platform = &found[*place].scanned.platform;
@@ -202,7 +210,8 @@ fn from_list<E: Engine, T: Talk, O: Write, W: Write>(
     let work = (desk.progress)();
     let mut operated: Vec<Option<(Group, E::Operated)>> = Vec::new();
     operated.resize_with(found.len(), || None);
-    for (place, group, plan) in &plans {
+    for (place, group, review) in &plans {
+        let plan = &review.plan;
         if plan.items().is_empty() || work.is_cancelled() {
             continue;
         }
@@ -305,13 +314,13 @@ fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
     desk: &mut Desk<'_, T, O, W>,
     report: &mut Report,
     found: &'t Found<E::Platform>,
-) -> Result<Option<(Group, Plan<'t>)>, zip::Cancelled> {
+) -> Result<Option<(Group, PreparedReview<'t>)>, ReviewCancelled> {
     let Found { scanned, items } = found;
     let mut requests: Vec<Request> = Vec::new();
     for item in items {
         match item {
             // What could not be opened by its name is told before the question, not after it.
-            Ok(request) => match unopenable_in(scanned.tree(), request.node) {
+            Ok(request) => match engine.unopenable(scanned.tree(), request.node) {
                 Some(why) => {
                     let path = joined(scanned.tree().path(request.node));
                     report.refuse(path, words::UNOPENABLE_NAME, words::not_acted_on(&why));
@@ -327,19 +336,31 @@ fn planned<'t, E: Engine, T: Talk, O: Write, W: Write>(
     }
     match scanned.guard() {
         Ok(guard) => {
-            let expected = match report.verb {
-                Verb::Delete => None,
-                Verb::Zip => Some(zip::estimates(engine, desk, report, &guard, &mut requests)?),
+            let mode = match report.verb {
+                Verb::Delete => RemovalMode::Recycle,
+                Verb::Zip => RemovalMode::Zip,
             };
-            let plan = Plan::new(&guard, &requests);
-            let group = report.plan(&plan, scanned.has_all_names());
-            if let Some(expected) = expected {
-                let tree = plan.tree();
-                report.zips(&group, &plan, &expected, |node| {
-                    engine.disk_path(tree, node)
-                });
-            }
-            Ok(Some((group, plan)))
+            let progress = (mode == RemovalMode::Zip).then(desk.progress);
+            let review = prepare(
+                engine,
+                &guard,
+                &requests,
+                mode,
+                progress.as_deref().unwrap_or(&Progress::default()),
+                |engine, folder, progress| {
+                    watch(progress, words::ESTIMATING, || {
+                        engine.estimate(folder, progress)
+                    })
+                },
+                |node, why| {
+                    let path = joined(scanned.tree().path(node));
+                    let (reason, text) = zip::refusal(&path, why);
+                    report.refuse(path, reason, text);
+                },
+            )?;
+            let group = report.plan(&review.plan, scanned.has_all_names());
+            report.zips(&group, &review);
+            Ok(Some((group, review)))
         }
         Err(trouble) => {
             for request in &requests {

@@ -5,6 +5,15 @@ use unhoard_core::record::Flags;
 use unhoard_core::scan::{Method, ScanOutcome};
 use unhoard_core::tree::{NodeId, Tree};
 
+mod engine;
+mod zip;
+
+pub use engine::{NoArchive, RemovalEngine};
+pub use zip::{
+    PreparedReview, RemovalMode, ReviewCancelled, ZipRefusal, ZipSpaceWarning, prepare,
+    zip_space_needed, zip_space_warnings,
+};
+
 type Path = Vec<Vec<u8>>;
 
 pub struct PlanDescription {

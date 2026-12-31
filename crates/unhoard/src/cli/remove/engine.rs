@@ -5,15 +5,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use unhoard_actions::{FinalPlan, Freeing, Guard, Irrevocable, Outcome, Plan, Stop};
+use unhoard_app::removal::RemovalEngine;
 use unhoard_core::scan::{Method, Progress, ScanError, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::{NodeId, Tree};
+use unhoard_core::tree::Tree;
 use unhoard_dupes::Group;
 use unhoard_win::act::places::{PlacesError, Protected, protected_places};
 use unhoard_win::act::{
-    LostCopies, NoArchive, Operated, Receipt, SecondReview, WinPlatform, delete_for_good,
-    disk_path, estimate_zip, free, left_without_copy, no_archive, operate,
+    LostCopies, Operated, Receipt, SecondReview, WinPlatform, delete_for_good, free,
+    left_without_copy, operate,
 };
+pub use unhoard_win::app_actions::WindowsActions as Windows;
 use unhoard_win::locate::{Located, roots};
 use unhoard_win::scanner::{Target, method_for};
 use unhoard_win::store::{Opened, Store, open_unsaved};
@@ -32,7 +34,7 @@ pub struct Freed<O> {
 }
 
 /// Each does what the function of the same name does.
-pub trait Engine {
+pub trait Engine: RemovalEngine {
     /// The disk that one tree was scanned from.
     type Platform;
     type Receipt;
@@ -61,23 +63,10 @@ pub trait Engine {
         plan: &Plan<'_>,
         groups: &[Group],
     ) -> io::Result<Vec<usize>>;
-    /// Where the node is on the disk, with every name as it is.
-    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf;
-    /// Whether something is at the path now.
-    fn is_there(&self, path: &Path) -> bool;
-    /// Why no zip is made of anything on the volume of this folder.
-    fn no_archive(&self, folder: &Path) -> Option<NoArchive>;
     /// Whether what goes to the Bin from this disk can be found there again, to delete it.
     fn finds_again(&self, platform: &Self::Platform) -> bool;
     /// Whether anything of this disk can go to a Bin.
     fn has_bin(&self, platform: &Self::Platform) -> bool;
-    /// The expected size of the zip of this folder of the tree.
-    fn estimate(
-        &self,
-        tree: &Tree,
-        node: NodeId,
-        progress: &Progress,
-    ) -> Result<u64, unhoard_archive::Error>;
     /// The zip made of the item with these names, as in [`Operated::archive`].
     fn archive(&self, operated: &Self::Operated, item: &[&[u8]]) -> Option<PathBuf>;
 
@@ -115,9 +104,6 @@ pub trait Engine {
         progress: &Progress,
     ) -> io::Result<Outcome<Self::Receipt>>;
 }
-
-/// This PC, with its Recycle Bin and the log of the user.
-pub struct Windows;
 
 impl Engine for Windows {
     type Platform = WinPlatform;
@@ -170,35 +156,12 @@ impl Engine for Windows {
         left_without_copy(platform, plan, groups)
     }
 
-    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
-        disk_path(&tree.path(node))
-    }
-
-    fn is_there(&self, path: &Path) -> bool {
-        path.symlink_metadata().is_ok()
-    }
-
-    fn no_archive(&self, folder: &Path) -> Option<NoArchive> {
-        // What cannot be looked at fails where it is read, which tells why.
-        no_archive(folder).ok().flatten()
-    }
-
     fn finds_again(&self, platform: &WinPlatform) -> bool {
         platform.finds_again_in_bin()
     }
 
     fn has_bin(&self, platform: &WinPlatform) -> bool {
         platform.has_bin()
-    }
-
-    fn estimate(
-        &self,
-        tree: &Tree,
-        node: NodeId,
-        progress: &Progress,
-    ) -> Result<u64, unhoard_archive::Error> {
-        let estimate = estimate_zip(&tree.path(node), progress)?;
-        Ok(estimate.archive_bytes)
     }
 
     fn archive(&self, operated: &Operated<Receipt>, item: &[&[u8]]) -> Option<PathBuf> {

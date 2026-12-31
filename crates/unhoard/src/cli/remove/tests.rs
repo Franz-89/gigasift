@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 
 use serde_json::{Value, json};
-use unhoard_actions::{Failure as Wrong, Guard, NoBin, PlaceKind};
+use unhoard_actions::{Failure as Wrong, Guard, NoBin, PlaceKind, Plan};
 use unhoard_win::scanner::Target;
 
 use super::*;

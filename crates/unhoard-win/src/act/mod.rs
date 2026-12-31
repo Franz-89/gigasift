@@ -49,6 +49,7 @@ pub use hooks::{
 };
 use item::Mark;
 pub use item::{Held, unopenable, unopenable_in};
+pub(crate) use operate::estimate_zip_at;
 
 /// The disk that one tree was scanned from, as the actions on that tree see it.
 pub struct WinPlatform {

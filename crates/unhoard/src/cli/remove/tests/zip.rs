@@ -125,6 +125,25 @@ fn a_zip_that_is_there_already_is_told_before_the_question() {
     assert!(is_there(&pc, OLD) && is_in_bin(&pc, PHOTOS));
 }
 
+#[test]
+fn a_zip_cannot_take_the_name_of_another_requested_folder() {
+    let other = r"C:\dl\OLD.ZIP";
+    let pc = Pc::new(|disk| {
+        folders(disk);
+        disk.file(r"C:\dl\OLD.ZIP\one.raw", 2 << 20);
+    });
+
+    let ran = zip(&pc, &[OLD, other, "--dry-run", "--json"], None);
+
+    assert_eq!(ran.exit, 3);
+    assert_eq!(pc.events("estimate "), [other]);
+    let json = ran.json();
+    assert_eq!(json["refused"].as_array().unwrap().len(), 1);
+    assert_eq!(json["refused"][0]["reason"], "zip_exists");
+    assert_eq!(json["items"][0]["zip_to"], format!("{other}.zip"));
+    untouched(&pc);
+}
+
 /// The zips are written while the folders still lie in the Bin, and Unhoard keeps some room free.
 #[test]
 fn too_little_space_is_told_before_the_question() {

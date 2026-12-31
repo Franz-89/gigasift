@@ -242,15 +242,7 @@ fn facts_of(path: &Path, listed: u32) -> io::Result<Facts> {
     })
 }
 
-/// Why no archive is made of anything on a volume.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NoArchive {
-    /// It is, or may be, on another computer: a server may answer the time of the last change
-    /// with that of the last write, and has no Bin for the original either.
-    Network,
-    /// The disk keeps no time of the last change.
-    NoChangeTime,
-}
+pub use unhoard_app::removal::NoArchive;
 
 fn unfit(why: NoArchive) -> io::Error {
     let why = match why {
