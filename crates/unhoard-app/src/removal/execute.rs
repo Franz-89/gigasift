@@ -3,14 +3,15 @@ use std::io;
 use std::path::PathBuf;
 
 use unhoard_actions::{
-    Action, FinalPlan, Freeing, Guard, Irrevocable, Outcome, Place, Request, Stop,
+    Action, FinalPlan, Freeing, Guard, Irrevocable, Outcome, Place, Request, Status, Stop,
 };
 use unhoard_core::scan::{Progress, ScanOutcome};
 use unhoard_dupes::Group;
 
 use super::{
-    ItemFate, Path, PreparedReview, RemovalEngine, RemovalError, RemovalMode, RemovalResult,
-    ReviewDetails, has_all_names, item_status, prepare, zip_space_warnings,
+    Path, PreparedReview, RemovalEngine, RemovalError, RemovalMode, RemovalResult, ResultItem,
+    ResultMessage, ReviewDetails, ReviewRefusal, describe_existing_path, describe_path,
+    has_all_names, item_status, prepare, zip_space_warnings,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -23,7 +24,9 @@ pub fn run_window_removal<E: RemovalEngine>(
     mode: RemovalMode,
     progress: &Progress,
     review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
+    last_operation: &mut Option<E::Operated>,
 ) -> Result<Option<RemovalResult>, RemovalError> {
+    *last_operation = None;
     let tree = &scan.tree;
     let guard = Guard::new(tree, places).map_err(|_| RemovalError::SourceChanged)?;
     let mut unopenable = Vec::new();
@@ -64,33 +67,118 @@ pub fn run_window_removal<E: RemovalEngine>(
     }) else {
         return Ok(None);
     };
-    let actions = prepared.plan.items().len();
-    let refused = prepared.plan.refused().len() + unopenable.len() + zip_refusals.len();
-    if progress.is_cancelled() {
-        return Ok(Some(RemovalResult {
-            undone: (actions + refused) as u64,
-            cancelled: true,
-            ..RemovalResult::default()
-        }));
-    }
-    // Like a CLI removal by path, the window has no duplicate groups chosen by the user.
-    let executed = execute_review(engine, platform, prepared, &[], consent, progress)
-        .map_err(|_| RemovalError::Failed)?;
-    let outcome = engine.outcome(&executed.operated);
-    let completed = (0..actions)
-        .filter(|&item| !ItemFate::of(item_status(outcome, item)).undone)
-        .count();
+    let plan = &prepared.plan;
     let mut result = RemovalResult {
-        completed: completed as u64,
-        undone: (actions - completed + refused) as u64,
-        cancelled: matches!(outcome.stopped, Some(Stop::Cancelled))
-            || (completed < actions && progress.is_cancelled()),
-        journal_failed: matches!(outcome.stopped, Some(Stop::Ledger { .. })),
-        rescan: outcome.rescan.clone(),
+        cancelled: progress.is_cancelled(),
         ..RemovalResult::default()
     };
-    result.moved(outcome);
-    result.in_bin_at_most = !all_names && result.in_bin > 0;
+    if !result.cancelled {
+        result.executed = true;
+        // A window removal by path has no duplicate groups chosen by the user.
+        match engine.operate(platform, plan, &[], consent, progress) {
+            Ok(operated) => *last_operation = Some(operated),
+            Err(error) => {
+                let (it, journal) = engine.explain_start_error(crate::text::Locale::It, &error);
+                let (en, _) = engine.explain_start_error(crate::text::Locale::En, &error);
+                result.journal_failed = journal;
+                let message = ResultMessage { it, en };
+                if journal {
+                    result.journal = Some(message);
+                } else {
+                    result.failure = Some(message);
+                }
+            }
+        }
+    }
+
+    let outcome = last_operation
+        .as_ref()
+        .map(|operated| engine.outcome(operated));
+    for (index, item) in plan.items().iter().enumerate() {
+        let status = outcome.map_or(&Status::NotReached, |outcome| item_status(outcome, index));
+        let names = tree.path(item.node);
+        let path = names.iter().map(|name| name.to_vec()).collect();
+        let mut row = ResultItem::with_status(path, status, |locale, error| {
+            engine.explain_refusal(locale, error)
+        });
+        if let Some(operated) = last_operation.as_ref()
+            && matches!(item.action, Action::Zip { .. })
+        {
+            row.archive = engine.archive(operated, &names);
+            row.temporary = engine.temporary_zip(operated, index).map(<[_]>::to_vec);
+        }
+        result.completed += u64::from(!row.undone);
+        result.undone += u64::from(row.undone);
+        result.rows.push(row);
+    }
+    if let Some(outcome) = outcome {
+        result.rescan.clone_from(&outcome.rescan);
+        result.moved(outcome);
+        result.deleted(outcome, all_names);
+        result.in_bin_at_most = !all_names && result.in_bin > 0;
+        result.cancelled = matches!(outcome.stopped, Some(Stop::Cancelled))
+            || (result.undone > 0 && progress.is_cancelled());
+        if let Some(stop @ Stop::Ledger { unrecorded, .. }) = &outcome.stopped {
+            let not_reached = outcome
+                .results
+                .iter()
+                .position(|done| matches!(done.status, Status::NotReached));
+            let index = if *unrecorded {
+                not_reached.unwrap_or(outcome.results.len()).checked_sub(1)
+            } else {
+                not_reached
+            };
+            let path = index
+                .and_then(|index| result.rows.get(index))
+                .map(|row| row.path.as_slice());
+            result.journal_failed = true;
+            result.journal = Some(ResultMessage::new(|locale| {
+                crate::text::result_stop(locale, stop, path)
+            }));
+        }
+    }
+    if let Some(error) = last_operation
+        .as_ref()
+        .and_then(|operated| engine.journal_finish_error(operated))
+    {
+        result.journal_failed = true;
+        let earlier = result.journal.take();
+        result.journal = Some(ResultMessage::new(|locale| {
+            let last = crate::text::result_journal_finish(locale, error);
+            match &earlier {
+                Some(first) => format!("{} {last}", first.get(locale)),
+                None => last,
+            }
+        }));
+    }
+    for included in plan.included() {
+        let row = ResultItem::included(
+            describe_path(tree, included.node),
+            &result.rows[included.item],
+        );
+        result.rows.push(row);
+    }
+    let refusals = plan
+        .refused()
+        .iter()
+        .map(|row| (row.node, ReviewRefusal::Plan(row.reason)))
+        .chain(
+            unopenable
+                .into_iter()
+                .map(|node| (node, ReviewRefusal::Unopenable)),
+        )
+        .chain(
+            zip_refusals
+                .iter()
+                .map(|(node, reason)| (*node, reason.into())),
+        );
+    for (node, reason) in refusals {
+        result.rows.push(ResultItem::refused(
+            describe_existing_path(tree, node).unwrap_or_default(),
+            &reason,
+        ));
+        result.undone += 1;
+    }
     Ok(Some(result))
 }
 

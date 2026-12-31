@@ -82,10 +82,12 @@ fn an_archive_that_somebody_opened_without_sharing_its_deletion_is_told() {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
         *opened.borrow_mut() = Some(sharing.open(path).unwrap());
     });
-    let outcome = disk.zip_with("p/dir", &Archives::default(), &Progress::default());
+    let plan = disk.plan(&[], &["p/dir"]);
+    let operated = disk.operated_on(&plan, &[], &disk.stand(&[], &[]), &Archives::default());
 
     assert!(open.borrow().is_some());
-    let why = withheld(&outcome, 0);
+    let outcome = operated.outcome();
+    let why = withheld(outcome, 0);
     let leftover = match why {
         Withheld::Zip(error) => error.leftover.as_ref(),
         _ => None,
@@ -93,6 +95,10 @@ fn an_archive_that_somebody_opened_without_sharing_its_deletion_is_told() {
     let named = leftover.is_some_and(|file| file.ends_with("dir.zip.0.unhoard-partial"));
     assert!(named, "{why}");
     assert!(partial.exists() && !disk.at("p/dir.zip").exists());
+    assert_eq!(
+        names_of(&operated.temporary_zips[&0]),
+        "p/dir.zip.0.unhoard-partial"
+    );
     let left: Vec<String> = outcome.rescan.iter().map(|path| names_of(path)).collect();
     assert!(
         left.contains(&"p/dir.zip.0.unhoard-partial".to_owned()),

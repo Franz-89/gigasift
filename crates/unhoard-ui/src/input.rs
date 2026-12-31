@@ -82,6 +82,12 @@ pub enum InputIntent {
     Sort(SortColumn),
 }
 
+impl InputIntent {
+    pub(crate) fn accepts_repeat(self) -> bool {
+        matches!(self, Self::Move(_) | Self::Tab { .. })
+    }
+}
+
 pub const ROW_ACTIONS: [PathAction; 2] = [PathAction::OpenInExplorer, PathAction::Copy];
 
 pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {

@@ -1,7 +1,7 @@
 #[cfg(windows)]
 use std::{io, sync::Arc, thread, time::Duration};
 #[cfg(windows)]
-use unhoard_actions::{PlaceKind, Request};
+use unhoard_actions::{Action, Failure, NoBin, PlaceKind, Request, Skip, Status, removal_changes};
 #[cfg(windows)]
 use unhoard_app::{
     display::display_name,
@@ -9,11 +9,15 @@ use unhoard_app::{
         Host, HostError, LocalDateTime, OpenedScan, ScanSignals, ScanTarget, SkippedVolume,
         VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
     },
-    removal::{RemovalConsent, RemovalError, RemovalMode, RemovalResult, ReviewDetails},
+    removal::{
+        RemovalConsent, RemovalError, RemovalMode, RemovalResult, ResultItem, ReviewDetails,
+        ReviewRefusal, describe_plan,
+    },
     text::Locale,
 };
 #[cfg(windows)]
 use unhoard_core::{
+    change::{Change, OwnedLink, OwnedRecord},
     record::{Flags, Link, Record},
     scan::{Method, Progress, ScanOutcome},
     snapshot::SnapshotMeta,
@@ -48,7 +52,10 @@ fn main() {
 
 #[cfg(windows)]
 #[derive(Default)]
-struct Fixture {}
+struct Fixture {
+    edits: Vec<(ScanTarget, Vec<Change>)>,
+    archives_created: u64,
+}
 
 #[cfg(windows)]
 const REVIEW_SAMPLE: u64 = 1_000_000;
@@ -63,6 +70,23 @@ const DRIVES: [(&str, &str, &str); 3] = [
 #[cfg(windows)]
 fn fixture_host() -> Box<dyn Host> {
     Box::new(Fixture::default())
+}
+
+#[cfg(windows)]
+impl Fixture {
+    fn scan_disk(
+        &self,
+        target: &ScanTarget,
+        signals: ScanSignals,
+        refresh: bool,
+    ) -> Result<OpenedScan, HostError> {
+        let mut opened = scan(target, signals, refresh)?;
+        let tree = &mut opened.outcome.as_mut().unwrap().tree;
+        for (_, edit) in self.edits.iter().filter(|(source, _)| source == target) {
+            tree.apply(edit);
+        }
+        Ok(opened)
+    }
 }
 
 #[cfg(windows)]
@@ -99,7 +123,7 @@ impl Host for Fixture {
         target: &ScanTarget,
         signals: ScanSignals,
     ) -> Result<OpenedScan, HostError> {
-        scan(target, signals, false)
+        self.scan_disk(target, signals, false)
     }
 
     fn refresh_scan(
@@ -108,7 +132,7 @@ impl Host for Fixture {
         previous: &mut OpenedScan,
         signals: ScanSignals,
     ) -> Result<(), HostError> {
-        *previous = scan(target, signals, true)?;
+        *previous = self.scan_disk(target, signals, true)?;
         Ok(())
     }
 
@@ -134,34 +158,127 @@ impl Host for Fixture {
             (REVIEW_SAMPLE + 4, PlaceKind::Locked),
             (REVIEW_SAMPLE + 6, PlaceKind::Synced),
         ];
-        let mut actions = 0;
-        let mut refused = 0;
-        let confirmed = review::offer(scan, requests, &places, mode, &progress, &mut |details| {
-            actions = details.prepared.plan.items().len() as u64;
-            refused = (details.prepared.plan.refused().len() + details.zip_refusals.len()) as u64;
-            review(details)
+        let tree = &scan.outcome.as_ref().unwrap().tree;
+        let mut approved = None;
+        review::offer(scan, requests, &places, mode, &progress, &mut |details| {
+            let consent = review(details)?;
+            let plan = &details.prepared.plan;
+            let description = describe_plan(plan, details.all_names);
+            let items = plan.items().to_vec();
+            let refused = details
+                .zip_refusals
+                .iter()
+                .map(|(node, why)| {
+                    ResultItem::refused(
+                        tree.path(*node).into_iter().map(<[u8]>::to_vec).collect(),
+                        &why.into(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            approved = Some((description, items, refused));
+            Some(consent)
         })?;
-        if !confirmed {
+        let Some((description, items, mut refused)) = approved else {
             return Ok(None);
-        }
+        };
+        refused.extend(description.refused.into_iter().map(|(path, reason)| {
+            ResultItem::refused(path.unwrap_or_default(), &ReviewRefusal::Plan(reason))
+        }));
         let mut result = RemovalResult {
-            undone: actions + refused,
+            undone: refused.len() as u64,
+            executed: true,
             ..Default::default()
         };
-        for item in 0..actions {
-            for _ in 0..(150 / actions).max(10) {
+        let mut moved = Vec::new();
+        let mut archives = Vec::new();
+        let mut cleared = Vec::with_capacity(items.len());
+        for (index, (item, shown)) in items.iter().zip(description.items).enumerate() {
+            for _ in 0..(150 / items.len()).max(10) {
                 if progress.is_cancelled() {
-                    result.cancelled = true;
-                    return Ok(Some(result));
+                    break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            if item + 1 < actions {
+            let cancelled = progress.is_cancelled();
+            result.cancelled |= cancelled;
+            let busy = tree.name(item.node) == b"Delivery copy in use";
+            let ready = item.after.iter().all(|&before| cleared[before]);
+            let status = if cancelled {
+                Status::NotReached
+            } else if !ready {
+                Status::Skipped(Skip::NotCleared)
+            } else if busy {
+                Status::Skipped(Skip::Unreadable(Failure::InUse))
+            } else if items.len() > 1 && index + 1 == items.len() {
+                match mode {
+                    RemovalMode::Recycle => Status::SetAside(NoBin::Full),
+                    RemovalMode::Zip => Status::Skipped(Skip::NoBin(NoBin::Full)),
+                }
+            } else {
+                Status::InBin
+            };
+            let in_bin = matches!(status, Status::InBin);
+            cleared.push(in_bin);
+            if in_bin {
+                moved.push(item.node);
                 result.completed += 1;
-                result.undone -= 1;
+                result.in_bin += item.space;
+            } else {
+                result.undone += 1;
             }
-            progress.add_items(1);
+            let mut row = ResultItem::status(shown.path, &status);
+            if let Action::Zip { archive } = item.action
+                && !cancelled
+                && ready
+                && !busy
+            {
+                let mut name = tree.name(item.node).to_vec();
+                name.extend_from_slice(b".zip");
+                let parent = tree.parent(item.node).unwrap();
+                let mut zip = std::path::PathBuf::new();
+                for part in tree
+                    .path(parent)
+                    .into_iter()
+                    .chain(std::iter::once(name.as_slice()))
+                {
+                    zip.push(display_name(part));
+                }
+                row.archive = Some(zip);
+                result.written += archive;
+                archives.push(Change::Set(OwnedRecord {
+                    file_id: REVIEW_SAMPLE + 100 + self.archives_created,
+                    links: vec![OwnedLink {
+                        parent_id: tree.file_id(parent),
+                        name,
+                    }],
+                    logical: archive,
+                    allocated: archive,
+                    modified: 1_589_448_600,
+                    flags: Flags::default(),
+                }));
+                self.archives_created += 1;
+            }
+            result.rows.push(row);
+            if !cancelled {
+                progress.add_items(1);
+            }
         }
+        for (path, item) in description.included {
+            result
+                .rows
+                .push(ResultItem::included(path, &result.rows[item]));
+        }
+        result.in_bin += description
+            .shared
+            .iter()
+            .filter(|shared| shared.items.iter().all(|&item| cleared[item]))
+            .map(|shared| shared.allocated)
+            .sum::<u64>();
+        result.in_bin_at_most = !description.all_names && result.in_bin > 0;
+        result.rows.extend(refused);
+        let mut changes = removal_changes(tree, moved.into_iter());
+        changes.extend(archives);
+        self.edits.push((scan.target.clone(), changes));
         Ok(Some(result))
     }
 
@@ -182,6 +299,46 @@ impl Host for Fixture {
             minute: 30,
         })
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn demo_refreshes_the_simulated_disk_after_a_partial_zip() {
+    let mut host = Fixture::default();
+    let target = ScanTarget::Volume {
+        key: VolumeKey::new(2),
+    };
+    let signals = || ScanSignals {
+        progress: Arc::new(Progress::default()),
+        fallback: std::sync::mpsc::channel().0,
+    };
+    let mut opened = host.open_scan(&target, signals()).unwrap();
+    let tree = &opened.outcome.as_ref().unwrap().tree;
+    let requests = [REVIEW_SAMPLE, REVIEW_SAMPLE + 2].map(|id| Request {
+        node: tree.nodes_of(id)[0],
+        choice: unhoard_actions::Choice::Recycle,
+    });
+    let report = host
+        .remove(
+            &mut opened,
+            &requests,
+            RemovalMode::Zip,
+            Arc::new(Progress::default()),
+            &mut |_| Some(RemovalConsent::confirmed_by_user()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.completed, 1);
+    assert!(report.undone > 0 && report.written > 0);
+    host.refresh_scan(&target, &mut opened, signals()).unwrap();
+    let tree = &opened.outcome.as_ref().unwrap().tree;
+    assert!(tree.nodes_of(REVIEW_SAMPLE).is_empty());
+    assert!(tree.nodes_of(REVIEW_SAMPLE + 1).is_empty());
+    assert_eq!(tree.nodes_of(REVIEW_SAMPLE + 2).len(), 1);
+    let zip = tree.nodes_of(REVIEW_SAMPLE + 100);
+    assert_eq!(zip.len(), 1);
+    assert!(tree.name(zip[0]).ends_with(b".zip"));
+    assert_eq!(tree.own(zip[0]).logical, report.written);
 }
 
 #[cfg(windows)]

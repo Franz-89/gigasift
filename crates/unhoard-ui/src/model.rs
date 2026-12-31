@@ -170,7 +170,6 @@ pub(crate) struct Model {
     pub sort: SortOrder,
     pub shell_notice: Option<TextKey>,
     review_notice: Option<RemovalError>,
-    removal_notice: Option<String>,
     pub closing: bool,
     selection_notice: Option<String>,
     pub choose: bool,
@@ -201,7 +200,6 @@ impl Model {
             sort: SortOrder::default(),
             shell_notice: None,
             review_notice: None,
-            removal_notice: None,
             closing: false,
             selection_notice: None,
             choose: true,
@@ -218,11 +216,17 @@ impl Model {
     }
 
     pub fn busy(&self) -> bool {
-        !self.choose && (self.removing() || self.cancellable() || self.view.phase == Phase::Saving)
+        !self.choose
+            && (self.removing()
+                || self.view.result_refreshing
+                || self.cancellable()
+                || self.view.phase == Phase::Saving)
     }
 
     pub fn cancellable(&self) -> bool {
-        !self.choose && matches!(self.view.phase, Phase::Scanning | Phase::Refreshing)
+        !self.choose
+            && !self.showing_result()
+            && matches!(self.view.phase, Phase::Scanning | Phase::Refreshing)
     }
 
     pub fn folders(&self) -> bool {
@@ -243,6 +247,7 @@ impl Model {
     pub fn can_sort(&self) -> bool {
         self.folders()
             && !self.removing()
+            && !self.view.result_refreshing
             && !self.cancellable()
             && self.view.error != Some(Problem::WorkerStopped)
     }
@@ -292,6 +297,7 @@ impl Model {
             focus: self.focus,
             confirm: self.review.as_ref()?.confirmable(),
             work: self.review.as_ref()?.work,
+            result: self.review.as_ref()?.result(),
         })
     }
 
@@ -383,7 +389,6 @@ impl Model {
             .map(|key| text(self.locale, key))
             .collect();
         messages.extend(self.selection_notice.clone());
-        messages.extend(self.removal_notice.clone());
         messages
     }
 
@@ -402,7 +407,7 @@ impl Model {
     pub fn previous(&self) -> bool {
         self.pages.shown.as_ref().is_some_and(|page| {
             self.view.previous
-                || self.cancellable()
+                || matches!(self.view.phase, Phase::Scanning | Phase::Refreshing)
                 || self.view.phase == Phase::Error
                 || self
                     .view
@@ -420,20 +425,26 @@ impl Model {
     }
 
     fn closed(&mut self) {
-        self.close_review();
+        if !self.showing_result() {
+            self.close_review();
+        }
         self.view.selection = Default::default();
         self.view.error = Some(Problem::WorkerStopped);
         self.view.phase = Phase::Error;
         self.view.previous = self.pages.shown.is_some();
         self.view.progress = None;
+        self.view.result_refreshing = false;
         self.refresh_pending = false;
         self.refreshing = false;
     }
 
     fn clear_rows(&mut self) {
         self.close_review();
+        self.clear_projection();
+    }
+
+    fn clear_projection(&mut self) {
         self.review_notice = None;
-        self.removal_notice = None;
         self.pages.reset();
         self.current = None;
         self.search_active = false;
@@ -445,6 +456,7 @@ impl Model {
     fn apply(&mut self, event: &Event, mut view: ViewState, now: Instant) -> bool {
         let page = view.page.take();
         let review_page = view.review.take();
+        let result_page = view.result.take();
         self.view = view;
         match event {
             Event::Volumes { .. } => {
@@ -482,20 +494,35 @@ impl Model {
                     work.items = *items;
                 }
             }
-            Event::ReviewFinished { id, result }
-                if self
-                    .review
-                    .as_ref()
-                    .is_some_and(|review| review.id == Some(*id)) =>
+            Event::ReviewFinished {
+                id,
+                result,
+                refreshing,
+            } if self
+                .review
+                .as_ref()
+                .is_some_and(|review| review.id == Some(*id)) =>
             {
-                self.close_review();
                 match result {
-                    Ok(Some(result)) => {
-                        self.removal_notice =
-                            Some(unhoard_app::text::removal_notice(self.locale, result));
+                    Ok(Some(_)) => {
+                        self.review.as_mut().unwrap().receive_result(
+                            self.locale,
+                            result_page.expect("published result page"),
+                        );
+                        self.focus = Focus::Review(ReviewControl::Close);
+                        self.keyboard_focus = true;
+                        self.refreshing = *refreshing;
                     }
-                    Ok(None) => {}
-                    Err(error) => self.review_notice = Some(*error),
+                    Ok(None) => self.close_review(),
+                    Err(error) => {
+                        self.close_review();
+                        self.review_notice = Some(*error);
+                    }
+                }
+            }
+            Event::ResultPage(_) => {
+                if let Some(review) = &mut self.review {
+                    review.receive_result(self.locale, result_page.expect("published result page"));
                 }
             }
             Event::Stopped => self.closed(),
@@ -515,7 +542,7 @@ impl Model {
             && self.view.phase == Phase::Error
             && !matches!(event, Event::Stopped)
         {
-            self.clear_rows();
+            self.clear_projection();
         }
         if matches!(event, Event::Page { .. })
             && let Some(page) = page
@@ -536,6 +563,10 @@ impl Model {
         if let Some(review) = self.review.take() {
             self.focus = review.return_focus;
         }
+    }
+
+    pub fn showing_result(&self) -> bool {
+        self.review.as_ref().is_some_and(Review::result)
     }
 }
 
@@ -574,6 +605,7 @@ impl Controller {
         let sorts = matches!(command, Command::SetSort(_));
         let changes_projection = matches!(command, Command::SetOpen { .. });
         let starts_review = matches!(command, Command::Review { .. });
+        let closes_result = matches!(command, Command::CloseResult(_));
         let search = match &command {
             Command::Search { query } => Some(!query.trim().is_empty()),
             _ => None,
@@ -590,6 +622,9 @@ impl Controller {
         }
         if starts_review && let Some(review) = &mut model.review {
             review.id = app.review_id();
+        }
+        if closes_result {
+            model.close_review();
         }
         if opens || refreshes {
             model.selection_notice = (model.view.selection.count > 0)
@@ -615,7 +650,6 @@ impl Controller {
             model.close_review();
             model.shell_notice = None;
             model.review_notice = None;
-            model.removal_notice = None;
             model.refreshing = true;
             if model.search_active {
                 model.pages.scroll.first = 0;
@@ -657,7 +691,7 @@ impl Controller {
     }
 
     pub fn open(&mut self, target: ScanTarget) {
-        if self.model.removing() {
+        if self.model.removing() || self.model.showing_result() {
             return;
         }
         self.model.focus = Focus::List;
@@ -670,7 +704,7 @@ impl Controller {
     }
 
     pub fn back(&mut self) {
-        if self.model.removing() {
+        if self.model.removing() || self.model.showing_result() {
             return;
         }
         self.model.focus = Focus::List;
@@ -687,6 +721,9 @@ impl Controller {
     }
 
     pub fn start_review(&mut self, mode: RemovalMode, row: Option<RowKey>) {
+        if self.model.showing_result() {
+            return;
+        }
         let model = &mut self.model;
         let (generation, return_focus, row_if_empty) = if let Some(review) = &model.review {
             if review.work.is_some() || review.mode == mode {
@@ -715,7 +752,6 @@ impl Controller {
             !matches!(command, Command::Review { .. } | Command::ReviewPage { .. })
         });
         self.model.review_notice = None;
-        self.model.removal_notice = None;
         self.model.review = Some(Review::new(mode, return_focus, row_if_empty));
         self.command(Command::Review {
             generation,
@@ -726,6 +762,9 @@ impl Controller {
     }
 
     pub fn leave_review(&mut self) {
+        if self.model.showing_result() {
+            return;
+        }
         if self
             .model
             .review
@@ -742,6 +781,23 @@ impl Controller {
             )
         });
         self.app.cancel_review();
+    }
+
+    pub fn close_result(&mut self, now: Instant) {
+        if !self.model.showing_result() {
+            return;
+        }
+        if self.model.view.error == Some(Problem::WorkerStopped) {
+            self.model.close_review();
+        } else if let Some(id) = self.model.review.as_ref().and_then(|review| review.id) {
+            self.command(Command::CloseResult(id));
+        }
+        if !self.model.showing_result()
+            && !self.model.busy()
+            && std::mem::take(&mut self.model.refresh_pending)
+        {
+            self.refresh(RefreshTrigger::Manual, now);
+        }
     }
 
     pub fn confirm_review(&mut self, id: ReviewId) {
@@ -763,8 +819,15 @@ impl Controller {
     }
 
     pub fn request_review_page(&mut self) {
-        if let Some((id, viewport)) = self.model.review.as_mut().and_then(Review::request) {
-            self.command(Command::ReviewPage { id, viewport });
+        if let Some(review) = &mut self.model.review
+            && let Some((id, viewport)) = review.request()
+        {
+            let command = if review.result() {
+                Command::ResultPage { id, viewport }
+            } else {
+                Command::ReviewPage { id, viewport }
+            };
+            self.command(command);
         }
     }
 
@@ -822,6 +885,10 @@ impl Controller {
 
     pub fn refresh(&mut self, trigger: RefreshTrigger, now: Instant) {
         if self.model.view.error == Some(Problem::WorkerStopped) {
+            return;
+        }
+        if self.model.showing_result() {
+            self.model.refresh_pending |= trigger == RefreshTrigger::Manual;
             return;
         }
         if trigger == RefreshTrigger::Manual {
@@ -958,6 +1025,7 @@ impl Controller {
         }
         if self.model.refresh_pending
             && !self.model.busy()
+            && !self.model.showing_result()
             && !self.actions.0.contains(&Command::Refresh)
         {
             self.model.refresh_pending = false;

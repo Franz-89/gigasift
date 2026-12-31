@@ -432,6 +432,8 @@ pub struct Operated<R> {
     pub(super) origin: Origin,
     /// For a second review of what was set aside.
     pub(super) noted: Noted,
+    pub(crate) temporary_zips: HashMap<usize, Vec<Vec<u8>>>,
+    pub(crate) journal_finish_error: Option<io::Error>,
 }
 
 impl<R> Operated<R> {
@@ -556,6 +558,8 @@ where
         kept,
         origin,
         noted,
+        temporary_zips,
+        journal_finish_error,
     } = operated;
     let bin = outcome.bin;
     // An error would take `operated` with it, and what is in the Bin could not be freed any
@@ -618,6 +622,8 @@ where
             kept,
             origin,
             noted,
+            temporary_zips,
+            journal_finish_error,
         },
     }
 }

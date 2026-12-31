@@ -96,7 +96,9 @@ fn property(
         AccessKind::Header => UIA_HeaderItemControlTypeId,
         AccessKind::List => UIA_ListControlTypeId,
         AccessKind::Tree => UIA_TreeControlTypeId,
-        AccessKind::Row if matches!(node.id, AccessId::ReviewRow(..)) => UIA_ListItemControlTypeId,
+        AccessKind::Row if matches!(node.id, AccessId::ReviewRow(..) | AccessId::ResultRow(..)) => {
+            UIA_ListItemControlTypeId
+        }
         AccessKind::Row => UIA_TreeItemControlTypeId,
         AccessKind::CheckBox => UIA_CheckBoxControlTypeId,
         AccessKind::Progress => UIA_ProgressBarControlTypeId,
@@ -110,7 +112,10 @@ fn property(
         UIA_HelpTextPropertyId
             if matches!(
                 node.id,
-                AccessId::CheckBox(_) | AccessId::ReviewList | AccessId::ReviewRow(..)
+                AccessId::CheckBox(_)
+                    | AccessId::ReviewList
+                    | AccessId::ReviewRow(..)
+                    | AccessId::ResultRow(..)
             ) =>
         {
             variant_bstr(&node.detail)
@@ -419,14 +424,28 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             AccessId::ReviewModes => return runtime_id(&[prefix, 7]),
             AccessId::ReviewList => return runtime_id(&[prefix, 8]),
             AccessId::RemovalProgress => return runtime_id(&[prefix, 11]),
+            AccessId::RemovalResult(review) | AccessId::ResultClose(review) => {
+                let [low, high] = split(review.serial());
+                let kind = if matches!(self.id, AccessId::RemovalResult(_)) {
+                    12
+                } else {
+                    13
+                };
+                return runtime_id(&[prefix, kind, low, high]);
+            }
             AccessId::ReviewConfirm(review) => {
                 let [low, high] = split(review.serial());
                 return runtime_id(&[prefix, 9, low, high]);
             }
-            AccessId::ReviewRow(review, rank) => {
+            AccessId::ReviewRow(review, rank) | AccessId::ResultRow(review, rank) => {
                 let [low, high] = split(review.serial());
                 let [rank_low, rank_high] = split(rank);
-                return runtime_id(&[prefix, 10, low, high, rank_low, rank_high]);
+                let kind = if matches!(self.id, AccessId::ResultRow(..)) {
+                    14
+                } else {
+                    10
+                };
+                return runtime_id(&[prefix, kind, low, high, rank_low, rank_high]);
             }
             AccessId::Drive(key) => {
                 let mut hash = DefaultHasher::new();

@@ -9,7 +9,7 @@ use std::thread::Thread;
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
-use crate::removal::{RemovalError, RemovalMode, RemovalResult, ReviewId, ReviewPage};
+use crate::removal::{RemovalError, RemovalMode, ResultPage, ReviewId, ReviewPage};
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::selection::SelectionSummary;
 use crate::text::{Locale, TextKey, text};
@@ -56,6 +56,11 @@ pub enum Command {
         id: ReviewId,
         accept: bool,
     },
+    ResultPage {
+        id: ReviewId,
+        viewport: Viewport,
+    },
+    CloseResult(ReviewId),
     Navigate(RowMove),
     OpenBranch {
         row: Option<RowKey>,
@@ -198,8 +203,10 @@ pub enum Event {
     },
     ReviewFinished {
         id: ReviewId,
-        result: Result<Option<RemovalResult>, RemovalError>,
+        result: Result<Option<ResultPage>, RemovalError>,
+        refreshing: bool,
     },
+    ResultPage(ResultPage),
     SaveFinished {
         saved_at: Option<i64>,
         warning: Option<Warning>,
@@ -239,6 +246,8 @@ pub struct ViewState {
     pub current: Option<RowKey>,
     pub selection: SelectionSummary,
     pub review: Option<ReviewPage>,
+    pub result: Option<ResultPage>,
+    pub result_refreshing: bool,
     pub search: Option<SearchState>,
     /// The page is from before a refresh. Its row actions are suspended.
     pub previous: bool,
@@ -323,6 +332,23 @@ impl WindowApp {
         if self.shared.closed.load(Ordering::Acquire) {
             return Submit::Closed;
         }
+        if let Some(result) = &self.view.result {
+            match command {
+                Command::ResultPage { id, viewport } if id == result.id => {
+                    *self.shared.result_viewport.lock().unwrap() = Some((id, viewport));
+                    self.worker.unpark();
+                    return Submit::Accepted;
+                }
+                Command::CloseResult(id) if id == result.id => {}
+                Command::ListVolumes | Command::Viewport(_) => {}
+                _ => return Submit::Ignored,
+            }
+        } else if matches!(
+            command,
+            Command::CloseResult(_) | Command::ResultPage { .. }
+        ) {
+            return Submit::Ignored;
+        }
         match &command {
             Command::SetSort(sort) if *sort == self.sort => return Submit::Accepted,
             Command::Search { query }
@@ -402,6 +428,7 @@ impl WindowApp {
             }
             return Submit::Full(command);
         }
+        let close_result = matches!(command, Command::CloseResult(_));
         let target = match &command {
             Command::Open(target) => Some(target.clone()),
             _ => None,
@@ -456,6 +483,10 @@ impl WindowApp {
         if self.actions.send(action).is_err() {
             self.shared.action_taken();
             return Submit::Closed;
+        }
+        if close_result {
+            self.view.result = None;
+            *self.shared.result_viewport.lock().unwrap() = None;
         }
         if let Some(progress) = progress {
             self.begin(session, progress);
@@ -575,12 +606,24 @@ impl WindowApp {
                 {
                     continue;
                 }
+                Event::ResultPage(page)
+                    if self
+                        .view
+                        .result
+                        .as_ref()
+                        .is_none_or(|result| result.id != page.id) =>
+                {
+                    continue;
+                }
                 _ => {}
             }
-            if let Event::ReviewFinished { result, .. } = &mut envelope.event
+            if let Event::ReviewFinished {
+                result, refreshing, ..
+            } = &mut envelope.event
                 && self.shared.review.load(Ordering::Acquire) == 0
             {
                 *result = Ok(None);
+                *refreshing = false;
             }
             if let Event::RowPath { row, .. } = &envelope.event
                 && (self.view.previous
@@ -670,6 +713,7 @@ impl WindowApp {
             Event::Progress(progress) => self.view.progress = Some(*progress),
             Event::Fallback(problem) => self.view.fallback = Some(*problem),
             Event::Ready(scan) => {
+                self.view.result_refreshing = false;
                 self.view.previous = self
                     .view
                     .page
@@ -706,11 +750,24 @@ impl WindowApp {
                 self.suspend_selection();
             }
             Event::ReviewProgress { .. } => {}
-            Event::ReviewFinished { .. } => {
+            Event::ReviewFinished {
+                result, refreshing, ..
+            } => {
                 self.shared.review.store(0, Ordering::Release);
                 self.review = None;
                 self.view.review = None;
+                self.view.result = result.as_ref().ok().and_then(|page| page.clone());
+                if *refreshing {
+                    self.progress = self.shared.refresh_progress.lock().unwrap().take();
+                    self.view.result_refreshing = true;
+                    self.view.phase = Phase::Refreshing;
+                    self.view.previous = self.view.page.is_some();
+                    self.view.progress = None;
+                    self.view.error = None;
+                    self.clear_notices();
+                }
             }
+            Event::ResultPage(page) => self.view.result = Some(page.clone()),
             Event::SaveFinished { saved_at, warning } => {
                 self.view.phase = Phase::Ready;
                 if let Some(scan) = &mut self.view.scan {
@@ -728,6 +785,7 @@ impl WindowApp {
                 self.fail(*problem, previous.is_some());
             }
             Event::RefreshCancelled { scan, error } => {
+                self.view.result_refreshing = false;
                 self.apply_retained_scan(*scan);
                 if let Some(problem) = error {
                     self.fail(*problem, true);
@@ -751,6 +809,7 @@ impl WindowApp {
     }
 
     fn fail(&mut self, problem: Problem, previous: bool) {
+        self.view.result_refreshing = false;
         if previous {
             self.suspend_selection();
         } else {
@@ -788,6 +847,8 @@ pub(crate) struct Shared {
     pub choice: AtomicU64,
     // Zero when idle, the serial while pending, and REVIEW_TAKEN until the window handles the result.
     review: AtomicU64,
+    pub result_viewport: Mutex<Option<(ReviewId, Viewport)>>,
+    pub refresh_progress: Mutex<Option<Arc<Progress>>>,
     pending: AtomicUsize,
     pub viewport: Mutex<Option<ViewportRequest>>,
 }

@@ -424,7 +424,7 @@ pub(crate) fn carry_out<P: Platform>(
     let written = results.iter().map(|done| done.written);
     let written = written.fold(0, u64::saturating_add);
     let taken = (0..items.len()).filter(|&item| bin_index.contains_key(&item) || deleted(item));
-    let changes = changes(tree, taken.map(|item| items[item].node));
+    let changes = removal_changes(tree, taken.map(|item| items[item].node));
 
     Outcome {
         results,
@@ -716,7 +716,7 @@ impl From<Mismatch> for Skip {
 }
 
 /// The changes that take away the given nodes with everything below them.
-fn changes(tree: &Tree, taken: impl Iterator<Item = NodeId>) -> Vec<Change> {
+pub fn removal_changes(tree: &Tree, taken: impl Iterator<Item = NodeId>) -> Vec<Change> {
     let mut gone = HashSet::new();
     let mut ids = Vec::new();
     let mut seen = HashSet::new();

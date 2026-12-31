@@ -13,7 +13,9 @@ use unhoard_app::{
         Host, HostError, LocalDateTime, OpenedScan, ScanSignals, SkippedVolume, VolumeInfo,
         VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
     },
-    removal::{RemovalConsent, RemovalError, RemovalMode, RemovalResult, ReviewDetails},
+    removal::{
+        RemovalConsent, RemovalError, RemovalMode, RemovalResult, ResultItem, ReviewDetails,
+    },
     start_worker,
 };
 use unhoard_core::{
@@ -39,12 +41,14 @@ struct ReviewFixture {
     action_gate: Option<Arc<AtomicBool>>,
     fail_after_confirmation: bool,
     panic_after_confirmation: bool,
+    result_rows: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Fixture {
     gate: Option<Arc<AtomicBool>>,
     save_gate: Option<Arc<AtomicBool>>,
+    refresh_gate: Option<Arc<AtomicBool>>,
     discard: bool,
     cancel_refresh: bool,
     panic_on_refresh: bool,
@@ -248,6 +252,11 @@ impl Host for Fixture {
         _: ScanSignals,
     ) -> Result<(), HostError> {
         assert!(!self.panic_on_refresh, "fixture worker stopped");
+        if let Some(gate) = &self.refresh_gate {
+            while !gate.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
         if self.cancel_refresh {
             return Err(HostError::Cancelled);
         }
@@ -296,7 +305,10 @@ impl Host for Fixture {
                     ..requests[0]
                 })
                 .collect::<Vec<_>>();
-            wide_place = [(count + 1, PlaceKind::Locked)];
+            wide_place = [(
+                if fixture.result_rows { 2 } else { count + 1 },
+                PlaceKind::Locked,
+            )];
             (wide.as_slice(), wide_place.as_slice())
         } else {
             (
@@ -304,7 +316,36 @@ impl Host for Fixture {
                 &[(4, PlaceKind::Locked), (2, PlaceKind::Synced)][..],
             )
         };
-        if review_fixture::offer(scan, choices, places, mode, &progress, review)? {
+        let mut report = None;
+        if review_fixture::offer(scan, choices, places, mode, &progress, &mut |details| {
+            let consent = review(details)?;
+            if fixture.result_rows {
+                let plan =
+                    unhoard_app::removal::describe_plan(&details.prepared.plan, details.all_names);
+                let (completed, undone) = (plan.items.len() as u64, plan.refused.len() as u64);
+                let mut rows: Vec<_> = plan
+                    .items
+                    .into_iter()
+                    .map(|item| ResultItem::status(item.path, &unhoard_actions::Status::InBin))
+                    .collect();
+                rows.sort_by(|a, b| a.path.cmp(&b.path));
+                rows.extend(plan.refused.into_iter().map(|(path, reason)| {
+                    ResultItem::refused(
+                        path.unwrap_or_default(),
+                        &unhoard_app::removal::ReviewRefusal::Plan(reason),
+                    )
+                }));
+                report = Some(RemovalResult {
+                    in_bin: plan.net_space,
+                    completed,
+                    undone,
+                    rows,
+                    executed: true,
+                    ..RemovalResult::default()
+                });
+            }
+            Some(consent)
+        })? {
             fixture.confirmations.fetch_add(1, Ordering::Release);
             assert!(!fixture.panic_after_confirmation, "simulated action panic");
             if fixture.fail_after_confirmation {
@@ -318,10 +359,11 @@ impl Host for Fixture {
                 return Ok(Some(RemovalResult {
                     completed: 1,
                     cancelled: progress.is_cancelled(),
+                    executed: true,
                     ..RemovalResult::default()
                 }));
             }
-            return Ok(Some(RemovalResult::default()));
+            return Ok(Some(report.unwrap_or_default()));
         }
         Ok(None)
     }
@@ -776,6 +818,106 @@ fn review_pictures(locale: Locale) -> [(&'static str, Model); 12] {
     ]
 }
 
+fn result_pictures(locale: Locale, base: &Model) -> [(&'static str, Model); 7] {
+    use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
+    use unhoard_actions::{Failure, NoBin, Skip, Status};
+    use unhoard_app::{Viewport, removal::ResultMessage};
+
+    let path = |name: &str| {
+        vec![
+            b"V:\\".to_vec(),
+            b"Winter workshop".to_vec(),
+            name.as_bytes().to_vec(),
+        ]
+    };
+    let bin = |name| ResultItem::status(path(name), &Status::InBin);
+    let all = RemovalResult {
+        in_bin: 8192,
+        completed: 2,
+        rows: vec![bin("Contact sheets"), bin("Draft notes.txt")],
+        ..RemovalResult::default()
+    };
+    let mut leftover = ResultItem::status(
+        path("Catalog plates"),
+        &Status::Skipped(Skip::Unreadable(Failure::InUse)),
+    );
+    leftover.temporary = Some(path("Catalog plates.zip.part"));
+    let partial = RemovalResult {
+        in_bin: 8192,
+        completed: 1,
+        undone: 3,
+        journal_failed: true,
+        journal: Some(ResultMessage::new(|locale| match locale {
+            Locale::It => "Il registro non ha salvato l’esito di Contact sheets.".into(),
+            Locale::En => "The journal did not save the result for Contact sheets.".into(),
+        })),
+        rows: vec![
+            ResultItem::status(path("Project sketches"), &Status::SetAside(NoBin::Full)),
+            ResultItem::status(path("Working notes.txt"), &Status::Skipped(Skip::Changed)),
+            leftover,
+            bin("Contact sheets"),
+        ],
+        ..RemovalResult::default()
+    };
+    let cancelled = RemovalResult {
+        in_bin: 8192,
+        completed: 1,
+        undone: 2,
+        cancelled: true,
+        rows: vec![
+            ResultItem::status(path("Workshop drafts"), &Status::Skipped(Skip::Cancelled)),
+            ResultItem::status(path("Contact sheet.jpg"), &Status::NotReached),
+            bin("Contact sheets"),
+        ],
+        ..RemovalResult::default()
+    };
+    let mut archive = ResultItem::status(
+        path("Delivery prints"),
+        &Status::Skipped(Skip::NoBin(NoBin::Full)),
+    );
+    archive.archive = Some("V:\\Winter workshop\\Delivery prints.zip".into());
+    let mut zipped = bin("Workshop drafts");
+    zipped.archive = Some("V:\\Winter workshop\\Workshop drafts.zip".into());
+    let zip = RemovalResult {
+        in_bin: 8192,
+        completed: 1,
+        undone: 1,
+        written: 2048,
+        rows: vec![archive, zipped],
+        ..RemovalResult::default()
+    };
+    let dpi = Dpi::new(96);
+    let mut measure = Text::new().unwrap();
+    [
+        ("result-done", &all, Phase::Ready),
+        ("result-partly-done", &partial, Phase::Ready),
+        ("result-cancelled", &cancelled, Phase::Ready),
+        ("result-zip", &zip, Phase::Ready),
+        ("result-refresh-failed", &partial, Phase::Error),
+        ("result-refreshing", &all, Phase::Refreshing),
+        ("result-narrow", &zip, Phase::Error),
+    ]
+    .map(|(scene, report, phase)| {
+        let mut model = base.clone();
+        model.focus = Focus::Review(ReviewControl::Close);
+        model.keyboard_focus = true;
+        model.view.phase = phase;
+        model.view.result_refreshing = phase == Phase::Refreshing;
+        model.view.selection = Default::default();
+        let review = model.review.as_mut().unwrap();
+        let id = review.id.unwrap();
+        let viewport = |limit| Viewport { first: 0, limit };
+        review.receive_result(locale, report.page(id, locale, viewport(0)));
+        let layout = Layout::new(picture_size(scene, dpi), dpi, &model, &mut measure);
+        let limit = layout.review.unwrap().limit;
+        assert!(limit > 0);
+        let review = model.review.as_mut().unwrap();
+        review.resize(limit);
+        review.receive_result(locale, report.page(id, locale, viewport(limit)));
+        (scene, model)
+    })
+}
+
 fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     let gate = Arc::new(AtomicBool::new(false));
     let mut controller = create(
@@ -842,6 +984,13 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     notice.refresh(RefreshTrigger::Manual, Instant::now());
     until(&mut notice, |model| model.view.phase == Phase::Error);
     let selection = selection_picture(locale);
+    let reviews = review_pictures(locale);
+    let base = &reviews
+        .iter()
+        .find(|(scene, _)| *scene == "review-recycle")
+        .unwrap()
+        .1;
+    let results = result_pictures(locale, base);
     [
         ("volumes", volumes.clone()),
         ("drives-restart", restart.clone()),
@@ -865,7 +1014,8 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
         ("narrow", folders),
     ]
     .into_iter()
-    .chain(review_pictures(locale))
+    .chain(reviews)
+    .chain(results)
     .collect()
 }
 
@@ -877,10 +1027,10 @@ fn picture_size(scene: &str, dpi: crate::metrics::Dpi) -> (u32, u32) {
     } else {
         1000.0
     };
-    let height = if scene == "review-compact-narrow" {
-        360.0
-    } else {
-        670.0
+    let height = match scene {
+        "review-compact-narrow" => 360.0,
+        "result-narrow" => 450.0,
+        _ => 670.0,
     };
     (dpi.pixels(width) as u32, dpi.pixels(height) as u32)
 }
@@ -1044,7 +1194,7 @@ fn leaving_preparation_allows_another_review_and_one_fake_confirmation() {
     controller.confirm_review(id);
     controller.confirm_review(id);
     until(&mut controller, |model| {
-        model.review.is_none() && model.view.selection.count == 0
+        model.showing_result() && model.view.selection.count == 0
     });
     assert_eq!(confirmations.load(Ordering::Acquire), 1);
 }
@@ -1189,8 +1339,8 @@ fn closing_cancels_the_action_and_waits_for_the_workers_result() {
     assert!(waits && still_running && controller.model.closing);
     until(&mut controller, |model| !model.removing());
     assert_eq!(controller.model.view.selection.count, 0);
-    let notice = controller.model.removal_notice.as_deref().unwrap();
-    assert!(notice.contains("Items completed: 1. Items not completed: 0. Operation cancelled."));
+    let result = controller.model.review.as_ref().unwrap();
+    assert_eq!(result.title(Locale::En), "Operation cancelled");
 }
 
 #[test]
@@ -1228,10 +1378,15 @@ fn action_that_fails_after_confirmation_leaves_no_checks(panic: bool, error: Rem
         .confirmable()
         .unwrap();
     controller.confirm_review(id);
-    until(&mut controller, |model| model.review.is_none());
+    until(&mut controller, Model::showing_result);
     assert_eq!(controller.model.view.selection.count, 0);
-    assert_eq!(controller.model.review_notice, Some(error));
-    assert!(controller.model.removal_notice.is_none());
+    let result = controller.model.review.as_ref().unwrap();
+    assert_eq!(result.title(Locale::En), "Operation failed");
+    assert!(
+        result
+            .notice(Locale::En)
+            .contains(&text(Locale::En, TextKey::ReviewError(error)))
+    );
 }
 
 #[test]
@@ -1292,6 +1447,106 @@ fn review_accessibility_reads_the_last_row_and_safe_full_path() {
         let after = snapshot(&controller.model, &mut measure);
         assert!(accessibility_intent(&after, AccessAction::Invoke(confirm)).is_none());
     }
+}
+
+#[test]
+fn result_stays_readable_during_refresh_and_announces_once() {
+    use crate::{
+        chrome::Layout,
+        gfx::Text,
+        input::{InputIntent, Key},
+        metrics::Dpi,
+        review::review_intent,
+        uia::{AccessAction, AccessId, accessibility_intent},
+    };
+
+    let gate = Arc::new(AtomicBool::new(false));
+    let mut controller = create(
+        Locale::En,
+        Fixture {
+            wide_rows: Some(257),
+            refresh_gate: Some(Arc::clone(&gate)),
+            removal: Some(ReviewFixture {
+                result_rows: true,
+                ..ReviewFixture::default()
+            }),
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    let row = controller.model.pages.row(0).unwrap().key;
+    controller.command(Command::ToggleChecked {
+        row,
+        make_current: false,
+    });
+    until(&mut controller, |model| model.view.selection.count == 1);
+    let return_focus = controller.model.focus;
+    controller.start_review(RemovalMode::Recycle, None);
+    ready_review(&mut controller);
+    let id = controller
+        .model
+        .review
+        .as_ref()
+        .unwrap()
+        .confirmable()
+        .unwrap();
+    let now = Instant::now();
+    let mut events = crate::uia::Events::default();
+    events.start(action_snapshot(&controller.model), now);
+    controller.confirm_review(id);
+    until(&mut controller, Model::showing_result);
+    assert!(controller.model.view.result_refreshing);
+    assert_eq!(controller.model.focus, Focus::Review(ReviewControl::Close));
+    let initial = action_snapshot(&controller.model);
+    assert_eq!(initial.focused, Some(AccessId::ResultClose(id)));
+    let announcement = events.observe(Some(initial), now).message.unwrap();
+    assert_eq!(announcement.matches("Operation partly complete").count(), 1);
+    assert!(announcement.contains("Refreshing the list"));
+    for key in [Key::Enter, Key::Escape, Key::AltLeft] {
+        let intent = review_intent(key, controller.model.review_input().unwrap()).unwrap();
+        assert_eq!(
+            intent,
+            InputIntent::Press(Focus::Review(ReviewControl::Close))
+        );
+        assert!(!intent.accepts_repeat());
+    }
+
+    controller.model.focus = Focus::Review(ReviewControl::List);
+    controller.move_review(RowMove::End);
+    ready_review(&mut controller);
+    let dpi = Dpi::new(96);
+    let size = (1000, 2430);
+    let layout = Layout::new(size, dpi, &controller.model, &mut Text::new().unwrap());
+    let snapshot = Arc::new(accessible_picture(&controller.model, &layout, dpi, size));
+    let row = snapshot.node(AccessId::ResultRow(id, 256)).unwrap();
+    assert_eq!((row.position, snapshot.total), (257, 257));
+    assert!(row.name.contains("a<U+202E>b") && !row.name.contains('\u{202e}'));
+    let help = layout
+        .review
+        .unwrap()
+        .help(controller.model.review.as_ref().unwrap(), 256)
+        .unwrap();
+    assert!(help.message.contains("a<U+202E>b"));
+    assert!(events.observe(Some(snapshot), now).message.is_none());
+    gate.store(true, Ordering::Release);
+    until(&mut controller, |model| model.view.phase == Phase::Error);
+    let snapshot = action_snapshot(&controller.model);
+    assert_eq!(
+        accessibility_intent(&snapshot, AccessAction::Invoke(AccessId::ResultClose(id))),
+        Some(InputIntent::Press(Focus::Review(ReviewControl::Close)))
+    );
+    assert!(
+        events
+            .observe(Some(snapshot), now)
+            .message
+            .unwrap()
+            .contains("out of date")
+    );
+    controller.close_result(now);
+    assert_eq!(controller.model.focus, return_focus);
+    assert!(controller.model.outdated());
+    assert_eq!(controller.model.view.selection.count, 0);
+    assert!(!controller.model.can_use_rows());
 }
 
 #[test]

@@ -1178,7 +1178,11 @@ fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
     let focus = model.focus;
     // The list keeps the focus while it is empty, so that a key never lands on a button by itself.
     if !model.removing() && model.review.is_some() && !order.contains(&focus) {
-        model.focus = Focus::Review(ReviewControl::Back);
+        model.focus = Focus::Review(if model.showing_result() {
+            ReviewControl::Close
+        } else {
+            ReviewControl::Back
+        });
     } else if matches!(focus, Focus::ClearSelection | Focus::ReviewSelection)
         && !order.contains(&focus)
     {
@@ -1266,9 +1270,7 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
     };
     if let Some(intent) = input {
         state.access_row_focus.set(None);
-        if lparam & (1 << 30) == 0
-            || matches!(intent, InputIntent::Move(_) | InputIntent::Tab { .. })
-        {
+        if lparam & (1 << 30) == 0 || intent.accepts_repeat() {
             if matches!(
                 intent,
                 InputIntent::Tab { .. } | InputIntent::FocusSearch | InputIntent::Move(_)
@@ -1487,6 +1489,9 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                 .borrow_mut()
                 .start_review(RemovalMode::Recycle, None),
             Hit::Review(ReviewControl::Back) => state.controller.borrow_mut().leave_review(),
+            Hit::Review(ReviewControl::Close) => {
+                state.controller.borrow_mut().close_result(Instant::now())
+            }
             Hit::Review(ReviewControl::Cancel) => state.controller.borrow_mut().cancel(),
             Hit::Review(ReviewControl::Mode(mode)) => {
                 state.controller.borrow_mut().start_review(mode, None)

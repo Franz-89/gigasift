@@ -154,6 +154,8 @@ pub trait Host: Send + 'static {
 
     /// Prepares a plan from the live scan using cancellable progress. The host
     /// may execute that plan only with the consent returned by the review callback.
+    /// Once the executor is called, return its report with `executed` set.
+    /// An error after consent also triggers a refresh.
     fn remove(
         &mut self,
         _scan: &mut OpenedScan,
@@ -164,6 +166,8 @@ pub trait Host: Send + 'static {
     ) -> Result<Option<RemovalResult>, RemovalError> {
         Err(RemovalError::Unavailable)
     }
+
+    fn close_removal_result(&mut self) {}
 
     /// Path parts, root first, for display with invisible characters made visible.
     fn display_path(&self, parts: &[Vec<u8>]) -> String;

@@ -35,6 +35,9 @@ pub enum AccessId {
     ReviewRow(ReviewId, u64),
     ReviewConfirm(ReviewId),
     RemovalProgress,
+    RemovalResult(ReviewId),
+    ResultClose(ReviewId),
+    ResultRow(ReviewId, u64),
     Text(u16),
 }
 
@@ -356,13 +359,21 @@ pub fn accessibility_intent(
                 .node(Control(crate::input::Focus::Review(ReviewControl::Cancel)))
                 .filter(|node| node.enabled)?
                 .tab?
+        } else if snapshot
+            .nodes
+            .iter()
+            .any(|node| matches!(node.id, ResultClose(_)))
+        {
+            crate::input::Focus::Review(ReviewControl::Close)
         } else if snapshot.node(ReviewList).is_some() {
             crate::input::Focus::Review(ReviewControl::Back)
         } else {
             crate::input::Focus::List
         }),
         (Focus(_), Row(key)) => InputIntent::FocusRow(key),
-        (Focus(_) | Select(_), ReviewRow(id, rank)) => InputIntent::FocusReviewRow(id, rank),
+        (Focus(_) | Select(_), ReviewRow(id, rank) | ResultRow(id, rank)) => {
+            InputIntent::FocusReviewRow(id, rank)
+        }
         (Select(_), Row(key)) => InputIntent::Current(key),
         (Toggle(_), CheckBox(row)) => InputIntent::Check {
             row,

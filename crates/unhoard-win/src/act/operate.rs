@@ -704,7 +704,12 @@ where
     let mut done = carry(plan, parts, kept_copies, allowed, &mut journal, progress)?;
     let outcome = &mut done.outcome;
     let statuses = outcome.results.iter().map(|done| &done.status);
-    tell_of_the_log(&mut outcome.stopped, journal.finish(), statuses);
+    let finished = journal.finish();
+    if outcome.stopped.is_some() {
+        done.journal_finish_error = finished.err();
+    } else {
+        tell_of_the_log(&mut outcome.stopped, finished, statuses);
+    }
     Ok(done)
 }
 
@@ -858,12 +863,6 @@ where
         let unfinished = temporary.filter(|_| made.is_none());
         let partial = partial.or_else(|| unfinished.clone());
         let partial = partial.as_deref().map(|file| beside(&names, file));
-        let found = Left {
-            written,
-            files: archive.iter().chain(&partial).cloned().collect(),
-        };
-        left.insert(item.node, found);
-
         let mut standing = None;
         let mut checked = checked.map(|copies| {
             if let Some((stood, hold)) = copies {
@@ -902,14 +901,14 @@ where
         if let Some(standing) = standing {
             kept.items.insert(names.clone(), standing);
         }
-        match checked {
+        let prepared = match checked {
             Ok(()) => Ok(Prepared { written }),
             // `run` then tells it as cancelled, whatever the check made of it. Not with an
             // unfinished archive still there: nothing but the refusal would say so.
             Err(_) if progress.is_cancelled() && partial.is_none() => Ok(Prepared { written }),
-            Err(why) => Err(match (archive, unfinished) {
+            Err(why) => Err(match (archive.as_ref(), unfinished) {
                 (Some(archive), _) => Withheld::ArchiveStays {
-                    archive: shown(&archive),
+                    archive: shown(archive),
                     why: Box::new(why),
                 },
                 (None, Some(file)) if matches!(why, Withheld::Panicked(_)) => Withheld::Partial {
@@ -919,7 +918,16 @@ where
                 _ => why,
             }
             .into()),
-        }
+        };
+        left.insert(
+            item.node,
+            Left {
+                written,
+                archive,
+                temporary: partial,
+            },
+        );
+        prepared
     };
     allowed()?;
     let mut outcome = run(plan, parts.platform, &mut before, ledger, progress);
@@ -955,7 +963,7 @@ where
         .filter(|(node, _)| moved.contains(node));
     unsure.extend(taken_again.map(|(_, names)| names));
     outcome.rescan.append(&mut unsure);
-    tell_of(&mut outcome, plan, &left);
+    let temporary_zips = tell_of(&mut outcome, plan, left);
     let set_aside: Vec<Item> = items
         .iter()
         .zip(&outcome.results)
@@ -971,6 +979,8 @@ where
         origin: parts.platform.origin(),
         outcome,
         kept,
+        temporary_zips,
+        journal_finish_error: None,
     })
 }
 
@@ -978,8 +988,8 @@ where
 struct Left {
     /// The size of the archive, zero if none was made.
     written: u64,
-    /// The names of each, the root first.
-    files: Vec<Vec<Vec<u8>>>,
+    archive: Option<Vec<Vec<u8>>>,
+    temporary: Option<Vec<Vec<u8>>>,
 }
 
 /// Runs a check, telling what it panics with as the reason.
@@ -993,15 +1003,25 @@ fn owned(path: &[&[u8]]) -> Vec<Vec<u8>> {
 }
 
 /// `run` counts an archive only if the check that made it passed, and names no new file.
-fn tell_of<R>(outcome: &mut Outcome<R>, plan: &Plan<'_>, left: &HashMap<NodeId, Left>) {
-    for (item, done) in plan.items().iter().zip(&mut outcome.results) {
-        if let Some(left) = left.get(&item.node) {
+fn tell_of<R>(
+    outcome: &mut Outcome<R>,
+    plan: &Plan<'_>,
+    mut left: HashMap<NodeId, Left>,
+) -> HashMap<usize, Vec<Vec<u8>>> {
+    let mut temporary = HashMap::new();
+    for (index, (item, done)) in plan.items().iter().zip(&mut outcome.results).enumerate() {
+        if let Some(left) = left.remove(&item.node) {
             done.written = left.written;
-            outcome.rescan.extend(left.files.iter().cloned());
+            outcome.rescan.extend(left.archive);
+            if let Some(path) = left.temporary {
+                outcome.rescan.push(path.clone());
+                temporary.insert(index, path);
+            }
         }
     }
     let written = outcome.results.iter().map(|done| done.written);
     outcome.written = written.fold(0, u64::saturating_add);
+    temporary
 }
 
 /// The path on the disk of the names of an item, the root first, with every name as it is.

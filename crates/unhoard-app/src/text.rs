@@ -1,7 +1,8 @@
 //! Window labels and date formats.
 
 use unhoard_actions::{
-    Action, ItemWarning, NoZip, PlaceKind, Reason, Refusal, Warning as GuardWarning,
+    Action, Failure, ItemWarning, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip, Status, Stop,
+    Warning as GuardWarning,
 };
 use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
@@ -9,8 +10,8 @@ use unhoard_core::scan::Method;
 use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
 use crate::removal::{
-    ArchiveProblem, NoArchive, RemovalError, RemovalMode, ReviewRefusal, ReviewRow, ReviewSummary,
-    zip_space_needed,
+    ArchiveProblem, NoArchive, RemovalError, RemovalLocation, RemovalMode, ResultItem,
+    ResultSummary, ResultTitle, ReviewRefusal, ReviewRow, ReviewSummary, zip_space_needed,
 };
 use crate::selection::SelectionSummary;
 use crate::session::{Phase, Problem, SearchState, Warning};
@@ -90,6 +91,11 @@ pub enum TextKey {
     ReviewConfirm(RemovalMode, u64),
     ReviewConfirmPending(RemovalMode),
     ReviewDetails,
+    ResultClose,
+    ResultList,
+    ResultRefreshing,
+    ResultRefreshFailed,
+    ResultJournalFailed,
     DeleteMenu,
     ZipMenu,
 }
@@ -107,6 +113,17 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::ReviewModeChoice => ("Azione", "Action"),
         TextKey::ReviewList => ("Elementi da rivedere", "Items to review"),
         TextKey::ReviewPreparing => ("Preparazione della lista…", "Preparing the list…"),
+        TextKey::ResultClose => ("Chiudi", "Close"),
+        TextKey::ResultList => ("Esito per elemento", "Result by item"),
+        TextKey::ResultRefreshing => ("Aggiornamento dell’elenco…", "Refreshing the list…"),
+        TextKey::ResultRefreshFailed => (
+            "L’elenco non è aggiornato. Premi Aggiorna dopo aver chiuso questo esito.",
+            "The list is out of date. Close this result, then press Refresh.",
+        ),
+        TextKey::ResultJournalFailed => (
+            "Errore nel registro delle operazioni.",
+            "The operation journal reported an error.",
+        ),
         TextKey::ReviewEmpty => (
             "Niente da liberare in questo modo.",
             "Nothing to free this way.",
@@ -460,7 +477,7 @@ pub fn review_summary(locale: Locale, mode: RemovalMode, summary: &ReviewSummary
     notes
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewRowText {
     pub name: String,
     pub path: String,
@@ -742,7 +759,7 @@ fn reason_text(locale: Locale, reason: Reason) -> String {
     localized(locale, reason).into()
 }
 
-fn review_refusal(locale: Locale, refusal: &ReviewRefusal) -> String {
+pub(crate) fn review_refusal(locale: Locale, refusal: &ReviewRefusal) -> String {
     let reason = match refusal {
         ReviewRefusal::Plan(reason) => return reason_text(locale, *reason),
         ReviewRefusal::Unopenable => (
@@ -766,7 +783,7 @@ fn review_refusal(locale: Locale, refusal: &ReviewRefusal) -> String {
     localized(locale, reason).into()
 }
 
-fn archive_problem(locale: Locale, problem: &ArchiveProblem) -> String {
+pub fn archive_problem(locale: Locale, problem: &ArchiveProblem) -> String {
     let disk = |path: &std::path::Path| display::display_name(path.as_os_str().as_encoded_bytes());
     let (message, path) = match problem {
         ArchiveProblem::Refused(refusals) => {
@@ -993,23 +1010,340 @@ pub(crate) fn format_share(locale: Locale, share: Option<u16>, allocated: u64) -
     format!("{}{decimal}{:02}%", share / 100, share % 100)
 }
 
-pub fn removal_notice(locale: Locale, result: &crate::removal::RemovalResult) -> String {
-    let (done, undone) = (result.completed, result.undone);
-    let mut notice = match locale {
-        Locale::It => format!("Elementi completati: {done}. Elementi non completati: {undone}."),
-        Locale::En => format!("Items completed: {done}. Items not completed: {undone}."),
+pub fn result_title(locale: Locale, title: ResultTitle) -> &'static str {
+    localized(
+        locale,
+        match title {
+            ResultTitle::Done => ("Operazione completata", "Operation complete"),
+            ResultTitle::Partial => (
+                "Operazione completata in parte",
+                "Operation partly complete",
+            ),
+            ResultTitle::Cancelled => ("Operazione annullata", "Operation cancelled"),
+            ResultTitle::Nothing => ("Nessuna modifica effettuata", "Nothing changed"),
+            ResultTitle::Failed => ("Operazione non riuscita", "Operation failed"),
+        },
+    )
+}
+
+pub fn result_figures(locale: Locale, summary: &ResultSummary) -> [String; 3] {
+    let estimate = |bytes, at_most| {
+        let size = format_size(locale, bytes);
+        if at_most {
+            format!("{} {size}", localized(locale, ("fino a", "up to")))
+        } else {
+            size
+        }
     };
-    if result.cancelled {
-        notice.push_str(match locale {
-            Locale::It => " Operazione annullata. Le modifiche già effettuate restano.",
-            Locale::En => " Operation cancelled. Changes already made will stay in place.",
-        });
+    let bin = estimate(summary.in_bin, summary.in_bin_at_most);
+    let freed = estimate(summary.freed, summary.freed_at_most);
+    let written = format_size(locale, summary.written);
+    match locale {
+        Locale::It => [
+            format!("Spostati nel Cestino (stima)  {bin}"),
+            format!("Liberati ora (stima)  {freed}"),
+            format!("File zip scritti  {written}"),
+        ],
+        Locale::En => [
+            format!("Moved to the Recycle Bin (estimate)  {bin}"),
+            format!("Freed now (estimate)  {freed}"),
+            format!("Zip files written  {written}"),
+        ],
     }
-    if result.journal_failed {
-        notice.push_str(match locale {
-            Locale::It => " Errore nel registro delle operazioni.",
-            Locale::En => " The operation journal reported an error.",
-        });
+}
+
+pub fn result_notes(locale: Locale, summary: &ResultSummary) -> Vec<String> {
+    let mut notes = Vec::new();
+    if summary.in_bin > 0 {
+        notes.push(
+            localized(
+                locale,
+                (
+                    "Gli elementi nel Cestino occupano spazio finché non viene svuotato.",
+                    "Items in the Recycle Bin still take up space until it is emptied.",
+                ),
+            )
+            .into(),
+        );
     }
-    notice
+    notes.extend(summary.journal.clone());
+    if summary.temporary {
+        notes.push(
+            localized(
+                locale,
+                (
+                    "Sono rimasti zip temporanei. I nomi sono indicati nell’elenco.",
+                    "Temporary zip files remain. Their names are shown in the list.",
+                ),
+            )
+            .into(),
+        );
+    }
+    notes.extend(summary.failure.clone());
+    notes
+}
+
+pub(crate) fn result_row(locale: Locale, row: &ResultItem) -> ReviewRowText {
+    let (name, path) = review_path(&row.path);
+    let mut detail = row.reason.get(locale).to_owned();
+    let mut add_file = |label, file: &str| {
+        if !detail.is_empty() {
+            detail.push(' ');
+        }
+        detail.push_str(localized(locale, label));
+        detail.push(' ');
+        detail.push_str(file);
+    };
+    if let Some(archive) = &row.archive {
+        add_file(
+            ("Zip scritto", "Zip written"),
+            &display::display_name(archive.as_os_str().as_encoded_bytes()),
+        );
+    }
+    if let Some(temporary) = &row.temporary {
+        add_file(
+            ("Zip temporaneo rimasto", "Temporary zip left behind"),
+            &review_path(temporary).1,
+        );
+    }
+    ReviewRowText {
+        name: if name.is_empty() {
+            localized(locale, ("Percorso sconosciuto", "Unknown path")).into()
+        } else {
+            name
+        },
+        path,
+        action: localized(locale, row.action).into(),
+        space: String::new(),
+        detail,
+    }
+}
+
+pub(crate) const RESULT_NOT_MOVED: (&str, &str) = ("Non spostato", "Not moved");
+
+pub(crate) fn result_fate(
+    location: RemovalLocation,
+    status: &Status,
+) -> (&'static str, &'static str) {
+    match location {
+        RemovalLocation::InBin => ("Spostato nel Cestino", "Moved to the Recycle Bin"),
+        RemovalLocation::Deleted => ("Eliminato", "Deleted"),
+        RemovalLocation::SetAside => ("Rimasto al suo posto", "Left in its original location"),
+        RemovalLocation::Other => match status {
+            Status::Partial { .. } => ("Eliminato in parte", "Partly deleted"),
+            Status::Failed(_) => ("Esito incerto", "Outcome uncertain"),
+            Status::NotReached => ("Non esaminato", "Not reached"),
+            Status::Skipped(_) => RESULT_NOT_MOVED,
+            Status::InBin | Status::Deleted | Status::SetAside(_) => {
+                unreachable!("status location")
+            }
+        },
+    }
+}
+
+pub(crate) fn result_included(locale: Locale, parent: &[Vec<u8>], reason: &str) -> String {
+    let (_, path) = review_path(parent);
+    let label = localized(locale, ("Incluso nella voce", "Included with"));
+    if reason.is_empty() {
+        format!("{label} {path}")
+    } else {
+        format!("{reason} {label} {path}")
+    }
+}
+
+pub fn failure_reason(locale: Locale, failure: &Failure) -> &'static str {
+    localized(
+        locale,
+        match failure {
+            Failure::Missing => ("L’elemento non si trova più.", "The item is missing."),
+            Failure::InUse => ("L’elemento è in uso.", "The item is in use."),
+            Failure::Denied => ("Accesso negato.", "Access was denied."),
+            Failure::Other(_) => (
+                "Il sistema ha segnalato un errore.",
+                "The system reported an error.",
+            ),
+        },
+    )
+}
+
+fn bin_refusal(locale: Locale, reason: NoBin) -> &'static str {
+    localized(
+        locale,
+        match reason {
+            NoBin::Disabled => ("Il Cestino è disattivato.", "The Recycle Bin is disabled."),
+            NoBin::TooLarge => (
+                "L’elemento è troppo grande per il Cestino.",
+                "The item is too large for the Recycle Bin.",
+            ),
+            NoBin::Full => ("Il Cestino è pieno.", "The Recycle Bin is full."),
+            NoBin::PathTooLong => (
+                "Il percorso è troppo lungo per il Cestino.",
+                "The path is too long for the Recycle Bin.",
+            ),
+            NoBin::Unsupported => (
+                "Il disco non ha un Cestino.",
+                "The drive has no Recycle Bin.",
+            ),
+            NoBin::CloudOnly => (
+                "Il contenuto è disponibile solo nel cloud.",
+                "The content is only available in the cloud.",
+            ),
+            NoBin::Unknown => (
+                "Il Cestino ha rifiutato l’elemento.",
+                "The Recycle Bin refused the item.",
+            ),
+        },
+    )
+}
+
+fn skip_reason(
+    locale: Locale,
+    skip: &Skip,
+    explain: &impl Fn(Locale, &(dyn std::error::Error + 'static)) -> Option<String>,
+) -> String {
+    let words = match skip {
+        Skip::Missing => return failure_reason(locale, &Failure::Missing).into(),
+        Skip::Replaced => (
+            "Al suo posto c’è un altro elemento.",
+            "A different item is at this path.",
+        ),
+        Skip::Changed => (
+            "L’elemento è cambiato dopo l’analisi.",
+            "The item changed after the scan.",
+        ),
+        Skip::Unexpected => (
+            "La cartella contiene elementi che l’analisi non aveva trovato.",
+            "The folder contains items the scan did not find.",
+        ),
+        Skip::ContentChanged => (
+            "Il contenuto della cartella è cambiato dopo l’analisi.",
+            "The folder’s contents changed after the scan.",
+        ),
+        Skip::Ambiguous => (
+            "Più elementi hanno lo stesso percorso.",
+            "More than one item has the same path.",
+        ),
+        Skip::Unreadable(failure) => {
+            let reason = failure_reason(locale, failure);
+            return format!(
+                "{} {reason}",
+                localized(
+                    locale,
+                    (
+                        "Impossibile leggere la cartella.",
+                        "The folder could not be read."
+                    )
+                )
+            );
+        }
+        Skip::NotCleared => (
+            "Una voce da spostare prima di questa è rimasta al suo posto.",
+            "An item that had to move first stayed in place.",
+        ),
+        Skip::Refused(error) => {
+            if let Some(reason) = explain(locale, error.as_ref()) {
+                return reason;
+            }
+            if let Some(error) = error.downcast_ref::<unhoard_archive::Error>() {
+                return archive_problem(locale, &(&error.kind).into());
+            }
+            (
+                "Il controllo prima dell’azione non è riuscito.",
+                "The check before the action failed.",
+            )
+        }
+        Skip::NoBin(reason) => return bin_refusal(locale, *reason).into(),
+        Skip::Cancelled => (
+            "Annullato prima dell’azione.",
+            "Cancelled before the action.",
+        ),
+        Skip::NoReceipt => (
+            "Impossibile ritrovare l’elemento nel Cestino.",
+            "The item could not be found in the Recycle Bin.",
+        ),
+    };
+    localized(locale, words).into()
+}
+
+pub(crate) fn result_reason(
+    locale: Locale,
+    status: &Status,
+    explain: &impl Fn(Locale, &(dyn std::error::Error + 'static)) -> Option<String>,
+) -> String {
+    match status {
+        Status::InBin | Status::Deleted => String::new(),
+        Status::Partial { left } => {
+            let count = grouped(locale, *left);
+            match (locale, *left) {
+                (Locale::It, 1) => "È rimasto 1 elemento.".into(),
+                (Locale::En, 1) => "1 item remains.".into(),
+                (Locale::It, _) => format!("Sono rimasti {count} elementi."),
+                (Locale::En, _) => format!("{count} items remain."),
+            }
+        }
+        Status::SetAside(reason) => bin_refusal(locale, *reason).into(),
+        Status::Skipped(reason) => skip_reason(locale, reason, explain),
+        Status::Failed(failure) => failure_reason(locale, failure).into(),
+        Status::NotReached => localized(
+            locale,
+            (
+                "L’operazione si è fermata prima di questa voce.",
+                "The operation stopped before this item.",
+            ),
+        )
+        .into(),
+    }
+}
+
+pub(crate) fn result_stop(locale: Locale, stop: &Stop, item: Option<&[Vec<u8>]>) -> String {
+    let (words, error) = match stop {
+        Stop::Cancelled => return text(locale, TextKey::RemovalKeepsChanges),
+        Stop::Ledger {
+            error,
+            unrecorded: true,
+        } => (
+            (
+                "Il registro non ha salvato l’esito di questo elemento.",
+                "The journal did not save the result for this item.",
+            ),
+            error,
+        ),
+        Stop::Ledger {
+            error,
+            unrecorded: false,
+        } => (
+            (
+                "Il registro non ha salvato l’inizio dell’azione.",
+                "The journal did not save the start of the action.",
+            ),
+            error,
+        ),
+    };
+    let mut message = localized(locale, words).to_owned();
+    if let Some(path) = item {
+        message.push(' ');
+        message.push_str(&review_path(path).1);
+    }
+    add_error_code(locale, &mut message, error);
+    message
+}
+
+pub(crate) fn result_journal_finish(locale: Locale, error: &std::io::Error) -> String {
+    let mut message = localized(
+        locale,
+        (
+            "Impossibile salvare le ultime modifiche al registro.",
+            "Could not save the final changes to the journal.",
+        ),
+    )
+    .to_owned();
+    add_error_code(locale, &mut message, error);
+    message
+}
+
+fn add_error_code(locale: Locale, message: &mut String, error: &std::io::Error) {
+    if let Some(code) = error.raw_os_error() {
+        let label = localized(locale, ("Codice", "Code"));
+        message.push_str(&format!(" ({label} {code})"));
+    }
 }

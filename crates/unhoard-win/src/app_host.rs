@@ -28,7 +28,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 use crate::act::places::system::{names_volume, same_name};
-use crate::act::{ChangedRoot, WinPlatform, item::Mark, places::protected_places};
+use crate::act::{
+    ChangedRoot, Operated, Receipt, WinPlatform, item::Mark, places::protected_places,
+};
 use crate::app_actions::WindowsActions;
 use crate::display::{disk, joined, local_date};
 use crate::locate::loses_a_name;
@@ -58,6 +60,7 @@ pub struct WinHost {
     store: Option<Store>,
     choices: HashMap<VolumeKey, Choice>,
     scanned_root: Option<(u64, Mark)>,
+    last_operation: Option<Operated<Receipt>>,
     #[cfg(feature = "test-hooks")]
     test: Option<TestIo>,
 }
@@ -72,6 +75,7 @@ impl WinHost {
             store,
             choices: HashMap::new(),
             scanned_root: None,
+            last_operation: None,
             #[cfg(feature = "test-hooks")]
             test: None,
         }
@@ -274,6 +278,7 @@ impl Host for WinHost {
         target: &ScanTarget,
         signals: ScanSignals,
     ) -> Result<OpenedScan, HostError> {
+        self.last_operation = None;
         let ScanSignals { progress, fallback } = signals;
         let (scan, root) = self.checked_scan(target, &progress, None, |target| {
             self.open(target, self.store.as_ref(), &progress, move |error| {
@@ -364,6 +369,7 @@ impl Host for WinHost {
         progress: Arc<Progress>,
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
     ) -> Result<Option<RemovalResult>, RemovalError> {
+        self.last_operation = None;
         let outcome = scan.outcome.as_ref().ok_or(RemovalError::Unavailable)?;
         let target = match &scan.target {
             ScanTarget::Volume { key } => {
@@ -400,7 +406,12 @@ impl Host for WinHost {
             mode,
             &progress,
             review,
+            &mut self.last_operation,
         )
+    }
+
+    fn close_removal_result(&mut self) {
+        self.last_operation = None;
     }
 
     fn display_path(&self, parts: &[Vec<u8>]) -> String {
