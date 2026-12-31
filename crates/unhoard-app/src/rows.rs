@@ -22,7 +22,7 @@ pub struct RowKey {
 }
 
 impl RowKey {
-    pub fn new(generation: u64, slot: u32) -> Self {
+    fn new(generation: u64, slot: u32) -> Self {
         Self { generation, slot }
     }
 

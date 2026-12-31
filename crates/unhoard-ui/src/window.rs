@@ -64,6 +64,10 @@ use windows_sys::{
     w,
 };
 
+#[cfg(test)]
+#[path = "../tests/accessibility/window.rs"]
+mod access_tests;
+
 const SEARCH_TIMER: usize = 1;
 const WORK_TIMER: usize = 2;
 const TOOLTIP_TIMER: usize = 3;
@@ -242,10 +246,17 @@ struct State {
     search_timer_due: Cell<Option<Instant>>,
     wheel_lines: Cell<u32>,
     access: RefCell<Option<Rc<uia::Connection>>>,
-    access_cache: RefCell<Option<(u64, Arc<AccessSnapshot>)>>,
+    access_cache: RefCell<Option<(AccessKey, Arc<AccessSnapshot>)>>,
     access_events: RefCell<uia::Events>,
     access_actions: RefCell<VecDeque<AccessAction>>,
     access_row_focus: Cell<Option<unhoard_app::RowKey>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AccessKey {
+    revision: u64,
+    focus: HWND,
+    minimized: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -306,6 +317,35 @@ fn run_window_inner(
         // SAFETY: The live window accepts only the registered, payload-free activation message.
         unsafe { ChangeWindowMessageFilterEx(hwnd, activation, MSGFLT_ALLOW, null_mut()) };
     }
+    let state = make_state(&mut window, host, locale, theme, activation, elevation)?;
+    // Drop the window before the state, including on early return.
+    let _window = window;
+    // SAFETY: The state outlives the binding. All callbacks run on this thread.
+    unsafe { bind_state(hwnd, &state)? };
+    // SAFETY: The HWND is live and the flag selects its nearest monitor.
+    state
+        .monitor
+        .set(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    theme.apply_window(hwnd);
+    update(hwnd, &state);
+    // SAFETY: The HWND is live and no state is borrowed across these callbacks.
+    unsafe {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        UpdateWindow(hwnd);
+    }
+    apply_elevation(hwnd, &state, ElevationInput::Shown);
+    message_loop(hwnd, &state)
+}
+
+fn make_state(
+    window: &mut Window,
+    host: Box<dyn Host>,
+    locale: Locale,
+    theme: Theme,
+    activation: u32,
+    elevation: ElevationState,
+) -> io::Result<State> {
+    let hwnd = window.hwnd;
     let measure = Text::new().map_err(io::Error::other)?;
     let edit = SearchEdit::new(hwnd, window.instance, measure.variable_font())?;
     let wake = Arc::new(Wake::new(hwnd));
@@ -315,7 +355,7 @@ fn run_window_inner(
     let mut controller = Controller::new(app, locale);
     controller.model.elevation = elevation;
     let (restart_send, restart_recv) = mpsc::channel();
-    let state = State {
+    Ok(State {
         theme: Cell::new(theme),
         frame: Cell::new(None),
         painting: Cell::new(false),
@@ -344,31 +384,20 @@ fn run_window_inner(
         access_events: RefCell::default(),
         access_actions: RefCell::default(),
         access_row_focus: Cell::new(None),
-    };
-    // Drop the window before the state, including on early return.
-    let _window = window;
-    // SAFETY: The state outlives the binding. All callbacks run on this thread.
+    })
+}
+
+unsafe fn bind_state(hwnd: HWND, state: &State) -> io::Result<()> {
+    // SAFETY: The caller keeps state at this address until the HWND is destroyed.
     unsafe {
         SetLastError(0);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const state) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (state as *const State) as isize);
         let error = GetLastError();
         if error != 0 {
             return Err(io::Error::from_raw_os_error(error as i32));
         }
     }
-    // SAFETY: The HWND is live and the flag selects its nearest monitor.
-    state
-        .monitor
-        .set(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
-    theme.apply_window(hwnd);
-    update(hwnd, &state);
-    // SAFETY: The HWND is live and no state is borrowed across these callbacks.
-    unsafe {
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        UpdateWindow(hwnd);
-    }
-    apply_elevation(hwnd, &state, ElevationInput::Shown);
-    message_loop(hwnd, &state)
+    Ok(())
 }
 
 fn message_loop(hwnd: HWND, state: &State) -> io::Result<()> {
@@ -587,6 +616,7 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
                     state.edit.focused.set(focused);
                     if focused {
                         state.controller.borrow_mut().model.focus = Focus::Search;
+                        state.access_cache.take();
                     }
                     // SAFETY: Reconcile visibility after the native focus change returns.
                     unsafe { PostMessageW(hwnd, EDIT_FOCUS, 0, 0) };
@@ -732,9 +762,9 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if let Some(state) = state {
                 state.wake.detach();
-                let connection = state.access.take();
+                let connection = state.access.borrow().clone();
                 if let Some(connection) = connection {
-                    connection.disconnect();
+                    connection.detach();
                 }
                 drop(state.frame.take());
             }
@@ -903,23 +933,29 @@ fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
     if !state.alive.get() {
         return None;
     }
-    let revision = state.revision.get();
+    // SAFETY: These queries read the focus on this thread and the state of its live window.
+    let key = unsafe {
+        AccessKey {
+            revision: state.revision.get(),
+            focus: GetFocus(),
+            minimized: IsIconic(hwnd) != 0,
+        }
+    };
     if let Some((cached, snapshot)) = state.access_cache.borrow().as_ref()
-        && *cached == revision
+        && *cached == key
     {
         return Some(Arc::clone(snapshot));
     }
     let mut origin = POINT::default();
     let mut window = RECT::default();
     // SAFETY: The HWND is live on this thread and the output buffers are writable.
-    let (focused, minimized) = unsafe {
+    unsafe {
         if ClientToScreen(hwnd, &mut origin) == 0 || GetWindowRect(hwnd, &mut window) == 0 {
             return None;
         }
-        (GetFocus(), IsIconic(hwnd) != 0)
-    };
+    }
     let dpi = window_dpi(hwnd);
-    let bounds = if minimized {
+    let bounds = if key.minimized {
         AccessBounds::default()
     } else {
         AccessBounds {
@@ -934,8 +970,8 @@ fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
         let layout = layout.as_ref().filter(|layout| layout.dpi == dpi)?;
         let controller = state.controller.try_borrow().ok()?;
         let model = &controller.model;
-        let native = focused == state.edit.hwnd;
-        let focused = model.active && !minimized && (focused == hwnd || native);
+        let native = key.focus == state.edit.hwnd;
+        let focused = model.active && !key.minimized && (key.focus == hwnd || native);
         let mut layout =
             layout.accessibility(model, dpi, (origin.x, origin.y), bounds, focused, native);
         if native && focused {
@@ -962,7 +998,7 @@ fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
     };
     state
         .access_cache
-        .replace(Some((revision, Arc::clone(&snapshot))));
+        .replace(Some((key, Arc::clone(&snapshot))));
     Some(snapshot)
 }
 

@@ -345,12 +345,7 @@ impl Layout {
         let list_bounds = if model.choose {
             self.volumes
         } else {
-            Rect::new(
-                self.grid.body.left,
-                self.grid.header.top,
-                self.grid.body.right,
-                self.grid.body.bottom,
-            )
+            self.grid.body
         };
         let mut control = |focus, id, rect, key, kind| {
             let mut node =
@@ -448,29 +443,35 @@ impl Layout {
         if model.choose {
             let listing = &model.view.volumes;
             for slot in 0..self.volume_limit {
-                let rank = (model.volumes.first + u64::from(slot)) as usize;
+                let rank = model.volumes.first + u64::from(slot);
+                let index = rank as usize;
                 let rect = bounds(self.volume_card(slot), false);
-                let mut node = if let Some(volume) = listing.volumes.get(rank) {
+                let mut node = if let Some(volume) = listing.volumes.get(index) {
                     let [name, _, used, free] = volume_labels(model, volume);
-                    let mut node =
-                        AccessNode::new(Drive(volume.key), AccessKind::Drive, name, rect);
+                    let mut node = AccessNode::new(
+                        Drive(volume.key),
+                        AccessKind::Drive,
+                        format!("{name}, {used}, {free}"),
+                        rect,
+                    );
                     node.enabled = model.view.error != Some(Problem::WorkerStopped);
-                    node.current = model.drive_current == rank as u64;
-                    node.detail = format!("{used}, {free}");
+                    node.current = model.drive_current == rank;
                     node
-                } else if let Some(skipped) = listing.skipped.get(rank - listing.volumes.len()) {
+                } else if let Some(skipped) = listing.skipped.get(index - listing.volumes.len()) {
                     let name = format!(
                         "{}, {}",
                         skipped.root,
                         label(TextKey::SkippedVolume(skipped.reason))
                     );
-                    let mut node = AccessNode::new(Text(10 + slot), AccessKind::Drive, name, rect);
+                    let mut node =
+                        AccessNode::new(SkippedDrive(rank), AccessKind::Drive, name, rect);
                     node.enabled = false;
                     node
                 } else {
                     break;
                 };
                 node.parent = list;
+                node.position = rank + 1;
                 nodes.push(node);
             }
         }

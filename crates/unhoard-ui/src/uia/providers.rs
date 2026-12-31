@@ -11,6 +11,7 @@ use windows::Win32::{
     UI::Accessibility::*,
 };
 use windows_core::{BOOL, Error, HRESULT, IUnknown, IUnknownImpl, Interface, Result, implement};
+use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 use super::{
     AccessAction, AccessBounds, AccessId, AccessKind, AccessNode, AccessSnapshot, Bridge,
@@ -72,7 +73,19 @@ fn search(id: AccessId) -> bool {
     id == AccessId::Control(Focus::Search)
 }
 
-fn property(snapshot: &AccessSnapshot, node: &AccessNode, id: UIA_PROPERTY_ID) -> VARIANT {
+impl Bridge {
+    fn edit_visible(&self) -> bool {
+        // SAFETY: The bridge was checked on the STA and its EDIT still belongs to the window.
+        unsafe { IsWindowVisible(self.edit()) != 0 }
+    }
+}
+
+fn property(
+    snapshot: &AccessSnapshot,
+    node: &AccessNode,
+    id: UIA_PROPERTY_ID,
+    native_edit: bool,
+) -> VARIANT {
     let kind = match node.kind {
         AccessKind::Window => UIA_WindowControlTypeId,
         AccessKind::Button => UIA_ButtonControlTypeId,
@@ -84,19 +97,10 @@ fn property(snapshot: &AccessSnapshot, node: &AccessNode, id: UIA_PROPERTY_ID) -
         AccessKind::Row => UIA_TreeItemControlTypeId,
         AccessKind::Text => UIA_TextControlTypeId,
     };
-    if search(node.id) && id != UIA_NamePropertyId {
+    if native_edit && !matches!(id, UIA_NamePropertyId | UIA_FrameworkIdPropertyId) {
         return variant_empty();
     }
     match id {
-        UIA_NamePropertyId
-            if !node.detail.is_empty()
-                && matches!(
-                    node.kind,
-                    AccessKind::Drive | AccessKind::Row | AccessKind::Header
-                ) =>
-        {
-            variant_bstr(&format!("{}, {}", node.name, node.detail))
-        }
         UIA_NamePropertyId => variant_bstr(&node.name),
         UIA_ItemStatusPropertyId
             if matches!(node.kind, AccessKind::Window | AccessKind::Header) =>
@@ -104,7 +108,7 @@ fn property(snapshot: &AccessSnapshot, node: &AccessNode, id: UIA_PROPERTY_ID) -
             variant_bstr(&node.detail)
         }
         UIA_ControlTypePropertyId => variant_i32(kind.0),
-        UIA_FrameworkIdPropertyId => variant_bstr("Win32"),
+        UIA_FrameworkIdPropertyId => variant_bstr("Unhoard"),
         UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => variant_bool(true),
         UIA_IsEnabledPropertyId => variant_bool(node.enabled),
         UIA_IsKeyboardFocusablePropertyId => variant_bool(
@@ -177,7 +181,7 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
 
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
         let snapshot = self.bridge.snapshot()?;
-        Ok(property(&snapshot, &snapshot.nodes[0], id))
+        Ok(property(&snapshot, &snapshot.nodes[0], id, false))
     }
 
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
@@ -219,18 +223,27 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
 impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         let snapshot = self.bridge.snapshot()?;
-        let id = snapshot.hit(x, y).filter(|id| {
-            !search(*id)
-                || snapshot
-                    .node(*id)
-                    .is_some_and(|node| !node.bounds.contains(x, y))
-        });
+        let id = snapshot.hit(x, y);
+        if let Some(id) = id
+            && search(id)
+            && self.bridge.edit_visible()
+            && snapshot
+                .node(id)
+                .is_some_and(|node| node.bounds.contains(x, y))
+        {
+            return no_element();
+        }
         fragment(&self.bridge, id)
     }
 
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
         let snapshot = self.bridge.snapshot()?;
-        fragment(&self.bridge, snapshot.focused.filter(|id| !search(*id)))
+        fragment(
+            &self.bridge,
+            snapshot
+                .focused
+                .filter(|id| !snapshot.native_focus || !search(*id)),
+        )
     }
 }
 
@@ -293,7 +306,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         let kind = self.read(|_, node| Ok((node.kind, node.open)))?;
-        if matches!(self.id, AccessId::Text(_)) {
+        if matches!(self.id, AccessId::SkippedDrive(_)) {
             return no_element();
         }
         macro_rules! pattern {
@@ -324,7 +337,14 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
     }
 
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        self.read(|snapshot, node| Ok(property(snapshot, node, id)))
+        self.read(|snapshot, node| {
+            Ok(property(
+                snapshot,
+                node,
+                id,
+                search(self.id) && self.bridge.edit_visible(),
+            ))
+        })
     }
 
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
@@ -355,7 +375,7 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
         let prefix = UiaAppendRuntimeId as i32;
         let split = |value: u64| [value as i32, (value >> 32) as i32];
         let id = match self.id {
-            AccessId::Row { key, .. } => {
+            AccessId::Row(key) => {
                 let (generation, slot) = key.parts();
                 let [low, high] = split(generation);
                 return runtime_id(&[prefix, 0, low, high, slot as i32]);
@@ -369,6 +389,10 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             AccessId::List { session, drives } => {
                 let [low, high] = split(session);
                 return runtime_id(&[prefix, 2, i32::from(drives), low, high]);
+            }
+            AccessId::SkippedDrive(rank) => {
+                let [low, high] = split(rank);
+                return runtime_id(&[prefix, 4, low, high]);
             }
             AccessId::Control(Focus::Search) => return Ok(null_mut()),
             AccessId::Control(focus) => i32::from(focus.order()),

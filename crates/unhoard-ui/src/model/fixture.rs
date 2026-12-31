@@ -25,10 +25,11 @@ use unhoard_core::{
 use super::*;
 
 #[derive(Default)]
-struct Fixture {
+pub(crate) struct Fixture {
     gate: Option<Arc<AtomicBool>>,
     save_gate: Option<Arc<AtomicBool>>,
     discard: bool,
+    cancel_refresh: bool,
     panic_on_refresh: bool,
     many_drives: bool,
     wide_rows: Option<u64>,
@@ -170,6 +171,9 @@ impl Host for Fixture {
         _: ScanSignals,
     ) -> Result<(), HostError> {
         assert!(!self.panic_on_refresh, "fixture worker stopped");
+        if self.cancel_refresh {
+            return Err(HostError::Cancelled);
+        }
         if self.discard {
             scan.outcome = None;
         }
@@ -311,7 +315,7 @@ pub(super) fn saving_controller() -> (Controller, Arc<AtomicBool>) {
     (controller, gate)
 }
 
-pub(super) fn until(controller: &mut Controller, ready: impl Fn(&Model) -> bool) {
+pub(crate) fn until(controller: &mut Controller, ready: impl Fn(&Model) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         controller.events(Instant::now());
@@ -615,6 +619,7 @@ fn accessible_bounds_and_mouse_hits_use_screen_pixels_at_both_dpis() {
             )))
             .unwrap();
         let (x, y) = center(header);
+        assert!(snapshot.node(row.parent).unwrap().bounds.top >= header.bounds.bottom);
         assert_eq!(hit(x, y), Some(header.id));
         assert!(
             layout.hit(
@@ -626,6 +631,197 @@ fn accessible_bounds_and_mouse_hits_use_screen_pixels_at_both_dpis() {
             ) == Some(Hit::Header(unhoard_app::SortColumn::Name))
         );
     }
+}
+
+#[test]
+fn accessible_rows_use_spelled_names_and_keep_identity_across_a_cancelled_refresh() {
+    use crate::{chrome::Layout, gfx::Text, input::InputIntent, metrics::Dpi, uia::*};
+
+    let mut controller = create(
+        Locale::En,
+        Fixture {
+            cancel_refresh: true,
+            ..Default::default()
+        },
+    );
+    open(&mut controller);
+    let key = controller
+        .model
+        .pages
+        .shown
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .find(|row| row.cells.name == "Safe<U+202E>name")
+        .unwrap()
+        .key;
+    let dpi = Dpi::new(96);
+    let size = picture_size("folders", dpi);
+    let mut measure = Text::new().unwrap();
+    let project = |model: &Model, measure: &mut Text| {
+        let layout = Layout::new(size, dpi, model, measure);
+        accessible_picture(model, &layout, dpi, size)
+    };
+    let before = project(&controller.model, &mut measure);
+    let name = |snapshot: &AccessSnapshot| {
+        snapshot
+            .nodes
+            .iter()
+            .find(|node| node.name.starts_with("Safe"))
+            .unwrap()
+            .id
+    };
+    let id = name(&before);
+    let session = controller.model.view.session;
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    until(&mut controller, |model| {
+        model.view.session > session && !model.refreshing
+    });
+    let after = project(&controller.model, &mut measure);
+    assert_eq!(name(&after), id);
+    assert_eq!(
+        accessibility_intent(&after, AccessAction::Menu(id)),
+        Some(InputIntent::RowMenu(Some(key)))
+    );
+    let row = after.node(id).unwrap();
+    assert!(row.name.starts_with("Safe<U+202E>name, "));
+    assert!(!row.name.contains('\u{202e}'));
+    controller.back();
+    open(&mut controller);
+    let reopened = project(&controller.model, &mut measure);
+    assert_ne!(name(&reopened), id);
+    assert_eq!(
+        accessibility_intent(&reopened, AccessAction::Menu(id)),
+        None
+    );
+}
+
+#[test]
+fn accessibility_exposes_only_the_viewport_and_can_scroll_to_the_end() {
+    use crate::{chrome::Layout, gfx::Text, input::InputIntent, metrics::Dpi, uia::*};
+
+    let mut controller = wide_controller(300_001);
+    open(&mut controller);
+    let dpi = Dpi::new(96);
+    let mut measure = Text::new().unwrap();
+    let size = (640..=880)
+        .map(|height| (1100, height))
+        .find(|&size| {
+            Layout::new(size, dpi, &controller.model, &mut measure)
+                .grid
+                .limit
+                == 24
+        })
+        .unwrap();
+    let layout = Layout::for_controller(size, dpi, &mut controller, &mut measure);
+    until(&mut controller, |model| {
+        model.pages.shown.as_ref().unwrap().rows.len() == 24
+    });
+    let snapshot = accessible_picture(&controller.model, &layout, dpi, size);
+    assert_eq!(snapshot.total, 300_001);
+    let rows: Vec<_> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.kind == AccessKind::Row)
+        .collect();
+    assert_eq!(rows.len(), 24);
+    assert_eq!(rows[11].position, 12);
+    assert_eq!(snapshot.focused, Some(rows[0].id));
+    assert_eq!(
+        accessibility_intent(&snapshot, AccessAction::Scroll(rows[0].parent, 100.0)),
+        Some(InputIntent::ScrollTo(299_977)),
+    );
+    controller.command(Command::Navigate(unhoard_app::RowMove::End));
+    until(&mut controller, |model| {
+        model.pages.shown.as_ref().unwrap().first == 299_977
+    });
+    let snapshot = accessible_picture(&controller.model, &layout, dpi, size);
+    assert_eq!(snapshot.nodes.last().unwrap().position, 300_001);
+}
+
+#[test]
+fn found_rows_include_the_displayed_folder_and_only_spoken_cells() {
+    use crate::{chrome::Layout, gfx::Text, metrics::Dpi, uia::*};
+    use unhoard_app::text::{TextKey, text};
+
+    let mut measure = Text::new().unwrap();
+    let dpi = Dpi::new(96);
+    let size = picture_size("search", dpi);
+    for locale in [Locale::En, Locale::It] {
+        let (_, model) = picture_scenes(locale)
+            .into_iter()
+            .find(|(scene, _)| *scene == "search")
+            .unwrap();
+        let layout = Layout::new(size, dpi, &model, &mut measure);
+        let snapshot = accessible_picture(&model, &layout, dpi, size);
+        let page = model.pages.shown.as_ref().unwrap();
+        assert_eq!(page.total, 2);
+        let rows: Vec<_> = snapshot
+            .nodes
+            .iter()
+            .filter(|node| node.kind == AccessKind::Row)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for (row, node) in page.rows.iter().zip(rows) {
+            assert_eq!(
+                node.name,
+                format!(
+                    "{}, {} {}, {}, {} {}, {} {}, {}",
+                    row.cells.name,
+                    text(locale, TextKey::Allocated),
+                    row.cells.allocated,
+                    row.cells.share,
+                    text(locale, TextKey::Files),
+                    row.cells.files,
+                    text(locale, TextKey::Modified),
+                    row.cells.modified,
+                    row.folder_path.as_ref().unwrap(),
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn accessible_drive_ranks_and_identity_survive_scrolling() {
+    use crate::{chrome::Layout, gfx::Text, metrics::Dpi, uia::*};
+
+    let mut controller = create(
+        Locale::En,
+        Fixture {
+            many_drives: true,
+            ..Default::default()
+        },
+    );
+    until(&mut controller, |model| model.listed);
+    let model = &mut controller.model;
+    model.view.volumes.skipped.push(SkippedVolume {
+        root: "X:".into(),
+        reason: VolumeSkipReason::Locked,
+    });
+    model.volumes.total = 8;
+    let dpi = Dpi::new(96);
+    let size = picture_size("volumes", dpi);
+    let layout = Layout::new(size, dpi, model, &mut Text::new().unwrap());
+    assert!(layout.volume_limit >= 2);
+    model.volumes.first = 7 - u64::from(layout.volume_limit);
+    let before = accessible_picture(model, &layout, dpi, size);
+    model.volumes.first += 1;
+    let after = accessible_picture(model, &layout, dpi, size);
+    let find = |snapshot: &AccessSnapshot, prefix: &str| {
+        let node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.name.starts_with(prefix))
+            .unwrap();
+        (node.id, node.position)
+    };
+    assert_eq!(find(&before, "W:").0, find(&after, "W:").0);
+    assert_ne!(find(&before, "W:").0, find(&after, "X:").0);
+    assert_eq!(find(&after, "W:").1, 7);
+    assert_eq!(find(&after, "X:").1, 8);
+    assert_eq!(after.total, 8);
 }
 
 #[test]

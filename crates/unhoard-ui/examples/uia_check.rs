@@ -9,18 +9,23 @@ use windows::Win32::{
     },
     UI::Accessibility::{
         CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationElement,
-        IUIAutomationExpandCollapsePattern, IUIAutomationSelectionItemPattern,
-        TreeScope_Descendants, UIA_ExpandCollapsePatternId, UIA_ListItemControlTypeId,
+        IUIAutomationElement4, IUIAutomationExpandCollapsePattern,
+        IUIAutomationSelectionItemPattern, TreeScope_Descendants, UIA_EditControlTypeId,
+        UIA_ExpandCollapsePatternId, UIA_HeaderItemControlTypeId, UIA_ListItemControlTypeId,
         UIA_SelectionItemPatternId, UIA_TreeItemControlTypeId,
     },
 };
+use windows_core::Interface;
 use windows_sys::Win32::{
     Foundation::{HWND as RawHwnd, LPARAM, RECT},
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
-        WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowRect, IsWindowVisible},
+        WindowsAndMessaging::{
+            EnumWindows, FindWindowExW, GetClassNameW, GetWindowRect, IsWindowVisible,
+        },
     },
 };
+use windows_sys::w;
 
 struct Apartment;
 
@@ -49,7 +54,7 @@ unsafe extern "system" fn find(hwnd: RawHwnd, target: LPARAM) -> i32 {
 
 fn print(element: &IUIAutomationElement, window: RECT, hide: bool) -> windows_core::Result<bool> {
     // SAFETY: All queries read properties from a live UI Automation element on this apartment.
-    let (kind, name, private, enabled, focused, offscreen, rect) = unsafe {
+    let (kind, name, private, enabled, focused, offscreen, rect, status) = unsafe {
         let kind = element.CurrentControlType()?;
         (
             String::from_utf16_lossy(&element.CurrentLocalizedControlType()?),
@@ -59,6 +64,11 @@ fn print(element: &IUIAutomationElement, window: RECT, hide: bool) -> windows_co
             element.CurrentHasKeyboardFocus()?.as_bool(),
             element.CurrentIsOffscreen()?.as_bool(),
             element.CurrentBoundingRectangle()?,
+            if kind == UIA_HeaderItemControlTypeId {
+                String::from_utf16_lossy(&element.CurrentItemStatus()?)
+            } else {
+                String::new()
+            },
         )
     };
     let empty = name.trim().is_empty();
@@ -73,7 +83,7 @@ fn print(element: &IUIAutomationElement, window: RECT, hide: bool) -> windows_co
         format!("{name:?}")
     };
     // SAFETY: These calls read the current state from supported UIA patterns.
-    let (selected, expanded) = unsafe {
+    let (selected, expanded, level, position, size) = unsafe {
         let selected = element
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
             .ok()
@@ -88,10 +98,22 @@ fn print(element: &IUIAutomationElement, window: RECT, hide: bool) -> windows_co
                     .map(|state| state == ExpandCollapseState_Expanded)
             })
             .transpose()?;
-        (selected, expanded)
+        let item: IUIAutomationElement4 = element.cast()?;
+        (
+            selected,
+            expanded,
+            item.CurrentLevel()?,
+            item.CurrentPositionInSet()?,
+            item.CurrentSizeOfSet()?,
+        )
+    };
+    let status = if status.is_empty() {
+        String::new()
+    } else {
+        format!(" status={status:?}")
     };
     println!(
-        "{kind} {name} enabled={enabled} focused={focused} offscreen={offscreen} selected={selected:?} expanded={expanded:?} [{}, {}, {}, {}]{}{}",
+        "{kind} {name} enabled={enabled} focused={focused} offscreen={offscreen} selected={selected:?} expanded={expanded:?} level={level} position={position} size_of_set={size}{status} [{}, {}, {}, {}]{}{}",
         rect.left,
         rect.top,
         rect.right,
@@ -116,14 +138,33 @@ fn check(hide: bool) -> Result<bool, Box<dyn std::error::Error>> {
             return Err(io::Error::other("No open Unhoard window").into());
         }
     }
-    // SAFETY: COM is initialized and the query targets the HWND found by class above.
+    // SAFETY: COM is initialized on this thread.
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+    Ok(check_window(&uia, hwnd, bounds, hide)?)
+}
+
+pub(crate) fn check_window(
+    uia: &IUIAutomation,
+    hwnd: RawHwnd,
+    bounds: RECT,
+    hide: bool,
+) -> windows_core::Result<bool> {
+    // SAFETY: The caller's COM client targets a live window and only reads its properties.
     unsafe {
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
         let root = uia.ElementFromHandle(HWND(hwnd))?;
         let mut valid = print(&root, bounds, hide)?;
+        let edit = FindWindowExW(hwnd, null_mut(), w!("EDIT"), std::ptr::null());
         let elements = root.FindAll(TreeScope_Descendants, &uia.ControlViewCondition()?)?;
         for i in 0..elements.Length()? {
-            valid &= print(&elements.GetElement(i)?, bounds, hide)?;
+            let element = elements.GetElement(i)?;
+            if String::from_utf16_lossy(&element.CurrentFrameworkId()?) == "Unhoard"
+                || (!edit.is_null()
+                    && element.CurrentNativeWindowHandle()?.0 == edit
+                    && element.CurrentControlType()? == UIA_EditControlTypeId)
+            {
+                valid &= print(&element, bounds, hide)?;
+            }
         }
         Ok(valid)
     }

@@ -25,7 +25,8 @@ pub enum AccessId {
     Retry,
     List { session: u64, drives: bool },
     Drive(VolumeKey),
-    Row { session: u64, key: RowKey },
+    SkippedDrive(u64),
+    Row(RowKey),
     Text(u16),
 }
 
@@ -161,12 +162,32 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                     ..layout.row_bounds
                 };
                 let mut node = AccessNode::new(
-                    AccessId::Row {
-                        session: view.session,
-                        key: row.key,
-                    },
+                    AccessId::Row(row.key),
                     AccessKind::Row,
-                    row.cells.name,
+                    [
+                        row.cells.name,
+                        format!(
+                            "{} {}",
+                            text(layout.locale, TextKey::Allocated),
+                            row.cells.allocated
+                        ),
+                        row.cells.share,
+                        format!(
+                            "{} {}",
+                            text(layout.locale, TextKey::Files),
+                            row.cells.files
+                        ),
+                        format!(
+                            "{} {}",
+                            text(layout.locale, TextKey::Modified),
+                            row.cells.modified
+                        ),
+                        row.folder_path.unwrap_or_default(),
+                    ]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", "),
                     bounds,
                 );
                 node.parent = id;
@@ -175,34 +196,6 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                 node.position = rank + 1;
                 node.level = row.depth.saturating_add(1);
                 node.open = row.expandable.then_some(row.open);
-                node.detail = [
-                    format!(
-                        "{} {}",
-                        text(layout.locale, TextKey::Allocated),
-                        row.cells.allocated
-                    ),
-                    row.cells.share,
-                    format!(
-                        "{} {}",
-                        text(layout.locale, TextKey::Files),
-                        row.cells.files
-                    ),
-                    format!(
-                        "{} {}",
-                        text(layout.locale, TextKey::Modified),
-                        row.cells.modified
-                    ),
-                    text(layout.locale, TextKey::AccessLevel(node.level)),
-                    node.open.map_or_else(String::new, |open| {
-                        text(layout.locale, TextKey::AccessOpen(open))
-                    }),
-                    text(layout.locale, TextKey::AccessPosition(rank + 1, total)),
-                    row.folder_path.unwrap_or_default(),
-                ]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
                 nodes.push(node);
             }
         }
@@ -305,18 +298,16 @@ pub fn accessibility_intent(
     let node = snapshot.node(action.target()).filter(|node| node.enabled)?;
     Some(match (action, node.id) {
         (Focus(_), Root) => InputIntent::SetFocus(crate::input::Focus::List),
-        (Focus(_), Row { key, .. }) => InputIntent::FocusRow(key),
-        (Select(_), Row { key, .. }) => InputIntent::Current(key),
+        (Focus(_), Row(key)) => InputIntent::FocusRow(key),
+        (Select(_), Row(key)) => InputIntent::Current(key),
         (Focus(_) | Select(_), Drive(key)) => InputIntent::FocusDrive(key),
         (Focus(_), _) => InputIntent::SetFocus(node.tab?),
         (Invoke(_), Drive(key)) => InputIntent::OpenDrive(key),
         (Invoke(_), _) if matches!(node.kind, AccessKind::Button | AccessKind::Header) => {
             InputIntent::Press(node.tab?)
         }
-        (Open(_, open), Row { key, .. }) if node.open.is_some() => {
-            InputIntent::SetOpen { row: key, open }
-        }
-        (Menu(_), Row { key, .. }) => InputIntent::RowMenu(Some(key)),
+        (Open(_, open), Row(key)) if node.open.is_some() => InputIntent::SetOpen { row: key, open },
+        (Menu(_), Row(key)) => InputIntent::RowMenu(Some(key)),
         (Scroll(_, percent), List { .. }) if (0.0..=100.0).contains(&percent) => {
             InputIntent::ScrollTo(
                 (snapshot.scroll().end() as f64 * (percent / 100.0)).round() as u64

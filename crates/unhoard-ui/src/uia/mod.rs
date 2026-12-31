@@ -36,10 +36,6 @@ pub(super) struct Bridge {
     edit: usize,
     thread: ThreadId,
     alive: AtomicBool,
-    #[cfg(test)]
-    test_snapshot: Option<Arc<AccessSnapshot>>,
-    #[cfg(test)]
-    test_action: std::sync::Mutex<Option<AccessAction>>,
 }
 
 impl Bridge {
@@ -49,10 +45,6 @@ impl Bridge {
             edit: edit as usize,
             thread: thread::current().id(),
             alive: AtomicBool::new(true),
-            #[cfg(test)]
-            test_snapshot: None,
-            #[cfg(test)]
-            test_action: std::sync::Mutex::new(None),
         }
     }
 
@@ -74,10 +66,6 @@ impl Bridge {
 
     fn snapshot(&self) -> Result<Arc<AccessSnapshot>> {
         self.check()?;
-        #[cfg(test)]
-        if let Some(snapshot) = &self.test_snapshot {
-            return Ok(Arc::clone(snapshot));
-        }
         // SAFETY: The bridge is live and COM dispatched the call on the HWND's STA.
         unsafe { window::access_snapshot(self.hwnd()) }.ok_or_else(providers::unavailable)
     }
@@ -91,11 +79,6 @@ impl Bridge {
     fn queue(&self, action: AccessAction) -> Result<()> {
         let snapshot = self.snapshot()?;
         providers::validate(&snapshot, action)?;
-        #[cfg(test)]
-        if self.test_snapshot.is_some() {
-            *self.test_action.lock().unwrap() = Some(action);
-            return Ok(());
-        }
         // SAFETY: Snapshot access verified the owning thread and window lifetime.
         unsafe { window::queue_access(self.hwnd(), action) }
             .then_some(())
@@ -125,11 +108,10 @@ impl Connection {
         }
     }
 
-    pub fn disconnect(&self) {
+    pub fn detach(&self) {
         self.bridge.alive.store(false, Ordering::Release);
-        // SAFETY: The root belongs to the window being destroyed and remains alive here.
+        // SAFETY: The HWND is still valid during WM_NCDESTROY.
         unsafe {
-            let _ = UiaDisconnectProvider(&self.root);
             UiaReturnRawElementProvider(
                 WinHwnd(self.bridge.hwnd()),
                 WinWparam(0),
@@ -204,6 +186,14 @@ impl Connection {
                 )
             };
         }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // SAFETY: The window has detached and the owning STA is outside its message loop.
+        // This process hosts only this window's providers.
+        let _ = unsafe { UiaDisconnectAllProviders() };
     }
 }
 
