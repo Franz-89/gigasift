@@ -510,9 +510,80 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Manca al motore della finestra** — Avanzamento e punti di annullamento durante i passaggi lunghi delle regole, esiti posseduti legati alla generazione e integrazione con la selezione. Riusare i fatti Windows, le stime zip e i livelli di `unhoard-rules`.
 - **Rischi principali** — Classificare come sicuro un temporaneo senza prova che sia libero, contare due volte lo stesso spazio, applicare una risposta vecchia o proporre dati cloud o di altri utenti.
 
-- [ ] **Passo 1:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
-- [ ] **Passo 2:** Estrarre il giro comune, collegarlo alla revisione e provare con fatti finti le tre classi, un'attesa scaduta, una generazione sostituita e una cartella cloud.
-- [ ] **Passo 3:** Provare con l'utente su esempi fittizi spiegazioni, preselezione e passaggio a Rivedi e libera.
+- [ ] **Passo preliminare:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
+
+### Decisioni della tappa
+
+- **Schede** — In alto compaiono `Cartelle` e `Suggerimenti`. Le altre schede si aggiungono con la loro tappa. Cambiare scheda conserva posizione, ricerca e selezione dell'altra.
+- **Avvio** — La ricerca parte alla prima apertura della scheda dopo una scansione, non da sola: può leggere il disco per circa un minuto e mezzo. Restano i limiti della CLI, 30 secondi per i file in uso e 60 per le stime zip. Si può annullare e rilanciare.
+- **Finestra sempre usabile** — Le regole girano su un thread di appoggio che prende in prestito l'albero. Nel frattempo il worker risponde soltanto ai comandi di lettura, come pagine, ordinamento e ricerca. Aggiornamento, cambio disco, revisione e chiusura annullano prima la ricerca e ne aspettano la fine.
+- **Selezione unica** — Alla fine della ricerca i Sicuri entrano nella selezione comune, una sola volta per ricerca, e un avviso dice quanti sono. Chi li toglie non li ritrova spuntati. `Da valutare` parte sempre senza spunte. `Solo informazione` non ha caselle.
+- **Una sola azione per revisione** — `Rivedi e libera` manda nel Cestino la selezione, come oggi. Gli zip suggeriti hanno un loro pulsante `Crea zip…` che apre la revisione zip di quel solo gruppo, senza toccare la selezione. Se prima vanno tolti dei file rigenerabili, il pulsante resta spento e il motivo lo dice.
+- **Cestino di Windows** — Il suggerimento mostra lo spazio e apre il Cestino in Windows. Unhoard non lo svuota: contiene anche cose messe lì da altri programmi.
+- **Spazio** — Tre totali separati, uno per livello. Quello informativo non si somma mai agli altri. Per uno zip si mostra il risparmio stimato.
+- **Dopo un'azione o F5** — I suggerimenti della generazione precedente spariscono e la scheda propone di cercare di nuovo.
+- **Rimandato alla tappa 5** — `Ignora sempre` e la modifica delle soglie, che richiedono le impostazioni salvate.
+
+### Task 3.1: Estrarre il giro di domande dalla CLI
+
+- **File** — Crea `crates/unhoard-app/src/suggest.rs` e `suggest/tests.rs`. Modifica `crates/unhoard-app/{Cargo.toml,src/lib.rs}`, `.github/workflows/app-macos.yml` e `crates/unhoard/src/cli/{suggest.rs,suggest/tests.rs}`.
+- **Produce** `unhoard_app::suggest::{Settled, ZipCount, settle, sum, largest_first}` con le firme di oggi. Restano nella CLI rapporto, testo inglese, JSON e riga di avanzamento.
+
+- [x] **Passo 1:** Spostare funzioni e relativi test senza cambiarli. I test di testo e JSON restano nella CLI e passano senza modifiche.
+- [x] **Passo 2:** Eseguire i controlli del workspace e il job macOS.
+- [x] **Passo 3:** Commit `Share the questions of the suggestions`.
+
+### Task 3.2: Cercare i suggerimenti accanto alla finestra
+
+- **File** — Modifica `crates/unhoard-app/src/{host,session,worker,suggest}.rs`. Prova in `crates/unhoard-app/tests/suggest.rs`.
+- **Produce** `Host::suggester(&self) -> Box<dyn Suggester>`, con `Suggester: Send`, che nel thread di appoggio raccoglie i fatti e risponde alle domande. Comandi `Suggest`, `CancelSuggest` e `SuggestPage`. Evento con avanzamento e pagine possedute, legato a sessione, generazione e numero di ricerca.
+
+- [ ] **Passo 1:** Scrivere `pages_and_sorting_answer_while_suggestions_are_sought`, con una risposta finta trattenuta: la pagina arriva prima che la risposta sia rilasciata.
+- [ ] **Passo 2:** Scrivere `a_refresh_or_a_new_drive_stops_the_search_and_drops_its_answers`, `time_that_runs_out_leaves_review_and_never_safe` e `a_cloud_drive_gets_no_suggestions`.
+- [ ] **Passo 3:** Implementare e verificare che un panico del thread di appoggio diventi un errore mostrato, con l'albero intatto.
+- [ ] **Passo 4:** Commit `Seek suggestions beside the view`.
+
+### Task 3.3: Motivo e conseguenza nelle due lingue
+
+- **File** — Modifica `crates/unhoard-app/src/text.rs`. Prova `crates/unhoard-app/tests/text.rs`.
+- **Produce** titolo, motivo, conseguenza e nome del livello per ogni `RuleId`, in italiano e inglese. La CLI conserva i suoi testi.
+
+- [ ] **Passo 1:** Scrivere `every_rule_says_why_and_what_happens_in_both_languages`, che percorre tutte le regole, e `an_unchecked_use_is_said_and_never_called_safe`.
+- [ ] **Passo 2:** Implementare i testi. Per gli elementi sincronizzati dire che si eliminano anche dal cloud.
+- [ ] **Passo 3:** Commit `Explain suggestions in both languages`.
+
+### Task 3.4: Preselezione e passaggio alla revisione
+
+- **File** — Modifica `crates/unhoard-app/src/{selection,session,worker}.rs`. Prova `crates/unhoard-app/tests/suggest.rs`.
+- **Produce** casella di gruppo a tre stati e casella per elemento sulla selezione comune, e `Command::ReviewSuggestedZip`.
+
+- [ ] **Passo 1:** Scrivere `only_safe_suggestions_are_checked_and_only_once`, `a_suggestion_inside_a_checked_folder_is_not_counted_twice` e `an_information_can_never_be_checked`.
+- [ ] **Passo 2:** Scrivere `a_suggested_zip_leaves_the_selection_alone_and_waits_for_what_goes_first`.
+- [ ] **Passo 3:** Implementare sopra `Selection`, con le stesse protezioni e la stessa revisione della tappa 2.
+- [ ] **Passo 4:** Commit `Select suggestions through the shared selection`.
+
+### Task 3.5: Scheda Suggerimenti
+
+- **File** — Crea `crates/unhoard-ui/src/suggestions.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,uia}.rs`, `model/fixture.rs` ed `examples/window_fixture.rs`.
+
+- [ ] **Passo 1:** Disegnare le schede e i tre gruppi con motivo, conseguenza, spazio, caselle ed elementi apribili. Coprire attesa, annullamento, nessun suggerimento ed errore.
+- [ ] **Passo 2:** Verificare mouse, tastiera, UIA, tema chiaro e scuro, contrasto elevato, finestra stretta e scala `150%`. Il passaggio tra schede conserva fuoco e posizione.
+- [ ] **Passo 3:** Dare alla demo suggerimenti inventati di tutti i livelli, uno zip che aspetta e una ricerca lenta da annullare.
+- [ ] **Passo 4:** Commit `Show suggestions in the window`.
+
+### Task 3.6: Fatti di Windows
+
+- **File** — Modifica `crates/unhoard-win/src/app_host.rs`. Prova nei test di `unhoard-win` e in `.github/workflows/virtual-disk.yml`.
+
+- [ ] **Passo 1:** Collegare `protected_places` e `Known` a `Suggester`. Scrivere `the_window_suggests_what_the_command_line_does` su una cartella creata dal test.
+- [ ] **Passo 2:** Nei job Cestino scrivere `a_suggested_item_that_changed_or_is_open_stays`: un elemento modificato o aperto dopo la ricerca non viene spostato.
+- [ ] **Passo 3:** Commit `Answer the suggestions from Windows`.
+
+### Task 3.7: Verificare la tappa e provarla con l'utente
+
+- [ ] **Passo 1:** Ripetere le misure di scorrimento durante una ricerca, con gli stessi obiettivi. Aggiornare `docs/window-verification.md`.
+- [ ] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` con `only=scan` e `only=bin` e `release-check.yml`.
+- [ ] **Passo 3:** Provare con l'utente su esempi fittizi spiegazioni, preselezione, zip e passaggio a Rivedi e libera. Poi solo la lettura dei suggerimenti sul suo disco, senza confermare nulla.
 
 ## Fase 4 — Duplicati
 

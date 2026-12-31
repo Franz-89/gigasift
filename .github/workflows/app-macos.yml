@@ -8,6 +8,7 @@ on:
       - 'crates/unhoard-archive/**'
       - 'crates/unhoard-core/**'
       - 'crates/unhoard-dupes/**'
+      - 'crates/unhoard-rules/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
