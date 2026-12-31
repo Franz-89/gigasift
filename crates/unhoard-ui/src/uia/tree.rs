@@ -171,7 +171,11 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                             text(layout.locale, TextKey::Allocated),
                             row.cells.allocated
                         ),
-                        row.cells.share,
+                        format!(
+                            "{} {}",
+                            text(layout.locale, TextKey::Share),
+                            row.cells.share
+                        ),
                         format!(
                             "{} {}",
                             text(layout.locale, TextKey::Files),

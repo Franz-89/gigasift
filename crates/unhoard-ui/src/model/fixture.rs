@@ -767,10 +767,11 @@ fn found_rows_include_the_displayed_folder_and_only_spoken_cells() {
             assert_eq!(
                 node.name,
                 format!(
-                    "{}, {} {}, {}, {} {}, {} {}, {}",
+                    "{}, {} {}, {} {}, {} {}, {} {}, {}",
                     row.cells.name,
                     text(locale, TextKey::Allocated),
                     row.cells.allocated,
+                    text(locale, TextKey::Share),
                     row.cells.share,
                     text(locale, TextKey::Files),
                     row.cells.files,

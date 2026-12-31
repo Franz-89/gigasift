@@ -524,22 +524,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allocated_header_fits_with_the_sort_arrow_at_each_width() {
+    fn long_headers_fit_with_the_sort_arrow_at_each_width() {
         use crate::chrome::Layout;
         use unhoard_app::text::Locale;
 
         let mut measure = Text::new().unwrap();
         for locale in [Locale::It, Locale::En] {
             let model = Model::new(locale);
-            let needed =
-                measure.styled_width(&text(locale, TextKey::Allocated), TextStyle::NumericHeader);
+            let needed = [TextKey::Allocated, TextKey::Share]
+                .map(|key| measure.styled_width(&text(locale, key), TextStyle::NumericHeader));
             for dpi in [Dpi::new(96), Dpi::new(144), Dpi::new(192)] {
                 for width in (360..=1100).step_by(5) {
                     let size = (dpi.pixels(width as f32) as u32, dpi.pixels(670.0) as u32);
                     let grid = Layout::new(size, dpi, &model, &mut measure).grid;
-                    if let Some(column) = grid.columns[1] {
+                    for (column, needed) in grid.columns[1..3].iter().zip(needed) {
+                        assert!(column.is_some() || width < 600);
                         assert!(
-                            header_label(column, true).width() >= needed,
+                            column
+                                .is_none_or(|column| header_label(column, true).width() >= needed),
                             "{locale:?} at {width} DIP"
                         );
                     }
