@@ -2,7 +2,8 @@
 use std::{io, sync::Arc, thread, time::Duration};
 #[cfg(windows)]
 use unhoard_actions::{
-    Action, Failure, Irrevocable, NoBin, PlaceKind, Request, Skip, Status, removal_changes,
+    Action, Ending, Failure, History, Irrevocable, Logged, NoBin, PlaceKind, Request, Skip, Status,
+    removal_changes,
 };
 #[cfg(windows)]
 use unhoard_app::{
@@ -59,6 +60,7 @@ struct Fixture {
     archives_created: u64,
     /// What the last action put in the simulated Bin, and what that did not take.
     last: Vec<FinalItem>,
+    history: History,
 }
 
 #[cfg(windows)]
@@ -73,11 +75,36 @@ const DRIVES: [(&str, &str, &str); 3] = [
 
 #[cfg(windows)]
 fn fixture_host() -> Box<dyn Host> {
-    Box::new(Fixture::default())
+    Box::new(Fixture {
+        history: review::history(),
+        ..Fixture::default()
+    })
 }
 
 #[cfg(windows)]
 impl Fixture {
+    fn record(&mut self, path: &[Vec<u8>], action: Action, size: u64, status: &Status) {
+        let ending = match status {
+            Status::InBin => Ending::InBin,
+            Status::Deleted => Ending::Deleted,
+            Status::Partial { left } => Ending::Partial { left: *left },
+            Status::SetAside(why) => Ending::SetAside(*why),
+            Status::Skipped(why) => Ending::Skipped(why.clone()),
+            Status::Failed(why) => Ending::Failed(why.clone()),
+            Status::NotReached => return,
+        };
+        let now = std::time::SystemTime::now();
+        let started = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        self.history.operations.push(Logged {
+            started,
+            ended: Some(started),
+            path: path.to_vec(),
+            action,
+            size,
+            ending: Some(ending),
+        });
+    }
+
     fn offer(&self, report: &mut RemovalResult) {
         let count = |follow_up| {
             let items = self.last.iter();
@@ -258,6 +285,7 @@ impl Host for Fixture {
                     refused_by_bin: set_aside,
                 });
             }
+            self.record(&shown.path, item.action, item.space, &status);
             let mut row = ResultItem::status(shown.path, &status);
             if let Action::Zip { archive } = item.action
                 && !cancelled
@@ -358,6 +386,11 @@ impl Host for Fixture {
                 tree.children(parent).find(|&node| tree.name(node) == name)
             }));
             let status = Status::Deleted;
+            let action = match follow_up {
+                FollowUp::FreeFromBin => Action::DeleteFromBin,
+                FollowUp::DeleteSetAside => Action::DeleteForGood,
+            };
+            self.record(&item.path, action, item.space, &status);
             report.update(&item.path, |row| {
                 row.follow(
                     freed_fate(&status),
@@ -380,6 +413,10 @@ impl Host for Fixture {
             self.edits.push((scan.target.clone(), changes));
         }
         Ok(true)
+    }
+
+    fn action_history(&self) -> Result<History, HostError> {
+        Ok(self.history.clone())
     }
 
     fn close_removal_result(&mut self) {

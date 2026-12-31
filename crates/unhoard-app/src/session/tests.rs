@@ -7,6 +7,7 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
     let (actions, inbox) = mpsc::channel();
     let (outbox, events) = mpsc::channel();
     let app = WindowApp {
+        journal: None,
         view: ViewState::default(),
         sort: SortOrder::default(),
         shared: Arc::new(Shared::default()),

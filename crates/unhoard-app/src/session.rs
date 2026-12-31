@@ -9,6 +9,7 @@ use std::thread::Thread;
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
+use crate::journal::JournalPage;
 use crate::removal::{
     FollowUp, RemovalError, RemovalMode, ResultPage, ResultSummary, ReviewId, ReviewPage,
 };
@@ -63,6 +64,15 @@ pub enum Command {
         viewport: Viewport,
     },
     CloseResult(ReviewId),
+    /// Reads the journal of the operations again.
+    Journal {
+        limit: u16,
+    },
+    JournalPage {
+        id: ReviewId,
+        viewport: Viewport,
+    },
+    CloseJournal(ReviewId),
     /// Asks for the list of a permanent action on the operation of a result.
     FollowUp {
         result: ReviewId,
@@ -215,6 +225,7 @@ pub enum Event {
         refreshing: bool,
     },
     ResultPage(ResultPage),
+    JournalPage(JournalPage),
     SaveFinished {
         saved_at: Option<i64>,
         warning: Option<Warning>,
@@ -305,6 +316,7 @@ pub struct WindowApp {
     events: Receiver<Envelope>,
     worker: Thread,
     progress: Option<Arc<Progress>>,
+    journal: Option<ReviewId>,
     review: Option<(ReviewId, Arc<Progress>)>,
     request: u64,
     query_revision: u64,
@@ -347,6 +359,7 @@ fn start_with_clock(
         events,
         worker,
         progress: None,
+        journal: None,
         review: None,
         request: 0,
         query_revision: 0,
@@ -501,6 +514,14 @@ impl WindowApp {
             self.review = Some((id, Arc::clone(&progress)));
             self.shared.review.store(id.serial, Ordering::Release);
             (Some(id), Some(progress))
+        } else if matches!(command, Command::Journal { .. }) {
+            let id = ReviewId {
+                session,
+                generation: 0,
+                serial: NEXT_REVIEW.fetch_add(1, Ordering::Relaxed),
+            };
+            self.journal = Some(id);
+            (Some(id), None)
         } else {
             (None, progress.clone())
         };
@@ -579,6 +600,11 @@ impl WindowApp {
         self.invalidate_review();
     }
 
+    /// The id of the last reading of the journal.
+    pub fn journal_id(&self) -> Option<ReviewId> {
+        self.journal
+    }
+
     pub fn review_id(&self) -> Option<ReviewId> {
         self.review.as_ref().map(|(id, _)| *id)
     }
@@ -612,7 +638,10 @@ impl WindowApp {
             let mut envelope = self.events.try_recv().ok()?;
             *remaining -= 1;
             match envelope.event {
-                Event::ActionSpace | Event::Volumes { .. } | Event::Stopped => {
+                Event::ActionSpace
+                | Event::Volumes { .. }
+                | Event::JournalPage(_)
+                | Event::Stopped => {
                     envelope.session = self.view.session;
                 }
                 _ if envelope.session != self.view.session => continue,
@@ -812,6 +841,7 @@ impl WindowApp {
                 }
             }
             Event::ResultPage(page) => self.view.result = Some(page.clone()),
+            Event::JournalPage(_) => {}
             Event::SaveFinished { saved_at, warning } => {
                 self.view.phase = Phase::Ready;
                 if let Some(scan) = &mut self.view.scan {

@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use unhoard_actions::Irrevocable;
+use unhoard_actions::{History, Irrevocable};
 use unhoard_core::{scan::Progress, tree::Tree};
 
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
+use crate::journal::JournalPage;
 use crate::removal::{
     FollowUp, RemovalConsent, RemovalError, RemovalResult, ResultMessage, ResultPage,
     ResultSummary, ReviewId, ReviewPage, ReviewSummary,
@@ -89,6 +90,7 @@ pub(crate) fn start(
                     save_warning: None,
                     fallback: None,
                     scan_error: None,
+                    journal: None,
                     result: None,
                     restoring_search: false,
                 }
@@ -262,6 +264,7 @@ struct Worker<'a> {
     fallback: Option<Problem>,
     scan_error: Option<Problem>,
     result: Option<ResultProjection>,
+    journal: Option<(ReviewId, Result<History, HostError>)>,
     restoring_search: bool,
 }
 
@@ -560,6 +563,14 @@ impl Worker<'_> {
             && self.choice == self.shared.choice.load(Ordering::Acquire)
     }
 
+    fn emit_journal(&self, id: ReviewId, viewport: Viewport) {
+        if let Some((_, history)) = self.journal.as_ref().filter(|(open, _)| *open == id) {
+            let date = |seconds| self.host.local_date(seconds);
+            let page = JournalPage::new(self.locale, id, history, viewport, date);
+            self.events.emit(0, Event::JournalPage(page));
+        }
+    }
+
     fn act(&mut self, action: Action) {
         let progress = || action.progress.expect("scan progress");
         match action.command {
@@ -589,6 +600,15 @@ impl Worker<'_> {
                 if self.result.as_ref().is_some_and(|result| result.id == id) =>
             {
                 self.close_result();
+            }
+            Command::Journal { limit } => {
+                let id = action.review_id.expect("journal id");
+                self.journal = Some((id, self.host.action_history()));
+                self.emit_journal(id, Viewport { first: 0, limit });
+            }
+            Command::JournalPage { id, viewport } => self.emit_journal(id, viewport),
+            Command::CloseJournal(id) => {
+                self.journal.take_if(|(open, _)| *open == id);
             }
             Command::Search { query } if action.session == self.session => {
                 let blank = query.trim().is_empty();

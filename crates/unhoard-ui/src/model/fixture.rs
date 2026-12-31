@@ -282,6 +282,10 @@ impl Host for Fixture {
         Ok(())
     }
 
+    fn action_history(&self) -> Result<unhoard_actions::History, HostError> {
+        Ok(review_fixture::history())
+    }
+
     fn follow_up(
         &mut self,
         _: &OpenedScan,
@@ -1114,6 +1118,21 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
         .unwrap()
         .1;
     let results = result_pictures(locale, base);
+    let journals = ["journal", "journal-narrow"].map(|scene| {
+        let mut controller = create(locale, Fixture::default());
+        until(&mut controller, |model| model.listed);
+        controller.open_journal();
+        let dpi = crate::metrics::Dpi::new(96);
+        let mut measure = crate::gfx::Text::new().unwrap();
+        until(&mut controller, |model| {
+            let review = model.review.as_ref();
+            review.is_some_and(|review| review.prepared())
+        });
+        let size = picture_size(scene, dpi);
+        let layout = crate::chrome::Layout::new(size, dpi, &controller.model, &mut measure);
+        show_review_rows(&mut controller, layout.review.unwrap().limit);
+        (scene, controller.model)
+    });
     let finals = follow_up_pictures(locale, &results[0].1);
     [
         ("volumes", volumes.clone()),
@@ -1141,6 +1160,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     .chain(reviews)
     .chain(results)
     .chain(finals)
+    .chain(journals)
     .collect()
 }
 
@@ -1572,6 +1592,56 @@ fn review_accessibility_reads_the_last_row_and_safe_full_path() {
         let after = snapshot(&controller.model, &mut measure);
         assert!(accessibility_intent(&after, AccessAction::Invoke(confirm)).is_none());
     }
+}
+
+#[test]
+fn the_journal_opens_by_button_and_gives_the_focus_back() {
+    use crate::{
+        input::{InputIntent, Key},
+        review::review_intent,
+        uia::{AccessAction, AccessId, accessibility_intent},
+    };
+
+    let mut controller = create(Locale::En, Fixture::default());
+    until(&mut controller, |model| model.listed);
+    let button = Focus::Journal;
+    let snapshot = action_snapshot(&controller.model);
+    let node = AccessId::Control(button);
+    assert_eq!(snapshot.node(node).unwrap().name, "Operations journal");
+    assert_eq!(
+        accessibility_intent(&snapshot, AccessAction::Invoke(node)),
+        Some(InputIntent::Press(button))
+    );
+    controller.model.focus = button;
+    controller.open_journal();
+    assert_eq!(controller.model.focus, Focus::Review(ReviewControl::Close));
+    ready_review(&mut controller);
+    let review = controller.model.review.as_ref().unwrap();
+    assert_eq!((review.scroll.total, review.rows().len()), (5, 5));
+    assert_eq!(review.rows()[0].name, "Contact<U+202E>sheets");
+    assert!(review.rows()[0].action.contains("Outcome not recorded"));
+    assert!(review.confirmable().is_none());
+    let snapshot = action_snapshot(&controller.model);
+    assert!(
+        snapshot
+            .notices
+            .contains("1 line of the journal is damaged")
+    );
+
+    // Nothing behind it changes while it is open.
+    controller.open(controller.model.volume_at(0).unwrap());
+    assert!(controller.model.choose);
+    for key in [Key::Escape, Key::Enter, Key::AltLeft] {
+        assert_eq!(
+            review_intent(key, controller.model.review_input().unwrap()),
+            Some(InputIntent::Press(Focus::Review(ReviewControl::Close)))
+        );
+    }
+    controller.close_result(Instant::now());
+    assert!(controller.model.review.is_none());
+    assert_eq!(controller.model.focus, button);
+    open(&mut controller);
+    assert!(controller.model.can_open_journal());
 }
 
 #[test]

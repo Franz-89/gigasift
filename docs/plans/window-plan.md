@@ -459,9 +459,9 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Interfacce — Produce** `fn action_history(&self) -> Result<History, HostError>` su `Host`, `Command::ActionHistory` e un evento paginato con record posseduti da mostrare.
 - **Decisioni** — Il worker legge e formatta una pagina alla volta per la finestra, in ordine dal più recente. Mostrare data, percorso, azione, dimensione registrata ed esito. Una chiusura mancante appare come «Esito non registrato». Riutilizzare il contenitore di elenco del risultato e il catalogo bilingue.
 
-- [ ] **Passo 1:** Scrivere `history_shows_unfinished_entries_and_damaged_lines`. Con `2` operazioni di prova, `1` con esito mancante e `1` riga danneggiata, mostrare `2` righe, `1` indicazione di esito mancante e `1` avviso. Un registro assente mostra `0` righe e «Nessuna operazione registrata».
-- [ ] **Passo 2:** Collegare `Registro operazioni` a mouse, tastiera e UIA. Esc restituisce il fuoco al controllo di apertura. Provare nomi con controlli invisibili e lettura di un registro finto con `0` scritture.
-- [ ] **Passo 3:** Commit `Show the existing operations journal in the window`.
+- [x] **Passo 1:** Scrivere `history_shows_unfinished_entries_and_damaged_lines`. Con `2` operazioni di prova, `1` con esito mancante e `1` riga danneggiata, mostrare `2` righe, `1` indicazione di esito mancante e `1` avviso. Un registro assente mostra `0` righe e «Nessuna operazione registrata».
+- [x] **Passo 2:** Collegare `Registro operazioni` a mouse, tastiera e UIA. Esc restituisce il fuoco al controllo di apertura. Provare nomi con controlli invisibili e lettura di un registro finto con `0` scritture.
+- [x] **Passo 3:** Commit `Show the existing operations journal in the window`.
 
 ### Task 2.11: Verificare la tappa e provarla con l'utente
 

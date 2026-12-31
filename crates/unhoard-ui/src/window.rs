@@ -1479,6 +1479,7 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
         let now = Instant::now();
         match hit {
             Hit::ChooseFolder => return pick_folder(hwnd, state),
+            Hit::Journal => state.controller.borrow_mut().open_journal(),
             Hit::Restart => return apply_elevation(hwnd, state, ElevationInput::Retry),
             Hit::Header(column) => {
                 return apply_intent(hwnd, state, InputIntent::Sort(column), None);
@@ -1637,8 +1638,11 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
     }
     state.modal.set(true);
     hover_help(hwnd, state, None);
-    let can_review = state.controller.borrow().model.can_review_row(row.key);
-    let action = menus::row_menu(hwnd, point, locale, can_review);
+    let (can_review, can_open_journal) = {
+        let model = &state.controller.borrow().model;
+        (model.can_review_row(row.key), model.can_open_journal())
+    };
+    let action = menus::row_menu(hwnd, point, locale, can_review, can_open_journal);
     state.modal.set(false);
     if state.alive.get()
         && let Some(action) = action
@@ -1657,6 +1661,7 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
                     controller.start_review(mode, Some(row.key));
                 }
                 menus::RowAction::Review(_) => return,
+                menus::RowAction::Journal => controller.open_journal(),
             }
         }
         arm_search(hwnd, state);
@@ -1780,6 +1785,7 @@ fn click(hwnd: HWND, state: &State, point: Point) {
                 Hit::ConfirmReview(_) => Focus::Review(ReviewControl::Confirm),
                 Hit::ChooseFolder => Focus::ChooseFolder,
                 Hit::Restart => Focus::Restart,
+                Hit::Journal => Focus::Journal,
                 // As in Explorer, the arrows go on moving the rows after a click on a header.
                 Hit::Header(_) | Hit::Drive(_) => Focus::List,
                 _ => Focus::Action,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use unhoard_actions::{Irrevocable, Request};
+use unhoard_actions::{History, Irrevocable, Request};
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
 
 use crate::removal::{
@@ -191,5 +191,10 @@ pub trait Host: Send + 'static {
     fn display_path(&self, parts: &[Vec<u8>]) -> String;
 
     /// The local date and time at `unix_seconds`, if it can be represented.
+    /// Reads the journal of the operations, and never writes to it.
+    fn action_history(&self) -> Result<History, HostError> {
+        Err(HostError::Unsupported("no journal".into()))
+    }
+
     fn local_date(&self, unix_seconds: i64) -> Option<LocalDateTime>;
 }

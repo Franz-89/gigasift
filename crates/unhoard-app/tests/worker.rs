@@ -13,7 +13,8 @@ use unhoard_app::removal::{
     ZipSpaceWarning,
 };
 use unhoard_app::{
-    CheckState, Command, Event, Phase, Problem, SortColumn, SortOrder, Submit, Viewport, Warning,
+    CheckState, Command, Event, JournalPage, Phase, Problem, SortColumn, SortOrder, Submit,
+    Viewport, Warning,
 };
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
@@ -392,6 +393,61 @@ fn an_old_list_offers_only_what_is_in_the_bin() {
     let view = h.app.view();
     assert!(view.can_follow_up(FollowUp::FreeFromBin));
     assert!(!view.can_follow_up(FollowUp::DeleteSetAside));
+}
+
+#[test]
+fn history_shows_unfinished_entries_and_damaged_lines() {
+    fn page(h: &mut Harness, command: Command) -> JournalPage {
+        h.submit(command);
+        let page = std::cell::RefCell::new(None);
+        h.until(|event| {
+            if let Event::JournalPage(shown) = event {
+                page.replace(Some(shown.clone()));
+            }
+            page.borrow().is_some()
+        });
+        page.into_inner().unwrap()
+    }
+
+    let mut h = Harness::with_result();
+    let first = page(&mut h, Command::Journal { limit: 1 });
+    assert_eq!((first.total, first.damaged, first.failed), (2, 1, false));
+    let [unfinished] = &first.rows[..] else {
+        panic!("one row asked for");
+    };
+    assert_eq!(unfinished.name, "a<U+202E>b");
+    assert_eq!(
+        unfinished.action,
+        "Permanent deletion · Outcome not recorded"
+    );
+    let id = first.id;
+    let viewport = Viewport { first: 1, limit: 9 };
+    let all = page(&mut h, Command::JournalPage { id, viewport });
+    assert_eq!((all.first, all.rows.len()), (0, 2));
+    assert_eq!(all.rows[1].name, "older");
+    assert!(all.rows[1].action.contains("Not carried out"));
+    assert!(all.rows[1].detail.contains("full"));
+
+    // Every opening reads again, under an id of its own.
+    h.submit(Command::CloseJournal(id));
+    let again = page(&mut h, Command::Journal { limit: 0 });
+    assert_ne!(again.id, id);
+    h.submit(Command::JournalPage { id, viewport });
+    let viewport = Viewport { first: 0, limit: 2 };
+    let id = again.id;
+    assert_eq!(page(&mut h, Command::JournalPage { id, viewport }).id, id);
+
+    // A journal that does not exist holds nothing.
+    let nothing = JournalPage::new(
+        unhoard_app::text::Locale::It,
+        id,
+        &Ok(Default::default()),
+        viewport,
+        |_| None,
+    );
+    assert_eq!((nothing.total, nothing.failed), (0, false));
+    let mut h = Harness::with_wide_review();
+    assert!(page(&mut h, Command::Journal { limit: 1 }).failed);
 }
 
 #[test]

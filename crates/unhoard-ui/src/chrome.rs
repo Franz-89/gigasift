@@ -33,6 +33,7 @@ pub(crate) enum Hit {
     Back,
     ChooseFolder,
     Restart,
+    Journal,
     Header(SortColumn),
     Refresh,
     Cancel,
@@ -70,6 +71,7 @@ pub(crate) struct Layout {
     pub search: Rect,
     pub edit: Rect,
     volume_heading: Rect,
+    journal: Option<Rect>,
     pub volumes: Rect,
     pub volume_height: f32,
     pub volume_limit: u16,
@@ -259,7 +261,19 @@ impl Layout {
         let content_top = m::TOP + GAP;
         let content_bottom = notices.top - if notice_height > 0.0 { GAP } else { 0.0 };
         let volume_height = dpi.dips(dpi.pixels(VOLUME_HEIGHT));
-        let volume_heading = line(top, content_top - top.top, 26.0);
+        let heading_line = line(top, content_top - top.top, 26.0);
+        let journal = model.choose.then(|| {
+            let label = text(model.locale, TextKey::Journal);
+            let width = measure.styled_width(&label, TextStyle::Center).ceil() + 24.0;
+            Rect {
+                left: heading_line.right - width,
+                ..heading_line
+            }
+        });
+        let volume_heading = Rect {
+            right: journal.map_or(heading_line.right, |rect| rect.left - GAP),
+            ..heading_line
+        };
         let drive_controls_top = content_top + 29.0;
         let restart = (model.choose && model.elevation != ElevationState::Elevated).then(|| {
             let width = measure
@@ -327,6 +341,7 @@ impl Layout {
             search,
             edit,
             volume_heading,
+            journal,
             volumes,
             volume_height,
             volume_limit,
@@ -418,7 +433,7 @@ impl Layout {
                 native_focus: false,
                 search_hit: None,
                 status: review.title(model.locale),
-                notices: if review.result() {
+                notices: if review.result() && !review.is_journal() {
                     review.refresh_notice(model).unwrap_or_default()
                 } else {
                     review.notice(model.locale)
@@ -489,6 +504,15 @@ impl Layout {
                 Control(Focus::Restart),
                 restart.button,
                 TextKey::RestartAsAdmin,
+                AccessKind::Button,
+            );
+        }
+        if let Some(rect) = self.journal {
+            control(
+                Focus::Journal,
+                Control(Focus::Journal),
+                rect,
+                TextKey::Journal,
                 AccessKind::Button,
             );
         }
@@ -704,6 +728,7 @@ impl Layout {
             self.action_enabled.then_some(Focus::Action),
             (self.restart.is_some() && model.elevation == ElevationState::Ready)
                 .then_some(Focus::Restart),
+            (self.journal.is_some() && model.can_open_journal()).then_some(Focus::Journal),
         ]
         .into_iter()
         .flatten()
@@ -751,6 +776,9 @@ impl Layout {
                 if self.restart.is_some() && model.elevation == ElevationState::Ready =>
             {
                 Some(Hit::Restart)
+            }
+            Focus::Journal if self.journal.is_some() && model.can_open_journal() => {
+                Some(Hit::Journal)
             }
             Focus::Header(column)
                 if model.can_sort() && self.grid.columns[column as usize].is_some() =>
@@ -807,6 +835,9 @@ impl Layout {
                 .is_some_and(|restart| restart.button.contains(point))
         {
             Some(Hit::Restart)
+        } else if model.can_open_journal() && self.journal.is_some_and(|rect| rect.contains(point))
+        {
+            Some(Hit::Journal)
         } else if model.can_sort()
             && let Some(column) = self.grid.header_column_at(point)
         {
@@ -1298,6 +1329,17 @@ fn paint_volumes(
         TextStyle::Header,
         theme.secondary,
     )?;
+    if let Some(rect) = layout.journal {
+        let enabled = model.can_open_journal();
+        button(
+            gfx,
+            rect,
+            &text(model.locale, TextKey::Journal),
+            theme,
+            Visual::new(Hit::Journal, enabled, hovered, pressed),
+            model.focus_indicator(Focus::Journal) && enabled,
+        )?;
+    }
     if let Some(restart) = layout.restart {
         let visual = Visual::new(
             Hit::Restart,
