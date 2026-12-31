@@ -3,8 +3,7 @@
 Unhoard is a disk space analyzer: it shows what takes up the space on a disk and helps you get it
 back. It moves things to the Recycle Bin, can zip folders, and finds files with the same content.
 
-**Status: in development.** It works on Windows, from the command line. There is no window yet and
-no macOS version. There is no installer and nothing to download: you build it from source.
+**Status: in development.** Unhoard runs on Windows. Build it from source.
 
 ## Build
 
@@ -15,6 +14,15 @@ cargo build --release -p unhoard
 ```
 
 The program is then `target\release\unhoard.exe`. The examples below call it `unhoard`.
+
+## Window
+
+Run `cargo run --release -p unhoard-ui` on Windows. The window scans a drive or folder and lets
+you browse, sort, search and refresh the results. It is read only.
+
+Windows asks for administrator rights so Unhoard can read the file index on local NTFS drives.
+If you decline, the window stays open and scans folder by folder. It can only read folders your
+account can access.
 
 ## Commands
 

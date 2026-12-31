@@ -13,6 +13,7 @@ use crate::{
     model::{Controller, Model},
     theme::{Color, Theme},
     tooltip::Help,
+    uia::scan_items,
     uia::{AccessBounds, AccessId, AccessKind, AccessLayout, AccessNode},
 };
 
@@ -549,8 +550,8 @@ impl Layout {
         if let Some(card) = self.activity
             && model.view.error.is_none()
             && model.cancellable()
+            && let Some(items) = scan_items(model.view.progress)
         {
-            let items = model.view.progress.map_or(0, |progress| progress.items);
             nodes.push(AccessNode::new(
                 Text(4),
                 AccessKind::Text,
@@ -1222,12 +1223,13 @@ fn paint_activity(
             )?;
         }
     } else if model.cancellable() {
-        let items = model.view.progress.map_or(0, |progress| progress.items);
-        gfx.text(
-            &text(model.locale, TextKey::Items(items)),
-            line(inner, 55.0, 22.0),
-            theme.secondary,
-        )?;
+        if let Some(items) = scan_items(model.view.progress) {
+            gfx.text(
+                &text(model.locale, TextKey::Items(items)),
+                line(inner, 55.0, 22.0),
+                theme.secondary,
+            )?;
+        }
         if let Some((done, total)) = model.view.progress.and_then(|progress| progress.bytes)
             && total > 0
         {
@@ -1287,8 +1289,42 @@ fn line(rect: Rect, offset: f32, height: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ElevationState, input::tab_focus};
+    use crate::{ElevationState, input::tab_focus, uia::accessibility_snapshot};
+    use unhoard_app::ScanProgress;
     use unhoard_app::text::Locale;
+
+    #[test]
+    fn scan_item_count_waits_for_the_first_items() {
+        let mut model = Model::new(Locale::En);
+        model.choose = false;
+        model.view.phase = Phase::Scanning;
+        let dpi = Dpi::new(96);
+        let bounds = AccessBounds {
+            right: 900,
+            bottom: 700,
+            ..AccessBounds::default()
+        };
+        let layout = Layout::new((900, 700), dpi, &model, &mut Text::new().unwrap());
+        for (sample, expected) in [(None, None), (Some(0), None), (Some(42), Some(42))] {
+            model.view.progress = sample.map(|items| ScanProgress {
+                items,
+                bytes: Some((1, 2)),
+            });
+            let access = layout.accessibility(&model, dpi, (0, 0), bounds, false, false);
+            let item_label = access
+                .nodes
+                .iter()
+                .find(|node| node.id == AccessId::Text(4));
+            assert_eq!(
+                item_label.map(|node| node.name.clone()),
+                expected.map(|items| text(model.locale, TextKey::Items(items)))
+            );
+            assert_eq!(
+                accessibility_snapshot(model.view.clone(), access).progress,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn restart_is_tabbable_without_crowding_the_narrow_drive_picker() {

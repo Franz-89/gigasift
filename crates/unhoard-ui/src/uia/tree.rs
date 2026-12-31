@@ -1,5 +1,5 @@
 use unhoard_app::{
-    Phase, RowKey, ViewState, Viewport,
+    Phase, RowKey, ScanProgress, ViewState, Viewport,
     host::VolumeKey,
     text::{Locale, TextKey, text},
 };
@@ -228,10 +228,16 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
         page_revision,
         notices: layout.notices,
         phase: view.phase,
-        progress: view.progress.map(|progress| progress.items),
+        progress: scan_items(view.progress),
         search: view.search,
         generation: view.scan.map(|scan| scan.generation),
     }
+}
+
+pub(crate) fn scan_items(progress: Option<ScanProgress>) -> Option<u64> {
+    progress
+        .map(|sample| sample.items)
+        .filter(|&items| items > 0)
 }
 
 impl AccessAction {

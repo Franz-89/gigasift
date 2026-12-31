@@ -27,11 +27,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use unhoard_actions::{Deletion, Failure, Kind, State};
+use unhoard_app::{
+    Command as WindowCommand, Event, Submit, WindowApp, host::ScanTarget, start_worker,
+    text::Locale,
+};
 use unhoard_archive::{Platform, survey};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{
@@ -43,6 +48,7 @@ use unhoard_win::act::{
     ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, freeze_clock,
     misreport,
 };
+use unhoard_win::app_host::WinHost;
 use unhoard_win::locate::{Located, Refusal, node, roots};
 use unhoard_win::scanner::{
     NtfsScanner, Target, choose_scanner, choose_scanner_telling, method_for,
@@ -1061,6 +1067,235 @@ fn exfat_and_refs_use_walk() {
         }
     }
     report("allocated", differences);
+}
+
+fn window_event(app: &mut WindowApp, wake: &Receiver<()>, matches: impl Fn(&Event) -> bool) {
+    loop {
+        while let Some(message) = app.try_event() {
+            assert!(
+                !matches!(message.event, Event::Failed { .. } | Event::Stopped),
+                "{:?}",
+                message.event
+            );
+            if matches(&message.event) {
+                return;
+            }
+        }
+        wake.recv_timeout(Duration::from_secs(30))
+            .expect("window worker did not answer");
+    }
+}
+
+fn open_window_volume(
+    root: &Path,
+    store: Option<Store>,
+    method: Method,
+) -> (WindowApp, Receiver<()>) {
+    let (wake, events) = mpsc::channel();
+    let mut app = start_worker(
+        Box::new(WinHost::with_store(store)),
+        Locale::En,
+        Box::new(move || {
+            let _ = wake.send(());
+        }),
+    )
+    .unwrap();
+    assert_eq!(app.submit(WindowCommand::ListVolumes), Submit::Accepted);
+    window_event(&mut app, &events, |event| {
+        matches!(event, Event::Volumes { .. })
+    });
+    let view = app.view();
+    assert_eq!(view.elevated, is_elevated());
+    let root = unhoard_win::display::disk(root);
+    let key = view
+        .volumes
+        .volumes
+        .iter()
+        .find(|volume| volume.root == root)
+        .unwrap()
+        .key;
+    assert_eq!(
+        app.submit(WindowCommand::Open(ScanTarget::Volume { key })),
+        Submit::Accepted
+    );
+    window_event(&mut app, &events, |event| matches!(event, Event::Ready(_)));
+    assert_eq!(app.view().scan.unwrap().method, method);
+    (app, events)
+}
+
+fn window_sample(
+    app: &mut WindowApp,
+    wake: &Receiver<()>,
+    name: &str,
+) -> (u64, Vec<(String, u64)>) {
+    let sample = |app: &WindowApp| {
+        let page = app.view().page.unwrap();
+        page.rows
+            .into_iter()
+            .find(|row| row.depth == 0 && row.cells.name == name)
+            .unwrap()
+    };
+    let folder = sample(app);
+    if !folder.open {
+        assert_eq!(
+            app.submit(WindowCommand::SetOpen {
+                row: folder.key,
+                open: true
+            }),
+            Submit::Accepted
+        );
+        window_event(app, wake, |event| matches!(event, Event::Page { .. }));
+    }
+    let folder = sample(app);
+    assert!(folder.open);
+    let page = app.view().page.unwrap();
+    let mut files: Vec<_> = page
+        .rows
+        .into_iter()
+        .skip_while(|row| row.key != folder.key)
+        .skip(1)
+        .take_while(|row| row.depth == 1)
+        .map(|row| (row.cells.name, row.allocated))
+        .collect();
+    files.sort_unstable();
+    assert_eq!(folder.allocated, files.iter().map(|(_, bytes)| bytes).sum());
+    (folder.allocated, files)
+}
+
+fn close_window_worker(app: WindowApp, wake: Receiver<()>) {
+    drop(app);
+    // The worker owns the sender. Wait for any pending save before removing the store.
+    loop {
+        match wake.recv_timeout(Duration::from_secs(30)) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => panic!("window worker did not stop"),
+        }
+    }
+}
+
+fn check_window_refresh(root: &Path, sample: &Path, store: Store, method: Method) {
+    let sample_name = sample.file_name().unwrap().to_str().unwrap();
+    write_data(sample.join("first.bin"), 8192);
+    write_data(sample.join("second.bin"), 16384);
+    if method == Method::FileIndex {
+        flush(root);
+    }
+    let (mut app, wake) = open_window_volume(
+        root,
+        Some(Store {
+            dir: store.dir.clone(),
+        }),
+        method,
+    );
+    if method == Method::FileIndex {
+        window_event(&mut app, &wake, |event| {
+            matches!(
+                event,
+                Event::SaveFinished {
+                    warning: None,
+                    saved_at: Some(_)
+                }
+            )
+        });
+        let (_, meta) = store.load(volume_of(root).unwrap().volume_id).unwrap();
+        assert!(!meta.cursor.is_empty());
+    }
+    let (_, before) = window_sample(&mut app, &wake, sample_name);
+    assert_eq!(
+        before
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["first.bin", "second.bin"]
+    );
+
+    write_data(sample.join("third.bin"), 32768);
+    if method == Method::FileIndex {
+        flush(root);
+    }
+    assert_eq!(app.submit(WindowCommand::Refresh), Submit::Accepted);
+    window_event(&mut app, &wake, |event| matches!(event, Event::Ready(_)));
+    assert_eq!(app.view().scan.unwrap().method, method);
+    if method == Method::FileIndex {
+        assert_eq!(app.view().scan.unwrap().full_scan_reason, None);
+    }
+    let refreshed = window_sample(&mut app, &wake, sample_name);
+    assert_eq!(
+        refreshed
+            .1
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["first.bin", "second.bin", "third.bin"]
+    );
+    close_window_worker(app, wake);
+    let (mut full, wake) = open_window_volume(root, None, method);
+    assert_eq!(refreshed, window_sample(&mut full, &wake, sample_name));
+    close_window_worker(full, wake);
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn window_host_refresh_matches_a_full_scan() {
+    let (root, volume) = drive();
+    let store = || Store {
+        dir: root.join("window-store"),
+    };
+    let unprivileged = root.join("window-no-admin");
+    let restricted = env::args().any(|argument| argument == AS_STANDARD_USER);
+    if restricted {
+        assert!(!is_elevated());
+        check_window_refresh(&root, &unprivileged, store(), Method::Walk);
+        std::process::exit(PASSED as i32);
+    }
+    assert!(is_elevated());
+    let method = match volume.file_system.as_str() {
+        "NTFS" => {
+            create_journal();
+            Method::FileIndex
+        }
+        "exFAT" | "ReFS" => Method::Walk,
+        _ => panic!("unexpected file system"),
+    };
+    // Leave room under the journal refresh limit for the sample and store writes.
+    let padding = tempfile::tempdir_in(&root).unwrap();
+    if method == Method::FileIndex {
+        for index in 0..256 {
+            File::create_new(padding.path().join(format!("entry-{index:03}"))).unwrap();
+        }
+    }
+    let sample = tempfile::tempdir_in(&root).unwrap();
+    check_window_refresh(&root, sample.path(), store(), method);
+    sample.close().unwrap();
+    if method == Method::Walk {
+        assert!(!store().dir.exists());
+        return;
+    }
+    fs::remove_dir_all(store().dir).unwrap();
+    new_folder(&unprivileged);
+    assert!(
+        Command::new("icacls")
+            .arg(&unprivileged)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let code = run_with_token(
+        &restricted_token(),
+        &format!(
+            "--exact window_host_refresh_matches_a_full_scan --ignored --nocapture --skip {AS_STANDARD_USER}"
+        ),
+        Duration::from_secs(60),
+    );
+    assert_eq!(
+        code, PASSED,
+        "the window run without administrator rights failed"
+    );
+    assert!(!store().dir.exists());
+    fs::remove_dir_all(unprivileged).unwrap();
 }
 
 /// A drive letter or a share that stands for a folder of the test disk, until this is dropped.
