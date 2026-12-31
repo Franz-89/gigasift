@@ -289,6 +289,17 @@ impl<'t> Plan<'t> {
         &self.shared
     }
 
+    /// Updates the archive sizes without changing which requests the plan covers.
+    pub fn set_zip_sizes(&mut self, mut size: impl FnMut(&Item) -> u64) {
+        for item in &mut self.items {
+            if matches!(item.action, Action::Zip { .. }) {
+                item.action = Action::Zip {
+                    archive: size(item),
+                };
+            }
+        }
+    }
+
     /// Disk space the whole plan frees once everything is gone for good, less
     /// the expected archives. Zero if the archives take as much or more.
     pub fn space(&self) -> u64 {

@@ -9,6 +9,7 @@ compile_error!(
 );
 
 pub mod act;
+pub mod app_actions;
 pub mod app_host;
 pub mod display;
 pub mod elevation;

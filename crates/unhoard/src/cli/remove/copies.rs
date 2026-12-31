@@ -11,7 +11,6 @@ use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Report as Search};
 use unhoard_win::act::WinPlatform;
-use unhoard_win::act::unopenable_in;
 use unhoard_win::scanner::Target;
 use unhoard_win::store::Opened;
 
@@ -108,7 +107,7 @@ pub(super) fn delete<E: Engine, T: Talk, O: Write, W: Write>(
         guard: guard.as_ref(),
         at_most: !scanned.has_all_names(),
     };
-    match choose(desk, &shown_with, &groups, &mut choices) {
+    match choose(engine, desk, &shown_with, &groups, &mut choices) {
         End::Done => {}
         End::Cancelled => {
             report.cancel();
@@ -157,7 +156,8 @@ struct Shown<'a, 't> {
 }
 
 /// Shows each group and asks which of its copies stays.
-fn choose<T: Talk, O: Write, W: Write>(
+fn choose<E: Engine, T: Talk, O: Write, W: Write>(
+    engine: &E,
     desk: &mut Desk<'_, T, O, W>,
     shown_with: &Shown<'_, '_>,
     groups: &[&Group],
@@ -181,7 +181,7 @@ fn choose<T: Talk, O: Write, W: Write>(
         // What cannot be opened by its name can neither go nor be compared with what goes.
         let unopenable: Vec<Option<String>> = copies
             .iter()
-            .map(|&(node, _)| unopenable_in(tree, node))
+            .map(|&(node, _)| engine.unopenable(tree, node))
             .collect();
         let refused: Vec<Option<String>> = copies
             .iter()

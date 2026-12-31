@@ -1018,7 +1018,14 @@ pub fn estimate_zip<N: AsRef<[u8]>>(
     folder: &[N],
     progress: &Progress,
 ) -> Result<Estimate, unhoard_archive::Error> {
-    let survey = survey(&disk_path(folder), &ArchivePlatform, progress)?;
+    estimate_zip_at(&disk_path(folder), progress)
+}
+
+pub(crate) fn estimate_zip_at(
+    folder: &Path,
+    progress: &Progress,
+) -> Result<Estimate, unhoard_archive::Error> {
+    let survey = survey(folder, &ArchivePlatform, progress)?;
     estimate(&survey, progress)
 }
 

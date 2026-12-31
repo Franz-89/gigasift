@@ -4,20 +4,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::mem;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use unhoard_actions::{
     Action, FinalPlan, Freeing, Item, ItemWarning, Outcome, Plan, Skip, Status, Stop,
 };
-use unhoard_app::removal::{describe_plan, file_count};
+use unhoard_app::removal::{PreparedReview, describe_plan, file_count};
 use unhoard_archive::ErrorKind;
-use unhoard_core::tree::NodeId;
 use unhoard_win::act::Withheld;
 use unhoard_win::locate::Refusal;
 
 use super::scanned::Trouble;
-use super::zip::{Expected, zip_of};
+use super::zip::zip_of;
 use crate::cli::Exit;
 use crate::cli::args::Verb;
 use crate::show::{envelope, joined, size, spelled};
@@ -130,11 +129,7 @@ pub struct Entry {
 pub struct Zip {
     /// Where it goes, or went.
     pub to: String,
-    pub expected: Expected,
-    /// The folder on the disk, with every name as it is.
-    pub folder: PathBuf,
-    /// What the folder holds.
-    pub holds: u64,
+    pub expected: Result<u64, String>,
     /// How large it is, once it was written.
     pub made: Option<u64>,
     /// What is to say of the zip where its folder is left beside it.
@@ -315,24 +310,18 @@ impl Report {
     }
 
     /// Tells what zip each item of the group gets, from the sizes that were estimated.
-    pub fn zips(
-        &mut self,
-        group: &Group,
-        plan: &Plan<'_>,
-        expected: &HashMap<NodeId, Expected>,
-        folder: impl Fn(NodeId) -> PathBuf,
-    ) {
-        let tree = plan.tree();
-        for (at, item) in group.clone().zip(plan.items()) {
-            let Some(expected) = expected.get(&item.node) else {
+    pub fn zips(&mut self, group: &Group, review: &PreparedReview<'_>) {
+        for (at, item) in group.clone().zip(review.plan.items()) {
+            let Some(expected) = review.zip_estimate(item.node) else {
                 continue;
             };
             let entry = &mut self.items[at];
             entry.zip = Some(Zip {
                 to: zip_of(&entry.path),
-                expected: expected.clone(),
-                folder: folder(item.node),
-                holds: tree.totals(item.node).logical,
+                expected: expected
+                    .as_ref()
+                    .copied()
+                    .map_err(|why| words::archive_error(why, size)),
                 made: None,
                 beside: None,
             });

@@ -354,10 +354,10 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Interfacce — Produce** `pub fn prepare<'t, E: RemovalEngine>(engine: &E, guard: &Guard<'t>, requests: &[Request], mode: RemovalMode, progress: &Progress, estimate: impl FnMut(&E, &Tree, NodeId, &Progress) -> Result<u64, unhoard_archive::Error>) -> Result<PreparedReview<'t>, ReviewCancelled>` e `pub fn zip_space_needed(expected: u64) -> u64`.
 - **Decisioni** — Estrarre da `Engine` le operazioni comuni in `RemovalEngine`, mantenendo le chiamate Windows in un solo adattatore. La CLI conserva risoluzione dei nomi digitati, scansione, volumi, salvataggio pre-conferma e `watch`. `prepare` mantiene i rifiuti, la ricomparsa di una scelta interna se quella esterna è rifiutata, il controllo dei nomi concorrenti prima della lista e la stima sconosciuta. Il confronto dei nomi e le interrogazioni sul volume restano nell'adattatore, con la semantica Windows attuale.
 
-- [ ] **Passo 1:** Scrivere `zip_preflight_preserves_refusals_unknowns_and_space`. Con stima aggregata `1_048_576`, servono `537_971_916` byte. Con `537_971_915` disponibili compare `1` avviso, alla soglia `0`. Uno zip omonimo produce `1` rifiuto e `0` letture per stimare quell'elemento.
-- [ ] **Passo 2:** Trasferire la preparazione e l'aggregazione per volume. Conservare il controllo reale di spazio in `unhoard-archive`, prima della creazione e durante la scrittura. Trasportare i motivi strutturati fino alla CLI, che applica le stesse parole, la stessa conversione e lo stesso ordine.
-- [ ] **Passo 3:** Eseguire `a_plain_zip_reads_like_this`, `a_named_folder_inside_a_refused_one_is_zipped`, `a_zip_made_while_others_were_estimated_is_told_before_the_question` e `ctrl_c_while_estimating_does_nothing`. Per l'ultimo, exit `4` e `0` scritture, spostamenti o domande dopo l'annullamento.
-- [ ] **Passo 4:** Commit `Share removal and zip preparation`.
+- [x] **Passo 1:** Scrivere `zip_preflight_preserves_refusals_unknowns_and_space`. Con stima aggregata `1_048_576`, servono `537_971_916` byte. Con `537_971_915` disponibili compare `1` avviso, alla soglia `0`. Uno zip omonimo produce `1` rifiuto e `0` letture per stimare quell'elemento.
+- [x] **Passo 2:** Trasferire la preparazione e l'aggregazione per volume. Conservare il controllo reale di spazio in `unhoard-archive`, prima della creazione e durante la scrittura. Trasportare i motivi strutturati fino alla CLI, che applica le stesse parole, la stessa conversione e lo stesso ordine.
+- [x] **Passo 3:** Eseguire `a_plain_zip_reads_like_this`, `a_named_folder_inside_a_refused_one_is_zipped`, `a_zip_made_while_others_were_estimated_is_told_before_the_question` e `ctrl_c_while_estimating_does_nothing`. Per l'ultimo, exit `4` e `0` scritture, spostamenti o domande dopo l'annullamento.
+- [x] **Passo 4:** Commit `Share removal and zip preparation`.
 
 ### Task 2.3: Estrarre esecuzione, seconde revisioni ed esiti
 

@@ -5,6 +5,7 @@ on:
     paths:
       - 'crates/unhoard-actions/**'
       - 'crates/unhoard-app/**'
+      - 'crates/unhoard-archive/**'
       - 'crates/unhoard-core/**'
       - 'Cargo.toml'
       - 'Cargo.lock'

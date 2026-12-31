@@ -1,12 +1,19 @@
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use unhoard_actions::{
     Action, Choice, Guard, ItemWarning, Place, PlaceKind, Plan, Reason, Refusal, Request, Shared,
     Warning,
 };
-use unhoard_app::removal::{describe_plan, has_all_names};
+
+use unhoard_app::removal::{
+    NoArchive, RemovalEngine, RemovalMode, ZipRefusal, describe_plan, has_all_names, prepare,
+    zip_space_needed, zip_space_warnings,
+};
+use unhoard_archive::{Error, ErrorKind};
 use unhoard_core::record::{Flags, Link, Record};
-use unhoard_core::scan::{Method, ScanOutcome};
+use unhoard_core::scan::{Method, Progress, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::TreeBuilder;
+use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 
 #[test]
 fn plan_description_keeps_included_refused_and_shared_rows() {
@@ -124,4 +131,122 @@ fn has_all_names_requires_a_readable_file_index() {
     outcome.method = Method::Walk;
     outcome.unreadable = 0;
     assert!(!has_all_names(&outcome));
+}
+
+#[test]
+fn zip_preflight_preserves_refusals_unknowns_and_space() {
+    let mut builder = TreeBuilder::new(1, b"root");
+    for (file_id, parent_id, name, flags, bytes) in [
+        (2, 1, &b"outer"[..], Flags::DIRECTORY, 0),
+        (3, 1, &b"OUTER.ZIP"[..], Flags::default(), 0),
+        (4, 2, &b"inner"[..], Flags::DIRECTORY, 0),
+        (5, 4, &b"data"[..], Flags::default(), 524_288),
+        (6, 1, &b"other"[..], Flags::DIRECTORY, 0),
+        (7, 1, &b"separate"[..], Flags::DIRECTORY, 0),
+    ] {
+        builder.add(&Record {
+            file_id,
+            links: &[Link { parent_id, name }],
+            flags,
+            allocated: bytes,
+            logical: bytes,
+            modified: 0,
+        });
+    }
+    let tree = builder.finish();
+    let guard = Guard::new(&tree, &[]).unwrap();
+    let [outer, inner, other, separate] = [2, 4, 6, 7].map(|id| tree.nodes_of(id)[0]);
+    let requests = [outer, inner, other, separate].map(|node| Request {
+        node,
+        choice: Choice::Recycle,
+    });
+    let engine = ZipEngine {
+        free: Cell::new(537_971_915),
+    };
+    let mut refused = Vec::new();
+    let mut estimated = Vec::new();
+    let review = prepare(
+        &engine,
+        &guard,
+        &requests,
+        RemovalMode::Zip,
+        &Progress::default(),
+        |engine, folder, progress| {
+            estimated.push(folder.to_owned());
+            engine.estimate(folder, progress)
+        },
+        |node, reason| refused.push((node, reason)),
+    )
+    .unwrap();
+
+    assert!(matches!(refused.as_slice(), [(node, ZipRefusal::Exists)] if *node == outer));
+    assert_eq!(estimated, ["other", "separate", "inner"].map(PathBuf::from));
+    assert_eq!(
+        review
+            .plan
+            .items()
+            .iter()
+            .map(|item| item.node)
+            .collect::<Vec<_>>(),
+        [inner, other, separate]
+    );
+    assert!(
+        matches!(review.zip_estimate(inner), Some(Err(error)) if matches!(error.kind, ErrorKind::InUse(_)))
+    );
+    assert_eq!(
+        review.plan.items()[0].action,
+        Action::Zip { archive: 524_288 }
+    );
+    assert_eq!(zip_space_needed(1_048_576), 537_971_916);
+    let warnings = zip_space_warnings(&engine, [&review]);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].root, "volume");
+    assert_eq!(warnings[0].free, 537_971_915);
+    assert_eq!(warnings[0].needed, 537_971_916);
+
+    engine.free.set(537_971_916);
+    assert!(zip_space_warnings(&engine, [&review]).is_empty());
+}
+
+struct ZipEngine {
+    free: Cell<u64>,
+}
+
+impl RemovalEngine for ZipEngine {
+    fn unopenable(&self, _: &Tree, _: NodeId) -> Option<String> {
+        None
+    }
+
+    fn disk_path(&self, tree: &Tree, node: NodeId) -> PathBuf {
+        String::from_utf8_lossy(tree.name(node)).as_ref().into()
+    }
+
+    fn zip_name_key(&self, name: &[u8]) -> String {
+        String::from_utf8_lossy(name).to_lowercase()
+    }
+
+    fn zip_exists(&self, _: &Path) -> bool {
+        false
+    }
+
+    fn no_archive(&self, _: &Path) -> Option<NoArchive> {
+        None
+    }
+
+    fn zip_volume(&self, folder: &Path) -> Option<(String, u64)> {
+        let root = if folder == Path::new("separate") {
+            "separate"
+        } else {
+            "volume"
+        };
+        Some((root.to_owned(), self.free.get()))
+    }
+
+    fn estimate(&self, folder: &Path, _: &Progress) -> Result<u64, Error> {
+        if folder == Path::new("inner") {
+            Err(ErrorKind::InUse(folder.to_owned()).into())
+        } else {
+            Ok(524_288)
+        }
+    }
 }

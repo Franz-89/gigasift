@@ -35,6 +35,16 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// Free space required before writing an archive of the expected size.
+    pub fn space_needed(&self, expected: u64) -> u64 {
+        // The estimate can fall short.
+        expected
+            .saturating_add(expected / 20)
+            .saturating_add(self.keep_free)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Archive {
     pub path: PathBuf,
@@ -213,11 +223,7 @@ fn check_space(
     folder: &Path,
     platform: &dyn Platform,
 ) -> Result<(), Error> {
-    let expected = estimate.archive_bytes;
-    // The estimate can fall short.
-    let needed = expected
-        .saturating_add(expected / 20)
-        .saturating_add(options.keep_free);
+    let needed = options.space_needed(estimate.archive_bytes);
     let free = platform
         .free_space(folder)
         .map_err(|e| io_failure(folder, e))?;

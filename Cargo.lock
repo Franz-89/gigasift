@@ -393,6 +393,7 @@ name = "unhoard-app"
 version = "0.1.0"
 dependencies = [
  "unhoard-actions",
+ "unhoard-archive",
  "unhoard-core",
 ]
 
