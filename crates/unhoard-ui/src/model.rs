@@ -7,7 +7,7 @@ use unhoard_app::{
     Command, Event, PathAction, Phase, Problem, RowKey, RowMove, SortColumn, SortOrder, Submit,
     ViewState, WindowApp,
     host::ScanTarget,
-    text::{Locale, TextKey},
+    text::{Locale, TextKey, text},
 };
 use unhoard_core::scan::Method;
 
@@ -26,6 +26,7 @@ pub struct RefreshState {
     /// A volume with a valid scan by its file index, so that its changes are read at once.
     pub quick_volume: bool,
     pub busy: bool,
+    pub has_selection: bool,
     pub since_refresh: Option<Duration>,
 }
 
@@ -51,6 +52,7 @@ pub fn on_refresh_trigger(state: RefreshState, trigger: RefreshTrigger) -> Refre
         RefreshTrigger::Return
             if state.quick_volume
                 && !state.busy
+                && !state.has_selection
                 && state
                     .since_refresh
                     .is_none_or(|elapsed| elapsed >= RETURN_PAUSE) =>
@@ -161,6 +163,7 @@ pub(crate) struct Model {
     pub active: bool,
     pub sort: SortOrder,
     pub shell_notice: Option<TextKey>,
+    selection_notice: Option<String>,
     pub choose: bool,
     pub listed: bool,
     pub current: Option<RowKey>,
@@ -187,6 +190,7 @@ impl Model {
             active: true,
             sort: SortOrder::default(),
             shell_notice: None,
+            selection_notice: None,
             choose: true,
             listed: false,
             current: None,
@@ -248,6 +252,7 @@ impl Model {
             search: self.search_active,
             can_search: self.can_search(),
             can_use_rows: self.can_use_rows(),
+            current: self.current,
         }
     }
 
@@ -307,6 +312,23 @@ impl Model {
         notices
     }
 
+    pub fn notice_messages(&self) -> Vec<String> {
+        let mut messages: Vec<_> = self
+            .notices()
+            .into_iter()
+            .map(|key| text(self.locale, key))
+            .collect();
+        messages.extend(self.selection_notice.clone());
+        messages
+    }
+
+    pub fn selection_generation(&self) -> Option<u64> {
+        self.view
+            .scan
+            .filter(|_| self.folders() && self.view.selection.count > 0)
+            .map(|scan| scan.generation)
+    }
+
     /// Old rows that no running refresh is about to replace.
     pub fn outdated(&self) -> bool {
         self.view.phase == Phase::Error && self.previous()
@@ -333,6 +355,7 @@ impl Model {
     }
 
     fn closed(&mut self) {
+        self.view.selection = Default::default();
         self.view.error = Some(Problem::WorkerStopped);
         self.view.phase = Phase::Error;
         self.view.previous = self.pages.shown.is_some();
@@ -370,6 +393,7 @@ impl Model {
                 self.refreshing = false;
             }
             Event::Search { current, .. } if !self.waiting_query => self.current = *current,
+            Event::Covered(message) => self.selection_notice = Some(message.clone()),
             Event::Stopped => self.closed(),
             _ => {}
         }
@@ -433,6 +457,10 @@ impl Controller {
     fn submit(app: &mut WindowApp, model: &mut Model, command: Command) -> Submit {
         let opens = matches!(command, Command::Open(_));
         let refreshes = command == Command::Refresh;
+        let changes_selection = matches!(
+            command,
+            Command::ToggleChecked { .. } | Command::ClearSelection { .. }
+        );
         let sorts = matches!(command, Command::SetSort(_));
         let changes_projection = matches!(command, Command::SetOpen { .. });
         let search = match &command {
@@ -445,6 +473,18 @@ impl Controller {
         }
         if result != Submit::Accepted {
             return result;
+        }
+        if opens || refreshes {
+            model.selection_notice = (model.view.selection.count > 0)
+                .then(|| text(model.locale, TextKey::SelectionCleared));
+            if refreshes
+                && model.selection_notice.is_some()
+                && let Some(page) = &mut model.pages.shown
+            {
+                page.suspend_checks();
+            }
+        } else if changes_selection {
+            model.selection_notice = None;
         }
         if opens {
             model.choose = false;
@@ -508,6 +548,7 @@ impl Controller {
     pub fn back(&mut self) {
         self.model.focus = Focus::List;
         self.model.shell_notice = None;
+        self.model.selection_notice = None;
         self.app.cancel();
         self.actions.0.clear();
         self.search = Debounce::default();
@@ -560,6 +601,7 @@ impl Controller {
                 && model.view.error.is_none()
                 && matches!(model.view.target, Some(ScanTarget::Volume { .. })),
             busy: model.busy() || self.actions.0.contains(&Command::Refresh),
+            has_selection: model.view.selection.count > 0,
             since_refresh: model
                 .last_refresh
                 .map(|end| now.saturating_duration_since(end)),

@@ -1,5 +1,6 @@
 use super::*;
-use crate::model::fixture::{Fixture, open};
+use crate::model::fixture::{Fixture, open, until};
+use unhoard_app::CheckState;
 use windows::Win32::{
     Foundation::{HWND as WinHwnd, VARIANT_FALSE, VARIANT_TRUE},
     System::{
@@ -312,6 +313,102 @@ fn providers_queue_scroll_and_expand_and_refuse_disabled_controls() {
             assert_eq!(
                 invoke.Invoke().unwrap_err().code().0,
                 UIA_E_ELEMENTNOTENABLED as i32
+            );
+            assert!(state.access_actions.borrow().is_empty());
+        }
+    });
+}
+
+#[test]
+fn checkbox_pattern_distinguishes_current_checked_and_included() {
+    with_window(|window, state| {
+        use uia::AccessId::{CheckBox, Row};
+
+        let hwnd = window.hwnd;
+        let (parent, child) = {
+            let mut controller = state.controller.borrow_mut();
+            let row = controller.model.pages.row(0).unwrap().key;
+            controller.command(Command::SetOpen { row, open: true });
+            until(&mut controller, |model| model.pages.row(0).unwrap().open);
+            (row, controller.model.pages.row(1).unwrap().key)
+        };
+        update(hwnd, state);
+        let root: IRawElementProviderFragmentRoot =
+            state.access.borrow().as_ref().unwrap().root.cast().unwrap();
+        let snapshot = snapshot_for(hwnd, state).unwrap();
+        let locate = |id| -> IRawElementProviderSimple {
+            let bounds = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .unwrap()
+                .bounds;
+            // SAFETY: The root and bounds are from the live window on this STA.
+            unsafe {
+                root.ElementProviderFromPoint(f64::from(bounds.left + 2), f64::from(bounds.top + 6))
+                    .unwrap()
+                    .cast()
+                    .unwrap()
+            }
+        };
+        let toggle = |id| -> IToggleProvider {
+            // SAFETY: The checkbox belongs to the live window on this STA.
+            unsafe {
+                locate(id)
+                    .GetPatternProvider(UIA_TogglePatternId)
+                    .unwrap()
+                    .cast()
+                    .unwrap()
+            }
+        };
+        let parent_check = toggle(CheckBox(parent));
+        let child_check = toggle(CheckBox(child));
+        let update_after = |ready: fn(&crate::model::Model) -> bool| {
+            dispatch(hwnd, ACCESS_ACTION, 0, 0);
+            until(&mut state.controller.borrow_mut(), ready);
+            update(hwnd, state);
+        };
+
+        // SAFETY: The providers belong to this window and are called on its STA.
+        unsafe {
+            let child_row: ISelectionItemProvider = locate(Row(child))
+                .GetPatternProvider(UIA_SelectionItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            child_row.Select().unwrap();
+            dispatch(hwnd, ACCESS_ACTION, 0, 0);
+            until(&mut state.controller.borrow_mut(), |model| {
+                model.current == Some(child)
+            });
+            assert_eq!(state.controller.borrow().model.view.selection.count, 0);
+            assert_eq!(parent_check.ToggleState().unwrap(), ToggleState_Off);
+
+            child_check.Toggle().unwrap();
+            update_after(|model| model.view.selection.count == 1);
+            assert_eq!(
+                parent_check.ToggleState().unwrap(),
+                ToggleState_Indeterminate
+            );
+            assert_eq!(child_check.ToggleState().unwrap(), ToggleState_On);
+
+            parent_check.Toggle().unwrap();
+            update_after(|model| model.pages.row(0).unwrap().check == CheckState::Checked);
+            assert_eq!(state.controller.borrow().model.view.selection.count, 1);
+            assert_eq!(state.controller.borrow().model.current, Some(child));
+            assert_eq!(parent_check.ToggleState().unwrap(), ToggleState_On);
+            assert_eq!(child_check.ToggleState().unwrap(), ToggleState_On);
+            assert_eq!(
+                child_check.Toggle().unwrap_err().code().0,
+                UIA_E_ELEMENTNOTENABLED as i32
+            );
+            assert!(state.access_actions.borrow().is_empty());
+
+            open(&mut state.controller.borrow_mut());
+            update(hwnd, state);
+            assert_eq!(
+                parent_check.Toggle().unwrap_err().code().0,
+                UIA_E_ELEMENTNOTAVAILABLE as i32
             );
             assert!(state.access_actions.borrow().is_empty());
         }

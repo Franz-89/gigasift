@@ -6,7 +6,9 @@ use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget, VolumeListing,
 };
 use unhoard_app::text::Locale;
-use unhoard_app::{Command, Envelope, Event, Row, Submit, ViewState, WindowApp, start_worker};
+use unhoard_app::{
+    Command, Envelope, Event, Page, Row, Submit, ViewState, WindowApp, start_worker,
+};
 use unhoard_core::change::Change;
 use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, ScanOutcome};
@@ -268,6 +270,11 @@ pub fn tree(entries: &[(u64, u64, &[u8], bool, u64)]) -> Tree {
 
 pub fn pair() -> Tree {
     tree(&[(2, 1, b"a", false, 8192), (3, 1, b"z", false, 0)])
+}
+
+pub fn suspended(mut page: Option<Page>) -> Option<Page> {
+    page.as_mut().unwrap().suspend_checks();
+    page
 }
 
 const SCANNED_AT: i64 = 21;

@@ -2,6 +2,33 @@ use unhoard_app::host::LocalDateTime;
 use unhoard_app::text::{Locale, TextKey, format_date, text};
 
 #[test]
+fn selection_counts_and_space_are_localized() {
+    use unhoard_app::{SelectionSummary, text::selection_status};
+
+    let selection = SelectionSummary {
+        count: 1,
+        allocated: 4096,
+        share: Some(1250),
+    };
+    assert_eq!(
+        selection_status(Locale::It, selection, 32768),
+        "1 elemento selezionato · 4,0 KiB su 32,0 KiB analizzati (12,50%)"
+    );
+    assert_eq!(
+        selection_status(Locale::En, selection, 32768),
+        "1 item selected · 4.0 KiB of 32.0 KiB scanned (12.50%)"
+    );
+    assert_eq!(
+        text(Locale::It, TextKey::SelectedItems(2)),
+        "2 elementi selezionati"
+    );
+    assert_eq!(
+        text(Locale::En, TextKey::SelectedItems(2)),
+        "2 items selected"
+    );
+}
+
+#[test]
 fn dates_and_labels_follow_the_window_language() {
     let local = Some(LocalDateTime {
         year: 2026,

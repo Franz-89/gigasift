@@ -396,7 +396,7 @@ fn a_refresh_error_keeps_the_old_page_with_row_actions_suspended() {
     let (_, release) = h.refresh();
     release.send(Refresh::Fail).unwrap();
     let view = h.until(|event| matches!(event, Event::Failed { .. }));
-    assert_eq!(view.page, before.page);
+    assert_eq!(view.page, support::suspended(before.page));
     assert!(view.previous);
     let row = view.page.unwrap().rows[1].key;
     h.submit(Command::SetCurrent(row));
@@ -654,7 +654,7 @@ fn a_failed_refresh_shows_the_notices_of_the_scan_it_kept() {
     release.send(Refresh::Fail).unwrap();
     let kept = h.until(|event| matches!(event, Event::Failed { .. }));
     assert_eq!(kept.error, Some(Problem::ReadFailed));
-    assert_eq!(kept.page, before.page);
+    assert_eq!(kept.page, support::suspended(before.page));
     assert!(kept.previous);
 
     let (scan, release) = h.refresh();

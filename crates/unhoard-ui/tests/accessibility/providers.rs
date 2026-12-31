@@ -23,6 +23,7 @@ fn snapshot(row: AccessId, items: u64) -> Arc<AccessSnapshot> {
             viewport: Viewport { first: 0, limit: 1 },
             row_bounds: AccessBounds::default(),
             row_height: 24,
+            check_bounds: None,
             can_use_rows: false,
             total_drives: 0,
             native_focus: false,
