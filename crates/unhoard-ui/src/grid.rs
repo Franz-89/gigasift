@@ -154,6 +154,16 @@ pub(crate) const COLUMNS: [SortColumn; 5] = [
     SortColumn::Modified,
 ];
 
+pub(crate) fn column_label(column: SortColumn) -> TextKey {
+    match column {
+        SortColumn::Name => TextKey::Name,
+        SortColumn::Allocated => TextKey::Allocated,
+        SortColumn::Share => TextKey::Share,
+        SortColumn::Files => TextKey::Files,
+        SortColumn::Modified => TextKey::Modified,
+    }
+}
+
 const CELL_PAD: f32 = 8.0;
 const SORT_MARK: f32 = 16.0;
 
@@ -321,13 +331,7 @@ impl GridLayout {
         let sort = model.displayed_sort();
         for (index, column) in self.columns.into_iter().enumerate() {
             if let Some(rect) = column {
-                let key = match COLUMNS[index] {
-                    SortColumn::Name => TextKey::Name,
-                    SortColumn::Allocated => TextKey::Allocated,
-                    SortColumn::Share => TextKey::Share,
-                    SortColumn::Files => TextKey::Files,
-                    SortColumn::Modified => TextKey::Modified,
-                };
+                let key = column_label(COLUMNS[index]);
                 let style = if numeric(index) {
                     TextStyle::NumericHeader
                 } else {

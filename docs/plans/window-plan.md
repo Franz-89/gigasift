@@ -214,10 +214,10 @@
 - **Copia** `uia/mod.rs` per ciclo di vita, coda azioni ed eventi, `uia/providers.rs` per radice e frammenti COM, `uia/variant.rs` per `VARIANT` e `SAFEARRAY`. Scrive `uia/tree.rs` per Unhoard. Esclude l'elenco completo di riepiloghi RTM, gli identificatori di processo e i rami riservati alle sue schede.
 - **Decisioni** — Il provider espone nomi, ruoli, intestazioni, livello, stato espanso, riga corrente e posizione logica nel totale. Le righe fuori schermo si raggiungono con lo scorrimento accessibile o con i comandi da tastiera, richiedendo il nuovo viewport. Il campo nativo conserva il proprio provider. Gli eventi di avanzamento vengono accorpati. Il provider tratta gli identificatori delle righe vecchie come scaduti e invia le azioni allo stesso percorso dell'input.
 
-- [ ] **Passo 1:** Scrivere `accessibility_exposes_only_the_viewport_and_can_scroll_to_the_end`: su `300_001` righe totali con `24` visibili il provider costruisce `24` frammenti di riga. Lo scorrimento al `100%` chiede `first == 299_977`. Il nome accessibile `a<U+202E>b` contiene `0` caratteri `U+202E` letterali. Un'azione su una riga della generazione precedente produce `None`.
-- [ ] **Passo 2:** Implementare `accessibility_snapshot` in `uia/tree.rs`, `accessibility_intent` nel ponte e `WM_GETOBJECT` in `window.rs`. Usare i limiti in pixel dello schermo, invocare i comandi tramite coda e pubblicare gli eventi dopo avere aggiornato il modello visibile. Al `WM_NCDESTROY` scollegare il provider e azzerare i dati HWND.
-- [ ] **Passo 3:** Eseguire `cargo test -p unhoard-ui --test accessibility`. Risultato atteso: verde, con costo di ricostruzione e differenze proporzionale alla pagina visibile.
-- [ ] **Passo 4:** Commit `Expose window and folder navigation to UI Automation`.
+- [x] **Passo 1:** Scrivere `accessibility_exposes_only_the_viewport_and_can_scroll_to_the_end`: su `300_001` righe totali con `24` visibili il provider costruisce `24` frammenti di riga. Lo scorrimento al `100%` chiede `first == 299_977`. Il nome accessibile `a<U+202E>b` contiene `0` caratteri `U+202E` letterali. Un'azione su una riga della generazione precedente produce `None`.
+- [x] **Passo 2:** Implementare `accessibility_snapshot` in `uia/tree.rs`, `accessibility_intent` nel ponte e `WM_GETOBJECT` in `window.rs`. Usare i limiti in pixel dello schermo, invocare i comandi tramite coda e pubblicare gli eventi dopo avere aggiornato il modello visibile. Al `WM_NCDESTROY` scollegare il provider e azzerare i dati HWND.
+- [x] **Passo 3:** Eseguire `cargo test -p unhoard-ui --test accessibility`. Risultato atteso: verde, con costo di ricostruzione e differenze proporzionale alla pagina visibile.
+- [x] **Passo 4:** Commit `Expose window and folder navigation to UI Automation`.
 
 ### Task 1.13 — Misure, compatibilità e prima prova con l'utente
 

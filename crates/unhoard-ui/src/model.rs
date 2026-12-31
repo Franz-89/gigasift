@@ -221,7 +221,7 @@ impl Model {
     }
 
     pub fn can_sort(&self) -> bool {
-        self.folders() && self.view.error != Some(Problem::WorkerStopped)
+        self.folders() && !self.cancellable() && self.view.error != Some(Problem::WorkerStopped)
     }
 
     pub fn can_use_rows(&self) -> bool {
@@ -489,7 +489,7 @@ impl Controller {
 
     pub fn sort(&mut self, column: SortColumn) {
         // The rows on screen are about to be replaced. Their scroll must stay with them.
-        if self.model.can_sort() && !self.model.cancellable() {
+        if self.model.can_sort() {
             self.model.sort = next_sort(self.model.sort, column);
             self.command(Command::SetSort(self.model.sort));
         }

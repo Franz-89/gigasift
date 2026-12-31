@@ -60,10 +60,15 @@ pub enum TextKey {
     NoScanToShow,
     NoScanHeading,
     Warning(Warning),
+    AccessDescending(bool),
+    AccessRefreshReady,
 }
 
 pub fn text(locale: Locale, key: TextKey) -> String {
     let (it, en) = match key {
+        TextKey::AccessDescending(true) => ("ordine decrescente", "descending order"),
+        TextKey::AccessDescending(false) => ("ordine crescente", "ascending order"),
+        TextKey::AccessRefreshReady => ("Aggiornamento completato.", "Refresh complete."),
         TextKey::AppName => ("Unhoard", "Unhoard"),
         TextKey::StartupFailed => (
             "La finestra si è interrotta. Riapri Unhoard.",

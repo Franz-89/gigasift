@@ -21,6 +21,16 @@ pub struct RowKey {
     pub(crate) slot: u32,
 }
 
+impl RowKey {
+    fn new(generation: u64, slot: u32) -> Self {
+        Self { generation, slot }
+    }
+
+    pub fn parts(self) -> (u64, u32) {
+        (self.generation, self.slot)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Viewport {
     pub first: u64,
@@ -288,10 +298,7 @@ impl FolderRows {
             folder.ordered_children().first().copied()
         })?;
         self.current = Some(node);
-        Some(RowKey {
-            generation: self.generation,
-            slot: node.0,
-        })
+        Some(RowKey::new(self.generation, node.0))
     }
 
     pub(crate) fn node(&self, tree: &Tree, row: RowKey) -> Option<NodeId> {
@@ -385,10 +392,7 @@ impl FolderRows {
             }
         };
         if let Some(node) = target {
-            let row = RowKey {
-                generation: self.generation,
-                slot: node.0,
-            };
+            let row = RowKey::new(self.generation, node.0);
             self.set_current(tree, row);
             self.reveal(tree, row, viewport);
         }
@@ -550,10 +554,7 @@ impl FolderRows {
         self.formatted.set(self.formatted.get() + 1);
         format_row(
             tree,
-            RowKey {
-                generation: self.generation,
-                slot: node.0,
-            },
+            RowKey::new(self.generation, node.0),
             depth,
             open,
             None,
