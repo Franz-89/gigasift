@@ -12,7 +12,6 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsString,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::{null, null_mut},
@@ -29,7 +28,8 @@ use unhoard_app::{
 use unhoard_win::{
     app_host::WinHost,
     elevation::{
-        Instance, RestartArgs, RestartResult, activation_message, restart_elevated, start_instance,
+        Instance, RestartArgs, RestartResult, activation_message, restart_elevated, restarted_from,
+        start_instance,
     },
     shell::choose_folder,
 };
@@ -106,6 +106,16 @@ pub fn elevation_intent(state: ElevationState, input: ElevationInput) -> Elevati
         _ => (state, ElevationAction::None),
     };
     ElevationIntent { state, action }
+}
+
+fn initial_elevation(elevated: bool, restarted: bool) -> ElevationState {
+    if elevated {
+        ElevationState::Elevated
+    } else if restarted {
+        ElevationState::Ready
+    } else {
+        ElevationState::FirstStart
+    }
 }
 
 struct Apartment;
@@ -213,7 +223,6 @@ struct State {
     monitor: Cell<HMONITOR>,
     controller: RefCell<Controller>,
     shell: ShellService,
-    restart: Option<RestartArgs>,
     restart_send: mpsc::Sender<bool>,
     restart_recv: mpsc::Receiver<bool>,
     activation: u32,
@@ -246,7 +255,7 @@ struct Frame {
     graphics: Graphics,
 }
 
-pub fn run(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
+pub fn run() -> io::Result<()> {
     // SAFETY: This reads the user's UI language and needs no buffer.
     let lang = unsafe { GetUserDefaultUILanguage() };
     let locale = if lang & 0x03ff == 0x10 {
@@ -256,21 +265,25 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     };
     let startup_error =
         |error: io::Error| io::Error::new(error.kind(), text(locale, TextKey::StartupFailed));
-    let Some(instance) = start_instance(args).map_err(startup_error)? else {
+    let restarted = restarted_from(std::env::args_os().skip(1));
+    let Some(instance) = start_instance(restarted).map_err(startup_error)? else {
         return Ok(());
     };
-    run_window_inner(Box::new(WinHost::new()), locale, Some(&instance)).map_err(startup_error)
+    let host = WinHost::new();
+    let elevation = initial_elevation(host.is_elevated(), restarted.is_some());
+    run_window_inner(Box::new(host), locale, Some(&instance), elevation).map_err(startup_error)
 }
 
 /// Run with a supplied host, which a restarted executable cannot reconstruct.
 pub fn run_window(host: Box<dyn Host>, locale: Locale) -> io::Result<()> {
-    run_window_inner(host, locale, None)
+    run_window_inner(host, locale, None, ElevationState::Elevated)
 }
 
 fn run_window_inner(
     host: Box<dyn Host>,
     locale: Locale,
     instance: Option<&Instance>,
+    elevation: ElevationState,
 ) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
     let theme = Theme::current();
@@ -278,23 +291,18 @@ fn run_window_inner(
         || wide("Unhoard.HostWindow"),
         |owner| owner.window_class().to_vec(),
     );
+    let activation = instance.map_or(0, |_| activation_message());
     let mut window = Window::create(&wide(&text(locale, TextKey::AppName)), class)?;
     let hwnd = window.hwnd;
+    if activation != 0 {
+        // SAFETY: The live window accepts only the registered, payload-free activation message.
+        unsafe { ChangeWindowMessageFilterEx(hwnd, activation, MSGFLT_ALLOW, null_mut()) };
+    }
     let measure = Text::new().map_err(io::Error::other)?;
     let edit = SearchEdit::new(hwnd, window.instance, measure.variable_font())?;
     let wake = Arc::new(Wake::new(hwnd));
     window.wake = Some(Arc::clone(&wake));
     let worker_wake = Arc::clone(&wake);
-    let elevation = match instance {
-        Some(instance) if !host.is_elevated() => {
-            if instance.from_handover() {
-                ElevationState::Ready
-            } else {
-                ElevationState::FirstStart
-            }
-        }
-        _ => ElevationState::Elevated,
-    };
     let app = start_worker(host, locale, Box::new(move || worker_wake.post()))?;
     let mut controller = Controller::new(app, locale);
     controller.model.elevation = elevation;
@@ -308,12 +316,9 @@ fn run_window_inner(
         monitor: Cell::new(null_mut()),
         controller: RefCell::new(controller),
         shell: ShellService::start(Arc::clone(&wake))?,
-        restart: instance
-            .filter(|_| elevation != ElevationState::Elevated)
-            .map(Instance::restart_args),
         restart_send,
         restart_recv,
-        activation: instance.map_or(0, |_| activation_message()),
+        activation,
         alive: Cell::new(true),
         modal: Cell::new(false),
         tooltip: RefCell::new(Tooltip::default()),
@@ -337,10 +342,6 @@ fn run_window_inner(
         if error != 0 {
             return Err(io::Error::from_raw_os_error(error as i32));
         }
-    }
-    if state.activation != 0 {
-        // SAFETY: The live window accepts only the registered, payload-free activation message.
-        unsafe { ChangeWindowMessageFilterEx(hwnd, state.activation, MSGFLT_ALLOW, null_mut()) };
     }
     // SAFETY: The HWND is live and the flag selects its nearest monitor.
     state
@@ -1150,7 +1151,7 @@ fn apply_elevation(hwnd: HWND, state: &State, input: ElevationInput) {
     };
     match action {
         ElevationAction::Launch => {
-            let args = state.restart.clone().expect("the instance can restart");
+            let args = RestartArgs::new(hwnd);
             let outbox = state.restart_send.clone();
             let wake = Arc::clone(&state.wake);
             if thread::Builder::new()
@@ -1768,6 +1769,7 @@ mod tests {
             Focus::ChooseFolder,
             Focus::Search,
             Focus::Action,
+            Focus::Restart,
             Focus::Header(unhoard_app::SortColumn::Name),
             Focus::List,
         ] {
@@ -1780,6 +1782,18 @@ mod tests {
         }
         model.choose = true;
         assert_eq!(keyboard_menu(true, &model), None);
+    }
+
+    #[test]
+    fn a_restarted_process_only_asks_when_the_button_is_pressed() {
+        let parent = restarted_from(["--restarted-from".into(), "42".into()]);
+        let state = initial_elevation(false, parent.is_some());
+        let shown = elevation_intent(state, ElevationInput::Shown);
+        assert_eq!(shown.action, ElevationAction::None);
+        assert_eq!(shown.state, ElevationState::Ready);
+        let retry = elevation_intent(shown.state, ElevationInput::Retry);
+        assert_eq!(retry.action, ElevationAction::Launch);
+        assert_eq!(retry.state, ElevationState::Pending);
     }
 
     #[test]

@@ -20,4 +20,4 @@ the MIT license in [LICENSE-MIT](../../LICENSE-MIT).
 | `src/input.rs`, `src/grid.rs`, `../unhoard-app/src/rows.rs` | `crates/rtm-ui/src/table.rs` | Navigation, header hit tests, and sort indicators |
 | `src/menus.rs` | `crates/rtm-ui/src/menus.rs` | Native popup ownership and dispatch |
 | `src/tooltip.rs` | `crates/rtm-ui/src/tooltip.rs` | Delayed hover, wrapping, and placement |
-| `../unhoard-win/src/elevation.rs` | `crates/rtm-ui/src/actions_ui.rs`, `crates/rtm-ui/src/integration/single_instance.rs` | Shell launch, process identity checks, session mutex, SID, and peer activation |
+| `../unhoard-win/src/elevation.rs` | `crates/rtm-ui/src/actions_ui.rs`, `crates/rtm-ui/src/integration/single_instance.rs` | Shell launch, session mutex, and peer activation |

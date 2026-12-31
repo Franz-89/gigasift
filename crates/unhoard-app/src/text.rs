@@ -74,8 +74,8 @@ pub fn text(locale: Locale, key: TextKey) -> String {
         TextKey::ChooseFolder => ("Scegli cartella…", "Choose folder…"),
         TextKey::RestartAsAdmin => ("Riavvia come amministratore", "Restart as administrator"),
         TextKey::RestartAsAdminHelp => (
-            "Abilita l’analisi rapida su NTFS.",
-            "Enables quick scans on NTFS.",
+            "Rende l’analisi molto più rapida.",
+            "Makes scans much faster.",
         ),
         TextKey::DiskFolderRequired => (
             "Scegli una cartella su un disco.",

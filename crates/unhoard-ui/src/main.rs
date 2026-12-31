@@ -8,7 +8,7 @@ fn main() -> std::process::ExitCode {
         use unhoard_app::text::{Locale, TextKey, text};
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
-        match unhoard_ui::run(std::env::args_os().skip(1)) {
+        match unhoard_ui::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 let message: Vec<_> = error.to_string().encode_utf16().chain([0]).collect();
