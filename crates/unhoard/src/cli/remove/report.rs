@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use unhoard_actions::{
     Action, FinalPlan, Freeing, Item, ItemWarning, Outcome, Plan, Skip, Status, Stop,
 };
+use unhoard_app::removal::{describe_plan, file_count};
 use unhoard_archive::ErrorKind;
-use unhoard_core::record::Flags;
-use unhoard_core::tree::{NodeId, Tree};
+use unhoard_core::tree::NodeId;
 use unhoard_win::act::Withheld;
 use unhoard_win::locate::Refusal;
 
@@ -250,23 +250,8 @@ pub struct Report {
     complaints: Vec<String>,
 }
 
-fn files(tree: &Tree, node: NodeId) -> Option<u64> {
-    let flags = tree.flags(node);
-    if flags.contains(Flags::LINK) {
-        None
-    } else if flags.contains(Flags::DIRECTORY) {
-        Some(tree.totals(node).files)
-    } else {
-        Some(1)
-    }
-}
-
 fn owned(path: &[&[u8]]) -> Names {
     path.iter().map(|name| name.to_vec()).collect()
-}
-
-fn path_of(tree: &Tree, node: NodeId) -> String {
-    joined(tree.path(node))
 }
 
 impl Report {
@@ -293,43 +278,39 @@ impl Report {
 
     /// `sure` is whether the scan knows every name of the files.
     pub fn plan(&mut self, plan: &Plan<'_>, sure: bool) -> Group {
-        let tree = plan.tree();
+        let review = describe_plan(plan, sure);
         let first = self.items.len();
-        for item in plan.items() {
-            let place = (first, owned(&tree.path(item.node)));
+        for item in review.items {
+            let path = joined(&item.path);
+            let place = (first, item.path);
             self.places.insert(place, self.items.len());
             self.items.push(Entry {
-                path: path_of(tree, item.node),
+                path,
                 action: Some(item.action),
                 size: item.space,
-                files: files(tree, item.node),
-                warnings: item.warnings.clone(),
+                files: item.files,
+                warnings: item.warnings,
                 fate: None,
                 touched: false,
                 was_in_bin: false,
                 left_out: false,
                 zip: None,
-                sure,
+                sure: review.all_names,
             });
         }
-        let included = plan.included().iter();
+        let included = review.included.into_iter();
         self.included
-            .extend(included.map(|held| (path_of(tree, held.node), first + held.item)));
-        let shared = plan.shared().iter();
+            .extend(included.map(|(path, item)| (joined(path), first + item)));
+        let shared = review.shared.into_iter();
         self.shared.extend(shared.map(|group| SharedSpace {
             size: group.allocated,
-            items: group.items.iter().map(|item| first + item).collect(),
+            items: group.items.into_iter().map(|item| first + item).collect(),
         }));
-        for refused in plan.refused() {
-            let path = path_of(tree, refused.node);
-            let reason = words::refused_name(refused.reason);
-            self.refuse(path, reason, words::refused(refused.reason));
+        for (path, reason) in review.refused {
+            let path = joined(path.unwrap_or_default());
+            self.refuse(path, words::refused_name(reason), words::refused(reason));
         }
-        // Not `plan.space()`, which has the zips taken off.
-        let items = plan.items().iter().map(|item| item.space);
-        let shared = plan.shared().iter().map(|group| group.allocated);
-        let space = items.chain(shared).fold(0, u64::saturating_add);
-        self.to_bin = self.to_bin.saturating_add(space);
+        self.to_bin = self.to_bin.saturating_add(review.gross_space);
         first..self.items.len()
     }
 
@@ -542,7 +523,7 @@ impl Report {
             } = item;
             let entry = &mut self.items[at];
             entry.size = *space;
-            entry.files = files(tree, item.node);
+            entry.files = file_count(tree, item.node);
             entry.warnings.clone_from(warnings);
             last.items.push(at);
         }

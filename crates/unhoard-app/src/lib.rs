@@ -2,6 +2,7 @@
 
 pub mod display;
 pub mod host;
+pub mod removal;
 mod rows;
 mod search;
 mod session;

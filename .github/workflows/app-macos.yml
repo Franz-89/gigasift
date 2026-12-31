@@ -3,6 +3,7 @@ name: App on macOS
 on:
   push:
     paths:
+      - 'crates/unhoard-actions/**'
       - 'crates/unhoard-app/**'
       - 'crates/unhoard-core/**'
       - 'Cargo.toml'
