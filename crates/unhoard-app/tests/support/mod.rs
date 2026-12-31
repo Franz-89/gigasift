@@ -7,13 +7,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use removal_fixture::TestEngine;
-use unhoard_actions::{Guard, Request};
+use unhoard_actions::{Guard, Irrevocable, Request};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget, VolumeListing,
 };
 use unhoard_app::removal::{
-    RemovalConsent, RemovalEngine, RemovalError, RemovalMode, RemovalResult, ReviewDetails,
-    has_all_names, prepare, zip_space_warnings,
+    FinalItem, FollowUp, FollowUpDetails, RemovalConsent, RemovalEngine, RemovalError, RemovalMode,
+    RemovalResult, ReviewDetails, ReviewRow, has_all_names, prepare, zip_space_warnings,
 };
 use unhoard_app::text::Locale;
 use unhoard_app::{
@@ -36,6 +36,8 @@ pub enum Call {
     Estimating(Arc<Progress>, Sender<()>),
     Executed(RemovalMode),
     ExecutedResult(Arc<Progress>, Sender<Result<RemovalResult, RemovalError>>),
+    /// What was confirmed, with where to send the report after it.
+    FollowedUp(FollowUp, Sender<Result<RemovalResult, RemovalError>>),
     ResultClosed,
     Dropped,
 }
@@ -209,6 +211,40 @@ impl Host for FakeHost {
             }));
         }
         Ok(None)
+    }
+
+    fn follow_up(
+        &mut self,
+        _: &OpenedScan,
+        follow_up: FollowUp,
+        report: &mut RemovalResult,
+        _: Arc<Progress>,
+        review: &mut dyn FnMut(&FollowUpDetails) -> Option<Irrevocable>,
+    ) -> Result<bool, RemovalError> {
+        let item = ReviewRow::Final(FinalItem {
+            follow_up,
+            path: vec![b"root".to_vec(), b"binned".to_vec()],
+            space: 8192,
+            is_directory: false,
+            zipped: false,
+            warnings: Vec::new(),
+            refused_by_bin: None,
+        });
+        let details = FollowUpDetails {
+            follow_up,
+            rows: vec![item],
+            actions: 1,
+            space: 8192,
+            all_names: true,
+        };
+        if review(&details).is_none() {
+            return Ok(false);
+        }
+        assert!(review(&details).is_none(), "a consent is spent once");
+        let (send, receive) = mpsc::channel();
+        self.calls.send(Call::FollowedUp(follow_up, send)).unwrap();
+        *report = receive.recv_timeout(Duration::from_secs(5)).unwrap()?;
+        Ok(true)
     }
 
     fn close_removal_result(&mut self) {

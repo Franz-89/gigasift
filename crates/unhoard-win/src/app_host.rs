@@ -8,16 +8,19 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use unhoard_actions::Request;
+use unhoard_actions::{Irrevocable, Place, Request};
 use unhoard_app::display::printable;
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget,
     SkippedVolume, VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
 };
 use unhoard_app::removal::{
-    RemovalConsent, RemovalError, RemovalMode, RemovalResult, ReviewDetails, run_window_removal,
+    FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
+    ReviewDetails, run_follow_up, run_window_removal,
 };
-use unhoard_core::scan::{FullScanReason, Method, Progress, Refresh, ScanError, Scanner};
+use unhoard_core::scan::{
+    FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_BAD_UNIT, ERROR_DEV_NOT_EXIST,
     ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED, ERROR_DEVICE_UNREACHABLE, ERROR_FILE_INVALID,
@@ -230,6 +233,50 @@ impl Default for WinHost {
     }
 }
 
+/// What was scanned, checked to be still there, and what is protected on it now.
+struct Source<'s> {
+    outcome: &'s ScanOutcome,
+    platform: WinPlatform,
+    places: Vec<Place>,
+}
+
+impl WinHost {
+    fn source<'s>(&self, scan: &'s OpenedScan) -> Result<Source<'s>, RemovalError> {
+        let outcome = scan.outcome.as_ref().ok_or(RemovalError::Unavailable)?;
+        let target = match &scan.target {
+            ScanTarget::Volume { key } => {
+                let (volume, _) = self
+                    .chosen_volume(*key)
+                    .map_err(|_| RemovalError::SourceChanged)?;
+                Target::Volume(volume)
+            }
+            ScanTarget::Folder { path } => {
+                Target::Folder(folder_path(path).map_err(|_| RemovalError::SourceChanged)?)
+            }
+        };
+        let root = target.root();
+        let platform = WindowsActions::platform(root, outcome).map_err(|error| {
+            if error.get_ref().is_some_and(|e| e.is::<ChangedRoot>())
+                || error.kind() == io::ErrorKind::NotFound
+            {
+                RemovalError::SourceChanged
+            } else {
+                RemovalError::Unavailable
+            }
+        })?;
+        if self.scanned_root != Some((outcome.tree.number(), platform.root_mark())) {
+            return Err(RemovalError::SourceChanged);
+        }
+        let places =
+            protected_places(&outcome.tree, root).map_err(|_| RemovalError::Unavailable)?;
+        Ok(Source {
+            outcome,
+            platform,
+            places: places.places,
+        })
+    }
+}
+
 impl Host for WinHost {
     fn volumes(&mut self) -> VolumeListing {
         let mut previous = std::mem::take(&mut self.choices);
@@ -370,40 +417,36 @@ impl Host for WinHost {
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
     ) -> Result<Option<RemovalResult>, RemovalError> {
         self.last_operation = None;
-        let outcome = scan.outcome.as_ref().ok_or(RemovalError::Unavailable)?;
-        let target = match &scan.target {
-            ScanTarget::Volume { key } => {
-                let (volume, _) = self
-                    .chosen_volume(*key)
-                    .map_err(|_| RemovalError::SourceChanged)?;
-                Target::Volume(volume)
-            }
-            ScanTarget::Folder { path } => {
-                Target::Folder(folder_path(path).map_err(|_| RemovalError::SourceChanged)?)
-            }
-        };
-        let root = target.root();
-        let platform = WindowsActions::platform(root, outcome).map_err(|error| {
-            if error.get_ref().is_some_and(|e| e.is::<ChangedRoot>())
-                || error.kind() == io::ErrorKind::NotFound
-            {
-                RemovalError::SourceChanged
-            } else {
-                RemovalError::Unavailable
-            }
-        })?;
-        if self.scanned_root != Some((outcome.tree.number(), platform.root_mark())) {
-            return Err(RemovalError::SourceChanged);
-        }
-        let places =
-            protected_places(&outcome.tree, root).map_err(|_| RemovalError::Unavailable)?;
+        let source = self.source(scan)?;
         run_window_removal(
             &WindowsActions,
-            &platform,
-            outcome,
-            &places.places,
+            &source.platform,
+            source.outcome,
+            &source.places,
             requests,
             mode,
+            &progress,
+            review,
+            &mut self.last_operation,
+        )
+    }
+
+    fn follow_up(
+        &mut self,
+        scan: &OpenedScan,
+        follow_up: FollowUp,
+        report: &mut RemovalResult,
+        progress: Arc<Progress>,
+        review: &mut dyn FnMut(&FollowUpDetails) -> Option<Irrevocable>,
+    ) -> Result<bool, RemovalError> {
+        let source = self.source(scan)?;
+        run_follow_up(
+            &WindowsActions,
+            &source.platform,
+            source.outcome,
+            &source.places,
+            follow_up,
+            report,
             &progress,
             review,
             &mut self.last_operation,

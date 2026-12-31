@@ -1,8 +1,8 @@
 //! Window labels and date formats.
 
 use unhoard_actions::{
-    Action, Failure, ItemWarning, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip, Status, Stop,
-    Warning as GuardWarning,
+    Action, Failure, ItemWarning, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip, Status,
+    Stop, Warning as GuardWarning,
 };
 use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
@@ -10,8 +10,9 @@ use unhoard_core::scan::Method;
 use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
 use crate::removal::{
-    ArchiveProblem, NoArchive, RemovalError, RemovalLocation, RemovalMode, ResultItem,
-    ResultSummary, ResultTitle, ReviewRefusal, ReviewRow, ReviewSummary, zip_space_needed,
+    ArchiveProblem, FinalItem, FollowUp, NoArchive, RemovalError, RemovalLocation, RemovalMode,
+    ResultItem, ResultSummary, ResultTitle, ReviewKind, ReviewRefusal, ReviewRow, ReviewSummary,
+    zip_space_needed,
 };
 use crate::selection::SelectionSummary;
 use crate::session::{Phase, Problem, SearchState, Warning};
@@ -81,15 +82,19 @@ pub enum TextKey {
     ReviewModeChoice,
     ReviewList,
     ReviewPreparing,
-    RemovalStage(RemovalMode),
+    RemovalStage(ReviewKind),
     RemovalCount(u64, u64),
     RemovalStopping,
     RemovalClosing,
     RemovalKeepsChanges,
     ReviewEmpty,
     ReviewError(RemovalError),
-    ReviewConfirm(RemovalMode, u64),
-    ReviewConfirmPending(RemovalMode),
+    ReviewConfirm(ReviewKind, u64),
+    ReviewConfirmPending(ReviewKind),
+    /// Opens the list of a permanent action, which deletes nothing yet.
+    FollowUp(FollowUp),
+    FollowUpTitle(FollowUp),
+    FollowUpBack,
     ReviewDetails,
     ResultClose,
     ResultList,
@@ -128,10 +133,28 @@ pub fn text(locale: Locale, key: TextKey) -> String {
             "Niente da liberare in questo modo.",
             "Nothing to free this way.",
         ),
-        TextKey::RemovalStage(RemovalMode::Recycle) => {
+        TextKey::RemovalStage(ReviewKind::Remove(RemovalMode::Recycle)) => {
             ("Spostamento nel Cestino", "Moving to the Recycle Bin")
         }
-        TextKey::RemovalStage(RemovalMode::Zip) => (
+        TextKey::RemovalStage(ReviewKind::FollowUp(_)) => {
+            ("Eliminazione definitiva", "Deleting permanently")
+        }
+        TextKey::FollowUp(FollowUp::FreeFromBin) => {
+            ("Libera ora dal Cestino…", "Free now from the Bin…")
+        }
+        TextKey::FollowUp(FollowUp::DeleteSetAside) => {
+            ("Elimina definitivamente…", "Delete permanently…")
+        }
+        TextKey::FollowUpTitle(FollowUp::FreeFromBin) => (
+            "Elimina definitivamente dal Cestino",
+            "Permanently delete from the Recycle Bin",
+        ),
+        TextKey::FollowUpTitle(FollowUp::DeleteSetAside) => (
+            "Elimina definitivamente senza Cestino",
+            "Permanently delete without the Recycle Bin",
+        ),
+        TextKey::FollowUpBack => ("Torna all’esito", "Back to the result"),
+        TextKey::RemovalStage(ReviewKind::Remove(RemovalMode::Zip)) => (
             "Creazione e verifica dello zip",
             "Creating and verifying the zip",
         ),
@@ -166,11 +189,14 @@ pub fn text(locale: Locale, key: TextKey) -> String {
             "L’operazione è stata annullata.",
             "The operation was cancelled.",
         ),
-        TextKey::ReviewConfirm(mode, count) => return review_confirm(locale, mode, count),
-        TextKey::ReviewConfirmPending(RemovalMode::Recycle) => {
+        TextKey::ReviewConfirm(kind, count) => return review_confirm(locale, kind, count),
+        TextKey::ReviewConfirmPending(ReviewKind::FollowUp(_)) => {
+            ("Elimina definitivamente", "Delete permanently")
+        }
+        TextKey::ReviewConfirmPending(ReviewKind::Remove(RemovalMode::Recycle)) => {
             ("Sposta nel Cestino", "Move to the Recycle Bin")
         }
-        TextKey::ReviewConfirmPending(RemovalMode::Zip) => (
+        TextKey::ReviewConfirmPending(ReviewKind::Remove(RemovalMode::Zip)) => (
             "Crea zip e sposta gli originali nel Cestino",
             "Create zips and move originals to the Recycle Bin",
         ),
@@ -390,11 +416,19 @@ fn localized(locale: Locale, words: (&'static str, &'static str)) -> &'static st
     }
 }
 
-fn review_confirm(locale: Locale, mode: RemovalMode, count: u64) -> String {
+fn review_confirm(locale: Locale, kind: ReviewKind, count: u64) -> String {
     if count == 0 {
-        return text(locale, TextKey::ReviewConfirmPending(mode));
+        return text(locale, TextKey::ReviewConfirmPending(kind));
     }
     let number = grouped(locale, count);
+    let ReviewKind::Remove(mode) = kind else {
+        return match (locale, count) {
+            (Locale::It, 1) => "Elimina definitivamente 1 elemento".into(),
+            (Locale::En, 1) => "Permanently delete 1 item".into(),
+            (Locale::It, _) => format!("Elimina definitivamente {number} elementi"),
+            (Locale::En, _) => format!("Permanently delete {number} items"),
+        };
+    };
     match (locale, mode, count) {
         (Locale::It, RemovalMode::Recycle, 1) => "Sposta 1 elemento nel Cestino".into(),
         (Locale::En, RemovalMode::Recycle, 1) => "Move 1 item to the Recycle Bin".into(),
@@ -418,7 +452,42 @@ const ZIP_PERMISSIONS: (&str, &str) = (
     "Zip omits ownership, permissions, read-only and hidden attributes.",
 );
 
-pub fn review_summary(locale: Locale, mode: RemovalMode, summary: &ReviewSummary) -> Vec<String> {
+fn follow_up_summary(locale: Locale, follow_up: FollowUp, summary: &ReviewSummary) -> Vec<String> {
+    let space = format_size(locale, summary.net_space);
+    let place = match follow_up {
+        FollowUp::FreeFromBin => (
+            "Sono nel Cestino, messi lì da questa operazione. Il resto del Cestino non si tocca.",
+            "They are in the Recycle Bin, put there by this operation. Nothing else in it is touched.",
+        ),
+        FollowUp::DeleteSetAside => (
+            "Il Cestino non li ha accettati e sono ancora al loro posto.",
+            "The Recycle Bin did not take them and they are still in their place.",
+        ),
+    };
+    vec![
+        localized(
+            locale,
+            (
+                "Non si può annullare e gli elementi non si potranno recuperare.",
+                "This cannot be undone and the items cannot be recovered.",
+            ),
+        )
+        .into(),
+        localized(locale, place).into(),
+        match (locale, summary.all_names) {
+            (Locale::It, true) => format!("Si liberano circa {space}."),
+            (Locale::En, true) => format!("This frees about {space}."),
+            (Locale::It, false) => format!("Si liberano fino a {space}."),
+            (Locale::En, false) => format!("This frees up to {space}."),
+        },
+    ]
+}
+
+pub fn review_summary(locale: Locale, kind: ReviewKind, summary: &ReviewSummary) -> Vec<String> {
+    let mode = match kind {
+        ReviewKind::Remove(mode) => mode,
+        ReviewKind::FollowUp(follow_up) => return follow_up_summary(locale, follow_up, summary),
+    };
     let net = format_size(locale, summary.net_space);
     let mut notes = vec![
         match (locale, mode) {
@@ -510,8 +579,78 @@ fn review_path(parts: &[Vec<u8>]) -> (String, String) {
     (name, path)
 }
 
+fn final_row(locale: Locale, item: &FinalItem) -> ReviewRowText {
+    let (name, path) = review_path(&item.path);
+    let space = format_size(locale, item.space);
+    let mut details = Vec::new();
+    if let Some(reason) = item.refused_by_bin {
+        details.push(bin_refusal(locale, reason));
+    }
+    details.extend(item.warnings.iter().map(|warning| {
+        localized(
+            locale,
+            match warning {
+                ItemWarning::Guard(GuardWarning::InSynced(_)) => (
+                    "È sincronizzato: eliminandolo sparisce anche dal cloud.",
+                    "It is synced, so deleting it removes it from the cloud too.",
+                ),
+                ItemWarning::Guard(GuardWarning::HoldsSynced(_)) => (
+                    "Contiene una cartella sincronizzata, che sparisce anche dal cloud.",
+                    "It contains a synced folder, which is removed from the cloud too.",
+                ),
+                ItemWarning::CloudPlaceholder => (
+                    "Parte del contenuto potrebbe essere solo nel cloud.",
+                    "Some of its content may be only in the cloud.",
+                ),
+            },
+        )
+    }));
+    if item.is_directory {
+        details.push(localized(
+            locale,
+            (
+                "Cartella intera, contenuto incluso",
+                "Entire folder, including its contents",
+            ),
+        ));
+    }
+    if item.zipped {
+        details.push(localized(
+            locale,
+            (
+                "Lo zip diventa l’unica copia.",
+                "The zip becomes the only copy.",
+            ),
+        ));
+    }
+    ReviewRowText {
+        name,
+        path,
+        action: localized(
+            locale,
+            match item.follow_up {
+                FollowUp::FreeFromBin => (
+                    "Elimina definitivamente dal Cestino",
+                    "Permanently delete from the Recycle Bin",
+                ),
+                FollowUp::DeleteSetAside => (
+                    "Elimina definitivamente dalla sua posizione",
+                    "Permanently delete from its location",
+                ),
+            },
+        )
+        .into(),
+        space: match locale {
+            Locale::It => format!("Spazio recuperabile stimato {space}"),
+            Locale::En => format!("Estimated recoverable space {space}"),
+        },
+        detail: details.join(" · "),
+    }
+}
+
 pub fn review_row(locale: Locale, row: &ReviewRow) -> ReviewRowText {
     match row {
+        ReviewRow::Final(item) => final_row(locale, item),
         ReviewRow::Item { item, zip_estimate } => {
             let (name, path) = review_path(&item.path);
             let mut details: Vec<_> = item
@@ -641,7 +780,16 @@ pub fn review_row(locale: Locale, row: &ReviewRow) -> ReviewRowText {
             ReviewRowText {
                 name,
                 path,
-                action: localized(locale, ("Resta dov’è", "Stays where it is")).into(),
+                action: localized(
+                    locale,
+                    match reason {
+                        ReviewRefusal::NoReceipt => {
+                            ("Resta nel Cestino", "Stays in the Recycle Bin")
+                        }
+                        _ => ("Resta dov’è", "Stays where it is"),
+                    },
+                )
+                .into(),
                 space: localized(
                     locale,
                     ("Nessuno spazio recuperabile", "No space recovered"),
@@ -779,6 +927,17 @@ pub(crate) fn review_refusal(locale: Locale, refusal: &ReviewRefusal) -> String 
             "A file already has the zip’s name. Move it first.",
         ),
         ReviewRefusal::ZipCannotKeep(problem) => return archive_problem(locale, problem),
+        ReviewRefusal::NoReceipt => (
+            "Impossibile ritrovare l’elemento nel Cestino.",
+            "The item could not be found in the Recycle Bin.",
+        ),
+        ReviewRefusal::Lost(Loss::NotFound) => {
+            ("L’elemento non si trova più.", "The item is missing.")
+        }
+        ReviewRefusal::Lost(Loss::Changed) => (
+            "L’elemento è cambiato dopo l’operazione.",
+            "The item changed after the operation.",
+        ),
     };
     localized(locale, reason).into()
 }
@@ -1121,10 +1280,27 @@ pub(crate) fn result_row(locale: Locale, row: &ResultItem) -> ReviewRowText {
 
 pub(crate) const RESULT_NOT_MOVED: (&str, &str) = ("Non spostato", "Not moved");
 
-pub(crate) fn result_fate(
-    location: RemovalLocation,
-    status: &Status,
-) -> (&'static str, &'static str) {
+pub(crate) const NOT_IN_ZIP: (&str, &str) = (
+    "Conteneva dati che lo zip non ha.",
+    "It held data that the zip does not have.",
+);
+
+/// What became of an item that was in the Bin when its permanent deletion was confirmed.
+pub fn freed_fate(status: &Status) -> (&'static str, &'static str) {
+    match status {
+        Status::Deleted => ("Eliminato definitivamente", "Permanently deleted"),
+        Status::Partial { .. } => ("Eliminato in parte", "Partly deleted"),
+        Status::Failed(_) => ("Esito incerto", "Outcome uncertain"),
+        Status::Skipped(Skip::Missing | Skip::Replaced) => {
+            ("Non ritrovato nel Cestino", "Not found in the Recycle Bin")
+        }
+        Status::Skipped(_) | Status::NotReached | Status::InBin | Status::SetAside(_) => {
+            ("Rimasto nel Cestino", "Left in the Recycle Bin")
+        }
+    }
+}
+
+pub fn result_fate(location: RemovalLocation, status: &Status) -> (&'static str, &'static str) {
     match location {
         RemovalLocation::InBin => ("Spostato nel Cestino", "Moved to the Recycle Bin"),
         RemovalLocation::Deleted => ("Eliminato", "Deleted"),

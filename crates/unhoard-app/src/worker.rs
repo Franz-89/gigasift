@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use unhoard_actions::Irrevocable;
 use unhoard_core::{scan::Progress, tree::Tree};
 
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::removal::{
-    RemovalConsent, RemovalError, RemovalResult, ResultMessage, ResultPage, ResultSummary,
-    ReviewId, ReviewPage, ReviewSummary,
+    FollowUp, RemovalConsent, RemovalError, RemovalResult, ResultMessage, ResultPage,
+    ResultSummary, ReviewId, ReviewPage, ReviewSummary,
 };
 use crate::rows::{FolderRows, RowKey, SortOrder, Viewport};
 use crate::search::{BATCH, Search};
@@ -130,9 +131,9 @@ impl Publisher {
         inbox: &Receiver<Action>,
         id: ReviewId,
         has_items: bool,
-        page: impl Fn(Viewport) -> ReviewPage,
+        page: &dyn Fn(Viewport) -> ReviewPage,
         next: &mut Option<Action>,
-    ) -> Option<RemovalConsent> {
+    ) -> bool {
         while shared.review_is_pending(id) {
             let Some(action) = self.take_action(shared, inbox) else {
                 thread::park();
@@ -152,17 +153,86 @@ impl Publisher {
                     accept,
                 } => {
                     if answered == id && accept && has_items && shared.take_review(id) {
-                        return Some(RemovalConsent::confirmed_by_user());
+                        return true;
                     }
                 }
                 _ => {
                     // This command may have arrived after invalidation and before the receive.
                     *next = Some(action);
-                    return None;
+                    return false;
                 }
             }
         }
-        None
+        false
+    }
+}
+
+/// Shows one page of a review, waits for the answer and, if it is a yes, runs what is given
+/// before the action starts.
+type Ask<'a> = dyn FnMut(&dyn Fn(Viewport) -> ReviewPage, bool, &mut dyn FnMut()) -> bool + 'a;
+
+struct ReviewCall<'a> {
+    events: &'a Publisher,
+    shared: &'a Shared,
+    clock: &'a ProgressClock,
+    inbox: &'a Receiver<Action>,
+    id: ReviewId,
+    limit: u16,
+    progress: &'a Progress,
+}
+
+impl ReviewCall<'_> {
+    /// Also returns whether the consent was given, after which an error may follow a change.
+    fn run<T>(
+        &self,
+        next: &mut Option<Action>,
+        call: impl FnOnce(&mut Ask<'_>) -> Result<T, RemovalError>,
+    ) -> (Result<T, RemovalError>, bool) {
+        let Self {
+            events,
+            shared,
+            clock,
+            inbox,
+            id,
+            limit,
+            progress,
+        } = *self;
+        let done = AtomicBool::new(false);
+        let mut consented = false;
+        let result = thread::scope(|scope| {
+            let mut stop = None;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                call(&mut |page, has_items, starting| {
+                    if consented || !shared.review_is_pending(id) {
+                        return false;
+                    }
+                    events.emit(
+                        id.session,
+                        Event::ReviewPage(page(Viewport { first: 0, limit })),
+                    );
+                    if !events.wait_for_review(shared, inbox, id, has_items, page, next) {
+                        return false;
+                    }
+                    starting();
+                    events.emit(id.session, Event::ReviewStarted { id });
+                    let baseline = progress.items();
+                    let done = &done;
+                    let observer = scope.spawn(move || {
+                        watch_removal(events, clock, id, progress, baseline, done);
+                    });
+                    stop = Some(StopObserver {
+                        done,
+                        thread: observer.thread().clone(),
+                    });
+                    consented = true;
+                    true
+                })
+            }))
+            .unwrap_or(Err(RemovalError::Failed));
+            drop(stop);
+            result
+        });
+        (result, consented)
     }
 }
 
@@ -226,10 +296,10 @@ impl Worker<'_> {
                 .take()
                 .or_else(|| self.events.take_action(self.shared, &inbox))
             {
-                if matches!(action.command, Command::Review { .. }) {
-                    self.review(action, &inbox, &mut next);
-                } else {
-                    self.act(action);
+                match action.command {
+                    Command::Review { .. } => self.review(action, &inbox, &mut next),
+                    Command::FollowUp { .. } => self.follow_up(action, &inbox, &mut next),
+                    _ => self.act(action),
                 }
                 continue;
             }
@@ -306,52 +376,35 @@ impl Worker<'_> {
             let requests = selection.requests(id.generation, mode.choice());
             if !requests.is_empty() {
                 let scan = self.scan.as_mut().expect("live scan");
-                let done = AtomicBool::new(false);
-                let clock = self.clock;
-                result = thread::scope(|scope| {
-                    let mut stop = None;
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        self.host.remove(
-                            scan,
-                            &requests,
-                            mode,
-                            Arc::clone(&progress),
-                            &mut |review| {
-                                if !current() {
-                                    return None;
-                                }
-                                let summary = ReviewSummary::from(review);
-                                let page = |viewport| {
-                                    ReviewPage::from_review(review, &summary, id, mode, viewport)
-                                };
-                                events.emit(
-                                    id.session,
-                                    Event::ReviewPage(page(Viewport { first: 0, limit })),
-                                );
-                                let has_items = !review.prepared.plan.items().is_empty();
-                                let consent = events
-                                    .wait_for_review(shared, inbox, id, has_items, page, next)?;
-                                // Even an action that stops halfway has changed what was selected.
-                                self.dirty |= selection.clear(id.generation);
-                                events.emit(id.session, Event::ReviewStarted { id });
-                                let progress = &progress;
-                                let baseline = progress.items();
-                                let done = &done;
-                                let observer = scope.spawn(move || {
-                                    watch_removal(events, clock, id, progress, baseline, done);
-                                });
-                                stop = Some(StopObserver {
-                                    done,
-                                    thread: observer.thread().clone(),
-                                });
-                                executing = true;
-                                Some(consent)
-                            },
-                        )
-                    }))
-                    .unwrap_or(Err(RemovalError::Failed));
-                    drop(stop);
-                    result
+                let call = ReviewCall {
+                    events,
+                    shared,
+                    clock: self.clock,
+                    inbox,
+                    id,
+                    limit,
+                    progress: &progress,
+                };
+                let host = &mut self.host;
+                let dirty = &mut self.dirty;
+                (result, executing) = call.run(next, |ask| {
+                    host.remove(
+                        scan,
+                        &requests,
+                        mode,
+                        Arc::clone(&progress),
+                        &mut |review| {
+                            let summary = ReviewSummary::from(review);
+                            let page = |viewport| {
+                                ReviewPage::from_review(review, &summary, id, mode, viewport)
+                            };
+                            let has_items = !review.prepared.plan.items().is_empty();
+                            // Even an action that stops halfway has changed what was selected.
+                            let mut starting = || *dirty |= selection.clear(id.generation);
+                            ask(&page, has_items, &mut starting)
+                                .then(RemovalConsent::confirmed_by_user)
+                        },
+                    )
                 });
             }
         }
@@ -368,29 +421,118 @@ impl Worker<'_> {
         } else {
             result
         };
-        let result = result.map(|report| {
-            report.map(|mut report| {
-                report.order_rows();
-                let summary = report.summary(self.locale);
-                let result = ResultProjection {
+        self.finish_review(id, limit, result, refresh);
+    }
+
+    /// Reviews and carries out one permanent action on the operation of the open result.
+    fn follow_up(&mut self, action: Action, inbox: &Receiver<Action>, next: &mut Option<Action>) {
+        let Command::FollowUp {
+            result: operation,
+            follow_up,
+            limit,
+        } = action.command
+        else {
+            unreachable!();
+        };
+        let id = action.review_id.expect("review id");
+        let progress = action.progress.expect("review progress");
+        let result = self.result.take_if(|result| result.id == operation);
+        let (Some(result), true) = (result, self.active(id.session)) else {
+            return self.finish_review(id, limit, Ok(None), false);
+        };
+        let mut report = result.report;
+        // Without a selection the tree is not from after the operation.
+        let fresh = self.selection.is_some() && self.can_change_rows();
+        let (outcome, consented) = match &self.scan {
+            Some(scan)
+                if scan.outcome.is_some() && (fresh || follow_up == FollowUp::FreeFromBin) =>
+            {
+                let call = ReviewCall {
+                    events: self.events,
+                    shared: self.shared,
+                    clock: self.clock,
+                    inbox,
                     id,
-                    report,
-                    summary,
-                    locale: self.locale,
+                    limit,
+                    progress: &progress,
                 };
-                let page = result.page(Viewport { first: 0, limit });
-                self.result = Some(result);
-                page
-            })
-        });
+                let host = &mut self.host;
+                call.run(next, |ask| {
+                    host.follow_up(
+                        scan,
+                        follow_up,
+                        &mut report,
+                        Arc::clone(&progress),
+                        &mut |details| {
+                            let page = |viewport| details.page(id, viewport);
+                            ask(&page, details.actions > 0, &mut || {})
+                                .then(Irrevocable::confirmed_by_user)
+                        },
+                    )
+                })
+            }
+            _ => (Err(RemovalError::Unavailable), false),
+        };
+        if consented && let Err(error) = &outcome {
+            // What was done is not known, so nothing more is offered on it.
+            report.fail(*error);
+            self.host.close_removal_result();
+        }
+        match outcome {
+            Err(error) if !consented => {
+                self.result = Some(ResultProjection { report, ..result });
+                self.finish(id, Err(error), false);
+            }
+            Ok(false) if !consented => {
+                self.result = Some(ResultProjection { report, ..result });
+                self.finish(id, Ok(None), false);
+            }
+            _ => {
+                let page = self.project(operation, limit, report);
+                self.finish(id, Ok(Some(page)), true);
+            }
+        }
+    }
+
+    fn finish_review(
+        &mut self,
+        id: ReviewId,
+        limit: u16,
+        result: Result<Option<RemovalResult>, RemovalError>,
+        refresh: bool,
+    ) {
+        let page = result.map(|report| report.map(|report| self.project(id, limit, report)));
+        self.finish(id, page, refresh);
+    }
+
+    fn project(&mut self, id: ReviewId, limit: u16, mut report: RemovalResult) -> ResultPage {
+        report.order_rows();
+        let summary = report.summary(self.locale);
+        let result = ResultProjection {
+            id,
+            report,
+            summary,
+            locale: self.locale,
+        };
+        let page = result.page(Viewport { first: 0, limit });
+        self.result = Some(result);
+        page
+    }
+
+    fn finish(
+        &mut self,
+        id: ReviewId,
+        result: Result<Option<ResultPage>, RemovalError>,
+        refresh: bool,
+    ) {
         let progress = refresh.then(|| Arc::new(Progress::default()));
         // The window takes it with the event, to be able to cancel.
-        shared
+        self.shared
             .refresh_progress
             .lock()
             .unwrap()
             .clone_from(&progress);
-        events.emit(
+        self.events.emit(
             id.session,
             Event::ReviewFinished {
                 id,

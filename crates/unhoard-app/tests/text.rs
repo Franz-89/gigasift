@@ -4,8 +4,8 @@ use unhoard_app::text::{Locale, TextKey, format_date, text};
 
 #[test]
 fn review_confirmation_names_the_operation_and_action_count() {
-    let recycle = TextKey::ReviewConfirm(RemovalMode::Recycle, 3);
-    let zip = TextKey::ReviewConfirm(RemovalMode::Zip, 2);
+    let recycle = TextKey::ReviewConfirm(RemovalMode::Recycle.into(), 3);
+    let zip = TextKey::ReviewConfirm(RemovalMode::Zip.into(), 2);
     assert_eq!(text(Locale::It, recycle), "Sposta 3 elementi nel Cestino");
     assert_eq!(
         text(Locale::It, zip),
@@ -21,7 +21,10 @@ fn review_confirmation_names_the_operation_and_action_count() {
         (1, "Crea 1 zip e sposta l’originale nel Cestino"),
     ] {
         assert_eq!(
-            text(Locale::It, TextKey::ReviewConfirm(RemovalMode::Zip, count)),
+            text(
+                Locale::It,
+                TextKey::ReviewConfirm(RemovalMode::Zip.into(), count)
+            ),
             label
         );
     }

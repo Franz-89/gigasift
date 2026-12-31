@@ -3,7 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use unhoard_actions::{Action, FinalPlan, Item, ItemWarning, Lost, Plan, Reason, Shared};
+use unhoard_actions::{Action, FinalPlan, Item, ItemWarning, Loss, Lost, Plan, Reason, Shared};
 use unhoard_archive::{ErrorKind, Refusals};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{Method, ScanOutcome};
@@ -13,6 +13,7 @@ use crate::Viewport;
 
 mod engine;
 mod execute;
+mod follow_up;
 mod result;
 mod zip;
 
@@ -21,6 +22,7 @@ pub use execute::{
     ExecutedReview, LostCopies, PreparedFinal, PublishedArchive, Released, RemovalConsent,
     execute_final, execute_review, review_set_aside, run_window_removal,
 };
+pub use follow_up::{FinalItem, FollowUp, FollowUpDetails, ReviewKind, run_follow_up};
 pub use result::{
     ItemFate, RemovalLocation, RemovalResult, ResultItem, ResultMessage, ResultPage, ResultSummary,
     ResultTitle, item_status,
@@ -88,7 +90,7 @@ impl ReviewId {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewPage {
     pub id: ReviewId,
-    pub mode: RemovalMode,
+    pub kind: ReviewKind,
     pub first: u64,
     pub total: u64,
     pub actions: u64,
@@ -133,6 +135,7 @@ pub enum ReviewRow {
         path: Option<Path>,
         reason: ReviewRefusal,
     },
+    Final(FinalItem),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,6 +145,10 @@ pub enum ReviewRefusal {
     ZipVolume(NoArchive),
     ZipExists,
     ZipCannotKeep(ArchiveProblem),
+    /// It is in the Bin, which does not tell where.
+    NoReceipt,
+    /// It is no longer as it was when the Bin did not take it.
+    Lost(Loss),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -264,7 +271,7 @@ impl ReviewPage {
             .collect();
         Self {
             id,
-            mode,
+            kind: mode.into(),
             first,
             total,
             actions: items.len() as u64,

@@ -52,7 +52,7 @@ fn an_answer_for_the_pending_id_is_ignored_before_its_page_is_seen() {
     let answer = Command::AnswerReview { id, accept: true };
     let page = Event::ReviewPage(ReviewPage {
         id,
-        mode: RemovalMode::Recycle,
+        kind: RemovalMode::Recycle.into(),
         first: 0,
         total: 0,
         actions: 0,

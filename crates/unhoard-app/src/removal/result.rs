@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+use std::io;
 use std::path::PathBuf;
 
-use unhoard_actions::{Outcome, Skip, Status};
+use unhoard_actions::{Outcome, Skip, Status, Stop};
 
-use super::{Path, Released, ReviewId, ReviewRefusal};
+use super::{Path, Released, RemovalEngine, ReviewId, ReviewRefusal};
 use crate::Viewport;
 use crate::text::{self, Locale, ReviewRowText};
 
@@ -83,6 +85,10 @@ pub struct RemovalResult {
     pub rows: Vec<ResultItem>,
     pub journal: Option<ResultMessage>,
     pub failure: Option<ResultMessage>,
+    /// Items of the last operation that can now be deleted from the Bin.
+    pub can_free: u64,
+    /// Items that the Bin did not take and that can be reviewed again.
+    pub can_delete: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,6 +123,9 @@ pub struct ResultItem {
     pub(crate) undone: bool,
     pub(crate) touched: bool,
     failed: bool,
+    set_aside: bool,
+    /// The item that this one went with.
+    pub(crate) within: Option<Path>,
 }
 
 impl ResultItem {
@@ -143,7 +152,32 @@ impl ResultItem {
             undone,
             touched,
             failed: matches!(status, Status::Failed(_)),
+            set_aside: matches!(status, Status::SetAside(_)),
+            within: None,
         }
+    }
+
+    /// Tells what a later permanent action did to an item that was moved or set aside.
+    pub fn follow(
+        &mut self,
+        action: (&'static str, &'static str),
+        fate: ItemFate,
+        status: &Status,
+        explain: impl Fn(Locale, &(dyn std::error::Error + 'static)) -> Option<String>,
+    ) {
+        self.action = action;
+        self.reason = ResultMessage::new(|locale| text::result_reason(locale, status, &explain));
+        self.undone = fate.undone;
+        self.touched |= fate.touched;
+        self.failed = matches!(status, Status::Failed(_));
+        self.set_aside &= fate.undone;
+    }
+
+    pub(super) fn add_reason(&mut self, words: (&'static str, &'static str)) {
+        self.reason = ResultMessage {
+            it: format!("{} {}", self.reason.it, words.0),
+            en: format!("{} {}", self.reason.en, words.1),
+        };
     }
 
     pub fn refused(path: Path, reason: &ReviewRefusal) -> Self {
@@ -156,12 +190,15 @@ impl ResultItem {
             undone: true,
             touched: false,
             failed: false,
+            set_aside: false,
+            within: None,
         }
     }
 
     pub fn included(path: Path, parent: &Self) -> Self {
         let mut row = parent.clone();
         row.path = path;
+        row.within = Some(parent.path.clone());
         row.archive = None;
         row.temporary = None;
         row.reason = ResultMessage::new(|locale| {
@@ -191,6 +228,8 @@ pub struct ResultSummary {
     pub journal: Option<String>,
     pub failure: Option<String>,
     pub temporary: bool,
+    pub can_free: u64,
+    pub can_delete: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -205,6 +244,47 @@ pub struct ResultPage {
 impl RemovalResult {
     pub(crate) fn order_rows(&mut self) {
         self.rows.sort_by_key(|row| !row.undone);
+    }
+
+    /// The paths of the items that the Bin did not take and that are still there.
+    pub(super) fn set_aside(&self) -> HashSet<Path> {
+        let rows = self.rows.iter();
+        rows.filter(|row| row.set_aside && row.within.is_none())
+            .map(|row| row.path.clone())
+            .collect()
+    }
+
+    pub(super) fn stop(&mut self, stop: &Stop, path: Option<&[Vec<u8>]>) {
+        match stop {
+            Stop::Cancelled => self.cancelled = true,
+            Stop::Ledger { .. } => {
+                self.add_journal(|locale| text::result_stop(locale, stop, path));
+            }
+        }
+    }
+
+    /// Earlier problems with the journal stay told.
+    pub(super) fn add_journal(&mut self, render: impl Fn(Locale) -> String) {
+        self.journal_failed = true;
+        let earlier = self.journal.take();
+        self.journal = Some(ResultMessage::new(|locale| {
+            let last = render(locale);
+            match &earlier {
+                Some(first) => format!("{} {last}", first.get(locale)),
+                None => last,
+            }
+        }));
+    }
+
+    pub(super) fn not_begun(&mut self, engine: &impl RemovalEngine, error: &io::Error) {
+        let (it, journal) = engine.explain_start_error(Locale::It, error);
+        let (en, _) = engine.explain_start_error(Locale::En, error);
+        let message = ResultMessage { it, en };
+        if journal {
+            self.add_journal(|locale| message.get(locale).to_owned());
+        } else {
+            self.failure = Some(message);
+        }
     }
 
     pub fn page(&self, id: ReviewId, locale: Locale, viewport: Viewport) -> ResultPage {
@@ -256,6 +336,8 @@ impl RemovalResult {
                 .as_ref()
                 .map(|message| message.get(locale).into()),
             temporary,
+            can_free: self.can_free,
+            can_delete: self.can_delete,
         }
     }
 
