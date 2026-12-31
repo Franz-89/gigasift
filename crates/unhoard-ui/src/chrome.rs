@@ -1,6 +1,6 @@
 use unhoard_app::{
     Phase, Problem, SearchState, SortColumn,
-    host::{ScanTarget, VolumeKey},
+    host::{ScanTarget, VolumeInfo, VolumeKey},
     text::{TextKey, space_status, text, volume_fill, volume_sizes},
 };
 
@@ -13,6 +13,7 @@ use crate::{
     model::{Controller, Model},
     theme::{Color, Theme},
     tooltip::Help,
+    uia::{AccessBounds, AccessId, AccessKind, AccessLayout, AccessNode},
 };
 
 const GAP: f32 = 8.0;
@@ -50,6 +51,7 @@ struct RestartLayout {
 
 #[derive(Clone)]
 pub(crate) struct Layout {
+    pub dpi: Dpi,
     top: Rect,
     back: Rect,
     heading: Rect,
@@ -259,6 +261,7 @@ impl Layout {
             )
         });
         Self {
+            dpi,
             top,
             back,
             heading,
@@ -298,6 +301,292 @@ impl Layout {
         )
     }
 
+    fn action_label(&self) -> TextKey {
+        match self.action_kind {
+            Hit::Cancel => TextKey::Cancel,
+            Hit::Retry => TextKey::ScanAgain,
+            _ => TextKey::Refresh,
+        }
+    }
+
+    pub fn accessibility(
+        &self,
+        model: &Model,
+        dpi: Dpi,
+        origin: (i32, i32),
+        window: AccessBounds,
+        focus: bool,
+        native_focus: bool,
+    ) -> AccessLayout {
+        use AccessId::*;
+        let bounds = |rect: Rect, native: bool| {
+            let px = |edge| {
+                if native {
+                    dpi.pixels(edge)
+                } else {
+                    (edge * dpi.scale()).ceil() as i32
+                }
+            };
+            AccessBounds {
+                left: (origin.0 + px(rect.left)).clamp(window.left, window.right),
+                top: (origin.1 + px(rect.top)).clamp(window.top, window.bottom),
+                right: (origin.0 + px(rect.right)).clamp(window.left, window.right),
+                bottom: (origin.1 + px(rect.bottom)).clamp(window.top, window.bottom),
+            }
+        };
+        let label = |key| text(model.locale, key);
+        let mut nodes = Vec::new();
+        let order = self.focus_order(model);
+        let list = List {
+            session: model.view.session,
+            drives: model.choose,
+        };
+        let activity_bounds = self.activity.unwrap_or(self.status);
+        let list_bounds = if model.choose {
+            self.volumes
+        } else {
+            Rect::new(
+                self.grid.body.left,
+                self.grid.header.top,
+                self.grid.body.right,
+                self.grid.body.bottom,
+            )
+        };
+        let mut control = |focus, id, rect, key, kind| {
+            let mut node =
+                AccessNode::new(id, kind, label(key), bounds(rect, kind == AccessKind::Edit));
+            node.enabled = order.contains(&focus);
+            node.tab = Some(focus);
+            nodes.push(node);
+        };
+        if !model.choose {
+            control(
+                Focus::Back,
+                Control(Focus::Back),
+                self.back,
+                TextKey::Volumes,
+                AccessKind::Button,
+            );
+        }
+        if let Some(rect) = self.choose_folder {
+            control(
+                Focus::ChooseFolder,
+                Control(Focus::ChooseFolder),
+                rect,
+                TextKey::ChooseFolder,
+                AccessKind::Button,
+            );
+        }
+        if model.folders() {
+            control(
+                Focus::Search,
+                Control(Focus::Search),
+                self.edit,
+                TextKey::Search,
+                AccessKind::Edit,
+            );
+        }
+        let action_id = match self.action_kind {
+            Hit::Cancel => Cancel,
+            Hit::Retry => Retry,
+            _ => Refresh,
+        };
+        control(
+            Focus::Action,
+            action_id,
+            self.action,
+            self.action_label(),
+            AccessKind::Button,
+        );
+        if let Some(restart) = self.restart {
+            control(
+                Focus::Restart,
+                Control(Focus::Restart),
+                restart.button,
+                TextKey::RestartAsAdmin,
+                AccessKind::Button,
+            );
+        }
+        if model.folders() {
+            for (column, rect) in crate::grid::COLUMNS.into_iter().zip(self.grid.columns) {
+                if let Some(rect) = rect {
+                    let focus = Focus::Header(column);
+                    control(
+                        focus,
+                        Control(focus),
+                        rect,
+                        crate::grid::column_label(column),
+                        AccessKind::Header,
+                    );
+                }
+            }
+        }
+        if model.choose {
+            control(
+                Focus::List,
+                list,
+                list_bounds,
+                TextKey::Volumes,
+                AccessKind::List,
+            );
+        } else if model.folders() {
+            control(
+                Focus::List,
+                list,
+                list_bounds,
+                TextKey::Folders,
+                AccessKind::Tree,
+            );
+        }
+        let sort = model.displayed_sort();
+        if let Some(node) = nodes
+            .iter_mut()
+            .find(|node| node.id == Control(Focus::Header(sort.column)))
+        {
+            node.detail = label(TextKey::AccessDescending(sort.descending));
+        }
+        if model.choose {
+            let listing = &model.view.volumes;
+            for slot in 0..self.volume_limit {
+                let rank = (model.volumes.first + u64::from(slot)) as usize;
+                let rect = bounds(self.volume_card(slot), false);
+                let mut node = if let Some(volume) = listing.volumes.get(rank) {
+                    let [name, _, used, free] = volume_labels(model, volume);
+                    let mut node =
+                        AccessNode::new(Drive(volume.key), AccessKind::Drive, name, rect);
+                    node.enabled = model.view.error != Some(Problem::WorkerStopped);
+                    node.current = model.drive_current == rank as u64;
+                    node.detail = format!("{used}, {free}");
+                    node
+                } else if let Some(skipped) = listing.skipped.get(rank - listing.volumes.len()) {
+                    let name = format!(
+                        "{}, {}",
+                        skipped.root,
+                        label(TextKey::SkippedVolume(skipped.reason))
+                    );
+                    let mut node = AccessNode::new(Text(10 + slot), AccessKind::Drive, name, rect);
+                    node.enabled = false;
+                    node
+                } else {
+                    break;
+                };
+                node.parent = list;
+                nodes.push(node);
+            }
+        }
+
+        let activity = if model.choose {
+            label(volume_heading(model))
+        } else if self.activity.is_some() {
+            model.view.error.map_or_else(
+                || label(activity_heading(model)),
+                |error| {
+                    format!(
+                        "{}, {}",
+                        label(activity_heading(model)),
+                        label(TextKey::Problem(error))
+                    )
+                },
+            )
+        } else {
+            label(TextKey::Phase(model.view.phase))
+        };
+        let status = if self.status_lines.is_empty() {
+            activity
+        } else {
+            format!("{activity}{SEPARATOR}{}", self.status_lines.join(SEPARATOR))
+        };
+        let notices = model
+            .notices()
+            .into_iter()
+            .map(label)
+            .collect::<Vec<_>>()
+            .join(SEPARATOR);
+        for (index, rect, name) in [
+            (
+                0,
+                if model.choose {
+                    self.volume_heading
+                } else {
+                    activity_bounds
+                },
+                &status,
+            ),
+            (1, self.notices, &notices),
+        ] {
+            if !name.is_empty() {
+                nodes.push(AccessNode::new(
+                    Text(index),
+                    AccessKind::Text,
+                    name.clone(),
+                    bounds(rect, false),
+                ));
+            }
+        }
+        if let Some(restart) = self.restart {
+            nodes.push(AccessNode::new(
+                Text(2),
+                AccessKind::Text,
+                label(TextKey::RestartAsAdminHelp),
+                bounds(restart.help, false),
+            ));
+        }
+        if model.folders()
+            && model
+                .pages
+                .shown
+                .as_ref()
+                .is_none_or(|page| page.total == 0)
+        {
+            nodes.push(AccessNode::new(
+                Text(3),
+                AccessKind::Text,
+                label(empty_rows_label(model)),
+                bounds(padded(line(self.grid.body, 6.0, 27.0)), false),
+            ));
+        }
+        if let Some(card) = self.activity
+            && model.view.error.is_none()
+            && model.cancellable()
+        {
+            let items = model.view.progress.map_or(0, |progress| progress.items);
+            nodes.push(AccessNode::new(
+                Text(4),
+                AccessKind::Text,
+                label(TextKey::Items(items)),
+                bounds(line(card.inset(24.0, 0.0), 55.0, 22.0), false),
+            ));
+        }
+        AccessLayout {
+            locale: model.locale,
+            window,
+            nodes,
+            focus: focus.then_some(model.focus),
+            viewport: if model.choose {
+                unhoard_app::Viewport {
+                    first: model.volumes.first,
+                    limit: self.volume_limit,
+                }
+            } else {
+                unhoard_app::Viewport {
+                    first: model.pages.scroll.first,
+                    limit: self.grid.limit,
+                }
+            },
+            row_bounds: AccessBounds {
+                bottom: bounds(self.grid.body, false).bottom,
+                ..bounds(self.grid.row(0), false)
+            },
+            row_height: dpi.pixels(self.grid.row_height),
+            can_use_rows: model.can_use_rows(),
+            total_drives: model.volumes.total,
+            native_focus,
+            search_hit: model.can_search().then(|| bounds(self.search, false)),
+            status,
+            notices,
+        }
+    }
+
     pub fn focus_order(&self, model: &Model) -> Vec<Focus> {
         [
             (!model.choose).then_some(Focus::Back),
@@ -328,8 +617,8 @@ impl Layout {
         .collect()
     }
 
-    pub fn focused_hit(&self, model: &Model) -> Option<Hit> {
-        match model.focus {
+    pub fn focus_hit(&self, model: &Model, focus: Focus) -> Option<Hit> {
+        match focus {
             Focus::Back if !model.choose => Some(Hit::Back),
             Focus::ChooseFolder if self.choose_folder.is_some() && model.can_choose_folder() => {
                 Some(Hit::ChooseFolder)
@@ -399,6 +688,45 @@ impl Layout {
             None
         }
     }
+}
+
+fn volume_heading(model: &Model) -> TextKey {
+    if !model.listed {
+        TextKey::ListingVolumes
+    } else if model.volumes.total == 0 {
+        TextKey::NoVolumes
+    } else {
+        TextKey::ChooseVolume
+    }
+}
+
+fn empty_rows_label(model: &Model) -> TextKey {
+    if model.waiting_query || model.view.search.is_some_and(|state| state.running) {
+        TextKey::Searching
+    } else if model.pages.shown.is_none() {
+        TextKey::LoadingRows
+    } else {
+        TextKey::NoRows
+    }
+}
+
+fn activity_heading(model: &Model) -> TextKey {
+    if model.view.error.is_some() {
+        TextKey::NoScanHeading
+    } else {
+        TextKey::Phase(model.view.phase)
+    }
+}
+
+fn volume_labels(model: &Model, volume: &VolumeInfo) -> [String; 4] {
+    let name = if volume.label.is_empty() {
+        volume.root.clone()
+    } else {
+        format!("{}{SEPARATOR}{}", volume.root, volume.label)
+    };
+    let [total, used] = volume_sizes(model.locale, volume.total, volume.free);
+    let free = text(model.locale, TextKey::FreeSpace(volume.free));
+    [name, total, used, free]
 }
 
 fn wrap(message: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
@@ -520,16 +848,8 @@ pub(crate) fn paint(
             .as_ref()
             .is_none_or(|page| page.total == 0)
         {
-            let key = if model.waiting_query || model.view.search.is_some_and(|state| state.running)
-            {
-                TextKey::Searching
-            } else if model.pages.shown.is_none() {
-                TextKey::LoadingRows
-            } else {
-                TextKey::NoRows
-            };
             gfx.text(
-                &text(model.locale, key),
+                &text(model.locale, empty_rows_label(model)),
                 padded(line(layout.grid.body, 6.0, 27.0)),
                 theme.secondary,
             )?;
@@ -539,11 +859,6 @@ pub(crate) fn paint(
     }
     paint_bottom(gfx, layout, theme)?;
     paint_top(gfx, layout, model, theme, native_search)?;
-    let action_key = match layout.action_kind {
-        Hit::Cancel => TextKey::Cancel,
-        Hit::Retry => TextKey::ScanAgain,
-        _ => TextKey::Refresh,
-    };
     if let Some(rect) = layout.choose_folder {
         let visual = Visual::new(
             Hit::ChooseFolder,
@@ -569,7 +884,7 @@ pub(crate) fn paint(
     button(
         gfx,
         layout.action,
-        &text(model.locale, action_key),
+        &text(model.locale, layout.action_label()),
         theme,
         visual,
         model.focus_indicator(Focus::Action) && layout.action_enabled,
@@ -752,15 +1067,8 @@ fn paint_volumes(
     hovered: Option<Hit>,
     pressed: Option<Hit>,
 ) -> windows_core::Result<()> {
-    let key = if !model.listed {
-        TextKey::ListingVolumes
-    } else if model.volumes.total == 0 {
-        TextKey::NoVolumes
-    } else {
-        TextKey::ChooseVolume
-    };
     gfx.styled(
-        &text(model.locale, key),
+        &text(model.locale, volume_heading(model)),
         layout.volume_heading,
         TextStyle::Header,
         theme.secondary,
@@ -806,13 +1114,7 @@ fn paint_volumes(
                     (rim, 1.0)
                 };
             panel(gfx, card, CARD_RADIUS, fill, rim, stroke);
-            let name = if volume.label.is_empty() {
-                volume.root.clone()
-            } else {
-                format!("{}{SEPARATOR}{}", volume.root, volume.label)
-            };
-            let [total, used] = volume_sizes(model.locale, volume.total, volume.free);
-            let free = text(model.locale, TextKey::FreeSpace(volume.free));
+            let [name, total, used, free] = volume_labels(model, volume);
             let amount_ink = if theme.high_contrast {
                 ink
             } else {
@@ -902,13 +1204,8 @@ fn paint_activity(
 ) -> windows_core::Result<()> {
     panel(gfx, card, CARD_RADIUS, theme.surface, theme.border, 1.0);
     let inner = card.inset(24.0, 0.0);
-    let heading = if model.view.error.is_some() {
-        TextKey::NoScanHeading
-    } else {
-        TextKey::Phase(model.view.phase)
-    };
     gfx.styled(
-        &text(model.locale, heading),
+        &text(model.locale, activity_heading(model)),
         line(inner, 17.0, 32.0),
         TextStyle::Title,
         theme.text,
@@ -1006,7 +1303,10 @@ mod tests {
             assert_eq!(tab_focus(&order, Focus::Action, false), Focus::Restart);
             assert_eq!(tab_focus(&order, Focus::Restart, true), Focus::Action);
             model.focus = Focus::Restart;
-            assert!(matches!(layout.focused_hit(&model), Some(Hit::Restart)));
+            assert!(matches!(
+                layout.focus_hit(&model, model.focus),
+                Some(Hit::Restart)
+            ));
             assert!(restart.button.left >= 0.0 && restart.button.right <= 450.0);
             assert!(layout.choose_folder.unwrap().right <= layout.action.left);
             assert!(restart.button.top >= layout.action.bottom);

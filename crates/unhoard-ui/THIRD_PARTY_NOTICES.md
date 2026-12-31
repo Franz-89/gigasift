@@ -21,3 +21,7 @@ the MIT license in [LICENSE-MIT](../../LICENSE-MIT).
 | `src/menus.rs` | `crates/rtm-ui/src/menus.rs` | Native popup ownership and dispatch |
 | `src/tooltip.rs` | `crates/rtm-ui/src/tooltip.rs` | Delayed hover, wrapping, and placement |
 | `../unhoard-win/src/elevation.rs` | `crates/rtm-ui/src/actions_ui.rs`, `crates/rtm-ui/src/integration/single_instance.rs` | Shell launch, session mutex, and peer activation |
+| `src/uia/mod.rs` | `crates/rtm-ui/src/uia/mod.rs` | Lazy HWND provider lifecycle, queued actions, and event publishing |
+| `src/uia/providers.rs` | `crates/rtm-ui/src/uia/providers.rs` | COM root and fragments, native EDIT override, and pattern dispatch |
+| `src/uia/variant.rs` | `crates/rtm-ui/src/uia/variant.rs` | COM VARIANT and SAFEARRAY helpers |
+| `examples/uia_check.rs` | `crates/rtm-ui/examples/uia_verify.rs` | External UI Automation client and tree enumeration |

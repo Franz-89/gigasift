@@ -60,10 +60,35 @@ pub enum TextKey {
     NoScanToShow,
     NoScanHeading,
     Warning(Warning),
+    AccessLevel(u32),
+    AccessPosition(u64, u64),
+    AccessOpen(bool),
+    AccessDescending(bool),
+    AccessRefreshReady,
 }
 
 pub fn text(locale: Locale, key: TextKey) -> String {
     let (it, en) = match key {
+        TextKey::AccessLevel(level) => {
+            let level = grouped(locale, u64::from(level));
+            return match locale {
+                Locale::It => format!("livello {level}"),
+                Locale::En => format!("level {level}"),
+            };
+        }
+        TextKey::AccessPosition(rank, total) => {
+            let rank = grouped(locale, rank);
+            let total = grouped(locale, total);
+            return match locale {
+                Locale::It => format!("riga {rank} di {total}"),
+                Locale::En => format!("row {rank} of {total}"),
+            };
+        }
+        TextKey::AccessOpen(true) => ("aperta", "expanded"),
+        TextKey::AccessOpen(false) => ("chiusa", "collapsed"),
+        TextKey::AccessDescending(true) => ("ordine decrescente", "descending order"),
+        TextKey::AccessDescending(false) => ("ordine crescente", "ascending order"),
+        TextKey::AccessRefreshReady => ("Aggiornamento completato.", "Refresh complete."),
         TextKey::AppName => ("Unhoard", "Unhoard"),
         TextKey::StartupFailed => (
             "La finestra si è interrotta. Riapri Unhoard.",

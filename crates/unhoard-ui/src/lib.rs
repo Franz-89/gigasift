@@ -10,10 +10,15 @@ mod metrics;
 mod model;
 mod theme;
 mod tooltip;
+mod uia;
 mod window;
 
 pub use grid::viewport_for;
 pub use model::{RefreshDecision, RefreshState, RefreshTrigger, on_refresh_trigger};
+pub use uia::{
+    AccessAction, AccessBounds, AccessId, AccessKind, AccessLayout, AccessNode, AccessSnapshot,
+    accessibility_intent, accessibility_snapshot,
+};
 pub use window::{
     ElevationAction, ElevationInput, ElevationIntent, ElevationState, elevation_intent,
 };

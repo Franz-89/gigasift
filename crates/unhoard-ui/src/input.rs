@@ -1,6 +1,6 @@
 use unhoard_app::{Command, PathAction, RowKey, RowMove, SortColumn, SortOrder};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum Focus {
     Back,
     ChooseFolder,
@@ -51,6 +51,12 @@ pub struct InputState {
 pub enum InputIntent {
     Tab { backwards: bool },
     Press(Focus),
+    ScrollTo(u64),
+    SetFocus(Focus),
+    FocusDrive(unhoard_app::host::VolumeKey),
+    OpenDrive(unhoard_app::host::VolumeKey),
+    FocusRow(RowKey),
+    SetOpen { row: RowKey, open: bool },
     FocusSearch,
     ClearSearch,
     Refresh,
@@ -110,6 +116,7 @@ pub(crate) fn row_command(intent: InputIntent) -> Option<Command> {
     match intent {
         InputIntent::Move(movement) => Some(Command::Navigate(movement)),
         InputIntent::Current(row) => Some(Command::SetCurrent(row)),
+        InputIntent::SetOpen { row, open } => Some(Command::SetOpen { row, open }),
         InputIntent::OpenBranch { row, toggle } => Some(Command::OpenBranch { row, toggle }),
         _ => None,
     }

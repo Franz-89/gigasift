@@ -566,7 +566,11 @@ fn worker_stopped_disables_headers_and_picker_even_before_the_layout_changes() {
         (Focus::ChooseFolder, picker),
     ] {
         controller.model.focus = focus;
-        assert!(layout.focused_hit(&controller.model).is_none());
+        assert!(
+            layout
+                .focus_hit(&controller.model, controller.model.focus)
+                .is_none()
+        );
         assert!(!layout.focus_order(&controller.model).contains(&focus));
         assert!(
             layout

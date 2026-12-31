@@ -9,12 +9,15 @@ use crate::{
     model::{Controller, MenuRow, Model, RefreshTrigger, picker_result},
     theme::Theme,
     tooltip::{self, Tooltip},
+    uia::{self, AccessAction, AccessBounds, AccessSnapshot},
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::{null, null_mut},
+    rc::Rc,
     sync::{Arc, mpsc},
     thread,
     time::Instant,
@@ -65,6 +68,7 @@ const SEARCH_TIMER: usize = 1;
 const WORK_TIMER: usize = 2;
 const TOOLTIP_TIMER: usize = 3;
 const EDIT_FOCUS: u32 = WM_APP + 2;
+const ACCESS_ACTION: u32 = WM_APP + 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ElevationState {
@@ -203,10 +207,9 @@ impl Drop for Window {
         if let Some(wake) = &self.wake {
             wake.detach();
         }
-        // SAFETY: This thread owns the class and any surviving window. Detach the state first.
+        // SAFETY: The bound state outlives destruction on this thread.
         unsafe {
             if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
             }
             UnregisterClassW(self.class.as_ptr(), self.instance);
@@ -238,6 +241,11 @@ struct State {
     edit: SearchEdit,
     search_timer_due: Cell<Option<Instant>>,
     wheel_lines: Cell<u32>,
+    access: RefCell<Option<Rc<uia::Connection>>>,
+    access_cache: RefCell<Option<(u64, Arc<AccessSnapshot>)>>,
+    access_events: RefCell<uia::Events>,
+    access_actions: RefCell<VecDeque<AccessAction>>,
+    access_row_focus: Cell<Option<unhoard_app::RowKey>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -331,6 +339,11 @@ fn run_window_inner(
         edit,
         search_timer_due: Cell::new(None),
         wheel_lines: Cell::new(wheel_lines()),
+        access: RefCell::default(),
+        access_cache: RefCell::default(),
+        access_events: RefCell::default(),
+        access_actions: RefCell::default(),
+        access_row_focus: Cell::new(None),
     };
     // Drop the window before the state, including on early return.
     let _window = window;
@@ -428,6 +441,38 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             }
             return 0;
         }
+        WM_GETOBJECT
+            if let Some(state) = state
+                && state.alive.get()
+                && lparam as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId =>
+        {
+            let connection = state
+                .access
+                .borrow_mut()
+                .get_or_insert_with(|| Rc::new(uia::Connection::new(hwnd, state.edit.hwnd)))
+                .clone();
+            if let Some(snapshot) = snapshot_for(hwnd, state) {
+                state
+                    .access_events
+                    .borrow_mut()
+                    .start(snapshot, Instant::now());
+            }
+            return connection.object(wparam, lparam);
+        }
+        ACCESS_ACTION if let Some(state) = state => {
+            let action = state.access_actions.borrow_mut().pop_front();
+            if let Some(action) = action
+                && !state.modal.get()
+                && let Some(snapshot) = snapshot_for(hwnd, state)
+                && let Some(intent) = uia::accessibility_intent(&snapshot, action)
+            {
+                if matches!(action, AccessAction::Focus(_)) {
+                    state.controller.borrow_mut().model.keyboard_focus = true;
+                }
+                apply_intent(hwnd, state, intent, None);
+            }
+            return 0;
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             paint(hwnd, state);
@@ -436,6 +481,7 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         WM_SIZE if let Some(state) = state => {
             if wparam == SIZE_MINIMIZED as usize {
                 hover_help(hwnd, state, None);
+                sync_access(hwnd, state);
             } else {
                 update(hwnd, state);
             }
@@ -457,6 +503,7 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
                 if state.monitor.replace(monitor) != monitor {
                     invalidate(hwnd);
                 }
+                sync_access(hwnd, state);
             }
         }
         WM_DISPLAYCHANGE => {
@@ -554,7 +601,7 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             redraw(hwnd, state);
             return 0;
         }
-        WM_SETFOCUS if state.is_some() => {
+        WM_SETFOCUS | WM_KILLFOCUS if state.is_some() => {
             // SAFETY: Reconcile the edit after the parent has received focus.
             unsafe { PostMessageW(hwnd, EDIT_FOCUS, 0, 0) };
         }
@@ -685,6 +732,10 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if let Some(state) = state {
                 state.wake.detach();
+                let connection = state.access.take();
+                if let Some(connection) = connection {
+                    connection.disconnect();
+                }
                 drop(state.frame.take());
             }
         }
@@ -845,6 +896,122 @@ fn client_size(hwnd: HWND) -> Option<(u32, u32)> {
 fn redraw(hwnd: HWND, state: &State) {
     state.revision.set(state.revision.get().wrapping_add(1));
     invalidate(hwnd);
+    sync_access(hwnd, state);
+}
+
+fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
+    if !state.alive.get() {
+        return None;
+    }
+    let revision = state.revision.get();
+    if let Some((cached, snapshot)) = state.access_cache.borrow().as_ref()
+        && *cached == revision
+    {
+        return Some(Arc::clone(snapshot));
+    }
+    let mut origin = POINT::default();
+    let mut window = RECT::default();
+    // SAFETY: The HWND is live on this thread and the output buffers are writable.
+    let (focused, minimized) = unsafe {
+        if ClientToScreen(hwnd, &mut origin) == 0 || GetWindowRect(hwnd, &mut window) == 0 {
+            return None;
+        }
+        (GetFocus(), IsIconic(hwnd) != 0)
+    };
+    let dpi = window_dpi(hwnd);
+    let bounds = if minimized {
+        AccessBounds::default()
+    } else {
+        AccessBounds {
+            left: window.left,
+            top: window.top,
+            right: window.right,
+            bottom: window.bottom,
+        }
+    };
+    let snapshot = {
+        let layout = state.layout.try_borrow().ok()?;
+        let layout = layout.as_ref().filter(|layout| layout.dpi == dpi)?;
+        let controller = state.controller.try_borrow().ok()?;
+        let model = &controller.model;
+        let native = focused == state.edit.hwnd;
+        let focused = model.active && !minimized && (focused == hwnd || native);
+        let mut layout =
+            layout.accessibility(model, dpi, (origin.x, origin.y), bounds, focused, native);
+        if native && focused {
+            layout.focus = Some(Focus::Search);
+        }
+        let view = unhoard_app::ViewState {
+            session: model.view.session,
+            phase: if model.choose {
+                unhoard_app::Phase::Choose
+            } else {
+                model.view.phase
+            },
+            page: model.pages.shown.clone(),
+            current: model.current,
+            progress: model.view.progress.filter(|_| !model.choose),
+            scan: model.view.scan.filter(|_| !model.choose),
+            search: model
+                .view
+                .search
+                .filter(|_| model.search_active && !model.waiting_query),
+            ..Default::default()
+        };
+        Arc::new(uia::accessibility_snapshot(view, layout))
+    };
+    state
+        .access_cache
+        .replace(Some((revision, Arc::clone(&snapshot))));
+    Some(snapshot)
+}
+
+fn sync_access(hwnd: HWND, state: &State) {
+    let connection = state.access.borrow().clone();
+    if let Some(connection) = connection {
+        state.access_cache.take();
+        let next = uia::listening()
+            .then(|| snapshot_for(hwnd, state))
+            .flatten();
+        let changes = state
+            .access_events
+            .borrow_mut()
+            .observe(next, Instant::now());
+        connection.raise(changes);
+    }
+}
+
+pub(crate) unsafe fn access_snapshot(hwnd: HWND) -> Option<Arc<AccessSnapshot>> {
+    // SAFETY: The UIA bridge checked the owning thread and window lifetime.
+    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State).as_ref() }?;
+    snapshot_for(hwnd, state)
+}
+
+pub(crate) unsafe fn access_root(
+    hwnd: HWND,
+) -> Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple> {
+    // SAFETY: The UIA bridge checked the owning thread and window lifetime.
+    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State).as_ref() }?;
+    Some(state.access.try_borrow().ok()?.as_ref()?.root.clone())
+}
+
+pub(crate) unsafe fn queue_access(hwnd: HWND, action: AccessAction) -> bool {
+    // SAFETY: The UIA bridge checked the owning thread and window lifetime.
+    let Some(state) =
+        (unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State).as_ref() })
+    else {
+        return false;
+    };
+    if state.modal.get() || !state.alive.get() || state.access_actions.borrow().len() >= 64 {
+        return false;
+    }
+    state.access_actions.borrow_mut().push_back(action);
+    // SAFETY: The HWND is still bound and the posted message carries no pointers.
+    if unsafe { PostMessageW(hwnd, ACCESS_ACTION, 0, 0) } == 0 {
+        state.access_actions.borrow_mut().pop_back();
+        return false;
+    }
+    true
 }
 
 fn drain_worker(hwnd: HWND, state: &State) {
@@ -908,14 +1075,30 @@ fn update(hwnd: HWND, state: &State) {
     sync_shell_session(state);
     if let Some(size) = client_size(hwnd) {
         let dpi = window_dpi(hwnd);
-        let (layout, focus_edit) = {
+        let (layout, focus_edit, focus_row) = {
             let mut controller = state.controller.borrow_mut();
             let layout =
                 Layout::for_controller(size, dpi, &mut controller, &mut state.measure.borrow_mut());
-            let focus_edit = recover_focus(&layout, &mut controller.model);
-            (layout, focus_edit)
+            let model = &mut controller.model;
+            let focus_row = state.access_row_focus.get().is_some_and(|row| {
+                let ready = model.current == Some(row) && model.can_use_rows();
+                if ready || !model.can_use_rows() || model.row_slot(row).is_none() {
+                    state.access_row_focus.set(None);
+                }
+                ready
+            });
+            if focus_row {
+                model.focus = Focus::List;
+            }
+            let focus_edit = recover_focus(&layout, model);
+            (layout, focus_edit, focus_row)
         };
         state.layout.replace(Some(layout));
+        state.access_cache.take();
+        if focus_row {
+            // SAFETY: A worker reply confirmed the requested row and no model borrow is held.
+            unsafe { SetFocus(hwnd) };
+        }
         position_edit(hwnd, state, focus_edit && can_focus_edit(hwnd, state));
         if state.tooltip.borrow().active() {
             hover_help(hwnd, state, state.pointer.get().point);
@@ -1008,6 +1191,7 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
     }
     let input = key_intent(key, state.controller.borrow().model.input_state());
     if let Some(intent) = input {
+        state.access_row_focus.set(None);
         if lparam & (1 << 30) == 0
             || matches!(intent, InputIntent::Move(_) | InputIntent::Tab { .. })
         {
@@ -1029,6 +1213,7 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
 }
 
 fn pointer_focus(hwnd: HWND, state: &State) {
+    state.access_row_focus.set(None);
     hover_help(hwnd, state, None);
     if std::mem::take(&mut state.controller.borrow_mut().model.keyboard_focus) {
         redraw(hwnd, state);
@@ -1036,6 +1221,7 @@ fn pointer_focus(hwnd: HWND, state: &State) {
 }
 
 fn set_focus(hwnd: HWND, state: &State, focus: Focus) {
+    state.access_row_focus.set(None);
     {
         let mut controller = state.controller.borrow_mut();
         controller.model.focus = focus;
@@ -1077,11 +1263,60 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
                     .layout
                     .borrow()
                     .as_ref()
-                    .filter(|_| model.focus == focus)
-                    .and_then(|layout| layout.focused_hit(model))
+                    .and_then(|layout| layout.focus_hit(model, focus))
             };
             if let Some(hit) = hit {
                 press(hwnd, state, hit);
+            }
+        }
+        InputIntent::SetFocus(focus) => set_focus(hwnd, state, focus),
+        InputIntent::OpenDrive(key) => press(hwnd, state, Hit::Drive(key)),
+        InputIntent::FocusDrive(key) => {
+            let rank = {
+                let controller = state.controller.borrow();
+                let model = &controller.model;
+                let start = model.volumes.first as usize;
+                model
+                    .view
+                    .volumes
+                    .volumes
+                    .iter()
+                    .skip(start)
+                    .take(usize::from(model.volumes.limit))
+                    .position(|volume| volume.key == key)
+                    .map(|slot| (start + slot) as u64)
+            };
+            if let Some(rank) = rank {
+                state.controller.borrow_mut().model.drive_current = rank;
+                set_focus(hwnd, state, Focus::List);
+            }
+        }
+        InputIntent::FocusRow(row) => {
+            if state.controller.borrow().model.current == Some(row) {
+                set_focus(hwnd, state, Focus::List);
+            } else {
+                state.access_row_focus.set(Some(row));
+                state
+                    .controller
+                    .borrow_mut()
+                    .command(Command::SetCurrent(row));
+            }
+        }
+        InputIntent::ScrollTo(first) => {
+            let moved = {
+                let mut controller = state.controller.borrow_mut();
+                if controller.model.choose {
+                    controller.model.volumes.move_to(first)
+                } else {
+                    let moved = controller.model.pages.scroll.move_to(first);
+                    if moved {
+                        controller.request_page();
+                    }
+                    moved
+                }
+            };
+            if moved {
+                redraw(hwnd, state);
             }
         }
         InputIntent::FocusSearch => set_focus(hwnd, state, Focus::Search),
@@ -1227,8 +1462,9 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
             anchor,
         )
     };
+    let explicit = row.is_some();
     let (row, locale, anchor) = pending;
-    if screen.is_some() {
+    if screen.is_some() || explicit {
         state
             .controller
             .borrow_mut()

@@ -387,6 +387,247 @@ fn folder_scan_continues_during_a_prompt_and_can_start_after_refusal() {
     assert_eq!(controller.model.elevation, ElevationState::Ready);
 }
 
+fn picture_scenes(locale: Locale) -> [(&'static str, Model); 18] {
+    let gate = Arc::new(AtomicBool::new(false));
+    let mut controller = create(
+        locale,
+        Fixture {
+            gate: Some(Arc::clone(&gate)),
+            ..Fixture::default()
+        },
+    );
+    until(&mut controller, |model| model.listed);
+    controller.geometry(26, 7);
+    let volumes = controller.model.clone();
+    let mut restart = volumes.clone();
+    restart.elevation = crate::ElevationState::Ready;
+    controller.open(controller.model.volume_at(0).unwrap());
+    until(&mut controller, |model| model.view.progress.is_some());
+    let scanning = controller.model.clone();
+    gate.store(true, Ordering::Release);
+    until(&mut controller, |model| {
+        model.folders() && model.pages.shown.is_some()
+    });
+    expand_studio(&mut controller);
+    let folders = controller.model.clone();
+    let revision = folders.pages.shown.as_ref().unwrap().revision;
+    controller.sort(unhoard_app::SortColumn::Name);
+    until(&mut controller, |model| {
+        model.pages.shown.as_ref().unwrap().revision != revision
+    });
+    let sorted = controller.model.clone();
+    controller.sort(unhoard_app::SortColumn::Allocated);
+    let now = Instant::now();
+    controller.edit("archive".into(), now);
+    controller.search_tick(now + SEARCH_PAUSE);
+    until(&mut controller, |model| {
+        model.view.search.is_some_and(|search| !search.running)
+            && model
+                .pages
+                .shown
+                .as_ref()
+                .is_some_and(|page| page.total == 2)
+    });
+    let search = controller.model.clone();
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    until(&mut controller, |model| model.view.phase == Phase::Error);
+    let failed = controller.model.clone();
+
+    let mut discard = discarding_controller(locale);
+    open(&mut discard);
+    discard.refresh(RefreshTrigger::Manual, Instant::now());
+    until(&mut discard, |model| model.view.no_scan_to_show);
+    let empty = discard.model;
+    let mut many = create(
+        locale,
+        Fixture {
+            many_drives: true,
+            ..Fixture::default()
+        },
+    );
+    until(&mut many, |model| model.listed);
+    assert_eq!(many.model.volumes.total, 7);
+    let mut notice = controller_in(locale);
+    open(&mut notice);
+    expand_studio(&mut notice);
+    notice.refresh(RefreshTrigger::Manual, Instant::now());
+    until(&mut notice, |model| model.view.phase == Phase::Error);
+    [
+        ("volumes", volumes.clone()),
+        ("drives-restart", restart.clone()),
+        ("drives-restart-narrow", restart.clone()),
+        ("drives-choose-folder", volumes.clone()),
+        ("focus-button", folders.clone()),
+        ("sorted-name-ascending", sorted),
+        ("tooltip", folders.clone()),
+        ("hover-button", volumes.clone()),
+        ("hover-drive", many.model.clone()),
+        ("seven-drives", many.model),
+        ("scanning", scanning),
+        ("folders", folders.clone()),
+        ("search", search.clone()),
+        ("search-narrow", search),
+        ("failed-refresh", failed),
+        ("notice-full", notice.model),
+        ("no-scan", empty),
+        ("narrow", folders),
+    ]
+}
+
+fn picture_size(scene: &str, dpi: crate::metrics::Dpi) -> (u32, u32) {
+    let width = if scene.ends_with("narrow") {
+        450.0
+    } else if scene == "tooltip" {
+        550.0
+    } else {
+        1000.0
+    };
+    (dpi.pixels(width) as u32, dpi.pixels(670.0) as u32)
+}
+
+fn accessible_picture(
+    model: &Model,
+    layout: &crate::chrome::Layout,
+    dpi: crate::metrics::Dpi,
+    size: (u32, u32),
+) -> crate::uia::AccessSnapshot {
+    use crate::uia::{AccessBounds, accessibility_snapshot};
+    let (left, top) = (-390, 240);
+    let bounds = AccessBounds {
+        left,
+        top,
+        right: left + size.0 as i32,
+        bottom: top + size.1 as i32,
+    };
+    let mut view = model.view.clone();
+    view.page.clone_from(&model.pages.shown);
+    view.current = model.current;
+    accessibility_snapshot(
+        view,
+        layout.accessibility(model, dpi, (left, top), bounds, true, false),
+    )
+}
+
+#[test]
+fn the_accessibility_tree_follows_tab_order_on_all_picture_screens() {
+    use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
+
+    let mut measure = Text::new().unwrap();
+    for locale in [Locale::It, Locale::En] {
+        for (scene, model) in picture_scenes(locale) {
+            for dpi in [Dpi::new(96), Dpi::new(144)] {
+                let size = picture_size(scene, dpi);
+                let layout = Layout::new(size, dpi, &model, &mut measure);
+                let snapshot = accessible_picture(&model, &layout, dpi, size);
+                let controls: Vec<_> = snapshot
+                    .nodes
+                    .iter()
+                    .filter(|node| node.enabled)
+                    .filter_map(|node| node.tab)
+                    .collect();
+                assert_eq!(
+                    controls,
+                    layout.focus_order(&model),
+                    "{scene} {locale:?} {dpi:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_picture_control_has_a_localized_name() {
+    use crate::{chrome::Layout, gfx::Text, input::Focus, metrics::Dpi, uia::AccessId};
+    use unhoard_app::text::{TextKey, text};
+
+    let mut measure = Text::new().unwrap();
+    for locale in [Locale::It, Locale::En] {
+        for (scene, model) in picture_scenes(locale) {
+            let dpi = Dpi::new(96);
+            let size = picture_size(scene, dpi);
+            let layout = Layout::new(size, dpi, &model, &mut measure);
+            let snapshot = accessible_picture(&model, &layout, dpi, size);
+            assert!(snapshot.nodes.len() > 2, "{scene}");
+            for node in &snapshot.nodes {
+                assert!(
+                    !node.name.trim().is_empty(),
+                    "{scene} {locale:?} {:?}",
+                    node.id
+                );
+            }
+            for (id, key) in [
+                (AccessId::Root, TextKey::AppName),
+                (AccessId::Control(Focus::Search), TextKey::Search),
+                (
+                    AccessId::Control(Focus::ChooseFolder),
+                    TextKey::ChooseFolder,
+                ),
+                (AccessId::Control(Focus::Restart), TextKey::RestartAsAdmin),
+            ] {
+                if let Some(node) = snapshot.node(id) {
+                    assert_eq!(node.name, text(locale, key), "{scene} {locale:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn accessible_bounds_and_mouse_hits_use_screen_pixels_at_both_dpis() {
+    use crate::{
+        chrome::{Hit, Layout},
+        gfx::Text,
+        input::Focus,
+        metrics::{Dpi, Point},
+        uia::{AccessId, AccessKind},
+    };
+
+    let mut controller = controller();
+    open(&mut controller);
+    let mut measure = Text::new().unwrap();
+    for (dpi, height) in [(Dpi::new(96), 24), (Dpi::new(144), 36)] {
+        let size = picture_size("folders", dpi);
+        let model = &controller.model;
+        let layout = Layout::new(size, dpi, model, &mut measure);
+        let snapshot = accessible_picture(model, &layout, dpi, size);
+        let row = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.kind == AccessKind::Row)
+            .unwrap();
+        assert_eq!(row.bounds.top, 240 + dpi.pixels(layout.grid.body.top));
+        assert_eq!(row.bounds.left, -390 + dpi.pixels(layout.grid.body.left));
+        assert_eq!(row.bounds.bottom - row.bounds.top, height);
+        let center = |node: &crate::uia::AccessNode| (node.bounds.left + 5, node.bounds.top + 5);
+        let hit = |x, y| snapshot.hit(f64::from(x), f64::from(y));
+        let (x, y) = center(row);
+        assert_eq!(hit(x, y), Some(row.id));
+        assert_eq!(
+            layout.grid.slot_at(Point {
+                x: dpi.dips(x + 390),
+                y: dpi.dips(y - 240)
+            }),
+            Some(0)
+        );
+        let header = snapshot
+            .node(AccessId::Control(Focus::Header(
+                unhoard_app::SortColumn::Name,
+            )))
+            .unwrap();
+        let (x, y) = center(header);
+        assert_eq!(hit(x, y), Some(header.id));
+        assert!(
+            layout.hit(
+                model,
+                Point {
+                    x: dpi.dips(x + 390),
+                    y: dpi.dips(y - 240)
+                }
+            ) == Some(Hit::Header(unhoard_app::SortColumn::Name))
+        );
+    }
+}
+
 #[test]
 #[ignore = "writes off-screen pictures"]
 fn pictures() {
@@ -419,102 +660,13 @@ fn pictures() {
     ];
     let mut measure = Text::new().unwrap();
     for (language, locale) in [("en", Locale::En), ("it", Locale::It)] {
-        let gate = Arc::new(AtomicBool::new(false));
-        let mut controller = create(
-            locale,
-            Fixture {
-                gate: Some(Arc::clone(&gate)),
-                ..Fixture::default()
-            },
-        );
-        until(&mut controller, |model| model.listed);
-        controller.geometry(26, 7);
-        let volumes = controller.model.clone();
-        let mut restart = volumes.clone();
-        restart.elevation = crate::ElevationState::Ready;
-        controller.open(controller.model.volume_at(0).unwrap());
-        until(&mut controller, |model| model.view.progress.is_some());
-        let scanning = controller.model.clone();
-        gate.store(true, Ordering::Release);
-        until(&mut controller, |model| {
-            model.folders() && model.pages.shown.is_some()
-        });
-        expand_studio(&mut controller);
-        let folders = controller.model.clone();
-        let revision = folders.pages.shown.as_ref().unwrap().revision;
-        controller.sort(unhoard_app::SortColumn::Name);
-        until(&mut controller, |model| {
-            model.pages.shown.as_ref().unwrap().revision != revision
-        });
-        let sorted = controller.model.clone();
-        controller.sort(unhoard_app::SortColumn::Allocated);
-        let now = Instant::now();
-        controller.edit("archive".into(), now);
-        controller.search_tick(now + SEARCH_PAUSE);
-        until(&mut controller, |model| {
-            model.view.search.is_some_and(|search| !search.running)
-                && model
-                    .pages
-                    .shown
-                    .as_ref()
-                    .is_some_and(|page| page.total == 2)
-        });
-        let search = controller.model.clone();
-        controller.refresh(RefreshTrigger::Manual, Instant::now());
-        until(&mut controller, |model| model.view.phase == Phase::Error);
-        let failed = controller.model.clone();
-
-        let mut discard = discarding_controller(locale);
-        open(&mut discard);
-        discard.refresh(RefreshTrigger::Manual, Instant::now());
-        until(&mut discard, |model| model.view.no_scan_to_show);
-        let empty = discard.model;
-        let mut many = create(
-            locale,
-            Fixture {
-                many_drives: true,
-                ..Fixture::default()
-            },
-        );
-        until(&mut many, |model| model.listed);
-        assert_eq!(many.model.volumes.total, 7);
-        let mut notice = controller_in(locale);
-        open(&mut notice);
-        expand_studio(&mut notice);
-        notice.refresh(RefreshTrigger::Manual, Instant::now());
-        until(&mut notice, |model| model.view.phase == Phase::Error);
-        let scenes = [
-            ("volumes", &volumes),
-            ("drives-restart", &restart),
-            ("drives-restart-narrow", &restart),
-            ("drives-choose-folder", &volumes),
-            ("focus-button", &folders),
-            ("sorted-name-ascending", &sorted),
-            ("tooltip", &folders),
-            ("hover-button", &volumes),
-            ("hover-drive", &many.model),
-            ("seven-drives", &many.model),
-            ("scanning", &scanning),
-            ("folders", &folders),
-            ("search", &search),
-            ("search-narrow", &search),
-            ("failed-refresh", &failed),
-            ("notice-full", &notice.model),
-            ("no-scan", &empty),
-            ("narrow", &folders),
-        ];
+        let scenes = picture_scenes(locale);
         for dpi_value in [96, 144] {
             let dpi = Dpi::new(dpi_value);
             for (name, theme) in themes {
-                for (scene, model) in scenes {
-                    let width = if scene.ends_with("narrow") {
-                        450.0
-                    } else if scene == "tooltip" {
-                        550.0
-                    } else {
-                        1000.0
-                    };
-                    let size = (dpi.pixels(width) as u32, dpi.pixels(670.0) as u32);
+                for (scene, model) in &scenes {
+                    let scene = *scene;
+                    let size = picture_size(scene, dpi);
                     let layout = Layout::new(size, dpi, model, &mut measure);
                     let mut view = model.clone();
                     if scene == "focus-button" {
@@ -573,7 +725,7 @@ fn pictures() {
                         tooltip::paint(
                             &mut graphics,
                             &delay.visible().unwrap(),
-                            Rect::new(12.0, 48.0, width - 12.0, 666.0),
+                            Rect::new(12.0, 48.0, dpi.dips(size.0 as i32) - 12.0, 666.0),
                             theme,
                         )
                         .unwrap();

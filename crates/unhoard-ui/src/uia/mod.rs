@@ -1,0 +1,335 @@
+mod providers;
+mod tree;
+mod variant;
+
+pub use tree::*;
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
+use unhoard_app::{
+    Phase,
+    text::{TextKey, text},
+};
+use windows::Win32::{
+    Foundation::{HWND as WinHwnd, LPARAM as WinLparam, WPARAM as WinWparam},
+    UI::Accessibility::*,
+};
+use windows_core::{BSTR, Result};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+
+use crate::window;
+
+pub(crate) struct Connection {
+    bridge: Arc<Bridge>,
+    pub root: IRawElementProviderSimple,
+}
+
+pub(super) struct Bridge {
+    hwnd: usize,
+    edit: usize,
+    thread: ThreadId,
+    alive: AtomicBool,
+    #[cfg(test)]
+    test_snapshot: Option<Arc<AccessSnapshot>>,
+    #[cfg(test)]
+    test_action: std::sync::Mutex<Option<AccessAction>>,
+}
+
+impl Bridge {
+    fn new(hwnd: HWND, edit: HWND) -> Self {
+        Self {
+            hwnd: hwnd as usize,
+            edit: edit as usize,
+            thread: thread::current().id(),
+            alive: AtomicBool::new(true),
+            #[cfg(test)]
+            test_snapshot: None,
+            #[cfg(test)]
+            test_action: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn hwnd(&self) -> HWND {
+        self.hwnd as HWND
+    }
+
+    fn edit(&self) -> HWND {
+        self.edit as HWND
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.alive.load(Ordering::Acquire) && self.thread == thread::current().id() {
+            Ok(())
+        } else {
+            Err(providers::unavailable())
+        }
+    }
+
+    fn snapshot(&self) -> Result<Arc<AccessSnapshot>> {
+        self.check()?;
+        #[cfg(test)]
+        if let Some(snapshot) = &self.test_snapshot {
+            return Ok(Arc::clone(snapshot));
+        }
+        // SAFETY: The bridge is live and COM dispatched the call on the HWND's STA.
+        unsafe { window::access_snapshot(self.hwnd()) }.ok_or_else(providers::unavailable)
+    }
+
+    fn root(&self) -> Result<IRawElementProviderSimple> {
+        self.check()?;
+        // SAFETY: The bridge is live and COM dispatched the call on the HWND's STA.
+        unsafe { window::access_root(self.hwnd()) }.ok_or_else(providers::unavailable)
+    }
+
+    fn queue(&self, action: AccessAction) -> Result<()> {
+        let snapshot = self.snapshot()?;
+        providers::validate(&snapshot, action)?;
+        #[cfg(test)]
+        if self.test_snapshot.is_some() {
+            *self.test_action.lock().unwrap() = Some(action);
+            return Ok(());
+        }
+        // SAFETY: Snapshot access verified the owning thread and window lifetime.
+        unsafe { window::queue_access(self.hwnd(), action) }
+            .then_some(())
+            .ok_or_else(providers::unavailable)
+    }
+}
+
+impl Connection {
+    pub fn new(hwnd: HWND, edit: HWND) -> Self {
+        let bridge = Arc::new(Bridge::new(hwnd, edit));
+        Self {
+            root: providers::root(Arc::clone(&bridge)),
+            bridge,
+        }
+    }
+
+    pub fn object(&self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // SAFETY: This is the live HWND's WM_GETOBJECT and its provider is kept alive.
+        unsafe {
+            UiaReturnRawElementProvider(
+                WinHwnd(self.bridge.hwnd()),
+                WinWparam(wparam),
+                WinLparam(lparam),
+                &self.root,
+            )
+            .0
+        }
+    }
+
+    pub fn disconnect(&self) {
+        self.bridge.alive.store(false, Ordering::Release);
+        // SAFETY: The root belongs to the window being destroyed and remains alive here.
+        unsafe {
+            let _ = UiaDisconnectProvider(&self.root);
+            UiaReturnRawElementProvider(
+                WinHwnd(self.bridge.hwnd()),
+                WinWparam(0),
+                WinLparam(0),
+                None,
+            );
+        }
+    }
+
+    pub fn raise(&self, events: Changes) {
+        if events.structure && self.bridge.check().is_ok() {
+            // SAFETY: A children-invalidated event needs no runtime ID.
+            let _ = unsafe {
+                UiaRaiseStructureChangedEvent(
+                    &self.root,
+                    StructureChangeType_ChildrenInvalidated,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+        }
+        for (target, event) in [
+            (events.focus, UIA_AutomationFocusChangedEventId),
+            (events.selection, UIA_SelectionItem_ElementSelectedEventId),
+        ] {
+            if let Some(id) = target
+                && self.bridge.check().is_ok()
+                && let Ok(node) = providers::simple(&self.bridge, id)
+            {
+                // SAFETY: The provider is held live across this UIA call.
+                let _ = unsafe { UiaRaiseAutomationEvent(&node, event) };
+            }
+        }
+        for (id, open) in events.expanded {
+            if self.bridge.check().is_err() {
+                break;
+            }
+            if let Ok(node) = providers::simple(&self.bridge, id) {
+                let state = |open| {
+                    variant::variant_i32(if open {
+                        ExpandCollapseState_Expanded.0
+                    } else {
+                        ExpandCollapseState_Collapsed.0
+                    })
+                };
+                // SAFETY: The provider and both integer variants are live for the call.
+                let _ = unsafe {
+                    UiaRaiseAutomationPropertyChangedEvent(
+                        &node,
+                        UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                        &state(!open),
+                        &state(open),
+                    )
+                };
+            }
+        }
+        if let Some(message) = events.message
+            && self.bridge.check().is_ok()
+        {
+            // SAFETY: The root and strings are valid through the notification.
+            let _ = unsafe {
+                UiaRaiseNotificationEvent(
+                    &self.root,
+                    NotificationKind_Other,
+                    if events.progress {
+                        NotificationProcessing_MostRecent
+                    } else {
+                        NotificationProcessing_ImportantMostRecent
+                    },
+                    &BSTR::from(message),
+                    &BSTR::from("Unhoard"),
+                )
+            };
+        }
+    }
+}
+
+pub(crate) fn listening() -> bool {
+    // SAFETY: This function only reads UI Automation's listener flag.
+    unsafe { UiaClientsAreListening().as_bool() }
+}
+
+#[derive(Default)]
+pub(crate) struct Changes {
+    structure: bool,
+    focus: Option<AccessId>,
+    selection: Option<AccessId>,
+    expanded: Vec<(AccessId, bool)>,
+    message: Option<String>,
+    progress: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Events {
+    previous: Option<Arc<AccessSnapshot>>,
+    progress_at: Option<Instant>,
+}
+
+impl Events {
+    pub fn start(&mut self, snapshot: Arc<AccessSnapshot>, now: Instant) {
+        self.previous.get_or_insert(snapshot);
+        self.progress_at.get_or_insert(now);
+    }
+
+    pub fn observe(&mut self, snapshot: Option<Arc<AccessSnapshot>>, now: Instant) -> Changes {
+        let Some(snapshot) = snapshot else {
+            return Changes::default();
+        };
+        let Some(old) = self.previous.replace(Arc::clone(&snapshot)) else {
+            self.progress_at = Some(now);
+            return Changes::default();
+        };
+        let mut changes = Changes {
+            structure: old
+                .nodes
+                .iter()
+                .map(|n| n.id)
+                .ne(snapshot.nodes.iter().map(|n| n.id)),
+            focus: (!snapshot.native_focus && snapshot.focused != old.focused)
+                .then_some(snapshot.focused)
+                .flatten(),
+            ..Default::default()
+        };
+        let current =
+            |s: &AccessSnapshot| s.nodes.iter().find(|node| node.current).map(|node| node.id);
+        changes.selection = current(&snapshot)
+            .filter(|id| Some(*id) != current(&old) && changes.focus != Some(*id));
+        let label = |key| text(snapshot.locale, key);
+        let mut messages = Vec::new();
+        if snapshot.generation.is_some() && snapshot.generation != old.generation {
+            messages.push(label(if old.generation.is_some() {
+                TextKey::AccessRefreshReady
+            } else {
+                TextKey::Phase(Phase::Ready)
+            }));
+        } else if snapshot.phase != old.phase && snapshot.phase != Phase::Ready {
+            messages.push(label(TextKey::Phase(snapshot.phase)));
+        }
+        if snapshot.notices != old.notices && !snapshot.notices.is_empty() {
+            messages.push(snapshot.notices.clone());
+        }
+        if let Some(search) = snapshot.search
+            && Some(search) != old.search
+            && !search.running
+        {
+            messages.push(label(TextKey::SearchStatus(search)));
+        }
+        if let Some(sort) = snapshot.sort
+            && old.sort.is_some_and(|previous| previous != sort)
+        {
+            messages.push(format!(
+                "{}, {}",
+                label(crate::grid::column_label(sort.column)),
+                label(TextKey::AccessDescending(sort.descending))
+            ));
+        }
+        if snapshot.page_revision != old.page_revision && snapshot.generation == old.generation {
+            let opened: HashMap<_, _> = old
+                .nodes
+                .iter()
+                .filter_map(|node| node.open.map(|open| (node.id, open)))
+                .collect();
+            changes.expanded = snapshot
+                .nodes
+                .iter()
+                .filter_map(|node| {
+                    let open = node.open?;
+                    opened
+                        .get(&node.id)
+                        .is_some_and(|old| *old != open)
+                        .then_some((node.id, open))
+                })
+                .collect();
+        }
+        if messages.is_empty()
+            && self
+                .progress_at
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        {
+            if let Some(search) = snapshot
+                .search
+                .filter(|search| search.running && Some(*search) != old.search)
+            {
+                messages.push(label(TextKey::SearchStatus(search)));
+            } else if let Some(items) = snapshot
+                .progress
+                .filter(|items| Some(*items) != old.progress)
+            {
+                messages.push(label(TextKey::Items(items)));
+            }
+            changes.progress = !messages.is_empty();
+        }
+        if !messages.is_empty() {
+            self.progress_at = Some(now);
+            changes.message = Some(messages.join(" "));
+        }
+        changes
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/accessibility/providers.rs"]
+mod tests;
