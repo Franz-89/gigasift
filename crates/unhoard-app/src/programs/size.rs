@@ -62,7 +62,7 @@ pub fn measure_with(
 }
 
 /// Both are spelled as on the disk.
-fn is_inside(folder: &str, other: &str) -> bool {
+pub(super) fn is_inside(folder: &str, other: &str) -> bool {
     folder
         .strip_prefix(other)
         .is_some_and(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))

@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::ci_disk::{done, drive, wide};
+use crate::ci_disk::{done, drive, only_on_hosted_runners, wide};
 
 /// Far longer than anything here takes, also on a slow runner.
 const PATIENCE: Duration = Duration::from_secs(300);
@@ -150,6 +150,15 @@ impl Console {
         thread::sleep(BEFORE_TYPING);
         refuse_consent_elsewhere(line);
         self.send(line);
+    }
+
+    /// Says yes to the removal of a program, which the test made up.
+    #[track_caller]
+    #[allow(dead_code, reason = "only the tests of programs use it")]
+    pub fn agree_to_uninstall(&mut self) {
+        only_on_hosted_runners();
+        thread::sleep(BEFORE_TYPING);
+        self.send("yes");
     }
 
     fn send(&mut self, line: &str) {

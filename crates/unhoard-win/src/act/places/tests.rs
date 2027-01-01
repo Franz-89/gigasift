@@ -704,6 +704,19 @@ fn a_short_name_finds_the_folder() {
 }
 
 #[test]
+fn what_an_uninstall_leaves_can_go_once_no_program_has_it() {
+    let sim = Sim::new();
+    fs::create_dir_all(sim.at(r"Program Files\Kite")).unwrap();
+    let verdict_with = |installs: Vec<OsString>| {
+        let (tree, result) = sim.with(|pc| pc.installs = installs.clone());
+        verdict(&tree, &result.unwrap(), r"Program Files\Kite")
+    };
+    let kite = sim.at(r"Program Files\Kite").into();
+    assert_ne!(verdict_with(vec![kite]), Verdict::Allowed);
+    assert_eq!(verdict_with(vec![]), Verdict::Allowed);
+}
+
+#[test]
 fn a_generic_install_folder_does_not_make_a_program() {
     let sim = Sim::new();
     let volume = sim.root.clone();

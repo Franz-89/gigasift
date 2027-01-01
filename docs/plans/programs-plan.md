@@ -109,48 +109,48 @@ Alla fine `unhoard programs uninstall <nome>` funziona.
 ### Task 2.1: Avviare il disinstallatore
 
 - **File** — `crates/unhoard-win/src/programs/start.rs`, `crates/unhoard-actions/src/plan.rs`, `journal.rs`.
-- **Produce** — `Programs::start(&mut self, id: &ProgramId) -> Result<Started, UninstallError>` con `UninstallError { Changed, Unsupported, NoDesktop, Refused, System(String) }`, e `Action::Uninstall` nel registro delle operazioni.
+- **Produce** — `Programs::start(&mut self, id: &ProgramId) -> Result<Started, UninstallError>` con `UninstallError { Missing, Changed, Unsupported, NoDesktop, Refused, System(String) }`, e `Action::Uninstall` nel registro delle operazioni.
 - **Decisioni** — Prima di avviare si rilegge la voce: se è cambiata ci si ferma. Il comando è affidato a Esplora file (`IShellDispatch2.ShellExecute`), che lo avvia con i diritti dell'utente. Se Esplora file non è in esecuzione non si avvia nulla: mai ripiegare sui diritti di amministratore. Le righe già presenti nel registro delle operazioni restano leggibili.
 
-- [ ] **Passo 1:** Prova breve, da buttare, in un job GitHub: da un processo amministratore avviare un eseguibile del test tramite Esplora file e verificare che abbia diritti normali. Se sul job manca Esplora file, farla a mano sul PC con un eseguibile innocuo. Se non funziona, fermarsi e tornare dall'utente.
-- [ ] **Passo 2:** Scrivere i test `a_changed_entry_is_not_uninstalled`, `no_desktop_starts_nothing` e quello del registro con una riga `uninstall` tra righe vecchie.
-- [ ] **Passo 3:** Implementare. Commit `Start the uninstaller of a program`.
+- [x] **Passo 1:** Prova breve, da buttare, in un job GitHub: da un processo amministratore avviare un eseguibile del test tramite Esplora file e verificare che abbia diritti normali. Se sul job manca Esplora file, farla a mano sul PC con un eseguibile innocuo. Se non funziona, fermarsi e tornare dall'utente.
+- [x] **Passo 2:** Scrivere i test `a_changed_entry_is_not_uninstalled`, `no_desktop_starts_nothing` e quello del registro con una riga `uninstall` tra righe vecchie.
+- [x] **Passo 3:** Implementare. Commit `Start the uninstaller of a program`.
 
 ### Task 2.2: Seguire la disinstallazione
 
 - **File** — `crates/unhoard-app/src/programs/uninstall.rs`, `crates/unhoard-win/src/programs/watch.rs`.
-- **Produce** — Stati `Waiting`, `Gone`, `StillThere`, `Unknown`. `Programs::wait(&mut self, id, cancel) -> Outcome`.
-- **Decisioni** — Si attende la scomparsa della voce con `RegNotifyChangeKeyValue`. Non c'è un tempo massimo: l'utente ha `Controlla adesso` e `Smetti di aspettare`. Smettere non chiude il disinstallatore. Se la voce c'è ancora, l'esito è "ancora installato", non un errore.
+- **Produce** — `Programs::wait(&mut self, id, stop) -> Waited` con `Waited { Gone, StillThere, Failed(String), Unknown }`.
+- **Decisioni** — Si guarda la voce due volte al secondo: costa nulla e non perde eventi. È scomparsa se manca per tre secondi, così un aggiornamento che la riscrive non conta. Non c'è un tempo massimo: l'utente ha `Controlla adesso` e `Smetti di aspettare`. Smettere non chiude il disinstallatore. Se la voce c'è ancora, l'esito è "ancora installato", non un errore.
 
-- [ ] **Passo 1:** Scrivere i test della sequenza su un sistema finto, compresi `a_cancelled_uninstall_keeps_the_program` e una voce che sparisce e ricompare, come in un aggiornamento.
-- [ ] **Passo 2:** Implementare.
-- [ ] **Passo 3:** Aggiungere al workflow `virtual-disk.yml` il job `only=programs`: registra un programma finto per l'utente e uno per tutti, con un disinstallatore costruito dal test, e prova fine, annullamento e copia di sé che prosegue. Commit `Follow an uninstall to its end`.
+- [x] **Passo 1:** Scrivere i test della sequenza su un sistema finto, compresi `a_cancelled_uninstall_keeps_the_program` e una voce che sparisce e ricompare, come in un aggiornamento.
+- [x] **Passo 2:** Implementare.
+- [x] **Passo 3:** Aggiungere al workflow `virtual-disk.yml` il job `only=programs`: registra un programma finto per l'utente e uno per tutti, con un disinstallatore costruito dal test, e prova fine, annullamento e copia di sé che prosegue. Commit `Follow an uninstall to its end`.
 
 ### Task 2.3: App dello Store
 
 - **File** — `crates/unhoard-win/src/programs/store_apps.rs`.
 - **Decisioni** — `PackageManager.RemovePackageAsync` solo per l'utente corrente, con avanzamento. La conferma è di Unhoard e dice che anche i dati dell'app vengono eliminati, senza Cestino. Mai app firmate come parte di Windows.
 
-- [ ] **Passo 1:** Scrivere i test dei casi rifiutati: framework, non rimovibile, parte di Windows, pacchetto cambiato.
-- [ ] **Passo 2:** Implementare. Provare la rimozione nel job `only=programs` con un pacchetto creato dal test, se il job lo permette. Altrimenti annotare che resta alla prova con l'utente. Commit `Remove Store apps`.
+- [x] **Passo 1:** Scrivere i test dei casi rifiutati: framework, non rimovibile, parte di Windows, pacchetto cambiato.
+- [x] **Passo 2:** Implementare. Provare la rimozione nel job `only=programs` con un pacchetto creato dal test, se il job lo permette. Altrimenti annotare che resta alla prova con l'utente. Commit `Remove Store apps`.
 
 ### Task 2.4: Cartelle rimaste
 
 - **File** — `crates/unhoard-app/src/programs/leftovers.rs`.
-- **Produce** — `leftovers(program: &Program, others: &[Program], tree: &Tree) -> Vec<NodeId>`.
+- **Produce** — `leftovers(program, others, data_folders, find) -> Vec<String>`, con `find` che cerca sul disco (riga di comando) o nell'analisi (finestra).
 - **Decisioni** — Solo dopo `Gone` e dopo un aggiornamento dell'analisi. Si propongono la cartella di installazione, se era solo sua, e le cartelle direttamente in `AppData\Local`, `LocalLow` e `Roaming` con lo stesso nome completo del programma. Mai la cartella dell'editore. Nulla è selezionato in partenza. Vanno nel Cestino con `Rivedi e libera` e le protezioni di sempre.
 
-- [ ] **Passo 1:** Scrivere i test: nome uguale con maiuscole diverse, nome solo simile, cartella dell'editore, cartella condivisa con un altro programma, collegamento verso un'altra cartella.
-- [ ] **Passo 2:** Verificare con un test che le protezioni lascino passare la cartella in `Program Files` solo quando nessun programma registrato la usa più.
-- [ ] **Passo 3:** Implementare. Commit `Propose what an uninstall leaves behind`.
+- [x] **Passo 1:** Scrivere i test: nome uguale con maiuscole diverse, nome solo simile, cartella dell'editore, cartella condivisa con un altro programma, collegamento verso un'altra cartella.
+- [x] **Passo 2:** Verificare con un test che le protezioni lascino passare la cartella in `Program Files` solo quando nessun programma registrato la usa più.
+- [x] **Passo 3:** Implementare. Commit `Propose what an uninstall leaves behind`.
 
 ### Task 2.5: `unhoard programs uninstall`
 
 - **File** — `crates/unhoard/src/cli/programs.rs`, README.
 - **Decisioni** — Nome completo. Se più programmi lo hanno, si elencano con la versione e si chiede quale. Serve sempre un terminale in cui rispondere: niente `--yes`. Prima della conferma si mostrano editore, spazio, ultimo uso e l'avviso di salvare dati e salvataggi dei giochi. Alla fine si elencano le cartelle rimaste con il comando `unhoard delete` da usare. Codici: `0` rimosso, `3` ancora installato, `4` annullato.
 
-- [ ] **Passo 1:** Scrivere i test di conferma, nome ambiguo, assenza di terminale e codici di uscita su un sistema finto.
-- [ ] **Passo 2:** Implementare. Suite `cli` e `console` verdi. Commit `Uninstall a program from the command line`.
+- [x] **Passo 1:** Scrivere i test di conferma, nome ambiguo, assenza di terminale e codici di uscita su un sistema finto.
+- [x] **Passo 2:** Implementare. Suite `cli` e `console` verdi. Commit `Uninstall a program from the command line`.
 - [ ] **Passo 3:** Far provare all'utente `unhoard programs` e la disinstallazione di un programma scelto da lui.
 
 ## Fase 3 — Scheda Programmi

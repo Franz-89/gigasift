@@ -23,6 +23,9 @@ Usage:
   unhoard programs [--top N] [--components] [--little-used] [--json]
                              list the installed programs with their space and
                              last use, removes nothing
+  unhoard programs uninstall <name>
+                             start the uninstaller of a program, by its whole
+                             name, after a question, and wait for it
   unhoard log [--top N] [--json]
                              list what was done, the newest first
   unhoard --help             show this help, also with --help or -h anywhere
@@ -92,6 +95,10 @@ pub enum Command {
     Duplicates(DuplicatesArgs),
     Suggest(SuggestArgs),
     Programs(ProgramsArgs),
+    Uninstall {
+        /// The whole name of a program.
+        name: String,
+    },
     Log {
         json: bool,
         top: usize,
@@ -220,6 +227,21 @@ fn suggestions(mut args: Parser) -> Result<Command, String> {
     Ok(Command::Suggest(SuggestArgs { target, json, top }))
 }
 
+fn uninstall(mut args: Parser) -> Result<Command, String> {
+    let mut name = None;
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Value(value) if name.is_none() => name = Some(value),
+            // Names with spaces are easily typed without quotes.
+            Arg::Value(_) => return Err("put the name of the program in quotes".to_string()),
+            other => return Err(unexpected(other)),
+        }
+    }
+    let name = name.ok_or("no program to uninstall")?;
+    let name = name.to_string_lossy().into_owned();
+    Ok(Command::Uninstall { name })
+}
+
 fn programs(mut args: Parser) -> Result<Command, String> {
     let mut asked = ProgramsArgs {
         json: false,
@@ -227,14 +249,17 @@ fn programs(mut args: Parser) -> Result<Command, String> {
         components: false,
         little_used: false,
     };
+    let mut first = true;
     while let Some(arg) = args.next().map_err(complaint)? {
         match arg {
+            Arg::Value(verb) if verb == "uninstall" && first => return uninstall(args),
             Arg::Long("json") => asked.json = true,
             Arg::Long("top") => asked.top = number(&mut args)?,
             Arg::Long("components") => asked.components = true,
             Arg::Long("little-used") => asked.little_used = true,
             other => return Err(unexpected(other)),
         }
+        first = false;
     }
     Ok(Command::Programs(asked))
 }
@@ -486,6 +511,25 @@ mod tests {
             &["programs", "x"][..],
             &["programs", "--yes"],
             &["programs", "--top"],
+        ] {
+            assert!(of(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn uninstall_takes_one_name_and_never_a_yes() {
+        let of = |line: &[&str]| match parse(line.iter().map(OsString::from)) {
+            Ok(Command::Uninstall { name }) => Ok(name),
+            Ok(_) => Err("another command".to_string()),
+            Err(complaint) => Err(complaint),
+        };
+        let kite = of(&["programs", "uninstall", "Paper Kite"]);
+        assert_eq!(kite.as_deref(), Ok("Paper Kite"));
+        for wrong in [
+            &["programs", "uninstall"][..],
+            &["programs", "uninstall", "Paper", "Kite"],
+            &["programs", "uninstall", "Kite", "--yes"],
+            &["programs", "--json", "uninstall", "Kite"],
         ] {
             assert!(of(wrong).is_err(), "{wrong:?}");
         }

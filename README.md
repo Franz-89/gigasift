@@ -196,6 +196,17 @@ programs have none, and that does not mean they were never used.
 and 40 more
 ```
 
+#### programs uninstall
+
+Starts the uninstaller of a program, by its whole name, and waits until the program is gone. It
+always asks first, so it needs a terminal. The uninstaller shows its own windows and decides what
+goes. It starts with your normal rights, also when Unhoard runs as administrator, and asks for more
+if it needs them. Store apps are removed by Windows, with their data.
+
+An uninstaller that is closed tells nobody: press Ctrl+C to stop waiting. At the end, folders that
+only that program used are named with the command that moves them to the Recycle Bin. It ends with
+`0` if the program is gone, `3` if it is still installed and `4` if it was not confirmed.
+
 ### log
 
 Lists what Unhoard did, the newest first.

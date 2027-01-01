@@ -2,11 +2,14 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
-use unhoard_app::programs::{Program, ProgramId, ProgramKind, RemovalWay};
+use unhoard_app::display::printable;
+use unhoard_app::programs::{Program, ProgramId, ProgramKind, RemovalWay, UninstallError};
 use windows::ApplicationModel::{Package, PackageSignatureKind};
 use windows::Management::Deployment::PackageManager;
-use windows::core::{HSTRING, Result};
+use windows::core::{Error, HSTRING, Result};
 
 use crate::ntfs::record::unix_time;
 
@@ -36,12 +39,84 @@ pub(super) fn store_apps(mut go_on: impl FnMut() -> bool) -> Result<Vec<StoreApp
 }
 
 fn is_shown(package: &Package) -> Result<bool> {
-    Ok(!package.IsFramework()?
-        && !package.IsResourcePackage()?
-        && !package.IsBundle()?
-        && !package.IsOptional().unwrap_or(false)
-        && package.SignatureKind()? != PackageSignatureKind::System)
+    Ok(Nature {
+        // What only other apps need, or a part of another one.
+        part: package.IsFramework()?
+            || package.IsResourcePackage()?
+            || package.IsBundle()?
+            || package.IsOptional().unwrap_or(false),
+        signature: package.SignatureKind()?,
+    }
+    .can_be_removed())
 }
+
+struct Nature {
+    part: bool,
+    signature: PackageSignatureKind,
+}
+
+impl Nature {
+    fn can_be_removed(&self) -> bool {
+        !self.part && self.signature != PackageSignatureKind::System
+    }
+}
+
+/// Whether this user has the app, and whether it can go.
+fn find(key: &str) -> Result<Option<bool>> {
+    let Some(full) = full_name(key) else {
+        return Ok(None);
+    };
+    let manager = PackageManager::new()?;
+    match manager.FindPackageByUserSecurityIdPackageFullName(&HSTRING::new(), &full.into()) {
+        Ok(package) => is_shown(&package).map(Some),
+        // There is no such package: the call itself went well.
+        Err(error) if error.code().is_ok() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The full name holds the version, so that an updated app is not taken for the listed one.
+fn full_name(key: &str) -> Option<&str> {
+    key.strip_prefix(SCOPE)?.strip_prefix('\\')
+}
+
+pub(super) fn is_app(key: &str) -> bool {
+    full_name(key).is_some()
+}
+
+pub(super) fn is_there(key: &str) -> Result<bool> {
+    Ok(find(key)?.is_some())
+}
+
+/// Removes the app for this user alone, with its data. Nothing asks again. The answer comes from
+/// a thread of its own, once Windows is done.
+pub(super) fn remove(key: &str) -> std::result::Result<Receiver<Removed>, UninstallError> {
+    let system = |error: Error| UninstallError::System(printable(&error.message()));
+    match find(key).map_err(system)? {
+        None => return Err(UninstallError::Missing),
+        Some(false) => return Err(UninstallError::Refused),
+        Some(true) => {}
+    }
+    let full = HSTRING::from(full_name(key).ok_or(UninstallError::Missing)?);
+    let (tell, told) = mpsc::channel();
+    thread::spawn(move || {
+        let removed = PackageManager::new().and_then(|manager| {
+            let result = manager.RemovePackageAsync(&full)?.join()?;
+            let code = result.ExtendedErrorCode()?;
+            let why = result.ErrorText()?.to_string_lossy();
+            Ok(if code.is_ok() { Ok(()) } else { Err(why) })
+        });
+        // Nobody listens once the wait was stopped.
+        let _ = tell.send(match removed {
+            Ok(removed) => removed.map_err(|why| printable(why.trim())),
+            Err(error) => Err(printable(&error.message())),
+        });
+    });
+    Ok(told)
+}
+
+/// Or what Windows said.
+pub(super) type Removed = std::result::Result<(), String>;
 
 fn read(package: &Package) -> Result<StoreApp> {
     let id = package.Id()?;
@@ -78,4 +153,26 @@ fn read(package: &Package) -> Result<StoreApp> {
         family: id.FamilyName()?.to_string_lossy(),
         folder: text(package.InstalledPath()).map(PathBuf::from),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_of_windows_or_of_another_app_is_not_removed() {
+        let can = |part, signature| Nature { part, signature }.can_be_removed();
+        assert!(can(false, PackageSignatureKind::Store));
+        assert!(can(false, PackageSignatureKind::Developer));
+        assert!(!can(true, PackageSignatureKind::Store));
+        assert!(!can(false, PackageSignatureKind::System));
+    }
+
+    #[test]
+    fn an_app_that_is_not_there_is_not_removed() {
+        let gone = r"store\Kite.Paper_1.0.0.0_x64__0000000000000";
+        assert!(is_app(gone) && !is_there(gone).unwrap());
+        assert!(matches!(remove(gone), Err(UninstallError::Missing)));
+        assert!(!is_app(r"user\store"));
+    }
 }
