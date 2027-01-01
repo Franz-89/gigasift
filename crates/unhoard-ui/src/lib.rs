@@ -6,6 +6,7 @@ mod duplicates;
 mod gfx;
 mod grid;
 pub mod input;
+mod map;
 mod menus;
 mod metrics;
 mod model;

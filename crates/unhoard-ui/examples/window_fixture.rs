@@ -32,6 +32,9 @@ use unhoard_core::{
 #[path = "support/duplicates.rs"]
 mod duplicates;
 #[cfg(windows)]
+#[path = "support/map.rs"]
+mod map;
+#[cfg(windows)]
 #[path = "support/review.rs"]
 mod review;
 #[path = "support/suggestions.rs"]
@@ -779,6 +782,7 @@ fn scan(target: &ScanTarget, signals: ScanSignals, refresh: bool) -> Result<Open
     });
     suggestions::add_items(&mut builder);
     duplicates::add_items(&mut builder);
+    map::add_items(&mut builder);
     progress.set_bytes_total(limit * 4096);
     for batch in 0..20 {
         check()?;

@@ -28,6 +28,7 @@ use std::{
 use unhoard_app::{
     Command, RowMove, ToIgnore,
     host::{Host, ScanTarget},
+    map::MapCommand,
     removal::RemovalMode,
     settings, start_worker,
     text::{Locale, TextKey, text},
@@ -709,11 +710,14 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
                     let row = {
                         let layout = state.layout.borrow();
                         let controller = state.controller.borrow();
-                        layout
-                            .as_ref()
-                            .and_then(|layout| layout.grid.slot_at(point))
-                            .and_then(|slot| controller.model.pages.row(slot))
-                            .map(|row| row.key)
+                        let model = &controller.model;
+                        layout.as_ref().and_then(|layout| match &layout.map {
+                            Some(map) => map.key_at(model, point),
+                            None => {
+                                let slot = layout.grid.slot_at(point)?;
+                                Some(model.pages.row(slot)?.key)
+                            }
+                        })
                     };
                     if let Some(row) = row {
                         apply_intent(hwnd, state, InputIntent::RowMenu(Some(row)), Some(original));
@@ -1157,7 +1161,10 @@ fn update(hwnd: HWND, state: &State) {
             let model = &mut controller.model;
             let focus_row = state.access_row_focus.get().is_some_and(|row| {
                 let ready = model.current == Some(row) && model.can_use_rows();
-                if ready || !model.can_use_rows() || model.row_slot(row).is_none() {
+                if ready
+                    || !model.can_use_rows()
+                    || model.map().is_none() && model.row_slot(row).is_none()
+                {
                     state.access_row_focus.set(None);
                 }
                 ready
@@ -1203,7 +1210,7 @@ pub(crate) fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
         model.focus = Focus::Settings(SettingsControl::List);
     } else if matches!(
         focus,
-        Focus::ClearSelection | Focus::ReviewSelection | Focus::SideAction(_)
+        Focus::ClearSelection | Focus::ReviewSelection | Focus::SideAction(_) | Focus::MapUp(_)
     ) && !order.contains(&focus)
     {
         model.focus = Focus::List;
@@ -1273,6 +1280,7 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
         VK_SPACE => Key::Space,
         VK_F if down(VK_CONTROL) => Key::Find,
         VK_ESCAPE => Key::Escape,
+        VK_BACK => Key::Backspace,
         VK_F5 => Key::Refresh,
         _ => return false,
     };
@@ -1298,6 +1306,8 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
                 InputIntent::Tab { .. }
                     | InputIntent::FocusSearch
                     | InputIntent::Move(_)
+                    | InputIntent::MapMove(_)
+                    | InputIntent::Map(_)
                     | InputIntent::Setting(..)
             ) && !std::mem::replace(
                 &mut state.controller.borrow_mut().model.keyboard_focus,
@@ -1516,6 +1526,10 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
             state.controller.borrow_mut().open_side(id, rank, open);
             update(hwnd, state);
         }
+        InputIntent::Map(command) => {
+            state.controller.borrow_mut().command(Command::Map(command));
+        }
+        InputIntent::MapMove(towards) => state.controller.borrow_mut().move_map(towards),
         InputIntent::RowMenu(row) => show_menu(hwnd, state, row, screen),
         InputIntent::Move(movement) if state.controller.borrow().model.review.is_some() => {
             state.controller.borrow_mut().move_review(movement);
@@ -1569,6 +1583,10 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
             }
             Hit::Back => state.controller.borrow_mut().back(),
             Hit::Tab(tab) => state.controller.borrow_mut().show_tab(tab),
+            Hit::MapUp(levels) => {
+                let command = MapCommand::Up(levels.into());
+                state.controller.borrow_mut().command(Command::Map(command));
+            }
             Hit::Side(action) => {
                 let mut controller = state.controller.borrow_mut();
                 match action {
@@ -1703,7 +1721,7 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
         let layout = state.layout.borrow();
         let controller = state.controller.borrow();
         let model = &controller.model;
-        if model.beside() {
+        if model.beside() && model.map().is_none() {
             return;
         }
         let Some(key) = row.or(model.current).filter(|_| model.can_use_rows()) else {
@@ -1713,12 +1731,15 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
         let Some(layout) = layout.as_ref() else {
             return;
         };
-        let anchor = slot.map_or(layout.grid.header, |index| layout.grid.row(index as u16));
+        let anchor = match &layout.map {
+            Some(map) => map.anchor(model),
+            None => slot.map_or(layout.grid.header, |index| layout.grid.row(index as u16)),
+        };
         (
             MenuRow {
                 key,
                 session: model.view.session,
-                visible: slot.is_some(),
+                visible: slot.is_some() && model.map().is_none(),
             },
             model.locale,
             anchor,
@@ -1840,9 +1861,10 @@ fn double_click(hwnd: HWND, state: &State, point: Point) {
         let controller = state.controller.borrow();
         let model = &controller.model;
         let layout = layout.as_ref().filter(|layout| layout.settings.is_none());
-        layout.and_then(|layout| match &layout.side {
-            Some(side) => side.intent(model, point, true),
-            None => layout.grid.row_intent(model, point, true),
+        layout.and_then(|layout| match (&layout.side, &layout.map) {
+            (Some(side), _) => side.intent(model, point, true),
+            (_, Some(map)) => map.double_intent(model, point),
+            _ => layout.grid.row_intent(model, point, true),
         })
     };
     if let Some(intent) = intent {
@@ -1913,6 +1935,7 @@ fn click(hwnd: HWND, state: &State, point: Point) {
             controller.model.focus = match hit {
                 Hit::Back => Focus::Back,
                 Hit::Tab(tab) => Focus::Tab(tab),
+                Hit::MapUp(levels) => Focus::MapUp(levels),
                 Hit::OpenSettings => Focus::OpenSettings,
                 Hit::Settings(control) => Focus::Settings(control),
                 Hit::Setting(..) => Focus::Settings(SettingsControl::List),
@@ -1952,7 +1975,9 @@ fn click(hwnd: HWND, state: &State, point: Point) {
             if controller.model.focus == Focus::Search {
                 controller.model.focus = Focus::List;
             }
-            (click_body(&mut controller, layout, point), false, None)
+            // SAFETY: GetKeyState reads the modifier state for the thread's current input.
+            let add = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+            (click_body(&mut controller, layout, point, add), false, None)
         }
     };
     pointer_moved(hwnd, state, point);
@@ -2039,7 +2064,7 @@ fn take_pressed(state: &State) -> Option<Hit> {
     pressed
 }
 
-fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> bool {
+fn click_body(controller: &mut Controller, layout: &Layout, point: Point, add: bool) -> bool {
     let model = &mut controller.model;
     if let (Some(review), Some(layout)) = (&mut model.review, &layout.review) {
         if let Some((track, thumb)) = review.scroll.track(layout.body)
@@ -2107,6 +2132,15 @@ fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> boo
                 controller.open_side(id, rank, open);
             }
             _ => {}
+        }
+        return false;
+    }
+    if let Some(map) = &layout.map {
+        if map.body.contains(point) {
+            model.focus = Focus::List;
+        }
+        if let Some(command) = map.intent(model, point, add).and_then(row_command) {
+            controller.command(command);
         }
         return false;
     }

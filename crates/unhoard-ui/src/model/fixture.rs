@@ -52,6 +52,8 @@ use crate::side::{PageId, Tab};
 
 #[path = "../../examples/support/duplicates.rs"]
 mod duplicates;
+#[path = "../../examples/support/map.rs"]
+mod map;
 #[path = "../../examples/support/suggestions.rs"]
 mod suggestions;
 
@@ -78,6 +80,7 @@ pub(crate) struct Fixture {
     duplicates_step: Duration,
     /// How far the change journal of a drive can grow, for a window with administrator rights.
     journal: Option<u64>,
+    map: bool,
 }
 
 impl Host for Fixture {
@@ -196,6 +199,9 @@ impl Host for Fixture {
         }
         if self.duplicates {
             duplicates::add_items(&mut builder);
+        }
+        if self.map {
+            map::add_items(&mut builder);
         }
         if let Some(count) = self.wide_rows {
             for id in 2..count + 2 {
@@ -2661,7 +2667,7 @@ fn laid_out(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Lay
         let layout = crate::chrome::Layout::for_controller(size, dpi, controller, &mut measure);
         let model = &controller.model;
         let shown = match model.shown_tab() {
-            Tab::Folders => None,
+            Tab::Folders | Tab::Map => None,
             Tab::Suggestions => model
                 .suggestion_page()
                 .map(|page| (page.first, page.total, page.rows.len())),
@@ -3334,7 +3340,180 @@ fn settings_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
         laid_out(&mut controller, size);
         pictures.push((scene, controller.model.clone()));
     }
+    let dpi = crate::metrics::Dpi::new(96);
+    let (mut controller, _) = map_controller(locale, picture_size("map", dpi));
+    pictures.push(("map", controller.model.clone()));
+    for name in ["Pictures", "interviews.mp4"] {
+        let row = tile(&controller.model, name);
+        controller.command(Command::ToggleChecked {
+            row,
+            make_current: true,
+        });
+        until(&mut controller, |model| model.current == Some(row));
+    }
+    until(&mut controller, |model| model.view.selection.count == 2);
+    controller.model.keyboard_focus = true;
+    laid_out(&mut controller, picture_size("map-selected", dpi));
+    pictures.push(("map-selected", controller.model.clone()));
+    let scene = "map-narrow";
+    let (mut controller, _) = map_controller(locale, picture_size(scene, dpi));
+    let row = tile(&controller.model, "Films of the workshop");
+    controller.command(Command::Map(MapCommand::Enter(row)));
+    until(&mut controller, |model| {
+        model.map().unwrap().path.len() == 3
+    });
+    pictures.push((scene, controller.model.clone()));
     pictures
+}
+
+/// The map of the folder that holds something of every kind.
+fn map_controller(locale: Locale, size: (u32, u32)) -> (Controller, crate::chrome::Layout) {
+    let mut controller = create(
+        locale,
+        Fixture {
+            map: true,
+            refresh_works: true,
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    controller.show_tab(Tab::Map);
+    laid_out(&mut controller, size);
+    until(&mut controller, |model| model.map().is_some());
+    let row = tile(&controller.model, "Winter 2026");
+    controller.command(Command::Map(MapCommand::Enter(row)));
+    until(&mut controller, |model| {
+        model.map().unwrap().path.len() == 2
+    });
+    let layout = laid_out(&mut controller, size);
+    (controller, layout)
+}
+
+fn tile(model: &Model, name: &str) -> unhoard_app::RowKey {
+    let tiles = &model.map().unwrap().tiles;
+    let tile = tiles.iter().find(|tile| tile.name == name);
+    tile.unwrap().key.unwrap()
+}
+
+fn press_key(controller: &mut Controller, key: crate::input::Key) {
+    use crate::input::{InputIntent, key_intent, row_command};
+    match key_intent(key, controller.model.input_state()).unwrap() {
+        InputIntent::Map(command) => controller.command(Command::Map(command)),
+        InputIntent::MapMove(towards) => controller.move_map(towards),
+        intent => controller.command(row_command(intent).unwrap()),
+    }
+}
+
+#[test]
+fn the_map_goes_with_the_folders() {
+    use crate::{chrome::Hit, input::Key, metrics::Point, uia::AccessId};
+    use unhoard_app::RowMove;
+
+    let size = (1000, 670);
+    let (mut controller, layout) = map_controller(Locale::En, size);
+    let name = |model: &Model| {
+        let current = model.map().unwrap().current.as_ref();
+        current.unwrap().0.cells.name.clone()
+    };
+    assert_eq!(name(&controller.model), "Films of the workshop");
+    assert!(layout.side.is_none());
+    let order = layout.focus_order(&controller.model);
+    let up = order.iter().position(|focus| *focus == Focus::MapUp(1));
+    assert_eq!(order[up.unwrap() + 1], Focus::List);
+
+    // The arrows, and the same selection and place as in the folders.
+    let first = controller.model.current;
+    press_key(&mut controller, Key::Move(RowMove::Right));
+    until(&mut controller, |model| model.current != first);
+    press_key(&mut controller, Key::Space);
+    until(&mut controller, |model| model.view.selection.count == 1);
+    let current = controller.model.current.unwrap();
+    let chosen = name(&controller.model);
+
+    // A click only makes a tile current, unless Ctrl is held down.
+    let map = layout.map.as_ref().unwrap();
+    let interviews = tile(&controller.model, "interviews.mp4");
+    let snapshot = {
+        let layout = crate::chrome::Layout::new(
+            size,
+            crate::metrics::Dpi::new(96),
+            &controller.model,
+            &mut crate::gfx::Text::new().unwrap(),
+        );
+        accessible_picture(
+            &controller.model,
+            &layout,
+            crate::metrics::Dpi::new(96),
+            size,
+        )
+    };
+    let node = snapshot.node(AccessId::Row(interviews)).unwrap();
+    assert!(node.name.contains("Video"), "{}", node.name);
+    assert_eq!((node.level, node.parent), (2, AccessId::Map));
+    assert_eq!(snapshot.focused, Some(AccessId::Row(current)));
+    let point = Point {
+        x: (node.bounds.left + 390 + 20) as f32,
+        y: (node.bounds.top - 240 + 20) as f32,
+    };
+    let model = &controller.model;
+    assert_eq!(map.key_at(model, point), Some(interviews));
+    assert_eq!(
+        map.intent(model, point, false),
+        Some(crate::input::InputIntent::Current(interviews))
+    );
+    assert_eq!(
+        map.intent(model, point, true),
+        Some(crate::input::InputIntent::Check {
+            row: interviews,
+            make_current: true
+        })
+    );
+    // On a file, the folder around it is the one that opens.
+    let films = tile(model, "Films of the workshop");
+    assert_eq!(
+        map.double_intent(model, point),
+        Some(crate::input::InputIntent::Map(MapCommand::Enter(films)))
+    );
+    assert!(layout.focus_hit(model, Focus::MapUp(1)) == Some(Hit::MapUp(1)));
+    assert!(layout.focus_hit(model, Focus::MapUp(2)).is_none());
+
+    controller.show_tab(Tab::Folders);
+    until(&mut controller, |model| {
+        let slot = model.row_slot(current);
+        slot.is_some_and(|slot| model.pages.row(slot).unwrap().check == CheckState::Checked)
+    });
+    assert_eq!(controller.model.current, Some(current));
+    let slot = controller.model.row_slot(current).unwrap();
+    let row = controller.model.pages.row(slot).unwrap();
+    assert_eq!(row.cells.name, chosen);
+    assert_eq!(row.check, CheckState::Checked);
+
+    controller.show_tab(Tab::Map);
+    laid_out(&mut controller, size);
+    until(&mut controller, |model| model.map().is_some());
+    press_key(&mut controller, Key::Backspace);
+    until(&mut controller, |model| {
+        model.map().unwrap().path.len() == 1
+    });
+    assert_eq!(name(&controller.model), "Winter 2026");
+}
+
+#[test]
+fn a_map_asked_again_gets_the_new_size() {
+    let (mut controller, _) = map_controller(Locale::En, (1000, 670));
+    let old = controller.model.map().unwrap().width;
+    laid_out(&mut controller, (700, 670));
+    until(&mut controller, |model| model.map().unwrap().width < old);
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    until(&mut controller, |model| {
+        !model.refreshing && model.can_use_rows()
+    });
+    laid_out(&mut controller, (700, 670));
+    until(&mut controller, |model| {
+        let generation = model.view.scan.unwrap().generation;
+        model.map().is_some_and(|map| map.generation == generation)
+    });
+    assert_eq!(controller.model.map().unwrap().path.len(), 2);
 }
 
 /// The settings with administrator rights, at the change journal of the first drive.

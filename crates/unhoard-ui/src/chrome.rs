@@ -13,6 +13,7 @@ use crate::{
     gfx::{Graphics, Text, TextStyle},
     grid::{GridLayout, bar, padded, paint_scrollbar},
     input::Focus,
+    map::MapLayout,
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, Model},
     review::{ReviewControl, ReviewLayout},
@@ -52,6 +53,7 @@ pub(crate) enum Hit {
     Drive(VolumeKey),
     Tab(Tab),
     Side(SideAction),
+    MapUp(u8),
     OpenSettings,
     Settings(SettingsControl),
     Setting(u64, Step),
@@ -89,8 +91,9 @@ pub(crate) struct Layout {
     pub volume_height: f32,
     pub volume_limit: u16,
     pub grid: GridLayout,
-    tabs: Option<[Rect; 3]>,
+    tabs: Option<[Rect; 4]>,
     pub side: Option<SideLayout>,
+    pub map: Option<MapLayout>,
     pub notices: Rect,
     pub status: Rect,
     clear_selection: Option<(Rect, u64)>,
@@ -125,6 +128,9 @@ impl Layout {
                 if let Some((of, size)) = side.preview(&controller.model) {
                     controller.show_preview(of, size);
                 }
+            }
+            if let Some(map) = &layout.map {
+                controller.map_geometry(map.body.width(), map.body.height());
             }
         }
         if controller.model.view.error != error {
@@ -379,7 +385,9 @@ impl Layout {
             content_bottom,
         );
         let over = Rect::new(22.0, 15.0, width - 22.0, height - 14.0);
-        let side = (model.beside() && model.uncovered())
+        let map = (model.shown_tab() == Tab::Map && model.uncovered())
+            .then(|| MapLayout::new(page, dpi, model, measure));
+        let side = (model.beside() && map.is_none() && model.uncovered())
             .then(|| SideLayout::new(page, dpi, model, measure));
         Self {
             dpi,
@@ -402,6 +410,7 @@ impl Layout {
             grid: GridLayout::new(page, dpi, model.locale, measure),
             tabs,
             side,
+            map,
             notices,
             status,
             clear_selection,
@@ -417,6 +426,10 @@ impl Layout {
             help,
             activity,
         }
+    }
+
+    fn shows_rows(&self, model: &Model) -> bool {
+        model.folders() && self.side.is_none() && self.map.is_none()
     }
 
     pub fn volume_card(&self, index: u16) -> Rect {
@@ -598,7 +611,7 @@ impl Layout {
                 control(focus, Control(focus), rect, tab.label(), AccessKind::Tab);
             }
         }
-        if model.folders() && self.side.is_none() {
+        if self.shows_rows(model) {
             for (column, rect) in crate::grid::COLUMNS.into_iter().zip(self.grid.columns) {
                 if let Some(rect) = rect {
                     let focus = Focus::Header(column);
@@ -620,7 +633,7 @@ impl Layout {
                 TextKey::Volumes,
                 AccessKind::List,
             );
-        } else if model.folders() && self.side.is_none() {
+        } else if self.shows_rows(model) {
             control(
                 Focus::List,
                 list,
@@ -655,7 +668,7 @@ impl Layout {
                 }
             }
             let area = Rect {
-                right: tabs[2].right,
+                right: tabs[tabs.len() - 1].right,
                 ..tabs[0]
             };
             let views = label(TextKey::Suggest(SuggestNote::Views));
@@ -666,7 +679,12 @@ impl Layout {
                 bounds(area, false),
             ));
         }
-        if let Some(side) = &self.side {
+        let beside = match (&self.side, &self.map) {
+            (Some(side), _) => side.access_nodes(model, |rect| bounds(rect, false)),
+            (_, Some(map)) => map.access_nodes(model, |rect| bounds(rect, false)),
+            _ => Vec::new(),
+        };
+        if !beside.is_empty() {
             // In the order of the Tab key, which goes on to the buttons of the selection.
             let after = |node: &AccessNode| {
                 matches!(
@@ -675,8 +693,7 @@ impl Layout {
                 )
             };
             let place = nodes.iter().position(after).unwrap_or(nodes.len());
-            let page = side.access_nodes(model, |rect| bounds(rect, false));
-            nodes.splice(place..place, page);
+            nodes.splice(place..place, beside);
         }
         let sort = model.displayed_sort();
         if let Some(node) = nodes
@@ -772,8 +789,7 @@ impl Layout {
                 bounds(restart.help, false),
             ));
         }
-        if model.folders()
-            && self.side.is_none()
+        if self.shows_rows(model)
             && model
                 .pages
                 .shown
@@ -867,6 +883,7 @@ impl Layout {
                     (model.can_sort() && rect.is_some()).then_some(Focus::Header(column))
                 }),
         )
+        .chain(self.map.iter().flat_map(MapLayout::controls))
         .chain(
             (model.folders()
                 || model.choose
@@ -900,6 +917,9 @@ impl Layout {
             Focus::OpenSettings => Some(Hit::OpenSettings),
             Focus::Back if !model.choose => Some(Hit::Back),
             Focus::Tab(tab) if self.tabs.is_some() => Some(Hit::Tab(tab)),
+            Focus::MapUp(levels) if self.map.as_ref().is_some_and(|map| map.goes_up(levels)) => {
+                Some(Hit::MapUp(levels))
+            }
             Focus::SideAction(index) => self.side.as_ref()?.action(index).map(Hit::Side),
             Focus::ChooseFolder if self.choose_folder.is_some() && model.can_choose_folder() => {
                 Some(Hit::ChooseFolder)
@@ -949,9 +969,10 @@ impl Layout {
             .cloned()
             .or_else(|| {
                 model.folders().then_some(())?;
-                match &self.side {
-                    Some(side) => side.help_at(model, point, measure),
-                    None => self.grid.help_at(model, point, measure),
+                match (&self.side, &self.map) {
+                    (Some(side), _) => side.help_at(model, point, measure),
+                    (_, Some(map)) => map.help_at(model, point, measure),
+                    _ => self.grid.help_at(model, point, measure),
                 }
             })
     }
@@ -974,6 +995,8 @@ impl Layout {
             Some(Hit::Tab(Tab::ALL[slot]))
         } else if let Some((_, action)) = self.side.as_ref().and_then(|side| side.hit(point)) {
             Some(Hit::Side(action))
+        } else if let Some(hit) = self.map.as_ref().and_then(|map| map.hit(point)) {
+            Some(hit)
         } else if model.can_review()
             && self
                 .review_selection
@@ -1179,6 +1202,8 @@ pub(crate) fn paint(
         paint_volumes(gfx, layout, model, theme, hovered, pointer.pressed)?;
     } else if let Some(side) = &layout.side {
         side.paint(gfx, model, theme, hovered, pointer.pressed)?;
+    } else if let Some(map) = &layout.map {
+        map.paint(gfx, model, theme, hovered, pointer.pressed)?;
     } else if model.folders() {
         layout.grid.paint(gfx, model, theme)?;
         if model

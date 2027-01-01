@@ -654,6 +654,7 @@ impl WindowApp {
             return Submit::Full(command);
         }
         let close_result = matches!(command, Command::CloseResult(_));
+        let hides_map = command == Command::Map(MapCommand::Hide);
         let target = match &command {
             Command::Open(target) => Some(target.clone()),
             _ => None,
@@ -766,6 +767,9 @@ impl WindowApp {
         }
         if moves_view {
             self.request = request;
+        }
+        if hides_map {
+            self.view.map = None;
         }
         if let Some(nonblank) = query {
             if nonblank {
