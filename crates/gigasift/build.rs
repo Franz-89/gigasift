@@ -17,13 +17,14 @@ fn main() {
             .supported_os(SupportedOS::Windows10..=SupportedOS::Windows10)
             .long_path_aware(Setting::Enabled);
         embed_manifest(manifest).expect("failed to embed the Gigasift manifest");
-        embed_version("gigasift", "Gigasift command line");
+        embed_identity("gigasift", "Gigasift command line");
     }
 }
 
-/// Gives the program its version, its name and its description, which Windows shows.
-fn embed_version(name: &str, description: &str) {
+/// Gives the program its icon, its version, its name and its description, which Windows shows.
+fn embed_identity(name: &str, description: &str) {
     println!("cargo:rerun-if-changed=../../assets/program.rc");
+    println!("cargo:rerun-if-changed=../../assets/gigasift.ico");
     let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
     let numbers: Vec<&str> = version
         .split(['.', '-', '+'])
@@ -41,5 +42,5 @@ fn embed_version(name: &str, description: &str) {
         ],
     )
     .manifest_required()
-    .expect("failed to embed the version of the program");
+    .expect("failed to embed the icon and the version of the program");
 }

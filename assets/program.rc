@@ -1,6 +1,9 @@
-// Version information of both programs. What differs comes from their build.rs, which also embeds
+// Icon and version information of both programs. What differs comes from their build.rs, which also embeds
 // the manifest: it must not be repeated here.
 #include <winver.h>
+
+// Made from gigasift.svg.
+1 ICON "gigasift.ico"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION    VERSION_NUMBERS

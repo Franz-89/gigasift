@@ -1,4 +1,4 @@
-//! The version Windows shows for the built program.
+//! The version and the icon Windows shows for the built program.
 
 #![cfg(all(windows, target_env = "msvc"))]
 
@@ -7,6 +7,7 @@ use std::{os::windows::ffi::OsStrExt, path::Path, ptr};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows_sys::Win32::UI::Shell::ExtractIconExW;
 
 #[test]
 fn the_program_says_its_name_and_version() {
@@ -15,6 +16,15 @@ fn the_program_says_its_name_and_version() {
     assert_eq!(said(program, "FileVersion"), env!("CARGO_PKG_VERSION"));
     let file = program.file_name().unwrap().to_str().unwrap();
     assert_eq!(said(program, "OriginalFilename"), file);
+}
+
+#[test]
+fn the_program_has_its_icon() {
+    let program = Path::new(env!("CARGO_BIN_EXE_gigasift"));
+    let path: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: The name is terminated, and no icon is asked for: only how many there are.
+    let icons = unsafe { ExtractIconExW(path.as_ptr(), -1, ptr::null_mut(), ptr::null_mut(), 0) };
+    assert_eq!(icons, 1);
 }
 
 fn said(program: &Path, name: &str) -> String {

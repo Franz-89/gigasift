@@ -6,7 +6,7 @@ the MIT license in [LICENSE-MIT](../../LICENSE-MIT).
 
 | Here | RustTaskManager source | Adapted code |
 |---|---|---|
-| `build.rs` | `crates/rtm/build.rs` | Windows manifest settings |
+| `build.rs`, `../gigasift/build.rs`, `../../assets/program.rc` | `crates/rtm/build.rs`, `crates/rtm/resources.rc` | Windows manifest settings, and icon and version information |
 | `src/metrics.rs` | `crates/rtm-ui/src/metrics.rs` | DIP geometry and conversion |
 | `src/theme.rs` | `crates/rtm-ui/src/theme.rs` | Palette, contrast, Windows preferences, and title and menu modes |
 | `src/gfx.rs` | `crates/rtm-ui/src/gfx.rs` | DirectWrite text, aligned tabular styles, and clipping, GDI bitmap access, pixel blending, and tests |
