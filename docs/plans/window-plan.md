@@ -611,12 +611,12 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 4.1: Estrarre la ricerca e le regole di scelta dalla CLI
 
-- **File** — Crea `crates/unhoard-app/src/duplicates.rs` e `duplicates/tests.rs`, `crates/unhoard-win/src/app_duplicates.rs`. Modifica `crates/unhoard/src/cli/{duplicates.rs,remove/copies.rs}`, `crates/unhoard-app/{Cargo.toml,src/lib.rs}` e `.github/workflows/app-macos.yml`.
+- **File** — Crea `crates/unhoard-app/src/duplicates.rs` e `duplicates/tests.rs`, `crates/unhoard-win/src/duplicates.rs`. Modifica `crates/unhoard/src/cli/{duplicates.rs,remove/copies.rs}`, `crates/unhoard-app/{Cargo.toml,src/lib.rs}` e `.github/workflows/app-macos.yml`.
 - **Produce** In `unhoard-app` l'ordine dei gruppi e delle copie e la regola dei gruppi sovrapposti. In `unhoard-win` la ricerca con esclusioni, lettori e impronte. Restano nella CLI domande, testo inglese e JSON.
 
-- [ ] **Passo 1:** Spostare funzioni e relativi test senza cambiarli. I test di testo, JSON e dialogo della CLI passano senza modifiche.
-- [ ] **Passo 2:** Eseguire i controlli del workspace e il job macOS.
-- [ ] **Passo 3:** Commit `Share the search for duplicates`.
+- [x] **Passo 1:** Spostare funzioni e relativi test senza cambiarli. I test di testo, JSON e dialogo della CLI passano senza modifiche.
+- [x] **Passo 2:** Eseguire i controlli del workspace e il job macOS.
+- [x] **Passo 3:** Commit `Share the search for duplicates`.
 
 ### Task 4.2: Cercare i duplicati accanto alla finestra
 

@@ -13,6 +13,7 @@ pub mod app_actions;
 pub mod app_host;
 mod app_suggest;
 pub mod display;
+pub mod duplicates;
 pub mod elevation;
 pub mod facts;
 pub mod fingerprints;
