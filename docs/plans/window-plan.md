@@ -639,7 +639,7 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 4.4: Anteprima delle immagini
 
-- **File** — Crea `crates/unhoard-win/src/act/preview.rs`. Modifica `crates/unhoard-app/src/{duplicates/seek,session,worker}.rs`. Il thread della finestra che la chiede arriva col task 4.5.
+- **File** — Crea `crates/unhoard-win/src/act/preview.rs`. Modifica `crates/unhoard-app/src/{duplicates/seek,session,worker}.rs`. Il thread sta nella logica comune (`duplicates/preview.rs`), così serve anche al Mac; la finestra la chiede dal task 4.5.
 - **Produce** Un'immagine ridotta posseduta per la riga corrente, con i componenti di Windows, annullata quando la riga cambia.
 
 - [x] **Passo 1:** Provare su immagini create dal test: formato valido, file troncato, dimensioni dichiarate enormi, file cambiato e segnaposto cloud, che non viene letto.
