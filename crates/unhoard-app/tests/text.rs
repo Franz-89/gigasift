@@ -3,7 +3,7 @@ use unhoard_app::host::LocalDateTime;
 use unhoard_app::removal::RemovalMode;
 use unhoard_app::suggest::Suggested;
 use unhoard_app::text::{Locale, TextKey, format_date, text};
-use unhoard_app::text::{level_title, suggestion_text};
+use unhoard_app::text::{SuggestNote, level_title, suggestion_text};
 use unhoard_rules::{Action, Evidence, Level, RuleId, Thresholds};
 
 #[test]
@@ -225,4 +225,19 @@ fn an_unchecked_use_is_said_and_never_called_safe() {
     );
     let titles = [Level::Safe, Level::Review].map(|level| level_title(Locale::It, level));
     assert_eq!(titles, ["Sicuri", "Da valutare"]);
+}
+
+#[test]
+fn the_page_of_suggestions_counts_one_and_many() {
+    use unhoard_app::suggest::SeekStep;
+    let say = |note| text(Locale::En, TextKey::Suggest(note));
+    assert!(say(SuggestNote::Preselected(1)).starts_with("1 safe item is"));
+    assert!(say(SuggestNote::Preselected(1200)).starts_with("1,200 safe items are"));
+    assert_eq!(
+        say(SuggestNote::Step(SeekStep::EstimatingZip {
+            number: 2,
+            of: 9
+        })),
+        "Estimating zip 2 of 9"
+    );
 }

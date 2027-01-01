@@ -9,6 +9,7 @@ mod menus;
 mod metrics;
 mod model;
 mod review;
+mod suggestions;
 mod theme;
 mod tooltip;
 mod uia;

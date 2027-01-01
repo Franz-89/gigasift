@@ -16,6 +16,7 @@ use unhoard_app::{
         FinalItem, FollowUp, FollowUpDetails, ItemFate, RemovalConsent, RemovalError, RemovalMode,
         RemovalResult, ResultItem, ReviewDetails, ReviewRefusal, ReviewRow, describe_plan,
     },
+    suggest::Suggester,
     text::{Locale, freed_fate},
 };
 #[cfg(windows)]
@@ -29,6 +30,9 @@ use unhoard_core::{
 #[cfg(windows)]
 #[path = "support/review.rs"]
 mod review;
+#[cfg(windows)]
+#[path = "support/suggestions.rs"]
+mod suggestions;
 #[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -295,7 +299,7 @@ impl Host for Fixture {
                 let mut name = tree.name(item.node).to_vec();
                 name.extend_from_slice(b".zip");
                 let parent = tree.parent(item.node).unwrap();
-                let mut zip = std::path::PathBuf::new();
+                let mut zip = Vec::new();
                 for part in tree
                     .path(parent)
                     .into_iter()
@@ -303,7 +307,7 @@ impl Host for Fixture {
                 {
                     zip.push(display_name(part));
                 }
-                row.archive = Some(zip);
+                row.archive = Some(zip.join("\\").into());
                 result.written += archive;
                 archives.push(Change::Set(OwnedRecord {
                     file_id: REVIEW_SAMPLE + 100 + self.archives_created,
@@ -413,6 +417,12 @@ impl Host for Fixture {
             self.edits.push((scan.target.clone(), changes));
         }
         Ok(true)
+    }
+
+    fn suggester(&self) -> Box<dyn Suggester> {
+        Box::new(suggestions::Demo {
+            step: Duration::from_secs(2),
+        })
     }
 
     fn action_history(&self) -> Result<History, HostError> {
@@ -708,6 +718,7 @@ fn scan(target: &ScanTarget, signals: ScanSignals, refresh: bool) -> Result<Open
         modified: 1_589_448_600,
         flags: Flags::default(),
     });
+    suggestions::add_items(&mut builder);
     progress.set_bytes_total(limit * 4096);
     for batch in 0..20 {
         check()?;

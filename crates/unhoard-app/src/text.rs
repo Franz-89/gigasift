@@ -9,7 +9,7 @@ use unhoard_actions::{
 use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
 
-pub use suggestion::{SuggestionText, level_title, suggestion_text};
+pub use suggestion::{SuggestNote, SuggestionText, level_title, suggestion_text};
 
 use crate::display::{self, unattributed};
 use crate::host::{LocalDateTime, VolumeSkipReason};
@@ -82,6 +82,7 @@ pub enum TextKey {
     SelectionCleared,
     SelectedItems(u64),
     Review,
+    Suggest(SuggestNote),
     ReviewBack,
     ReviewMode(RemovalMode),
     ReviewModeChoice,
@@ -117,6 +118,7 @@ pub enum TextKey {
 
 pub fn text(locale: Locale, key: TextKey) -> String {
     let (it, en) = match key {
+        TextKey::Suggest(note) => return suggestion::suggest_note(locale, note),
         TextKey::AccessDescending(true) => ("ordine decrescente", "descending order"),
         TextKey::AccessDescending(false) => ("ordine crescente", "ascending order"),
         TextKey::AccessRefreshReady => ("Aggiornamento completato.", "Refresh complete."),

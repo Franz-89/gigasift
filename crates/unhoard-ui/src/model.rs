@@ -8,15 +8,17 @@ use unhoard_app::{
     Submit, ViewState, WindowApp,
     host::ScanTarget,
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
-    text::{Locale, TextKey, text},
+    suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
+    text::{Locale, SuggestNote, TextKey, text},
 };
 use unhoard_core::scan::Method;
 
 use crate::{
-    background::{EVENT_BATCH, ShellRequest},
+    background::{EVENT_BATCH, ShellRequest, ShellTask},
     grid::{PageWindow, Scroll},
     input::{Focus, next_sort},
     review::{Review, ReviewControl, ReviewInput, ReviewWork, StopRequest},
+    suggestions::{SuggestionList, notes, row_at},
 };
 
 const RETURN_PAUSE: Duration = Duration::from_secs(3);
@@ -182,6 +184,7 @@ pub(crate) struct Model {
     refreshing: bool,
     last_refresh: Option<Instant>,
     folder_position: (u64, u64),
+    pub suggestions: SuggestionList,
 }
 
 impl Model {
@@ -212,7 +215,28 @@ impl Model {
             refresh_pending: false,
             last_refresh: None,
             folder_position: (0, 0),
+            suggestions: SuggestionList::default(),
         }
+    }
+
+    /// The page of the suggestions is shown in place of the folders.
+    pub fn suggesting(&self) -> bool {
+        self.suggestions.active && self.folders()
+    }
+
+    pub fn suggestion_page(&self) -> Option<&SuggestionPage> {
+        match &self.view.suggestions {
+            Suggestions::Found(page) => Some(page),
+            _ => None,
+        }
+    }
+
+    pub fn can_suggest(&self) -> bool {
+        self.review.is_none()
+            && self.folders()
+            && !self.view.previous
+            && !self.view.result_refreshing
+            && matches!(self.view.phase, Phase::Ready | Phase::Saving)
     }
 
     pub fn busy(&self) -> bool {
@@ -246,6 +270,7 @@ impl Model {
 
     pub fn can_sort(&self) -> bool {
         self.folders()
+            && !self.suggesting()
             && !self.removing()
             && !self.view.result_refreshing
             && !self.cancellable()
@@ -256,7 +281,7 @@ impl Model {
         self.review.is_none() && self.folders() && !self.previous() && !self.waiting_query
     }
 
-    fn usable_generation(&self) -> Option<u64> {
+    pub fn usable_generation(&self) -> Option<u64> {
         self.view
             .scan
             .filter(|scan| {
@@ -320,8 +345,13 @@ impl Model {
                 && self.view.error != Some(Problem::WorkerStopped),
             search: self.search_active,
             can_search: self.can_search(),
-            can_use_rows: self.can_use_rows(),
+            can_use_rows: self.can_use_rows() && !self.suggesting(),
             current: self.current,
+            suggesting: self.suggesting(),
+            suggestion: self
+                .suggestion_page()
+                .filter(|page| page.total > 0)
+                .map(|page| (page.id, self.suggestions.current)),
         }
     }
 
@@ -388,6 +418,11 @@ impl Model {
             .into_iter()
             .map(|key| text(self.locale, key))
             .collect();
+        if self.suggesting()
+            && let Some(page) = self.suggestion_page()
+        {
+            messages.extend(notes(page).map(|key| text(self.locale, key)));
+        }
         messages.extend(self.selection_notice.clone());
         messages
     }
@@ -454,6 +489,7 @@ impl Model {
         self.waiting_query = false;
         self.search_text.clear();
         self.folder_position = (0, 0);
+        self.suggestions = SuggestionList::default();
     }
 
     fn apply(&mut self, event: &Event, mut view: ViewState, now: Instant) -> bool {
@@ -478,6 +514,15 @@ impl Model {
                 self.refreshing = false;
             }
             Event::Search { current, .. } if !self.waiting_query => self.current = *current,
+            Event::Suggestions { .. } => {
+                if let Suggestions::Found(page) = &self.view.suggestions {
+                    let first = self.suggestions.receive(page);
+                    if first && page.summary.preselected > 0 {
+                        let note = SuggestNote::Preselected(page.summary.preselected);
+                        self.selection_notice = Some(text(self.locale, TextKey::Suggest(note)));
+                    }
+                }
+            }
             Event::Covered(message) => self.selection_notice = Some(message.clone()),
             Event::ReviewPage(_) => {
                 if let Some(review) = &mut self.review {
@@ -573,6 +618,7 @@ impl Model {
     }
 
     fn close_review(&mut self) {
+        self.suggestions.forget_request();
         if let Some(review) = self.review.take() {
             self.focus = review.return_focus;
             self.review = review.behind.map(|result| *result);
@@ -641,11 +687,17 @@ impl Controller {
         let refreshes = command == Command::Refresh;
         let changes_selection = matches!(
             command,
-            Command::ToggleChecked { .. } | Command::ClearSelection { .. }
+            Command::ToggleChecked { .. }
+                | Command::ClearSelection { .. }
+                | Command::ToggleSuggestion { .. }
         );
         let sorts = matches!(command, Command::SetSort(_));
         let changes_projection = matches!(command, Command::SetOpen { .. });
-        let starts_review = matches!(command, Command::Review { .. } | Command::FollowUp { .. });
+        let starts_review = matches!(
+            command,
+            Command::Review { .. } | Command::ReviewSuggestedZip { .. } | Command::FollowUp { .. }
+        );
+        let seeks = matches!(command, Command::Suggest { .. } | Command::CancelSuggest);
         let starts_journal = matches!(command, Command::Journal { .. });
         let closes_result = matches!(command, Command::CloseResult(_));
         let search = match &command {
@@ -661,6 +713,9 @@ impl Controller {
         }
         if result != Submit::Accepted {
             return result;
+        }
+        if seeks {
+            model.view.suggestions = app.view().suggestions;
         }
         if starts_review && let Some(review) = &mut model.review {
             review.id = app.review_id();
@@ -871,12 +926,136 @@ impl Controller {
             !matches!(
                 command,
                 Command::Review { .. }
+                    | Command::ReviewSuggestedZip { .. }
                     | Command::FollowUp { .. }
                     | Command::ReviewPage { .. }
                     | Command::AnswerReview { .. }
             )
         });
         self.app.cancel_review();
+        self.seek();
+    }
+
+    pub fn show_tab(&mut self, suggestions: bool) {
+        self.model.suggestions.active = suggestions;
+        self.seek();
+    }
+
+    /// Looks for suggestions if their page is open and nobody has looked yet.
+    fn seek(&mut self) {
+        if self.model.suggesting() && self.model.view.suggestions == Suggestions::None {
+            self.suggest();
+        }
+    }
+
+    pub fn suggest(&mut self) {
+        let waiting = |command: &Command| matches!(command, Command::Suggest { .. });
+        if self.model.can_suggest() && !self.actions.0.iter().any(waiting) {
+            let limit = self.model.suggestions.scroll.limit;
+            self.command(Command::Suggest { limit });
+        }
+    }
+
+    pub fn stop_suggesting(&mut self) {
+        self.command(Command::CancelSuggest);
+    }
+
+    pub fn request_suggestions(&mut self) {
+        if let Suggestions::Found(page) = &self.model.view.suggestions
+            && let Some(viewport) = self.model.suggestions.request(page)
+        {
+            let id = page.id;
+            self.command(Command::SuggestPage { id, viewport });
+        }
+    }
+
+    pub fn suggestion_geometry(&mut self, limit: u16) {
+        self.model.suggestions.resize(limit);
+        self.request_suggestions();
+    }
+
+    pub fn move_suggestion(&mut self, movement: RowMove) {
+        if let Suggestions::Found(page) = &self.model.view.suggestions {
+            self.model.suggestions.navigate(movement, page);
+            self.request_suggestions();
+        }
+    }
+
+    /// Makes the row current. Fails if the list is of another search.
+    pub fn choose_suggestion(&mut self, id: SuggestId, rank: u64) -> bool {
+        let Suggestions::Found(page) = &self.model.view.suggestions else {
+            return false;
+        };
+        if page.id != id || rank >= page.total {
+            return false;
+        }
+        self.model.suggestions.set_current(rank, page);
+        self.request_suggestions();
+        true
+    }
+
+    fn suggestion(&self, rank: u64) -> Option<&SuggestionRow> {
+        row_at(self.model.suggestion_page()?, rank)
+    }
+
+    pub fn check_suggestion(&mut self, id: SuggestId, rank: u64) {
+        if !self.model.can_use_rows() || !self.choose_suggestion(id, rank) {
+            return;
+        }
+        let (index, item) = match self.suggestion(rank) {
+            Some(SuggestionRow::Suggestion(suggested)) => (suggested.index, None),
+            Some(SuggestionRow::Item {
+                suggestion, item, ..
+            }) => (*suggestion, Some(*item)),
+            _ => return,
+        };
+        self.command(Command::ToggleSuggestion { id, index, item });
+    }
+
+    pub fn open_suggestion(&mut self, id: SuggestId, rank: u64, open: Option<bool>) {
+        if !self.choose_suggestion(id, rank) {
+            return;
+        }
+        match self.suggestion(rank) {
+            Some(SuggestionRow::Suggestion(suggested)) => {
+                let open = open.unwrap_or(!suggested.open);
+                if open != suggested.open {
+                    let command = Command::SetSuggestionOpen {
+                        id,
+                        index: suggested.index,
+                        open,
+                        viewport: self.model.suggestions.viewport(),
+                    };
+                    self.command(command);
+                }
+            }
+            // As in a tree, back to what holds the item.
+            Some(SuggestionRow::Item { item, .. }) if open == Some(false) => {
+                let parent = rank - u64::from(*item) - 1;
+                self.choose_suggestion(id, parent);
+            }
+            _ => {}
+        }
+    }
+
+    /// Reviews the zips of one suggestion, without what is selected.
+    pub fn start_suggested_zip(&mut self, id: SuggestId, index: u32) {
+        let model = &mut self.model;
+        let Some(generation) = model.usable_generation() else {
+            return;
+        };
+        let mut review = Review::new(RemovalMode::Zip.into(), Focus::SuggestAction, None);
+        review.suggested = true;
+        model.review = Some(review);
+        model.review_notice = None;
+        model.focus = Focus::Review(ReviewControl::Back);
+        model.keyboard_focus = true;
+        self.command(Command::ReviewSuggestedZip {
+            generation,
+            id,
+            index,
+            limit: 0,
+        });
     }
 
     pub fn close_result(&mut self, now: Instant) {
@@ -899,6 +1078,7 @@ impl Controller {
         {
             self.refresh(RefreshTrigger::Manual, now);
         }
+        self.seek();
     }
 
     pub fn confirm_review(&mut self, id: ReviewId) {
@@ -1023,7 +1203,12 @@ impl Controller {
                 && model.view.error.is_none()
                 && matches!(model.view.target, Some(ScanTarget::Volume { .. })),
             busy: model.busy() || self.actions.0.contains(&Command::Refresh),
-            has_selection: model.view.selection.count > 0 || model.review.is_some(),
+            has_selection: model.view.selection.count > 0
+                || model.review.is_some()
+                || matches!(
+                    model.view.suggestions,
+                    Suggestions::Seeking(_) | Suggestions::Found(_)
+                ),
             since_refresh: model
                 .last_refresh
                 .map(|end| now.saturating_duration_since(end)),
@@ -1114,9 +1299,11 @@ impl Controller {
             {
                 shell.push(ShellRequest {
                     session: envelope.session,
-                    parts,
-                    folder,
-                    action,
+                    task: ShellTask::Path {
+                        parts,
+                        folder,
+                        action,
+                    },
                 });
             } else {
                 correct |= self.model.apply(&envelope.event, self.app.view(), now);
@@ -1134,6 +1321,7 @@ impl Controller {
             self.model.refresh_pending = false;
             self.refresh(RefreshTrigger::Manual, now);
         }
+        self.seek();
         (dirty, remaining == 0, shell)
     }
 }

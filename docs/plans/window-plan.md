@@ -564,12 +564,12 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 3.5: Scheda Suggerimenti
 
-- **File** — Crea `crates/unhoard-ui/src/suggestions.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,uia}.rs`, `model/fixture.rs` ed `examples/window_fixture.rs`.
+- **File** — Crea `crates/unhoard-ui/src/suggestions.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,uia,background,grid,review}.rs`, `model/fixture.rs`, `examples/window_fixture.rs` (con `examples/support/suggestions.rs`), i testi in `crates/unhoard-app/src/text/` e `crates/unhoard-win/src/shell.rs` per aprire il Cestino.
 
-- [ ] **Passo 1:** Disegnare le schede e i tre gruppi con motivo, conseguenza, spazio, caselle ed elementi apribili. Coprire attesa, annullamento, nessun suggerimento ed errore.
-- [ ] **Passo 2:** Verificare mouse, tastiera, UIA, tema chiaro e scuro, contrasto elevato, finestra stretta e scala `150%`. Il passaggio tra schede conserva fuoco e posizione.
-- [ ] **Passo 3:** Dare alla demo suggerimenti inventati di tutti i livelli, uno zip che aspetta e una ricerca lenta da annullare.
-- [ ] **Passo 4:** Commit `Show suggestions in the window`.
+- [x] **Passo 1:** Disegnare le schede e i tre gruppi con motivo, conseguenza, spazio, caselle ed elementi apribili. Coprire attesa, annullamento, nessun suggerimento ed errore.
+- [x] **Passo 2:** Verificare mouse, tastiera, UIA, tema chiaro e scuro, contrasto elevato, finestra stretta e scala `150%`. Il passaggio tra schede conserva fuoco e posizione.
+- [x] **Passo 3:** Dare alla demo suggerimenti inventati di tutti i livelli, uno zip che aspetta e una ricerca lenta da annullare.
+- [x] **Passo 4:** Commit `Show suggestions in the window`.
 
 ### Task 3.6: Fatti di Windows
 

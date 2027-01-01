@@ -443,6 +443,7 @@ dependencies = [
  "unhoard-archive",
  "unhoard-core",
  "unhoard-dupes",
+ "unhoard-rules",
  "unhoard-win",
  "windows",
  "windows-core",

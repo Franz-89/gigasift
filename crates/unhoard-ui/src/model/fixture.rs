@@ -47,6 +47,9 @@ struct ReviewFixture {
     followed: Arc<Mutex<Vec<FollowUp>>>,
 }
 
+#[path = "../../examples/support/suggestions.rs"]
+mod suggestions;
+
 #[derive(Default)]
 pub(crate) struct Fixture {
     gate: Option<Arc<AtomicBool>>,
@@ -62,9 +65,18 @@ pub(crate) struct Fixture {
     selection_folders: bool,
     removal: Option<ReviewFixture>,
     refresh_works: bool,
+    suggestions: bool,
+    /// For each question of a search for suggestions.
+    suggestion_step: Duration,
 }
 
 impl Host for Fixture {
+    fn suggester(&self) -> Box<dyn unhoard_app::suggest::Suggester> {
+        Box::new(suggestions::Demo {
+            step: self.suggestion_step,
+        })
+    }
+
     fn volumes(&mut self) -> VolumeListing {
         let mut volumes = vec![VolumeInfo {
             key: VolumeKey::new(1),
@@ -124,6 +136,9 @@ impl Host for Fixture {
             }
         }
         let mut builder = TreeBuilder::new(1, b"Sample archive from the winter workshop");
+        if self.suggestions {
+            suggestions::add_items(&mut builder);
+        }
         if let Some(count) = self.wide_rows {
             for id in 2..count + 2 {
                 let name = if self.removal.is_some() && id == count + 1 {
@@ -1161,6 +1176,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     .chain(results)
     .chain(finals)
     .chain(journals)
+    .chain(suggestion_pictures(locale))
     .collect()
 }
 
@@ -2496,4 +2512,289 @@ fn pictures() {
             times[37].as_secs_f64() * 1000.0
         );
     }
+}
+
+fn suggestions_controller(locale: Locale, step: Duration) -> Controller {
+    let mut controller = create(
+        locale,
+        Fixture {
+            suggestions: true,
+            suggestion_step: step,
+            refresh_works: true,
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    controller
+}
+
+/// Lays the window out as its size asks, until the page on it is the one it asks for.
+fn laid_out(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Layout {
+    let dpi = crate::metrics::Dpi::new(96);
+    let mut measure = crate::gfx::Text::new().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let layout = crate::chrome::Layout::for_controller(size, dpi, controller, &mut measure);
+        let list = &controller.model.suggestions;
+        let ready = controller.model.suggestion_page().is_none_or(|page| {
+            let needed = (page.total - list.scroll.first).min(list.scroll.limit.into());
+            page.first == list.scroll.first && page.rows.len() as u64 >= needed
+        });
+        if ready {
+            return layout;
+        }
+        assert!(Instant::now() < deadline, "the page did not arrive");
+        controller.events(Instant::now());
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn found(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Layout {
+    controller.show_tab(true);
+    until(controller, |model| model.suggestion_page().is_some());
+    laid_out(controller, size)
+}
+
+/// The rank of the first row of this rule.
+fn rank_of(controller: &Controller, rule: unhoard_rules::RuleId, waits: bool) -> u64 {
+    let page = controller.model.suggestion_page().unwrap();
+    let slot = page.rows.iter().position(|row| {
+        matches!(row, unhoard_app::suggest::SuggestionRow::Suggestion(suggested)
+            if suggested.rule == rule && (suggested.waits_for > 0) == waits)
+    });
+    page.first + slot.expect("row on the page") as u64
+}
+
+fn suggestion_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
+    use unhoard_rules::RuleId;
+    let tall = (1000, 2000);
+    let mut pictures = Vec::new();
+    for scene in ["suggestions", "suggestions-narrow", "suggestions-zip"] {
+        let mut controller = suggestions_controller(locale, Duration::ZERO);
+        found(&mut controller, tall);
+        let id = controller.model.suggestion_page().unwrap().id;
+        if scene == "suggestions-zip" {
+            let rank = rank_of(&controller, RuleId::StillFolders, true);
+            controller.choose_suggestion(id, rank);
+        } else {
+            let rank = rank_of(&controller, RuleId::TempFiles, false);
+            controller.open_suggestion(id, rank, Some(true));
+            until(&mut controller, |model| {
+                model.suggestion_page().is_some_and(|page| page.total > 13)
+            });
+        }
+        controller.model.keyboard_focus = true;
+        let size = picture_size(scene, crate::metrics::Dpi::new(96));
+        laid_out(&mut controller, size);
+        pictures.push((scene, controller.model.clone()));
+    }
+    let mut seeking = suggestions_controller(locale, Duration::from_secs(5));
+    seeking.show_tab(true);
+    until(&mut seeking, |model| {
+        use unhoard_app::suggest::{SeekStep, Suggestions};
+        matches!(
+            model.view.suggestions,
+            Suggestions::Seeking(SeekStep::CheckingUse { .. })
+        )
+    });
+    pictures.push(("suggestions-seeking", seeking.model.clone()));
+    seeking.stop_suggesting();
+    pictures.push(("suggestions-stopped-narrow", seeking.model.clone()));
+    pictures
+}
+
+#[test]
+fn the_tab_of_suggestions_keeps_the_place_of_the_folders() {
+    use crate::chrome::Hit;
+    use crate::uia::AccessId;
+    use unhoard_app::suggest::Suggestions;
+
+    let size = (900, 700);
+    let mut controller = suggestions_controller(Locale::En, Duration::ZERO);
+    assert_eq!(controller.model.view.suggestions, Suggestions::None);
+    let row = controller.model.pages.row(1).unwrap().key;
+    controller.command(Command::SetCurrent(row));
+    until(&mut controller, |model| model.current == Some(row));
+
+    let layout = found(&mut controller, size);
+    let model = &controller.model;
+    assert!(model.notice_messages()[0].starts_with("4 safe items are now selected"));
+    assert_eq!(model.view.selection.count, 4);
+    let order = layout.focus_order(model);
+    assert!(!order.iter().any(|focus| matches!(focus, Focus::Header(_))));
+    assert!(order.contains(&Focus::FoldersTab) && order.contains(&Focus::List));
+    assert!(layout.focus_hit(model, Focus::FoldersTab) == Some(Hit::Tab(false)));
+
+    let snapshot = accessible_picture(model, &layout, crate::metrics::Dpi::new(96), size);
+    let tab = snapshot
+        .node(AccessId::Control(Focus::SuggestionsTab))
+        .unwrap();
+    assert!(tab.current && tab.parent == AccessId::Tabs);
+    assert_eq!(snapshot.total, model.suggestions.scroll.total);
+    let id = model.suggestion_page().unwrap().id;
+    let first = snapshot.node(AccessId::SuggestionRow(id, 1)).unwrap();
+    assert!(first.current && first.open == Some(false));
+    assert!(first.name.starts_with("Temporary files"));
+    let check = snapshot.node(AccessId::SuggestionCheck(id, 1)).unwrap();
+    assert_eq!(check.check, CheckState::Checked);
+    // Nothing can be checked on a heading.
+    assert!(snapshot.node(AccessId::SuggestionCheck(id, 0)).is_none());
+
+    controller.show_tab(false);
+    let layout = laid_out(&mut controller, size);
+    assert!(layout.suggestions.is_none());
+    assert_eq!(controller.model.current, Some(row));
+    controller.show_tab(true);
+    assert_eq!(controller.model.suggestion_page().unwrap().id, id);
+}
+
+#[test]
+fn keys_move_open_and_check_the_suggestions() {
+    use crate::input::{InputIntent, Key, key_intent};
+    use unhoard_app::{RowMove, suggest::SuggestionRow};
+
+    let mut controller = suggestions_controller(Locale::En, Duration::ZERO);
+    let size = (900, 900);
+    found(&mut controller, size);
+    let id = controller.model.suggestion_page().unwrap().id;
+    controller.model.focus = Focus::List;
+    let intent = |controller: &Controller, key| key_intent(key, controller.model.input_state());
+    assert_eq!(
+        intent(&controller, Key::Move(RowMove::Right)),
+        Some(InputIntent::SuggestOpen(id, 1, Some(true)))
+    );
+    assert_eq!(
+        intent(&controller, Key::Space),
+        Some(InputIntent::SuggestCheck(id, 1))
+    );
+    assert_eq!(intent(&controller, Key::ContextMenu), None);
+    assert_eq!(intent(&controller, Key::Escape), None);
+
+    controller.open_suggestion(id, 1, Some(true));
+    until(&mut controller, |model| {
+        let page = model.suggestion_page().unwrap();
+        matches!(page.rows[2], SuggestionRow::Item { .. })
+    });
+    controller.move_suggestion(RowMove::Down);
+    controller.check_suggestion(id, 2);
+    until(&mut controller, |model| model.view.selection.count == 3);
+    until(&mut controller, |model| {
+        matches!(&model.suggestion_page().unwrap().rows[1],
+            SuggestionRow::Suggestion(group) if group.check == CheckState::Mixed)
+    });
+    assert!(controller.model.notice_messages().is_empty());
+
+    // Left goes back to the group, then closes it.
+    controller.move_suggestion(RowMove::Down);
+    controller.open_suggestion(id, 3, Some(false));
+    assert_eq!(controller.model.suggestions.current, 1);
+    let total = controller.model.suggestions.scroll.total;
+    controller.open_suggestion(id, 1, Some(false));
+    until(&mut controller, |model| {
+        model.suggestions.scroll.total < total
+    });
+
+    controller.move_suggestion(RowMove::End);
+    let last = controller.model.suggestions.scroll.total - 1;
+    assert_eq!(controller.model.suggestions.current, last);
+    laid_out(&mut controller, size);
+    // Rows of another search are refused.
+    let before = controller.model.view.selection.count;
+    controller.refresh(RefreshTrigger::Manual, Instant::now());
+    until(&mut controller, |model| {
+        model.suggestion_page().is_some_and(|page| page.id != id)
+    });
+    assert!(!controller.choose_suggestion(id, 1));
+    assert_eq!(before, 3);
+    assert_eq!(controller.model.view.selection.count, 4);
+}
+
+#[test]
+fn a_suggested_zip_has_its_own_button_and_waits_for_what_goes_first() {
+    use crate::chrome::Hit;
+    use crate::review::ReviewControl;
+    use crate::suggestions::SuggestAction;
+    use unhoard_rules::RuleId;
+
+    let size = (900, 1400);
+    let mut controller = suggestions_controller(Locale::En, Duration::ZERO);
+    found(&mut controller, size);
+    let id = controller.model.suggestion_page().unwrap().id;
+    let mut at = |waits| {
+        let rank = rank_of(&controller, RuleId::StillFolders, waits);
+        controller.choose_suggestion(id, rank);
+        let layout = laid_out(&mut controller, size);
+        layout.focus_hit(&controller.model, Focus::SuggestAction)
+    };
+    assert!(at(true).is_none());
+    let Some(Hit::Suggest(SuggestAction::Zip(zip, index))) = at(false) else {
+        panic!("expected the button of the zip");
+    };
+    controller.start_suggested_zip(zip, index);
+    let review = controller.model.review.as_ref().unwrap();
+    assert!(review.id.is_some() && review.suggested);
+    let layout = laid_out(&mut controller, size);
+    let order = layout.focus_order(&controller.model);
+    let mode = |focus: &Focus| matches!(focus, Focus::Review(ReviewControl::Mode(_)));
+    assert!(!order.iter().any(mode));
+    controller.leave_review();
+    assert_eq!(controller.model.focus, Focus::SuggestAction);
+    assert_eq!(controller.model.view.selection.count, 4);
+}
+
+#[test]
+fn a_stopped_search_offers_to_start_again() {
+    use crate::chrome::Hit;
+    use crate::suggestions::SuggestAction;
+    use unhoard_app::suggest::Suggestions;
+
+    let size = (450, 670);
+    let mut controller = suggestions_controller(Locale::En, Duration::from_secs(8));
+    controller.show_tab(true);
+    assert!(matches!(
+        controller.model.view.suggestions,
+        Suggestions::Seeking(_)
+    ));
+    let layout = laid_out(&mut controller, size);
+    let action = layout.focus_hit(&controller.model, Focus::SuggestAction);
+    assert!(action == Some(Hit::Suggest(SuggestAction::Stop)));
+    controller.stop_suggesting();
+    controller.events(Instant::now());
+    // It does not start again by itself.
+    assert_eq!(controller.model.view.suggestions, Suggestions::Stopped);
+    let layout = laid_out(&mut controller, size);
+    let action = layout.focus_hit(&controller.model, Focus::SuggestAction);
+    assert!(action == Some(Hit::Suggest(SuggestAction::Search)));
+    controller.suggest();
+    assert!(matches!(
+        controller.model.view.suggestions,
+        Suggestions::Seeking(_)
+    ));
+}
+
+#[test]
+fn the_mouse_checks_opens_and_chooses_and_a_lost_button_gives_the_focus_to_the_list() {
+    use crate::{input::InputIntent, metrics::Point, window::recover_focus};
+
+    let size = (900, 900);
+    let mut controller = suggestions_controller(Locale::En, Duration::ZERO);
+    let layout = found(&mut controller, size);
+    let list = layout.suggestions.as_ref().unwrap();
+    let page = controller.model.suggestion_page().unwrap();
+    // The second row, the first that is not a heading.
+    let y = list.body.top + 66.0;
+    let at = |x: f32, double| {
+        let x = list.body.left + x;
+        list.intent(page, Point { x, y }, double)
+    };
+    assert_eq!(at(10.0, false), Some(InputIntent::SuggestCheck(page.id, 1)));
+    assert_eq!(at(10.0, true), None);
+    let open = Some(InputIntent::SuggestOpen(page.id, 1, None));
+    assert_eq!(at(38.0, false), open);
+    assert_eq!(at(200.0, true), open);
+    assert_eq!(at(200.0, false), Some(InputIntent::SuggestRow(page.id, 1)));
+
+    controller.model.focus = Focus::SuggestAction;
+    assert!(!recover_focus(&layout, &mut controller.model));
+    assert_eq!(controller.model.focus, Focus::List);
 }

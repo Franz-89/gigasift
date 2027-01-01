@@ -242,6 +242,24 @@ pub fn open_in_explorer(parts: &[Vec<u8>], folder: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Shows the Recycle Bin of Windows, where the user can look at it and empty it.
+pub fn open_recycle_bin() -> io::Result<()> {
+    let _apartment = Apartment::enter()?;
+    let mut request = Shell::SHELLEXECUTEINFOW {
+        cbSize: size_of::<Shell::SHELLEXECUTEINFOW>() as u32,
+        fMask: Shell::SEE_MASK_NOASYNC | Shell::SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: w!("shell:RecycleBinFolder"),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: The request and its static, terminated strings stay live through the call.
+    if unsafe { Shell::ShellExecuteExW(&mut request) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn same_shell_path(returned: &OsStr, path: &[u16]) -> bool {
     let returned = verbatim(Path::new(returned));
     let expected = OsString::from_wide(&path[..path.len() - 1]);

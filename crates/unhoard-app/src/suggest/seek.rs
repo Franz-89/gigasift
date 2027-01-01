@@ -60,6 +60,12 @@ impl Suggester for NoSuggester {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SuggestId(pub(crate) u64);
 
+impl SuggestId {
+    pub fn serial(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SeekStep {
     /// The rules are at work.
