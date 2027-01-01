@@ -392,6 +392,7 @@ dependencies = [
 name = "unhoard-app"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "unhoard-actions",
  "unhoard-archive",
  "unhoard-core",

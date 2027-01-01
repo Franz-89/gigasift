@@ -58,18 +58,13 @@ pub(crate) fn start(
     host: Box<dyn Host>,
     locale: Locale,
     inbox: Receiver<Action>,
-    outbox: Sender<Envelope>,
-    wake: Box<dyn Fn() + Send>,
+    events: Arc<Publisher>,
     shared: Arc<Shared>,
     clock: ProgressClock,
 ) -> io::Result<Thread> {
     let handle = thread::Builder::new()
         .name("unhoard-worker".into())
         .spawn(move || {
-            let events = Publisher {
-                outbox,
-                wake: Mutex::new(wake),
-            };
             let result = catch_unwind(AssertUnwindSafe(|| {
                 Worker {
                     host,
@@ -120,13 +115,20 @@ pub(crate) fn start(
     Ok(handle.thread().clone())
 }
 
-struct Publisher {
+pub(crate) struct Publisher {
     outbox: Sender<Envelope>,
     wake: Mutex<Box<dyn Fn() + Send>>,
 }
 
 impl Publisher {
-    fn emit(&self, session: u64, event: Event) {
+    pub fn new(outbox: Sender<Envelope>, wake: Box<dyn Fn() + Send>) -> Self {
+        Self {
+            outbox,
+            wake: Mutex::new(wake),
+        }
+    }
+
+    pub fn emit(&self, session: u64, event: Event) {
         if self.outbox.send(Envelope { session, event }).is_ok() {
             let wake = self.wake.lock().unwrap_or_else(|error| error.into_inner());
             wake();

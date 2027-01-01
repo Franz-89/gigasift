@@ -1,5 +1,6 @@
 use super::*;
 use crate::host::{HostError, LocalDateTime, OpenedScan, ScanSignals};
+use crate::settings::NoStore;
 use std::time::Duration;
 use unhoard_core::scan::Method;
 
@@ -21,6 +22,7 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
         request: 0,
         query_revision: 0,
         viewport: None,
+        saver: Saver::start(Box::new(NoStore), |_| {}).unwrap(),
     };
     (app, inbox, outbox)
 }

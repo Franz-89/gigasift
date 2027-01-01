@@ -16,9 +16,10 @@ use crate::removal::{
 };
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::selection::SelectionSummary;
+use crate::settings::{Saver, SettingChange, Settings, SettingsNotice};
 use crate::suggest::{SeekStep, SuggestId, Suggestions};
 use crate::text::{Locale, TextKey, text};
-use crate::worker::ProgressClock;
+use crate::worker::{ProgressClock, Publisher};
 
 const ACTION_CAPACITY: usize = 32;
 const REVIEW_TAKEN: u64 = u64::MAX;
@@ -327,6 +328,8 @@ pub enum Event {
         folder: bool,
         action: PathAction,
     },
+    /// Whether the last changes of the settings were saved.
+    SettingsSaved(bool),
     Stopped,
 }
 
@@ -361,6 +364,8 @@ pub struct ViewState {
     pub error: Option<Problem>,
     /// A failed refresh left no scan to display.
     pub no_scan_to_show: bool,
+    pub settings: Arc<Settings>,
+    pub settings_notice: Option<SettingsNotice>,
 }
 
 impl ViewState {
@@ -408,10 +413,11 @@ pub struct WindowApp {
     request: u64,
     query_revision: u64,
     viewport: Option<ViewportRequest>,
+    saver: Saver,
 }
 
-/// Starts the worker. The wake function runs on a worker thread after an event
-/// is queued. It must return at once.
+/// Loads the settings and starts the worker. The wake function runs on another thread after an
+/// event is queued. It must return at once.
 pub fn start_worker(
     host: Box<dyn Host>,
     locale: Locale,
@@ -421,7 +427,7 @@ pub fn start_worker(
 }
 
 fn start_with_clock(
-    host: Box<dyn Host>,
+    mut host: Box<dyn Host>,
     locale: Locale,
     wake: Box<dyn Fn() + Send>,
     clock: ProgressClock,
@@ -429,17 +435,25 @@ fn start_with_clock(
     let shared = Arc::new(Shared::default());
     let (actions, inbox) = mpsc::channel();
     let (outbox, events) = mpsc::channel();
-    let worker = crate::worker::start(
-        host,
-        locale,
-        inbox,
-        outbox,
-        wake,
-        Arc::clone(&shared),
-        clock,
-    )?;
+    let publisher = Arc::new(Publisher::new(outbox, wake));
+    let mut store = host.settings_store();
+    let loaded = store.load();
+    let saver = {
+        // The wake function goes away with the worker, as the window then expects no more events.
+        let publisher = Arc::downgrade(&publisher);
+        Saver::start(store, move |saved| {
+            if let Some(publisher) = publisher.upgrade() {
+                publisher.emit(0, Event::SettingsSaved(saved));
+            }
+        })?
+    };
+    let worker = crate::worker::start(host, locale, inbox, publisher, Arc::clone(&shared), clock)?;
     Ok(WindowApp {
-        view: ViewState::default(),
+        view: ViewState {
+            settings_notice: loaded.is_err().then_some(SettingsNotice::StartedAnew),
+            settings: Arc::new(loaded.unwrap_or_default()),
+            ..ViewState::default()
+        },
         sort: SortOrder::default(),
         shared,
         actions,
@@ -453,6 +467,7 @@ fn start_with_clock(
         request: 0,
         query_revision: 0,
         viewport: None,
+        saver,
     })
 }
 
@@ -724,6 +739,18 @@ impl WindowApp {
         Submit::Accepted
     }
 
+    /// In force at once, whatever the worker is doing, and saved soon after.
+    pub fn change_setting(&mut self, change: SettingChange) {
+        let mut settings = Settings::clone(&self.view.settings);
+        settings.change(change);
+        if settings == *self.view.settings {
+            return;
+        }
+        self.view.settings = Arc::new(settings);
+        let sent = self.saver.save(Arc::clone(&self.view.settings));
+        self.view.settings_notice = (!sent).then_some(SettingsNotice::NotSaved);
+    }
+
     pub fn cancel(&mut self) {
         if !self.invalidate_review()
             && let Some((_, progress)) = &self.review
@@ -820,6 +847,7 @@ impl WindowApp {
                 Event::ActionSpace
                 | Event::Volumes { .. }
                 | Event::JournalPage(_)
+                | Event::SettingsSaved(_)
                 | Event::Stopped => {
                     envelope.session = self.view.session;
                 }
@@ -971,6 +999,9 @@ impl WindowApp {
             | Event::RowPath { .. }
             | Event::Preview { .. }
             | Event::Covered(_) => {}
+            Event::SettingsSaved(saved) => {
+                self.view.settings_notice = (!saved).then_some(SettingsNotice::NotSaved);
+            }
             Event::Volumes { listing, elevated } => {
                 self.view.volumes = listing.clone();
                 self.view.elevated = *elevated;

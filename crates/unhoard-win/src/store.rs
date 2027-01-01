@@ -543,18 +543,19 @@ fn file_name(volume_id: u64) -> String {
     format!("{volume_id:016x}.unhd")
 }
 
-/// Whether the name is that of a provisional file of [`replace_private`], for a saved scan or
-/// saved fingerprints.
+/// Whether the name is that of a provisional file of [`replace_private`], for a saved scan,
+/// saved fingerprints or the settings.
 fn is_provisional(name: &str) -> bool {
     let Some((id, rest)) = name.strip_suffix(".tmp").and_then(|name| {
         name.split_once(".unhd.")
             .or_else(|| name.split_once(".unhf."))
+            .or_else(|| name.split_once(".json."))
     }) else {
         return false;
     };
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    id.len() == 16
-        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    let of_volume = id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (of_volume || matches!(id, "settings" | "settings-unusable"))
         && rest.split('-').count() == 3
         && rest.split('-').all(digits)
 }

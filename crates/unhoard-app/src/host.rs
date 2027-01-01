@@ -12,6 +12,7 @@ use crate::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
     ReviewDetails,
 };
+use crate::settings::{NoStore, SettingsStore};
 use crate::suggest::{NoSuggester, Suggester};
 
 /// A choice in a volume listing, meaningful only to the host that issued it.
@@ -207,6 +208,11 @@ pub trait Host: Send + 'static {
     /// Who makes the small pictures of the copies, on a thread of its own.
     fn previewer(&self) -> Box<dyn Previewer> {
         Box::new(NoPreviewer)
+    }
+
+    /// Where the settings of the window are kept. Asked for once, when the worker starts.
+    fn settings_store(&mut self) -> Box<dyn SettingsStore> {
+        Box::new(NoStore)
     }
 
     /// Reads the journal of the operations, and never writes to it.
