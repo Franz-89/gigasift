@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use removal_fixture::TestEngine;
 use unhoard_actions::{Action, Ending, Guard, History, Irrevocable, Logged, NoBin, Request};
-use unhoard_app::duplicates::{Finder, SearchNotes, Sought};
+use unhoard_app::duplicates::{CopyFile, Finder, Picture, Previewer, SearchNotes, Sought};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget, VolumeListing,
 };
@@ -51,6 +51,7 @@ pub enum Call {
     InUse(Arc<Progress>, Sender<InUse>),
     /// A search for duplicates in this folder, which goes on once it is told to.
     Finding(Option<NodeId>, Sender<Find>),
+    Previewing(CopyFile, Sender<Option<Picture>>),
     /// The groups that came with what is to go.
     KeptCopies(Vec<Group>),
     Dropped,
@@ -123,6 +124,16 @@ impl Suggester for FakeSuggester {
             stop,
             cloud: scan.target == target(CLOUD),
         }))
+    }
+}
+
+struct FakePreviewer(Sender<Call>);
+
+impl Previewer for FakePreviewer {
+    fn preview(&self, file: &CopyFile, _: u32, _: u32) -> Option<Picture> {
+        let (send, answer) = mpsc::channel();
+        self.0.send(Call::Previewing(file.clone(), send)).unwrap();
+        answer.recv().expect("the preview failed")
     }
 }
 
@@ -289,6 +300,10 @@ impl Host for FakeHost {
 
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(FakeSuggester(self.calls.clone()))
+    }
+
+    fn previewer(&self) -> Box<dyn Previewer> {
+        Box::new(FakePreviewer(self.calls.clone()))
     }
 
     fn finder(&self) -> Box<dyn Finder> {

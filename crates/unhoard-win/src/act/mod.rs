@@ -27,6 +27,7 @@ mod hooks;
 pub(crate) mod item;
 mod operate;
 pub mod places;
+pub(crate) mod preview;
 
 pub use archive::{ArchivePlatform, NoArchive, no_archive};
 pub use bin::Receipt;

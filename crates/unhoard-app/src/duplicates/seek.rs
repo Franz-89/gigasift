@@ -12,7 +12,7 @@ use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, KeepReason, Kind, Report};
 
-use super::{Taken, ordered, shown};
+use super::{CopyFile, Taken, ordered, shown};
 use crate::Viewport;
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan};
@@ -237,6 +237,22 @@ impl Found {
             })
         });
         self.place_rows();
+    }
+
+    /// One copy of a group of files. Until the group is opened only the first is known.
+    pub fn file(&self, tree: &Tree, index: u32, copy: u32) -> Option<CopyFile> {
+        let group = self.report.groups.get(index as usize)?;
+        let node = match &self.copies[index as usize] {
+            Some(copies) => copies.get(copy as usize)?.0,
+            None if copy == 0 => group.keep,
+            None => return None,
+        };
+        let totals = tree.totals(node);
+        (group.kind == Kind::Files).then(|| CopyFile {
+            parts: tree.path(node).into_iter().map(<[u8]>::to_vec).collect(),
+            size: totals.logical,
+            modified: totals.newest,
+        })
     }
 
     /// The groups of which a copy is to go, for whoever acts to compare the one that stays.

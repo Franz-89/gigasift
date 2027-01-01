@@ -7,7 +7,7 @@ use unhoard_actions::{History, Irrevocable, Request};
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
 use unhoard_dupes::Group;
 
-use crate::duplicates::{Finder, NoFinder};
+use crate::duplicates::{Finder, NoFinder, NoPreviewer, Previewer};
 use crate::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
     ReviewDetails,
@@ -202,6 +202,11 @@ pub trait Host: Send + 'static {
     /// Who looks for duplicates, on a thread beside the one of the host.
     fn finder(&self) -> Box<dyn Finder> {
         Box::new(NoFinder)
+    }
+
+    /// Who makes the small pictures of the copies, on a thread of its own.
+    fn previewer(&self) -> Box<dyn Previewer> {
+        Box::new(NoPreviewer)
     }
 
     /// Reads the journal of the operations, and never writes to it.
