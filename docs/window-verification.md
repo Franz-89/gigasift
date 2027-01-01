@@ -55,6 +55,10 @@ Remove-Item Env:UNHOARD_MEASURE
 
 Measured on 2027-01-01, the map last. That day other runs on the same PC had peaks in the p95 of
 pages that had not changed, up to 22 ms for the list and 11 ms for the map, with the same medians.
+After compressing in place was added, the window was compared in turns with the version before it,
+with another program rendering on the same PC: over five turns each, the p95 of the list was 17.0 to
+19.0 ms and 16.5 to 19.2 before, and that of the suggestions 5.9 to 6.2 and 6.0 to 6.2. The figures
+above, of a quiet PC, were not taken again.
 
 The live window was observed at 343 MB after a scan of 2.6 million files and a search for duplicates.
 
