@@ -12,6 +12,7 @@ use crate::change_journal::{ChangeJournal, Enlargement, JournalError, VolumeJour
 use crate::duplicates::{CopyId, Duplicates, DuplicatesId, FindStep, Picture};
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::journal::JournalPage;
+use crate::map::{MapCommand, MapPage};
 use crate::removal::{
     FollowUp, RemovalError, RemovalMode, ResultPage, ResultSummary, ReviewId, ReviewPage,
 };
@@ -158,6 +159,7 @@ pub enum Command {
     /// [`Event::Ignored`].
     Ignore(ToIgnore),
     Navigate(RowMove),
+    Map(MapCommand),
     OpenBranch {
         row: Option<RowKey>,
         toggle: bool,
@@ -299,6 +301,7 @@ pub enum Event {
         state: SearchState,
         current: Option<RowKey>,
     },
+    Map(Arc<MapPage>),
     Covered(String),
     ReviewPage(ReviewPage),
     ReviewStarted {
@@ -375,6 +378,8 @@ pub struct ViewState {
     pub scan: Option<ScanInfo>,
     pub page: Option<Page>,
     pub current: Option<RowKey>,
+    /// While it is shown.
+    pub map: Option<Arc<MapPage>>,
     pub selection: SelectionSummary,
     pub review: Option<ReviewPage>,
     pub result: Option<ResultPage>,
@@ -632,6 +637,7 @@ impl WindowApp {
             | Command::ToggleChecked { .. }
             | Command::ClearSelection { .. }
             | Command::Navigate(_)
+            | Command::Map(MapCommand::Current(_) | MapCommand::Enter(_) | MapCommand::Up(_))
             | Command::OpenBranch { .. }
             | Command::RowPath { .. }
             | Command::Ignore(_)
@@ -662,7 +668,10 @@ impl WindowApp {
         };
         let moves_view = matches!(
             command,
-            Command::Navigate(_) | Command::OpenBranch { .. } | Command::SetSort(_)
+            Command::Navigate(_)
+                | Command::OpenBranch { .. }
+                | Command::SetSort(_)
+                | Command::Map(MapCommand::Hide)
         );
         let request = self.request + u64::from(query.is_some() || moves_view);
         let query_revision = self.query_revision + u64::from(query.is_some());
@@ -1021,6 +1030,7 @@ impl WindowApp {
 
     fn clear_scan(&mut self) {
         self.view.scan = None;
+        self.view.map = None;
         self.clear_found();
         self.view.selection = SelectionSummary::default();
         self.clear_page();
@@ -1031,6 +1041,9 @@ impl WindowApp {
         self.view.selection = SelectionSummary::default();
         if let Some(page) = &mut self.view.page {
             page.suspend_checks();
+        }
+        if let Some(map) = &mut self.view.map {
+            Arc::make_mut(map).suspend_checks();
         }
     }
 
@@ -1147,6 +1160,7 @@ impl WindowApp {
                 }
             }
             Event::ResultPage(page) => self.view.result = Some(page.clone()),
+            Event::Map(page) => self.view.map = Some(Arc::clone(page)),
             Event::JournalPage(_) | Event::JournalEnlarged(_) => {}
             Event::ChangeJournals(journals) => self.view.journals = Some(journals.clone()),
             Event::Suggestions { state, .. } => self.view.suggestions = state.clone(),
