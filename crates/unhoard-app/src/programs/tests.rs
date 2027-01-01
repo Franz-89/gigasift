@@ -3,6 +3,65 @@ use unhoard_core::tree::{Tree, TreeBuilder};
 
 use super::*;
 
+/// A system where nothing happens but what it is told.
+pub(super) struct Fake {
+    pub start: Result<(), UninstallError>,
+    pub waited: Waited,
+    pub no_log: bool,
+    pub started: Vec<String>,
+    pub begun: Vec<String>,
+    pub ended: Vec<String>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            start: Ok(()),
+            waited: Waited::Gone,
+            no_log: false,
+            started: Vec::new(),
+            begun: Vec::new(),
+            ended: Vec::new(),
+        }
+    }
+}
+
+impl Programs for Fake {
+    fn list(&mut self, _: &Progress) -> Result<Vec<Program>, HostError> {
+        Ok(Vec::new())
+    }
+
+    fn measure(&mut self, _: &[Program], _: &Progress) -> Option<Vec<Space>> {
+        Some(Vec::new())
+    }
+
+    fn start(&mut self, id: &ProgramId) -> Result<(), UninstallError> {
+        self.started.push(id.key().to_owned());
+        self.start.clone()
+    }
+
+    fn wait(&mut self, _: &ProgramId, _: &Progress) -> Waited {
+        self.waited.clone()
+    }
+
+    fn log_start(&mut self, listed: &ListedProgram) -> Result<Ticket, String> {
+        if self.no_log {
+            return Err("held".into());
+        }
+        self.begun.push(listed.program.name.clone());
+        Ok(Ticket(1))
+    }
+
+    fn log_end(&mut self, _: Ticket, ending: &Ending) -> Result<(), String> {
+        self.ended.push(format!("{ending:?}"));
+        Ok(())
+    }
+
+    fn left_behind(&mut self, _: &Program, _: &[Program]) -> Option<Vec<String>> {
+        Some(vec!["left".into()])
+    }
+}
+
 pub(super) fn program(name: &str) -> Program {
     Program {
         id: ProgramId::new(name.to_owned(), 0),

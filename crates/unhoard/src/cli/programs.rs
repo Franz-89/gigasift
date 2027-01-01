@@ -1,7 +1,6 @@
 //! `unhoard programs`: what is installed, how much space it takes and when it was last used.
 
 use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -10,7 +9,8 @@ use unhoard_app::programs::{
     ListedProgram, LittleUse, Program, ProgramKind, ProgramOrder, Programs, Space, little_used,
     sort_programs,
 };
-use unhoard_win::programs::{WinPrograms, measure_folders};
+use unhoard_core::scan::Progress;
+use unhoard_win::programs::WinPrograms;
 use unhoard_win::volume::is_elevated;
 
 use super::args::ProgramsArgs;
@@ -18,7 +18,7 @@ use super::{Exit, Failure};
 use crate::show::{date, envelope, printable, size};
 use crate::terminal::{self, progress, say, terminal, watch};
 use crate::words;
-use uninstall::{Desk, Windows, uninstall};
+use uninstall::{Desk, uninstall};
 
 mod uninstall;
 
@@ -94,18 +94,13 @@ pub fn run_uninstall(name: &str, out: &mut impl Write) -> Result<Exit, Failure> 
         err: io::stderr(),
         progress: &terminal::progress,
     };
-    uninstall(
-        name,
-        &listed,
-        &mut WinPrograms::default(),
-        &Windows,
-        &mut desk,
-    )
+    uninstall(name, &listed, &mut WinPrograms::default(), &mut desk)
 }
 
 /// All that is installed, or how the command ends without it.
 fn read() -> Result<Result<Vec<ListedProgram>, Exit>, Failure> {
-    let programs = match WinPrograms::default().list(&AtomicBool::new(false)) {
+    let mut windows = WinPrograms::default();
+    let programs = match windows.list(&Progress::default()) {
         Ok(programs) => programs,
         Err(error) => {
             let why = match error {
@@ -121,7 +116,7 @@ fn read() -> Result<Result<Vec<ListedProgram>, Exit>, Failure> {
     };
     let progress = progress();
     let spaces = watch(&progress, words::MEASURING_PROGRAMS, || {
-        measure_folders(&programs, &progress)
+        windows.measure(&programs, &progress)
     });
     let Some(spaces) = spaces else {
         say(&format!("unhoard: {}", words::PROGRAMS_STOPPED));

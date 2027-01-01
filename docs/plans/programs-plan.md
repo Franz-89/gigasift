@@ -177,11 +177,11 @@ Alla fine la quinta scheda è completa.
 ### Task 3.1: Elenco nel motore della finestra
 
 - **File** — `crates/unhoard-app/src/session.rs`, `worker.rs`, `programs/page.rs`.
-- **Produce** — Comandi `ListPrograms`, `ProgramsPage`, `SortPrograms`, `ShowComponents`, `Uninstall`, `CheckUninstall`, `StopWaiting` ed eventi con l'identificatore dell'elenco, come per i duplicati.
-- **Decisioni** — La lettura avviene su un thread a parte, alla prima apertura della scheda e dopo ogni disinstallazione. Cambiare disco non perde un'attesa in corso. Le righe arrivano a pagine.
+- **Produce** — Comandi `ListPrograms`, `Uninstall`, `StopWaiting`, `DismissUninstall`; stato `ProgramsView { listing, programs, removal }`; `program_rows(programs, filter, soglie, adesso)` per ordine, ricerca e gruppi.
+- **Decisioni** — La lettura avviene su un thread a parte, alla prima apertura della scheda e dopo ogni disinstallazione. Cambiare disco non perde un'attesa in corso. L'elenco arriva intero, perché sono poche centinaia di voci: niente pagine né identificatori, e ordine e ricerca sono immediati. Un solo thread lavora per volta, quindi non esistono risposte vecchie.
 
-- [ ] **Passo 1:** Scrivere i test: risposta vecchia scartata, elenco annullato, disco cambiato durante l'attesa, chiusura della finestra durante l'attesa.
-- [ ] **Passo 2:** Implementare. Commit `List the programs beside the scan`.
+- [x] **Passo 1:** Scrivere i test: elenco fallito che lascia il precedente, guasto durante l'attesa, disco cambiato durante l'attesa, chiusura della finestra durante l'attesa.
+- [x] **Passo 2:** Implementare. Commit `List the programs beside the scan`.
 
 ### Task 3.2: Disegno della scheda
 

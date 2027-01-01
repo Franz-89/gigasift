@@ -13,6 +13,8 @@ use crate::duplicates::{CopyId, Duplicates, DuplicatesId, FindStep, Picture};
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::journal::JournalPage;
 use crate::map::{MapCommand, MapPage};
+use crate::programs::desk::Desk;
+use crate::programs::{Listing, ProgramId, ProgramsView, Removal, RemovalWay, Told};
 use crate::removal::{
     FollowUp, RemovalError, RemovalMode, ResultPage, ResultSummary, ReviewId, ReviewPage,
 };
@@ -105,6 +107,15 @@ pub enum Command {
         limit: u16,
     },
     CancelDuplicates,
+    /// Reads the installed programs, whatever is scanned.
+    ListPrograms,
+    /// Starts to remove a program of the list, after the user has confirmed it. One at a time, and
+    /// not while something else is being removed.
+    Uninstall(ProgramId),
+    /// The uninstaller goes on if it is still open.
+    StopWaiting,
+    /// How the last removal ended was seen.
+    DismissUninstall,
     DuplicatesPage {
         id: DuplicatesId,
         viewport: Viewport,
@@ -328,6 +339,7 @@ pub enum Event {
         id: DuplicatesId,
         state: Duplicates,
     },
+    Programs(Told),
     /// `None` if there is nothing to show of it.
     Preview {
         of: CopyId,
@@ -387,6 +399,7 @@ pub struct ViewState {
     pub search: Option<SearchState>,
     pub suggestions: Suggestions,
     pub duplicates: Duplicates,
+    pub programs: ProgramsView,
     /// The page is from before a refresh. Its row actions are suspended.
     pub previous: bool,
     pub progress: Option<ScanProgress>,
@@ -447,6 +460,7 @@ pub struct WindowApp {
     query_revision: u64,
     viewport: Option<ViewportRequest>,
     saver: Saver,
+    programs: Desk,
 }
 
 /// Loads the settings and starts the worker. The wake function runs on another thread after an
@@ -480,6 +494,7 @@ fn start_with_clock(
             }
         })?
     };
+    let programs = Desk::start(host.programs(), Arc::downgrade(&publisher))?;
     let worker = crate::worker::start(host, locale, inbox, publisher, Arc::clone(&shared), clock)?;
     Ok(WindowApp {
         view: ViewState {
@@ -501,13 +516,67 @@ fn start_with_clock(
         query_revision: 0,
         viewport: None,
         saver,
+        programs,
     })
 }
 
 impl WindowApp {
+    fn list_programs(&mut self) -> Submit {
+        let programs = &mut self.view.programs;
+        // It is read again after an uninstall.
+        if programs.is_reading() || programs.is_waiting() {
+            return Submit::Ignored;
+        }
+        if !self.programs.list() {
+            return Submit::Closed;
+        }
+        programs.listing = Listing::Reading;
+        Submit::Accepted
+    }
+
+    fn uninstall(&mut self, id: &ProgramId) -> Submit {
+        let removing = self.shared.review.load(Ordering::Acquire) != 0;
+        let programs = &mut self.view.programs;
+        let mut listed = programs.programs.iter();
+        let Some(listed) = listed.find(|listed| listed.program.id == *id) else {
+            return Submit::Ignored;
+        };
+        let can = listed.program.removal != RemovalWay::SettingsOnly;
+        if !can || removing || programs.is_reading() || programs.is_waiting() {
+            return Submit::Ignored;
+        }
+        let listed = listed.clone();
+        if !self.programs.uninstall(listed.clone()) {
+            return Submit::Closed;
+        }
+        programs.removal = Some(Removal { listed, end: None });
+        Submit::Accepted
+    }
+
     pub fn submit(&mut self, command: Command) -> Submit {
         if self.shared.closed.load(Ordering::Acquire) {
             return Submit::Closed;
+        }
+        match command {
+            Command::StopWaiting if self.view.programs.is_waiting() => {
+                self.programs.stop_waiting();
+                return Submit::Accepted;
+            }
+            Command::DismissUninstall if !self.view.programs.is_waiting() => {
+                self.view.programs.removal = None;
+                return Submit::Accepted;
+            }
+            Command::ListPrograms => return self.list_programs(),
+            Command::StopWaiting | Command::DismissUninstall => return Submit::Ignored,
+            // An uninstaller and a removal could be after the same files.
+            Command::Review { .. }
+            | Command::ReviewSuggestedZip { .. }
+            | Command::FollowUp { .. }
+                if self.view.programs.is_waiting() =>
+            {
+                return Submit::Ignored;
+            }
+            _ => {}
         }
         if let Some(result) = &self.view.result {
             match command {
@@ -551,6 +620,7 @@ impl WindowApp {
                 self.stop_seeking();
                 return Submit::Accepted;
             }
+            Command::Uninstall(id) => return self.uninstall(id),
             Command::CancelDuplicates => {
                 self.stop_finding();
                 return Submit::Accepted;
@@ -919,6 +989,7 @@ impl WindowApp {
                 | Event::Volumes { .. }
                 | Event::JournalPage(_)
                 | Event::ChangeJournals(_)
+                | Event::Programs(_)
                 | Event::JournalEnlarged(_)
                 | Event::Ignored { .. }
                 | Event::SettingsSaved(_)
@@ -1168,6 +1239,7 @@ impl WindowApp {
             Event::JournalPage(_) | Event::JournalEnlarged(_) => {}
             Event::ChangeJournals(journals) => self.view.journals = Some(journals.clone()),
             Event::Suggestions { state, .. } => self.view.suggestions = state.clone(),
+            Event::Programs(told) => self.view.programs.follow(told),
             Event::Duplicates { state, .. } => self.view.duplicates = state.clone(),
             Event::SaveFinished { saved_at, warning } => {
                 self.view.phase = Phase::Ready;

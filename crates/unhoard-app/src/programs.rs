@@ -1,35 +1,56 @@
 //! The programs installed on the computer, for the command line and the window.
 
 use std::cmp::Ordering;
-use std::sync::atomic::AtomicBool;
+
+use unhoard_actions::{Ending, Ticket};
+use unhoard_core::scan::Progress;
 
 use crate::display::printable;
 use crate::host::HostError;
 
 mod advice;
+pub(crate) mod desk;
 mod leftovers;
+mod page;
 mod size;
 #[cfg(test)]
 mod tests;
+mod uninstall;
 
 pub use advice::{LittleUse, little_used};
+pub use desk::{Listing, ProgramsView, Removal, Told};
 pub use leftovers::leftovers;
+pub use page::{ProgramRow, ProgramsFilter, program_rows};
 pub use size::{measure, measure_with};
+pub use uninstall::{Outcome, Uninstalled, uninstall};
 
 /// Goes to the thread that reads the programs, away from the [`Host`](crate::host::Host).
 pub trait Programs: Send {
     /// In any order, each once. What cannot be removed from here in any way is left out.
-    /// Setting `cancel` gives [`HostError::Cancelled`].
-    fn list(&mut self, cancel: &AtomicBool) -> Result<Vec<Program>, HostError>;
+    /// Cancelling `progress` gives [`HostError::Cancelled`].
+    fn list(&mut self, progress: &Progress) -> Result<Vec<Program>, HostError>;
+
+    /// The space of each, in the same order, as [`measure_with`] shares it out. `None` if
+    /// `progress` was cancelled.
+    fn measure(&mut self, programs: &[Program], progress: &Progress) -> Option<Vec<Space>>;
 
     /// Starts to remove a program that was listed, unless it has changed since. An uninstaller
     /// asks the user on its own, with the normal rights of the user.
     fn start(&mut self, id: &ProgramId) -> Result<(), UninstallError>;
 
     /// Waits for a program that [`start`](Self::start) was called for, for as long as it takes:
-    /// nobody tells when the user closes an uninstaller. Setting `stop` ends the wait and nothing
-    /// else.
-    fn wait(&mut self, id: &ProgramId, stop: &AtomicBool) -> Waited;
+    /// nobody tells when the user closes an uninstaller. Cancelling `stop` ends the wait and
+    /// nothing else.
+    fn wait(&mut self, id: &ProgramId, stop: &Progress) -> Waited;
+
+    /// Writes in the log of operations that a program is about to be removed, or says why it cannot.
+    fn log_start(&mut self, listed: &ListedProgram) -> Result<Ticket, String>;
+
+    fn log_end(&mut self, ticket: Ticket, ending: &Ending) -> Result<(), String>;
+
+    /// [`leftovers`] of a program that is gone. `others` are those that are there now. `None` if it
+    /// cannot be told.
+    fn left_behind(&mut self, program: &Program, others: &[Program]) -> Option<Vec<String>>;
 }
 
 /// Nothing was started.
@@ -63,7 +84,7 @@ pub enum Waited {
 pub(crate) struct NoPrograms;
 
 impl Programs for NoPrograms {
-    fn list(&mut self, _: &AtomicBool) -> Result<Vec<Program>, HostError> {
+    fn list(&mut self, _: &Progress) -> Result<Vec<Program>, HostError> {
         Err(HostError::Unsupported("no list of programs".into()))
     }
 
@@ -71,8 +92,24 @@ impl Programs for NoPrograms {
         Err(UninstallError::Unsupported)
     }
 
-    fn wait(&mut self, _: &ProgramId, _: &AtomicBool) -> Waited {
+    fn measure(&mut self, _: &[Program], _: &Progress) -> Option<Vec<Space>> {
+        None
+    }
+
+    fn wait(&mut self, _: &ProgramId, _: &Progress) -> Waited {
         Waited::Unknown
+    }
+
+    fn log_start(&mut self, _: &ListedProgram) -> Result<Ticket, String> {
+        Err("no log".into())
+    }
+
+    fn log_end(&mut self, _: Ticket, _: &Ending) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn left_behind(&mut self, _: &Program, _: &[Program]) -> Option<Vec<String>> {
+        None
     }
 }
 
@@ -203,8 +240,13 @@ impl Default for ProgramOrder {
     }
 }
 
-/// What is not known comes last in both directions. Equal ones go by name, from A to Z.
+/// As [`compare_programs`].
 pub fn sort_programs(programs: &mut [ListedProgram], order: ProgramOrder) {
+    programs.sort_by(|a, b| compare_programs(a, b, order));
+}
+
+/// What is not known comes last in both directions. Equal ones go by name, from A to Z.
+fn compare_programs(a: &ListedProgram, b: &ListedProgram, order: ProgramOrder) -> Ordering {
     let name = |listed: &ListedProgram| listed.program.name.to_lowercase();
     let directed = |ordering: Ordering| {
         if order.descending {
@@ -213,25 +255,23 @@ pub fn sort_programs(programs: &mut [ListedProgram], order: ProgramOrder) {
             ordering
         }
     };
-    programs.sort_by(|a, b| {
-        let (one, other) = (&a.program, &b.program);
-        let by_column = match order.column {
-            ProgramColumn::Name => directed(name(a).cmp(&name(b))),
-            ProgramColumn::Publisher => {
-                let publisher = |program: &Program| {
-                    let publisher = program.publisher.as_ref();
-                    publisher.map(|text| text.to_lowercase())
-                };
-                known_first(publisher(one), publisher(other), directed)
-            }
-            ProgramColumn::Space => known_first(a.space.bytes(), b.space.bytes(), directed),
-            ProgramColumn::LastUsed => known_first(one.last_used, other.last_used, directed),
-            ProgramColumn::Installed => known_first(one.installed, other.installed, directed),
-        };
-        by_column
-            .then_with(|| name(a).cmp(&name(b)))
-            .then_with(|| one.id.key.cmp(&other.id.key))
-    });
+    let (one, other) = (&a.program, &b.program);
+    let by_column = match order.column {
+        ProgramColumn::Name => directed(name(a).cmp(&name(b))),
+        ProgramColumn::Publisher => {
+            let publisher = |program: &Program| {
+                let publisher = program.publisher.as_ref();
+                publisher.map(|text| text.to_lowercase())
+            };
+            known_first(publisher(one), publisher(other), directed)
+        }
+        ProgramColumn::Space => known_first(a.space.bytes(), b.space.bytes(), directed),
+        ProgramColumn::LastUsed => known_first(one.last_used, other.last_used, directed),
+        ProgramColumn::Installed => known_first(one.installed, other.installed, directed),
+    };
+    by_column
+        .then_with(|| name(a).cmp(&name(b)))
+        .then_with(|| one.id.key.cmp(&other.id.key))
 }
 
 fn known_first<T: Ord>(

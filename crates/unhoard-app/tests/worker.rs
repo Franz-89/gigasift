@@ -2,6 +2,8 @@
 mod duplicates;
 #[path = "worker/map.rs"]
 mod map;
+#[path = "worker/programs.rs"]
+mod programs;
 #[path = "worker/settings.rs"]
 mod settings;
 #[path = "worker/suggest.rs"]

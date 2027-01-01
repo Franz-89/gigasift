@@ -2,46 +2,18 @@
 
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use unhoard_actions::{Ending, Failure as Why, Skip, Ticket};
 use unhoard_app::programs::{
-    ListedProgram, Program, ProgramKind, Programs, RemovalWay, UninstallError, Waited,
+    self as app, ListedProgram, Outcome, ProgramKind, Programs, RemovalWay,
 };
 use unhoard_core::scan::Progress;
-use unhoard_win::act::{log_uninstall, log_uninstalled};
-use unhoard_win::programs::left_behind;
 
 use super::{day, space_text, title};
 use crate::cli::{Exit, Failure};
 use crate::show::printable;
 use crate::terminal::{Talk, watch_saying};
 use crate::words;
-
-/// What there is beside the programs.
-pub(super) trait Around {
-    fn begin(&self, program: &ListedProgram) -> io::Result<Ticket>;
-    fn end(&self, ticket: Ticket, ending: &Ending) -> io::Result<()>;
-    fn left(&self, program: &Program, others: &[Program]) -> io::Result<Vec<String>>;
-}
-
-pub(super) struct Windows;
-
-impl Around for Windows {
-    fn begin(&self, listed: &ListedProgram) -> io::Result<Ticket> {
-        log_uninstall(&listed.program.name, listed.space.bytes().unwrap_or(0))
-    }
-
-    fn end(&self, ticket: Ticket, ending: &Ending) -> io::Result<()> {
-        log_uninstalled(ticket, ending)
-    }
-
-    fn left(&self, program: &Program, others: &[Program]) -> io::Result<Vec<String>> {
-        left_behind(program, others)
-    }
-}
 
 /// The whole answer to the question.
 const YES: &str = "yes";
@@ -60,7 +32,6 @@ pub(super) fn uninstall<T: Talk, O: Write, W: Write>(
     name: &str,
     listed: &[ListedProgram],
     programs: &mut dyn Programs,
-    around: &dyn Around,
     desk: &mut Desk<'_, T, O, W>,
 ) -> Result<Exit, Failure> {
     if !desk.talk.is_interactive() {
@@ -81,31 +52,34 @@ pub(super) fn uninstall<T: Talk, O: Write, W: Write>(
         return Ok(Exit::NotConfirmed);
     }
 
-    let ticket = match around.begin(chosen) {
-        Ok(ticket) => ticket,
-        Err(error) => {
-            desk.say(&words::uninstall_not_logged(&error.to_string()));
-            return Ok(Exit::Failed);
-        }
+    let progress = (desk.progress)();
+    let started = Instant::now();
+    let done = {
+        let err = &mut desk.err;
+        watch_saying(
+            || Some(words::waiting(started.elapsed().as_secs())),
+            || {
+                app::uninstall(programs, chosen, &progress, || {
+                    // Nothing is left to report to if standard error is gone.
+                    _ = writeln!(err, "{}", words::waiting_for(program.removal));
+                })
+            },
+        )
     };
-    if let Err(error) = programs.start(&program.id) {
-        let why = words::uninstall_error(&error);
-        desk.end(around, ticket, &not_started(&error, &why));
-        desk.say(&why);
-        return Ok(Exit::Failed);
+    if let Some(why) = &done.unlogged {
+        desk.say(&words::end_not_logged(why));
     }
-    desk.say(words::waiting_for(program.removal));
-    let waited = wait(programs, program, &(desk.progress)());
-
-    match waited {
-        Waited::Gone => {
-            desk.end(around, ticket, &Ending::Deleted);
+    match done.outcome {
+        Outcome::NoLog(why) => {
+            desk.say(&words::uninstall_not_logged(&why));
+            Ok(Exit::Failed)
+        }
+        Outcome::NotStarted(error) => {
+            desk.say(&words::uninstall_error(&error));
+            Ok(Exit::Failed)
+        }
+        Outcome::Gone { left } => {
             writeln!(desk.out, "{}", words::uninstalled(&program.name))?;
-            let others = programs.list(&AtomicBool::new(false));
-            // Without the others it is not known what they use.
-            let left = others
-                .ok()
-                .and_then(|others| around.left(program, &others).ok());
             match left {
                 Some(left) if left.is_empty() => {}
                 Some(left) => {
@@ -118,29 +92,18 @@ pub(super) fn uninstall<T: Talk, O: Write, W: Write>(
             }
             Ok(Exit::Done)
         }
-        Waited::StillThere => {
-            desk.end(around, ticket, &Ending::Skipped(Skip::Cancelled));
+        Outcome::StillThere => {
             writeln!(desk.out, "{}", words::still_installed(&program.name))?;
             Ok(Exit::Partly)
         }
-        Waited::Failed(why) => {
-            desk.end(around, ticket, &Ending::Failed(Why::Other(why.clone())));
+        Outcome::Failed(why) => {
             desk.say(&words::uninstall_failed(&why));
             Ok(Exit::Failed)
         }
-        // The log says that it is not known how it ended.
-        Waited::Unknown => {
+        Outcome::Unknown => {
             desk.say(words::UNINSTALL_UNKNOWN);
             Ok(Exit::Partly)
         }
-    }
-}
-
-fn not_started(error: &UninstallError, why: &str) -> Ending {
-    match error {
-        UninstallError::Missing => Ending::Skipped(Skip::Missing),
-        UninstallError::Changed => Ending::Skipped(Skip::Changed),
-        _ => Ending::Failed(Why::Other(why.to_owned())),
     }
 }
 
@@ -149,34 +112,6 @@ impl<T: Talk, O: Write, W: Write> Desk<'_, T, O, W> {
         // Nothing is left to report to if standard error is gone.
         _ = writeln!(self.err, "{}", printable(text));
     }
-
-    /// What happened has happened, whether the log can be written or not.
-    fn end(&mut self, around: &dyn Around, ticket: Ticket, ending: &Ending) {
-        if let Err(error) = around.end(ticket, ending) {
-            self.say(&words::end_not_logged(&error.to_string()));
-        }
-    }
-}
-
-/// Ctrl+C ends the wait and not the uninstaller.
-fn wait(programs: &mut dyn Programs, program: &Program, progress: &Progress) -> Waited {
-    let started = Instant::now();
-    let stop = AtomicBool::new(false);
-    let done = AtomicBool::new(false);
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(Ordering::Relaxed) && !progress.is_cancelled() {
-                thread::sleep(Duration::from_millis(50));
-            }
-            stop.store(true, Ordering::Relaxed);
-        });
-        let waited = watch_saying(
-            || Some(words::waiting(started.elapsed().as_secs())),
-            || programs.wait(&program.id, &stop),
-        );
-        done.store(true, Ordering::Relaxed);
-        waited
-    })
 }
 
 /// The one with this whole name, in any case. If there are several, the user says which.
@@ -239,10 +174,9 @@ fn describe(listed: &ListedProgram, out: &mut impl Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
+    use unhoard_actions::{Ending, Ticket};
     use unhoard_app::host::HostError;
-    use unhoard_app::programs::{ProgramId, Space};
+    use unhoard_app::programs::{Program, ProgramId, Space, UninstallError, Waited};
 
     use super::*;
 
@@ -250,11 +184,18 @@ mod tests {
         started: Vec<String>,
         start: Result<(), UninstallError>,
         waited: Waited,
+        begun: Vec<String>,
+        ended: Vec<String>,
+        no_log: bool,
     }
 
     impl Programs for Fake {
-        fn list(&mut self, _: &AtomicBool) -> Result<Vec<Program>, HostError> {
+        fn list(&mut self, _: &Progress) -> Result<Vec<Program>, HostError> {
             Ok(Vec::new())
+        }
+
+        fn measure(&mut self, _: &[Program], _: &Progress) -> Option<Vec<Space>> {
+            None
         }
 
         fn start(&mut self, id: &ProgramId) -> Result<(), UninstallError> {
@@ -262,34 +203,25 @@ mod tests {
             self.start.clone()
         }
 
-        fn wait(&mut self, _: &ProgramId, _: &AtomicBool) -> Waited {
+        fn wait(&mut self, _: &ProgramId, _: &Progress) -> Waited {
             self.waited.clone()
         }
-    }
 
-    #[derive(Default)]
-    struct Noted {
-        begun: RefCell<Vec<String>>,
-        ended: RefCell<Vec<String>>,
-        no_log: bool,
-    }
-
-    impl Around for Noted {
-        fn begin(&self, listed: &ListedProgram) -> io::Result<Ticket> {
+        fn log_start(&mut self, listed: &ListedProgram) -> Result<Ticket, String> {
             if self.no_log {
-                return Err(io::Error::other("held"));
+                return Err("held".into());
             }
-            self.begun.borrow_mut().push(listed.program.name.clone());
+            self.begun.push(listed.program.name.clone());
             Ok(Ticket(1))
         }
 
-        fn end(&self, _: Ticket, ending: &Ending) -> io::Result<()> {
-            self.ended.borrow_mut().push(format!("{ending:?}"));
+        fn log_end(&mut self, _: Ticket, ending: &Ending) -> Result<(), String> {
+            self.ended.push(format!("{ending:?}"));
             Ok(())
         }
 
-        fn left(&self, _: &Program, _: &[Program]) -> io::Result<Vec<String>> {
-            Ok(vec![r"C:\Data\Kite".into()])
+        fn left_behind(&mut self, _: &Program, _: &[Program]) -> Option<Vec<String>> {
+            Some(vec![r"C:\Data\Kite".into()])
         }
     }
 
@@ -325,7 +257,6 @@ mod tests {
     struct Run {
         exit: Result<Exit, Failure>,
         fake: Fake,
-        noted: Noted,
         out: String,
         err: String,
     }
@@ -335,14 +266,12 @@ mod tests {
         listed: &[ListedProgram],
         answers: &[&'static str],
         mut fake: Fake,
-        noted: Noted,
     ) -> Run {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let exit = uninstall(
             name,
             listed,
             &mut fake,
-            &noted,
             &mut Desk {
                 talk: &mut Answers(answers.to_vec(), true),
                 out: &mut out,
@@ -354,7 +283,6 @@ mod tests {
         Run {
             exit,
             fake,
-            noted,
             out,
             err,
         }
@@ -365,12 +293,15 @@ mod tests {
             started: Vec::new(),
             start: Ok(()),
             waited,
+            begun: Vec::new(),
+            ended: Vec::new(),
+            no_log: false,
         }
     }
 
     fn run(name: &str, answers: &[&'static str], waited: Waited) -> Run {
         let listed = [kite("1", RemovalWay::Own)];
-        run_with(name, &listed, answers, fake(waited), Noted::default())
+        run_with(name, &listed, answers, fake(waited))
     }
 
     fn is(run: &Run, exit: Exit) {
@@ -393,15 +324,15 @@ mod tests {
             run.out
         );
         assert!(run.err.contains(words::SAVE_FIRST));
-        assert_eq!(*run.noted.begun.borrow(), ["Paper Kite"]);
-        assert_eq!(*run.noted.ended.borrow(), ["Deleted"]);
+        assert_eq!(run.fake.begun, ["Paper Kite"]);
+        assert_eq!(run.fake.ended, ["Deleted"]);
     }
 
     #[test]
     fn a_program_that_stays_is_told_as_still_installed() {
         let run = run("Paper Kite", &["yes"], Waited::StillThere);
         is(&run, Exit::Partly);
-        assert_eq!(*run.noted.ended.borrow(), ["Skipped(Cancelled)"]);
+        assert_eq!(run.fake.ended, ["Skipped(Cancelled)"]);
         assert!(!run.out.contains("unhoard delete"));
     }
 
@@ -412,16 +343,16 @@ mod tests {
         assert!(failed.err.contains("busy"));
         let unknown = run("Paper Kite", &["yes"], Waited::Unknown);
         is(&unknown, Exit::Partly);
-        assert!(unknown.noted.ended.borrow().is_empty());
+        assert!(unknown.fake.ended.is_empty());
 
         let listed = [kite("1", RemovalWay::Own)];
         let changed = Fake {
             start: Err(UninstallError::Changed),
             ..fake(Waited::Gone)
         };
-        let run = run_with("Paper Kite", &listed, &["yes"], changed, Noted::default());
+        let run = run_with("Paper Kite", &listed, &["yes"], changed);
         is(&run, Exit::Failed);
-        assert_eq!(*run.noted.ended.borrow(), ["Skipped(Changed)"]);
+        assert_eq!(run.fake.ended, ["Skipped(Changed)"]);
     }
 
     #[test]
@@ -429,20 +360,20 @@ mod tests {
         for answers in [&[][..], &["y"], &["YES"], &[""]] {
             let run = run("Paper Kite", answers, Waited::Gone);
             is(&run, Exit::NotConfirmed);
-            assert!(run.fake.started.is_empty() && run.noted.begun.borrow().is_empty());
+            assert!(run.fake.started.is_empty() && run.fake.begun.is_empty());
         }
         let listed = [kite("1", RemovalWay::SettingsOnly)];
         let gone = || fake(Waited::Gone);
-        let run = run_with("Paper Kite", &listed, &["yes"], gone(), Noted::default());
+        let run = run_with("Paper Kite", &listed, &["yes"], gone());
         is(&run, Exit::Failed);
         assert!(run.fake.started.is_empty());
 
-        let no_log = Noted {
+        let no_log = Fake {
             no_log: true,
-            ..Noted::default()
+            ..gone()
         };
         let listed = [kite("1", RemovalWay::Own)];
-        let run = run_with("Paper Kite", &listed, &["yes"], gone(), no_log);
+        let run = run_with("Paper Kite", &listed, &["yes"], no_log);
         is(&run, Exit::Failed);
         assert!(run.fake.started.is_empty());
     }
@@ -456,7 +387,7 @@ mod tests {
         let listed = [kite("1", RemovalWay::Own), kite("2", RemovalWay::Own)];
         let of = |answers: &[&'static str]| {
             let gone = fake(Waited::Gone);
-            run_with("Paper Kite", &listed, answers, gone, Noted::default())
+            run_with("Paper Kite", &listed, answers, gone)
         };
         let second = of(&["2", "yes"]);
         is(&second, Exit::Done);
@@ -475,7 +406,6 @@ mod tests {
             "Paper Kite",
             &[kite("1", RemovalWay::Own)],
             &mut fake,
-            &Noted::default(),
             &mut Desk {
                 talk: &mut Answers(vec!["yes"], false),
                 out: io::sink(),
