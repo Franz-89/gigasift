@@ -125,7 +125,7 @@ Alla fine si comprime e si torna indietro dalla finestra.
 - [x] **Passo 1:** Conferma con cartella, spazio attuale, risparmio stimato, file saltati e che cosa succede dopo un aggiornamento del programma. Pulsante sicuro predefinito. Per i giochi, l'avviso basato sulla misura del task 1.5.
 - [x] **Passo 2:** Avanzamento con `Annulla` mentre il resto della finestra si usa, poi spazio liberato davvero e file saltati, con il motivo.
 - [x] **Passo 3:** Tastiera, lettore di schermo, immagini nei tre temi a 96 e 144 DPI, prova della demo.
-- [ ] **Passo 4:** PR, CI verde, unione.
+- [x] **Passo 4:** PR, CI verde, unione.
 
 ## Fase 3 — Suggerimenti
 
