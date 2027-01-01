@@ -144,8 +144,8 @@ Alla fine Unhoard dice da solo dove conviene.
 
 ### Task 3.2: Verificare e provare con l'utente
 
-- [ ] **Passo 1:** Controlli del workspace, macOS, `virtual-disk.yml` completo, `release-check.yml` e misure di fotogrammi e stima.
-- [ ] **Passo 2:** Aggiornare README, documento di progetto e `docs/window-verification.md`. PR, CI verde, unione.
+- [x] **Passo 1:** Controlli del workspace, macOS, `virtual-disk.yml` completo, `release-check.yml` e misure di fotogrammi e stima.
+- [x] **Passo 2:** Aggiornare README, documento di progetto e `docs/window-verification.md`. PR, CI verde, unione.
 - [ ] **Passo 3:** Provare con l'utente la demo, poi un programma scelto da lui: comprimere, usarlo, decomprimere.
 
 ## Lasciati fuori
