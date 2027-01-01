@@ -28,8 +28,9 @@ use crate::search::{BATCH, Search};
 use crate::selection::Selection;
 use crate::session::{
     Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
-    ViewportRequest, Warning,
+    ToIgnore, ViewportRequest, Warning,
 };
+use crate::settings::{Settings, path_of};
 use crate::suggest::{self, Found, Seen, Shown, SuggestId, Suggestions};
 use crate::text::{Locale, TextKey, covered_selection, format_date, text};
 
@@ -650,12 +651,20 @@ impl Worker<'_> {
             && self.choice == self.shared.choice.load(Ordering::Acquire)
     }
 
-    fn suggest(&mut self, id: SuggestId, limit: u16, stop: Arc<Progress>) {
+    fn suggest(&mut self, id: SuggestId, limit: u16, settings: Arc<Settings>, stop: Arc<Progress>) {
         // A save changes the scan, so none may be left for later.
         self.finish_pending_save();
         self.stop_seeking();
         self.stop_finding();
-        self.found = None;
+        // What was safe for the last search may not be for this one.
+        if let (Some((_, found)), Some(selection), Some(outcome)) = (
+            self.found.take(),
+            &mut self.selection,
+            self.scan.as_ref().and_then(|scan| scan.outcome.as_ref()),
+        ) {
+            found.unselect(&outcome.tree, selection);
+            self.dirty = true;
+        }
         let fail = |problem| Event::Suggestions {
             id,
             state: Suggestions::Failed(problem),
@@ -668,7 +677,10 @@ impl Worker<'_> {
         let (stopped, worker) = (Arc::clone(&stop), thread::current());
         let thread = thread::Builder::new()
             .name("unhoard-suggest".into())
-            .spawn(move || suggest::run(suggester, scan, stopped, &send, || worker.unpark()));
+            .spawn(move || {
+                let wake = || worker.unpark();
+                suggest::run(suggester, scan, &settings, stopped, &send, wake);
+            });
         match thread {
             Ok(thread) => {
                 self.seeking = Some(Seeking {
@@ -722,6 +734,39 @@ impl Worker<'_> {
         self.emit(Event::Suggestions { id, state });
     }
 
+    fn row_node(&mut self, row: RowKey) -> Option<NodeId> {
+        if !self.can_change_rows() {
+            return None;
+        }
+        if let Some(search) = &self.search {
+            return search.node(row);
+        }
+        let (rows, tree) = self.live_rows();
+        rows.node(tree, row)
+    }
+
+    /// Drops what was found of it, and leaves it to the window to remember it.
+    fn ignore(&mut self, node: NodeId) {
+        let Some(outcome) = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref()) else {
+            return;
+        };
+        let tree = &outcome.tree;
+        // Nothing would be left to look at.
+        if node == tree.root() {
+            return;
+        }
+        let name = display_name(tree.name(node));
+        let path = path_of(tree, node);
+        if path.is_some()
+            && let (Some((_, found)), Some(selection)) = (&mut self.found, &mut self.selection)
+        {
+            found.leave_out(tree, selection, node);
+            self.dirty = true;
+            self.checks_changed = true;
+        }
+        self.events.emit(0, Event::Ignored { name, path });
+    }
+
     /// Waits for the thread to let go of the scan.
     fn stop_seeking(&mut self) {
         if let Some(seeking) = self.seeking.take() {
@@ -739,13 +784,14 @@ impl Worker<'_> {
         id: DuplicatesId,
         within: Option<RowKey>,
         limit: u16,
+        settings: Arc<Settings>,
         stop: Arc<Progress>,
     ) {
-        // As for the suggestions.
+        // As for the suggestions. What was found before stays until there is more: its groups
+        // still tell which copies an action has to compare.
         self.finish_pending_save();
         self.stop_seeking();
         self.stop_finding();
-        self.duplicates = None;
         let fail = |problem| Event::Duplicates {
             id,
             state: Duplicates::Failed(problem),
@@ -771,7 +817,15 @@ impl Worker<'_> {
             .name("unhoard-duplicates".into())
             .spawn(move || {
                 let wake = || worker.unpark();
-                duplicates::run(finder.as_ref(), scan, within, &progress, &send, wake);
+                duplicates::run(
+                    finder.as_ref(),
+                    scan,
+                    within,
+                    &settings,
+                    &progress,
+                    &send,
+                    wake,
+                );
             });
         match thread {
             Ok(thread) => {
@@ -1026,11 +1080,11 @@ impl Worker<'_> {
             }
             Command::Suggest { limit } if action.session == self.session => {
                 let id = action.suggest_id.expect("suggest id");
-                self.suggest(id, limit, progress());
+                self.suggest(id, limit, action.settings, progress());
             }
             Command::FindDuplicates { within, limit } if action.session == self.session => {
                 let id = action.duplicates_id.expect("duplicates id");
-                self.find_duplicates(id, within, limit, progress());
+                self.find_duplicates(id, within, limit, action.settings, progress());
             }
             Command::DuplicatesPage { id, viewport } => self.emit_duplicates(id, viewport),
             Command::SetGroupOpen {
@@ -1135,6 +1189,22 @@ impl Worker<'_> {
                             .contains(unhoard_core::record::Flags::DIRECTORY),
                         action: path_action,
                     });
+                }
+            }
+            Command::Ignore(what) if action.session == self.session => {
+                let node = match what {
+                    ToIgnore::Row(row) if action.query_revision == self.query_revision => {
+                        self.row_node(row)
+                    }
+                    ToIgnore::Row(_) => None,
+                    ToIgnore::Suggested { id, index, item } => self
+                        .found
+                        .as_ref()
+                        .filter(|(found, _)| *found == id)
+                        .and_then(|(_, found)| found.item(index, item)),
+                };
+                if let Some(node) = node {
+                    self.ignore(node);
                 }
             }
             Command::SetOpen { row, open } if self.search.is_none() && self.can_change_rows() => {

@@ -17,7 +17,7 @@ use unhoard_app::removal::{
     FinalItem, FollowUp, FollowUpDetails, RemovalConsent, RemovalEngine, RemovalError, RemovalMode,
     RemovalResult, ReviewDetails, ReviewRow, has_all_names, prepare, zip_space_warnings,
 };
-use unhoard_app::settings::{NoStore, SettingsStore};
+use unhoard_app::settings::{Limits, NoStore, SettingsStore};
 use unhoard_app::suggest::{Suggester, SuggestionFacts};
 use unhoard_app::text::Locale;
 use unhoard_app::{
@@ -31,7 +31,7 @@ use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 use unhoard_dupes::{Group, KeepReason, Kind, Report};
 use unhoard_rules::{
     Action as Proposed, Answer, Evidence, Facts, Level, Outcome, Place, PlaceKind, Question,
-    RuleId, Suggestion, Thresholds,
+    RuleId, Suggestion,
 };
 
 pub enum Call {
@@ -118,10 +118,12 @@ impl Suggester for FakeSuggester {
     fn facts(
         &self,
         scan: &OpenedScan,
+        limits: Limits,
         stop: Arc<Progress>,
     ) -> Result<Box<dyn SuggestionFacts>, HostError> {
         Ok(Box::new(FakeFacts {
             calls: self.0.clone(),
+            limits,
             stop,
             cloud: scan.target == target(CLOUD),
         }))
@@ -146,6 +148,7 @@ impl Finder for FakeFinder {
         &self,
         scan: &OpenedScan,
         within: Option<NodeId>,
+        limits: &Limits,
         progress: &Progress,
     ) -> Result<Sought, HostError> {
         progress.set_bytes_total(8);
@@ -167,6 +170,9 @@ impl Finder for FakeFinder {
         let mut groups: BTreeMap<u64, Vec<NodeId>> = BTreeMap::new();
         let mut left = vec![within.unwrap_or(tree.root())];
         while let Some(node) = left.pop() {
+            if limits.ignored.contains(&node) {
+                continue;
+            }
             if tree.flags(node).contains(Flags::DIRECTORY) {
                 left.extend(tree.children(node));
             } else {
@@ -176,7 +182,7 @@ impl Finder for FakeFinder {
         }
         let groups: Vec<Group> = groups
             .into_iter()
-            .filter(|(_, members)| members.len() > 1)
+            .filter(|&(length, ref members)| length >= limits.duplicate_bytes && members.len() > 1)
             .map(|(length, mut members)| {
                 members.sort_unstable_by_key(|node| node.0);
                 Group {
@@ -206,6 +212,7 @@ impl Finder for FakeFinder {
 
 struct FakeFacts {
     calls: Sender<Call>,
+    limits: Limits,
     stop: Arc<Progress>,
     cloud: bool,
 }
@@ -232,11 +239,11 @@ impl SuggestionFacts for FakeFacts {
             tree,
             &Facts {
                 now: SCANNED_AT + 400 * 86_400,
-                thresholds: Thresholds::default(),
+                thresholds: self.limits.rules,
                 cloud_drive: self.cloud,
                 places: &places,
                 running: Some(&[]),
-                ignored: &[],
+                ignored: &self.limits.ignored,
                 kept: &[],
                 answers,
                 unreadable: &[],

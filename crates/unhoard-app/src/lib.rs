@@ -19,5 +19,5 @@ pub use rows::{Page, Row, RowCells, RowKey, SortColumn, SortOrder, Viewport, sha
 pub use selection::{CheckState, SelectionSummary};
 pub use session::{
     Command, Envelope, Event, PathAction, Phase, Problem, RetainedScan, RowMove, ScanInfo,
-    ScanProgress, SearchState, Submit, ViewState, Warning, WindowApp, start_worker,
+    ScanProgress, SearchState, Submit, ToIgnore, ViewState, Warning, WindowApp, start_worker,
 };

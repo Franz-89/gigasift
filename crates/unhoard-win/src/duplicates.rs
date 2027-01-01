@@ -59,6 +59,12 @@ impl Grounds {
         })
     }
 
+    /// Leaves `nodes` out too, with what they hold.
+    pub fn leaving_out(mut self, nodes: &[NodeId]) -> Self {
+        self.excluded.extend_from_slice(nodes);
+        self
+    }
+
     /// Whether `folder` is or lies in a place where nothing is searched.
     pub fn leaves_out(&self, tree: &Tree, folder: NodeId) -> bool {
         successors(Some(folder), |&node| tree.parent(node))

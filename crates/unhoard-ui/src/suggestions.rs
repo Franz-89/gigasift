@@ -3,9 +3,9 @@
 use unhoard_app::{
     CheckState,
     suggest::{SuggestionPage, SuggestionRow, Suggestions},
-    text::{SuggestNote, TextKey, format_size, level_title, suggestion_text, text},
+    text::{DupeNote, SuggestNote, TextKey, format_size, level_title, suggestion_text, text},
 };
-use unhoard_rules::{Action, Thresholds};
+use unhoard_rules::Action;
 
 use crate::{
     model::Model,
@@ -56,7 +56,7 @@ pub(crate) fn side_row(model: &Model, row: &SuggestionRow) -> SideRow {
             blocked: None,
         },
         SuggestionRow::Suggestion(suggested) => {
-            let words = suggestion_text(locale, suggested, &Thresholds::default());
+            let words = suggestion_text(locale, suggested, &model.view.settings.thresholds());
             let items = text(locale, TextKey::Items(suggested.items));
             SideRow {
                 name: format!("{}  ·  {items}", words.title),
@@ -129,7 +129,9 @@ pub(crate) fn notes(page: &SuggestionPage) -> impl Iterator<Item = TextKey> + us
     let missed = (summary.not_estimated > 0).then_some(summary.not_estimated);
     let missed = missed.map(SuggestNote::NotEstimated);
     let folder = (!summary.whole_volume && !summary.cloud_drive).then_some(SuggestNote::OnlyFolder);
-    missed.into_iter().chain(folder).map(TextKey::Suggest)
+    let ignored = (summary.ignored && !summary.cloud_drive).then_some(DupeNote::IgnoredLeftOut);
+    let notes = missed.into_iter().chain(folder).map(TextKey::Suggest);
+    notes.chain(ignored.map(TextKey::Dupes))
 }
 
 pub(crate) fn side_text(model: &Model) -> SideText {
@@ -152,7 +154,7 @@ pub(crate) fn side_text(model: &Model) -> SideText {
             SuggestionRow::Item { suggestion, .. } => list.groups.get(suggestion),
         };
         if let Some(SuggestionRow::Suggestion(group)) = group {
-            let follows = suggestion_text(locale, group, &Thresholds::default()).then;
+            let follows = suggestion_text(locale, group, &model.view.settings.thresholds()).then;
             words.paragraphs.push(follows);
         }
     }

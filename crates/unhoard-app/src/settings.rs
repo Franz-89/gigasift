@@ -3,6 +3,7 @@
 //! The saved text is JSON that a person can read. What is wrong in one value costs only that
 //! value, which goes back to where it started.
 
+mod ignored;
 #[cfg(test)]
 mod tests;
 
@@ -13,13 +14,18 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
 use serde_json::{Map, Value, json};
+use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Options;
 use unhoard_rules::Thresholds;
+
+pub(crate) use ignored::path_of;
 
 const VERSION: u64 = 1;
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 const TIB: u64 = 1 << 40;
+/// The most items that can be ignored: each is looked for in every scan.
+pub const MOST_IGNORED: usize = 1000;
 /// Ten years.
 const MOST_DAYS: u64 = 3650;
 
@@ -129,6 +135,8 @@ pub struct Settings {
     /// Whether to ask for the rights of an administrator when the program starts.
     pub ask_for_rights: bool,
     amounts: [u64; Amount::ALL.len()],
+    /// Full paths, in the order they were chosen.
+    ignored: Vec<String>,
 }
 
 impl Default for Settings {
@@ -137,18 +145,43 @@ impl Default for Settings {
             theme: Theme::default(),
             ask_for_rights: true,
             amounts: Amount::ALL.map(Amount::initial),
+            ignored: Vec::new(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SettingChange {
     Theme(Theme),
     AskForRights(bool),
     /// Brought within [`Amount::limits`].
     Amount(Amount, u64),
-    /// Everything as in a new installation.
+    /// A full path, never suggested again. Nothing changes past [`MOST_IGNORED`].
+    Ignore(String),
+    StopIgnoring(String),
+    /// Everything as in a new installation, but for what is ignored.
     Reset,
+}
+
+/// What a search is to keep to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub rules: Thresholds,
+    /// The smallest duplicates.
+    pub duplicate_bytes: u64,
+    /// In the tree that is searched. What they hold is ignored too.
+    pub ignored: Vec<NodeId>,
+}
+
+impl Default for Limits {
+    /// Those of a new installation.
+    fn default() -> Self {
+        Self {
+            rules: Thresholds::default(),
+            duplicate_bytes: Amount::DuplicateSize.initial(),
+            ignored: Vec::new(),
+        }
+    }
 }
 
 /// The saved text is not that of the settings of this version.
@@ -168,7 +201,50 @@ impl Settings {
                 let limits = amount.limits();
                 self.amounts[amount as usize] = value.clamp(*limits.start(), *limits.end());
             }
-            SettingChange::Reset => *self = Self::default(),
+            SettingChange::Ignore(path) => {
+                if self.ignored.len() < MOST_IGNORED && !self.ignored.contains(&path) {
+                    self.ignored.push(path);
+                }
+            }
+            SettingChange::StopIgnoring(path) => self.ignored.retain(|ignored| *ignored != path),
+            SettingChange::Reset => {
+                *self = Self {
+                    ignored: std::mem::take(&mut self.ignored),
+                    ..Self::default()
+                };
+            }
+        }
+    }
+
+    pub fn ignored(&self) -> &[String] {
+        &self.ignored
+    }
+
+    pub fn thresholds(&self) -> Thresholds {
+        // Within the limits, and so within the type.
+        let days = |amount| u32::try_from(self.amount(amount)).unwrap_or(u32::MAX);
+        Thresholds {
+            large_file_bytes: self.amount(Amount::LargeFileSize),
+            large_file_days: days(Amount::LargeFileDays),
+            old_download_bytes: self.amount(Amount::OldDownloadSize),
+            old_download_days: days(Amount::OldDownloadDays),
+            installer_days: days(Amount::InstallerDays),
+            project_still_days: days(Amount::ProjectDays),
+            still_folder_bytes: self.amount(Amount::StillFolderSize),
+            still_folder_days: days(Amount::StillFolderDays),
+            ..Thresholds::default()
+        }
+    }
+
+    pub(crate) fn limits(&self, tree: &Tree) -> Limits {
+        Limits {
+            rules: self.thresholds(),
+            duplicate_bytes: self.amount(Amount::DuplicateSize),
+            ignored: self
+                .ignored
+                .iter()
+                .flat_map(|path| ignored::nodes_at(tree, path))
+                .collect(),
         }
     }
 
@@ -180,6 +256,7 @@ impl Settings {
         for amount in Amount::ALL {
             values.insert(amount.key().into(), json!(self.amount(amount)));
         }
+        values.insert("ignored".into(), json!(self.ignored));
         format!("{:#}\n", Value::Object(values))
     }
 
@@ -203,6 +280,11 @@ impl Settings {
                 && amount.limits().contains(&value)
             {
                 settings.amounts[amount as usize] = value;
+            }
+        }
+        if let Some(paths) = values.get("ignored").and_then(Value::as_array) {
+            for path in paths.iter().filter_map(Value::as_str) {
+                settings.change(SettingChange::Ignore(path.to_owned()));
             }
         }
         Ok(settings)
@@ -238,6 +320,8 @@ pub enum SettingsNotice {
     StartedAnew,
     /// The settings in force will be lost when the program ends.
     NotSaved,
+    /// An item could not be ignored: its name is not text, or too many already are.
+    NotIgnored,
 }
 
 /// Saves on a thread of its own: a disk can take long, and the worker may be busy scanning.

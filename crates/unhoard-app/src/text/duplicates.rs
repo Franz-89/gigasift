@@ -9,15 +9,18 @@ use crate::duplicates::{Blocked, FindStep};
 pub enum DupeNote {
     /// The name of the page.
     Tab,
-    Ask,
+    /// From how many bytes on.
+    Ask(u64),
     FindAll,
     Step(FindStep),
     Stopped {
         kept: bool,
     },
     Failed,
-    Empty,
+    Empty(u64),
     NothingSearched,
+    FolderIgnored,
+    IgnoredLeftOut,
     Summary {
         groups: u64,
         recoverable: u64,
@@ -45,9 +48,9 @@ pub enum DupeNote {
 pub(super) fn dupe_note(locale: Locale, note: DupeNote) -> String {
     let words = match note {
         DupeNote::Tab => ("Duplicati", "Duplicates"),
-        DupeNote::Ask => (
-            "Cerca file e cartelle con lo stesso contenuto, di almeno 1 MiB, leggendoli: potrebbero volerci alcuni minuti. I file di Windows e dei programmi installati non vengono toccati. Nulla viene selezionato automaticamente.",
-            "Finds files and folders with the same content, of 1 MiB or more, by reading them: it can take some minutes. Files of Windows and of installed programs are left alone. Nothing is selected by itself.",
+        DupeNote::Ask(_) => (
+            "Cerca file e cartelle con lo stesso contenuto, di almeno {size}, leggendoli: potrebbero volerci alcuni minuti. I file di Windows e dei programmi installati non vengono toccati. Nulla viene selezionato automaticamente.",
+            "Finds files and folders with the same content, of {size} or more, by reading them: it can take some minutes. Files of Windows and of installed programs are left alone. Nothing is selected by itself.",
         ),
         DupeNote::FindAll => ("Cerca duplicati", "Find duplicates"),
         DupeNote::Step(FindStep { of: 0, .. }) => (
@@ -69,13 +72,21 @@ pub(super) fn dupe_note(locale: Locale, note: DupeNote) -> String {
             "La ricerca dei duplicati non è riuscita.",
             "The search for duplicates failed.",
         ),
-        DupeNote::Empty => (
-            "Nessun duplicato di almeno 1 MiB.",
-            "No duplicates of 1 MiB or more.",
+        DupeNote::Empty(_) => (
+            "Nessun duplicato di almeno {size}.",
+            "No duplicates of {size} or more.",
         ),
         DupeNote::NothingSearched => (
             "Questa cartella contiene solo file di Windows o dei programmi installati, che non vengono toccati.",
             "This folder holds only files of Windows or of installed programs, and those are left alone.",
+        ),
+        DupeNote::FolderIgnored => (
+            "Hai scelto di ignorare questa cartella, quindi non è stata cercata al suo interno.",
+            "You chose to ignore this folder, so nothing was searched here.",
+        ),
+        DupeNote::IgnoredLeftOut => (
+            "Ciò che hai scelto di ignorare è stato escluso.",
+            "What you chose to ignore was left out.",
         ),
         DupeNote::Summary { groups: 1, .. } => (
             "1 gruppo di duplicati: puoi liberare fino a {size}.",
@@ -171,7 +182,9 @@ pub(super) fn dupe_note(locale: Locale, note: DupeNote) -> String {
         DupeNote::Unread(count) | DupeNote::Copies(count) => {
             text.replace("{count}", &grouped(locale, count))
         }
-        DupeNote::Same(_, each) => text.replace("{size}", &size(each)),
+        DupeNote::Ask(bytes) | DupeNote::Empty(bytes) | DupeNote::Same(_, bytes) => {
+            text.replace("{size}", &size(bytes))
+        }
         _ => text.to_owned(),
     }
 }

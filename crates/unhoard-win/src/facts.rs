@@ -64,6 +64,8 @@ pub struct Known {
     git: RefCell<git::Git>,
     /// What cancels an estimate that is running.
     stop: Arc<Progress>,
+    thresholds: Thresholds,
+    ignored: Vec<NodeId>,
 }
 
 impl Known {
@@ -118,6 +120,8 @@ impl Known {
             no_zip: |folder| no_archive(folder).ok().flatten().is_some(),
             git: RefCell::default(),
             stop: Arc::default(),
+            thresholds: Thresholds::default(),
+            ignored: Vec::new(),
         })
     }
 
@@ -132,7 +136,14 @@ impl Known {
         self.whole_volume
     }
 
-    /// Calls `with` with the facts, among which `answers`. Nothing is ignored yet.
+    /// Keeps the rules to other limits than their own, and away from `ignored`.
+    pub fn keeping_to(mut self, thresholds: Thresholds, ignored: Vec<NodeId>) -> Self {
+        self.thresholds = thresholds;
+        self.ignored = ignored;
+        self
+    }
+
+    /// Calls `with` with the facts, among which `answers`.
     pub fn with_facts<R>(&self, answers: &[Answer], with: impl FnOnce(&Facts<'_>) -> R) -> R {
         let running: Option<Vec<&str>> = self
             .running
@@ -140,11 +151,11 @@ impl Known {
             .map(|names| names.iter().map(String::as_str).collect());
         with(&Facts {
             now: self.now,
-            thresholds: Thresholds::default(),
+            thresholds: self.thresholds,
             cloud_drive: self.cloud_drive,
             places: &self.places,
             running: running.as_deref(),
-            ignored: &[],
+            ignored: &self.ignored,
             kept: &self.kept,
             answers,
             unreadable: &self.unreadable,

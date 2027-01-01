@@ -8,6 +8,7 @@ use std::{
 use unhoard_app::{
     duplicates::{CopyFile, Finder, Picture, Previewer, SearchNotes, Sought},
     host::{HostError, OpenedScan},
+    settings::Limits,
 };
 use unhoard_core::{
     record::{Flags, Link, Record},
@@ -86,6 +87,7 @@ impl Finder for Demo {
         &self,
         scan: &OpenedScan,
         within: Option<NodeId>,
+        limits: &Limits,
         progress: &Progress,
     ) -> Result<Sought, HostError> {
         for part in 0..PARTS {
@@ -114,7 +116,11 @@ impl Finder for Demo {
         };
         let groups: Vec<Group> = groups(tree)
             .into_iter()
-            .filter(|group| group.members.iter().all(|&node| inside(node)))
+            .filter(|group| {
+                let large = tree.totals(group.keep).logical >= limits.duplicate_bytes;
+                let mut members = group.members.iter();
+                large && members.all(|&node| inside(node) && !limits.ignored.contains(&node))
+            })
             .collect();
         Ok(Sought {
             report: Some(Report {

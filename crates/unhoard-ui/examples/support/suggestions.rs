@@ -8,6 +8,7 @@ use std::{
 
 use unhoard_app::{
     host::{HostError, OpenedScan},
+    settings::Limits,
     suggest::{Suggester, SuggestionFacts},
 };
 use unhoard_core::{
@@ -73,16 +74,18 @@ impl Suggester for Demo {
     fn facts(
         &self,
         _: &OpenedScan,
+        limits: Limits,
         stop: Arc<Progress>,
     ) -> Result<Box<dyn SuggestionFacts>, HostError> {
         let step = self.step;
-        Ok(Box::new(DemoFacts { step, stop }))
+        Ok(Box::new(DemoFacts { step, stop, limits }))
     }
 }
 
 struct DemoFacts {
     step: Duration,
     stop: Arc<Progress>,
+    limits: Limits,
 }
 
 impl DemoFacts {
@@ -195,7 +198,14 @@ impl SuggestionFacts for DemoFacts {
             suggestion(tree, (RuleId::Hibernation, Info, Explain), None, &[at(17)]),
         ];
         Outcome {
-            suggestions: suggestions.into_iter().flatten().collect(),
+            suggestions: suggestions
+                .into_iter()
+                .flatten()
+                .filter(|suggestion| {
+                    let mut nodes = suggestion.nodes.iter();
+                    !nodes.any(|node| self.limits.ignored.contains(node))
+                })
+                .collect(),
             questions,
         }
     }

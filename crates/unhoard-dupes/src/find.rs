@@ -37,7 +37,7 @@ pub struct Group {
     pub digest: [u8; 32],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Report {
     /// Delete in this order: a group may lie inside the kept copy of an earlier
     /// one, which must be compared while it is still whole. So one plan is not to
