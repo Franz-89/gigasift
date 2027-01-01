@@ -182,6 +182,25 @@ A zip does not keep owners, permissions, or whether a file is read-only or hidde
 Dry run: nothing was done.
 ```
 
+### Compressing in place
+
+`unhoard compress` makes files smaller where they are. Windows gives whoever opens them what was
+there before, so programs and games go on working. It suits what is large and seldom changes: a
+file that a program writes to goes back to its full size.
+
+```text
+> unhoard compress D:\demo\app
+To compress where it is:
+  D:\demo\app
+      2888 files, 808.0 MiB on the disk: about 464.5 MiB once compressed, 343.5 MiB less
+      left as they are: 3286 too small
+Compress these files? They open as before. Type yes to go on.
+```
+
+`unhoard decompress` brings them back. Folders of Windows, synced folders and whole disks are
+refused, and only NTFS disks of this PC can do it. See
+[what Unhoard decided](docs/compression-decisions.md), with the sizes and speeds measured.
+
 ### programs
 
 Lists the installed programs and Store apps with the space they take and when they were last used.

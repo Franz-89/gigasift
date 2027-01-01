@@ -17,8 +17,8 @@ pub struct Request {
     pub choice: Choice,
 }
 
-/// What the user asked for. Compressing a file where it is would be a further
-/// variant.
+/// What the user asked for. Compressing where it is has a plan of its own, an
+/// [`InPlacePlan`](crate::InPlacePlan).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
     /// Move to the Bin.
@@ -35,8 +35,7 @@ pub enum Choice {
     },
 }
 
-/// What will be done to an item. Compressing a file where it is would be a
-/// further variant.
+/// What will be done to an item.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Recycle,
@@ -54,12 +53,21 @@ pub enum Action {
     /// [`Intent`](crate::Intent), whose path is the name of the program: no plan has it. It ends as
     /// deleted, or as skipped and cancelled if the program is still there.
     Uninstall,
+    /// Of the files in a folder, where they are. Only in an [`Intent`](crate::Intent), as
+    /// for [`Decompress`](Self::Decompress): see [`run_in_place`](crate::run_in_place).
+    Compress,
+    Decompress,
 }
 
 impl Action {
     fn archive(self) -> u64 {
         match self {
-            Self::Recycle | Self::DeleteForGood | Self::DeleteFromBin | Self::Uninstall => 0,
+            Self::Recycle
+            | Self::DeleteForGood
+            | Self::DeleteFromBin
+            | Self::Uninstall
+            | Self::Compress
+            | Self::Decompress => 0,
             Self::Zip { archive } => archive,
         }
     }
@@ -487,7 +495,9 @@ fn fates(tree: &Tree, asked: &[Asked], regions: &[Region]) -> Vec<Fate> {
                     Action::Recycle
                     | Action::DeleteForGood
                     | Action::DeleteFromBin
-                    | Action::Uninstall,
+                    | Action::Uninstall
+                    | Action::Compress
+                    | Action::Decompress,
                 )),
                 None,
             ) => Fate::Item { out_of: None },

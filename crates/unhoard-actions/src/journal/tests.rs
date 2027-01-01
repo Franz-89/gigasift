@@ -102,6 +102,8 @@ fn every_action_and_ending_comes_back() {
         Action::DeleteForGood,
         Action::DeleteFromBin,
         Action::Uninstall,
+        Action::Compress,
+        Action::Decompress,
     ];
     let text = "tab\there\nand % / :".to_owned();
     let failures = [
@@ -123,6 +125,10 @@ fn every_action_and_ending_comes_back() {
         Ending::InBin,
         Ending::Deleted,
         Ending::Partial { left: 3 },
+        Ending::Resized {
+            before: u64::MAX,
+            after: 0,
+        },
         Ending::Skipped(Skip::Missing),
         Ending::Skipped(Skip::Replaced),
         Ending::Skipped(Skip::Changed),
@@ -143,7 +149,7 @@ fn every_action_and_ending_comes_back() {
 
     let mut journal = open(&log);
     for (index, ending) in endings.iter().enumerate() {
-        let ticket = intend_as(&mut journal, b"a", actions[index % 4]).unwrap();
+        let ticket = intend_as(&mut journal, b"a", actions[index % actions.len()]).unwrap();
         journal.settle(ticket, ending).unwrap();
     }
 
@@ -151,7 +157,7 @@ fn every_action_and_ending_comes_back() {
     assert_eq!(history.damaged, 0);
     assert_eq!(history.operations.len(), endings.len());
     for (index, (logged, ending)) in history.operations.iter().zip(&endings).enumerate() {
-        assert_eq!(logged.action, actions[index % 4]);
+        assert_eq!(logged.action, actions[index % actions.len()]);
         let read = logged.ending.as_ref().unwrap();
         assert_eq!(format!("{read:?}"), format!("{ending:?}"));
     }

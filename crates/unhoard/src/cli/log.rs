@@ -57,7 +57,7 @@ fn reason(ending: Option<&Ending>) -> Option<&'static str> {
         Ending::SetAside(why) => Some(words::no_bin_name(*why)),
         Ending::Failed(why) => Some(words::failure_name(why)),
         Ending::Skipped(why) => Some(words::skip_name(why)),
-        Ending::InBin | Ending::Deleted | Ending::Partial { .. } => None,
+        Ending::InBin | Ending::Deleted | Ending::Partial { .. } | Ending::Resized { .. } => None,
     }
 }
 
@@ -65,6 +65,14 @@ fn reason(ending: Option<&Ending>) -> Option<&'static str> {
 fn left(ending: Option<&Ending>) -> Option<u64> {
     match ending? {
         Ending::Partial { left } => Some(*left),
+        _ => None,
+    }
+}
+
+/// What the files took on the disk and then take, where that is what was changed.
+fn resized(ending: Option<&Ending>) -> Option<(u64, u64)> {
+    match ending? {
+        Ending::Resized { before, after } => Some((*before, *after)),
         _ => None,
     }
 }
@@ -78,6 +86,8 @@ fn write_json(history: &History, top: usize, out: &mut impl Write) -> io::Result
                 "outcome": words::ending_name(ending),
                 "reason": reason(ending),
                 "left": left(ending),
+                "before": resized(ending).map(|(before, _)| before),
+                "after": resized(ending).map(|(_, after)| after),
                 "detail": words::ending(ending, Context::of(entry.action), size),
                 "started": entry.started,
                 "ended": entry.ended,

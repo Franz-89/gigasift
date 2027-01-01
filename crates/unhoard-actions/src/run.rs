@@ -55,6 +55,12 @@ pub enum Ending {
     },
     SetAside(NoBin),
     Skipped(Skip),
+    /// The files took this much on the disk, and take this much now: all or part of them were
+    /// compressed where they are, or brought back.
+    Resized {
+        before: u64,
+        after: u64,
+    },
     /// As in [`Status::Failed`].
     Failed(Failure),
 }

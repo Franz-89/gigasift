@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use unhoard_actions::{Deletion, Failure, Kind, State};
+use unhoard_actions::{Deletion, Failure, InPlaceOutcome, InPlacePlan, Kind, Resized, State, Way};
 use unhoard_app::{
     Command as WindowCommand, Event, Submit, WindowApp,
     change_journal::{ChangeJournal, JournalError, VolumeJournal},
@@ -49,7 +49,7 @@ use unhoard_core::tree::{NodeId, Own, Totals, Tree};
 use unhoard_dupes::{Options, Source, Sums, find, verify};
 use unhoard_win::act::{
     ArchivePlatform, Change, DupeSource, Step, WinPlatform, at, forget, forget_ids, freeze_clock,
-    misreport,
+    misreport, operate_in_place,
 };
 use unhoard_win::app_host::WinHost;
 use unhoard_win::locate::{Located, Refusal, node, roots};
@@ -2181,6 +2181,99 @@ impl Drop for Mounted {
     fn drop(&mut self) {
         // SAFETY: the name is null-terminated.
         unsafe { DeleteVolumeMountPointW(wide(&self.0).as_ptr()) };
+    }
+}
+
+/// Acts in place on the folder `pressed` of the disk, as `opened` has it.
+fn press(root: &Path, opened: &ScanOutcome, way: Way) -> io::Result<InPlaceOutcome> {
+    let tree = &opened.tree;
+    let platform = WinPlatform::new(root, tree, opened.meta.volume_id, opened.method).unwrap();
+    let folder = node(tree, &root.join("pressed")).expect("the folder is not in the scan");
+    let plan = InPlacePlan::new(tree, &[], way, &[folder]).unwrap();
+    assert_eq!(plan.items()[0].files.len(), 3);
+    operate_in_place(&platform, &plan, &Progress::default())
+}
+
+fn files_to_press(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let folder = root.join("pressed");
+    new_folder(&folder);
+    let files = (0..3).map(|number| {
+        let path = folder.join(format!("{number}.dll"));
+        let line = format!("line of file {number}, again and again\n");
+        let content = line.repeat(20_000).into_bytes();
+        fs::write(&path, &content).unwrap();
+        (path, content)
+    });
+    files.collect()
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn a_refresh_sees_what_was_compressed() {
+    let (root, volume) = drive();
+    create_journal();
+    let files = files_to_press(&root);
+    flush(&root);
+    let temporary = tempfile::tempdir_in(expected("RUNNER_TEMP")).unwrap();
+    let store = Store {
+        dir: temporary.path().join("Unhoard").join("scans"),
+    };
+    let first = open_disk(&volume, &store);
+    let taken = |tree: &Tree| tree.totals(node(tree, &root.join("pressed")).unwrap());
+    let full = taken(&first.outcome.tree);
+
+    let mut before = first.outcome;
+    for way in [Way::Compress, Way::Decompress] {
+        if way == Way::Decompress {
+            // Only a scan that has seen them compressed knows which to bring back.
+            before = open_disk(&volume, &store).outcome;
+        }
+        let outcome = press(&root, &before, way).unwrap();
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        let done = &outcome.results[0];
+        assert_eq!((done.files, done.left.len()), (3, 0), "{outcome:?}");
+        flush(&root);
+
+        let refreshed = open_disk(&volume, &store);
+        assert_eq!(refreshed.full_scan_reason, None);
+        let (index, walked) = (index_scan(&volume), walk(&root, &volume));
+        for tree in [&refreshed.outcome.tree, &index.tree, &walked.tree] {
+            let now = taken(tree);
+            assert_eq!(now.logical, full.logical);
+            assert_eq!(
+                now.allocated,
+                full.allocated - done_less(done, way),
+                "{way:?}"
+            );
+        }
+        for (path, content) in &files {
+            assert_eq!(&fs::read(path).unwrap(), content);
+        }
+    }
+}
+
+/// How much less than at first the files take after it.
+fn done_less(done: &Resized, way: Way) -> u64 {
+    match way {
+        Way::Compress => {
+            assert!(done.after < done.before / 2, "{done:?}");
+            done.before - done.after
+        }
+        Way::Decompress => 0,
+    }
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn only_ntfs_compresses_in_place() {
+    let (root, volume) = drive();
+    assert_ne!(volume.file_system, "NTFS");
+    let files = files_to_press(&root);
+    let scan = walk(&root, &volume);
+    let error = press(&root, &scan, Way::Compress).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    for (path, content) in &files {
+        assert_eq!(&fs::read(path).unwrap(), content);
     }
 }
 

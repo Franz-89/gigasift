@@ -24,6 +24,7 @@ use scanned::{Area, Found, Trouble, scan, scan_around};
 
 pub(super) mod copies;
 mod engine;
+pub(super) mod in_place;
 mod report;
 mod scanned;
 #[cfg(test)]
@@ -397,16 +398,7 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         desk.say(&format!("unhoard: {why}"));
         return Some(finish(report, desk, Exit::Failed));
     }
-    // While the list is being read, and before anything changes: the next scan gains from it
-    // whatever the answer.
-    let opened = found.iter().map(|found| &found.scanned.opened);
-    for opened in opened.filter(|opened| opened.save_due) {
-        let scan = &opened.outcome;
-        if let Err(error) = engine.save(&scan.tree, &scan.meta) {
-            let why = words::scan_not_saved(&error.to_string());
-            desk.say(&format!("unhoard: warning: {why}"));
-        }
-    }
+    save_scans(engine, desk, found);
 
     let objects = args.yes && (report.leaves_out() || report.is_warned());
     if objects {
@@ -458,6 +450,23 @@ fn stops_at_the_list<E: Engine, T: Talk, O: Write, W: Write>(
         Exit::NotConfirmed
     };
     Some(finish(report, desk, exit))
+}
+
+/// While the list is being read, and before anything changes: the next scan gains from it whatever
+/// the answer.
+fn save_scans<E: Engine, T: Talk, O: Write, W: Write>(
+    engine: &E,
+    desk: &mut Desk<'_, T, O, W>,
+    found: &[Found<E::Platform>],
+) {
+    let opened = found.iter().map(|found| &found.scanned.opened);
+    for opened in opened.filter(|opened| opened.save_due) {
+        let scan = &opened.outcome;
+        if let Err(error) = engine.save(&scan.tree, &scan.meta) {
+            let why = words::scan_not_saved(&error.to_string());
+            desk.say(&format!("unhoard: warning: {why}"));
+        }
+    }
 }
 
 /// How the command ends if the list alone decides it: nothing on it, or something that `--yes`
