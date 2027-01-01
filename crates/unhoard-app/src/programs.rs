@@ -6,7 +6,7 @@ use unhoard_actions::{Ending, Ticket};
 use unhoard_core::scan::Progress;
 
 use crate::display::printable;
-use crate::host::HostError;
+use crate::host::{HostError, LocalDateTime};
 
 mod advice;
 pub(crate) mod desk;
@@ -33,6 +33,9 @@ pub trait Programs: Send {
     /// The space of each, in the same order, as [`measure_with`] shares it out. `None` if
     /// `progress` was cancelled.
     fn measure(&mut self, programs: &[Program], progress: &Progress) -> Option<Vec<Space>>;
+
+    /// As [`Host::local_date`](crate::host::Host::local_date).
+    fn local_date(&self, unix_seconds: i64) -> Option<LocalDateTime>;
 
     /// Starts to remove a program that was listed, unless it has changed since. An uninstaller
     /// asks the user on its own, with the normal rights of the user.
@@ -98,6 +101,10 @@ impl Programs for NoPrograms {
 
     fn wait(&mut self, _: &ProgramId, _: &Progress) -> Waited {
         Waited::Unknown
+    }
+
+    fn local_date(&self, _: i64) -> Option<LocalDateTime> {
+        None
     }
 
     fn log_start(&mut self, _: &ListedProgram) -> Result<Ticket, String> {
@@ -200,6 +207,9 @@ impl Space {
 pub struct ListedProgram {
     pub program: Program,
     pub space: Space,
+    /// In the time of the PC, where they are to be shown in a window.
+    pub used_on: Option<LocalDateTime>,
+    pub installed_on: Option<LocalDateTime>,
 }
 
 impl ListedProgram {
@@ -212,7 +222,12 @@ impl ListedProgram {
                 .map(|text| printable(text.trim()))
                 .filter(|text| !text.is_empty());
         }
-        Self { program, space }
+        Self {
+            program,
+            space,
+            used_on: None,
+            installed_on: None,
+        }
     }
 }
 

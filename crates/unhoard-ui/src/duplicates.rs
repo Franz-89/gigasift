@@ -69,6 +69,8 @@ pub(crate) fn side_row(model: &Model, row: &DuplicateRow) -> SideRow {
             open: Some(*open),
             check: check.clone(),
             blocked: blocked.map(|why| say(DupeNote::Blocked(why))),
+            icon: None,
+            dates: None,
         },
         DuplicateRow::Copy {
             path,
@@ -91,6 +93,8 @@ pub(crate) fn side_row(model: &Model, row: &DuplicateRow) -> SideRow {
                 open: None,
                 check: check.clone(),
                 blocked: blocked.map(|why| say(DupeNote::Blocked(why))),
+                icon: None,
+                dates: None,
             }
         }
     }

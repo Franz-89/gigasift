@@ -34,6 +34,8 @@ mod duplicates;
 #[cfg(windows)]
 #[path = "support/map.rs"]
 mod map;
+#[path = "support/programs.rs"]
+mod programs;
 #[cfg(windows)]
 #[path = "support/review.rs"]
 mod review;
@@ -474,6 +476,10 @@ impl Host for Fixture {
         Box::new(duplicates::Demo {
             step: Duration::from_millis(700),
         })
+    }
+
+    fn programs(&self) -> Box<dyn unhoard_app::programs::Programs> {
+        Box::new(programs::Demo::new(Duration::from_millis(1500)))
     }
 
     fn previewer(&self) -> Box<dyn unhoard_app::duplicates::Previewer> {

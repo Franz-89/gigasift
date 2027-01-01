@@ -175,7 +175,7 @@ fn describe(listed: &ListedProgram, out: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use unhoard_actions::{Ending, Ticket};
-    use unhoard_app::host::HostError;
+    use unhoard_app::host::{HostError, LocalDateTime};
     use unhoard_app::programs::{Program, ProgramId, Space, UninstallError, Waited};
 
     use super::*;
@@ -205,6 +205,10 @@ mod tests {
 
         fn wait(&mut self, _: &ProgramId, _: &Progress) -> Waited {
             self.waited.clone()
+        }
+
+        fn local_date(&self, _: i64) -> Option<LocalDateTime> {
+            None
         }
 
         fn log_start(&mut self, listed: &ListedProgram) -> Result<Ticket, String> {

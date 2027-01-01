@@ -2,6 +2,7 @@
 
 mod duplicates;
 mod map;
+mod programs;
 mod settings;
 mod suggestion;
 
@@ -14,6 +15,7 @@ use unhoard_core::scan::Method;
 
 pub use duplicates::{DupeNote, changed_on, find_in};
 pub use map::{MapNote, map_details, map_up};
+pub use programs::{ProgramNote, about_program, program_date};
 pub use settings::{
     SettingsGroup, SettingsNote, enlarge_question, enlarge_title, enlarged, journal_help,
     journal_name, will_ignore,
@@ -93,6 +95,7 @@ pub enum TextKey {
     Review,
     Suggest(SuggestNote),
     Dupes(DupeNote),
+    Programs(ProgramNote),
     Settings(SettingsNote),
     Map(MapNote),
     ReviewBack,
@@ -131,6 +134,7 @@ pub enum TextKey {
 pub fn text(locale: Locale, key: TextKey) -> String {
     let (it, en) = match key {
         TextKey::Suggest(note) => return suggestion::suggest_note(locale, note),
+        TextKey::Programs(note) => return programs::program_note(locale, note),
         TextKey::Dupes(note) => return duplicates::dupe_note(locale, note),
         TextKey::Settings(note) => return settings::settings_note(locale, note),
         TextKey::Map(note) => return map::map_note(locale, note),

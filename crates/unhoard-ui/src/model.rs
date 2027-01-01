@@ -10,6 +10,7 @@ use unhoard_app::{
     duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, Picture},
     host::ScanTarget,
     map::{MapCommand, MapPage, Towards},
+    programs::{ListedProgram, Listing, LittleUse, Told},
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     settings::SettingChange,
     suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
@@ -22,6 +23,7 @@ use crate::{
     duplicates,
     grid::{PageWindow, Scroll},
     input::{Focus, next_sort},
+    programs::{self, ProgramsList},
     review::{Review, ReviewControl, ReviewInput, ReviewWork, StopRequest},
     settings::{self, Change, SettingsControl, SettingsPage, Step},
     side::{PageId, Side, SideList, SidePage, Tab},
@@ -199,6 +201,7 @@ pub(crate) struct Model {
     pub duplicates: SideList<DuplicatesPage>,
     /// Where to search is being chosen again, with the results of the last search at hand.
     pub asking: bool,
+    pub programs: ProgramsList,
     /// The current row of the folders, if it is a folder, and its name.
     pub folder: Option<(RowKey, String)>,
     preview: Option<Preview>,
@@ -247,6 +250,7 @@ impl Model {
             suggestions: SideList::default(),
             duplicates: SideList::default(),
             asking: false,
+            programs: ProgramsList::default(),
             folder: None,
             preview: None,
             map_asked: None,
@@ -294,6 +298,7 @@ impl Model {
             Tab::Folders | Tab::Map => None,
             Tab::Suggestions => Some(&self.suggestions.scroll),
             Tab::Duplicates => Some(&self.duplicates.scroll),
+            Tab::Programs => Some(&self.programs.list.scroll),
         }
     }
 
@@ -302,6 +307,7 @@ impl Model {
             Tab::Folders | Tab::Map => None,
             Tab::Suggestions => Some(&mut self.suggestions.scroll),
             Tab::Duplicates => Some(&mut self.duplicates.scroll),
+            Tab::Programs => Some(&mut self.programs.list.scroll),
         }
     }
 
@@ -310,6 +316,7 @@ impl Model {
             Tab::Folders | Tab::Map => None,
             Tab::Suggestions => Some(self.suggestions.current),
             Tab::Duplicates => Some(self.duplicates.current),
+            Tab::Programs => Some(self.programs.list.current),
         }
     }
 
@@ -318,6 +325,8 @@ impl Model {
             Tab::Folders | Tab::Map => return None,
             Tab::Suggestions => self.suggestion_page().map(|page| (page.id(), page.total))?,
             Tab::Duplicates => self.duplicates_page().map(|page| (page.id(), page.total))?,
+            Tab::Programs if self.programs_covered() => return None,
+            Tab::Programs => (self.programs.page.id(), self.programs.page.total()),
         };
         (total > 0).then_some((id, self.side_current()?))
     }
@@ -333,7 +342,42 @@ impl Model {
                 Duplicates::Found(page) => Some(act(&mut (&mut self.duplicates, page))),
                 _ => None,
             },
+            Tab::Programs if self.programs_covered() => None,
+            Tab::Programs => {
+                let ProgramsList { list, page, .. } = &mut self.programs;
+                Some(act(&mut (list, &*page)))
+            }
             Tab::Folders | Tab::Map => None,
+        }
+    }
+
+    /// Something stands in place of the list of the programs.
+    fn programs_covered(&self) -> bool {
+        self.view.programs.removal.is_some() || self.asked_program().is_some()
+    }
+
+    /// The program that the user is asked about.
+    pub fn asked_program(&self) -> Option<&ListedProgram> {
+        let asked = self.programs.asked.as_ref()?;
+        let mut programs = self.view.programs.programs.iter();
+        programs.find(|listed| listed.program.id == *asked)
+    }
+
+    /// Whether a program could be uninstalled now.
+    pub fn can_uninstall(&self) -> bool {
+        self.uncovered() && !self.removing() && self.view.programs.listing == Listing::Ready
+    }
+
+    pub fn little_use(&self) -> LittleUse {
+        LittleUse::default()
+    }
+
+    /// What is typed in the search field, which on the page of the programs is for them alone.
+    pub fn query(&self) -> &str {
+        if self.shown_tab() == Tab::Programs {
+            &self.programs.filter.query
+        } else {
+            &self.search_text
         }
     }
 
@@ -498,6 +542,7 @@ impl Model {
                 .and_then(|page| page.folder_at(page.current_tile()?)),
             current: self.current,
             side: self.beside(),
+            filter: self.shown_tab() == Tab::Programs && !self.query().is_empty(),
             side_row: self.side_row().filter(|_| !self.asking),
         }
     }
@@ -578,6 +623,7 @@ impl Model {
                 let page = self.duplicates_page().into_iter();
                 messages.extend(page.flat_map(duplicates::notes).map(say));
             }
+            Tab::Programs => messages.extend(programs::notes(self).into_iter().map(say)),
         }
         messages.extend(self.selection_notice.clone());
         messages
@@ -649,6 +695,8 @@ impl Model {
         self.suggestions = SideList::default();
         self.duplicates = SideList::default();
         self.asking = false;
+        // The programs are the same on another drive.
+        self.programs.asked = None;
         self.folder = None;
         self.preview = None;
         self.map_asked = None;
@@ -664,6 +712,9 @@ impl Model {
         let page = view.page.take();
         let review_page = view.review.take();
         let result_page = view.result.take();
+        let program = matches!(event, Event::Programs(_))
+            .then(|| programs::current(self).map(|listed| listed.program.id.clone()))
+            .flatten();
         self.view = view;
         match event {
             Event::Volumes { .. } => {
@@ -700,6 +751,14 @@ impl Model {
                     && self.duplicates.receive(page)
                 {
                     self.show_results();
+                }
+            }
+            Event::Programs(told) => {
+                let from = self.little_use();
+                self.programs.refresh(&self.view.programs, program, from);
+                let ended = matches!(told, Told::Uninstalled(_));
+                if self.shown_tab() == Tab::Programs && (ended || self.programs_covered()) {
+                    self.leave_side_button();
                 }
             }
             Event::Preview { of, picture } => {
@@ -905,6 +964,13 @@ impl Controller {
                 | Command::FindDuplicates { .. }
                 | Command::CancelDuplicates
         );
+        let about_programs = matches!(
+            command,
+            Command::ListPrograms
+                | Command::Uninstall(_)
+                | Command::StopWaiting
+                | Command::DismissUninstall
+        );
         let starts_journal = matches!(command, Command::Journal { .. });
         let closes_result = matches!(command, Command::CloseResult(_));
         let search = match &command {
@@ -925,6 +991,9 @@ impl Controller {
             let view = app.view();
             model.view.suggestions = view.suggestions;
             model.view.duplicates = view.duplicates;
+        }
+        if about_programs {
+            model.view.programs = app.view().programs;
         }
         if starts_review && let Some(review) = &mut model.review {
             review.id = app.review_id();
@@ -1248,6 +1317,7 @@ impl Controller {
             self.command(Command::Map(MapCommand::Hide));
         }
         self.model.asking = false;
+        self.model.programs.asked = None;
         self.seek();
     }
 
@@ -1257,6 +1327,64 @@ impl Controller {
             && self.model.view.suggestions == Suggestions::None
         {
             self.suggest();
+        }
+        if self.model.shown_tab() == Tab::Programs
+            && self.model.view.programs.listing == Listing::None
+        {
+            self.list_programs();
+        }
+    }
+
+    pub fn list_programs(&mut self) {
+        if !self.actions.0.contains(&Command::ListPrograms) {
+            self.command(Command::ListPrograms);
+        }
+    }
+
+    pub fn filter_programs(&mut self, change: impl FnOnce(&mut ProgramsList)) {
+        let model = &mut self.model;
+        change(&mut model.programs);
+        let from = model.little_use();
+        model.programs.filter(&model.view.programs, from);
+    }
+
+    pub fn program_folder(&self) -> Option<ShellTask> {
+        let folder = programs::current(&self.model)?.program.folder.as_ref()?;
+        Some(ShellTask::Path {
+            parts: vec![folder.clone().into_bytes()],
+            folder: true,
+            action: PathAction::OpenInExplorer,
+        })
+    }
+
+    /// How the last removal ended was read.
+    pub fn close_removal(&mut self) {
+        self.model.focus = Focus::List;
+        self.command(Command::DismissUninstall);
+    }
+
+    /// Shows what the search field searches in: the folders, or the programs on their page.
+    pub fn show_searched(&mut self) {
+        if self.model.shown_tab() != Tab::Programs {
+            self.show_tab(Tab::Folders);
+        }
+    }
+
+    /// Asks the user about the current program, with the focus on what changes nothing.
+    pub fn ask_uninstall(&mut self) {
+        if !self.model.can_uninstall() {
+            return;
+        }
+        let asked = programs::current(&self.model).map(|listed| listed.program.id.clone());
+        self.model.programs.asked = asked;
+        self.model.focus = Focus::SideAction(0);
+    }
+
+    pub fn answer_uninstall(&mut self, yes: bool) {
+        self.model.focus = Focus::List;
+        let asked = self.model.programs.asked.take();
+        if let Some(id) = asked.filter(|_| yes && self.model.can_uninstall()) {
+            self.command(Command::Uninstall(id));
         }
     }
 
@@ -1293,6 +1421,7 @@ impl Controller {
             Tab::Folders | Tab::Map => {}
             Tab::Suggestions => self.command(Command::CancelSuggest),
             Tab::Duplicates => self.command(Command::CancelDuplicates),
+            Tab::Programs => {}
         }
     }
 
@@ -1322,7 +1451,8 @@ impl Controller {
             Some((PageId::Duplicates(id), viewport)) => {
                 self.command(Command::DuplicatesPage { id, viewport });
             }
-            None => {}
+            // All of them are here.
+            Some((PageId::Programs(_), _)) | None => {}
         }
     }
 
@@ -1331,6 +1461,7 @@ impl Controller {
             Tab::Folders | Tab::Map => {}
             Tab::Suggestions => self.model.suggestions.resize(limit),
             Tab::Duplicates => self.model.duplicates.resize(limit),
+            Tab::Programs => self.model.programs.list.resize(limit),
         }
         self.request_side();
     }
@@ -1404,6 +1535,7 @@ impl Controller {
                     None => return,
                 }
             }
+            PageId::Programs(_) => return,
         };
         self.command(command);
     }
@@ -1431,6 +1563,7 @@ impl Controller {
                     None => return,
                 }
             }
+            PageId::Programs(_) => return,
         };
         match is_open {
             Ok(is_open) => {
@@ -1449,6 +1582,7 @@ impl Controller {
                             open,
                             viewport: self.model.duplicates.viewport(),
                         },
+                        PageId::Programs(_) => return,
                     });
                 }
             }
@@ -1646,7 +1780,15 @@ impl Controller {
         }
     }
 
-    pub fn edit(&mut self, text: String, now: Instant) {
+    /// Returns whether the page that is shown has changed at once.
+    pub fn edit(&mut self, text: String, now: Instant) -> bool {
+        if self.model.shown_tab() == Tab::Programs {
+            let changed = self.model.can_search() && self.model.query() != text;
+            if changed {
+                self.filter_programs(|programs| programs.filter.query = text);
+            }
+            return changed;
+        }
         if self.model.can_search() && self.model.search_text != text {
             self.model.search_text.clone_from(&text);
             self.actions
@@ -1654,9 +1796,13 @@ impl Controller {
                 .retain(|command| !matches!(command, Command::Search { .. }));
             self.search.edit(text, now);
         }
+        false
     }
 
     pub fn clear_search(&mut self) {
+        if self.model.shown_tab() == Tab::Programs {
+            return self.filter_programs(|programs| programs.filter.query.clear());
+        }
         self.search = Debounce::default();
         self.model.search_text.clear();
         self.actions

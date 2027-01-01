@@ -5,19 +5,20 @@ use std::collections::HashMap;
 use unhoard_app::{
     CheckState, RowKey, RowMove, Viewport,
     duplicates::{CopyId, DuplicatesId},
+    programs::ProgramColumn,
     suggest::SuggestId,
-    text::{DupeNote, MapNote, SettingsNote, SuggestNote, TextKey, find_in, text},
+    text::{DupeNote, MapNote, ProgramNote, SettingsNote, SuggestNote, TextKey, find_in, text},
 };
 
 use crate::{
     chrome::{Hit, Visual, button, focus_color, line, panel, wrap},
     duplicates,
-    gfx::{Graphics, Text, TextStyle},
+    gfx::{Graphics, Icon, Text, TextStyle},
     grid::{Scroll, chevron, paint_check, paint_scrollbar},
     input::{Focus, InputIntent},
     metrics::{Dpi, Point, Rect},
     model::Model,
-    suggestions,
+    programs, suggestions,
     theme::Theme,
     tooltip::Help,
     uia::{AccessBounds, AccessId, AccessKind, AccessNode},
@@ -33,6 +34,11 @@ const CHECK: f32 = 16.0;
 const CHECK_COLUMN: f32 = 28.0;
 const ARROW: f32 = 20.0;
 const SIZE_COLUMN: f32 = 104.0;
+const DATE_COLUMN: f32 = 116.0;
+const HEADER: f32 = 30.0;
+const SORT_MARK: f32 = 14.0;
+/// A narrower page has no room for the columns of the dates.
+const LEAST_WITH_DATES: f32 = 640.0;
 const TRACK: f32 = 12.0;
 /// So that the list does not move at each step for texts of the usual length.
 const LEAST_DETAIL: usize = 4;
@@ -47,14 +53,16 @@ pub enum Tab {
     Map,
     Suggestions,
     Duplicates,
+    Programs,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Folders,
         Self::Map,
         Self::Suggestions,
         Self::Duplicates,
+        Self::Programs,
     ];
 
     pub(crate) fn label(self) -> TextKey {
@@ -63,6 +71,7 @@ impl Tab {
             Self::Map => TextKey::Map(MapNote::Tab),
             Self::Suggestions => TextKey::Suggest(SuggestNote::Tab),
             Self::Duplicates => TextKey::Dupes(DupeNote::Tab),
+            Self::Programs => TextKey::Programs(ProgramNote::Tab),
         }
     }
 }
@@ -72,6 +81,8 @@ impl Tab {
 pub enum PageId {
     Suggestions(SuggestId),
     Duplicates(DuplicatesId),
+    /// Another one for each order and search.
+    Programs(u64),
 }
 
 impl PageId {
@@ -80,6 +91,7 @@ impl PageId {
         match self {
             Self::Suggestions(id) => (0, id.serial()),
             Self::Duplicates(id) => (1, id.serial()),
+            Self::Programs(serial) => (2, serial),
         }
     }
 }
@@ -161,6 +173,20 @@ impl<P: SidePage> SideList<P> {
         }
         self.keep_detail(page);
         first
+    }
+
+    /// Makes the row current where the page has changed under it.
+    pub fn stay_at(&mut self, page: &P, rank: u64) {
+        let limit = u64::from(self.scroll.limit);
+        let seen = (self.scroll.first..self.scroll.first + limit).contains(&self.current);
+        self.current = rank.min(page.total().saturating_sub(1));
+        self.detail = page.row_at(self.current).cloned();
+        // The heading above the first one is worth seeing too.
+        if self.current <= 1 && seen {
+            self.scroll.move_to(0);
+        } else if seen {
+            self.reveal();
+        }
     }
 
     fn keep_detail(&mut self, page: &P) {
@@ -262,6 +288,9 @@ pub(crate) struct SideRow {
     pub check: CheckState,
     /// Why it cannot be checked now.
     pub blocked: Option<String>,
+    pub icon: Option<Icon>,
+    /// In columns of their own, where there is room.
+    pub dates: Option<[String; 2]>,
 }
 
 impl SideRow {
@@ -304,6 +333,18 @@ pub(crate) enum SideAction {
         index: u32,
         item: u32,
     },
+    /// Reads the programs again.
+    List,
+    Sort(ProgramColumn),
+    /// Shows or hides them.
+    Components(bool),
+    OpenFolder,
+    OpenSettings,
+    AskUninstall,
+    KeepProgram,
+    Uninstall,
+    StopWaiting,
+    CloseRemoval,
 }
 
 impl SideAction {
@@ -322,6 +363,17 @@ impl SideAction {
             Self::Others { .. } => TextKey::Dupes(DupeNote::SelectOthers),
             Self::NewSearch => TextKey::Dupes(DupeNote::NewSearch),
             Self::ToResults => TextKey::Dupes(DupeNote::ToResults),
+            Self::List => TextKey::Programs(ProgramNote::Again),
+            Self::Sort(column) => programs::column_note(column),
+            Self::Components(true) => TextKey::Programs(ProgramNote::ShowComponents),
+            Self::Components(false) => TextKey::Programs(ProgramNote::HideComponents),
+            Self::OpenFolder => TextKey::Programs(ProgramNote::OpenFolder),
+            Self::OpenSettings => TextKey::Programs(ProgramNote::OpenSettings),
+            Self::AskUninstall => TextKey::Programs(ProgramNote::Uninstall),
+            Self::KeepProgram => TextKey::Cancel,
+            Self::Uninstall => TextKey::Programs(ProgramNote::UninstallNow),
+            Self::StopWaiting => TextKey::Programs(ProgramNote::StopWaiting),
+            Self::CloseRemoval => TextKey::Programs(ProgramNote::Close),
             Self::Ignore { .. } => TextKey::Settings(SettingsNote::AlwaysIgnore),
         };
         text(model.locale, key)
@@ -331,7 +383,7 @@ impl SideAction {
 /// What a page says besides its rows.
 #[derive(Default)]
 pub(crate) struct SideText {
-    /// Stands in place of the list.
+    /// Stands in place of the list. The first of several lines is its title.
     pub note: Option<String>,
     pub title: String,
     pub paragraphs: Vec<String>,
@@ -339,6 +391,8 @@ pub(crate) struct SideText {
     pub actions: Vec<(SideAction, bool)>,
     /// Stands in place of a picture of the current row, on the page that shows pictures.
     pub kind: Option<String>,
+    /// The list has columns, with a header to sort them.
+    pub columns: bool,
 }
 
 fn side_text(model: &Model) -> SideText {
@@ -346,10 +400,12 @@ fn side_text(model: &Model) -> SideText {
         Tab::Folders | Tab::Map => SideText::default(),
         Tab::Suggestions => suggestions::side_text(model),
         Tab::Duplicates => duplicates::side_text(model),
+        Tab::Programs => programs::side_text(model),
     }
 }
 
-fn side_rows(model: &Model) -> Option<(PageId, u64, Vec<SideRow>)> {
+/// With the dates in their columns, or else within the text.
+fn side_rows(model: &Model, dates: bool) -> Option<(PageId, u64, Vec<SideRow>)> {
     match model.shown_tab() {
         Tab::Folders | Tab::Map => None,
         Tab::Suggestions => {
@@ -364,6 +420,20 @@ fn side_rows(model: &Model) -> Option<(PageId, u64, Vec<SideRow>)> {
             let page = model.duplicates_page()?;
             let rows = page.rows.iter().map(|row| duplicates::side_row(model, row));
             Some((page.id(), page.first, rows.collect()))
+        }
+        Tab::Programs => {
+            let page = &model.programs.page;
+            let scroll = &model.programs.list.scroll;
+            let rows = page.rows.iter().skip(scroll.first as usize);
+            let rows = rows.take(scroll.limit.into());
+            let rows = rows.map(|row| {
+                let mut shown = programs::side_row(model, row);
+                if !dates {
+                    programs::without_dates(model, row, &mut shown);
+                }
+                shown
+            });
+            Some((page.id(), scroll.first, rows.collect()))
         }
     }
 }
@@ -381,6 +451,10 @@ pub(crate) struct SideButton {
 #[derive(Clone)]
 pub(crate) struct SideLayout {
     pub body: Rect,
+    /// Above the list, if it has columns.
+    header: Option<Rect>,
+    /// There is room for the columns of the dates.
+    dates: bool,
     row_height: f32,
     pub limit: u16,
     detail: Rect,
@@ -389,6 +463,8 @@ pub(crate) struct SideLayout {
     /// All of the text, if not all of it fits.
     clipped: Option<String>,
     note: Option<(Rect, Vec<String>)>,
+    /// How many lines of the note are its title.
+    titled: usize,
     pub buttons: Vec<SideButton>,
     picture: Option<(Rect, String)>,
     /// The most pixels of a picture.
@@ -414,6 +490,8 @@ impl SideLayout {
                 bottom: bounds.top,
                 ..bounds
             },
+            header: None,
+            dates: false,
             row_height: dpi.dips(row_px),
             limit: 0,
             detail: Rect {
@@ -424,12 +502,20 @@ impl SideLayout {
             lines: Vec::new(),
             clipped: None,
             note: None,
+            titled: 0,
             buttons: Vec::new(),
             picture: None,
             picture_size: (0, 0),
         };
         if let Some(note) = &words.note {
-            let lines = wrap(note, inner.width(), |text| measure.width(text));
+            let (title, rest) = note.split_once('\n').unwrap_or(("", note));
+            let mut lines = wrap(title, inner.width(), |text| {
+                measure.styled_width(text, TextStyle::Header)
+            });
+            layout.titled = lines.len();
+            for text in rest.split('\n') {
+                lines.extend(wrap(text, inner.width(), |text| measure.width(text)));
+            }
             let top = bounds.top + INSET + lines.len() as f32 * LINE;
             layout.buttons = flow(&words.actions, &widths, Rect { top, ..inner });
             let bottom = layout.buttons.last().map_or(top, |last| last.rect.bottom);
@@ -483,12 +569,43 @@ impl SideLayout {
             right = left - GAP;
         }
         layout.buttons.reverse();
-        let top = dpi.pixels(bounds.top);
+        let mut list = bounds;
+        if words.columns {
+            let header = line(bounds, 0.0, HEADER);
+            list.top = header.bottom;
+            layout.dates = bounds.width() >= LEAST_WITH_DATES;
+            layout.header = Some(header);
+            layout.add_columns(header);
+        }
+        let top = dpi.pixels(list.top);
         let space = (dpi.pixels(layout.detail.top - GAP) - top).max(0);
         layout.limit = (space / row_px).min(256) as u16;
         layout.body.top = dpi.dips(top);
         layout.body.bottom = dpi.dips(top + i32::from(layout.limit) * row_px);
         layout
+    }
+
+    /// They come after the buttons, whose places do not change with the width.
+    fn add_columns(&mut self, header: Rect) {
+        let mut right = header.right - TRACK;
+        let mut add = |column, width: Option<f32>| {
+            let left = width.map_or(header.left, |width| right - width);
+            self.buttons.push(SideButton {
+                action: SideAction::Sort(column),
+                rect: Rect::new(left, header.top, right, header.bottom),
+                enabled: true,
+            });
+            right = left;
+        };
+        add(ProgramColumn::Space, Some(SIZE_COLUMN));
+        if self.dates {
+            add(ProgramColumn::Installed, Some(DATE_COLUMN));
+            add(ProgramColumn::LastUsed, Some(DATE_COLUMN));
+        }
+        add(ProgramColumn::Name, None);
+        let columns = if self.dates { 4 } else { 2 };
+        let first = self.buttons.len() - columns;
+        self.buttons[first..].reverse();
     }
 
     /// The copy to show a picture of, and how large it can be.
@@ -540,14 +657,18 @@ impl SideLayout {
     fn name_cell(rect: Rect, row: &SideRow) -> Rect {
         let left = if row.heading {
             rect.left + 10.0
+        } else if row.icon.is_some() {
+            rect.left + CHECK_COLUMN + 6.0
         } else {
             rect.left + CHECK_COLUMN + ARROW + 3.0
         };
-        Rect::new(left, rect.top, rect.right - SIZE_COLUMN, rect.bottom)
+        let dates = row.dates.as_ref().map_or(0.0, |_| 2.0 * DATE_COLUMN);
+        let right = rect.right - SIZE_COLUMN - dates;
+        Rect::new(left, rect.top, right.max(left), rect.bottom)
     }
 
     fn rows(&self, model: &Model) -> Option<(PageId, Vec<Placed>)> {
-        let (id, first, rows) = side_rows(model).filter(|_| self.note.is_none())?;
+        let (id, first, rows) = side_rows(model, self.dates).filter(|_| self.note.is_none())?;
         let rows = rows.into_iter().take(self.limit.into()).enumerate();
         let placed = rows.map(|(slot, row)| (first + slot as u64, self.row(slot), row));
         Some((id, placed.collect()))
@@ -619,11 +740,19 @@ impl SideLayout {
             panel(gfx, *rect, 10.0, theme.surface, rim, stroke);
             for (index, text) in lines.iter().enumerate() {
                 let place = line(rect.inset(INSET, INSET), index as f32 * LINE, LINE);
-                gfx.text(text, place, theme.text)?;
+                let style = if index < self.titled {
+                    TextStyle::Header
+                } else {
+                    TextStyle::Body
+                };
+                gfx.styled(text, place, style, theme.text)?;
             }
         } else if let Some((_, rows)) = self.rows(model) {
             for (rank, rect, row) in &rows {
                 self.paint_row(gfx, model, theme, (*rank, *rect, row), focused)?;
+            }
+            if let Some(header) = self.header {
+                gfx.glass(header, 7.0, false);
             }
             if let Some(scroll) = model.side_scroll() {
                 paint_scrollbar(gfx, scroll, self.body, theme);
@@ -646,6 +775,11 @@ impl SideLayout {
             }
         }
         for (item, index) in self.buttons.iter().zip(0..) {
+            if let SideAction::Sort(column) = item.action {
+                let focused = model.focus_indicator(Focus::SideAction(index));
+                paint_column(gfx, model, theme, (column, item.rect), focused)?;
+                continue;
+            }
             button(
                 gfx,
                 item.rect,
@@ -686,7 +820,10 @@ impl SideLayout {
             let arrow = Self::arrow(rect);
             chevron(gfx, arrow, open, self.body.bottom, theme.text);
         }
-        if model.can_use_rows() {
+        if let Some(icon) = row.icon {
+            let place = Rect::new(rect.left + 4.0, rect.top, rect.left + 32.0, rect.bottom);
+            gfx.icon(icon, place, theme.secondary)?;
+        } else if model.can_use_rows() {
             let checkbox = Self::checkbox(rect, row);
             if row.blocked.is_some() && row.check == CheckState::Empty {
                 let rim = if theme.high_contrast {
@@ -706,10 +843,22 @@ impl SideLayout {
         } else {
             (TextStyle::Body, TextStyle::Numeric)
         };
-        gfx.styled(&row.name, line(cell, 3.0, 20.0), style, theme.text)?;
+        let first = if row.below.is_empty() { 12.0 } else { 3.0 };
+        gfx.styled(&row.name, line(cell, first, 20.0), style, theme.text)?;
         gfx.text(&row.below, line(cell, 22.0, LINE), theme.secondary)?;
-        let size = Rect::new(cell.right + GAP, rect.top, rect.right - GAP, rect.bottom);
-        gfx.styled(&row.size, line(size, 3.0, 20.0), number, theme.text)?;
+        let mut left = cell.right;
+        for date in row.dates.iter().flatten() {
+            let place = Rect::new(left + GAP, rect.top, left + DATE_COLUMN - GAP, rect.bottom);
+            gfx.styled(
+                date,
+                line(place, first, 20.0),
+                TextStyle::Numeric,
+                theme.text,
+            )?;
+            left += DATE_COLUMN;
+        }
+        let size = Rect::new(left + GAP, rect.top, rect.right - GAP, rect.bottom);
+        gfx.styled(&row.size, line(size, first, 20.0), number, theme.text)?;
         if current && focused {
             gfx.focus_ring(area, 6.0, focus_color(theme, fill, theme.text));
         }
@@ -762,10 +911,17 @@ impl SideLayout {
             let focus = Focus::SideAction(index);
             let mut node = AccessNode::new(
                 AccessId::Control(focus),
-                AccessKind::Button,
+                match button.action {
+                    SideAction::Sort(_) => AccessKind::Header,
+                    _ => AccessKind::Button,
+                },
                 button.action.label(model),
                 screen(button.rect),
             );
+            let order = model.programs.filter.order;
+            if button.action == SideAction::Sort(order.column) {
+                node.detail = text(model.locale, TextKey::AccessDescending(order.descending));
+            }
             node.enabled = button.enabled;
             node.tab = Some(focus);
             nodes.push(node);
@@ -775,7 +931,15 @@ impl SideLayout {
         };
         for (rank, rect, row) in rows {
             let id = AccessId::SideRow(page, rank);
-            let name = format!("{}, {}, {}", row.name, row.size, row.below);
+            let mut words = vec![row.name.clone(), row.size.clone(), row.below.clone()];
+            if let Some([used, installed]) = &row.dates {
+                let say =
+                    |note, date| format!("{}: {date}", text(model.locale, TextKey::Programs(note)));
+                words.push(say(ProgramNote::LastUsed, used));
+                words.push(say(ProgramNote::Installed, installed));
+            }
+            words.retain(|word| !word.is_empty());
+            let name = words.join(", ");
             let mut node = AccessNode::new(id, AccessKind::Row, name, screen(rect));
             node.parent = AccessId::SideList;
             node.current = model.side_current() == Some(rank);
@@ -800,6 +964,38 @@ impl SideLayout {
         }
         nodes
     }
+}
+
+fn paint_column(
+    gfx: &mut Graphics,
+    model: &Model,
+    theme: Theme,
+    (column, rect): (ProgramColumn, Rect),
+    focused: bool,
+) -> windows_core::Result<()> {
+    let order = model.programs.filter.order;
+    let mut label = rect.inset(GAP, 0.0);
+    if order.column == column {
+        label.right -= SORT_MARK;
+        let mark = if order.descending {
+            "\u{2193}"
+        } else {
+            "\u{2191}"
+        };
+        let place = Rect::new(label.right, rect.top, rect.right, rect.bottom);
+        gfx.styled(mark, place, TextStyle::Center, theme.text)?;
+    }
+    let style = match column {
+        ProgramColumn::Name => TextStyle::Header,
+        _ => TextStyle::NumericHeader,
+    };
+    let name = text(model.locale, programs::column_note(column));
+    gfx.styled(&name, label, style, theme.secondary)?;
+    if focused {
+        let color = focus_color(theme, theme.surface, theme.text);
+        gfx.focus_ring(rect.inset(2.0, 2.0), 5.0, color);
+    }
+    Ok(())
 }
 
 /// From the left, on as many lines as they need.

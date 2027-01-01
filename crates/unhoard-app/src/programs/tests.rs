@@ -44,6 +44,10 @@ impl Programs for Fake {
         self.waited.clone()
     }
 
+    fn local_date(&self, _: i64) -> Option<LocalDateTime> {
+        None
+    }
+
     fn log_start(&mut self, listed: &ListedProgram) -> Result<Ticket, String> {
         if self.no_log {
             return Err("held".into());

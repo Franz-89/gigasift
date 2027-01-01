@@ -94,7 +94,7 @@ pub(crate) struct Layout {
     pub volume_height: f32,
     pub volume_limit: u16,
     pub grid: GridLayout,
-    tabs: Option<[Rect; 4]>,
+    pub tabs: Option<[Rect; 5]>,
     pub side: Option<SideLayout>,
     pub map: Option<MapLayout>,
     pub notices: Rect,
@@ -374,11 +374,14 @@ impl Layout {
         let tabs = model.folders().then(|| {
             let bar = line(top, content_top - top.top + TRACK_PAD, TAB);
             let mut left = bar.left + TRACK_PAD;
-            Tab::ALL.map(|tab| {
-                let width = measure
-                    .styled_width(&text(model.locale, tab.label()), TextStyle::Center)
-                    .ceil()
-                    + 32.0;
+            let widths = Tab::ALL.map(|tab| {
+                let label = text(model.locale, tab.label());
+                measure.styled_width(&label, TextStyle::Center).ceil()
+            });
+            let room = bar.width() - 2.0 * TRACK_PAD - widths.iter().sum::<f32>();
+            let around = (room / widths.len() as f32).floor().clamp(0.0, 32.0);
+            widths.map(|width| {
+                let width = width + around;
                 let rect = Rect::new(left, bar.top, left + width, bar.bottom);
                 left = rect.right;
                 rect
@@ -1394,11 +1397,11 @@ fn paint_top(
         };
         gfx.icon(Icon::Search, icon, theme.secondary)?;
         if !native_search {
-            let (query, color) = if model.search_text.is_empty() {
+            let (query, color) = if model.query().is_empty() {
                 (label(TextKey::Search), theme.secondary)
             } else {
                 (
-                    model.search_text.clone(),
+                    model.query().to_owned(),
                     if enabled { theme.text } else { theme.secondary },
                 )
             };
@@ -1540,7 +1543,7 @@ fn tool(
 /// One track for all the views, with a lens on the one that is shown.
 fn paint_tabs(
     gfx: &mut Graphics,
-    tabs: [Rect; 4],
+    tabs: [Rect; 5],
     model: &Model,
     theme: Theme,
     hovered: Option<Hit>,
@@ -1576,7 +1579,8 @@ fn paint_tabs(
         }
         let ink = if shown { theme.text } else { theme.secondary };
         let label = text(model.locale, tab.label());
-        gfx.styled(&label, padded(rect), TextStyle::Center, ink)?;
+        // The label can be as wide as the tab.
+        gfx.styled(&label, rect, TextStyle::Center, ink)?;
     }
     Ok(())
 }

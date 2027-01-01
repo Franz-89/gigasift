@@ -54,6 +54,8 @@ pub(crate) fn side_row(model: &Model, row: &SuggestionRow) -> SideRow {
             open: None,
             check: CheckState::Unavailable,
             blocked: None,
+            icon: None,
+            dates: None,
         },
         SuggestionRow::Suggestion(suggested) => {
             let words = suggestion_text(locale, suggested, &model.view.settings.thresholds());
@@ -67,6 +69,8 @@ pub(crate) fn side_row(model: &Model, row: &SuggestionRow) -> SideRow {
                 open: Some(suggested.open),
                 check: suggested.check.clone(),
                 blocked: None,
+                icon: None,
+                dates: None,
             }
         }
         SuggestionRow::Item {
@@ -84,6 +88,8 @@ pub(crate) fn side_row(model: &Model, row: &SuggestionRow) -> SideRow {
             open: None,
             check: check.clone(),
             blocked: None,
+            icon: None,
+            dates: None,
         },
     }
 }

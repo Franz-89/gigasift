@@ -195,21 +195,27 @@ fn list(programs: &mut dyn Programs, stop: &Progress, tell: &impl Fn(Told)) {
         .map(|program| program.declared.map_or(Space::Unknown, Space::Declared));
     tell(Told::Programs {
         listing: Listing::Measuring,
-        programs: Some(with_space(&found, declared)),
+        programs: Some(listed(programs, &found, declared)),
     });
     if let Some(spaces) = programs.measure(&found, stop) {
         tell(Told::Programs {
             listing: Listing::Ready,
-            programs: Some(with_space(&found, spaces)),
+            programs: Some(listed(programs, &found, spaces)),
         });
     }
 }
 
-fn with_space(
-    programs: &[Program],
+fn listed(
+    programs: &dyn Programs,
+    found: &[Program],
     spaces: impl IntoIterator<Item = Space>,
 ) -> Arc<[ListedProgram]> {
-    let all = programs.iter().cloned().zip(spaces);
-    all.map(|(program, space)| ListedProgram::new(program, space))
-        .collect()
+    let all = found.iter().cloned().zip(spaces);
+    let day = |time: Option<i64>| time.and_then(|time| programs.local_date(time));
+    all.map(|(program, space)| ListedProgram {
+        used_on: day(program.last_used),
+        installed_on: day(program.installed),
+        ..ListedProgram::new(program, space)
+    })
+    .collect()
 }

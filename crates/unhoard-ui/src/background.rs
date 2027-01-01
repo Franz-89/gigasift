@@ -66,7 +66,7 @@ use std::{
 };
 use unhoard_app::{
     PathAction,
-    text::{SuggestNote, TextKey},
+    text::{ProgramNote, SuggestNote, TextKey},
 };
 use unhoard_win::shell;
 
@@ -82,6 +82,7 @@ pub(crate) enum ShellTask {
         action: PathAction,
     },
     RecycleBin,
+    ProgramSettings,
 }
 
 impl ShellTask {
@@ -95,6 +96,7 @@ impl ShellTask {
                 action: PathAction::Copy,
                 ..
             } => TextKey::CopyPathFailed,
+            Self::ProgramSettings => TextKey::Programs(ProgramNote::SettingsFailed),
             Self::RecycleBin => TextKey::Suggest(SuggestNote::OpenRecycleBinFailed),
         }
     }
@@ -111,6 +113,7 @@ impl ShellTask {
                 action: PathAction::Copy,
                 ..
             } => shell::copy_path(parts),
+            Self::ProgramSettings => shell::open_program_settings(),
             Self::RecycleBin => shell::open_recycle_bin(),
         }
     }

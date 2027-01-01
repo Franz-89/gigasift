@@ -182,6 +182,10 @@ impl Programs for FakePrograms {
         }
     }
 
+    fn local_date(&self, _: i64) -> Option<LocalDateTime> {
+        None
+    }
+
     fn log_start(&mut self, _: &ListedProgram) -> Result<Ticket, String> {
         Ok(Ticket(1))
     }

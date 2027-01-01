@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use unhoard_actions::{Ending, Ticket};
 use unhoard_app::display::printable;
-use unhoard_app::host::HostError;
+use unhoard_app::host::{HostError, LocalDateTime};
 use unhoard_app::programs::{
     ListedProgram, Program, ProgramId, Programs, Space, UninstallError, Waited,
 };
@@ -31,6 +31,7 @@ mod start;
 mod store_apps;
 
 use crate::act::{log_uninstall, log_uninstalled};
+use crate::display::local_date;
 use measure::measure_folders;
 
 #[derive(Default)]
@@ -65,6 +66,10 @@ impl Programs for WinPrograms {
 
     fn measure(&mut self, programs: &[Program], progress: &Progress) -> Option<Vec<Space>> {
         measure_folders(programs, progress)
+    }
+
+    fn local_date(&self, unix_seconds: i64) -> Option<LocalDateTime> {
+        local_date(unix_seconds)
     }
 
     fn log_start(&mut self, listed: &ListedProgram) -> Result<Ticket, String> {
