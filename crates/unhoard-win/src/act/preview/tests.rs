@@ -44,14 +44,17 @@ fn header(width: u32, height: u32, length: u32) -> Vec<u8> {
     file
 }
 
-/// As a camera writes a photo that was taken with this orientation.
+/// As a camera writes a photo that was taken with this orientation. The first quarter of what it
+/// writes is blue, and the rest red.
 fn photo(folder: &Path, width: u32, height: u32, orientation: u8) -> Vec<u8> {
     let path = folder.join("made.jpg");
     let _com = Com::enter().unwrap();
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let pixels =
-        (0..height).flat_map(|_| (0..width).flat_map(|x| if x < width / 2 { BLUE } else { RED }));
-    let pixels: Vec<u8> = pixels.collect();
+    let first = |x, y| x < width / 2 && y < height / 2;
+    let places = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+    let pixels: Vec<u8> = places
+        .flat_map(|(x, y)| if first(x, y) { BLUE } else { RED })
+        .collect();
     // SAFETY: COM is initialized, and the name and the pixels outlive every call.
     unsafe {
         let factory: IWICImagingFactory =
@@ -129,16 +132,30 @@ fn an_image_is_made_to_fit_and_never_larger() {
 fn a_photo_stands_upright() {
     let folder = tempfile::tempdir().unwrap();
     let blue = |[blue, _, red, _]: [u8; 4]| blue > 200 && red < 60;
-    // Taken with the camera on its side: what is at the left belongs at the top.
-    let file = written(&folder, "side.jpg", &photo(folder.path(), 160, 80, 6));
-    let picture = preview(&file, 40, 80).unwrap();
-    assert_eq!((picture.width, picture.height), (40, 80));
-    assert!(blue(pixel(&picture, 20, 10)) && !blue(pixel(&picture, 20, 70)));
-
-    let file = written(&folder, "upright.jpg", &photo(folder.path(), 160, 80, 1));
-    let picture = preview(&file, 40, 80).unwrap();
-    assert_eq!((picture.width, picture.height), (40, 20));
-    assert!(blue(pixel(&picture, 5, 10)) && !blue(pixel(&picture, 35, 10)));
+    // Where the first quarter belongs, for each way of holding the camera.
+    let (left, right, top, bottom) = (false, true, false, true);
+    let corners = [
+        (left, top),
+        (right, top),
+        (right, bottom),
+        (left, bottom),
+        (left, top),
+        (right, top),
+        (right, bottom),
+        (left, bottom),
+    ];
+    for (corner, orientation) in corners.into_iter().zip(1..) {
+        let photo = photo(folder.path(), 160, 80, orientation);
+        let file = written(&folder, "photo.jpg", &photo);
+        let picture = preview(&file, 80, 80).unwrap();
+        let (width, height) = if orientation < 5 { (80, 40) } else { (40, 80) };
+        assert_eq!((picture.width, picture.height), (width, height));
+        for at in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+            let place = |far, length| if far { length * 3 / 4 } else { length / 4 };
+            let color = pixel(&picture, place(at.0, width), place(at.1, height));
+            assert_eq!(blue(color), at == corner, "{orientation}, {at:?}");
+        }
+    }
 }
 
 #[test]
