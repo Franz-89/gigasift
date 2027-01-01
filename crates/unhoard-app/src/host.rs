@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 use unhoard_actions::{History, Irrevocable, Request};
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
 
+use crate::duplicates::{Finder, NoFinder};
 use crate::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
     ReviewDetails,
@@ -194,6 +195,11 @@ pub trait Host: Send + 'static {
     /// Who answers the rules, on a thread beside the one of the host.
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(NoSuggester)
+    }
+
+    /// Who looks for duplicates, on a thread beside the one of the host.
+    fn finder(&self) -> Box<dyn Finder> {
+        Box::new(NoFinder)
     }
 
     /// Reads the journal of the operations, and never writes to it.

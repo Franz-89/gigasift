@@ -28,6 +28,7 @@ const WITHOUT_FULL: usize = 49;
 const WITH_FULL: usize = WITHOUT_FULL + 32;
 
 /// Where saved fingerprints are, one file for each volume.
+#[derive(Clone)]
 pub struct Fingerprints {
     pub dir: PathBuf,
 }

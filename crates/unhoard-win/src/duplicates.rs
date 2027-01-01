@@ -2,6 +2,7 @@
 //! many files it reads at once, and what it keeps for the next one.
 
 use std::io;
+use std::iter::successors;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
@@ -56,6 +57,12 @@ impl Grounds {
             transient: folders_of_passage(tree, root),
             readers: readers(volume_of(root).ok().as_ref()),
         })
+    }
+
+    /// Whether `folder` is or lies in a place where nothing is searched.
+    pub fn leaves_out(&self, tree: &Tree, folder: NodeId) -> bool {
+        successors(Some(folder), |&node| tree.parent(node))
+            .any(|node| self.excluded.contains(&node))
     }
 
     /// `unreadable` are the folders that the scan could not list completely.

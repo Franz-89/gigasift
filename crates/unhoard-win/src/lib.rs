@@ -10,6 +10,7 @@ compile_error!(
 
 pub mod act;
 pub mod app_actions;
+mod app_duplicates;
 pub mod app_host;
 mod app_suggest;
 pub mod display;

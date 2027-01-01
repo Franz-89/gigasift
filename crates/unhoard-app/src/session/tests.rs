@@ -9,6 +9,7 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
     let app = WindowApp {
         journal: None,
         suggest: None,
+        find: None,
         view: ViewState::default(),
         sort: SortOrder::default(),
         shared: Arc::new(Shared::default()),
@@ -232,6 +233,7 @@ fn a_queued_query_after_an_unsuccessful_open_does_not_survive_retry() {
                     viewport: None,
                     review_id: None,
                     suggest_id: None,
+                    duplicates_id: None,
                 })
                 .is_ok()
         );

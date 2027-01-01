@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use unhoard_actions::{History, Irrevocable, Place, Request, read_journal};
 use unhoard_app::display::printable;
+use unhoard_app::duplicates::Finder;
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget,
     SkippedVolume, VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
@@ -36,8 +37,10 @@ use crate::act::{
     ChangedRoot, Operated, Receipt, WinPlatform, journal_path, places::protected_places,
 };
 use crate::app_actions::WindowsActions;
+use crate::app_duplicates::WinFinder;
 use crate::app_suggest::{ScannedRoot, WinSuggester};
 use crate::display::{disk, joined, local_date};
+use crate::fingerprints::Fingerprints;
 use crate::locate::loses_a_name;
 use crate::scanner::{NtfsScanner, Target};
 use crate::store::{
@@ -63,6 +66,8 @@ impl Choice {
 /// Windows volume choices and the store for their scans.
 pub struct WinHost {
     store: Option<Store>,
+    /// What earlier searches for duplicates read, also those of the command line.
+    fingerprints: Option<Fingerprints>,
     choices: HashMap<VolumeKey, Choice>,
     scanned_root: Option<ScannedRoot>,
     last_operation: Option<Operated<Receipt>>,
@@ -72,18 +77,28 @@ pub struct WinHost {
 
 impl WinHost {
     pub fn new() -> Self {
-        Self::with_store(Store::for_user())
+        Self {
+            fingerprints: Fingerprints::for_user(),
+            ..Self::with_store(Store::for_user())
+        }
     }
 
     pub fn with_store(store: Option<Store>) -> Self {
         Self {
             store,
+            fingerprints: None,
             choices: HashMap::new(),
             scanned_root: None,
             last_operation: None,
             #[cfg(feature = "test-hooks")]
             test: None,
         }
+    }
+
+    /// Keeps there what the searches for duplicates read.
+    pub fn keeping_fingerprints(mut self, fingerprints: Fingerprints) -> Self {
+        self.fingerprints = Some(fingerprints);
+        self
     }
 
     fn survey(&self) -> VolumeSurvey {
@@ -464,6 +479,13 @@ impl Host for WinHost {
 
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(WinSuggester(self.scanned_root.clone()))
+    }
+
+    fn finder(&self) -> Box<dyn Finder> {
+        Box::new(WinFinder {
+            root: self.scanned_root.clone(),
+            saved: self.fingerprints.clone(),
+        })
     }
 
     fn action_history(&self) -> Result<History, HostError> {
