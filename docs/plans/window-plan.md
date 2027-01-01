@@ -592,9 +592,74 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Manca al motore della finestra** — Gruppi e anteprime paginati per generazione, coordinamento di gruppi e modifiche dell'albero e stato per la ripresa. Riusare ricerca, verifica e persistenza delle impronte.
 - **Rischi principali** — Ultima copia rimossa, copia rimasta cambiata, gruppi annidati contati due volte, hard link scambiati per duplicati e lettura di un segnaposto cloud. Il confronto tra volumi richiede una scelta esplicita e l'avviso sui backup.
 
-- [ ] **Passo 1:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
-- [ ] **Passo 2:** Estrarre la ricerca comune, collegare gruppi e proposte alla revisione e verificare di nuovo la copia rimasta prima di agire. Provare annullamento, ripresa e copia cambiata su file creati dal test.
-- [ ] **Passo 3:** Provare con l'utente ricerca limitata, anteprima, proposta di copia e rifiuto di selezionare tutte le copie.
+- [ ] **Passo preliminare:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
+
+### Decisioni della tappa
+
+- **Scheda** — `Duplicati` si aggiunge accanto a `Cartelle` e `Suggerimenti`. Cambiare scheda conserva posizione e selezione delle altre.
+- **Avvio** — La ricerca parte solo con il pulsante `Cerca duplicati`, mai da sola, perché legge il contenuto dei file. Prima si sceglie dove: tutta la scansione oppure la cartella corrente di `Cartelle`. La soglia resta 1 MB, come nella CLI; si potrà cambiare dalla tappa 5.
+- **Dove non cerca** — Le stesse esclusioni della CLI: posti protetti, parti interne dei progetti e file che stanno solo nel cloud, che non vengono mai scaricati. Una riga dice che cosa è rimasto fuori.
+- **Annullamento e ripresa** — L'avanzamento mostra file e byte letti. Se si annulla, le impronte già calcolate restano salvate e la ricerca successiva riparte da lì. È lo stesso archivio della CLI.
+- **Finestra sempre usabile** — La ricerca usa il thread di appoggio dei suggerimenti. Ne gira una sola per volta: chiedere i duplicati durante la ricerca dei suggerimenti, o il contrario, lo dice e non interrompe nulla.
+- **Gruppi** — Ordinati per spazio recuperabile. Ogni gruppo si apre sulle sue copie con percorso, data e dimensione. La prima è quella proposta da tenere, con il motivo. Cartelle identiche sono un solo gruppo.
+- **Selezione** — All'inizio è vuota. Il pulsante `Seleziona le altre copie` del gruppo spunta tutte tranne quella proposta. Si può anche scegliere a mano: l'ultima copia senza spunta non si può spuntare, e la casella dice perché. È la selezione comune alle altre schede.
+- **Gruppi uno dentro l'altro** — Una sola operazione non può togliere da una cartella e anche da ciò che contiene. Dopo una scelta in un gruppo, i gruppi sovrapposti hanno le caselle spente con il motivo e tornano disponibili alla ricerca successiva.
+- **Protezione** — I gruppi da cui si è scelto qualcosa arrivano fino all'esecutore, che prima di ogni spostamento confronta di nuovo la copia rimasta. Se è cambiata o sparita, l'altra resta al suo posto e il risultato lo dice. Vale anche se la stessa copia viene spuntata da `Cartelle`, finché il gruppo è tra quelli scelti.
+- **Solo Cestino** — Da questa scheda non si propongono zip. L'eliminazione definitiva segue la seconda conferma della tappa 2.
+- **Anteprima** — Solo della riga corrente e solo per le immagini che Windows sa aprire, su un thread proprio, con un limite di dimensione. Un file nel cloud o cambiato dopo la scansione non viene aperto. Se l'immagine non si legge, resta l'icona testuale del tipo e non compare alcun errore.
+- **Dopo un'azione o F5** — I gruppi spariscono e la scheda propone di cercare di nuovo. Con le impronte salvate la seconda ricerca è breve.
+- **Rimandato** — Il confronto tra dischi diversi: il motore lavora su una scansione per volta, e serve un avviso sui backup pensato a parte.
+
+### Task 4.1: Estrarre la ricerca e le regole di scelta dalla CLI
+
+- **File** — Crea `crates/unhoard-app/src/duplicates.rs` e `duplicates/tests.rs`, `crates/unhoard-win/src/app_duplicates.rs`. Modifica `crates/unhoard/src/cli/{duplicates.rs,remove/copies.rs}`, `crates/unhoard-app/{Cargo.toml,src/lib.rs}` e `.github/workflows/app-macos.yml`.
+- **Produce** In `unhoard-app` l'ordine dei gruppi e delle copie e la regola dei gruppi sovrapposti. In `unhoard-win` la ricerca con esclusioni, lettori e impronte. Restano nella CLI domande, testo inglese e JSON.
+
+- [ ] **Passo 1:** Spostare funzioni e relativi test senza cambiarli. I test di testo, JSON e dialogo della CLI passano senza modifiche.
+- [ ] **Passo 2:** Eseguire i controlli del workspace e il job macOS.
+- [ ] **Passo 3:** Commit `Share the search for duplicates`.
+
+### Task 4.2: Cercare i duplicati accanto alla finestra
+
+- **File** — Modifica `crates/unhoard-app/src/{host,session,worker,duplicates}.rs` e `crates/unhoard-win/src/app_host.rs`. Prova in `crates/unhoard-app/tests/worker/duplicates.rs`.
+- **Produce** Comandi `FindDuplicates { within, limit }`, `CancelDuplicates`, `DuplicatesPage` e `SetGroupOpen`. Evento con avanzamento e pagine possedute, legato a sessione, generazione e numero di ricerca.
+
+- [ ] **Passo 1:** Scrivere `pages_answer_while_duplicates_are_sought` e `a_stopped_search_keeps_its_fingerprints`, con letture finte trattenute.
+- [ ] **Passo 2:** Aggiornamento, cambio disco, revisione e chiusura annullano la ricerca e ne aspettano la fine. Un risultato vecchio non viene mai mostrato.
+- [ ] **Passo 3:** Scrivere `the_window_finds_the_duplicates_of_the_command_line` su una cartella creata dal test.
+- [ ] **Passo 4:** Commit `Look for duplicates beside the window`.
+
+### Task 4.3: Scegliere le copie senza perdere l'ultima
+
+- **File** — Modifica `crates/unhoard-app/src/{duplicates,selection,worker}.rs`, `crates/unhoard-app/src/removal/execute.rs` e `crates/unhoard-app/src/host.rs`. Prova nei test del worker e in `crates/unhoard-win/tests/bin/operate.rs`.
+- **Produce** Comandi `ToggleCopy` e `SelectOtherCopies`. `Host::remove` riceve i gruppi da cui si è scelto e li passa a `operate`, che oggi dalla finestra riceve un elenco vuoto.
+
+- [ ] **Passo 1:** Scrivere `the_last_copy_cannot_be_checked`, `overlapping_groups_wait_for_the_next_search` e `the_groups_of_the_chosen_copies_reach_the_engine`. Provare anche la spunta messa da `Cartelle` sulla copia rimasta.
+- [ ] **Passo 2:** Nei job Cestino scrivere `a_copy_stays_if_the_one_to_keep_changed`: se la copia da tenere cambia dopo la revisione, l'altra non viene spostata.
+- [ ] **Passo 3:** Commit `Never let the last copy go`.
+
+### Task 4.4: Anteprima delle immagini
+
+- **File** — Crea `crates/unhoard-win/src/preview.rs`. Modifica `crates/unhoard-ui/src/background.rs`.
+- **Produce** Un'immagine ridotta posseduta per la riga corrente, con i componenti di Windows, annullata quando la riga cambia.
+
+- [ ] **Passo 1:** Provare su immagini create dal test: formato valido, file troncato, dimensioni dichiarate enormi, file cambiato e segnaposto cloud, che non viene letto.
+- [ ] **Passo 2:** Commit `Preview the image of a copy`.
+
+### Task 4.5: Scheda Duplicati
+
+- **File** — Crea `crates/unhoard-ui/src/duplicates.rs` e `examples/support/duplicates.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,uia}.rs`, `model/fixture.rs`, `examples/window_fixture.rs` e i testi in `crates/unhoard-app/src/text/`.
+
+- [ ] **Passo 1:** Disegnare scelta di dove cercare, avanzamento, gruppi, dettaglio con anteprima e pulsante del gruppo. Estrarre da `suggestions.rs` ciò che le due liste hanno in comune.
+- [ ] **Passo 2:** Verificare mouse, tastiera, UIA, temi, contrasto elevato, finestra stretta e scala `150%`.
+- [ ] **Passo 3:** Dare alla demo gruppi inventati di file, cartelle e immagini, gruppi sovrapposti e una ricerca lenta da annullare.
+- [ ] **Passo 4:** Commit `Show duplicates in the window`.
+
+### Task 4.6: Verificare la tappa e provarla con l'utente
+
+- [ ] **Passo 1:** Ripetere le misure di scorrimento durante una ricerca, con gli stessi obiettivi. Aggiornare `docs/window-verification.md`.
+- [ ] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` e `release-check.yml`.
+- [ ] **Passo 3:** Provare con l'utente ricerca limitata, anteprima, proposta di copia e rifiuto di selezionare tutte le copie, sulla demo e poi su una cartella di prova.
 
 ## Fase 5 — Mappa e impostazioni
 
