@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+use unhoard_app::duplicates::{Duplicates, Finder, Sought};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, ScanSignals, ScanTarget, VolumeListing,
 };
@@ -81,12 +82,7 @@ impl SuggestionFacts for Busy {
     }
 
     fn suggest(&self, tree: &Tree, _: &[Answer]) -> Outcome {
-        while !self.0.is_cancelled() {
-            let files = tree.children(tree.root());
-            let bytes: u64 = files.map(|file| tree.totals(file).allocated).sum();
-            assert!(std::hint::black_box(bytes) > 0);
-            READINGS.fetch_add(1, Relaxed);
-        }
+        read_until_stopped(tree, &self.0);
         Outcome {
             suggestions: vec![],
             questions: vec![],
@@ -102,7 +98,34 @@ impl SuggestionFacts for Busy {
     }
 }
 
+impl Finder for Busy {
+    fn find(
+        &self,
+        scan: &OpenedScan,
+        _: Option<NodeId>,
+        progress: &Progress,
+    ) -> Result<Sought, HostError> {
+        read_until_stopped(&scan.outcome.as_ref().unwrap().tree, progress);
+        Ok(Sought::default())
+    }
+}
+
+fn read_until_stopped(tree: &Tree, progress: &Progress) {
+    while !progress.is_cancelled() {
+        let files = tree.children(tree.root());
+        let bytes: u64 = files.map(|file| tree.totals(file).allocated).sum();
+        assert!(std::hint::black_box(bytes) > 0);
+        // So that the window is told how far it is, as in a real search.
+        progress.add_bytes(bytes);
+        READINGS.fetch_add(1, Relaxed);
+    }
+}
+
 impl Host for Fixture {
+    fn finder(&self) -> Box<dyn Finder> {
+        Box::new(Busy(Arc::default()))
+    }
+
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(Busy(Arc::default()))
     }
@@ -267,28 +290,48 @@ fn scrolling_at_scale_builds_only_the_requested_pages() {
     assert_eq!(WIDE_ORDERS.load(Relaxed), 2, "new wide order");
     assert_eq!(REPLIES.load(Relaxed) - before - 1, 1000);
 
-    // The same again while suggestions are looked for.
-    let (disk, dates) = (HOST_CALLS.load(Relaxed), FORMATTED_ROWS.load(Relaxed));
-    let suggest = Command::Suggest { limit: 64 };
-    assert_eq!(app.submit(suggest), Submit::Accepted);
-    while READINGS.load(Relaxed) == 0 {
-        std::thread::yield_now();
-    }
-    let seeking = scroll(&mut app);
-    assert!(matches!(app.view().suggestions, Suggestions::Seeking(_)));
-    assert_eq!(HOST_CALLS.load(Relaxed) - disk, 0);
-    assert_eq!(FORMATTED_ROWS.load(Relaxed) - dates, 64_000);
-    assert_eq!(WIDE_ORDERS.load(Relaxed), 2, "a wide order for the search");
-    assert_eq!(app.submit(Command::CancelSuggest), Submit::Accepted);
+    // The same again while suggestions are looked for, and then duplicates.
+    let mut scroll_during = |search: Command, stop: Command| {
+        let (disk, dates) = (HOST_CALLS.load(Relaxed), FORMATTED_ROWS.load(Relaxed));
+        READINGS.store(0, Relaxed);
+        assert_eq!(app.submit(search), Submit::Accepted);
+        while READINGS.load(Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let times = scroll(&mut app);
+        let view = app.view();
+        assert!(
+            matches!(view.suggestions, Suggestions::Seeking(_))
+                || matches!(view.duplicates, Duplicates::Seeking(_))
+        );
+        assert_eq!(HOST_CALLS.load(Relaxed) - disk, 0);
+        assert_eq!(FORMATTED_ROWS.load(Relaxed) - dates, 64_000);
+        assert_eq!(WIDE_ORDERS.load(Relaxed), 2, "a wide order for the search");
+        assert_eq!(app.submit(stop), Submit::Accepted);
+        while matches!(app.view().suggestions, Suggestions::Seeking(_))
+            || matches!(app.view().duplicates, Duplicates::Seeking(_))
+        {
+            events.recv_timeout(Duration::from_secs(30)).unwrap();
+            app.try_event();
+        }
+        times
+    };
+    let suggesting = scroll_during(Command::Suggest { limit: 64 }, Command::CancelSuggest);
+    let find = Command::FindDuplicates {
+        within: None,
+        limit: 64,
+    };
+    let finding = scroll_during(find, Command::CancelDuplicates);
 
     if let Some(cold) = cold_time {
         println!(
             "Page p50/p95/p99 {alone:.3?} ms, cold page {:.3} ms",
             ms(cold)
         );
-        println!("Page p50/p95/p99 {seeking:.3?} ms while suggestions are looked for");
+        println!("Page p50/p95/p99 {suggesting:.3?} ms while suggestions are looked for");
+        println!("Page p50/p95/p99 {finding:.3?} ms while duplicates are looked for");
         if std::env::var_os("UNHOARD_MEASURE").is_some() {
-            for [_, p95, _] in [alone, seeking] {
+            for [_, p95, _] in [alone, suggesting, finding] {
                 assert!(p95 <= 8.0, "page p95 {p95:.3} ms exceeds 8 ms");
             }
         }
