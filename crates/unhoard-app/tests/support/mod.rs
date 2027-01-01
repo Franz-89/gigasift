@@ -1,6 +1,7 @@
 mod removal_fixture;
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use removal_fixture::TestEngine;
 use unhoard_actions::{Action, Ending, Guard, History, Irrevocable, Logged, NoBin, Request};
+use unhoard_app::duplicates::{Finder, SearchNotes, Sought};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget, VolumeListing,
 };
@@ -25,6 +27,7 @@ use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, Progress, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
+use unhoard_dupes::{Group, KeepReason, Kind, Report};
 use unhoard_rules::{
     Action as Proposed, Answer, Evidence, Facts, Level, Outcome, Place, PlaceKind, Question,
     RuleId, Suggestion, Thresholds,
@@ -46,7 +49,14 @@ pub enum Call {
     ResultClosed,
     /// Whether what the rules ask about is in use, asked by a search with this stop.
     InUse(Arc<Progress>, Sender<InUse>),
+    /// A search for duplicates in this folder, which goes on once it is told to.
+    Finding(Option<NodeId>, Sender<Find>),
     Dropped,
+}
+
+pub enum Find {
+    Done,
+    Panic,
 }
 
 pub enum InUse {
@@ -111,6 +121,72 @@ impl Suggester for FakeSuggester {
             stop,
             cloud: scan.target == target(CLOUD),
         }))
+    }
+}
+
+/// Takes files of one length for copies, and the first of them for the one to stay.
+struct FakeFinder(Sender<Call>);
+
+impl Finder for FakeFinder {
+    fn find(
+        &self,
+        scan: &OpenedScan,
+        within: Option<NodeId>,
+        progress: &Progress,
+    ) -> Result<Sought, HostError> {
+        progress.set_bytes_total(8);
+        progress.add_bytes(2);
+        progress.add_items(1);
+        let (send, receive) = mpsc::channel();
+        self.0.send(Call::Finding(within, send)).unwrap();
+        match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+            Find::Panic => panic!("asked for by the test"),
+            Find::Done if progress.is_cancelled() => {
+                return Ok(Sought {
+                    kept: true,
+                    ..Sought::default()
+                });
+            }
+            Find::Done => {}
+        }
+        let tree = &scan.outcome.as_ref().unwrap().tree;
+        let mut groups: BTreeMap<u64, Vec<NodeId>> = BTreeMap::new();
+        let mut left = vec![within.unwrap_or(tree.root())];
+        while let Some(node) = left.pop() {
+            if tree.flags(node).contains(Flags::DIRECTORY) {
+                left.extend(tree.children(node));
+            } else {
+                let length = tree.totals(node).logical;
+                groups.entry(length).or_default().push(node);
+            }
+        }
+        let groups: Vec<Group> = groups
+            .into_iter()
+            .filter(|(_, members)| members.len() > 1)
+            .map(|(length, mut members)| {
+                members.sort_unstable_by_key(|node| node.0);
+                Group {
+                    tree: tree.number(),
+                    kind: Kind::Files,
+                    seen: vec![0; members.len()],
+                    keep: members[0],
+                    reason: KeepReason::Oldest,
+                    recoverable: length * (members.len() as u64 - 1),
+                    members,
+                    digest: [0; 32],
+                }
+            })
+            .collect();
+        Ok(Sought {
+            report: Some(Report {
+                recoverable: groups.iter().map(|group| group.recoverable).sum(),
+                groups,
+                unread: Vec::new(),
+                fingerprints: Vec::new(),
+            }),
+            kept: true,
+            notes: SearchNotes::default(),
+        })
     }
 }
 
@@ -211,6 +287,10 @@ impl Host for FakeHost {
 
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(FakeSuggester(self.calls.clone()))
+    }
+
+    fn finder(&self) -> Box<dyn Finder> {
+        Box::new(FakeFinder(self.calls.clone()))
     }
 
     fn action_history(&self) -> Result<History, HostError> {

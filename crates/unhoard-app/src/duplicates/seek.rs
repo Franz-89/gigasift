@@ -1,0 +1,319 @@
+//! The search for duplicates, and what the window shows of it.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
+
+use unhoard_core::record::Flags;
+use unhoard_core::scan::Progress;
+use unhoard_core::tree::{NodeId, Tree};
+use unhoard_dupes::{KeepReason, Kind, Report};
+
+use super::{ordered, shown};
+use crate::Viewport;
+use crate::display::display_name;
+use crate::host::{Host, HostError, OpenedScan};
+use crate::removal::has_all_names;
+use crate::session::Problem;
+
+/// How often a running search tells how far it is.
+const STEP: Duration = Duration::from_millis(100);
+
+/// Goes to the thread that looks for duplicates, away from the [`Host`].
+pub trait Finder: Send {
+    /// Looks in the folder `within`, or else in all that was scanned. Counts in `progress`, and
+    /// stops when that is cancelled.
+    fn find(
+        &self,
+        scan: &OpenedScan,
+        within: Option<NodeId>,
+        progress: &Progress,
+    ) -> Result<Sought, HostError>;
+}
+
+/// What a search came to.
+#[derive(Debug, Default)]
+pub struct Sought {
+    /// `None` if it was stopped.
+    pub report: Option<Report>,
+    /// Whether the next search goes on from what this one read.
+    pub kept: bool,
+    pub notes: SearchNotes,
+}
+
+/// What is to be told of where a search looked.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SearchNotes {
+    /// The files of the system and of programs are left alone, and the folder holds only those.
+    pub nothing_searched: bool,
+    /// Programs keep their data in this folder, so a copy in it may be needed.
+    pub data_of_programs: bool,
+    /// The copies that tools make inside projects were left out.
+    pub internals_left_out: bool,
+    /// What was read could not be kept for the next search.
+    pub not_kept: bool,
+}
+
+pub(crate) struct NoFinder;
+
+impl Finder for NoFinder {
+    fn find(&self, _: &OpenedScan, _: Option<NodeId>, _: &Progress) -> Result<Sought, HostError> {
+        Err(HostError::Unsupported("no duplicates".into()))
+    }
+}
+
+/// One search. Unique in this process.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DuplicatesId(pub(crate) u64);
+
+impl DuplicatesId {
+    pub fn serial(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FindStep {
+    pub files: u64,
+    pub bytes: u64,
+    /// An upper bound, that can grow. Zero while sizes and folders are being compared.
+    pub of: u64,
+}
+
+/// How the duplicates of the live scan stand.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Duplicates {
+    /// Not asked for since the scan was read.
+    #[default]
+    None,
+    Seeking(FindStep),
+    /// `kept` is known once the search has let go of the scan.
+    Stopped {
+        kept: bool,
+    },
+    Failed(Problem),
+    Found(DuplicatesPage),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DuplicatesSummary {
+    pub groups: u64,
+    pub recoverable: u64,
+    /// The files that could not be read.
+    pub unread: u64,
+    /// A name of a file may be out of sight, so less may be recovered.
+    pub at_most: bool,
+    pub notes: SearchNotes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DuplicatesPage {
+    pub id: DuplicatesId,
+    pub summary: DuplicatesSummary,
+    pub first: u64,
+    pub total: u64,
+    pub rows: Vec<DuplicateRow>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DuplicateRow {
+    Group {
+        index: u32,
+        kind: Kind,
+        /// That of the copy proposed to stay.
+        name: String,
+        copies: u64,
+        /// The length of each copy.
+        each: u64,
+        recoverable: u64,
+        open: bool,
+    },
+    Copy {
+        /// The [`DuplicateRow::Group::index`] it belongs to.
+        group: u32,
+        copy: u32,
+        kind: Kind,
+        path: String,
+        /// In Unix seconds. Of a folder, that of the newest file in it.
+        modified: i64,
+        bytes: u64,
+        /// Why this is the copy proposed to stay.
+        keep: Option<KeepReason>,
+    },
+}
+
+pub(crate) struct Found {
+    /// Its groups by what they give back. Whatever acts on them goes by the plan, not by this.
+    report: Report,
+    summary: DuplicatesSummary,
+    /// The copies of each group that was opened, the one proposed to stay first.
+    copies: Vec<Option<Vec<(NodeId, String)>>>,
+    open: Vec<bool>,
+    rows: Vec<Place>,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Group(usize),
+    Copy(usize, usize),
+}
+
+impl Found {
+    fn new(mut report: Report, notes: SearchNotes, at_most: bool) -> Self {
+        report.groups = shown(&report, usize::MAX).into_iter().cloned().collect();
+        let groups = report.groups.len();
+        let mut found = Self {
+            summary: DuplicatesSummary {
+                groups: groups as u64,
+                recoverable: report.recoverable,
+                unread: report.unread.len() as u64,
+                at_most,
+                notes,
+            },
+            copies: vec![None; groups],
+            open: vec![false; groups],
+            rows: Vec::new(),
+            report,
+        };
+        found.place_rows();
+        found
+    }
+
+    fn place_rows(&mut self) {
+        self.rows.clear();
+        for (index, group) in self.report.groups.iter().enumerate() {
+            self.rows.push(Place::Group(index));
+            if self.open[index] {
+                let copies = 0..group.members.len();
+                self.rows
+                    .extend(copies.map(|copy| Place::Copy(index, copy)));
+            }
+        }
+    }
+
+    pub fn set_open(&mut self, tree: &Tree, host: &dyn Host, index: u32, open: bool) {
+        let index = index as usize;
+        let Some(is_open) = self.open.get_mut(index) else {
+            return;
+        };
+        if std::mem::replace(is_open, open) == open {
+            return;
+        }
+        self.copies[index].get_or_insert_with(|| {
+            ordered(&self.report.groups[index], |node| {
+                let path: Vec<_> = tree.path(node).into_iter().map(<[u8]>::to_vec).collect();
+                host.display_path(&path)
+            })
+        });
+        self.place_rows();
+    }
+
+    pub fn page(&self, id: DuplicatesId, tree: &Tree, viewport: Viewport) -> DuplicatesPage {
+        let total = self.rows.len() as u64;
+        let count = Viewport {
+            first: 0,
+            ..viewport
+        }
+        .count(total);
+        let first = viewport.first.min(total - count as u64);
+        let rows = self.rows[first as usize..][..count].iter();
+        DuplicatesPage {
+            id,
+            summary: self.summary,
+            first,
+            total,
+            rows: rows.filter_map(|&place| self.row(tree, place)).collect(),
+        }
+    }
+
+    fn row(&self, tree: &Tree, place: Place) -> Option<DuplicateRow> {
+        match place {
+            Place::Group(index) => {
+                let group = &self.report.groups[index];
+                Some(DuplicateRow::Group {
+                    index: index as u32,
+                    kind: group.kind,
+                    name: display_name(tree.name(group.keep)),
+                    copies: group.members.len() as u64,
+                    each: tree.totals(group.keep).logical,
+                    recoverable: group.recoverable,
+                    open: self.open[index],
+                })
+            }
+            Place::Copy(index, copy) => {
+                let group = &self.report.groups[index];
+                // Made when the group was opened.
+                let (node, path) = self.copies[index].as_ref()?.get(copy)?;
+                Some(DuplicateRow::Copy {
+                    group: index as u32,
+                    copy: copy as u32,
+                    kind: group.kind,
+                    path: path.clone(),
+                    modified: tree.totals(*node).newest,
+                    bytes: tree.totals(*node).allocated,
+                    keep: (*node == group.keep).then_some(group.reason),
+                })
+            }
+        }
+    }
+}
+
+pub(crate) enum Seen {
+    Step(FindStep),
+    End(Result<End, HostError>),
+}
+
+pub(crate) enum End {
+    Found(Found),
+    Stopped { kept: bool },
+}
+
+/// Runs on a thread of its own. The scan is let go before the end is told.
+pub(crate) fn run(
+    finder: &dyn Finder,
+    scan: Arc<OpenedScan>,
+    within: Option<NodeId>,
+    progress: &Progress,
+    seen: &Sender<Seen>,
+    wake: impl Fn() + Sync,
+) {
+    let end = thread::scope(|scope| {
+        // Dropped at the end of the search, which ends what watches it.
+        let (searching, ended) = mpsc::channel::<()>();
+        let (seen, wake) = (seen.clone(), &wake);
+        scope.spawn(move || {
+            let mut last = FindStep::default();
+            while ended.recv_timeout(STEP) == Err(RecvTimeoutError::Timeout) {
+                let step = FindStep {
+                    files: progress.items(),
+                    bytes: progress.bytes_done(),
+                    of: progress.bytes_total(),
+                };
+                if step != last && seen.send(Seen::Step(step)).is_ok() {
+                    last = step;
+                    wake();
+                }
+            }
+        });
+        let end = catch_unwind(AssertUnwindSafe(|| finder.find(&scan, within, progress)))
+            .unwrap_or_else(|_| Err(HostError::ReadFailed("the search failed".into())));
+        drop(searching);
+        end
+    });
+    let at_most = !scan.outcome.as_ref().is_some_and(has_all_names);
+    drop(scan);
+    let end = end.map(|sought| match sought.report {
+        Some(report) => End::Found(Found::new(report, sought.notes, at_most)),
+        None => End::Stopped { kept: sought.kept },
+    });
+    let _ = seen.send(Seen::End(end));
+    wake();
+}
+
+/// Whether `node` is a folder that can be searched by itself.
+pub(crate) fn is_folder(tree: &Tree, node: NodeId) -> bool {
+    let flags = tree.flags(node);
+    flags.contains(Flags::DIRECTORY) && !flags.contains(Flags::LINK)
+}

@@ -1,11 +1,19 @@
 //! Which duplicates are shown first, and which groups one operation can take from.
 
+mod seek;
+
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::iter::successors;
 
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Report};
+
+pub use seek::{
+    DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, DuplicatesSummary, FindStep, Finder,
+    SearchNotes, Sought,
+};
+pub(crate) use seek::{End, Found, NoFinder, Seen, is_folder, run};
 
 /// The groups to show, those that give back the most first. The order of the report is the
 /// one in which copies can be deleted, so it is left as it is.

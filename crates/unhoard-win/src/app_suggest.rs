@@ -23,6 +23,17 @@ pub(crate) struct ScannedRoot {
     pub path: PathBuf,
 }
 
+impl ScannedRoot {
+    /// The root that `tree` was scanned from, if that is still what is there. Otherwise what is
+    /// read would be of another disk that has taken its letter.
+    pub fn still_there<'a>(scanned: Option<&'a Self>, tree: &Tree) -> Result<&'a Self, HostError> {
+        scanned
+            .filter(|scanned| scanned.tree == tree.number())
+            .filter(|scanned| WinPlatform::read_root_mark(&scanned.path).ok() == Some(scanned.mark))
+            .ok_or(HostError::VolumeChanged)
+    }
+}
+
 /// Leaves everything that can wait for a disk to the thread that looks for suggestions.
 pub(crate) struct WinSuggester(pub Option<ScannedRoot>);
 
@@ -34,15 +45,7 @@ impl Suggester for WinSuggester {
     ) -> Result<Box<dyn SuggestionFacts>, HostError> {
         let outcome = scan.outcome.as_ref().ok_or(HostError::NotFound)?;
         let tree = &outcome.tree;
-        let scanned = self
-            .0
-            .as_ref()
-            .filter(|scanned| scanned.tree == tree.number())
-            .ok_or(HostError::VolumeChanged)?;
-        // Otherwise the answers would be about another disk that has taken its letter.
-        if WinPlatform::read_root_mark(&scanned.path).ok() != Some(scanned.mark) {
-            return Err(HostError::VolumeChanged);
-        }
+        let scanned = ScannedRoot::still_there(self.0.as_ref(), tree)?;
         let failed = |why: String| HostError::ReadFailed(printable(&why));
         let protected =
             protected_places(tree, &scanned.path).map_err(|error| failed(error.to_string()))?;

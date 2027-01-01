@@ -8,6 +8,7 @@ use std::thread::Thread;
 
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
+use crate::duplicates::{Duplicates, DuplicatesId, FindStep};
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::journal::JournalPage;
 use crate::removal::{
@@ -86,6 +87,25 @@ pub enum Command {
     SetSuggestionOpen {
         id: SuggestId,
         /// [`Suggested::index`](crate::suggest::Suggested::index).
+        index: u32,
+        open: bool,
+        viewport: Viewport,
+    },
+    /// Looks for duplicates in the live scan, beside everything else. Not while suggestions are
+    /// looked for, as both read the disk.
+    FindDuplicates {
+        /// The folder to look in, or else all that was scanned.
+        within: Option<RowKey>,
+        limit: u16,
+    },
+    CancelDuplicates,
+    DuplicatesPage {
+        id: DuplicatesId,
+        viewport: Viewport,
+    },
+    SetGroupOpen {
+        id: DuplicatesId,
+        /// [`DuplicateRow::Group::index`](crate::duplicates::DuplicateRow::Group::index).
         index: u32,
         open: bool,
         viewport: Viewport,
@@ -260,6 +280,10 @@ pub enum Event {
         id: SuggestId,
         state: Suggestions,
     },
+    Duplicates {
+        id: DuplicatesId,
+        state: Duplicates,
+    },
     SaveFinished {
         saved_at: Option<i64>,
         warning: Option<Warning>,
@@ -303,6 +327,7 @@ pub struct ViewState {
     pub result_refreshing: bool,
     pub search: Option<SearchState>,
     pub suggestions: Suggestions,
+    pub duplicates: Duplicates,
     /// The page is from before a refresh. Its row actions are suspended.
     pub previous: bool,
     pub progress: Option<ScanProgress>,
@@ -353,6 +378,7 @@ pub struct WindowApp {
     progress: Option<Arc<Progress>>,
     journal: Option<ReviewId>,
     suggest: Option<(SuggestId, Arc<Progress>)>,
+    find: Option<(DuplicatesId, Arc<Progress>)>,
     review: Option<(ReviewId, Arc<Progress>)>,
     request: u64,
     query_revision: u64,
@@ -397,6 +423,7 @@ fn start_with_clock(
         progress: None,
         journal: None,
         suggest: None,
+        find: None,
         review: None,
         request: 0,
         query_revision: 0,
@@ -451,11 +478,16 @@ impl WindowApp {
                 self.stop_seeking();
                 return Submit::Accepted;
             }
-            Command::Suggest { .. }
+            Command::CancelDuplicates => {
+                self.stop_finding();
+                return Submit::Accepted;
+            }
+            Command::Suggest { .. } | Command::FindDuplicates { .. }
                 if !matches!(self.view.phase, Phase::Ready | Phase::Saving)
                     || self.view.scan.is_none()
                     || self.view.previous
-                    || matches!(self.view.suggestions, Suggestions::Seeking(_)) =>
+                    || matches!(self.view.suggestions, Suggestions::Seeking(_))
+                    || matches!(self.view.duplicates, Duplicates::Seeking(_)) =>
             {
                 return Submit::Ignored;
             }
@@ -464,6 +496,11 @@ impl WindowApp {
             | Command::ToggleSuggestion { id, .. }
             | Command::ReviewSuggestedZip { id, .. }
                 if self.suggest.as_ref().is_none_or(|(open, _)| open != id) =>
+            {
+                return Submit::Ignored;
+            }
+            Command::DuplicatesPage { id, .. } | Command::SetGroupOpen { id, .. }
+                if self.find.as_ref().is_none_or(|(open, _)| open != id) =>
             {
                 return Submit::Ignored;
             }
@@ -567,6 +604,7 @@ impl WindowApp {
             _ => None,
         };
         let mut suggest_id = None;
+        let mut duplicates_id = None;
         let (review_id, action_progress) = if let Some(generation) = review {
             let id = ReviewId {
                 session,
@@ -583,6 +621,13 @@ impl WindowApp {
             self.suggest = Some((id, Arc::clone(&progress)));
             self.view.suggestions = Suggestions::Seeking(SeekStep::Looking);
             suggest_id = Some(id);
+            (None, Some(progress))
+        } else if matches!(command, Command::FindDuplicates { .. }) {
+            let progress = Arc::new(Progress::default());
+            let id = DuplicatesId(NEXT_REVIEW.fetch_add(1, Ordering::Relaxed));
+            self.find = Some((id, Arc::clone(&progress)));
+            self.view.duplicates = Duplicates::Seeking(FindStep::default());
+            duplicates_id = Some(id);
             (None, Some(progress))
         } else if matches!(command, Command::Journal { .. }) {
             let id = ReviewId {
@@ -612,6 +657,7 @@ impl WindowApp {
             viewport: self.viewport,
             review_id,
             suggest_id,
+            duplicates_id,
         };
         if self.actions.send(action).is_err() {
             self.shared.action_taken();
@@ -660,6 +706,7 @@ impl WindowApp {
             progress.cancel();
         }
         self.stop_seeking();
+        self.stop_finding();
     }
 
     /// What was found stays.
@@ -673,7 +720,22 @@ impl WindowApp {
         }
     }
 
-    fn clear_suggestions(&mut self) {
+    /// What was found stays. Its end still tells whether the next search can go on from it.
+    fn stop_finding(&mut self) {
+        if matches!(self.view.duplicates, Duplicates::Seeking(_))
+            && let Some((_, progress)) = &self.find
+        {
+            progress.cancel();
+            self.view.duplicates = Duplicates::Stopped { kept: false };
+            self.worker.unpark();
+        }
+    }
+
+    /// The suggestions and the duplicates of a scan that is going.
+    fn clear_found(&mut self) {
+        self.stop_finding();
+        self.find = None;
+        self.view.duplicates = Duplicates::None;
         self.stop_seeking();
         self.suggest = None;
         self.view.suggestions = Suggestions::None;
@@ -770,6 +832,15 @@ impl WindowApp {
                 {
                     continue;
                 }
+                Event::Duplicates { id, state }
+                    if self.find.as_ref().is_none_or(|(open, progress)| {
+                        // A step told before the search was stopped.
+                        open != id
+                            || progress.is_cancelled() && matches!(state, Duplicates::Seeking(_))
+                    }) =>
+                {
+                    continue;
+                }
                 Event::ResultPage(page)
                     if self
                         .view
@@ -811,7 +882,7 @@ impl WindowApp {
 
     fn begin(&mut self, session: u64, progress: Arc<Progress>) {
         self.cancel();
-        self.clear_suggestions();
+        self.clear_found();
         self.review = None;
         self.progress = Some(progress);
         self.request = 0;
@@ -828,7 +899,7 @@ impl WindowApp {
 
     fn clear_scan(&mut self) {
         self.view.scan = None;
-        self.clear_suggestions();
+        self.clear_found();
         self.view.selection = SelectionSummary::default();
         self.clear_page();
         self.clear_notices();
@@ -927,7 +998,7 @@ impl WindowApp {
                     self.view.result = Some(page.clone());
                 }
                 if *refreshing {
-                    self.clear_suggestions();
+                    self.clear_found();
                     self.progress = self.shared.refresh_progress.lock().unwrap().take();
                     self.view.result_refreshing = true;
                     self.view.phase = Phase::Refreshing;
@@ -940,6 +1011,7 @@ impl WindowApp {
             Event::ResultPage(page) => self.view.result = Some(page.clone()),
             Event::JournalPage(_) => {}
             Event::Suggestions { state, .. } => self.view.suggestions = state.clone(),
+            Event::Duplicates { state, .. } => self.view.duplicates = state.clone(),
             Event::SaveFinished { saved_at, warning } => {
                 self.view.phase = Phase::Ready;
                 if let Some(scan) = &mut self.view.scan {
@@ -969,7 +1041,7 @@ impl WindowApp {
             }
             Event::Stopped => {
                 self.cancel();
-                self.clear_suggestions();
+                self.clear_found();
                 self.review = None;
                 self.clear_notices();
                 self.view.no_scan_to_show = false;
@@ -1012,6 +1084,7 @@ pub(crate) struct Action {
     pub viewport: Option<ViewportRequest>,
     pub review_id: Option<ReviewId>,
     pub suggest_id: Option<SuggestId>,
+    pub duplicates_id: Option<DuplicatesId>,
 }
 
 #[derive(Default)]

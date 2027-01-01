@@ -12,6 +12,7 @@ use unhoard_actions::{History, Irrevocable, Request};
 use unhoard_core::{scan::Progress, tree::Tree};
 
 use crate::display::display_name;
+use crate::duplicates::{self, Duplicates, DuplicatesId};
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::journal::JournalPage;
 use crate::removal::{
@@ -94,6 +95,8 @@ pub(crate) fn start(
                     journal: None,
                     seeking: None,
                     found: None,
+                    finding: None,
+                    duplicates: None,
                     suggestion_viewport: FIRST_PAGE,
                     checks_changed: false,
                     result: None,
@@ -253,7 +256,7 @@ struct Worker<'a> {
     generation: u64,
     choice: u64,
     target: Option<ScanTarget>,
-    /// Shared only with the thread that looks for suggestions.
+    /// Shared only with the thread that looks for suggestions or duplicates.
     scan: Option<Arc<OpenedScan>>,
     rows: Option<FolderRows>,
     selection: Option<Selection>,
@@ -271,20 +274,22 @@ struct Worker<'a> {
     scan_error: Option<Problem>,
     result: Option<ResultProjection>,
     journal: Option<(ReviewId, Result<History, HostError>)>,
-    seeking: Option<Seeking>,
+    seeking: Option<Seeking<SuggestId, Seen>>,
     found: Option<(SuggestId, Found)>,
+    finding: Option<Seeking<DuplicatesId, duplicates::Seen>>,
+    duplicates: Option<(DuplicatesId, duplicates::Found)>,
     suggestion_viewport: Viewport,
     /// The boxes of the suggestions may no longer be as last shown.
     checks_changed: bool,
     restoring_search: bool,
 }
 
-/// A search for suggestions on its own thread.
-struct Seeking {
-    id: SuggestId,
+/// A search for suggestions or for duplicates on its own thread.
+struct Seeking<I, S> {
+    id: I,
     limit: u16,
     stop: Arc<Progress>,
-    seen: Receiver<Seen>,
+    seen: Receiver<S>,
     thread: thread::JoinHandle<()>,
 }
 
@@ -321,6 +326,7 @@ impl Worker<'_> {
         let mut next = None;
         while !self.shared.closed.load(Ordering::Acquire) {
             self.follow_seeking();
+            self.follow_finding();
             if let Some(action) = next
                 .take()
                 .or_else(|| self.events.take_action(self.shared, &inbox))
@@ -328,10 +334,12 @@ impl Worker<'_> {
                 match action.command {
                     Command::Review { .. } | Command::ReviewSuggestedZip { .. } => {
                         self.stop_seeking();
+                        self.stop_finding();
                         self.review(action, &inbox, &mut next);
                     }
                     Command::FollowUp { .. } => {
                         self.stop_seeking();
+                        self.stop_finding();
                         self.follow_up(action, &inbox, &mut next);
                     }
                     _ => self.act(action),
@@ -620,6 +628,7 @@ impl Worker<'_> {
         // A save changes the scan, so none may be left for later.
         self.finish_pending_save();
         self.stop_seeking();
+        self.stop_finding();
         self.found = None;
         let fail = |problem| Event::Suggestions {
             id,
@@ -696,6 +705,132 @@ impl Worker<'_> {
                 id: seeking.id,
                 state: Suggestions::Stopped,
             });
+        }
+    }
+
+    fn find_duplicates(
+        &mut self,
+        id: DuplicatesId,
+        within: Option<RowKey>,
+        limit: u16,
+        stop: Arc<Progress>,
+    ) {
+        // As for the suggestions.
+        self.finish_pending_save();
+        self.stop_seeking();
+        self.stop_finding();
+        self.duplicates = None;
+        let fail = |problem| Event::Duplicates {
+            id,
+            state: Duplicates::Failed(problem),
+        };
+        let Some(scan) = self.scan.clone().filter(|_| self.can_change_rows()) else {
+            return self.emit(fail(Problem::RescanRequired));
+        };
+        let within = match within {
+            None => None,
+            Some(row) => {
+                let (rows, tree) = self.live_rows();
+                match rows.node(tree, row) {
+                    Some(node) if duplicates::is_folder(tree, node) => Some(node),
+                    _ => return self.emit(fail(Problem::RescanRequired)),
+                }
+            }
+        };
+        let finder = self.host.finder();
+        let (send, seen) = mpsc::channel();
+        let (progress, worker) = (Arc::clone(&stop), thread::current());
+        let thread = thread::Builder::new()
+            .name("unhoard-duplicates".into())
+            .spawn(move || {
+                let wake = || worker.unpark();
+                duplicates::run(finder.as_ref(), scan, within, &progress, &send, wake);
+            });
+        match thread {
+            Ok(thread) => {
+                self.finding = Some(Seeking {
+                    id,
+                    limit,
+                    stop,
+                    seen,
+                    thread,
+                });
+            }
+            Err(_) => self.emit(fail(Problem::ReadFailed)),
+        }
+    }
+
+    fn follow_finding(&mut self) {
+        let Some(finding) = &self.finding else {
+            return;
+        };
+        let id = finding.id;
+        let mut end = None;
+        for seen in finding.seen.try_iter() {
+            match seen {
+                duplicates::Seen::Step(step) => self.emit(Event::Duplicates {
+                    id,
+                    state: Duplicates::Seeking(step),
+                }),
+                duplicates::Seen::End(found) => end = Some(found),
+            }
+        }
+        if let Some(end) = end
+            && let Some(finding) = self.finding.take()
+        {
+            let _ = finding.thread.join();
+            self.finish_finding(id, finding.limit, end);
+        }
+    }
+
+    fn finish_finding(
+        &mut self,
+        id: DuplicatesId,
+        limit: u16,
+        end: Result<duplicates::End, HostError>,
+    ) {
+        let state = match end {
+            Ok(duplicates::End::Found(found)) => {
+                self.duplicates = Some((id, found));
+                return self.emit_duplicates(id, Viewport { first: 0, limit });
+            }
+            Ok(duplicates::End::Stopped { kept }) => Duplicates::Stopped { kept },
+            Err(error) => Duplicates::Failed(problem(error)),
+        };
+        self.emit(Event::Duplicates { id, state });
+    }
+
+    /// Waits for the thread to let go of the scan. What it has found by then is not lost.
+    fn stop_finding(&mut self) {
+        if let Some(finding) = self.finding.take() {
+            finding.stop.cancel();
+            let _ = finding.thread.join();
+            let end = finding.seen.try_iter().find_map(|seen| match seen {
+                duplicates::Seen::End(end) => Some(end),
+                duplicates::Seen::Step(_) => None,
+            });
+            let stopped = Ok(duplicates::End::Stopped { kept: false });
+            self.finish_finding(finding.id, finding.limit, end.unwrap_or(stopped));
+        }
+    }
+
+    fn emit_duplicates(&self, id: DuplicatesId, viewport: Viewport) {
+        if let Some((_, found)) = self.duplicates.as_ref().filter(|(open, _)| *open == id)
+            && let Some(outcome) = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref())
+        {
+            let page = found.page(id, &outcome.tree, viewport);
+            self.emit(Event::Duplicates {
+                id,
+                state: Duplicates::Found(page),
+            });
+        }
+    }
+
+    fn set_group_open(&mut self, id: DuplicatesId, index: u32, open: bool) {
+        if let Some((_, found)) = self.duplicates.as_mut().filter(|(found, _)| *found == id)
+            && let Some(outcome) = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref())
+        {
+            found.set_open(&outcome.tree, self.host.as_ref(), index, open);
         }
     }
 
@@ -790,6 +925,20 @@ impl Worker<'_> {
             Command::Suggest { limit } if action.session == self.session => {
                 let id = action.suggest_id.expect("suggest id");
                 self.suggest(id, limit, progress());
+            }
+            Command::FindDuplicates { within, limit } if action.session == self.session => {
+                let id = action.duplicates_id.expect("duplicates id");
+                self.find_duplicates(id, within, limit, progress());
+            }
+            Command::DuplicatesPage { id, viewport } => self.emit_duplicates(id, viewport),
+            Command::SetGroupOpen {
+                id,
+                index,
+                open,
+                viewport,
+            } => {
+                self.set_group_open(id, index, open);
+                self.emit_duplicates(id, viewport);
             }
             Command::SuggestPage { id, viewport } => self.emit_suggestions(id, viewport),
             Command::ToggleSuggestion { id, index, item } if self.active(action.session) => {
@@ -1013,7 +1162,11 @@ impl Worker<'_> {
         if let Some(seeking) = self.seeking.take() {
             seeking.stop.cancel();
         }
+        if let Some(finding) = self.finding.take() {
+            finding.stop.cancel();
+        }
         self.found = None;
+        self.duplicates = None;
         self.scan = None;
         self.rows = None;
         self.selection = None;
@@ -1071,7 +1224,9 @@ impl Worker<'_> {
             return;
         };
         self.stop_seeking();
+        self.stop_finding();
         self.found = None;
+        self.duplicates = None;
         let Some(scan) = self.scan.as_mut().map(sole) else {
             self.open(target, progress, true);
             return;

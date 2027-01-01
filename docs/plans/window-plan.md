@@ -620,13 +620,13 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 4.2: Cercare i duplicati accanto alla finestra
 
-- **File** — Modifica `crates/unhoard-app/src/{host,session,worker,duplicates}.rs` e `crates/unhoard-win/src/app_host.rs`. Prova in `crates/unhoard-app/tests/worker/duplicates.rs`.
+- **File** — Modifica `crates/unhoard-app/src/{host,session,worker,duplicates}.rs` e `crates/unhoard-win/src/app_host.rs`. Crea `crates/unhoard-app/src/duplicates/seek.rs` e `crates/unhoard-win/src/app_duplicates.rs`. Prova in `crates/unhoard-app/tests/worker/duplicates.rs` e `crates/unhoard/tests/duplicates.rs`.
 - **Produce** Comandi `FindDuplicates { within, limit }`, `CancelDuplicates`, `DuplicatesPage` e `SetGroupOpen`. Evento con avanzamento e pagine possedute, legato a sessione, generazione e numero di ricerca.
 
-- [ ] **Passo 1:** Scrivere `pages_answer_while_duplicates_are_sought` e `a_stopped_search_keeps_its_fingerprints`, con letture finte trattenute.
-- [ ] **Passo 2:** Aggiornamento, cambio disco, revisione e chiusura annullano la ricerca e ne aspettano la fine. Un risultato vecchio non viene mai mostrato.
-- [ ] **Passo 3:** Scrivere `the_window_finds_the_duplicates_of_the_command_line` su una cartella creata dal test.
-- [ ] **Passo 4:** Commit `Look for duplicates beside the window`.
+- [x] **Passo 1:** Scrivere `pages_answer_while_duplicates_are_sought` e `a_stopped_search_keeps_its_fingerprints`, con letture finte trattenute.
+- [x] **Passo 2:** Aggiornamento, cambio disco, revisione e chiusura annullano la ricerca e ne aspettano la fine. Un risultato vecchio non viene mai mostrato.
+- [x] **Passo 3:** Scrivere `the_window_finds_the_duplicates_of_the_command_line` su una cartella creata dal test.
+- [x] **Passo 4:** Commit `Look for duplicates beside the window`.
 
 ### Task 4.3: Scegliere le copie senza perdere l'ultima
 
