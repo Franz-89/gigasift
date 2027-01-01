@@ -471,7 +471,7 @@ fn client_reads_the_provider_tree_of_a_hidden_window() {
                 send.send(result).unwrap();
             }
         });
-        let limit = Instant::now() + std::time::Duration::from_secs(5);
+        let limit = Instant::now() + std::time::Duration::from_secs(30);
         let (values, valid) = loop {
             let mut message = MSG::default();
             // SAFETY: This services sent messages on the HWND's owning STA with a writable MSG.

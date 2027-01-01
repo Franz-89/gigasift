@@ -30,6 +30,7 @@ use gigasift_win::{
         Instance, RestartArgs, RestartResult, activation_message, restart_elevated, restarted_from,
         start_instance,
     },
+    running::announce,
     shell::choose_folder,
 };
 use std::{
@@ -313,6 +314,7 @@ pub fn run() -> io::Result<()> {
     let Some(instance) = start_instance(restarted).map_err(startup_error)? else {
         return Ok(());
     };
+    let _running = announce();
     let host = WinHost::new();
     let elevation = initial_elevation(host.is_elevated(), restarted.is_some());
     run_window_inner(Box::new(host), locale, Some(&instance), elevation).map_err(startup_error)

@@ -1,0 +1,53 @@
+# Builds the installer and the portable zips, then installs, updates and removes them for real.
+name: Package
+
+on:
+  push:
+    paths:
+      - 'packaging/**'
+      - 'assets/**'
+      - 'xtask/src/notices.rs'
+      - '.github/workflows/package.yml'
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and install
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-key: package
+
+      - name: An older version, for the update
+        run: |
+          ./packaging/build.ps1 -Version 0.0.1
+          Move-Item target/package/Gigasift-0.0.1-setup.exe $env:RUNNER_TEMP
+
+      - name: Build
+        run: ./packaging/build.ps1
+
+      - name: Install, update and remove
+        run: ./packaging/test-install.ps1 -Older "$env:RUNNER_TEMP\Gigasift-0.0.1-setup.exe"
+
+      - name: Log of the installer
+        if: failure()
+        run: Get-Content "$env:RUNNER_TEMP\setup.log" -ErrorAction Ignore
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: target/package/*
+          retention-days: 7
+          if-no-files-found: error

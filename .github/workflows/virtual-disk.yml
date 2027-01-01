@@ -11,6 +11,11 @@ on:
         type: choice
         options: [all, scan, bin, programs]
         default: all
+  workflow_call:
+    inputs:
+      only:
+        type: string
+        default: all
 
 concurrency:
   group: virtual-disk-${{ github.ref }}
