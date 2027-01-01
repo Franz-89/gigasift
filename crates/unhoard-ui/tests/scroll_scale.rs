@@ -2,26 +2,30 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, ScanSignals, ScanTarget, VolumeListing,
 };
+use unhoard_app::suggest::{Suggester, SuggestionFacts, Suggestions};
 use unhoard_app::text::Locale;
 use unhoard_app::{
     Command, Event, Page, SortColumn, SortOrder, Submit, Viewport, WindowApp, start_worker,
 };
 use unhoard_core::record::{Link, Record};
-use unhoard_core::scan::{Method, ScanOutcome};
+use unhoard_core::scan::{Method, Progress, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
-use unhoard_core::tree::{Tree, TreeBuilder};
+use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
+use unhoard_rules::{Answer, Outcome, Question};
 
 const ROWS: u64 = 300_000;
 static WIDE_ORDERS: AtomicUsize = AtomicUsize::new(0);
 static HOST_CALLS: AtomicUsize = AtomicUsize::new(0);
 static FORMATTED_ROWS: AtomicUsize = AtomicUsize::new(0);
 static REPLIES: AtomicUsize = AtomicUsize::new(0);
+static READINGS: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static WORKER: Cell<bool> = const { Cell::new(false) };
 }
@@ -54,7 +58,55 @@ unsafe impl GlobalAlloc for CountOrders {
 
 struct Fixture(Receiver<Tree>);
 
+/// A search that reads the tree without a pause until it is stopped.
+struct Busy(Arc<Progress>);
+
+impl Suggester for Busy {
+    fn facts(
+        &self,
+        _: &OpenedScan,
+        stop: Arc<Progress>,
+    ) -> Result<Box<dyn SuggestionFacts>, HostError> {
+        Ok(Box::new(Busy(stop)))
+    }
+}
+
+impl SuggestionFacts for Busy {
+    fn cloud_drive(&self) -> bool {
+        false
+    }
+
+    fn whole_volume(&self) -> bool {
+        true
+    }
+
+    fn suggest(&self, tree: &Tree, _: &[Answer]) -> Outcome {
+        while !self.0.is_cancelled() {
+            let files = tree.children(tree.root());
+            let bytes: u64 = files.map(|file| tree.totals(file).allocated).sum();
+            assert!(std::hint::black_box(bytes) > 0);
+            READINGS.fetch_add(1, Relaxed);
+        }
+        Outcome {
+            suggestions: vec![],
+            questions: vec![],
+        }
+    }
+
+    fn answers_in_use(&self, _: &Tree, _: &[NodeId], _: Instant) -> Vec<Answer> {
+        vec![]
+    }
+
+    fn answer(&self, _: &Tree, _: &Question, _: Option<Instant>, _: &Progress) -> Option<Answer> {
+        None
+    }
+}
+
 impl Host for Fixture {
+    fn suggester(&self) -> Box<dyn Suggester> {
+        Box::new(Busy(Arc::default()))
+    }
+
     fn volumes(&mut self) -> VolumeListing {
         HOST_CALLS.fetch_add(1, Relaxed);
         VolumeListing::default()
@@ -188,15 +240,20 @@ fn scrolling_at_scale_builds_only_the_requested_pages() {
     let disk = HOST_CALLS.load(Relaxed);
     let dates = FORMATTED_ROWS.load(Relaxed);
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
-    let mut times = [0.0; 1000];
-    for (sample, elapsed) in times.iter_mut().enumerate() {
-        let first = ROWS - 64 - sample as u64 * 271;
-        let start = clock();
-        viewport(&mut app, first);
-        let page = receive(&mut app, &events, false).unwrap();
-        *elapsed = start.map_or(0.0, |start| ms(start.elapsed()));
-        assert_eq!((page.first, page.total, page.rows.len()), (first, ROWS, 64));
-    }
+    let scroll = |app: &mut WindowApp| {
+        let mut times = [0.0; 1000];
+        for (sample, elapsed) in times.iter_mut().enumerate() {
+            let first = ROWS - 64 - sample as u64 * 271;
+            let start = clock();
+            viewport(app, first);
+            let page = receive(app, &events, false).unwrap();
+            *elapsed = start.map_or(0.0, |start| ms(start.elapsed()));
+            assert_eq!((page.first, page.total, page.rows.len()), (first, ROWS, 64));
+        }
+        times.sort_unstable_by(f64::total_cmp);
+        [499, 949, 989].map(|index| times[index])
+    };
+    let alone = scroll(&mut app);
     assert_eq!(HOST_CALLS.load(Relaxed) - disk, 0);
     assert_eq!(FORMATTED_ROWS.load(Relaxed) - dates, 64_000);
     assert_eq!(WIDE_ORDERS.load(Relaxed), 1, "extra wide order");
@@ -210,12 +267,30 @@ fn scrolling_at_scale_builds_only_the_requested_pages() {
     assert_eq!(WIDE_ORDERS.load(Relaxed), 2, "new wide order");
     assert_eq!(REPLIES.load(Relaxed) - before - 1, 1000);
 
+    // The same again while suggestions are looked for.
+    let (disk, dates) = (HOST_CALLS.load(Relaxed), FORMATTED_ROWS.load(Relaxed));
+    let suggest = Command::Suggest { limit: 64 };
+    assert_eq!(app.submit(suggest), Submit::Accepted);
+    while READINGS.load(Relaxed) == 0 {
+        std::thread::yield_now();
+    }
+    let seeking = scroll(&mut app);
+    assert!(matches!(app.view().suggestions, Suggestions::Seeking(_)));
+    assert_eq!(HOST_CALLS.load(Relaxed) - disk, 0);
+    assert_eq!(FORMATTED_ROWS.load(Relaxed) - dates, 64_000);
+    assert_eq!(WIDE_ORDERS.load(Relaxed), 2, "a wide order for the search");
+    assert_eq!(app.submit(Command::CancelSuggest), Submit::Accepted);
+
     if let Some(cold) = cold_time {
-        times.sort_unstable_by(f64::total_cmp);
-        let p = [499, 949, 989].map(|index| times[index]);
-        println!("Page p50/p95/p99 {p:.3?} ms, cold page {:.3} ms", ms(cold));
+        println!(
+            "Page p50/p95/p99 {alone:.3?} ms, cold page {:.3} ms",
+            ms(cold)
+        );
+        println!("Page p50/p95/p99 {seeking:.3?} ms while suggestions are looked for");
         if std::env::var_os("UNHOARD_MEASURE").is_some() {
-            assert!(p[1] <= 8.0, "page p95 {:.3} ms exceeds 8 ms", p[1]);
+            for [_, p95, _] in [alone, seeking] {
+                assert!(p95 <= 8.0, "page p95 {p95:.3} ms exceeds 8 ms");
+            }
         }
     }
 }

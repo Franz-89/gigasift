@@ -581,8 +581,8 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 3.7: Verificare la tappa e provarla con l'utente
 
-- [ ] **Passo 1:** Ripetere le misure di scorrimento durante una ricerca, con gli stessi obiettivi. Aggiornare `docs/window-verification.md`.
-- [ ] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` con `only=scan` e `only=bin` e `release-check.yml`.
+- [x] **Passo 1:** Ripetere le misure di scorrimento durante una ricerca, con gli stessi obiettivi. Aggiornare `docs/window-verification.md`.
+- [x] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` con `only=scan` e `only=bin` e `release-check.yml`.
 - [ ] **Passo 3:** Provare con l'utente su esempi fittizi spiegazioni, preselezione, zip e passaggio a Rivedi e libera. Poi solo la lettura dei suggerimenti sul suo disco, senza confermare nulla.
 
 ## Fase 4 — Duplicati

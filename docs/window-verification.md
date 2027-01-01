@@ -9,8 +9,13 @@ with an already built tree and includes opening the scan, the first sort and del
 
 The frame test uses the same scroll positions at 144 DPI with varied sizes, file counts and dates.
 It warms up once, then times from the start of layout to the end of composition in a reused
-1650 × 2502 off-screen bitmap, including `GdiFlush`. It also times the first frame after the Name
+1650 × 2559 off-screen bitmap, including `GdiFlush`. It also times the first frame after the Name
 sort arrives.
+
+Both tests then look at the suggestions. The page test repeats the same scrolling while a search
+reads the whole tree without a pause on its own thread, and checks that the search is still running
+at the end. The frame test moves through the page of the suggestions at 1650 × 1000, where each
+frame lays out again the text of the current row.
 
 The page test checks 1,000 pages with 64 rows each, 64,000 formatted rows, zero extra wide orders
 and zero disk-facing host calls during scrolling. It counts wide orders by the allocation of their
@@ -28,12 +33,14 @@ Remove-Item Env:UNHOARD_MEASURE
 
 | Check | Desktop PC, Windows 10 x64 22H2 |
 | --- | --- |
-| Page p50 / p95 / p99 | 0.105 / 0.144 / 0.170 ms |
-| Cold page | 80.6 ms |
-| Frame p50 / p95 / p99 | 9.3 / 12.9 / 13.8 ms |
-| First frame after sorting by Name | 8.8 ms |
+| Page p50 / p95 / p99 | 0.096 / 0.109 / 0.143 ms |
+| The same while suggestions are looked for | 0.090 / 0.114 / 0.141 ms |
+| Cold page | 80.2 ms |
+| Frame p50 / p95 / p99 | 9.3 / 12.9 / 13.5 ms |
+| First frame after sorting by Name | 8.9 ms |
+| Suggestions frame p50 / p95 / p99 | 2.9 / 3.2 / 3.6 ms |
 
-Measured on 2026-12-31, with the check boxes of stage 2 in every row.
+Measured on 2027-01-01, with the tabs of stage 3 above the list.
 
 The live window was observed at 323 MB after a scan of 2.4 million files.
 
@@ -51,6 +58,7 @@ virtual disks with NTFS, ReFS and exFAT. They never run on a developer's PC.
 | `window_frees_only_what_its_last_operation_moved` | Emptying asks first and leaves what an earlier operation moved |
 | `window_flow_moves_zips_and_frees_only_its_receipts` | The original of a zip is freed, the zip and an earlier item stay |
 | `window_deletes_for_good_only_what_the_bin_refused` | Nothing is deleted at the refusal, one item only after its own yes |
+| `a_suggested_item_that_changed_or_is_open_stays` | Of three suggested folders only the untouched one goes to the Bin |
 
 exFAT keeps neither lasting file ids nor the time of the last change. There the window offers no
 emptying of the Bin and zips nothing, and the tests check that.
@@ -110,3 +118,17 @@ folder.
 | High contrast | Not tried yet |
 | 150% scaling | Not tried yet |
 | Real program: one item to the Bin, one zip, one restore from Windows | Not tried yet |
+
+### Stage 3, suggestions
+
+`the_window_suggests_what_the_command_line_does` compares the window with `unhoard suggest` on one
+folder. To be tried by the user with the demo, then only read on a real drive, confirming nothing.
+
+| Check | Result |
+| --- | --- |
+| Reasons and consequences are clear | Not tried yet |
+| Safe items selected when the search ends, then deselected | Not tried yet |
+| Search stopped and started again | Not tried yet |
+| Suggested zip, and the one that waits for another removal | Not tried yet |
+| From the suggestions to Review and free up | Not tried yet |
+| Real drive: reading only | Not tried yet |
