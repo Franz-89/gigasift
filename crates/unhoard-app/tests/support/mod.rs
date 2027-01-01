@@ -127,7 +127,6 @@ impl Suggester for FakeSuggester {
     }
 }
 
-/// Takes files of one length for copies, and the first of them for the one to stay.
 struct FakePreviewer(Sender<Call>);
 
 impl Previewer for FakePreviewer {
@@ -138,6 +137,7 @@ impl Previewer for FakePreviewer {
     }
 }
 
+/// Takes files of one length for copies, and the first of them for the one to stay.
 struct FakeFinder(Sender<Call>);
 
 impl Finder for FakeFinder {
