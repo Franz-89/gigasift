@@ -358,6 +358,7 @@ impl Ledger for Journal {
             Action::Zip { archive } => format!("zip:{archive}"),
             Action::DeleteForGood => "delete".to_owned(),
             Action::DeleteFromBin => "delete-from-bin".to_owned(),
+            Action::Uninstall => "uninstall".to_owned(),
         };
         let mut path = String::new();
         for (index, name) in intent.path.iter().enumerate() {
@@ -716,6 +717,7 @@ fn parse(line: &[u8]) -> Option<Line> {
                 None if action == "recycle" => Action::Recycle,
                 None if action == "delete" => Action::DeleteForGood,
                 None if action == "delete-from-bin" => Action::DeleteFromBin,
+                None if action == "uninstall" => Action::Uninstall,
                 _ => return None,
             };
             let size = fields.next()?.parse().ok()?;

@@ -504,7 +504,7 @@ impl Host for WinHost {
     }
 
     fn programs(&self) -> Box<dyn Programs> {
-        Box::new(WinPrograms)
+        Box::new(WinPrograms::default())
     }
 
     fn previewer(&self) -> Box<dyn Previewer> {

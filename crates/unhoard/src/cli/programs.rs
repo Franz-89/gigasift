@@ -61,7 +61,7 @@ impl Report {
 }
 
 pub fn run(args: &ProgramsArgs, out: &mut impl Write) -> Result<Exit, Failure> {
-    let programs = match WinPrograms.list(&AtomicBool::new(false)) {
+    let programs = match WinPrograms::default().list(&AtomicBool::new(false)) {
         Ok(programs) => programs,
         Err(error) => {
             let why = match error {

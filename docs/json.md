@@ -360,7 +360,7 @@ Each entry:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `action` | string | `recycle`, `zip`, `delete_for_good` or `delete_from_bin`. |
+| `action` | string | `recycle`, `zip`, `delete_for_good`, `delete_from_bin` or `uninstall`. |
 | `outcome` | string | `in_bin`, `deleted`, `partly_deleted`, `set_aside`, `skipped`, `failed`, or `unfinished` (interrupted, or still going on). |
 | `reason` | string or null | With `set_aside`: a reason of `set_aside` above. With `failed`: one of `failed`. With `skipped`: one of the first list for `skipped`, or `no_bin`. Else null. |
 | `left` | number or null | With `partly_deleted`: how many items are still there, at least. |

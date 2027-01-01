@@ -75,7 +75,7 @@ impl Entry {
         })
     }
 
-    fn fingerprint(&self) -> u64 {
+    pub fn fingerprint(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.hash(&mut hasher);
         hasher.finish()
@@ -90,7 +90,7 @@ impl Entry {
         }
     }
 
-    fn is_shown(&self) -> bool {
+    pub fn is_shown(&self) -> bool {
         let removable = !self.uninstall.is_empty() || self.windows_installer;
         !self.name.to_string_lossy().trim().is_empty()
             && removable
@@ -128,6 +128,24 @@ impl Entry {
             },
         }
     }
+}
+
+/// The entry with the key of a listed program, if it is still there.
+pub(super) fn entry(key: &str) -> io::Result<Option<Entry>> {
+    let found = key.split_once('\\').and_then(|(scope, name)| {
+        let (_, hive, view) = SCOPES.into_iter().find(|(known, ..)| *known == scope)?;
+        Some((hive, view, name))
+    });
+    let Some((hive, view, name)) = found else {
+        return Ok(None);
+    };
+    let Some(programs) = Key::open(hive, UNINSTALL.as_ref(), view)? else {
+        return Ok(None);
+    };
+    let Some(own) = Key::open(programs.0, name.as_ref(), view)? else {
+        return Ok(None);
+    };
+    Entry::read(&own, key.to_owned()).map(Some)
 }
 
 /// All the keys, in the order of the scopes.

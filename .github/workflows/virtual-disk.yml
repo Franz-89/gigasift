@@ -1,5 +1,6 @@
-# Both ways of scanning, and the Recycle Bin, on virtual disks. Run by hand at the end of each
-# phase: gh workflow run virtual-disk.yml --ref <branch> [-f only=scan|bin]
+# Both ways of scanning, and the Recycle Bin, on virtual disks, and the removal of made-up
+# programs. Run by hand at the end of each
+# phase: gh workflow run virtual-disk.yml --ref <branch> [-f only=scan|bin|programs]
 name: Virtual disks
 
 on:
@@ -8,7 +9,7 @@ on:
       only:
         description: What to test
         type: choice
-        options: [all, scan, bin]
+        options: [all, scan, bin, programs]
         default: all
 
 concurrency:
@@ -21,7 +22,7 @@ permissions:
 
 jobs:
   test:
-    if: inputs.only != 'bin'
+    if: inputs.only == 'all' || inputs.only == 'scan'
     name: ${{ matrix.name }}
     runs-on: windows-latest
     timeout-minutes: 30
@@ -72,7 +73,7 @@ jobs:
 
   # What docs/recycle-bin.md says about Windows, on every version GitHub offers.
   bin:
-    if: inputs.only != 'scan'
+    if: inputs.only == 'all' || inputs.only == 'bin'
     name: Bin, ${{ matrix.file-system }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -106,3 +107,19 @@ jobs:
           -FileSystem ($env:FILE_SYSTEM -split ',')[0]
           -Cluster ($env:FILE_SYSTEM -eq 'exFAT' ? 32768 : 4096)
           -Tests $env:TESTS -SizeMB $env:SIZE
+
+  # Made-up programs, as real ones are never removed by a test.
+  programs:
+    if: inputs.only == 'all' || inputs.only == 'programs'
+    name: Programs
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: virtual-disk
+
+      - name: Uninstall made-up programs
+        run: cargo test -p unhoard-win --test programs -- --ignored --test-threads=1

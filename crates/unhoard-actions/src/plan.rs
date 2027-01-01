@@ -50,12 +50,16 @@ pub enum Action {
     /// [`Intent`](crate::Intent) of [`free_now`](crate::free_now), whose path is
     /// where the item was before the Bin: no plan has it.
     DeleteFromBin,
+    /// Removal of a program by its own uninstaller or by the system. Only in an
+    /// [`Intent`](crate::Intent), whose path is the name of the program: no plan has it. It ends as
+    /// deleted, or as skipped and cancelled if the program is still there.
+    Uninstall,
 }
 
 impl Action {
     fn archive(self) -> u64 {
         match self {
-            Self::Recycle | Self::DeleteForGood | Self::DeleteFromBin => 0,
+            Self::Recycle | Self::DeleteForGood | Self::DeleteFromBin | Self::Uninstall => 0,
             Self::Zip { archive } => archive,
         }
     }
@@ -478,9 +482,15 @@ fn fates(tree: &Tree, asked: &[Asked], regions: &[Region]) -> Vec<Fate> {
             }
             (Ok(_), Some(by)) => Fate::Included(by),
             (Ok(None), None) => Fate::Refused(Reason::Conflict),
-            (Ok(Some(Action::Recycle | Action::DeleteForGood | Action::DeleteFromBin)), None) => {
-                Fate::Item { out_of: None }
-            }
+            (
+                Ok(Some(
+                    Action::Recycle
+                    | Action::DeleteForGood
+                    | Action::DeleteFromBin
+                    | Action::Uninstall,
+                )),
+                None,
+            ) => Fate::Item { out_of: None },
             (Ok(Some(Action::Zip { .. })), None) => match no_zip(tree, node, held[index]) {
                 Some(why) => Fate::Refused(Reason::CannotZip(why)),
                 None => Fate::Item { out_of: None },

@@ -630,6 +630,8 @@ fn review_path(parts: &[Vec<u8>]) -> (String, String) {
     (name, path)
 }
 
+const UNINSTALL: (&str, &str) = ("Disinstallazione", "Uninstall");
+
 pub(crate) fn journal_row(
     locale: Locale,
     entry: &Logged,
@@ -647,6 +649,7 @@ pub(crate) fn journal_row(
             "Eliminazione definitiva dal Cestino",
             "Permanent deletion from the Recycle Bin",
         ),
+        Action::Uninstall => UNINSTALL,
     };
     let ended = journal::ended(entry);
     let outcome = match &ended {
@@ -830,6 +833,7 @@ pub fn review_row(locale: Locale, row: &ReviewRow) -> ReviewRowText {
                     ("Elimina dal Cestino", "Delete from the Recycle Bin"),
                 )
                 .into(),
+                Action::Uninstall => localized(locale, UNINSTALL).into(),
             };
             ReviewRowText {
                 name,

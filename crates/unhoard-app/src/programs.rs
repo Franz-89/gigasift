@@ -19,6 +19,43 @@ pub trait Programs: Send {
     /// In any order, each once. What cannot be removed from here in any way is left out.
     /// Setting `cancel` gives [`HostError::Cancelled`].
     fn list(&mut self, cancel: &AtomicBool) -> Result<Vec<Program>, HostError>;
+
+    /// Starts to remove a program that was listed, unless it has changed since. An uninstaller
+    /// asks the user on its own, with the normal rights of the user.
+    fn start(&mut self, id: &ProgramId) -> Result<(), UninstallError>;
+
+    /// Waits for a program that [`start`](Self::start) was called for, for as long as it takes:
+    /// nobody tells when the user closes an uninstaller. Setting `stop` ends the wait and nothing
+    /// else.
+    fn wait(&mut self, id: &ProgramId, stop: &AtomicBool) -> Waited;
+}
+
+/// Nothing was started.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UninstallError {
+    /// It is not installed any more.
+    Missing,
+    /// It is not as it was listed, such as after an update.
+    Changed,
+    /// How to start its uninstaller is not clear.
+    Unsupported,
+    /// The desktop, which starts it with the normal rights of the user, is not running.
+    NoDesktop,
+    /// The system does not let it be removed.
+    Refused,
+    /// What the system said.
+    System(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Waited {
+    Gone,
+    /// The wait was stopped, and the program is still there.
+    StillThere,
+    /// The system could not remove it, and why.
+    Failed(String),
+    /// Whether it is still there cannot be told.
+    Unknown,
 }
 
 pub(crate) struct NoPrograms;
@@ -26,6 +63,14 @@ pub(crate) struct NoPrograms;
 impl Programs for NoPrograms {
     fn list(&mut self, _: &AtomicBool) -> Result<Vec<Program>, HostError> {
         Err(HostError::Unsupported("no list of programs".into()))
+    }
+
+    fn start(&mut self, _: &ProgramId) -> Result<(), UninstallError> {
+        Err(UninstallError::Unsupported)
+    }
+
+    fn wait(&mut self, _: &ProgramId, _: &AtomicBool) -> Waited {
+        Waited::Unknown
     }
 }
 

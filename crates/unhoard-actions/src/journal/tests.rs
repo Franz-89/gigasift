@@ -101,6 +101,7 @@ fn every_action_and_ending_comes_back() {
         Action::Zip { archive: u64::MAX },
         Action::DeleteForGood,
         Action::DeleteFromBin,
+        Action::Uninstall,
     ];
     let text = "tab\there\nand % / :".to_owned();
     let failures = [

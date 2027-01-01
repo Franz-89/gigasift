@@ -56,6 +56,8 @@ pub enum Context {
     Scan,
     /// In the Recycle Bin, against what was moved there.
     Bin,
+    /// A program, which its uninstaller removes.
+    Program,
 }
 
 impl Context {
@@ -63,6 +65,7 @@ impl Context {
     pub fn of(action: Action) -> Self {
         match action {
             Action::DeleteFromBin => Self::Bin,
+            Action::Uninstall => Self::Program,
             Action::Recycle | Action::Zip { .. } | Action::DeleteForGood => Self::Scan,
         }
     }
@@ -140,6 +143,10 @@ pub fn ending(ending: Option<&Ending>, context: Context, size: Sizes) -> String 
         return "not finished: interrupted, or still going on".to_owned();
     };
     match ending {
+        Ending::Deleted if context == Context::Program => "uninstalled".to_owned(),
+        Ending::Skipped(Skip::Cancelled) if context == Context::Program => {
+            "still installed".to_owned()
+        }
         Ending::InBin => in_bin(),
         Ending::Deleted => deleted(),
         Ending::Partial { left } => partial(*left),
@@ -334,6 +341,7 @@ pub fn action(action: Action) -> &'static str {
         }
         Action::DeleteForGood => "delete for good, which cannot be undone",
         Action::DeleteFromBin => "delete for good from the Recycle Bin, which cannot be undone",
+        Action::Uninstall => "uninstall",
     }
 }
 
@@ -343,6 +351,7 @@ pub fn action_name(action: Action) -> &'static str {
         Action::Zip { .. } => "zip",
         Action::DeleteForGood => "delete_for_good",
         Action::DeleteFromBin => "delete_from_bin",
+        Action::Uninstall => "uninstall",
     }
 }
 

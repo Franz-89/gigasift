@@ -4,14 +4,17 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use unhoard_app::display::printable;
 use unhoard_app::host::HostError;
-use unhoard_app::programs::{Program, Programs};
+use unhoard_app::programs::{Program, ProgramId, Programs, UninstallError, Waited};
 
 use self::folder::{General, below, look, own_folder};
 use self::last_use::{Traces, Used, program_names};
+use self::store_apps::{Removed, is_app};
 use crate::act::places::system::{known_folder, known_folders};
 use crate::shell::Apartment;
 
@@ -20,11 +23,16 @@ mod folder;
 mod last_use;
 mod measure;
 mod registered;
+mod start;
 mod store_apps;
 
 pub use measure::measure_folders;
 
-pub struct WinPrograms;
+#[derive(Default)]
+pub struct WinPrograms {
+    /// The Store app that Windows is removing.
+    removing: Option<(ProgramId, Receiver<Removed>)>,
+}
 
 /// A program with what tells its traces.
 struct Found {
@@ -33,7 +41,45 @@ struct Found {
     family: Option<String>,
 }
 
+/// How often to look whether a program is gone.
+const LOOK: Duration = Duration::from_millis(500);
+/// An update removes the entry and puts it back.
+const SETTLED: u32 = 6;
+
 impl Programs for WinPrograms {
+    fn start(&mut self, id: &ProgramId) -> Result<(), UninstallError> {
+        let system = |error: io::Error| UninstallError::System(printable(&error.to_string()));
+        let _apartment = Apartment::enter().map_err(system)?;
+        if is_app(id.key()) {
+            self.removing = Some((id.clone(), store_apps::remove(id.key())?));
+            return Ok(());
+        }
+        let entry = registered::entry(id.key());
+        start::start(id, entry, &|path| path.is_file(), start::through_explorer)
+    }
+
+    fn wait(&mut self, id: &ProgramId, stop: &AtomicBool) -> Waited {
+        let stopped = || stop.load(Ordering::Relaxed);
+        if !is_app(id.key()) {
+            return wait_until_gone(|| is_registered(id.key()), stopped, || thread::sleep(LOOK));
+        }
+        let told = self.removing.take().filter(|(removing, _)| removing == id);
+        while let Some((_, told)) = &told
+            && !stopped()
+        {
+            match told.recv_timeout(LOOK) {
+                Ok(Err(why)) => return Waited::Failed(why),
+                Ok(Ok(())) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        match store_apps::is_there(id.key()) {
+            Ok(true) => Waited::StillThere,
+            Ok(false) => Waited::Gone,
+            Err(_) => Waited::Unknown,
+        }
+    }
+
     fn list(&mut self, cancel: &AtomicBool) -> Result<Vec<Program>, HostError> {
         let cancelled = || cancel.load(Ordering::Relaxed);
         let failed = |error: io::Error| {
@@ -83,6 +129,40 @@ impl Programs for WinPrograms {
                 ..found.program
             })
             .collect())
+    }
+}
+
+/// Some uninstallers leave a key with nothing to show in it.
+fn is_registered(key: &str) -> io::Result<bool> {
+    let entry = registered::entry(key)?;
+    Ok(entry.is_some_and(|entry| entry.is_shown()))
+}
+
+/// The end of the uninstaller says nothing: many go on from a copy of themselves.
+fn wait_until_gone(
+    mut is_there: impl FnMut() -> io::Result<bool>,
+    stopped: impl Fn() -> bool,
+    mut pause: impl FnMut(),
+) -> Waited {
+    let mut gone = 0;
+    loop {
+        let found = is_there();
+        gone = match found {
+            Ok(false) => gone + 1,
+            // It can be out of reach while it is being removed.
+            Ok(true) | Err(_) => 0,
+        };
+        if gone == SETTLED {
+            return Waited::Gone;
+        }
+        if stopped() {
+            return match found {
+                Ok(true) => Waited::StillThere,
+                Ok(false) => Waited::Gone,
+                Err(_) => Waited::Unknown,
+            };
+        }
+        pause();
     }
 }
 
@@ -137,7 +217,9 @@ mod tests {
         use unhoard_app::programs::{ProgramKind, RemovalWay};
 
         let started = std::time::Instant::now();
-        let programs = WinPrograms.list(&AtomicBool::new(false)).unwrap();
+        let programs = WinPrograms::default()
+            .list(&AtomicBool::new(false))
+            .unwrap();
         let took = started.elapsed();
         for kind in [
             ProgramKind::Program,
@@ -165,9 +247,43 @@ mod tests {
         println!("read in {took:?}");
     }
 
+    /// Looks at `seen` one after the other, and stops the wait once they are over.
+    fn waited(seen: &[io::Result<bool>]) -> (Waited, usize) {
+        let looks = std::cell::Cell::new(0);
+        let waited = wait_until_gone(
+            || match &seen[looks.replace(looks.get() + 1)] {
+                Ok(there) => Ok(*there),
+                Err(error) => Err(error.kind().into()),
+            },
+            || looks.get() == seen.len(),
+            || {},
+        );
+        (waited, looks.get())
+    }
+
+    #[test]
+    fn a_cancelled_uninstall_keeps_the_program() {
+        assert_eq!(waited(&[Ok(true), Ok(true)]), (Waited::StillThere, 2));
+        let unreadable = Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(waited(&[Ok(true), unreadable]), (Waited::Unknown, 2));
+        assert_eq!(waited(&[Ok(true), Ok(false)]), (Waited::Gone, 2));
+    }
+
+    #[test]
+    fn an_update_is_not_the_end_of_a_program() {
+        let gone = || (0..SETTLED).map(|_| Ok(false));
+        let mut seen: Vec<_> = gone().skip(1).collect();
+        seen.push(Ok(true));
+        let before = seen.len();
+        seen.extend(gone());
+        seen.push(Ok(true));
+        let looks = before + SETTLED as usize;
+        assert_eq!(waited(&seen), (Waited::Gone, looks));
+    }
+
     #[test]
     fn a_cancelled_list_says_so() {
-        let cancelled = WinPrograms.list(&AtomicBool::new(true));
+        let cancelled = WinPrograms::default().list(&AtomicBool::new(true));
         assert_eq!(cancelled, Err(HostError::Cancelled));
     }
 }
