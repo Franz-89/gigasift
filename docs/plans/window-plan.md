@@ -736,6 +736,6 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 5.7: Verificare la tappa e provarla con l'utente
 
-- [ ] **Passo 1:** Misurare il disegno della mappa con l'obiettivo di `16,7 ms` e aggiornare `docs/window-verification.md`.
-- [ ] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` e `release-check.yml`.
+- [x] **Passo 1:** Misurare il disegno della mappa con l'obiettivo di `16,7 ms` e aggiornare `docs/window-verification.md`.
+- [x] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` e `release-check.yml`.
 - [ ] **Passo 3:** Provare con l'utente mappa, navigazione da tastiera, modifica delle soglie, elemento ignorato e spiegazione del registro modifiche.
