@@ -79,11 +79,14 @@ try {
     $volume = @($partition.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' })
     if ($volume.Count -ne 1) { throw "no single volume name for ${letter}:" }
 
-    if ($FileSystem -eq 'NTFS' -and $Binary -eq 'virtual_disk') {
-        # The filter behind files compressed for programs does not attach to the new disk by
-        # itself on the server image, and `compact /exe` needs it.
-        fltmc attach wof "${letter}:" | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw 'the WOF filter does not attach' }
+    if ($FileSystem -eq 'NTFS') {
+        # The filter behind files compressed for programs attaches to the new disk by itself on
+        # Windows 11, and not on the server images. Nothing is compressed in place without it.
+        $attached = { (fltmc instances -v "${letter}:" | Out-String) -match '(?im)^\s*wof\b' }
+        if (-not (& $attached)) {
+            fltmc attach wof "${letter}:" | Out-Host
+            if (-not (& $attached)) { throw 'the WOF filter does not attach' }
+        }
     }
 
     $env:UNHOARD_TEST_DRIVE = "${letter}:"
