@@ -80,6 +80,8 @@ pub struct InputState {
     /// The row of the list beside the folders, if that is what is shown.
     pub side_row: Option<(PageId, u64)>,
     pub side: bool,
+    /// The page asks or tells something in place of its list, and Escape presses this button.
+    pub answer: Option<Focus>,
     /// What is typed in the search field filters the page that is shown.
     pub filter: bool,
     pub map: bool,
@@ -154,6 +156,7 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
     Some(match key {
         Key::Tab { backwards } => InputIntent::Tab { backwards },
         Key::Find if state.can_search => FocusSearch,
+        Key::Escape if state.answer.is_some() && state.focus != Search => Press(state.answer?),
         Key::Escape if state.side && !state.filter => return None,
         Key::Escape if state.can_search || state.search => ClearSearch,
         Key::Refresh => Refresh,

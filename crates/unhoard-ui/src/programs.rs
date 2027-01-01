@@ -304,6 +304,9 @@ fn told(locale: Locale, removal: &Removal) -> String {
         Outcome::Failed(why) => of(ProgramNote::RemovalFailed, why),
         Outcome::Unknown => of(ProgramNote::RemovalUnknown, ""),
     }];
+    if let Some(bytes) = end.freed.filter(|&bytes| bytes > 0) {
+        told.push(say(ProgramNote::Freed(bytes)));
+    }
     match &end.outcome {
         Outcome::Gone { left: None } => told.push(say(ProgramNote::LeftUnknown)),
         Outcome::Gone { left: Some(left) } if !left.is_empty() => {
@@ -324,12 +327,16 @@ fn state(model: &Model) -> Option<(String, Vec<(SideAction, bool)>)> {
     let view = &model.view.programs;
     let say = |note| text(locale, TextKey::Programs(note));
     if let Some(removal) = &view.removal {
-        let button = if removal.end.is_none() {
-            SideAction::StopWaiting
+        let mut actions = vec![if removal.end.is_none() {
+            (SideAction::StopWaiting, true)
         } else {
-            SideAction::CloseRemoval
-        };
-        return Some((told(locale, removal), vec![(button, true)]));
+            (SideAction::CloseRemoval, true)
+        }];
+        if !model.left_here().is_empty() {
+            let can = model.usable_generation().is_some();
+            actions.push((SideAction::ReviewLeft, can));
+        }
+        return Some((told(locale, removal), actions));
     }
     if let Some(asked) = model.asked_program() {
         let way = if asked.program.removal == RemovalWay::System {

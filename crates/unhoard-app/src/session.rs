@@ -160,6 +160,13 @@ pub enum Command {
         index: u32,
         limit: u16,
     },
+    /// Reviews these folders for the Recycle Bin by their full paths, without the selection. Those
+    /// that are not in the scan are left out.
+    ReviewFolders {
+        generation: u64,
+        paths: Vec<String>,
+        limit: u16,
+    },
     /// Asks for the list of a permanent action on the operation of a result.
     FollowUp {
         result: ReviewId,
@@ -571,6 +578,7 @@ impl WindowApp {
             // An uninstaller and a removal could be after the same files.
             Command::Review { .. }
             | Command::ReviewSuggestedZip { .. }
+            | Command::ReviewFolders { .. }
             | Command::FollowUp { .. }
                 if self.view.programs.is_waiting() =>
             {
@@ -670,7 +678,9 @@ impl WindowApp {
             {
                 return Submit::Ignored;
             }
-            Command::Review { generation, .. } | Command::ReviewSuggestedZip { generation, .. }
+            Command::Review { generation, .. }
+            | Command::ReviewSuggestedZip { generation, .. }
+            | Command::ReviewFolders { generation, .. }
                 if !matches!(self.view.phase, Phase::Ready | Phase::Saving)
                     || self
                         .view
@@ -696,7 +706,8 @@ impl WindowApp {
             Command::Open(_)
             | Command::Refresh
             | Command::Review { .. }
-            | Command::ReviewSuggestedZip { .. } => {
+            | Command::ReviewSuggestedZip { .. }
+            | Command::ReviewFolders { .. } => {
                 if !self.invalidate_review() {
                     return Submit::Ignored;
                 }
@@ -750,9 +761,9 @@ impl WindowApp {
         let progress = (target.is_some() || refresh).then(|| Arc::new(Progress::default()));
         let session = self.view.session + u64::from(progress.is_some());
         let review = match command {
-            Command::Review { generation, .. } | Command::ReviewSuggestedZip { generation, .. } => {
-                Some(generation)
-            }
+            Command::Review { generation, .. }
+            | Command::ReviewSuggestedZip { generation, .. }
+            | Command::ReviewFolders { generation, .. } => Some(generation),
             Command::FollowUp { .. } => Some(self.view.scan.map_or(0, |scan| scan.generation)),
             _ => None,
         };

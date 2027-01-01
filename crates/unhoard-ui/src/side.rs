@@ -214,6 +214,9 @@ impl<P: SidePage> SideList<P> {
         self.scroll.move_to(self.scroll.first);
         if seen {
             self.reveal();
+        } else if old == 0 && self.current == 1 && limit > 1 {
+            // Back in view, with the heading above it.
+            self.scroll.move_to(0);
         }
     }
 
@@ -345,6 +348,8 @@ pub(crate) enum SideAction {
     Uninstall,
     StopWaiting,
     CloseRemoval,
+    /// Reviews the folders that a program left.
+    ReviewLeft,
 }
 
 impl SideAction {
@@ -373,6 +378,7 @@ impl SideAction {
             Self::KeepProgram => TextKey::Cancel,
             Self::Uninstall => TextKey::Programs(ProgramNote::UninstallNow),
             Self::StopWaiting => TextKey::Programs(ProgramNote::StopWaiting),
+            Self::ReviewLeft => TextKey::Programs(ProgramNote::ShowInReview),
             Self::CloseRemoval => TextKey::Programs(ProgramNote::Close),
             Self::Ignore { .. } => TextKey::Settings(SettingsNote::AlwaysIgnore),
         };

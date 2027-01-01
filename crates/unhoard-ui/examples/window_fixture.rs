@@ -787,6 +787,7 @@ fn scan(target: &ScanTarget, signals: ScanSignals, refresh: bool) -> Result<Open
         flags: Flags::default(),
     });
     suggestions::add_items(&mut builder);
+    programs::add_items(&mut builder);
     duplicates::add_items(&mut builder);
     map::add_items(&mut builder);
     progress.set_bytes_total(limit * 4096);

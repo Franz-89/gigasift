@@ -31,9 +31,9 @@ use crate::session::{
     Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
     ToIgnore, ViewportRequest, Warning,
 };
-use crate::settings::{Settings, path_of};
+use crate::settings::{Settings, nodes_at, path_of};
 use crate::suggest::{self, Found, Seen, Shown, SuggestId, Suggestions};
-use crate::text::{Locale, TextKey, covered_selection, format_date, text};
+use crate::text::{Locale, ProgramNote, TextKey, covered_selection, format_date, text};
 
 const FIRST_PAGE: Viewport = Viewport {
     first: 0,
@@ -192,6 +192,14 @@ impl Publisher {
 /// before the action starts.
 type Ask<'a> = dyn FnMut(&dyn Fn(Viewport) -> ReviewPage, bool, &mut dyn FnMut()) -> bool + 'a;
 
+/// What a review is about.
+#[derive(Eq, PartialEq)]
+enum Reviewed {
+    Selection,
+    Zip(SuggestId, u32),
+    Folders(Vec<String>),
+}
+
 struct ReviewCall<'a> {
     events: &'a Publisher,
     shared: &'a Shared,
@@ -349,7 +357,9 @@ impl Worker<'_> {
                 .or_else(|| self.events.take_action(self.shared, &inbox))
             {
                 match action.command {
-                    Command::Review { .. } | Command::ReviewSuggestedZip { .. } => {
+                    Command::Review { .. }
+                    | Command::ReviewSuggestedZip { .. }
+                    | Command::ReviewFolders { .. } => {
                         self.stop_seeking();
                         self.stop_finding();
                         self.review(action, &inbox, &mut next);
@@ -403,16 +413,19 @@ impl Worker<'_> {
     }
 
     fn review(&mut self, action: Action, inbox: &Receiver<Action>, next: &mut Option<Action>) {
-        let (mode, limit, row_if_empty, zip) = match action.command {
+        let (mode, limit, row_if_empty, of) = match action.command {
             Command::Review {
                 mode,
                 limit,
                 row_if_empty,
                 ..
-            } => (mode, limit, row_if_empty, None),
+            } => (mode, limit, row_if_empty, Reviewed::Selection),
             Command::ReviewSuggestedZip {
                 id, index, limit, ..
-            } => (RemovalMode::Zip, limit, None, Some((id, index))),
+            } => (RemovalMode::Zip, limit, None, Reviewed::Zip(id, index)),
+            Command::ReviewFolders { paths, limit, .. } => {
+                (RemovalMode::Recycle, limit, None, Reviewed::Folders(paths))
+            }
             _ => unreachable!(),
         };
         let id = action.review_id.expect("review id");
@@ -447,20 +460,37 @@ impl Worker<'_> {
                 );
                 return;
             };
-            let requests = match zip {
-                None => selection.requests(id.generation, mode.choice()),
-                Some((suggest_id, index)) => {
+            let choice = mode.choice();
+            let asked = |nodes: &[NodeId]| -> Vec<Request> {
+                nodes.iter().map(|&node| Request { node, choice }).collect()
+            };
+            let requests = match &of {
+                Reviewed::Selection => selection.requests(id.generation, choice),
+                Reviewed::Zip(suggest_id, index) => {
                     let found = self.found.as_ref().filter(|(found_id, _)| {
-                        *found_id == suggest_id && id.generation == self.generation
+                        found_id == suggest_id && id.generation == self.generation
                     });
-                    let nodes = found.map_or(&[][..], |(_, found)| found.zip(index));
-                    let choice = mode.choice();
-                    nodes.iter().map(|&node| Request { node, choice }).collect()
+                    asked(found.map_or(&[][..], |(_, found)| found.zip(*index)))
+                }
+                Reviewed::Folders(paths) => {
+                    let outcome = self.scan.iter().flat_map(|scan| &scan.outcome);
+                    let nodes: Vec<_> = outcome
+                        .flat_map(|outcome| {
+                            let tree = &outcome.tree;
+                            let nodes = paths.iter().flat_map(|path| nodes_at(tree, path));
+                            nodes.filter(|&node| node != tree.root())
+                        })
+                        .collect();
+                    if nodes.is_empty() {
+                        let note = TextKey::Programs(ProgramNote::LeftNotFound);
+                        events.emit(id.session, Event::Covered(text(self.locale, note)));
+                    }
+                    asked(&nodes)
                 }
             };
             // The zips of a suggestion go without the selection, and so without its copies.
             let kept: Vec<Group> = match (&self.duplicates, &self.scan) {
-                (Some((_, found)), Some(scan)) if zip.is_none() => scan
+                (Some((_, found)), Some(scan)) if of == Reviewed::Selection => scan
                     .outcome
                     .iter()
                     .flat_map(|outcome| found.kept(&outcome.tree, selection))

@@ -157,6 +157,7 @@ fn run(
             let end = end.unwrap_or(Uninstalled {
                 outcome: Outcome::Unknown,
                 unlogged: None,
+                freed: None,
             });
             tell(Told::Uninstalled(end));
         }

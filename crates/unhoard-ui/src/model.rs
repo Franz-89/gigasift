@@ -10,7 +10,7 @@ use unhoard_app::{
     duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, Picture},
     host::ScanTarget,
     map::{MapCommand, MapPage, Towards},
-    programs::{ListedProgram, Listing, LittleUse, Told},
+    programs::{ListedProgram, Listing, LittleUse, Outcome, Told},
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     settings::SettingChange,
     suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
@@ -202,6 +202,8 @@ pub(crate) struct Model {
     /// Where to search is being chosen again, with the results of the last search at hand.
     pub asking: bool,
     pub programs: ProgramsList,
+    /// What a program left is reviewed once the scan is another than this one.
+    left_asked: Option<u64>,
     /// The current row of the folders, if it is a folder, and its name.
     pub folder: Option<(RowKey, String)>,
     preview: Option<Preview>,
@@ -251,6 +253,7 @@ impl Model {
             duplicates: SideList::default(),
             asking: false,
             programs: ProgramsList::default(),
+            left_asked: None,
             folder: None,
             preview: None,
             map_asked: None,
@@ -349,6 +352,41 @@ impl Model {
             }
             Tab::Folders | Tab::Map => None,
         }
+    }
+
+    /// The button that puts away what the page of the programs asks or tells.
+    fn answer(&self) -> Option<Focus> {
+        let ended = (self.view.programs.removal.as_ref()).is_some_and(|it| it.end.is_some());
+        let shown = self.shown_tab() == Tab::Programs;
+        (shown && (ended || self.asked_program().is_some())).then_some(Focus::SideAction(0))
+    }
+
+    /// The folders that the last program left, as far as they are on what is scanned.
+    pub fn left_here(&self) -> Vec<String> {
+        let removal = self.view.programs.removal.as_ref();
+        let Some(Outcome::Gone { left: Some(left) }) =
+            removal.and_then(|removal| Some(&removal.end.as_ref()?.outcome))
+        else {
+            return Vec::new();
+        };
+        let root = match &self.view.target {
+            Some(ScanTarget::Volume { key }) => {
+                let mut volumes = self.view.volumes.volumes.iter();
+                let volume = volumes.find(|volume| volume.key == *key);
+                volume.map(|volume| volume.root.as_bytes())
+            }
+            Some(ScanTarget::Folder { path }) => Some(path.as_slice()),
+            None => None,
+        };
+        let separator = std::path::MAIN_SEPARATOR as u8;
+        let Some(root) = root.map(|root| root.strip_suffix(&[separator]).unwrap_or(root)) else {
+            return Vec::new();
+        };
+        let here = |path: &&String| {
+            let below = path.as_bytes().strip_prefix(root);
+            below.is_some_and(|rest| rest.first() == Some(&separator))
+        };
+        left.iter().filter(here).cloned().collect()
     }
 
     /// Something stands in place of the list of the programs.
@@ -543,6 +581,7 @@ impl Model {
             current: self.current,
             side: self.beside(),
             filter: self.shown_tab() == Tab::Programs && !self.query().is_empty(),
+            answer: self.answer(),
             side_row: self.side_row().filter(|_| !self.asking),
         }
     }
@@ -697,6 +736,7 @@ impl Model {
         self.asking = false;
         // The programs are the same on another drive.
         self.programs.asked = None;
+        self.left_asked = None;
         self.folder = None;
         self.preview = None;
         self.map_asked = None;
@@ -715,6 +755,7 @@ impl Model {
         let program = matches!(event, Event::Programs(_))
             .then(|| programs::current(self).map(|listed| listed.program.id.clone()))
             .flatten();
+        let covered = self.programs_covered();
         self.view = view;
         match event {
             Event::Volumes { .. } => {
@@ -757,8 +798,14 @@ impl Model {
                 let from = self.little_use();
                 self.programs.refresh(&self.view.programs, program, from);
                 let ended = matches!(told, Told::Uninstalled(_));
-                if self.shown_tab() == Tab::Programs && (ended || self.programs_covered()) {
+                if self.shown_tab() == Tab::Programs
+                    && (ended || covered && !self.programs_covered())
+                {
                     self.leave_side_button();
+                }
+                // On what closes it.
+                if ended && self.shown_tab() == Tab::Programs && self.focus == Focus::List {
+                    self.focus = Focus::SideAction(0);
                 }
             }
             Event::Preview { of, picture } => {
@@ -849,6 +896,9 @@ impl Model {
         {
             self.last_refresh = Some(now);
             self.refreshing = false;
+        }
+        if matches!(event, Event::Failed { .. } | Event::RefreshCancelled { .. }) {
+            self.left_asked = None;
         }
         if self.choose {
             return false;
@@ -955,7 +1005,10 @@ impl Controller {
         let changes_projection = matches!(command, Command::SetOpen { .. });
         let starts_review = matches!(
             command,
-            Command::Review { .. } | Command::ReviewSuggestedZip { .. } | Command::FollowUp { .. }
+            Command::Review { .. }
+                | Command::ReviewSuggestedZip { .. }
+                | Command::ReviewFolders { .. }
+                | Command::FollowUp { .. }
         );
         let seeks = matches!(
             command,
@@ -1208,6 +1261,7 @@ impl Controller {
                 command,
                 Command::Review { .. }
                     | Command::ReviewSuggestedZip { .. }
+                    | Command::ReviewFolders { .. }
                     | Command::FollowUp { .. }
                     | Command::ReviewPage { .. }
                     | Command::AnswerReview { .. }
@@ -1318,6 +1372,7 @@ impl Controller {
         }
         self.model.asking = false;
         self.model.programs.asked = None;
+        self.model.left_asked = None;
         self.seek();
     }
 
@@ -1355,6 +1410,40 @@ impl Controller {
             folder: true,
             action: PathAction::OpenInExplorer,
         })
+    }
+
+    /// Reviews what the last program left, in a scan from after it was removed.
+    pub fn review_left(&mut self, now: Instant) {
+        if !self.model.left_here().is_empty()
+            && let Some(generation) = self.model.usable_generation()
+        {
+            self.model.left_asked = Some(generation);
+            self.refresh(RefreshTrigger::Manual, now);
+        }
+    }
+
+    fn start_left_review(&mut self) {
+        let model = &mut self.model;
+        let old = model.left_asked;
+        let Some(generation) = model.usable_generation().filter(|now| Some(*now) != old) else {
+            return;
+        };
+        model.left_asked = None;
+        let paths = model.left_here();
+        if paths.is_empty() || !model.uncovered() {
+            return;
+        }
+        let mut review = Review::new(RemovalMode::Recycle.into(), Focus::SideAction(0), None);
+        review.only_mode = true;
+        model.review = Some(review);
+        model.review_notice = None;
+        model.focus = Focus::Review(ReviewControl::Back);
+        model.keyboard_focus = true;
+        self.command(Command::ReviewFolders {
+            generation,
+            paths,
+            limit: 0,
+        });
     }
 
     /// How the last removal ended was read.
@@ -1627,6 +1716,10 @@ impl Controller {
             self.command(Command::CloseJournal(id.expect("journal id")));
         } else if let Some(id) = self.model.review.as_ref().and_then(|review| review.id) {
             self.command(Command::CloseResult(id));
+            // Of the folders that it left, which are told no more.
+            if self.model.shown_tab() == Tab::Programs {
+                self.command(Command::DismissUninstall);
+            }
         }
         if !self.model.showing_result()
             && !self.model.busy()
@@ -1892,6 +1985,9 @@ impl Controller {
         {
             self.model.refresh_pending = false;
             self.refresh(RefreshTrigger::Manual, now);
+        }
+        if self.model.left_asked.is_some() {
+            self.start_left_review();
         }
         self.ask_journals();
         self.seek();

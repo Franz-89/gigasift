@@ -13,7 +13,13 @@ const WIDE: (u32, u32) = (1000, 760);
 
 fn controller(locale: Locale, step: Duration) -> Controller {
     let fixture = Fixture {
+        programs: true,
         programs_step: step,
+        refresh_works: true,
+        removal: Some(ReviewFixture {
+            result_rows: true,
+            ..ReviewFixture::default()
+        }),
         ..Fixture::default()
     };
     let mut controller = create(locale, fixture);
@@ -233,7 +239,10 @@ fn an_uninstalled_program_leaves_the_page() {
         panic!("the program should be gone");
     };
     assert_eq!(left.len(), 2);
-    assert_eq!(actions(&mut controller, WIDE), [SideAction::CloseRemoval]);
+    assert_eq!(
+        actions(&mut controller, WIDE),
+        [SideAction::CloseRemoval, SideAction::ReviewLeft]
+    );
     until(&mut controller, |model| {
         model.view.programs.listing == Listing::Ready
     });
@@ -242,6 +251,55 @@ fn an_uninstalled_program_leaves_the_page() {
 
     let changed = uninstall(&mut controller, "Field Recorder");
     assert_eq!(changed, Outcome::NotStarted(UninstallError::Changed));
+}
+
+#[test]
+fn what_a_program_left_is_reviewed_in_a_newer_scan() {
+    let review = |controller: &mut Controller| {
+        let old = controller.model.usable_generation().unwrap();
+        controller.review_left(Instant::now());
+        until(controller, |model| model.review.is_some());
+        ready_review(controller);
+        let scan = controller.model.view.scan.unwrap();
+        assert_ne!(scan.generation, old);
+    };
+    let mut controller = listed(Locale::En);
+    uninstall(&mut controller, "Paper Atelier");
+    until(&mut controller, |model| {
+        model.view.programs.listing == Listing::Ready
+    });
+    assert!(controller.model.focus == Focus::SideAction(0));
+    review(&mut controller);
+    let page = controller.model.view.review.clone();
+    assert!(page.is_none_or(|page| page.actions == 2));
+    assert_eq!(controller.model.view.selection.count, 0);
+
+    // A no leads back to what was told.
+    controller.leave_review();
+    assert!(controller.model.view.programs.removal.is_some());
+    until(&mut controller, |model| model.usable_generation().is_some());
+    review(&mut controller);
+    let id = controller.model.review.as_ref().unwrap().id.unwrap();
+    controller.confirm_review(id);
+    until(&mut controller, |model| {
+        model.showing_result() && !model.busy()
+    });
+    controller.close_result(Instant::now());
+    until(&mut controller, |model| model.review.is_none());
+    assert_eq!(controller.model.view.programs.removal, None);
+}
+
+#[test]
+fn escape_answers_without_a_change() {
+    use crate::input::{InputIntent, Key, key_intent};
+    let mut controller = listed(Locale::En);
+    let escape = |controller: &Controller| key_intent(Key::Escape, controller.model.input_state());
+    assert_eq!(escape(&controller), None);
+    choose(&mut controller, "Weather Kites");
+    controller.ask_uninstall();
+    controller.model.focus = Focus::SideAction(1);
+    let keep = Some(InputIntent::Press(Focus::SideAction(0)));
+    assert_eq!(escape(&controller), keep);
 }
 
 #[test]

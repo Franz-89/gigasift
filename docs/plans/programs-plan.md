@@ -188,8 +188,8 @@ Alla fine la quinta scheda è completa.
 - **File** — Nuovo `crates/unhoard-ui/src/programs.rs`, `side.rs`, `chrome.rs`, `input.rs`, `uia`. Testi in `crates/unhoard-app/src/text/programs.rs`.
 - **Decisioni** — Stesso stile delle altre schede, con le icone di sistema. Nessuna casella. Il campo di ricerca filtra per nome ed editore. A finestra stretta restano nome e spazio, e il resto passa nel dettaglio. Cinque schede devono stare nella larghezza minima anche in italiano.
 
-- [ ] **Passo 1:** Scrivere i test di disposizione a larghezza minima, tastiera, ordinamento dalle intestazioni e nomi per il lettore di schermo.
-- [ ] **Passo 2:** Implementare. Guardare le immagini in chiaro, scuro e contrasto elevato, a 96 e 144 DPI. Commit `Show the programs in the window`.
+- [x] **Passo 1:** Scrivere i test di disposizione a larghezza minima, tastiera, ordinamento dalle intestazioni e nomi per il lettore di schermo.
+- [x] **Passo 2:** Implementare. Guardare le immagini in chiaro, scuro e contrasto elevato, a 96 e 144 DPI. Commit `Show the programs in the window`.
 
 ### Task 3.3: Disinstallare dalla finestra
 
@@ -197,8 +197,8 @@ Alla fine la quinta scheda è completa.
 - **Decisioni** — `Disinstalla…` apre una conferma con il pulsante sicuro predefinito. Durante l'attesa il resto della finestra si usa normalmente, tranne altre disinstallazioni e rimozioni. Alla fine: esito, spazio liberato misurato dopo l'aggiornamento e, se ci sono, le cartelle rimaste con `Mostra in Rivedi e libera`.
 - **Demo** — Programmi inventati: uno che si disinstalla, uno annullato, uno senza comando utilizzabile, un'app dello Store, uno che lascia cartelle.
 
-- [ ] **Passo 1:** Scrivere i test del flusso sulla demo, con `0` accessi al registro e `0` programmi avviati.
-- [ ] **Passo 2:** Implementare e provare la demo dal vivo con mouse e sola tastiera. Commit `Uninstall a program from the window`.
+- [x] **Passo 1:** Scrivere i test del flusso sulla demo, con `0` accessi al registro e `0` programmi avviati.
+- [x] **Passo 2:** Implementare e provare la demo dal vivo con mouse e sola tastiera. Commit `Uninstall a program from the window`.
 
 ### Task 3.4: Collegamenti con le altre schede
 

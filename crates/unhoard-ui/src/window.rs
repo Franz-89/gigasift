@@ -1634,6 +1634,7 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                     SideAction::KeepProgram => controller.answer_uninstall(false),
                     SideAction::Uninstall => controller.answer_uninstall(true),
                     SideAction::StopWaiting => controller.command(Command::StopWaiting),
+                    SideAction::ReviewLeft => controller.review_left(Instant::now()),
                     SideAction::CloseRemoval => controller.close_removal(),
                 }
             }

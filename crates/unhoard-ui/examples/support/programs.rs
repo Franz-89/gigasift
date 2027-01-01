@@ -9,11 +9,40 @@ use unhoard_app::programs::{
     ListedProgram, Program, ProgramId, ProgramKind, Programs, RemovalWay, Space, UninstallError,
     Waited,
 };
-use unhoard_core::scan::Progress;
+use unhoard_core::{
+    record::{Flags, Link, Record},
+    scan::Progress,
+    tree::TreeBuilder,
+};
 
 const DAY: i64 = 86_400;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+
+/// What a program leaves in its folder and in the one of its data.
+const LEFT: [(&str, u64); 2] = [("Programs", 300 * MIB), ("Data", 40 * MIB)];
+
+/// Puts what a program leaves where the demo says that it is. The root has to be `V:`.
+pub fn add_items(builder: &mut TreeBuilder) {
+    let mut add = |file_id, parent_id, name: &str, size, flags| {
+        builder.add(&Record {
+            file_id,
+            links: &[Link {
+                parent_id,
+                name: name.as_bytes(),
+            }],
+            logical: size,
+            allocated: size,
+            modified: 1_650_000_000,
+            flags,
+        });
+    };
+    for (id, (parent, size)) in (950_000..).step_by(10).zip(LEFT) {
+        add(id, 1, parent, 0, Flags::DIRECTORY);
+        add(id + 1, id, "Paper Atelier", 0, Flags::DIRECTORY);
+        add(id + 2, id + 1, "Sketchbook.dat", size, Flags::default());
+    }
+}
 
 pub struct Demo {
     /// How long the list, the measures and a removal take, each.
@@ -149,6 +178,7 @@ impl Programs for Demo {
 
     fn measure(&mut self, programs: &[Program], progress: &Progress) -> Option<Vec<Space>> {
         let space = |program: &Program| match (&program.folder, program.declared) {
+            (Some(_), _) if self.gone.contains(&program.name) => Space::Measured(LEFT[0].1),
             (Some(_), Some(bytes)) => Space::Measured(bytes),
             (None, Some(bytes)) => Space::Declared(bytes),
             _ => Space::Unknown,
@@ -204,7 +234,7 @@ impl Programs for Demo {
     }
 
     fn left_behind(&mut self, program: &Program, _: &[Program]) -> Option<Vec<String>> {
-        let left = ["Programs", "Data"].map(|parent| format!(r"V:\{parent}\{}", program.name));
+        let left = LEFT.map(|(parent, _)| format!(r"V:\{parent}\{}", program.name));
         Some(if program.name == "Paper Atelier" {
             left.into()
         } else {

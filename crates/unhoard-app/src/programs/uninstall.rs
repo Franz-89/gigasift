@@ -3,7 +3,7 @@
 use unhoard_actions::{Ending, Failure, Skip};
 use unhoard_core::scan::Progress;
 
-use super::{ListedProgram, Programs, UninstallError, Waited};
+use super::{ListedProgram, Programs, Space, UninstallError, Waited};
 
 /// How the removal of a program ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -11,6 +11,8 @@ pub struct Uninstalled {
     pub outcome: Outcome,
     /// Why the log of operations does not say how it ended.
     pub unlogged: Option<String>,
+    /// How much less its folder takes now. `None` if that was not measured before.
+    pub freed: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,6 +48,7 @@ pub fn uninstall(
             return Uninstalled {
                 outcome: Outcome::NoLog(error),
                 unlogged: None,
+                freed: None,
             };
         }
     };
@@ -84,7 +87,23 @@ pub fn uninstall(
         }
         other => other,
     };
-    Uninstalled { outcome, unlogged }
+    let freed = match (&outcome, listed.space) {
+        (Outcome::Gone { .. }, Space::Measured(before)) => {
+            let after = programs.measure(std::slice::from_ref(program), &Progress::default());
+            // Without its folder there is nothing to measure.
+            let after = match after.as_deref() {
+                Some(&[Space::Measured(after)]) => after,
+                _ => 0,
+            };
+            Some(before.saturating_sub(after))
+        }
+        _ => None,
+    };
+    Uninstalled {
+        outcome,
+        unlogged,
+        freed,
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +148,20 @@ mod tests {
             assert_eq!(ended, outcome);
             assert_eq!(fake.begun, ["Kite"]);
             assert_eq!(fake.ended, logged);
+        }
+    }
+
+    #[test]
+    fn only_what_was_measured_before_is_told_as_freed() {
+        for (before, freed) in [
+            (Space::Measured(900), Some(900)),
+            (Space::Declared(900), None),
+            (Space::Unknown, None),
+        ] {
+            let listed = ListedProgram::new(program("Kite"), before);
+            let stop = Progress::default();
+            let done = uninstall(&mut Fake::default(), &listed, &stop, || {});
+            assert_eq!(done.freed, freed, "{before:?}");
         }
     }
 

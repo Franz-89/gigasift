@@ -60,7 +60,9 @@ pub enum ProgramNote {
     Refused,
     NoLog,
     NotLogged,
+    Freed(u64),
     LeftBehind,
+    LeftNotFound,
     LeftUnknown,
     ShowInReview,
     Close,
@@ -198,6 +200,11 @@ fn words(locale: Locale, note: ProgramNote) -> &'static str {
                 "Impossibile scrivere l'esito nel registro delle operazioni: {why}",
                 "How it ended could not be written in the log of operations: {why}",
             ),
+            ProgramNote::Freed(_) => ("Ha liberato {size}.", "It freed {size}."),
+            ProgramNote::LeftNotFound => (
+                "Nessuna di queste cartelle è stata trovata nell'ultima scansione.",
+                "None of these folders was found in the latest scan.",
+            ),
             ProgramNote::LeftBehind => (
                 "Sono rimaste queste cartelle, che nessun altro programma usa:",
                 "It left these folders, which no other program uses:",
@@ -220,7 +227,9 @@ pub(super) fn program_note(locale: Locale, note: ProgramNote) -> String {
             .replace("{n}", &grouped(locale, count.into()))
             .replace("{size}", &format_size(locale, bytes)),
         ProgramNote::WorthALook(days) => words.replace("{days}", &days.to_string()),
-        ProgramNote::Declared(bytes) => words.replace("{size}", &format_size(locale, bytes)),
+        ProgramNote::Declared(bytes) | ProgramNote::Freed(bytes) => {
+            words.replace("{size}", &format_size(locale, bytes))
+        }
         _ => words.to_owned(),
     }
 }

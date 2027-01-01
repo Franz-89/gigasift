@@ -81,6 +81,8 @@ pub(crate) struct Fixture {
     duplicates: bool,
     /// For each part of a search for duplicates.
     duplicates_step: Duration,
+    /// What a program leaves is in the scan.
+    programs: bool,
     /// For each thing that is done with the programs.
     programs_step: Duration,
     /// How far the change journal of a drive can grow, for a window with administrator rights.
@@ -204,7 +206,15 @@ impl Host for Fixture {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        let mut builder = TreeBuilder::new(1, b"Sample archive from the winter workshop");
+        let root = if self.programs {
+            "V:"
+        } else {
+            "Sample archive from the winter workshop"
+        };
+        let mut builder = TreeBuilder::new(1, root.as_bytes());
+        if self.programs {
+            programs::add_items(&mut builder);
+        }
         if self.suggestions {
             suggestions::add_items(&mut builder);
         }
