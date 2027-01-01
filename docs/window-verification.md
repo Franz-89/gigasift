@@ -12,10 +12,11 @@ It warms up once, then times from the start of layout to the end of composition 
 1650 × 2559 off-screen bitmap, including `GdiFlush`. It also times the first frame after the Name
 sort arrives.
 
-Both tests then look at the suggestions. The page test repeats the same scrolling while a search
-reads the whole tree without a pause on its own thread, and checks that the search is still running
-at the end. The frame test moves through the page of the suggestions at 1650 × 1000, where each
-frame lays out again the text of the current row.
+Both tests then look at the suggestions and at the duplicates. The page test repeats the same
+scrolling during each of the two searches, which read the whole tree without a pause on their own
+thread, and checks that the search is still running at the end. The frame test moves through each
+of the two pages at 1650 × 1000, where each frame lays out again the text of the current row. That
+of the duplicates has open groups and the picture of the current copy.
 
 The page test checks 1,000 pages with 64 rows each, 64,000 formatted rows, zero extra wide orders
 and zero disk-facing host calls during scrolling. It counts wide orders by the allocation of their
@@ -33,16 +34,18 @@ Remove-Item Env:UNHOARD_MEASURE
 
 | Check | Desktop PC, Windows 10 x64 22H2 |
 | --- | --- |
-| Page p50 / p95 / p99 | 0.096 / 0.109 / 0.143 ms |
-| The same while suggestions are looked for | 0.090 / 0.114 / 0.141 ms |
-| Cold page | 80.2 ms |
-| Frame p50 / p95 / p99 | 9.3 / 12.9 / 13.5 ms |
-| First frame after sorting by Name | 8.9 ms |
-| Suggestions frame p50 / p95 / p99 | 2.9 / 3.2 / 3.6 ms |
+| Page p50 / p95 / p99 | 0.095 / 0.117 / 0.141 ms |
+| The same while suggestions are looked for | 0.104 / 0.134 / 0.159 ms |
+| The same while duplicates are looked for | 0.102 / 0.121 / 0.141 ms |
+| Cold page | 80.4 ms |
+| Frame p50 / p95 / p99 | 9.6 / 13.4 / 14.6 ms |
+| First frame after sorting by Name | 8.4 ms |
+| Suggestions frame p50 / p95 / p99 | 2.9 / 3.4 / 4.1 ms |
+| Duplicates frame p50 / p95 / p99 | 2.9 / 4.0 / 4.7 ms |
 
-Measured on 2027-01-01, with the tabs of stage 3 above the list.
+Measured on 2027-01-01, with the three tabs of stage 4 above the list.
 
-The live window was observed at 323 MB after a scan of 2.4 million files.
+The live window was observed at 343 MB after a scan of 2.6 million files and a search for duplicates.
 
 The worker and WinHost check passed on GitHub on 2026-12-31. Repeat it with `virtual-disk.yml` and `only=scan`. The existing jobs run
 it on 4 KiB NTFS with and without administrator rights, and on exFAT and ReFS using folder walks.
@@ -132,3 +135,19 @@ folder. To be tried by the user with the demo, then only read on a real drive, c
 | Suggested zip, and the one that waits for another removal | Not tried yet |
 | From the suggestions to Review and free up | Not tried yet |
 | Real drive: reading only | Not tried yet |
+
+### Stage 4, duplicates
+
+`the_window_finds_the_duplicates_of_the_command_line` compares the window with `unhoard duplicates`
+on one folder. The developer tried the demo with the mouse and with the keyboard alone, up to the
+simulated move, and the real program on a folder with two copies of an image, without moving any.
+To be tried by the user with the demo, then on a dedicated temporary folder.
+
+| Check | Result |
+| --- | --- |
+| Search in the whole scan and in one folder | Not tried yet |
+| Search stopped and started again | Not tried yet |
+| Picture of an image, type of any other file | Not tried yet |
+| The copy proposed to stay and its reason are clear | Not tried yet |
+| The last copy cannot be selected and says why | Not tried yet |
+| Real program: one copy to the Bin | Not tried yet |

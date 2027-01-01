@@ -2342,42 +2342,53 @@ fn scrolling_frame_time() {
         assert!(p[1] <= 16.7, "frame p95 {:.3} ms exceeds 16.7 ms", p[1]);
     }
 
-    // The page of the suggestions, with the text of its current row laid out at each frame.
-    let mut controller = suggestions_controller(Locale::En, Duration::ZERO);
-    found(&mut controller, (900, 500));
-    let size = (1650, 1000);
-    let mut gfx = Graphics::new(HWND::default(), size, dpi).unwrap();
-    let mut times = Vec::new();
-    for sample in 0..1000 {
-        controller.move_side(if sample % 24 < 12 {
-            unhoard_app::RowMove::Down
-        } else {
-            unhoard_app::RowMove::Up
-        });
-        let there = |model: &Model| {
-            let page = model.suggestion_page().unwrap();
-            page.first == model.suggestions.scroll.first
-        };
-        while !there(&controller.model) {
-            // The layout asks again, as it does in the window after each answer.
-            controller.events(Instant::now());
-            Layout::for_controller(size, dpi, &mut controller, &mut text);
-            thread::yield_now();
-        }
-        let start = Instant::now();
-        let layout = Layout::for_controller(size, dpi, &mut controller, &mut text);
-        assert!(layout.side.is_some());
-        let pointer = Default::default();
-        chrome::paint(&mut gfx, &layout, &controller.model, theme, false, pointer).unwrap();
-        // SAFETY: Flush only affects this thread's GDI batch.
-        assert!(unsafe { GdiFlush() }.as_bool());
-        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    // The other pages, with the text of the current row laid out at each frame.
+    let mut suggestions = suggestions_controller(Locale::En, Duration::ZERO);
+    found(&mut suggestions, (900, 500));
+    let mut duplicates = duplicates_controller(Locale::En, Duration::ZERO);
+    let (id, _) = found_duplicates(&mut duplicates);
+    for rank in [5, 4, 1] {
+        open_group(&mut duplicates, id, rank);
     }
-    times.sort_unstable_by(f64::total_cmp);
-    let p = [499, 949, 989].map(|index| times[index]);
-    println!("Suggestions frame p50/p95/p99 {p:.3?} ms at 144 DPI");
-    if std::env::var_os("UNHOARD_MEASURE").is_some() {
-        assert!(p[1] <= 16.7, "frame p95 {:.3} ms exceeds 16.7 ms", p[1]);
+    let size = (1650, 1000);
+    for (name, mut controller) in [("Suggestions", suggestions), ("Duplicates", duplicates)] {
+        let mut gfx = Graphics::new(HWND::default(), size, dpi).unwrap();
+        let mut times = Vec::new();
+        for sample in 0..1000 {
+            controller.move_side(if sample % 24 < 12 {
+                unhoard_app::RowMove::Down
+            } else {
+                unhoard_app::RowMove::Up
+            });
+            let there = |model: &Model| {
+                let first = match model.shown_tab() {
+                    Tab::Suggestions => model.suggestion_page().unwrap().first,
+                    _ => model.duplicates_page().unwrap().first,
+                };
+                first == model.side_scroll().unwrap().first
+            };
+            while !there(&controller.model) {
+                // The layout asks again, as it does in the window after each answer.
+                controller.events(Instant::now());
+                Layout::for_controller(size, dpi, &mut controller, &mut text);
+                thread::yield_now();
+            }
+            let start = Instant::now();
+            let layout = Layout::for_controller(size, dpi, &mut controller, &mut text);
+            assert!(layout.side.is_some());
+            let pointer = Default::default();
+            chrome::paint(&mut gfx, &layout, &controller.model, theme, false, pointer).unwrap();
+            // SAFETY: Flush only affects this thread's GDI batch.
+            assert!(unsafe { GdiFlush() }.as_bool());
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            controller.events(Instant::now());
+        }
+        times.sort_unstable_by(f64::total_cmp);
+        let p = [499, 949, 989].map(|index| times[index]);
+        println!("{name} frame p50/p95/p99 {p:.3?} ms at 144 DPI");
+        if std::env::var_os("UNHOARD_MEASURE").is_some() {
+            assert!(p[1] <= 16.7, "frame p95 {:.3} ms exceeds 16.7 ms", p[1]);
+        }
     }
 }
 
