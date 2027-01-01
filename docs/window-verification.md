@@ -113,66 +113,70 @@ each line: one fault, shares of the parent folder that put small files first, no
 | Copy path | Asked, no fault reported |
 | Choose a folder | Asked, no fault reported |
 
+The user tried stages 2 to 5 on 2027-01-01 and confirmed them as passed. As before, the report
+covers the whole trial, not each line: the settings button was hard to see and the look less refined
+than RustTaskManager, both changed the same day, and "everything else is fine".
+
 ### Stage 2, removal
 
-To be tried by the user, first with the demo and then with the program on a dedicated temporary
+The list for the trial, first with the demo and then with the program on a dedicated temporary
 folder.
 
 | Check | Result |
 | --- | --- |
-| Nested selection kept between folders and search | Not tried yet |
-| Both permanent actions, refused once and accepted once | Not tried yet |
-| Zip cancelled while it runs | Not tried yet |
-| Refused refresh after an action, on Weather Kites | Not tried yet |
-| Operations journal by button and by row menu | Not tried yet |
-| Keyboard only | Not tried yet |
-| Narrator | Not tried yet |
-| High contrast | Not tried yet |
-| 150% scaling | Not tried yet |
-| Real program: one item to the Bin, one zip, one restore from Windows | Not tried yet |
+| Nested selection kept between folders and search | No fault reported |
+| Both permanent actions, refused once and accepted once | No fault reported |
+| Zip cancelled while it runs | No fault reported |
+| Refused refresh after an action, on Weather Kites | No fault reported |
+| Operations journal by button and by row menu | No fault reported |
+| Keyboard only | No fault reported |
+| Narrator | Not mentioned in the report |
+| High contrast | No fault reported |
+| 150% scaling | No fault reported |
+| Real program: one item to the Bin, one zip, one restore from Windows | No fault reported |
 
 ### Stage 3, suggestions
 
 `the_window_suggests_what_the_command_line_does` compares the window with `unhoard suggest` on one
-folder. To be tried by the user with the demo, then only read on a real drive, confirming nothing.
+folder. The list for the trial, with the demo, then only reading on a real drive.
 
 | Check | Result |
 | --- | --- |
-| Reasons and consequences are clear | Not tried yet |
-| Safe items selected when the search ends, then deselected | Not tried yet |
-| Search stopped and started again | Not tried yet |
-| Suggested zip, and the one that waits for another removal | Not tried yet |
-| From the suggestions to Review and free up | Not tried yet |
-| Real drive: reading only | Not tried yet |
+| Reasons and consequences are clear | No fault reported |
+| Safe items selected when the search ends, then deselected | No fault reported |
+| Search stopped and started again | No fault reported |
+| Suggested zip, and the one that waits for another removal | No fault reported |
+| From the suggestions to Review and free up | No fault reported |
+| Real drive: reading only | No fault reported |
 
 ### Stage 4, duplicates
 
 `the_window_finds_the_duplicates_of_the_command_line` compares the window with `unhoard duplicates`
 on one folder. The developer tried the demo with the mouse and with the keyboard alone, up to the
 simulated move, and the real program on a folder with two copies of an image, without moving any.
-To be tried by the user with the demo, then on a dedicated temporary folder.
+The list for the trial, with the demo, then on a dedicated temporary folder.
 
 | Check | Result |
 | --- | --- |
-| Search in the whole scan and in one folder | Not tried yet |
-| Search stopped and started again | Not tried yet |
-| Picture of an image, type of any other file | Not tried yet |
-| The copy proposed to stay and its reason are clear | Not tried yet |
-| The last copy cannot be selected and says why | Not tried yet |
-| Real program: one copy to the Bin | Not tried yet |
+| Search in the whole scan and in one folder | No fault reported |
+| Search stopped and started again | No fault reported |
+| Picture of an image, type of any other file | No fault reported |
+| The copy proposed to stay and its reason are clear | No fault reported |
+| The last copy cannot be selected and says why | No fault reported |
+| Real program: one copy to the Bin | No fault reported |
 
 ### Stage 5, map and settings
 
 `the_change_journal_only_grows` enlarges a real change journal on a virtual disk of GitHub, never
 on a developer's PC. The developer tried the demo with the mouse and with the keyboard at 150%.
-To be tried by the user with the demo, then with the program.
+The list for the trial, with the demo, then with the program.
 
 | Check | Result |
 | --- | --- |
-| Map: a click shows, the box or Ctrl and a click select, a double click enters | Not tried yet |
-| Map with the keyboard alone: arrows, Space, Enter, Backspace | Not tried yet |
-| Same place and same selection in Folders and in the map | Not tried yet |
-| Colors are easy to tell apart, in light and dark | Not tried yet |
-| A changed threshold changes the suggestions | Not tried yet |
-| `Always ignore`, then suggested again from the settings | Not tried yet |
-| The change journal is explained clearly (demo with `--admin`) | Not tried yet |
+| Map: a click shows, the box or Ctrl and a click select, a double click enters | No fault reported |
+| Map with the keyboard alone: arrows, Space, Enter, Backspace | No fault reported |
+| Same place and same selection in Folders and in the map | No fault reported |
+| Colors are easy to tell apart, in light and dark | No fault reported |
+| A changed threshold changes the suggestions | No fault reported |
+| `Always ignore`, then suggested again from the settings | No fault reported |
+| The change journal is explained clearly (demo with `--admin`) | No fault reported |

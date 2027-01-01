@@ -3,7 +3,7 @@
 - **Obiettivo** — Portare Unhoard dal terminale alla finestra Windows in cinque tappe. La prima permette di scegliere un volume o una cartella, analizzarli e consultare Cartelle in sola lettura.
 - **Architettura** — `unhoard-core` conserva l'albero e i contratti del motore. Il nuovo `unhoard-app` gestisce stato, righe, ordinamento, ricerca, formati e testi. `unhoard-win` implementa `Host` e il nuovo `unhoard-ui` gestisce disegno, tastiera, mouse e accessibilità. La CLI e la finestra riusano la logica comune.
 - **Stack** — Rust 2024, Win32, DirectWrite e GDI per il disegno software, Windows UI Automation, `windows` e `windows-sys` nelle versioni già usate nel workspace, Cargo e Nextest per le verifiche.
-- **Spec** — [Documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezione 11 per la finestra e sezione 6 per i crate. Il piano CLI di riferimento è [quello archiviato](archivio/command-line-plan.md). Per le basi grafiche vale `RustTaskManager/docs/ui-design.md`.
+- **Spec** — [Documento di progetto](../../superpowers/specs/2026-12-27-unhoard-design.md), sezione 11 per la finestra e sezione 6 per i crate. Il piano CLI di riferimento è [quello archiviato](command-line-plan.md). Per le basi grafiche vale `RustTaskManager/docs/ui-design.md`.
 
 - **Per chi esegue** — Un task alla volta con la skill superpowers:subagent-driven-development. Le caselle si spuntano solo a passo verificato.
 
@@ -475,7 +475,7 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - [x] **Passo 2:** Aggiungere nel job Cestino `window_flow_moves_zips_and_frees_only_its_receipts`. Su NTFS, uno zip verificabile e `1` originale nel Cestino dopo la prima conferma. Dopo `Libera subito lo spazio` restano `1` zip e `1` sentinella di un'operazione separata nel Cestino. Il caso del rifiuto è già coperto da `window_deletes_for_good_only_what_the_bin_refused` (task 2.9), con `1` elemento rifiutato, `0` eliminazioni al rifiuto e `1` eliminazione solo dopo la relativa conferma. Riutilizzare la matrice esistente per gli altri file system e le prove con privilegi diversi.
 - [x] **Passo 3:** Eseguire `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --profile ci`, il job macOS, `virtual-disk.yml` con `only=scan` e `only=bin` e `release-check.yml` con build ARM64. Ripetere la misura della fase 1 a `144` DPI con caselle visibili. Su `1000` pagine da `64` righe, attesi `64000` formattazioni, `0` ordinamenti aggiuntivi e `0` chiamate disco. Registrare separatamente i p95 di pagina e fotogramma, con gli obiettivi esistenti di `8 ms` e `16,7 ms`.
 - [x] **Passo 4:** Commit `Verify the Windows removal workflow`.
-- [ ] **Passo 5:** Far provare `cargo run --release -p unhoard-ui --example window_fixture -- --locale it`. Con mouse, tastiera e Narratore, provare selezione annidata tra Cartelle e ricerca, entrambe le seconde conferme con un rifiuto e un'accettazione, zip annullato durante la verifica, aggiornamento fallito, registro, contrasto elevato e scala `150%`. Poi provare il programma vero su una cartella temporanea dedicata, con un elemento nel Cestino, uno zip e un ripristino da Windows. Registrare esiti e riscontro senza percorsi personali prima di chiudere la tappa.
+- [x] **Passo 5:** Far provare `cargo run --release -p unhoard-ui --example window_fixture -- --locale it`. Con mouse, tastiera e Narratore, provare selezione annidata tra Cartelle e ricerca, entrambe le seconde conferme con un rifiuto e un'accettazione, zip annullato durante la verifica, aggiornamento fallito, registro, contrasto elevato e scala `150%`. Poi provare il programma vero su una cartella temporanea dedicata, con un elemento nel Cestino, uno zip e un ripristino da Windows. Registrare esiti e riscontro senza percorsi personali prima di chiudere la tappa.
 
 ### Rischi e casi limite della tappa
 
@@ -583,7 +583,7 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 - [x] **Passo 1:** Ripetere le misure di scorrimento durante una ricerca, con gli stessi obiettivi. Aggiornare `docs/window-verification.md`.
 - [x] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` con `only=scan` e `only=bin` e `release-check.yml`.
-- [ ] **Passo 3:** Provare con l'utente su esempi fittizi spiegazioni, preselezione, zip e passaggio a Rivedi e libera. Poi solo la lettura dei suggerimenti sul suo disco, senza confermare nulla.
+- [x] **Passo 3:** Provare con l'utente su esempi fittizi spiegazioni, preselezione, zip e passaggio a Rivedi e libera. Poi solo la lettura dei suggerimenti sul suo disco, senza confermare nulla.
 
 ## Fase 4 — Duplicati
 
@@ -658,7 +658,7 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 - [x] **Passo 1:** Ripetere le misure di scorrimento durante una ricerca, con gli stessi obiettivi. Aggiornare `docs/window-verification.md`.
 - [x] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` e `release-check.yml`.
-- [ ] **Passo 3:** Provare con l'utente ricerca limitata, anteprima, proposta di copia e rifiuto di selezionare tutte le copie, sulla demo e poi su una cartella di prova.
+- [x] **Passo 3:** Provare con l'utente ricerca limitata, anteprima, proposta di copia e rifiuto di selezionare tutte le copie, sulla demo e poi su una cartella di prova.
 
 ## Fase 5 — Mappa e impostazioni
 
@@ -738,4 +738,4 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 - [x] **Passo 1:** Misurare il disegno della mappa con l'obiettivo di `16,7 ms` e aggiornare `docs/window-verification.md`.
 - [x] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` e `release-check.yml`.
-- [ ] **Passo 3:** Provare con l'utente mappa, navigazione da tastiera, modifica delle soglie, elemento ignorato e spiegazione del registro modifiche.
+- [x] **Passo 3:** Provare con l'utente mappa, navigazione da tastiera, modifica delle soglie, elemento ignorato e spiegazione del registro modifiche.
