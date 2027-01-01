@@ -19,6 +19,60 @@ fn size(bytes: u64) -> String {
     format!("<{bytes}>")
 }
 
+const LEFT: [Left; 11] = [
+    Left::Small,
+    Left::Cloud,
+    Left::Driver,
+    Left::Already,
+    Left::NotSmaller,
+    Left::Special,
+    Left::InUse,
+    Left::Denied,
+    Left::Changed,
+    Left::Missing,
+    Left::Failed,
+];
+
+#[test]
+fn compressing_in_place_has_its_words() {
+    check(
+        LEFT.iter().map(|&why| left_why_name(why)).collect(),
+        "small in_cloud driver already not_smaller encrypted_or_sparse in_use access_denied \
+         changed missing system_error",
+    );
+    for way in [Way::Compress, Way::Decompress] {
+        LEFT.iter().for_each(|&why| styled(left_why(way, why)));
+    }
+    check(
+        [Way::Compress, Way::Decompress].map(way_name).to_vec(),
+        "compress decompress",
+    );
+    let would = |way, before, expected| would_take(way, "2 files", before, expected, size);
+    assert_eq!(
+        would(Way::Compress, 9, 4),
+        "2 files, <9> on the disk: about <4> once compressed, <5> less"
+    );
+    assert_eq!(
+        would(Way::Decompress, 4, 9),
+        "2 files, <4> on the disk: <9> at their full size, <5> more"
+    );
+    assert_eq!(
+        resized_now(Way::Compress, "2 files", 9, 4, size),
+        "2 files compressed: from <9> to <4> on the disk"
+    );
+    assert_eq!(space_change(9, 4, size), "Freed: <5>");
+    assert_eq!(space_change(4, 9, size), "Taken: <5>");
+    let place = |kind| {
+        Refusal::Protected(Place {
+            node: NodeId(1),
+            kind,
+        })
+    };
+    assert!(not_resized(place(PlaceKind::RootOnly)).contains("inside it"));
+    let locked = place(PlaceKind::Locked);
+    assert_eq!(not_resized(locked), refusal(locked));
+}
+
 /// The names are a promise to other programs: each list is written out here.
 fn check(names: Vec<&str>, expected: &str) {
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
@@ -217,6 +271,10 @@ fn outcomes_have_a_text_and_a_name() {
         Ending::InBin,
         Ending::Deleted,
         Ending::Partial { left: 3 },
+        Ending::Resized {
+            before: 9,
+            after: 3,
+        },
         Ending::SetAside(NoBin::TooLarge),
         Ending::Skipped(Skip::Missing),
         Ending::Failed(Failure::InUse),
@@ -225,9 +283,12 @@ fn outcomes_have_a_text_and_a_name() {
     names.push(ending_name(None));
     check(
         names,
-        "in_bin deleted partly_deleted set_aside skipped failed unfinished",
+        "in_bin deleted partly_deleted resized set_aside skipped failed unfinished",
     );
-    for (logged, live) in endings.iter().zip(&statuses) {
+    // This one has no status: it is told with the sizes.
+    let is_resized = |ending: &&Ending| matches!(ending, Ending::Resized { .. });
+    let others = endings.iter().filter(|ending| !is_resized(ending));
+    for (logged, live) in others.zip(&statuses) {
         for context in [Context::Scan, Context::Bin] {
             assert_eq!(
                 ending(Some(logged), context, size),

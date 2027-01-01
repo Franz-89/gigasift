@@ -16,6 +16,7 @@ use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
 use crate::contents::{LinkedSizes, scanned};
 use crate::platform::{Deletion, Entry, Failure, Kind, NoBin, Platform, RecycleError, Size, State};
 use crate::run::{Binned, InBin};
+use crate::shrink::{InPlace, Pressed};
 
 const ROOT: usize = 0;
 /// The id of an inode is its index plus this.
@@ -31,6 +32,10 @@ pub struct Inode {
     pub children: BTreeMap<Vec<u8>, usize>,
     pub in_use: bool,
     pub cloud: bool,
+    /// What it takes on the disk, if compressed where it is.
+    pub stored: Option<u64>,
+    /// It does not get smaller.
+    pub solid: bool,
     /// Further flags the scan reports.
     pub flags: Flags,
 }
@@ -64,6 +69,8 @@ pub struct Disk {
     pub path_limit: Option<u64>,
     /// Lists every folder the other way round.
     pub backwards: bool,
+    /// What can still be written.
+    pub free: u64,
 }
 
 impl Disk {
@@ -81,6 +88,7 @@ impl Disk {
             used: 0,
             path_limit: None,
             backwards: false,
+            free: u64::MAX,
         };
         disk.inode(Kind::Directory, 0);
         disk
@@ -94,6 +102,8 @@ impl Disk {
             children: BTreeMap::new(),
             in_use: false,
             cloud: false,
+            stored: None,
+            solid: false,
             flags: Flags::default(),
         });
         self.inodes.len() - 1
@@ -380,7 +390,7 @@ impl<'a> Sim<'a> {
                     file_id,
                     links: &[Link { parent_id, name }],
                     logical: state.logical,
-                    allocated: state.logical,
+                    allocated: disk.inodes[inode].stored.unwrap_or(state.logical),
                     modified: state.modified,
                     flags: disk.inodes[inode].flags
                         | match state.kind {
@@ -495,6 +505,42 @@ impl<'a> Sim<'a> {
             Some(failure) => Err(failure.clone()),
             None => Ok(()),
         }
+    }
+}
+
+impl InPlace for Sim<'_> {
+    fn on_disk(&self, held: &Held) -> Result<u64, Failure> {
+        let inode = &self.disk.borrow().inodes[held.inode];
+        Ok(inode.stored.unwrap_or(inode.logical))
+    }
+
+    fn compress(&self, held: &Held) -> Result<Pressed, Failure> {
+        let inode = &mut self.disk.borrow_mut().inodes[held.inode];
+        if inode.in_use {
+            return Err(Failure::InUse);
+        }
+        if inode.stored.is_some() {
+            return Ok(Pressed::Already);
+        }
+        if inode.solid {
+            return Ok(Pressed::NotSmaller);
+        }
+        inode.stored = Some(inode.logical / 2);
+        Ok(Pressed::Done)
+    }
+
+    fn decompress(&self, held: &Held) -> Result<Pressed, Failure> {
+        let disk = &mut *self.disk.borrow_mut();
+        let inode = &mut disk.inodes[held.inode];
+        let Some(stored) = inode.stored.take() else {
+            return Ok(Pressed::Already);
+        };
+        disk.free -= inode.logical - stored;
+        Ok(Pressed::Done)
+    }
+
+    fn free_space(&self) -> Result<u64, Failure> {
+        Ok(self.disk.borrow().free)
     }
 }
 

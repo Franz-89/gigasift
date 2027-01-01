@@ -19,8 +19,8 @@ use std::thread;
 use std::time::Duration;
 
 use unhoard_actions::{
-    Action, Ending, Failure, FinalPlan, Guard, Intent, Irrevocable, Item, ItemWarning, Ledger,
-    Outcome, Place, Plan, Platform, Prepared, Status, Ticket, Verdict, run,
+    Action, Ending, Failure, FinalPlan, Guard, Intent, Irrevocable, Item, ItemWarning, Journal,
+    Ledger, Outcome, Place, Plan, Platform, Prepared, Status, Ticket, Verdict, run,
 };
 use unhoard_archive::{
     ErrorKind, Estimate, Facts, Options, Survey, check_unchanged, create, estimate, survey,
@@ -386,8 +386,13 @@ fn log_uninstalled_in(folder: &Path, ticket: Ticket, ending: &Ending) -> io::Res
     journal.finish()
 }
 
-fn log_folder() -> io::Result<PathBuf> {
+pub(super) fn log_folder() -> io::Result<PathBuf> {
     log_folder_of(Store::for_user())
+}
+
+/// The log in `folder`, and what holds it there.
+pub(super) fn open_log(folder: &Path) -> io::Result<(impl Sized, Journal)> {
+    open_journal(folder, |_| Ok(()))
 }
 
 /// The folder of the log beside the saved scans of `store`.
@@ -698,7 +703,7 @@ fn allowed<P: OnDisk>(
 }
 
 /// The protected places as they are now.
-fn places_now(tree: &Tree, root: &Path) -> io::Result<Vec<Place>> {
+pub(super) fn places_now(tree: &Tree, root: &Path) -> io::Result<Vec<Place>> {
     let found = protected_places(tree, root).map_err(io::Error::other)?;
     Ok(found.places)
 }

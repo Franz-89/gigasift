@@ -24,8 +24,8 @@ use std::io;
 use std::path::Path;
 
 use unhoard_actions::{
-    Action, Ending, Failure, ItemWarning, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip,
-    Status, Stop, Warning,
+    Action, Ending, Failure, ItemWarning, Left, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal,
+    Skip, Status, Stop, Warning, Way,
 };
 use unhoard_app::programs::{ProgramKind, RemovalWay, Space, UninstallError};
 use unhoard_archive::{ErrorKind, Reason as ZipReason};
@@ -66,7 +66,11 @@ impl Context {
         match action {
             Action::DeleteFromBin => Self::Bin,
             Action::Uninstall => Self::Program,
-            Action::Recycle | Action::Zip { .. } | Action::DeleteForGood => Self::Scan,
+            Action::Recycle
+            | Action::Zip { .. }
+            | Action::DeleteForGood
+            | Action::Compress
+            | Action::Decompress => Self::Scan,
         }
     }
 }
@@ -150,6 +154,7 @@ pub fn ending(ending: Option<&Ending>, context: Context, size: Sizes) -> String 
         Ending::InBin => in_bin(),
         Ending::Deleted => deleted(),
         Ending::Partial { left } => partial(*left),
+        Ending::Resized { before, after } => resized(*before, *after, size),
         Ending::SetAside(why) => set_aside(*why),
         Ending::Skipped(why) => skipped(why, context, size),
         Ending::Failed(why) => failed(why),
@@ -164,6 +169,7 @@ pub fn ending_name(ending: Option<&Ending>) -> &'static str {
         Ending::InBin => "in_bin",
         Ending::Deleted => "deleted",
         Ending::Partial { .. } => "partly_deleted",
+        Ending::Resized { .. } => "resized",
         Ending::SetAside(_) => "set_aside",
         Ending::Skipped(_) => "skipped",
         Ending::Failed(_) => "failed",
@@ -172,6 +178,11 @@ pub fn ending_name(ending: Option<&Ending>) -> &'static str {
 
 fn in_bin() -> String {
     "moved to the Recycle Bin, its space is not free yet".to_owned()
+}
+
+/// What files take on the disk, before and after they were compressed or brought back.
+fn resized(before: u64, after: u64, size: Sizes) -> String {
+    format!("from {} to {} on the disk", size(before), size(after))
 }
 
 fn deleted() -> String {
@@ -342,6 +353,8 @@ pub fn action(action: Action) -> &'static str {
         Action::DeleteForGood => "delete for good, which cannot be undone",
         Action::DeleteFromBin => "delete for good from the Recycle Bin, which cannot be undone",
         Action::Uninstall => "uninstall",
+        Action::Compress => "compress where it is",
+        Action::Decompress => "bring back to its full size",
     }
 }
 
@@ -352,6 +365,8 @@ pub fn action_name(action: Action) -> &'static str {
         Action::DeleteForGood => "delete_for_good",
         Action::DeleteFromBin => "delete_from_bin",
         Action::Uninstall => "uninstall",
+        Action::Compress => "compress",
+        Action::Decompress => "decompress",
     }
 }
 
@@ -1721,6 +1736,153 @@ pub fn files(count: Option<u64>) -> String {
         |count| counted(count, "file", "files"),
     )
 }
+
+// Compressing files where they are, and bringing them back.
+
+/// Its command.
+pub fn way_name(way: Way) -> &'static str {
+    match way {
+        Way::Compress => "compress",
+        Way::Decompress => "decompress",
+    }
+}
+
+pub fn to_resize(way: Way) -> &'static str {
+    match way {
+        Way::Compress => "To compress where it is:",
+        Way::Decompress => "To bring back to its full size:",
+    }
+}
+
+pub fn nothing_to_resize(way: Way) -> &'static str {
+    match way {
+        Way::Compress => "no file here can be compressed",
+        Way::Decompress => "no file here is compressed",
+    }
+}
+
+pub fn would_take(way: Way, files: &str, before: u64, expected: u64, size: Sizes) -> String {
+    let (takes, would) = (size(before), size(expected));
+    let change = size(before.abs_diff(expected));
+    match way {
+        Way::Compress => {
+            format!("{files}, {takes} on the disk: about {would} once compressed, {change} less")
+        }
+        Way::Decompress => {
+            format!("{files}, {takes} on the disk: {would} at their full size, {change} more")
+        }
+    }
+}
+
+pub fn resize_in_all(way: Way, before: u64, expected: u64, size: Sizes) -> String {
+    let change = size(before.abs_diff(expected));
+    match way {
+        Way::Compress => format!("In all: about {change} less on the disk"),
+        Way::Decompress => format!("In all: {change} more on the disk"),
+    }
+}
+
+/// Each reason with how many files it is of.
+pub fn left_as_they_are(reasons: &str) -> String {
+    format!("left as they are: {reasons}")
+}
+
+pub fn left_why(way: Way, why: Left) -> &'static str {
+    match why {
+        Left::Small => "too small",
+        Left::Cloud => "in the cloud",
+        Left::Driver => "drivers",
+        Left::Already => match way {
+            Way::Compress => "already compressed",
+            Way::Decompress => "not compressed",
+        },
+        Left::NotSmaller => "that do not get smaller",
+        Left::Special => "encrypted or sparse",
+        Left::InUse => "in use",
+        Left::Denied => "that you may not change",
+        Left::Changed => "changed since the scan",
+        Left::Missing => "no longer there",
+        Left::Failed => "on which Windows gave an error",
+    }
+}
+
+pub fn left_why_name(why: Left) -> &'static str {
+    match why {
+        Left::Small => "small",
+        Left::Cloud => "in_cloud",
+        Left::Driver => "driver",
+        Left::Already => "already",
+        Left::NotSmaller => "not_smaller",
+        Left::Special => "encrypted_or_sparse",
+        Left::InUse => "in_use",
+        Left::Denied => "access_denied",
+        Left::Changed => "changed",
+        Left::Missing => "missing",
+        Left::Failed => "system_error",
+    }
+}
+
+/// [`refusal`] where nothing is to go.
+pub fn not_resized(why: Refusal) -> String {
+    match why {
+        Refusal::Protected(place)
+            if matches!(place.kind, PlaceKind::RootOnly | PlaceKind::FreeInside) =>
+        {
+            "it holds the files of many programs: choose folders inside it".to_owned()
+        }
+        why => refusal(why),
+    }
+}
+
+pub fn resize_question(way: Way) -> &'static str {
+    match way {
+        Way::Compress => "Compress these files? They open as before. Type yes to go on.",
+        Way::Decompress => "Bring these files back to their full size? Type yes to go on.",
+    }
+}
+
+pub fn resizing(way: Way) -> &'static str {
+    match way {
+        Way::Compress => "Compressing",
+        Way::Decompress => "Bringing back to full size",
+    }
+}
+
+pub fn resized_now(way: Way, files: &str, before: u64, after: u64, size: Sizes) -> String {
+    let done = match way {
+        Way::Compress => "compressed",
+        Way::Decompress => "at their full size",
+    };
+    format!("{files} {done}: {}", resized(before, after, size))
+}
+
+pub fn files_not_reached(count: u64) -> String {
+    format!("not reached: {}", files(Some(count)))
+}
+
+pub fn space_change(before: u64, after: u64, size: Sizes) -> String {
+    match before.checked_sub(after) {
+        Some(freed) => format!("Freed: {}", size(freed)),
+        None => format!("Taken: {}", size(after - before)),
+    }
+}
+
+pub fn no_room(free: &str, needed: &str) -> String {
+    format!("the disk has {free} free and {needed} are needed")
+}
+
+pub const NO_ROOM_NAME: &str = "no_room";
+pub const NO_ROOM_ANY_MORE: &str =
+    "stopped, as the disk was running out of room: what was done stays done";
+pub const ESTIMATING_IN_PLACE: &str = "Estimating the space";
+pub const NOT_THERE: &str = "nothing is there";
+pub const NOT_NTFS: &str =
+    "Windows can compress files where they are only on the NTFS disks of this PC";
+pub const NOT_NTFS_NAME: &str = "not_ntfs";
+pub const SYNCED: &str = "it is synced with a cloud, or holds something that is";
+pub const SYNCED_NAME: &str = "synced";
+pub const IS_A_LINK: &str = "it is a link: choose what it leads to";
+pub const LINK_NAME: &str = "link";
 
 // The installed programs.
 

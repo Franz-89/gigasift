@@ -226,6 +226,159 @@ fn delete_leaves_everything_on_every_way_that_ends_before_the_move() {
     assert!(err.contains("--permanently needs a terminal"), "{err}");
 }
 
+/// Text that gets smaller, and noise that does not.
+fn files_to_press(folder: &Path) {
+    let text = "a line that comes again and again\n".repeat(10_000);
+    std::fs::write(folder.join("text.txt"), text).unwrap();
+    std::fs::write(folder.join("small.txt"), "small").unwrap();
+    let mut seed = 1u64;
+    let noise = std::iter::repeat_with(|| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 56) as u8
+    });
+    let noise: Vec<u8> = noise.take(100_000).collect();
+    std::fs::write(folder.join("noise.bin"), noise).unwrap();
+}
+
+#[test]
+fn compress_and_decompress_go_there_and_back_and_are_in_the_log() {
+    let folder = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let app = folder.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    files_to_press(&app);
+    let text = std::fs::read(app.join("text.txt")).unwrap();
+    let path = app.to_str().unwrap();
+    let run = |command, options: &[&str]| {
+        let args: Vec<&str> = [path].iter().chain(options).copied().collect();
+        let output = removal(command, &args, local.path());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output, report)
+    };
+
+    let (output, dry) = run("compress", &["--dry-run", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(dry["command"], "compress");
+    assert_eq!(dry["items"][0]["files"], 2);
+    assert_eq!(dry["items"][0]["after"], Value::Null);
+    assert_eq!(dry["items"][0]["left"]["small"], 1);
+
+    let (output, done) = run("compress", &["--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let item = &done["items"][0];
+    assert_eq!(
+        (&item["changed"], &item["not_reached"]),
+        (&1.into(), &0.into())
+    );
+    assert_eq!(item["left"]["not_smaller"], 1);
+    let after = item["after"].as_u64().unwrap();
+    assert!(after < item["before"].as_u64().unwrap() / 2, "{item}");
+    assert_eq!(std::fs::read(app.join("text.txt")).unwrap(), text);
+
+    let (output, back) = run("decompress", &["--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(back["items"][0]["changed"], 1);
+    assert!(back["after"].as_u64() > back["before"].as_u64());
+    assert_eq!(std::fs::read(app.join("text.txt")).unwrap(), text);
+    let (output, _) = run("decompress", &["--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let told = String::from_utf8(output.stdout).unwrap();
+    assert!(told.contains("no file here is compressed"), "{told}");
+
+    let output = unhoard_keeping_in(local.path(), &["log", "--json"]);
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let entries = log["entries"].as_array().unwrap();
+    let action = |entry: &Value| entry["action"].as_str().unwrap().to_owned();
+    let actions: Vec<_> = entries.iter().map(action).collect();
+    assert_eq!(actions, ["decompress", "compress"]);
+    assert_eq!(entries[1]["outcome"], "resized");
+    assert_eq!(entries[1]["after"], after);
+}
+
+#[test]
+fn compress_killed_halfway_leaves_every_file_whole_and_can_go_on() {
+    const FILES: usize = 60;
+    let folder = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let app = folder.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    let content = |number: usize| -> Vec<u8> {
+        let lines = (number * 1_000_003..).flat_map(|n| format!("{n} is a number\n").into_bytes());
+        lines.take(2 << 20).collect()
+    };
+    for number in 0..FILES {
+        std::fs::write(app.join(number.to_string()), content(number)).unwrap();
+    }
+    let log = local.path().join(r"Unhoard\journal\operations.log");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_unhoard"));
+    command.arg("compress").arg(&app).args(["--yes", "--json"]);
+    command
+        .env("LOCALAPPDATA", local.path())
+        .stdin(Stdio::null());
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    while std::fs::metadata(&log).map_or(0, |log| log.len()) == 0 {
+        assert_eq!(child.try_wait().unwrap(), None, "it ended before its log");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let assert_whole = || {
+        for number in 0..FILES {
+            let found = std::fs::read(app.join(number.to_string())).unwrap();
+            assert!(found == content(number), "{number}");
+        }
+    };
+    assert_whole();
+    let path = app.to_str().unwrap();
+    let output = removal("compress", &[path, "--yes", "--json"], local.path());
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let item = &report["items"][0];
+    let (changed, already) = (&item["changed"], &item["left"]["already"]);
+    println!("after the kill: {already} were done, {changed} were left");
+    let sum = changed.as_u64().unwrap() + already.as_u64().unwrap_or(0);
+    assert_eq!(sum, FILES as u64, "{item}");
+    assert_whole();
+}
+
+#[test]
+fn compress_changes_nothing_on_every_way_that_ends_before_the_work() {
+    let folder = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    files_to_press(folder.path());
+    let text = folder.path().join("text.txt");
+    let text = text.to_str().unwrap();
+    let missing = folder.path().join("missing");
+    let missing = missing.to_str().unwrap();
+    // A small folder of Windows, as what is around it is scanned.
+    let windows = std::env::var("SystemRoot").unwrap() + r"\System32\drivers\etc";
+    for (args, exit, told) in [
+        (vec![text], 4, "no terminal to answer at"),
+        (vec![text, "--dry-run"], 0, "Dry run"),
+        (vec![text, missing, "--dry-run"], 3, "nothing is there"),
+        (vec![text, missing, "--yes"], 1, "nothing is there"),
+        (vec![&windows, "--dry-run"], 1, "protected system"),
+        (vec![&windows, text, "--yes"], 1, "Nothing was done"),
+        (vec![], 2, "nothing to compress"),
+        (vec![text, "--permanently"], 2, "--permanently"),
+    ] {
+        let output = removal("compress", &args, local.path());
+        assert_eq!(output.status.code(), Some(exit), "{args:?} {output:?}");
+        let (out, err) = (&output.stdout, &output.stderr);
+        let all = [out.as_slice(), err].concat();
+        let all = String::from_utf8_lossy(&all).into_owned();
+        assert!(all.contains(told), "{args:?} {all}");
+    }
+    // Opened to write, a compressed file would be brought back, and not be one here.
+    let output = removal("decompress", &[text, "--dry-run", "--json"], local.path());
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["items"][0]["files"], 0, "{report}");
+}
+
 #[test]
 fn delete_does_not_take_wildcards() {
     let local = tempfile::tempdir().unwrap();

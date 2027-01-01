@@ -99,6 +99,7 @@ mod journal;
 mod plan;
 mod platform;
 mod run;
+mod shrink;
 #[cfg(test)]
 mod testing;
 
@@ -115,4 +116,8 @@ pub use platform::{Deletion, Entry, Failure, Kind, NoBin, Platform, RecycleError
 pub use run::{
     Before, Binned, Done, Ending, InBin, Intent, Ledger, Outcome, Prepared, SetAside, Skip, Status,
     Stop, Ticket, removal_changes, run,
+};
+pub use shrink::{
+    InPlace, InPlaceItem, InPlaceOutcome, InPlacePlan, InPlaceStop, Left, LeftFiles, Pressed,
+    ROOM_TO_LEAVE, Resized, Unfit, Way, run_in_place,
 };

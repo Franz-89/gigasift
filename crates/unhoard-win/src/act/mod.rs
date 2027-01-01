@@ -28,6 +28,7 @@ pub(crate) mod item;
 mod operate;
 pub mod places;
 pub(crate) mod preview;
+mod shrink;
 
 pub use archive::{ArchivePlatform, NoArchive, no_archive};
 pub use bin::Receipt;
@@ -52,6 +53,7 @@ pub use hooks::{
 pub use item::{Held, unopenable, unopenable_in};
 use item::{Mark, marked_root};
 pub(crate) use operate::estimate_zip_at;
+pub use shrink::{estimate_item, operate_in_place};
 
 /// The disk that one tree was scanned from, as the actions on that tree see it.
 pub struct WinPlatform {

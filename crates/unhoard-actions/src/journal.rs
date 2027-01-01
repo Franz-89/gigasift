@@ -359,6 +359,8 @@ impl Ledger for Journal {
             Action::DeleteForGood => "delete".to_owned(),
             Action::DeleteFromBin => "delete-from-bin".to_owned(),
             Action::Uninstall => "uninstall".to_owned(),
+            Action::Compress => "compress".to_owned(),
+            Action::Decompress => "decompress".to_owned(),
         };
         let mut path = String::new();
         for (index, name) in intent.path.iter().enumerate() {
@@ -718,6 +720,8 @@ fn parse(line: &[u8]) -> Option<Line> {
                 None if action == "delete" => Action::DeleteForGood,
                 None if action == "delete-from-bin" => Action::DeleteFromBin,
                 None if action == "uninstall" => Action::Uninstall,
+                None if action == "compress" => Action::Compress,
+                None if action == "decompress" => Action::Decompress,
                 _ => return None,
             };
             let size = fields.next()?.parse().ok()?;
@@ -755,6 +759,7 @@ fn words(ending: &Ending) -> (String, String) {
         Ending::InBin => plain("bin"),
         Ending::Deleted => plain("deleted"),
         Ending::Partial { left } => plain(&format!("partial:{left}")),
+        Ending::Resized { before, after } => plain(&format!("resized:{before}:{after}")),
         Ending::SetAside(why) => plain(&format!("aside:{}", no_bin_word(*why))),
         Ending::Failed(failure) => failed("failed:", failure),
         Ending::Skipped(skip) => match skip {
@@ -782,6 +787,10 @@ fn ending(outcome: &str, detail: String) -> Option<Ending> {
         ("deleted", "", "") => Ending::Deleted,
         ("partial", left, "") => Ending::Partial {
             left: left.parse().ok()?,
+        },
+        ("resized", before, after) => Ending::Resized {
+            before: before.parse().ok()?,
+            after: after.parse().ok()?,
         },
         ("aside", why, "") => Ending::SetAside(no_bin(why)?),
         ("failed", why, "") => Ending::Failed(failure(why, detail)?),

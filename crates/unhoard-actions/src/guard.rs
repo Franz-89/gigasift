@@ -169,8 +169,8 @@ const UNREACHED: u32 = u32::MAX;
 /// Judges the nodes of one tree against the protected places.
 ///
 /// A verdict is about actions that take the item away: moving it to the Bin,
-/// zipping it in place of the original, deleting it. Compressing it where it is
-/// needs rules of its own. When in doubt, the verdict is a refusal.
+/// zipping it in place of the original, deleting it. For compressing it where it is
+/// see [`InPlacePlan`](crate::InPlacePlan). When in doubt, the verdict is a refusal.
 pub struct Guard<'t> {
     tree: &'t Tree,
     zones: Vec<Zone>,

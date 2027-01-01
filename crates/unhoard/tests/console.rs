@@ -158,6 +158,23 @@ fn delete_permanently_declined_at_the_first_question_does_nothing() {
 }
 
 #[test]
+fn compress_declined_or_cancelled_writes_nothing_in_the_log() {
+    for answer in [Some("y"), None] {
+        let files = Files::new();
+        let mut console = files.start("compress", &[]);
+        console.wait_for("type yes");
+
+        match answer {
+            Some(answer) => console.type_line(answer),
+            None => console.press_ctrl_c(),
+        }
+
+        assert_declined(console, &files);
+        assert!(!files.data.path().join(r"Unhoard\journal").exists());
+    }
+}
+
+#[test]
 fn zip_declined_makes_no_zip_and_moves_nothing() {
     for options in [&[][..], &["--permanently"]] {
         let files = Files::new();

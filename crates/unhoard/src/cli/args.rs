@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use lexopt::{Arg, Parser};
+use unhoard_actions::Way;
 
 use crate::words;
 
@@ -16,6 +17,11 @@ Usage:
                              move files and folders to the Recycle Bin
   unhoard zip <folders> [--dry-run] [--yes] [--permanently] [--json]
                              zip folders, then move them to the Recycle Bin
+  unhoard compress <folders> [--dry-run] [--yes] [--json]
+                             compress files where they are: they open as before
+                             and take less space
+  unhoard decompress <folders> [--dry-run] [--yes] [--json]
+                             bring compressed files back to their full size
   unhoard duplicates <drive or folder> [--min-size N] [--top N] [--delete] [--json]
                              find files and folders with the same content
   unhoard suggest <drive or folder> [--top N] [--json]
@@ -49,6 +55,12 @@ Options of zip are those of delete. Each folder becomes a zip beside it, which
 is checked before the folder goes to the Recycle Bin.
 With --permanently, a folder that the Recycle Bin does not take is not asked
 about: it stays. With --yes, nothing is done if a drive lacks room for the zips.
+
+Options of compress and decompress, which first list what would change and ask:
+  --dry-run   only show the list
+  --yes       do not ask, and do nothing if a path is missing or refused
+  --json      print the result as JSON
+Nothing of Windows is compressed, nor what is synced with a cloud.
 
 Options of duplicates:
   --json         print the result as JSON
@@ -92,6 +104,7 @@ pub enum Command {
     Scan(ScanArgs),
     Delete(RemoveArgs),
     Zip(RemoveArgs),
+    InPlace(InPlaceArgs),
     Duplicates(DuplicatesArgs),
     Suggest(SuggestArgs),
     Programs(ProgramsArgs),
@@ -158,6 +171,15 @@ impl Verb {
     }
 }
 
+pub struct InPlaceArgs {
+    pub way: Way,
+    /// At least one.
+    pub paths: Vec<PathBuf>,
+    pub json: bool,
+    pub dry_run: bool,
+    pub yes: bool,
+}
+
 pub struct RemoveArgs {
     pub verb: Verb,
     /// At least one, or none where what goes is chosen from duplicates.
@@ -186,6 +208,8 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("scan") => scan(rest),
         Some("delete") => removal(rest, Verb::Delete),
         Some("zip") => removal(rest, Verb::Zip),
+        Some("compress") => in_place(rest, Way::Compress),
+        Some("decompress") => in_place(rest, Way::Decompress),
         Some("duplicates") => duplicates(rest),
         Some("suggest") => suggestions(rest),
         Some("programs") => programs(rest),
@@ -344,6 +368,30 @@ fn removal(mut args: Parser, verb: Verb) -> Result<Command, String> {
         Verb::Delete => Command::Delete(args),
         Verb::Zip => Command::Zip(args),
     })
+}
+
+fn in_place(mut args: Parser, way: Way) -> Result<Command, String> {
+    let mut paths = Vec::new();
+    let (mut json, mut dry_run, mut yes) = (false, false, false);
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Long("json") => json = true,
+            Arg::Long("dry-run") => dry_run = true,
+            Arg::Long("yes") => yes = true,
+            Arg::Value(path) => paths.push(PathBuf::from(path)),
+            other => return Err(unexpected(other)),
+        }
+    }
+    if paths.is_empty() {
+        return Err(format!("nothing to {}", words::way_name(way)));
+    }
+    Ok(Command::InPlace(InPlaceArgs {
+        way,
+        paths,
+        json,
+        dry_run,
+        yes,
+    }))
 }
 
 fn duplicates(mut args: Parser) -> Result<Command, String> {

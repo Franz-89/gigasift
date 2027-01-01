@@ -54,7 +54,7 @@ impl JournalPage {
     }
 }
 
-/// The status that ended so. `None` if it is not known.
+/// The status that ended so. `None` if it is not known, and for what has sizes instead.
 pub(crate) fn ended(entry: &Logged) -> Option<Status> {
     Some(match entry.ending.clone()? {
         Ending::InBin => Status::InBin,
@@ -63,5 +63,33 @@ pub(crate) fn ended(entry: &Logged) -> Option<Status> {
         Ending::SetAside(reason) => Status::SetAside(reason),
         Ending::Skipped(reason) => Status::Skipped(reason),
         Ending::Failed(failure) => Status::Failed(failure),
+        Ending::Resized { .. } => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use unhoard_actions::Action;
+
+    use super::*;
+
+    #[test]
+    fn what_was_compressed_is_told_with_its_sizes() {
+        let entry = |action| Logged {
+            path: vec![b"D:".to_vec(), b"app".to_vec()],
+            action,
+            size: 4096,
+            started: 0,
+            ended: Some(1),
+            ending: Some(Ending::Resized {
+                before: 3 << 20,
+                after: 1 << 20,
+            }),
+        };
+        let row = journal_row(Locale::En, &entry(Action::Compress), None);
+        assert_eq!(row.action, "Compress in place · Done");
+        assert_eq!(row.detail, "— · From 3.0 MiB to 1.0 MiB");
+        let row = journal_row(Locale::It, &entry(Action::Decompress), None);
+        assert_eq!(row.action, "Decompressione · Completata");
+    }
 }

@@ -349,6 +349,54 @@ Each program:
 }
 ```
 
+## compress and decompress
+
+The two share one shape. `command` is `compress` or `decompress`. Sizes are what files take on the
+disk.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `dry_run` | boolean | The option given. |
+| `items` | list | The files and folders that were chosen and are allowed. See below. |
+| `refused` | list | What nothing is done to: `path`, `reason` and `detail`. |
+| `missing` | list of strings | Paths with nothing there. |
+| `before`, `after` | number | What the files gone through took, and take now. Both 0 where nothing was done. |
+| `stopped` | string or null | `cancelled`, `not_confirmed`, `not_asked`, `list_not_shown`, `log_failed`, `last_not_logged`, or `no_room`: bringing files back stops before the disk is full. |
+
+Each of `items`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `path` | string | |
+| `files` | number | How many files could be changed. |
+| `before` | number | What these files take, or took. |
+| `expected` | number | What they would take; for `compress` an estimate. |
+| `after` | number or null | What they take now, read from the disk. Null if nothing was done. |
+| `changed` | number or null | How many were changed. |
+| `not_reached` | number or null | How many the command stopped before. |
+| `left` | object | How many files are left as they are, by reason: see below. |
+| `reason`, `detail` | string or null | Why the work did not begin, if so: `reason` is one of the protected places or errors above. |
+
+In `left`, `small`, `in_cloud`, `driver`, `already` (compressed in any way, or at full size),
+`not_smaller` and `encrypted_or_sparse` are as they should be. `in_use`, `access_denied`,
+`changed` (since the scan), `missing` and `system_error` are files that could not be done: with
+them the command exits with 3, or with 1 if nothing was changed.
+
+Further reasons in `refused`: `synced`, `link`, `not_ntfs`, and `no_room`, where the disk lacks
+room to bring all back.
+
+```json
+{
+  "format": 1, "command": "compress", "dry_run": false, "stopped": null,
+  "before": 847249408, "after": 479199232, "refused": [], "missing": [],
+  "items": [
+    { "path": "D:\\demo\\app", "files": 2888, "changed": 2869, "not_reached": 0,
+      "before": 847249408, "expected": 487081605, "after": 479199232,
+      "left": { "small": 3286, "not_smaller": 19 }, "reason": null, "detail": null }
+  ]
+}
+```
+
 ## log
 
 | Field | Type | Meaning |
@@ -360,10 +408,11 @@ Each entry:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `action` | string | `recycle`, `zip`, `delete_for_good`, `delete_from_bin` or `uninstall`. |
-| `outcome` | string | `in_bin`, `deleted`, `partly_deleted`, `set_aside`, `skipped`, `failed`, or `unfinished` (interrupted, or still going on). |
+| `action` | string | `recycle`, `zip`, `delete_for_good`, `delete_from_bin`, `uninstall`, `compress` or `decompress`. |
+| `outcome` | string | `in_bin`, `deleted`, `partly_deleted`, `resized` (compressed or brought back), `set_aside`, `skipped`, `failed`, or `unfinished` (interrupted, or still going on). |
 | `reason` | string or null | With `set_aside`: a reason of `set_aside` above. With `failed`: one of `failed`. With `skipped`: one of the first list for `skipped`, or `no_bin`. Else null. |
 | `left` | number or null | With `partly_deleted`: how many items are still there, at least. |
+| `before`, `after` | number or null | With `resized`: what the files took on the disk, and what they then took. |
 | `detail` | string | A sentence. |
 | `started` | number | |
 | `ended` | number or null | Null while unfinished. |
@@ -379,6 +428,7 @@ Recycle Bin did not take for a zip is `no_bin`, without why.
   "format": 1, "command": "log", "damaged": 0,
   "entries": [
     { "action": "zip", "outcome": "skipped", "reason": "changed", "left": null,
+      "before": null, "after": null,
       "detail": "skipped: it was written to after the scan, scan again",
       "started": 1798553200, "ended": 1798553260, "logical": 2097152, "path": "D:\\demo\\photos" }
   ]

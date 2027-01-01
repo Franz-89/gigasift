@@ -7,8 +7,8 @@ mod settings;
 mod suggestion;
 
 use unhoard_actions::{
-    Action, Failure, ItemWarning, Logged, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip,
-    Status, Stop, Warning as GuardWarning,
+    Action, Ending, Failure, ItemWarning, Logged, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal,
+    Skip, Status, Stop, Warning as GuardWarning,
 };
 use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
@@ -635,6 +635,8 @@ fn review_path(parts: &[Vec<u8>]) -> (String, String) {
 }
 
 const UNINSTALL: (&str, &str) = ("Disinstallazione", "Uninstall");
+const COMPRESS: (&str, &str) = ("Compressione sul posto", "Compress in place");
+const DECOMPRESS: (&str, &str) = ("Decompressione", "Restore to normal size");
 
 pub(crate) fn journal_row(
     locale: Locale,
@@ -654,9 +656,23 @@ pub(crate) fn journal_row(
             "Permanent deletion from the Recycle Bin",
         ),
         Action::Uninstall => UNINSTALL,
+        Action::Compress => COMPRESS,
+        Action::Decompress => DECOMPRESS,
     };
     let ended = journal::ended(entry);
+    let resized = match entry.ending {
+        Some(Ending::Resized { before, after }) => Some(
+            localized(
+                locale,
+                ("Da {before} a {after}", "From {before} to {after}"),
+            )
+            .replace("{before}", &format_size(locale, before))
+            .replace("{after}", &format_size(locale, after)),
+        ),
+        _ => None,
+    };
     let outcome = match &ended {
+        None if resized.is_some() => ("Completata", "Done"),
         None => ("Esito non registrato", "Outcome not recorded"),
         Some(Status::InBin | Status::Deleted) => ("Completata", "Done"),
         Some(Status::Partial { .. }) => ("Completata in parte", "Partly done"),
@@ -676,7 +692,7 @@ pub(crate) fn journal_row(
             localized(locale, outcome)
         ),
         space: format_size(locale, entry.size),
-        detail: [date, reason.unwrap_or_default()]
+        detail: [date, reason.or(resized).unwrap_or_default()]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -838,6 +854,8 @@ pub fn review_row(locale: Locale, row: &ReviewRow) -> ReviewRowText {
                 )
                 .into(),
                 Action::Uninstall => localized(locale, UNINSTALL).into(),
+                Action::Compress => localized(locale, COMPRESS).into(),
+                Action::Decompress => localized(locale, DECOMPRESS).into(),
             };
             ReviewRowText {
                 name,

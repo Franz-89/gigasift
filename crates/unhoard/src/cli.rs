@@ -135,6 +135,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<Exit, Failure> {
         Command::Volumes { json } => volumes::run(json, out)?,
         Command::Scan(args) => scan::run(&args, out)?,
         Command::Delete(args) | Command::Zip(args) => return remove::run(&args, out),
+        Command::InPlace(args) => return remove::in_place::run(&args, out),
         Command::Duplicates(args) => return duplicates::run(&args, out),
         Command::Suggest(args) => return suggest::run(&args, out),
         Command::Programs(args) => return programs::run(&args, out),

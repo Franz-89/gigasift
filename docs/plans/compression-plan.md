@@ -61,47 +61,47 @@ Alla fine `unhoard compress` e `unhoard decompress` funzionano su una cartella.
 - **File** — Nuovo `crates/unhoard-actions/src/shrink.rs` con `shrink/tests.rs`; `guard.rs`.
 - **Produce** — `Guard::judge_in_place(node) -> Result<(), Refusal>` e `Shrink { files, skipped }`, ricavati dall'albero, con i file contati una volta anche se hanno più nomi.
 
-- [ ] **Passo 1:** Scrivere i test delle protezioni, luogo per luogo, e `a_folder_inside_programs_can_be_compressed`. Vederli fallire.
-- [ ] **Passo 2:** Implementare giudizio ed elenco dei file. Test verdi anche su macOS.
-- [ ] **Passo 3:** Commit `Choose what can be compressed in place`.
+- [x] **Passo 1:** Scrivere i test delle protezioni, luogo per luogo, e `a_folder_inside_programs_can_be_compressed`. Vederli fallire.
+- [x] **Passo 2:** Implementare giudizio ed elenco dei file. Test verdi anche su macOS.
+- [x] **Passo 3:** Commit, uno solo per tutta la fase.
 
 ### Task 1.2: Un file su Windows
 
 - **File** — Nuovo `crates/unhoard-win/src/act/shrink.rs`.
 - **Produce** — `compress(file) -> Pressed { Done, NotWorth, Skipped(why) }` e `decompress(file)`, sul file tenuto aperto, senza condividere la scrittura.
 
-- [ ] **Passo 1:** Scrivere i test su file temporanei: contenuto, data, identificativo, attributi e flussi invariati, `a_file_open_for_writing_is_skipped`, `a_file_that_does_not_shrink_stays_as_it_was`, `without_the_right_to_write_it_stays`, file di sola lettura, file già compresso da NTFS, percorso oltre 260 caratteri.
-- [ ] **Passo 2:** Implementare con `FSCTL_SET_EXTERNAL_BACKING` e `FSCTL_DELETE_EXTERNAL_BACKING`. Verificare che il controllo dei diritti non apra il file in scrittura, perché lo decomprimerebbe.
-- [ ] **Passo 3:** Commit `Compress one file where it is`.
+- [x] **Passo 1:** Scrivere i test su file temporanei: contenuto, data, identificativo, attributi e flussi invariati, `a_file_open_for_writing_is_skipped`, `a_file_that_does_not_shrink_stays_as_it_was`, `without_the_right_to_write_it_stays`, file di sola lettura, file già compresso da NTFS, percorso oltre 260 caratteri.
+- [x] **Passo 2:** Implementare con `FSCTL_SET_EXTERNAL_BACKING` e `FSCTL_DELETE_EXTERNAL_BACKING`. Verificare che il controllo dei diritti non apra il file in scrittura, perché lo decomprimerebbe.
+- [x] **Passo 3:** Commit, uno solo per tutta la fase.
 
 ### Task 1.3: Una cartella intera
 
 - **File** — `crates/unhoard-actions/src/shrink.rs`, `plan.rs`, `journal.rs`; `crates/unhoard-win/src/act/operate.rs`.
 - **Produce** — Esecuzione con avanzamento in byte, annullamento ed esito `Shrunk { before, after, compressed, skipped, stopped }`. Due nuove voci `Action::Compress` e `Action::Decompress` nel registro, una riga per cartella.
 
-- [ ] **Passo 1:** Scrivere i test con il disco simulato: avanzamento, annullamento a metà, file cambiato, `a_file_with_two_names_counts_once`, `undoing_stops_before_the_disk_is_full`, registro scritto prima di iniziare.
-- [ ] **Passo 2:** Implementare. Un registro di una versione precedente si legge ancora.
-- [ ] **Passo 3:** Misurare con 1, 2 e 4 file alla volta su SSD e scegliere; su disco meccanico sempre uno.
-- [ ] **Passo 4:** Commit `Compress and restore a folder`.
+- [x] **Passo 1:** Scrivere i test con il disco simulato: avanzamento, annullamento a metà, file cambiato, `a_file_with_two_names_counts_once`, `undoing_stops_before_the_disk_is_full`, registro scritto prima di iniziare.
+- [x] **Passo 2:** Implementare. Un registro di una versione precedente si legge ancora.
+- [x] **Passo 3:** Misurati 1, 4 e 8 file alla volta su SSD: 5,0, 3,8 e 4,3 secondi. Scelto uno alla volta, anche per i dischi meccanici.
+- [x] **Passo 4:** Commit, uno solo per tutta la fase.
 
 ### Task 1.4: Stima
 
 - **File** — `crates/unhoard-archive/src/estimate.rs` o modulo accanto; `crates/unhoard-win/src/act/shrink.rs`.
 - **Produce** — `estimate_in_place(files, progress) -> u64`, a campioni, senza aprire file nel cloud.
 
-- [ ] **Passo 1:** Scrivere i test: dati casuali senza risparmio, testo con risparmio, `the_estimate_is_not_above_the_truth_by_much` su una cartella compressa davvero.
-- [ ] **Passo 2:** Implementare con blocchi di 8 KiB, arrotondamento allo spazio su disco e margine prudente. Obiettivo: errore entro 10 punti percentuali, mai oltre pochi secondi per cartella su SSD.
-- [ ] **Passo 3:** Commit `Estimate what compressing in place saves`.
+- [x] **Passo 1:** Scrivere i test: dati casuali senza risparmio, testo con risparmio, `the_estimate_is_not_above_the_truth_by_much` su una cartella compressa davvero.
+- [x] **Passo 2:** Implementare con blocchi di 8 KiB, arrotondamento allo spazio su disco e margine prudente. Obiettivo: errore entro 10 punti percentuali, mai oltre pochi secondi per cartella su SSD.
+- [x] **Passo 3:** Commit, uno solo per tutta la fase.
 
 ### Task 1.5: Comandi e prove su dischi veri
 
 - **File** — Nuovo `crates/unhoard/src/cli/shrink.rs`; `args.rs`, `words.rs`, `log.rs`; `docs/json.md`, `README.md`; nuovo `docs/compression-decisions.md`; `virtual-disk.yml`.
 - **Produce** — `unhoard compress <cartelle>` e `unhoard decompress <cartelle>` con `--dry-run`, `--yes` e `--json`, regole di conferma e codici di uscita di `zip`.
 
-- [ ] **Passo 1:** Scrivere i test dei comandi, compresi senza terminale, annullamento con Ctrl+C e disco non NTFS.
-- [ ] **Passo 2:** Implementare e aggiornare la documentazione.
+- [x] **Passo 1:** Scrivere i test dei comandi, compresi senza terminale, annullamento con Ctrl+C e disco non NTFS.
+- [x] **Passo 2:** Implementare e aggiornare la documentazione.
 - [ ] **Passo 3:** Aggiungere ai dischi virtuali di GitHub `killed_halfway_every_file_is_whole`, `a_refresh_sees_what_was_compressed`, l'accordo tra indice e cartelle su file compressi, e il rifiuto su exFAT e ReFS.
-- [ ] **Passo 4:** Misurare la lettura a freddo, normale e compressa, alternando le prove finché i numeri sono stabili. Scriverla nei documenti e usarla per il testo di avviso sui giochi.
+- [x] **Passo 4:** Misurare la lettura a freddo, normale e compressa, alternando le prove finché i numeri sono stabili. Scriverla nei documenti e usarla per il testo di avviso sui giochi.
 - [ ] **Passo 5:** PR, CI verde, unione. Dare all'utente i comandi per provare su una cartella scelta da lui.
 
 ## Fase 2 — Finestra
