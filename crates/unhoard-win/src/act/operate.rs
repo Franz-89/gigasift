@@ -19,8 +19,8 @@ use std::thread;
 use std::time::Duration;
 
 use unhoard_actions::{
-    Action, Failure, FinalPlan, Guard, Irrevocable, Item, ItemWarning, Ledger, Outcome, Place,
-    Plan, Platform, Prepared, Status, Verdict, run,
+    Action, Ending, Failure, FinalPlan, Guard, Intent, Irrevocable, Item, ItemWarning, Ledger,
+    Outcome, Place, Plan, Platform, Prepared, Status, Ticket, Verdict, run,
 };
 use unhoard_archive::{
     ErrorKind, Estimate, Facts, Options, Survey, check_unchanged, create, estimate, survey,
@@ -356,6 +356,34 @@ fn told(why: &Mismatch) -> String {
 /// [`read_journal`](unhoard_actions::read_journal).
 pub fn journal_path() -> Option<PathBuf> {
     Some(log_folder().ok()?.join(LOG_NAME))
+}
+
+/// Writes in the log of operations that a program, by its name, is about to be removed. The log is
+/// not held meanwhile: an uninstaller can stay open for long.
+pub fn log_uninstall(name: &str, size: u64) -> io::Result<Ticket> {
+    log_uninstall_in(&log_folder()?, name, size)
+}
+
+/// How what [`log_uninstall`] wrote ended.
+pub fn log_uninstalled(ticket: Ticket, ending: &Ending) -> io::Result<()> {
+    log_uninstalled_in(&log_folder()?, ticket, ending)
+}
+
+fn log_uninstall_in(folder: &Path, name: &str, size: u64) -> io::Result<Ticket> {
+    let (_held, mut journal) = open_journal(folder, |_| Ok(()))?;
+    let ticket = journal.intend(&Intent {
+        path: &[name.as_bytes()],
+        action: Action::Uninstall,
+        size,
+    })?;
+    journal.finish()?;
+    Ok(ticket)
+}
+
+fn log_uninstalled_in(folder: &Path, ticket: Ticket, ending: &Ending) -> io::Result<()> {
+    let (_held, mut journal) = open_journal(folder, |_| Ok(()))?;
+    journal.settle(ticket, ending)?;
+    journal.finish()
 }
 
 fn log_folder() -> io::Result<PathBuf> {

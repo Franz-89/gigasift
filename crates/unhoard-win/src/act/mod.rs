@@ -37,7 +37,8 @@ pub use dupes::{
 };
 pub use operate::{
     Altered, LostCopies, NotBegun, Operated, Released, SecondReview, Unkept, Withheld,
-    delete_for_good, disk_path, estimate_zip, free, journal_path, left_without_copy, operate,
+    delete_for_good, disk_path, estimate_zip, free, journal_path, left_without_copy, log_uninstall,
+    log_uninstalled, operate,
 };
 
 use bin::{Cards, Shell};

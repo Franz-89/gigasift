@@ -7,11 +7,13 @@ use crate::display::printable;
 use crate::host::HostError;
 
 mod advice;
+mod leftovers;
 mod size;
 #[cfg(test)]
 mod tests;
 
 pub use advice::{LittleUse, little_used};
+pub use leftovers::leftovers;
 pub use size::{measure, measure_with};
 
 /// Goes to the thread that reads the programs, away from the [`Host`](crate::host::Host).

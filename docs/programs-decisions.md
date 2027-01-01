@@ -29,3 +29,12 @@ The whole list takes about 0.9 s. Repeat it with
 - **Compared with Programs and Features of Windows:** the same programs, except three tools of
   Windows that are registered there without a plain name. They are parts of the system, so they stay
   out.
+- **Uninstallers start through Explorer.** Tried from a process with the rights of an administrator:
+  what Explorer starts has the normal ones (medium integrity, the group of administrators only to
+  deny). If Explorer is not running nothing is started.
+- **The end of an uninstaller is read from the registry.** Its process says nothing, as many go on
+  from a copy of themselves. A program counts as gone after three seconds without its entry, so an
+  update that writes it again is not taken for a removal.
+- **The log is not held while waiting**, so other operations can be carried out meanwhile.
+- **Made-up programs** are removed for real only on GitHub, in `virtual-disk.yml` with
+  `only=programs`: for one user and for all, closed halfway, going on from a copy, and a Store app.

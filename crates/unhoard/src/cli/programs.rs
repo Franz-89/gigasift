@@ -1,14 +1,14 @@
 //! `unhoard programs`: what is installed, how much space it takes and when it was last used. It
 //! reads only.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use unhoard_app::host::HostError;
 use unhoard_app::programs::{
-    ListedProgram, LittleUse, ProgramKind, ProgramOrder, Programs, Space, little_used,
+    ListedProgram, LittleUse, Program, ProgramKind, ProgramOrder, Programs, Space, little_used,
     sort_programs,
 };
 use unhoard_win::programs::{WinPrograms, measure_folders};
@@ -17,8 +17,11 @@ use unhoard_win::volume::is_elevated;
 use super::args::ProgramsArgs;
 use super::{Exit, Failure};
 use crate::show::{date, envelope, printable, size};
-use crate::terminal::{progress, say, watch};
+use crate::terminal::{self, progress, say, terminal, watch};
 use crate::words;
+use uninstall::{Desk, Windows, uninstall};
+
+mod uninstall;
 
 struct Report {
     /// In the order they are told.
@@ -61,6 +64,48 @@ impl Report {
 }
 
 pub fn run(args: &ProgramsArgs, out: &mut impl Write) -> Result<Exit, Failure> {
+    let listed = match read()? {
+        Ok(listed) => listed,
+        Err(exit) => return Ok(exit),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_secs() as i64);
+    let report = Report::new(listed, args, is_elevated(), now);
+    if args.json {
+        write_json(&report, args.top, out)?;
+    } else {
+        write_text(&report, args, out)?;
+    }
+    out.flush()?;
+    Ok(Exit::Done)
+}
+
+pub fn run_uninstall(name: &str, out: &mut impl Write) -> Result<Exit, Failure> {
+    // Before the programs are read, which takes a while.
+    if !io::stderr().is_terminal() || !io::stdin().is_terminal() {
+        return Err(Failure::Usage(words::NO_TERMINAL_TO_UNINSTALL));
+    }
+    let listed = match read()? {
+        Ok(listed) => listed,
+        Err(exit) => return Ok(exit),
+    };
+    let mut desk = Desk {
+        talk: &mut terminal(),
+        out,
+        err: io::stderr(),
+        progress: &terminal::progress,
+    };
+    uninstall(
+        name,
+        &listed,
+        &mut WinPrograms::default(),
+        &Windows,
+        &mut desk,
+    )
+}
+
+/// All that is installed, or how the command ends without it.
+fn read() -> Result<Result<Vec<ListedProgram>, Exit>, Failure> {
     let programs = match WinPrograms::default().list(&AtomicBool::new(false)) {
         Ok(programs) => programs,
         Err(error) => {
@@ -72,7 +117,7 @@ pub fn run(args: &ProgramsArgs, out: &mut impl Write) -> Result<Exit, Failure> {
                 "unhoard: {}",
                 words::programs_not_read(&printable(&why))
             ));
-            return Ok(Exit::Failed);
+            return Ok(Err(Exit::Failed));
         }
     };
     let progress = progress();
@@ -81,20 +126,11 @@ pub fn run(args: &ProgramsArgs, out: &mut impl Write) -> Result<Exit, Failure> {
     });
     let Some(spaces) = spaces else {
         say(&format!("unhoard: {}", words::PROGRAMS_STOPPED));
-        return Ok(Exit::NotConfirmed);
+        return Ok(Err(Exit::NotConfirmed));
     };
     let listed = programs.into_iter().zip(spaces);
     let listed = listed.map(|(program, space)| ListedProgram::new(program, space));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let now = now.map_or(0, |now| now.as_secs() as i64);
-    let report = Report::new(listed.collect(), args, is_elevated(), now);
-    if args.json {
-        write_json(&report, args.top, out)?;
-    } else {
-        write_text(&report, args, out)?;
-    }
-    out.flush()?;
-    Ok(Exit::Done)
+    Ok(Ok(listed.collect()))
 }
 
 fn program_json(report: &Report, listed: &ListedProgram) -> Value {
@@ -138,6 +174,28 @@ fn day(moment: i64) -> String {
     date.split(' ').next().unwrap_or_default().to_owned()
 }
 
+fn space_text(space: Space) -> String {
+    match space {
+        Space::Measured(bytes) => size(bytes),
+        Space::Declared(bytes) => format!("declared {}", size(bytes)),
+        Space::Unknown => words::UNKNOWN.to_owned(),
+    }
+}
+
+fn title(program: &Program) -> String {
+    let mut title = program.name.clone();
+    // Many names hold it already.
+    if let Some(version) = program.version.as_ref()
+        && !title.contains(version.as_str())
+    {
+        title = format!("{title} {version}");
+    }
+    match &program.publisher {
+        Some(publisher) => format!("{title}, {publisher}"),
+        None => title,
+    }
+}
+
 fn write_text(report: &Report, args: &ProgramsArgs, out: &mut impl Write) -> io::Result<()> {
     if args.little_used {
         let from = LittleUse::default();
@@ -151,25 +209,11 @@ fn write_text(report: &Report, args: &ProgramsArgs, out: &mut impl Write) -> io:
     let shown = || report.programs.iter().take(args.top);
     for listed in shown() {
         let program = &listed.program;
-        let space = match listed.space {
-            Space::Measured(bytes) => size(bytes),
-            Space::Declared(bytes) => format!("declared {}", size(bytes)),
-            Space::Unknown => words::UNKNOWN.to_owned(),
-        };
+        let space = space_text(listed.space);
         let used = program
             .last_used
             .map_or(words::NOT_DETECTED.to_owned(), day);
-        write!(out, "{space:>19}  {used:<12}  {}", program.name)?;
-        // Many names hold it already.
-        if let Some(version) = program.version.as_ref()
-            && !program.name.contains(version.as_str())
-        {
-            write!(out, " {version}")?;
-        }
-        if let Some(publisher) = &program.publisher {
-            write!(out, ", {publisher}")?;
-        }
-        writeln!(out)?;
+        writeln!(out, "{space:>19}  {used:<12}  {}", title(program))?;
     }
     match report.programs.len().saturating_sub(args.top) {
         0 => {}

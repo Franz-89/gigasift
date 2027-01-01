@@ -27,7 +27,7 @@ use unhoard_actions::{
     Action, Ending, Failure, ItemWarning, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip,
     Status, Stop, Warning,
 };
-use unhoard_app::programs::{ProgramKind, RemovalWay, Space};
+use unhoard_app::programs::{ProgramKind, RemovalWay, Space, UninstallError};
 use unhoard_archive::{ErrorKind, Reason as ZipReason};
 use unhoard_core::scan::{Method, ScanError};
 use unhoard_dupes::{KeepReason, Kind, Mismatch, UnreadCause, VerifyError};
@@ -1754,6 +1754,75 @@ pub fn little_used(size: &str, days: u32) -> String {
 
 pub fn programs_not_read(why: &str) -> String {
     format!("cannot read the installed programs: {why}")
+}
+
+pub const NO_TERMINAL_TO_UNINSTALL: &str =
+    "programs uninstall needs a terminal, as a person has to confirm it";
+pub const ONLY_FROM_THE_SETTINGS: &str = "How to start its uninstaller is not clear. Remove it \
+     from the settings of Windows: Apps, then Installed apps.";
+pub const UNINSTALL_QUESTION: &str = "Type yes to uninstall it:";
+pub const WHICH_PROGRAM: &str = "Several have this name. Type the number of one:";
+pub const SAVE_FIRST: &str = "Its uninstaller decides what goes, for good: save your data and the \
+     saved games first.";
+pub const APP_DATA_GOES: &str =
+    "Windows deletes the app and its data for good, and asks nothing more.";
+pub const COMPONENT_IS_NEEDED: &str = "Other programs may stop working without it.";
+pub const LEFT_BEHIND: &str = "These folders are still there. They can hold something of yours: \
+     look at them first. To move one to the Recycle Bin:";
+pub const LEFTOVERS_UNKNOWN: &str = "Whether it left folders behind could not be checked.";
+pub const UNINSTALL_UNKNOWN: &str = "Whether it is still installed could not be checked.";
+
+pub fn waiting_for(way: RemovalWay) -> &'static str {
+    match way {
+        RemovalWay::System => "Windows is removing it. Ctrl+C stops waiting.",
+        RemovalWay::Own | RemovalWay::SettingsOnly => {
+            "Follow the windows of its uninstaller. If you close it, press Ctrl+C here to stop \
+             waiting."
+        }
+    }
+}
+
+pub fn waiting(seconds: u64) -> String {
+    format!("Waiting, {seconds} s")
+}
+
+pub fn uninstalled(name: &str) -> String {
+    format!("Uninstalled: {name}")
+}
+
+pub fn still_installed(name: &str) -> String {
+    format!("Still installed: {name}")
+}
+
+pub fn no_program_named(name: &str) -> String {
+    format!("No installed program has the whole name \"{name}\".")
+}
+
+pub fn uninstall_not_logged(error: &str) -> String {
+    format!("Nothing was done, as the log cannot be written: {error}")
+}
+
+pub fn end_not_logged(error: &str) -> String {
+    format!("The log could not be completed: {error}")
+}
+
+pub fn uninstall_failed(why: &str) -> String {
+    format!("Windows could not remove it: {why}")
+}
+
+pub fn uninstall_error(error: &UninstallError) -> String {
+    let why = match error {
+        UninstallError::Missing => "it is not installed any more",
+        UninstallError::Changed => "it has changed since it was listed, try again",
+        UninstallError::Unsupported => "how to start its uninstaller is not clear",
+        UninstallError::NoDesktop => {
+            "the desktop of Windows is not running, and it is what starts uninstallers with your \
+             normal rights"
+        }
+        UninstallError::Refused => "Windows does not let it be removed",
+        UninstallError::System(why) => why,
+    };
+    format!("Nothing was started: {why}")
 }
 
 pub fn program_kind_name(kind: ProgramKind) -> &'static str {

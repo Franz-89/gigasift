@@ -484,3 +484,24 @@ fn the_log_is_reached_by_the_name_of_its_volume_not_by_the_letter() {
     let told = format!("{journal:?}");
     assert!(told.contains(&kept), "{told}");
 }
+
+#[test]
+fn an_uninstall_is_logged_without_holding_the_log_meanwhile() {
+    let folder = tempfile::tempdir().unwrap();
+    let log = log_folder_in(&folder.path().join("Unhoard"));
+    let first = log_uninstall_in(&log, "Paper/Kite", 5).unwrap();
+    // Something else can be done while the uninstaller is open.
+    let second = log_uninstall_in(&log, "Lantern", 0).unwrap();
+    log_uninstalled_in(&log, first, &Ending::Deleted).unwrap();
+
+    let history = read_journal(&log.join(LOG_NAME)).unwrap();
+    assert_ne!(second.0, 0);
+    assert_eq!(history.damaged, 0);
+    let [kite, lantern] = &history.operations[..] else {
+        panic!("{history:?}");
+    };
+    assert_eq!(kite.path, [b"Paper/Kite".to_vec()]);
+    assert_eq!((kite.action, kite.size), (Action::Uninstall, 5));
+    assert!(matches!(kite.ending, Some(Ending::Deleted)));
+    assert!(lantern.ending.is_none());
+}

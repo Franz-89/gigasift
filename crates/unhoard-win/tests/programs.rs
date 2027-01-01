@@ -2,6 +2,10 @@
 //! run only in the job of `virtual-disk.yml` with `only=programs`.
 #![cfg(windows)]
 
+#[allow(dead_code, reason = "the tests on the virtual disks use the rest")]
+#[path = "support/ci_disk.rs"]
+mod ci_disk;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -12,16 +16,10 @@ use std::time::{Duration, Instant};
 use unhoard_app::programs::{Program, ProgramKind, Programs, RemovalWay, UninstallError, Waited};
 use unhoard_win::programs::WinPrograms;
 
+use ci_disk::only_on_hosted_runners;
+
 const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 const SYSTEM: &str = r"C:\Windows\System32";
-
-/// Never on the computer of a person.
-fn only_in_the_job() {
-    assert!(
-        std::env::var_os("GITHUB_ACTIONS").is_some(),
-        "this changes what is installed"
-    );
-}
 
 fn run(program: &str, args: &[&str]) {
     let output = Command::new(program).args(args).output().unwrap();
@@ -36,7 +34,7 @@ struct Registered {
 
 impl Registered {
     fn new(hive: &str, name: &'static str, uninstaller: impl Fn(&str) -> String) -> Self {
-        only_in_the_job();
+        only_on_hosted_runners();
         let key = format!(r"{hive}\{UNINSTALL}\{name}");
         let registered = Self { name, key };
         registered.write("DisplayName", name);
@@ -181,7 +179,7 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 #[test]
 #[ignore = "changes what is installed"]
 fn a_store_app_goes() {
-    only_in_the_job();
+    only_on_hosted_runners();
     let folder = tempfile::tempdir().unwrap();
     let at = |name: &str| folder.path().join(name);
     fs::write(at("AppxManifest.xml"), MANIFEST).unwrap();

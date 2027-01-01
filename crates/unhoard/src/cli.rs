@@ -138,6 +138,7 @@ fn execute(command: Command, out: &mut impl Write) -> Result<Exit, Failure> {
         Command::Duplicates(args) => return duplicates::run(&args, out),
         Command::Suggest(args) => return suggest::run(&args, out),
         Command::Programs(args) => return programs::run(&args, out),
+        Command::Uninstall { name } => return programs::run_uninstall(&name, out),
         Command::Log { json, top } => log::run(json, top, out)?,
         Command::BenchRead(drive) => scan::bench_read(&drive, out)?,
     }

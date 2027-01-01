@@ -21,11 +21,13 @@ use crate::shell::Apartment;
 mod command;
 mod folder;
 mod last_use;
+mod left;
 mod measure;
 mod registered;
 mod start;
 mod store_apps;
 
+pub use left::left_behind;
 pub use measure::measure_folders;
 
 #[derive(Default)]
