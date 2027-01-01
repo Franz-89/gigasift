@@ -24,6 +24,8 @@ mod junction;
 mod local;
 pub mod locate;
 pub mod ntfs;
+pub mod programs;
+mod registry;
 mod relative;
 mod reparse;
 #[cfg(test)]

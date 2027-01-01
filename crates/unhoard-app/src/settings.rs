@@ -18,7 +18,7 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Options;
 use unhoard_rules::Thresholds;
 
-pub(crate) use ignored::path_of;
+pub(crate) use ignored::{nodes_at, path_of};
 
 const VERSION: u64 = 1;
 const KIB: u64 = 1 << 10;

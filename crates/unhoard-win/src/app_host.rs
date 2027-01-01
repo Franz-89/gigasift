@@ -16,6 +16,7 @@ use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget,
     SkippedVolume, VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
 };
+use unhoard_app::programs::Programs;
 use unhoard_app::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
     ReviewDetails, run_follow_up, run_window_removal,
@@ -47,6 +48,7 @@ use crate::display::{disk, joined, local_date};
 use crate::fingerprints::Fingerprints;
 use crate::locate::loses_a_name;
 use crate::ntfs::journal_size::{change_journal, enlarge_change_journal};
+use crate::programs::WinPrograms;
 use crate::scanner::{NtfsScanner, Target};
 use crate::settings::SettingsFile;
 use crate::store::{
@@ -499,6 +501,10 @@ impl Host for WinHost {
 
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(WinSuggester(self.scanned_root.clone()))
+    }
+
+    fn programs(&self) -> Box<dyn Programs> {
+        Box::new(WinPrograms)
     }
 
     fn previewer(&self) -> Box<dyn Previewer> {

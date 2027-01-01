@@ -19,7 +19,7 @@ pub(crate) fn path_of(tree: &Tree, node: NodeId) -> Option<String> {
 
 /// What is at `path` in the tree, or the root if that is or lies in it. More than one where
 /// names are doubled, as in a tree read while a folder was being replaced.
-pub(super) fn nodes_at(tree: &Tree, path: &str) -> Vec<NodeId> {
+pub(crate) fn nodes_at(tree: &Tree, path: &str) -> Vec<NodeId> {
     let separator = MAIN_SEPARATOR as u8;
     let root = tree.name(tree.root());
     let path = path.as_bytes();

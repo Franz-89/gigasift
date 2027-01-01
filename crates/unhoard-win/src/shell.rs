@@ -151,7 +151,7 @@ fn needs_verbatim(path: &Path) -> bool {
             .is_ok_and(|full| full.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
 }
 
-fn ordinary_path(path: &OsStr) -> Option<OsString> {
+pub(crate) fn ordinary_path(path: &OsStr) -> Option<OsString> {
     let tail = path.as_encoded_bytes().strip_prefix(br"\\?\")?;
     if tail
         .get(..4)
@@ -165,10 +165,10 @@ fn ordinary_path(path: &OsStr) -> Option<OsString> {
     }
 }
 
-struct Apartment;
+pub(crate) struct Apartment;
 
 impl Apartment {
-    fn enter() -> io::Result<Self> {
+    pub fn enter() -> io::Result<Self> {
         // SAFETY: This initializes COM on the calling thread. The reserved pointer is null.
         status(unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) })?;
         Ok(Self)

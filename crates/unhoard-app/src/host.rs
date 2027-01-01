@@ -9,6 +9,7 @@ use unhoard_dupes::Group;
 
 use crate::change_journal::{ChangeJournal, Enlargement, JournalError, VolumeJournal};
 use crate::duplicates::{Finder, NoFinder, NoPreviewer, Previewer};
+use crate::programs::{NoPrograms, Programs};
 use crate::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
     ReviewDetails,
@@ -204,6 +205,11 @@ pub trait Host: Send + 'static {
     /// Who looks for duplicates, on a thread beside the one of the host.
     fn finder(&self) -> Box<dyn Finder> {
         Box::new(NoFinder)
+    }
+
+    /// Who lists the installed programs, on a thread beside the one of the host.
+    fn programs(&self) -> Box<dyn Programs> {
+        Box::new(NoPrograms)
     }
 
     /// Who makes the small pictures of the copies, on a thread of its own.

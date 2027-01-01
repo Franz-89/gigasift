@@ -204,8 +204,8 @@ Richiesto dall'utente. **[Utente]** I dettagli sono proposte.
 - **Elenco:** programmi registrati in Windows e app dello Store. Componenti di sistema, driver e librerie condivise (Visual C++, .NET e simili) sono visibili solo con un filtro e mai suggeriti.
 - **Dimensione:** misurata sulla cartella di installazione. Se manca o è troppo generica, si usa quella dichiarata con l'etichetta "dichiarata"; se manca anche quella, "sconosciuta".
 - **Ultimo uso:** ricavato dalle tracce di Windows, quindi indicativo. In assenza di dati si scrive "non rilevato", mai "mai usato".
-- **Suggerito se:** almeno 500 MB e fermo da 90 giorni, oppure non rilevato e installato da oltre 90 giorni.
-- **Esecuzione:** si avvia il disinstallatore del programma, con le sue finestre, uno alla volta. Le app dello Store non ne hanno uno: le rimuove Unhoard tramite Windows, con conferma e avanzamento propri. Poi si controlla che il programma non sia più registrato.
+- **Suggerito se:** almeno 500 MB e ultimo uso rilevato da almeno 90 giorni **[Utente, 2027-01-01]**. Senza una traccia d'uso il programma resta in elenco e non viene mai suggerito: in una misura su un PC reale solo 20 programmi su 82 ne avevano una.
+- **Esecuzione:** si avvia il disinstallatore del programma, con le sue finestre, uno alla volta e con i diritti normali dell'utente, anche se Unhoard è amministratore **[Utente, 2027-01-01]**. Se gli servono più diritti, li chiede lui a Windows. Le app dello Store non ne hanno uno: le rimuove Unhoard tramite Windows, con conferma e avanzamento propri. Poi si controlla che il programma non sia più registrato: la fine del processo non basta, perché molti disinstallatori avviano una copia di sé e terminano subito.
 - **Residui:** la cartella di installazione rimasta e le cartelle in `AppData` con corrispondenza esatta del nome sono proposte come "Da valutare" e vanno nel Cestino. Il registro di Windows non si tocca.
 - **Giochi:** prima di procedere, avviso di controllare i salvataggi.
 

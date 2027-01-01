@@ -6,6 +6,7 @@ pub mod duplicates;
 pub mod host;
 mod journal;
 pub mod map;
+pub mod programs;
 pub mod removal;
 mod rows;
 mod search;

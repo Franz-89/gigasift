@@ -1,0 +1,197 @@
+//! The programs installed on the computer, for the command line and the window.
+
+use std::cmp::Ordering;
+use std::sync::atomic::AtomicBool;
+
+use crate::display::printable;
+use crate::host::HostError;
+
+mod size;
+#[cfg(test)]
+mod tests;
+
+pub use size::measure;
+
+/// Goes to the thread that reads the programs, away from the [`Host`](crate::host::Host).
+pub trait Programs: Send {
+    /// In any order, each once. What cannot be removed from here in any way is left out.
+    /// Setting `cancel` gives [`HostError::Cancelled`].
+    fn list(&mut self, cancel: &AtomicBool) -> Result<Vec<Program>, HostError>;
+}
+
+pub(crate) struct NoPrograms;
+
+impl Programs for NoPrograms {
+    fn list(&mut self, _: &AtomicBool) -> Result<Vec<Program>, HostError> {
+        Err(HostError::Unsupported("no list of programs".into()))
+    }
+}
+
+/// A program as it was when it was listed, meaningful only to the host that issued it.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ProgramId {
+    /// Where the host finds it again.
+    key: String,
+    /// Of all that the system said about it: another one means that it has changed since.
+    fingerprint: u64,
+}
+
+impl ProgramId {
+    pub fn new(key: String, fingerprint: u64) -> Self {
+        Self { key, fingerprint }
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgramKind {
+    Program,
+    /// From the store of the system.
+    StoreApp,
+    /// What other programs need to work, such as a shared library or a driver.
+    Component,
+}
+
+/// Who removes a program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemovalWay {
+    /// Its own uninstaller, with its own windows.
+    Own,
+    /// The system, asked by Unhoard.
+    System,
+    /// Only the settings of the system, as how to start its uninstaller is not clear.
+    SettingsOnly,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Program {
+    pub id: ProgramId,
+    pub name: String,
+    pub publisher: Option<String>,
+    pub version: Option<String>,
+    /// The full path of its own folder, spelled as in the tree of a scan. `None` also where it is
+    /// not all text.
+    pub folder: Option<String>,
+    /// The size in bytes that the program says to have, often wrong.
+    pub declared: Option<u64>,
+    /// Unix seconds.
+    pub installed: Option<i64>,
+    /// Unix seconds, from the traces that the system keeps. `None` means that there is none, not
+    /// that the program was never used.
+    pub last_used: Option<i64>,
+    pub kind: ProgramKind,
+    pub removal: RemovalWay,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Space {
+    /// Allocated on the disk by the folder of the program.
+    Measured(u64),
+    /// Only what the program says.
+    Declared(u64),
+    #[default]
+    Unknown,
+}
+
+impl Space {
+    pub fn bytes(self) -> Option<u64> {
+        match self {
+            Self::Measured(bytes) | Self::Declared(bytes) => Some(bytes),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// A program with what was found out about it, ready to be shown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedProgram {
+    pub program: Program,
+    pub space: Space,
+}
+
+impl ListedProgram {
+    /// Texts come from whoever made the program, so what cannot be seen in them is spelled out.
+    pub fn new(mut program: Program, space: Space) -> Self {
+        program.name = printable(program.name.trim());
+        for text in [&mut program.publisher, &mut program.version] {
+            *text = text
+                .take()
+                .map(|text| printable(text.trim()))
+                .filter(|text| !text.is_empty());
+        }
+        Self { program, space }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ProgramColumn {
+    Name,
+    Publisher,
+    Space,
+    LastUsed,
+    Installed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProgramOrder {
+    pub column: ProgramColumn,
+    pub descending: bool,
+}
+
+impl Default for ProgramOrder {
+    fn default() -> Self {
+        Self {
+            column: ProgramColumn::Space,
+            descending: true,
+        }
+    }
+}
+
+/// What is not known comes last in both directions. Equal ones go by name, from A to Z.
+pub fn sort_programs(programs: &mut [ListedProgram], order: ProgramOrder) {
+    let name = |listed: &ListedProgram| listed.program.name.to_lowercase();
+    let directed = |ordering: Ordering| {
+        if order.descending {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    };
+    programs.sort_by(|a, b| {
+        let (one, other) = (&a.program, &b.program);
+        let by_column = match order.column {
+            ProgramColumn::Name => directed(name(a).cmp(&name(b))),
+            ProgramColumn::Publisher => {
+                let publisher = |program: &Program| {
+                    let publisher = program.publisher.as_ref();
+                    publisher.map(|text| text.to_lowercase())
+                };
+                known_first(publisher(one), publisher(other), directed)
+            }
+            ProgramColumn::Space => known_first(a.space.bytes(), b.space.bytes(), directed),
+            ProgramColumn::LastUsed => known_first(one.last_used, other.last_used, directed),
+            ProgramColumn::Installed => known_first(one.installed, other.installed, directed),
+        };
+        by_column
+            .then_with(|| name(a).cmp(&name(b)))
+            .then_with(|| one.id.key.cmp(&other.id.key))
+    });
+}
+
+fn known_first<T: Ord>(
+    a: Option<T>,
+    b: Option<T>,
+    directed: impl Fn(Ordering) -> Ordering,
+) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => directed(a.cmp(&b)),
+        (a, b) => b.is_some().cmp(&a.is_some()),
+    }
+}
