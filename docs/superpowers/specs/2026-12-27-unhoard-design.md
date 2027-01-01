@@ -228,7 +228,7 @@ Moderna come quella di RustTaskManager **[Utente]**: stessi colori, metriche, ve
 ```
 
 - **Cartelle:** albero ordinabile, con percentuale rispetto al totale analizzato, uguale per tutte le righe. Menu contestuale: apri in Esplora file, copia percorso, elimina, zip, comprimi sul posto, ignora.
-- **Mappa:** rettangoli proporzionali allo spazio, colorati per tipo di file; clic per selezionare, doppio clic per entrare. La selezione è la stessa di Cartelle.
+- **Mappa:** rettangoli proporzionali allo spazio, colorati per tipo di file; clic per vedere i dettagli, casella, `Spazio` o `Ctrl+clic` per selezionare, doppio clic per entrare **[Utente, 2027-01-01]**. La selezione è la stessa di Cartelle.
 - **Suggerimenti:** gruppi per livello, con motivo, spazio e casella.
 - **Duplicati:** gruppi ordinati per spazio recuperabile, con percorsi, date e anteprima per le immagini.
 - **Programmi:** tabella con dimensione, ultimo uso, data di installazione e `Disinstalla`. Qui non si usano le caselle: si procede uno alla volta.

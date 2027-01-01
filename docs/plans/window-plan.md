@@ -667,14 +667,14 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Manca al motore della finestra** — Tipo di un file dalla sua estensione, disposizione dei rettangoli e ricerca di quello sotto il puntatore, impostazioni salvate.
 - **Rischi principali** — Mappa lenta su cartelle grandi, selezione diversa tra le schede, impostazioni danneggiate, registro ingrandito senza consenso e colori poco leggibili.
 
-- [ ] **Passo preliminare:** Dettagliare questa tappa in questo piano, mostrarla e farla approvare all'utente.
+- [x] **Passo preliminare:** Dettagliare questa tappa in questo piano, mostrarla e farla approvare all'utente.
 
 ### Decisioni della tappa
 
 - **Ordine** — Prima le impostazioni, poi la mappa. Così `Ignora sempre` e le soglie, attese dalle tappe 3 e 4, arrivano per prime.
 - **Scheda Mappa** — Sta tra `Cartelle` e `Suggerimenti` e mostra la cartella in cui ci si trova. Ogni sottocartella è un riquadro con il suo nome e dentro i suoi elementi, per un solo livello. Il resto si vede entrando.
 - **Elementi piccoli** — Quelli troppo piccoli per essere visti o toccati si raccolgono in un solo riquadro `Altri N elementi`, con la loro somma. I riquadri disegnati hanno un limite fisso, anche in cartelle con centinaia di migliaia di file.
-- **Clic** — Un clic rende corrente il riquadro e ne mostra sotto nome, spazio, tipo e data. La spunta si mette con la casella del dettaglio, con `Spazio` o con `Ctrl+clic`, così un clic per curiosare non sceglie nulla da eliminare. Cambia la specifica, che chiedeva il clic per selezionare.
+- **Clic** — Un clic rende corrente il riquadro e ne mostra sotto nome, spazio, tipo e data. La spunta si mette con la casella del dettaglio, con `Spazio` o con `Ctrl+clic`, così un clic per curiosare non sceglie nulla da eliminare. Approvato dall’utente il 2027-01-01, al posto del clic per selezionare.
 - **Entrare e uscire** — Doppio clic o `Invio` entra, il percorso in alto e `Backspace` tornano indietro. `Cartelle` e `Mappa` conservano la stessa posizione e la stessa selezione.
 - **Colori** — Otto tipi: video, immagini, audio, documenti, archivi, programmi, file di Windows e altro. La legenda li nomina e il dettaglio scrive il tipo, quindi il colore non è mai l'unica informazione. A contrasto elevato restano soltanto bordi e testi.
 - **Pagina delle impostazioni** — Si apre da un pulsante nella barra in alto. Ogni modifica vale e si salva subito, e un pulsante riporta ai valori iniziali.
