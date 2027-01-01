@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 
 use super::support::{Call, Find, Harness, Refresh, opened, target, tree};
 use unhoard_app::duplicates::{
-    Blocked, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, FindStep,
+    Blocked, CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, FindStep, Picture,
 };
 use unhoard_app::removal::RemovalMode;
 use unhoard_app::suggest::Suggestions;
@@ -327,4 +327,54 @@ fn the_groups_of_the_chosen_copies_reach_the_engine() {
         (groups[0].members.len(), groups[0].recoverable),
         (2, 3 * MIB)
     );
+}
+
+#[test]
+fn only_the_last_copy_asked_for_is_previewed() {
+    let mut h = ready(1);
+    let found = find(&mut h, None).id;
+    let ask = |group, copy| {
+        let of = CopyId { found, group, copy };
+        (
+            of,
+            Command::Preview {
+                of,
+                width: 9,
+                height: 9,
+            },
+        )
+    };
+    let previewing = |h: &Harness| {
+        let Call::Previewing(file, answer) = h.calls.recv().unwrap() else {
+            panic!("expected a preview");
+        };
+        (file, answer)
+    };
+    let (first, command) = ask(0, 0);
+    h.submit(command);
+    let (file, answer) = previewing(&h);
+    assert_eq!(file.parts, [&b"root"[..], b"first"]);
+    assert_eq!(file.size, 3 * MIB);
+
+    // The second copy is not known before its group is opened.
+    h.submit(ask(0, 1).1);
+    h.submit(ask(1, 0).1);
+    h.submit(open(found, 0, true));
+    let _ = self::found(&mut h);
+    let (last, command) = ask(0, 1);
+    h.submit(command);
+    h.submit(open(found, 1, true));
+    let _ = self::found(&mut h);
+    let picture = Picture {
+        width: 1,
+        height: 1,
+        pixels: vec![0; 4],
+    };
+    answer.send(Some(picture)).unwrap();
+    h.until(|event| matches!(event, Event::Preview { of, picture: Some(_) } if *of == first));
+    let (file, answer) = previewing(&h);
+    assert_eq!(file.parts, [&b"root"[..], b"folder", b"second"]);
+    // A panic is no more than a file without a picture.
+    drop(answer);
+    h.until(|event| matches!(event, Event::Preview { of, picture: None } if *of == last));
 }

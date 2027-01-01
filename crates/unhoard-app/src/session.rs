@@ -8,7 +8,7 @@ use std::thread::Thread;
 
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
-use crate::duplicates::{Duplicates, DuplicatesId, FindStep};
+use crate::duplicates::{CopyId, Duplicates, DuplicatesId, FindStep, Picture};
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::journal::JournalPage;
 use crate::removal::{
@@ -109,6 +109,13 @@ pub enum Command {
         index: u32,
         open: bool,
         viewport: Viewport,
+    },
+    /// Asks for the image in one copy, no larger than this. A folder gets no answer, and neither
+    /// does a copy of which another is asked before its turn comes.
+    Preview {
+        of: CopyId,
+        width: u32,
+        height: u32,
     },
     /// Does nothing to the last copy that is not checked.
     ToggleCopy {
@@ -294,6 +301,11 @@ pub enum Event {
     Duplicates {
         id: DuplicatesId,
         state: Duplicates,
+    },
+    /// `None` if there is nothing to show of it.
+    Preview {
+        of: CopyId,
+        picture: Option<Arc<Picture>>,
     },
     SaveFinished {
         saved_at: Option<i64>,
@@ -855,6 +867,11 @@ impl WindowApp {
                 {
                     continue;
                 }
+                Event::Preview { of, .. }
+                    if self.find.as_ref().is_none_or(|(open, _)| *open != of.found) =>
+                {
+                    continue;
+                }
                 Event::ResultPage(page)
                     if self
                         .view
@@ -948,7 +965,10 @@ impl WindowApp {
 
     fn apply(&mut self, event: &Event) {
         match event {
-            Event::ActionSpace | Event::RowPath { .. } | Event::Covered(_) => {}
+            Event::ActionSpace
+            | Event::RowPath { .. }
+            | Event::Preview { .. }
+            | Event::Covered(_) => {}
             Event::Volumes { listing, elevated } => {
                 self.view.volumes = listing.clone();
                 self.view.elevated = *elevated;

@@ -23,17 +23,17 @@ use crate::reparse::{is_away, is_cloud};
 
 /// What says how the content of a file is to be got from what the disk holds.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
-struct Form {
+pub(super) struct Form {
     /// The tag of its reparse point, if it has one.
-    point: Option<u32>,
+    pub point: Option<u32>,
     /// Compressed into a stream of its own, which need not show as a reparse point.
     in_place: bool,
     /// Not all of its content is here: see [`is_away`].
-    away: bool,
+    pub away: bool,
 }
 
 impl Form {
-    fn of(file: &File) -> io::Result<Self> {
+    pub fn of(file: &File) -> io::Result<Self> {
         let attributes = basic_info(file)?.FileAttributes;
         let point = if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
             None

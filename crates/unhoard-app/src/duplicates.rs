@@ -1,5 +1,6 @@
 //! Which duplicates are shown first, and which groups one operation can take from.
 
+mod preview;
 mod seek;
 
 use std::cmp::Reverse;
@@ -9,6 +10,8 @@ use std::iter::successors;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Report};
 
+pub use preview::{CopyFile, CopyId, Picture, Previewer};
+pub(crate) use preview::{NoPreviewer, Previews, Wanted};
 pub use seek::{
     Blocked, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, DuplicatesSummary, FindStep,
     Finder, SearchNotes, Sought,

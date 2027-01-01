@@ -16,7 +16,7 @@ use unhoard_core::{
 use unhoard_dupes::Group;
 
 use crate::display::display_name;
-use crate::duplicates::{self, Duplicates, DuplicatesId};
+use crate::duplicates::{self, CopyId, Duplicates, DuplicatesId, Previews, Wanted};
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::journal::JournalPage;
 use crate::removal::{
@@ -100,6 +100,7 @@ pub(crate) fn start(
                     seeking: None,
                     found: None,
                     finding: None,
+                    previews: None,
                     duplicates: None,
                     duplicates_viewport: FIRST_PAGE,
                     suggestion_viewport: FIRST_PAGE,
@@ -282,6 +283,8 @@ struct Worker<'a> {
     seeking: Option<Seeking<SuggestId, Seen>>,
     found: Option<(SuggestId, Found)>,
     finding: Option<Seeking<DuplicatesId, duplicates::Seen>>,
+    /// Started by the first question.
+    previews: Option<Previews>,
     duplicates: Option<(DuplicatesId, duplicates::Found)>,
     duplicates_viewport: Viewport,
     suggestion_viewport: Viewport,
@@ -333,6 +336,7 @@ impl Worker<'_> {
         while !self.shared.closed.load(Ordering::Acquire) {
             self.follow_seeking();
             self.follow_finding();
+            self.follow_previews();
             if let Some(action) = next
                 .take()
                 .or_else(|| self.events.take_action(self.shared, &inbox))
@@ -834,6 +838,40 @@ impl Worker<'_> {
         }
     }
 
+    fn preview(&mut self, of: CopyId, width: u32, height: u32) {
+        let found = self.duplicates.as_ref().filter(|(id, _)| *id == of.found);
+        let outcome = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref());
+        let (Some((_, found)), Some(outcome)) = (found, outcome) else {
+            return;
+        };
+        let Some(file) = found.file(&outcome.tree, of.group, of.copy) else {
+            return;
+        };
+        if self.previews.is_none() {
+            let worker = thread::current();
+            let wake = move || worker.unpark();
+            self.previews = Previews::start(self.host.previewer(), wake).ok();
+        }
+        if let Some(previews) = &self.previews {
+            previews.ask(Wanted {
+                of,
+                file,
+                width,
+                height,
+            });
+        }
+    }
+
+    fn follow_previews(&mut self) {
+        let made = self
+            .previews
+            .iter()
+            .flat_map(|previews| previews.made.try_iter());
+        for (of, picture) in made.collect::<Vec<_>>() {
+            self.emit(Event::Preview { of, picture });
+        }
+    }
+
     fn emit_duplicates(&mut self, id: DuplicatesId, viewport: Viewport) {
         if let Some((_, found)) = self.duplicates.as_ref().filter(|(open, _)| *open == id)
             && let Some(outcome) = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref())
@@ -989,6 +1027,7 @@ impl Worker<'_> {
                 self.set_group_open(id, index, open);
                 self.emit_duplicates(id, viewport);
             }
+            Command::Preview { of, width, height } => self.preview(of, width, height),
             Command::ToggleCopy { id, group, copy } if self.active(action.session) => {
                 self.toggle_copies(id, group, Some(copy));
             }

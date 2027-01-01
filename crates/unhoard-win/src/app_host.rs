@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use unhoard_actions::{History, Irrevocable, Place, Request, read_journal};
 use unhoard_app::display::printable;
-use unhoard_app::duplicates::Finder;
+use unhoard_app::duplicates::{Finder, Previewer};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget,
     SkippedVolume, VolumeInfo, VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
@@ -34,6 +34,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 use crate::act::places::system::{names_volume, same_name};
+use crate::act::preview::WinPreviewer;
 use crate::act::{
     ChangedRoot, Operated, Receipt, WinPlatform, journal_path, places::protected_places,
 };
@@ -482,6 +483,10 @@ impl Host for WinHost {
 
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(WinSuggester(self.scanned_root.clone()))
+    }
+
+    fn previewer(&self) -> Box<dyn Previewer> {
+        Box::new(WinPreviewer)
     }
 
     fn finder(&self) -> Box<dyn Finder> {

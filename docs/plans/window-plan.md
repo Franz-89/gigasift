@@ -639,11 +639,11 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 4.4: Anteprima delle immagini
 
-- **File** — Crea `crates/unhoard-win/src/preview.rs`. Modifica `crates/unhoard-ui/src/background.rs`.
+- **File** — Crea `crates/unhoard-win/src/act/preview.rs`. Modifica `crates/unhoard-app/src/{duplicates/seek,session,worker}.rs`. Il thread della finestra che la chiede arriva col task 4.5.
 - **Produce** Un'immagine ridotta posseduta per la riga corrente, con i componenti di Windows, annullata quando la riga cambia.
 
-- [ ] **Passo 1:** Provare su immagini create dal test: formato valido, file troncato, dimensioni dichiarate enormi, file cambiato e segnaposto cloud, che non viene letto.
-- [ ] **Passo 2:** Commit `Preview the image of a copy`.
+- [x] **Passo 1:** Provare su immagini create dal test: formato valido, file troncato, dimensioni dichiarate enormi, file cambiato e segnaposto cloud, che non viene letto.
+- [x] **Passo 2:** Commit `Preview the image of a copy`.
 
 ### Task 4.5: Scheda Duplicati
 
