@@ -2,10 +2,13 @@
 
 use super::support::{CLOUD, Call, Harness, InUse, Refresh, opened, target, tree};
 use unhoard_app::removal::RemovalMode;
+use unhoard_app::settings::{Amount, SettingChange, SettingsNotice};
 use unhoard_app::suggest::{
     SeekStep, SuggestId, Suggested, SuggestionPage, SuggestionRow, Suggestions,
 };
-use unhoard_app::{CheckState, Command, Event, Problem, SortColumn, SortOrder, Submit, Viewport};
+use unhoard_app::{
+    CheckState, Command, Event, Problem, SortColumn, SortOrder, Submit, ToIgnore, Viewport,
+};
 use unhoard_core::tree::Tree;
 use unhoard_rules::{Level, RuleId};
 
@@ -400,4 +403,111 @@ fn a_suggested_zip_leaves_the_selection_alone_and_waits_for_what_goes_first() {
     let view = h.until(|event| matches!(event, Event::ReviewFinished { .. }));
     assert!(matches!(view.suggestions, Suggestions::Found(_)));
     assert_eq!(selected(&mut h), (1, MIB));
+}
+
+fn row_to_ignore(h: &Harness, name: &str) -> Command {
+    Command::Ignore(ToIgnore::Row(h.row(name).key))
+}
+
+fn ignored(h: &mut Harness) -> Vec<String> {
+    let view = h.until(|event| matches!(event, Event::Ignored { .. }));
+    view.settings.ignored().to_vec()
+}
+
+#[test]
+fn an_ignored_item_leaves_its_suggestion_and_the_selection() {
+    let mut h = ready(1);
+    let page = suggestions(&mut h);
+    let id = page.id;
+    h.submit(open(id, true));
+    found(&mut h);
+    // The largest is the first.
+    h.submit(Command::Ignore(ToIgnore::Suggested {
+        id,
+        index: 0,
+        item: 0,
+    }));
+    let path = ["root", "Temp", "large"].join(std::path::MAIN_SEPARATOR_STR);
+    assert_eq!(ignored(&mut h), [path]);
+
+    let page = found(&mut h);
+    assert!(page.summary.ignored);
+    assert_eq!((page.summary.safe, page.total), (MIB, 3));
+    let SuggestionRow::Item { item, name, .. } = &page.rows[2] else {
+        panic!("{:?}", page.rows);
+    };
+    assert_eq!((*item, name.as_str()), (1, "small"), "its number stays");
+    assert_eq!(selected(&mut h), (1, MIB));
+    // The number of the one that left is of nobody.
+    toggle(&mut h, id, 0, Some(0));
+    assert_eq!(selected(&mut h), (1, MIB));
+    toggle(&mut h, id, 0, Some(1));
+    assert_eq!(selected(&mut h), (0, 0));
+
+    // The next search does not find it either.
+    let page = suggestions(&mut h);
+    assert!(page.summary.ignored);
+    assert_eq!(page.summary.safe, MIB);
+    assert_eq!(selected(&mut h), (1, MIB));
+}
+
+#[test]
+fn a_suggestion_that_is_all_ignored_goes_and_what_holds_it_too() {
+    let mut h = ready(1);
+    suggestions(&mut h);
+    let ignore = row_to_ignore(&h, "Temp");
+    h.submit(ignore);
+    assert_eq!(ignored(&mut h).len(), 1);
+    let page = found(&mut h);
+    assert_eq!((page.total, page.summary.safe), (0, 0));
+    assert_eq!(selected(&mut h), (0, 0));
+}
+
+#[test]
+fn what_cannot_be_named_is_not_ignored() {
+    let mut h = ready_with(1, tree(&[(2, 1, b"\xed\xa0\x80", false, MIB)]));
+    let row = h.app.view().page.unwrap().rows[0].key;
+    h.submit(Command::Ignore(ToIgnore::Row(row)));
+    let view = h.until(|event| matches!(event, Event::Ignored { path: None, .. }));
+    assert_eq!(view.settings_notice, Some(SettingsNotice::NotIgnored));
+    assert!(view.settings.ignored().is_empty());
+}
+
+#[test]
+fn a_new_threshold_stops_the_search_and_hides_what_was_found() {
+    let mut h = ready(1);
+    h.submit(Command::Suggest { limit: 9 });
+    let answer = asked(&h);
+    let change = SettingChange::Amount(Amount::LargeFileDays, 1000);
+    h.app.change_setting(change);
+    answer.send(InUse::No).unwrap();
+    assert_eq!(h.app.view().suggestions, Suggestions::None);
+
+    suggestions(&mut h);
+    assert_eq!(selected(&mut h), (2, 4 * MIB));
+    // The size of the duplicates is nothing to the rules.
+    let change = SettingChange::Amount(Amount::DuplicateSize, 5 * MIB);
+    h.app.change_setting(change);
+    assert!(matches!(h.app.view().suggestions, Suggestions::Found(_)));
+    h.app.change_setting(SettingChange::Reset);
+    assert_eq!(h.app.view().suggestions, Suggestions::None);
+}
+
+#[test]
+fn a_new_search_first_takes_back_what_the_last_one_checked() {
+    let mut h = ready(1);
+    suggestions(&mut h);
+    let other = h.row("other").key;
+    h.submit(Command::ToggleChecked {
+        row: other,
+        make_current: false,
+    });
+    h.until(|event| matches!(event, Event::Page { selection, .. } if selection.count == 3));
+    h.submit(Command::Suggest { limit: 9 });
+    let answer = asked(&h);
+    assert_eq!(selected(&mut h), (1, 2 * MIB), "what was checked by hand");
+    // Now they are not known to be safe.
+    answer.send(InUse::Unknown).unwrap();
+    assert_eq!(found(&mut h).summary.preselected, 0);
+    assert_eq!(selected(&mut h), (1, 2 * MIB));
 }

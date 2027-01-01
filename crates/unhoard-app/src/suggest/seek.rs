@@ -16,14 +16,17 @@ use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan};
 use crate::selection::{CheckState, Selection};
 use crate::session::Problem;
+use crate::settings::{Limits, Settings};
 use crate::text::Locale;
 
 /// Goes to the thread that looks for suggestions, away from the [`Host`].
 pub trait Suggester: Send {
-    /// What is known of the scan. Cancelling `stop` also ends an answer that takes long.
+    /// What is known of the scan, for rules that keep to `limits`. Cancelling `stop` also ends
+    /// an answer that takes long.
     fn facts(
         &self,
         scan: &OpenedScan,
+        limits: Limits,
         stop: Arc<Progress>,
     ) -> Result<Box<dyn SuggestionFacts>, HostError>;
 }
@@ -50,6 +53,7 @@ impl Suggester for NoSuggester {
     fn facts(
         &self,
         _: &OpenedScan,
+        _: Limits,
         _: Arc<Progress>,
     ) -> Result<Box<dyn SuggestionFacts>, HostError> {
         Err(HostError::Unsupported("no suggestions".into()))
@@ -107,6 +111,8 @@ pub struct SuggestionSummary {
     pub cloud_drive: bool,
     /// If not, a project may be versioned from above the folder, out of sight.
     pub whole_volume: bool,
+    /// Something in what was scanned was left out because the user ignores it.
+    pub ignored: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -162,6 +168,10 @@ pub(crate) struct Found {
     summary: SuggestionSummary,
     /// The largest first, for each suggestion.
     nodes: Vec<Vec<NodeId>>,
+    /// The number each of them is known by outside, which stays when another is left out.
+    numbers: Vec<Vec<u32>>,
+    /// The suggestions of which nothing is left.
+    gone: Vec<bool>,
     open: Vec<bool>,
     rows: Vec<Place>,
 }
@@ -174,8 +184,12 @@ enum Place {
 }
 
 impl Found {
-    fn new(tree: &Tree, settled: Settled, facts: &dyn SuggestionFacts) -> Self {
+    fn new(tree: &Tree, settled: Settled, facts: &dyn SuggestionFacts, ignored: bool) -> Self {
         let suggestions = &settled.outcome.suggestions;
+        let nodes: Vec<_> = suggestions
+            .iter()
+            .map(|suggestion| largest_first(tree, &suggestion.nodes))
+            .collect();
         let mut found = Self {
             summary: SuggestionSummary {
                 safe: sum(suggestions, Level::Safe),
@@ -185,11 +199,14 @@ impl Found {
                 not_estimated: settled.not_estimated as u64,
                 cloud_drive: facts.cloud_drive(),
                 whole_volume: facts.whole_volume(),
+                ignored,
             },
-            nodes: suggestions
+            numbers: nodes
                 .iter()
-                .map(|suggestion| largest_first(tree, &suggestion.nodes))
+                .map(|nodes| (0..nodes.len() as u32).collect())
                 .collect(),
+            nodes,
+            gone: vec![false; suggestions.len()],
             open: vec![false; suggestions.len()],
             rows: Vec::new(),
             settled,
@@ -203,7 +220,7 @@ impl Found {
         for level in [Level::Safe, Level::Review, Level::Info] {
             let suggestions = self.settled.outcome.suggestions.iter().enumerate();
             let mut of_level = suggestions
-                .filter(|(_, suggestion)| suggestion.level == level)
+                .filter(|&(index, suggestion)| suggestion.level == level && !self.gone[index])
                 .peekable();
             if of_level.peek().is_some() {
                 self.rows.push(Place::Level(level));
@@ -244,6 +261,63 @@ impl Found {
         }
     }
 
+    /// Takes back what [`Self::preselect`] does.
+    pub fn unselect(&self, tree: &Tree, selection: &mut Selection) {
+        for (index, suggestion) in self.settled.outcome.suggestions.iter().enumerate() {
+            if suggestion.level == Level::Safe && self.checkable(index) {
+                // A folder around one that the user checked by hand stays.
+                let _ = selection.remove_all(tree, &self.nodes[index]);
+            }
+        }
+    }
+
+    /// The node of an item that is shown.
+    pub fn item(&self, index: u32, item: u32) -> Option<NodeId> {
+        let at = self
+            .numbers
+            .get(index as usize)?
+            .binary_search(&item)
+            .ok()?;
+        Some(self.nodes[index as usize][at])
+    }
+
+    /// Drops what is, holds or lies in `ignored`, as the rules do, also from the selection.
+    pub fn leave_out(&mut self, tree: &Tree, selection: &mut Selection, ignored: NodeId) {
+        let lies_in = |node, folder| {
+            std::iter::successors(Some(node), |&node| tree.parent(node)).any(|node| node == folder)
+        };
+        let touched = |node: &NodeId| lies_in(*node, ignored) || lies_in(ignored, *node);
+        self.summary.ignored = true;
+        for (index, suggestion) in self.settled.outcome.suggestions.iter_mut().enumerate() {
+            let nodes = &mut self.nodes[index];
+            // What a zip saves is known of all of it together.
+            let whole = suggestion.action == Action::Zip
+                && nodes.iter().chain(&suggestion.after).any(touched);
+            let (out, left): (Vec<_>, Vec<_>) = std::iter::zip(&*nodes, &self.numbers[index])
+                .map(|(&node, &number)| (node, number))
+                .partition(|(node, _)| whole || touched(node));
+            if out.is_empty() {
+                continue;
+            }
+            let out: Vec<_> = out.into_iter().map(|(node, _)| node).collect();
+            if matches!(suggestion.action, Action::Delete | Action::Choose) {
+                let _ = selection.remove_all(tree, &out);
+            }
+            let bytes = out.iter().map(|&node| tree.totals(node).allocated).sum();
+            suggestion.bytes = suggestion.bytes.saturating_sub(bytes);
+            (*nodes, self.numbers[index]) = left.into_iter().unzip();
+            if nodes.is_empty() {
+                suggestion.bytes = 0;
+                self.gone[index] = true;
+            }
+        }
+        let suggestions = &self.settled.outcome.suggestions;
+        self.summary.safe = sum(suggestions, Level::Safe);
+        self.summary.review = sum(suggestions, Level::Review);
+        self.summary.info = sum(suggestions, Level::Info);
+        self.place_rows();
+    }
+
     /// Of a whole suggestion or of one item. Fails with the checked folder around it.
     pub fn toggle(
         &self,
@@ -257,8 +331,8 @@ impl Found {
             return Ok(());
         };
         match item {
-            Some(item) => match nodes.get(item as usize) {
-                Some(&node) => selection.toggle(tree, node),
+            Some(item) => match self.item(index as u32, item) {
+                Some(node) => selection.toggle(tree, node),
                 None => Ok(()),
             },
             None if selection.check_all(tree, nodes) == CheckState::Checked => {
@@ -321,7 +395,8 @@ impl Found {
                 },
                 suggestions: suggestions
                     .iter()
-                    .filter(|suggestion| suggestion.level == level)
+                    .zip(&self.gone)
+                    .filter(|(suggestion, gone)| suggestion.level == level && !**gone)
                     .count() as u64,
             },
             Place::Suggestion(index) => {
@@ -338,7 +413,7 @@ impl Found {
                     level: suggestion.level,
                     action: suggestion.action,
                     bytes: suggestion.bytes,
-                    items: suggestion.nodes.len() as u64,
+                    items: self.nodes[index].len() as u64,
                     waits_for: suggestion.after.len() as u64,
                     evidence: suggestion.evidence,
                     synced: suggestion.synced,
@@ -350,7 +425,7 @@ impl Found {
                 let path: Vec<_> = tree.path(node).into_iter().map(<[u8]>::to_vec).collect();
                 SuggestionRow::Item {
                     suggestion: index as u32,
-                    item: item as u32,
+                    item: self.numbers[index][item],
                     check: match selection {
                         Some(selection) if self.checkable(index) => {
                             selection.check_node(tree, node, locale)
@@ -387,6 +462,7 @@ pub(crate) enum Seen {
 pub(crate) fn run(
     suggester: Box<dyn Suggester>,
     scan: Arc<OpenedScan>,
+    settings: &Settings,
     stop: Arc<Progress>,
     seen: &Sender<Seen>,
     wake: impl Fn(),
@@ -401,14 +477,16 @@ pub(crate) fn run(
             .as_ref()
             .ok_or(HostError::Unsupported("no tree".into()))?
             .tree;
-        let facts = suggester.facts(&scan, Arc::clone(&stop))?;
+        let limits = settings.limits(tree);
+        let ignored = !limits.ignored.is_empty();
+        let facts = suggester.facts(&scan, limits, Arc::clone(&stop))?;
         let settled = seek(
             tree,
             facts.as_ref(),
             || stop.is_cancelled(),
             |step| tell(Seen::Step(step)),
         );
-        Ok(settled.map(|settled| Found::new(tree, settled, facts.as_ref())))
+        Ok(settled.map(|settled| Found::new(tree, settled, facts.as_ref(), ignored)))
     }))
     .unwrap_or_else(|_| Err(HostError::ReadFailed("the search failed".into())));
     drop(scan);

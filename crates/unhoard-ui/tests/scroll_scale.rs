@@ -10,6 +10,7 @@ use unhoard_app::duplicates::{Duplicates, Finder, Sought};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, ScanSignals, ScanTarget, VolumeListing,
 };
+use unhoard_app::settings::Limits;
 use unhoard_app::suggest::{Suggester, SuggestionFacts, Suggestions};
 use unhoard_app::text::Locale;
 use unhoard_app::{
@@ -66,6 +67,7 @@ impl Suggester for Busy {
     fn facts(
         &self,
         _: &OpenedScan,
+        _: Limits,
         stop: Arc<Progress>,
     ) -> Result<Box<dyn SuggestionFacts>, HostError> {
         Ok(Box::new(Busy(stop)))
@@ -103,6 +105,7 @@ impl Finder for Busy {
         &self,
         scan: &OpenedScan,
         _: Option<NodeId>,
+        _: &Limits,
         progress: &Progress,
     ) -> Result<Sought, HostError> {
         read_until_stopped(&scan.outcome.as_ref().unwrap().tree, progress);

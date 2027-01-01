@@ -236,6 +236,7 @@ fn a_queued_query_after_an_unsuccessful_open_does_not_survive_retry() {
                     review_id: None,
                     suggest_id: None,
                     duplicates_id: None,
+                    settings: Arc::default(),
                 })
                 .is_ok()
         );

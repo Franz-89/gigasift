@@ -697,9 +697,9 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **File** — Modifica `crates/unhoard-app/src/{suggest,duplicates,worker}.rs`, `crates/unhoard-win/src/{app_suggest,app_duplicates}.rs` e i testi.
 - **Produce** Soglie e dimensione minima scelte dall'utente, `Command::Ignore` e `Command::StopIgnoring`. I percorsi ignorati si cercano nell'albero a ogni ricerca.
 
-- [ ] **Passo 1:** Provare che i motivi mostrino le soglie scelte, che un elemento ignorato e il suo contenuto manchino da entrambe le ricerche, che un percorso sparito non dia errore e che la CLI dia gli stessi risultati di prima.
-- [ ] **Passo 2:** Implementare. Cambiare una soglia o ignorare un elemento toglie i risultati ormai vecchi e propone una nuova ricerca, senza toccare la selezione fatta a mano.
-- [ ] **Passo 3:** Commit `Search with the chosen thresholds`.
+- [x] **Passo 1:** Provare che i motivi mostrino le soglie scelte, che un elemento ignorato e il suo contenuto manchino da entrambe le ricerche, che un percorso sparito non dia errore e che la CLI dia gli stessi risultati di prima.
+- [x] **Passo 2:** Implementare. Cambiare una soglia o ignorare un elemento toglie i risultati ormai vecchi e propone una nuova ricerca, senza toccare la selezione fatta a mano.
+- [x] **Passo 3:** Commit `Search with the chosen thresholds`.
 
 ### Task 5.3: Pagina delle impostazioni
 

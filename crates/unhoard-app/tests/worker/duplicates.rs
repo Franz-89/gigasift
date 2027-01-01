@@ -7,9 +7,10 @@ use unhoard_app::duplicates::{
     Blocked, CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, FindStep, Picture,
 };
 use unhoard_app::removal::RemovalMode;
+use unhoard_app::settings::{Amount, SettingChange};
 use unhoard_app::suggest::Suggestions;
 use unhoard_app::{
-    CheckState, Command, Event, Problem, RowKey, SortColumn, SortOrder, Submit, Viewport,
+    CheckState, Command, Event, Problem, RowKey, SortColumn, SortOrder, Submit, ToIgnore, Viewport,
 };
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::KeepReason;
@@ -385,4 +386,66 @@ fn only_the_last_copy_asked_for_is_previewed() {
     // A panic is no more than a file without a picture.
     drop(answer);
     h.until(|event| matches!(event, Event::Preview { of, picture: None } if *of == last));
+}
+
+#[test]
+fn a_search_keeps_to_the_smallest_size_and_to_what_is_ignored() {
+    let mut h = ready(1);
+    assert_eq!(find(&mut h, None).summary.groups, 2);
+    let change = SettingChange::Amount(Amount::DuplicateSize, 2 * MIB);
+    h.app.change_setting(change);
+    assert_eq!(h.app.view().duplicates, Duplicates::None);
+    let page = find(&mut h, None);
+    assert_eq!(
+        (page.summary.groups, page.summary.notes.ignored),
+        (1, false)
+    );
+
+    let folder = h.row("folder").key;
+    h.submit(Command::Ignore(ToIgnore::Row(folder)));
+    let view = h.until(|event| matches!(event, Event::Ignored { .. }));
+    assert_eq!(view.duplicates, Duplicates::None);
+    let page = find(&mut h, None);
+    assert_eq!((page.summary.groups, page.summary.notes.ignored), (0, true));
+    assert!(!page.summary.notes.nothing_searched);
+
+    // The folder itself is not even read.
+    h.submit(Command::FindDuplicates {
+        within: Some(folder),
+        limit: 9,
+    });
+    let notes = found(&mut h).summary.notes;
+    assert!(notes.ignored && notes.nothing_searched);
+}
+
+#[test]
+fn chosen_copies_are_compared_even_when_their_groups_are_no_longer_shown() {
+    let mut h = ready(1);
+    let id = find(&mut h, None).id;
+    h.submit(Command::ToggleOtherCopies {
+        id,
+        group: 0,
+        clear: None,
+    });
+    found(&mut h);
+    let change = SettingChange::Amount(Amount::DuplicateSize, 9 * MIB);
+    h.app.change_setting(change);
+    assert_eq!(h.app.view().duplicates, Duplicates::None);
+    // Nor does a search that is stopped make them forgotten.
+    h.submit(FIND);
+    let (_, go_on) = finding(&h);
+    h.submit(Command::CancelDuplicates);
+    go_on.send(Find::Done).unwrap();
+
+    let generation = h.app.view().scan.unwrap().generation;
+    h.submit(Command::Review {
+        generation,
+        mode: RemovalMode::Recycle,
+        row_if_empty: None,
+        limit: 9,
+    });
+    let Call::KeptCopies(groups) = h.calls.recv().unwrap() else {
+        panic!("expected the groups");
+    };
+    assert_eq!(groups.len(), 1);
 }

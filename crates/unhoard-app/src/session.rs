@@ -16,7 +16,7 @@ use crate::removal::{
 };
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::selection::SelectionSummary;
-use crate::settings::{Saver, SettingChange, Settings, SettingsNotice};
+use crate::settings::{Amount, MOST_IGNORED, Saver, SettingChange, Settings, SettingsNotice};
 use crate::suggest::{SeekStep, SuggestId, Suggestions};
 use crate::text::{Locale, TextKey, text};
 use crate::worker::{ProgressClock, Publisher};
@@ -150,6 +150,9 @@ pub enum Command {
         follow_up: FollowUp,
         limit: u16,
     },
+    /// Never suggests an item or what it holds again, nor looks for copies there. Answered by
+    /// [`Event::Ignored`].
+    Ignore(ToIgnore),
     Navigate(RowMove),
     OpenBranch {
         row: Option<RowKey>,
@@ -158,6 +161,17 @@ pub enum Command {
     RowPath {
         row: RowKey,
         action: PathAction,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToIgnore {
+    Row(RowKey),
+    /// An item of a suggestion.
+    Suggested {
+        id: SuggestId,
+        index: u32,
+        item: u32,
     },
 }
 
@@ -327,6 +341,12 @@ pub enum Event {
         parts: Vec<Vec<u8>>,
         folder: bool,
         action: PathAction,
+    },
+    /// An item to be ignored from now on. Without a path it cannot be, and the notice of the
+    /// settings says so.
+    Ignored {
+        name: String,
+        path: Option<String>,
     },
     /// Whether the last changes of the settings were saved.
     SettingsSaved(bool),
@@ -535,6 +555,7 @@ impl WindowApp {
             | Command::SetSuggestionOpen { id, .. }
             | Command::ToggleSuggestion { id, .. }
             | Command::ReviewSuggestedZip { id, .. }
+            | Command::Ignore(ToIgnore::Suggested { id, .. })
                 if self.suggest.as_ref().is_none_or(|(open, _)| open != id) =>
             {
                 return Submit::Ignored;
@@ -605,6 +626,7 @@ impl WindowApp {
             | Command::Navigate(_)
             | Command::OpenBranch { .. }
             | Command::RowPath { .. }
+            | Command::Ignore(_)
                 if self.view.phase == Phase::Refreshing =>
             {
                 return Submit::Ignored;
@@ -701,6 +723,7 @@ impl WindowApp {
             review_id,
             suggest_id,
             duplicates_id,
+            settings: Arc::clone(&self.view.settings),
         };
         if self.actions.send(action).is_err() {
             self.shared.action_taken();
@@ -739,15 +762,29 @@ impl WindowApp {
         Submit::Accepted
     }
 
-    /// In force at once, whatever the worker is doing, and saved soon after.
+    /// In force at once, whatever the worker is doing, and saved soon after. What was found with
+    /// the old limits is no longer shown, and a search that keeps to them is stopped.
     pub fn change_setting(&mut self, change: SettingChange) {
         let mut settings = Settings::clone(&self.view.settings);
         settings.change(change);
         if settings == *self.view.settings {
             return;
         }
-        self.view.settings = Arc::new(settings);
-        let sent = self.saver.save(Arc::clone(&self.view.settings));
+        let old = std::mem::replace(&mut self.view.settings, Arc::new(settings));
+        let new = Arc::clone(&self.view.settings);
+        let no_longer_ignored = new.ignored().len() < old.ignored().len();
+        let ignores_differ = new.ignored() != old.ignored();
+        if new.thresholds() != old.thresholds() || no_longer_ignored {
+            self.hide_suggestions();
+        } else if ignores_differ {
+            // Those found have let go of what is ignored.
+            self.stop_seeking();
+        }
+        if new.amount(Amount::DuplicateSize) != old.amount(Amount::DuplicateSize) || ignores_differ
+        {
+            self.hide_duplicates();
+        }
+        let sent = self.saver.save(new);
         self.view.settings_notice = (!sent).then_some(SettingsNotice::NotSaved);
     }
 
@@ -788,9 +825,17 @@ impl WindowApp {
 
     /// The suggestions and the duplicates of a scan that is going.
     fn clear_found(&mut self) {
+        self.hide_duplicates();
+        self.hide_suggestions();
+    }
+
+    fn hide_duplicates(&mut self) {
         self.stop_finding();
         self.find = None;
         self.view.duplicates = Duplicates::None;
+    }
+
+    fn hide_suggestions(&mut self) {
         self.stop_seeking();
         self.suggest = None;
         self.view.suggestions = Suggestions::None;
@@ -847,6 +892,7 @@ impl WindowApp {
                 Event::ActionSpace
                 | Event::Volumes { .. }
                 | Event::JournalPage(_)
+                | Event::Ignored { .. }
                 | Event::SettingsSaved(_)
                 | Event::Stopped => {
                     envelope.session = self.view.session;
@@ -999,6 +1045,16 @@ impl WindowApp {
             | Event::RowPath { .. }
             | Event::Preview { .. }
             | Event::Covered(_) => {}
+            Event::Ignored { path, .. } => {
+                let path = path.as_ref().filter(|path| {
+                    let ignored = self.view.settings.ignored();
+                    ignored.len() < MOST_IGNORED || ignored.contains(path)
+                });
+                match path {
+                    Some(path) => self.change_setting(SettingChange::Ignore(path.clone())),
+                    None => self.view.settings_notice = Some(SettingsNotice::NotIgnored),
+                }
+            }
             Event::SettingsSaved(saved) => {
                 self.view.settings_notice = (!saved).then_some(SettingsNotice::NotSaved);
             }
@@ -1152,6 +1208,7 @@ pub(crate) struct Action {
     pub review_id: Option<ReviewId>,
     pub suggest_id: Option<SuggestId>,
     pub duplicates_id: Option<DuplicatesId>,
+    pub settings: Arc<Settings>,
 }
 
 #[derive(Default)]

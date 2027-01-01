@@ -3,6 +3,7 @@
 use unhoard_app::display::printable;
 use unhoard_app::duplicates::{Finder, SearchNotes, Sought};
 use unhoard_app::host::{HostError, OpenedScan};
+use unhoard_app::settings::Limits;
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::NodeId;
 use unhoard_dupes::{Options, Report};
@@ -23,6 +24,7 @@ impl Finder for WinFinder {
         &self,
         scan: &OpenedScan,
         within: Option<NodeId>,
+        limits: &Limits,
         progress: &Progress,
     ) -> Result<Sought, HostError> {
         let outcome = scan.outcome.as_ref().ok_or(HostError::NotFound)?;
@@ -30,7 +32,7 @@ impl Finder for WinFinder {
         let root = &ScannedRoot::still_there(self.root.as_ref(), tree)?.path;
         let failed = |why: String| HostError::ReadFailed(printable(&why));
         let grounds = match Grounds::of(tree, root) {
-            Ok(grounds) => grounds,
+            Ok(grounds) => grounds.leaving_out(&limits.ignored),
             Err(NotSearched::Places(error)) => return Err(failed(error.to_string())),
             Err(NotSearched::LeftOut(_)) => return Ok(nothing_searched()),
         };
@@ -42,6 +44,7 @@ impl Finder for WinFinder {
             .map_err(|error| failed(error.to_string()))?;
         let options = Options {
             within,
+            min_size: limits.duplicate_bytes,
             ..grounds.options(&outcome.unreadable_folders)
         };
         let source = DupeSource::new(&platform, tree);
@@ -55,6 +58,7 @@ impl Finder for WinFinder {
                 data_of_programs: grounds.left_out_place,
                 internals_left_out: grounds.internals_left_out,
                 not_kept: searched.unsaved.is_some(),
+                ..SearchNotes::default()
             },
         })
     }
@@ -62,12 +66,7 @@ impl Finder for WinFinder {
 
 fn nothing_searched() -> Sought {
     Sought {
-        report: Some(Report {
-            groups: Vec::new(),
-            recoverable: 0,
-            unread: Vec::new(),
-            fingerprints: Vec::new(),
-        }),
+        report: Some(Report::default()),
         kept: false,
         notes: SearchNotes {
             nothing_searched: true,

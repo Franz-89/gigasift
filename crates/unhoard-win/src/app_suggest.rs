@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use unhoard_app::display::printable;
 use unhoard_app::host::{HostError, OpenedScan};
+use unhoard_app::settings::Limits;
 use unhoard_app::suggest::{Suggester, SuggestionFacts};
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
@@ -41,6 +42,7 @@ impl Suggester for WinSuggester {
     fn facts(
         &self,
         scan: &OpenedScan,
+        limits: Limits,
         stop: Arc<Progress>,
     ) -> Result<Box<dyn SuggestionFacts>, HostError> {
         let outcome = scan.outcome.as_ref().ok_or(HostError::NotFound)?;
@@ -51,6 +53,7 @@ impl Suggester for WinSuggester {
             protected_places(tree, &scanned.path).map_err(|error| failed(error.to_string()))?;
         let known = Known::of(tree, &scanned.path, &protected, &outcome.unreadable_folders)
             .map_err(|error| failed(error.to_string()))?
+            .keeping_to(limits.rules, limits.ignored)
             .stopping_with(stop);
         Ok(Box::new(WinFacts {
             cloud_drive: protected.cloud_drive,

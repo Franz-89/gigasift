@@ -12,13 +12,14 @@ use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, KeepReason, Kind, Report};
 
-use super::{CopyFile, Taken, ordered, shown};
+use super::{CopyFile, Taken, above, ordered, shown};
 use crate::Viewport;
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan};
 use crate::removal::has_all_names;
 use crate::selection::{CheckState, Selection};
 use crate::session::Problem;
+use crate::settings::{Limits, Settings};
 use crate::text::Locale;
 
 /// How often a running search tells how far it is.
@@ -26,12 +27,13 @@ const STEP: Duration = Duration::from_millis(100);
 
 /// Goes to the thread that looks for duplicates, away from the [`Host`].
 pub trait Finder: Send {
-    /// Looks in the folder `within`, or else in all that was scanned. Counts in `progress`, and
-    /// stops when that is cancelled.
+    /// Looks in the folder `within`, or else in all that was scanned, and keeps to `limits`.
+    /// Counts in `progress`, and stops when that is cancelled.
     fn find(
         &self,
         scan: &OpenedScan,
         within: Option<NodeId>,
+        limits: &Limits,
         progress: &Progress,
     ) -> Result<Sought, HostError>;
 }
@@ -57,12 +59,21 @@ pub struct SearchNotes {
     pub internals_left_out: bool,
     /// What was read could not be kept for the next search.
     pub not_kept: bool,
+    /// Something in what was scanned was left out because the user ignores it. With
+    /// `nothing_searched`, that was the whole folder. Hosts need not tell.
+    pub ignored: bool,
 }
 
 pub(crate) struct NoFinder;
 
 impl Finder for NoFinder {
-    fn find(&self, _: &OpenedScan, _: Option<NodeId>, _: &Progress) -> Result<Sought, HostError> {
+    fn find(
+        &self,
+        _: &OpenedScan,
+        _: Option<NodeId>,
+        _: &Limits,
+        _: &Progress,
+    ) -> Result<Sought, HostError> {
         Err(HostError::Unsupported("no duplicates".into()))
     }
 }
@@ -450,6 +461,7 @@ pub(crate) fn run(
     finder: &dyn Finder,
     scan: Arc<OpenedScan>,
     within: Option<NodeId>,
+    settings: &Settings,
     progress: &Progress,
     seen: &Sender<Seen>,
     wake: impl Fn() + Sync,
@@ -472,8 +484,10 @@ pub(crate) fn run(
                 }
             }
         });
-        let end = catch_unwind(AssertUnwindSafe(|| finder.find(&scan, within, progress)))
-            .unwrap_or_else(|_| Err(HostError::ReadFailed("the search failed".into())));
+        let end = catch_unwind(AssertUnwindSafe(|| {
+            find(finder, &scan, within, settings, progress)
+        }))
+        .unwrap_or_else(|_| Err(HostError::ReadFailed("the search failed".into())));
         drop(searching);
         end
     });
@@ -485,6 +499,35 @@ pub(crate) fn run(
     });
     let _ = seen.send(Seen::End(end));
     wake();
+}
+
+fn find(
+    finder: &dyn Finder,
+    scan: &OpenedScan,
+    within: Option<NodeId>,
+    settings: &Settings,
+    progress: &Progress,
+) -> Result<Sought, HostError> {
+    let no_tree = || HostError::Unsupported("no tree".into());
+    let tree = &scan.outcome.as_ref().ok_or_else(no_tree)?.tree;
+    let limits = settings.limits(tree);
+    let start = within.unwrap_or(tree.root());
+    if above(tree, start).any(|node| limits.ignored.contains(&node)) {
+        return Ok(Sought {
+            report: Some(Report::default()),
+            notes: SearchNotes {
+                nothing_searched: true,
+                ignored: true,
+                ..SearchNotes::default()
+            },
+            ..Sought::default()
+        });
+    }
+    let mut sought = finder.find(scan, within, &limits, progress)?;
+    let inside = |&node: &NodeId| above(tree, node).any(|node| node == start);
+    let searched = !sought.notes.nothing_searched;
+    sought.notes.ignored = searched && limits.ignored.iter().any(inside);
+    Ok(sought)
 }
 
 /// Whether `node` is a folder that can be searched by itself.

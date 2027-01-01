@@ -315,6 +315,7 @@ fn window_flow_moves_zips_and_frees_only_its_receipts() {
 fn a_suggested_item_that_changed_or_is_open_stays() {
     use unhoard_app::host::Host;
     use unhoard_app::removal::{RemovalConsent, RemovalMode};
+    use unhoard_app::settings::Limits;
     use unhoard_app::suggest::settle;
     use unhoard_rules::RuleId;
 
@@ -349,7 +350,9 @@ fn a_suggested_item_that_changed_or_is_open_stays() {
     let mut window = Window::new(&disk, &folder);
     let found = {
         let suggester = window.host.suggester();
-        let facts = suggester.facts(&window.scan, Arc::default()).unwrap();
+        let facts = suggester
+            .facts(&window.scan, Limits::default(), Arc::default())
+            .unwrap();
         let tree = &window.scan.outcome.as_ref().unwrap().tree;
         settle(
             tree,
@@ -410,6 +413,7 @@ fn a_suggested_item_that_changed_or_is_open_stays() {
 fn a_copy_stays_if_the_one_to_keep_changed() {
     use unhoard_app::host::Host;
     use unhoard_app::removal::{RemovalConsent, RemovalMode};
+    use unhoard_app::settings::Limits;
 
     let disk = Disk::new();
     let folder = disk.folder();
@@ -421,7 +425,9 @@ fn a_copy_stays_if_the_one_to_keep_changed() {
     let mut window = Window::new(&disk, &folder);
     let finder = window.host.finder();
     let progress = Progress::default();
-    let found = finder.find(&window.scan, None, &progress).unwrap();
+    let found = finder
+        .find(&window.scan, None, &Limits::default(), &progress)
+        .unwrap();
     let groups = found.report.unwrap().groups;
     assert_eq!(groups.len(), 2);
     let tree = &window.scan.outcome.as_ref().unwrap().tree;

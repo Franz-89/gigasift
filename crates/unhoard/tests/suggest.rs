@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use unhoard_app::host::ScanTarget;
+use unhoard_app::settings::{Amount, SettingChange};
 use unhoard_app::suggest::{SuggestionRow, SuggestionSummary, Suggestions};
 use unhoard_app::text::Locale;
 use unhoard_app::{Command, Submit, Viewport, start_worker};
@@ -113,9 +114,13 @@ fn an_empty_folder_has_nothing_to_suggest_and_a_missing_one_fails() {
 /// What the window finds in `folder`, with the paths of all the items.
 fn found_by_the_window(
     folder: &Path,
+    change: Option<SettingChange>,
 ) -> (SuggestionSummary, Vec<(RuleId, Level, u64)>, Vec<String>) {
     let host = Box::new(WinHost::with_store(None));
     let mut app = start_worker(host, Locale::En, Box::new(|| {})).unwrap();
+    if let Some(change) = change {
+        app.change_setting(change);
+    }
     let path = folder.as_os_str().as_encoded_bytes().to_vec();
     app.submit(Command::Open(ScanTarget::Folder { path }));
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -179,7 +184,7 @@ fn the_window_suggests_what_the_command_line_does() {
     let output = unhoard(local.path(), &["suggest", target, "--json"]);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let told = report["suggestions"].as_array().unwrap();
-    let (summary, groups, paths) = found_by_the_window(folder.path());
+    let (summary, groups, paths) = found_by_the_window(folder.path(), None);
 
     assert_eq!((told.len(), groups.len()), (1, 1));
     assert_eq!(told[0]["rule"], "regenerable");
@@ -192,5 +197,15 @@ fn the_window_suggests_what_the_command_line_does() {
     assert_eq!(report["whole_volume"], summary.whole_volume);
     assert_eq!(report["cloud_drive"], summary.cloud_drive);
     assert_eq!(summary.preselected, 1);
+
+    // A longer wait, and two months are no longer enough to call it safe.
+    let wait = SettingChange::Amount(Amount::ProjectDays, 90);
+    let (summary, groups, _) = found_by_the_window(folder.path(), Some(wait));
+    assert_eq!(groups, [(RuleId::Regenerable, Level::Review, bytes)]);
+    assert_eq!((summary.preselected, summary.ignored), (0, false));
+
+    let ignore = SettingChange::Ignore(packages.to_str().unwrap().into());
+    let (summary, groups, _) = found_by_the_window(folder.path(), Some(ignore));
+    assert_eq!((groups.len(), summary.ignored), (0, true));
     assert!(packages.is_dir());
 }

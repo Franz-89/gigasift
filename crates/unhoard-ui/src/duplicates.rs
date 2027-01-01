@@ -3,6 +3,7 @@
 use unhoard_app::{
     CheckState,
     duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesPage},
+    settings::Amount,
     text::{DupeNote, TextKey, changed_on, format_size, text},
 };
 use unhoard_dupes::Kind;
@@ -126,23 +127,25 @@ fn places(model: &Model) -> Vec<(SideAction, bool)> {
 }
 
 fn state(model: &Model) -> (Option<DupeNote>, Vec<(SideAction, bool)>) {
+    let smallest = model.view.settings.amount(Amount::DuplicateSize);
     let note = match &model.view.duplicates {
         Duplicates::Found(page) if model.asking && page.total > 0 => {
             let mut actions = places(model);
             actions.push((SideAction::ToResults, true));
-            return (Some(DupeNote::Ask), actions);
+            return (Some(DupeNote::Ask(smallest)), actions);
         }
-        Duplicates::None => DupeNote::Ask,
+        Duplicates::None => DupeNote::Ask(smallest),
         Duplicates::Seeking(step) => {
             return (Some(DupeNote::Step(*step)), vec![(SideAction::Stop, true)]);
         }
         Duplicates::Stopped { kept } => DupeNote::Stopped { kept: *kept },
         Duplicates::Failed(_) => DupeNote::Failed,
         Duplicates::Found(page) if page.total == 0 => {
-            if page.summary.notes.nothing_searched {
-                DupeNote::NothingSearched
-            } else {
-                DupeNote::Empty
+            let notes = page.summary.notes;
+            match (notes.nothing_searched, notes.ignored) {
+                (true, true) => DupeNote::FolderIgnored,
+                (true, false) => DupeNote::NothingSearched,
+                (false, _) => DupeNote::Empty(smallest),
             }
         }
         Duplicates::Found(page) => {
@@ -198,6 +201,9 @@ pub(crate) fn notes(page: &DuplicatesPage) -> impl Iterator<Item = TextKey> + us
             .notes
             .internals_left_out
             .then_some(DupeNote::InternalsLeftOut),
+        // A page with nothing says it by itself.
+        (summary.notes.ignored && !summary.notes.nothing_searched)
+            .then_some(DupeNote::IgnoredLeftOut),
         (summary.unread > 0).then_some(DupeNote::Unread(summary.unread)),
         summary.notes.not_kept.then_some(DupeNote::NotKept),
     ]

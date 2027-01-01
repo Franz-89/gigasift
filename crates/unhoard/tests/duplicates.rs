@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use unhoard_app::duplicates::{DuplicateRow, Duplicates, DuplicatesSummary};
 use unhoard_app::host::ScanTarget;
+use unhoard_app::settings::{Amount, SettingChange};
 use unhoard_app::text::Locale;
-use unhoard_app::{Command, RowKey, Submit, Viewport, WindowApp, start_worker};
+use unhoard_app::{Command, RowKey, Submit, ToIgnore, Viewport, WindowApp, start_worker};
 use unhoard_win::app_host::WinHost;
 use unhoard_win::fingerprints::Fingerprints;
 
@@ -141,6 +142,22 @@ fn the_window_finds_the_duplicates_of_the_command_line() {
         .key;
     let (summary, groups) = found(&mut app, Some(inside));
     assert_eq!((summary.groups, groups[0].1.len()), (1, 3));
+
+    // The short files are compared only if asked for.
+    let change = SettingChange::Amount(Amount::DuplicateSize, 0);
+    app.change_setting(change);
+    assert_eq!(found(&mut app, None).0.groups, 2, "1000 bytes are too few");
+    app.change_setting(SettingChange::Amount(Amount::DuplicateSize, 2 * MIB as u64));
+    assert_eq!(found(&mut app, None).0.groups, 1);
+
+    // What is ignored is no copy of anything.
+    app.change_setting(SettingChange::Reset);
+    app.submit(Command::Ignore(ToIgnore::Row(inside)));
+    until(&mut app, |app| {
+        (!app.view().settings.ignored().is_empty()).then_some(())
+    });
+    let (summary, groups) = found(&mut app, None);
+    assert!(summary.notes.ignored && groups.is_empty());
 }
 
 #[test]
