@@ -148,9 +148,10 @@ fn window_compresses_and_brings_back_where_it_can() {
         }
         let progress = Progress::default();
         let outcome = shrinker.carry_out(scan, &plan, &progress).unwrap();
-        assert!(outcome.stopped.is_none());
+        assert!(outcome.stopped.is_none(), "{way:?}: {outcome:?}");
         let done = &outcome.results[0];
-        assert_eq!((done.files, progress.bytes_done()), (1, 1 << 20));
+        let reached = progress.bytes_done();
+        assert_eq!((done.files, reached), (1, 1 << 20), "{way:?}: {outcome:?}");
         assert_eq!(done.after < done.before, way == Way::Compress);
         assert_eq!(fs::read(&path).unwrap(), content);
         let logged = window.host.action_history().unwrap().operations;
