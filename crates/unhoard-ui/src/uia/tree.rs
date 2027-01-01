@@ -25,7 +25,10 @@ pub enum AccessId {
     Refresh,
     Cancel,
     Retry,
-    List { session: u64, drives: bool },
+    List {
+        session: u64,
+        drives: bool,
+    },
     Drive(VolumeKey),
     SkippedDrive(u64),
     Row(RowKey),
@@ -40,6 +43,9 @@ pub enum AccessId {
     ResultClose(ReviewId),
     ResultRow(ReviewId, u64),
     Text(u16),
+    /// The panel about compressing, with all that it says.
+    Shrink,
+    ShrinkProgress,
     Tabs,
     Map,
     SideList,

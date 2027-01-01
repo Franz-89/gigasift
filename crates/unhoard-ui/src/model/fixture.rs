@@ -57,6 +57,9 @@ mod map;
 #[path = "../../examples/support/programs.rs"]
 mod programs;
 mod programs_page;
+#[path = "../../examples/support/shrink.rs"]
+mod shrink;
+mod shrink_panel;
 #[path = "../../examples/support/suggestions.rs"]
 mod suggestions;
 
@@ -85,6 +88,8 @@ pub(crate) struct Fixture {
     programs: bool,
     /// For each thing that is done with the programs.
     programs_step: Duration,
+    /// Files can be compressed where they are, with this long for each part of it.
+    shrink_step: Option<Duration>,
     /// How far the change journal of a drive can grow, for a window with administrator rights.
     journal: Option<u64>,
     map: bool,
@@ -101,6 +106,14 @@ impl Host for Fixture {
 
     fn programs(&self) -> Box<dyn unhoard_app::programs::Programs> {
         Box::new(programs::Demo::new(self.programs_step))
+    }
+
+    fn shrinker(&self, _: &OpenedScan) -> Option<Box<dyn unhoard_app::shrink::Shrinker>> {
+        let demo = shrink::Demo {
+            step: self.shrink_step?,
+            edits: shrink::Edits::default(),
+        };
+        Some(Box::new(demo))
     }
 
     fn previewer(&self) -> Box<dyn unhoard_app::duplicates::Previewer> {
@@ -1284,6 +1297,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     scenes.extend(suggestion_pictures(locale));
     scenes.extend(duplicate_pictures(locale));
     scenes.extend(programs_page::pictures(locale));
+    scenes.extend(shrink_panel::pictures(locale));
     scenes.extend(settings_pictures(locale));
     scenes
 }

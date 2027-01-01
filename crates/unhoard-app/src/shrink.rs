@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+pub use unhoard_actions::Way;
 use unhoard_actions::{
     InPlaceItem, InPlaceOutcome, InPlacePlan, InPlaceStop, LeftFiles, Place, ROOM_TO_LEAVE,
-    Resized, Unfit, Way,
+    Resized, Unfit,
 };
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::NodeId;
@@ -161,6 +162,11 @@ pub struct Shrinking {
 }
 
 impl Shrinking {
+    /// What is left is to see how it went.
+    pub fn has_ended(&self) -> bool {
+        matches!(self.stage, Stage::Ended(_))
+    }
+
     /// Files are being changed now.
     pub fn is_working(&self) -> bool {
         matches!(self.stage, Stage::Working { .. })

@@ -30,6 +30,8 @@ pub enum Focus {
     Settings(SettingsControl),
     /// The folder so many levels above the one on the map.
     MapUp(u8),
+    /// A button of the panel about compressing, from the first.
+    Shrink(u8),
 }
 
 impl Focus {
@@ -47,6 +49,7 @@ impl Focus {
             Self::Journal => 13,
             Self::Review(control) => 14 + control.order(),
             Self::Tab(tab) => 40 + tab as u8,
+            Self::Shrink(index) => 46 + index,
             Self::SideAction(index) => 50 + index,
             Self::OpenSettings => 120,
             Self::Settings(control) => 121 + control as u8,
@@ -204,6 +207,7 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
                     | SideAction(_)
                     | OpenSettings
                     | MapUp(_)
+                    | Shrink(_)
             ) || list && state.drives =>
         {
             Press(state.focus)

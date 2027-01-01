@@ -457,6 +457,8 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             }
             AccessId::Tabs => return runtime_id(&[prefix, 15]),
             AccessId::Map => return runtime_id(&[prefix, 22]),
+            AccessId::Shrink => return runtime_id(&[prefix, 23]),
+            AccessId::ShrinkProgress => return runtime_id(&[prefix, 24]),
             AccessId::SideList => return runtime_id(&[prefix, 16]),
             AccessId::SideRow(found, rank) | AccessId::SideCheck(found, rank) => {
                 let (page, serial) = found.serial();

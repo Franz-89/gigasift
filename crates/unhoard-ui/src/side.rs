@@ -6,8 +6,12 @@ use unhoard_app::{
     CheckState, RowKey, RowMove, Viewport,
     duplicates::{CopyId, DuplicatesId},
     programs::ProgramColumn,
+    shrink::Way,
     suggest::SuggestId,
-    text::{DupeNote, MapNote, ProgramNote, SettingsNote, SuggestNote, TextKey, find_in, text},
+    text::{
+        DupeNote, MapNote, ProgramNote, SettingsNote, ShrinkNote, SuggestNote, TextKey, find_in,
+        text,
+    },
 };
 
 use crate::{
@@ -352,6 +356,8 @@ pub(crate) enum SideAction {
     ShowPrograms,
     /// Reviews the folders that a program left.
     ReviewLeft,
+    /// Asks about the folder of the current program.
+    Shrink(Way),
 }
 
 impl SideAction {
@@ -383,6 +389,7 @@ impl SideAction {
             Self::ShowPrograms => TextKey::Programs(ProgramNote::ShowPrograms),
             Self::ReviewLeft => TextKey::Programs(ProgramNote::ShowInReview),
             Self::CloseRemoval => TextKey::Programs(ProgramNote::Close),
+            Self::Shrink(way) => TextKey::Shrink(ShrinkNote::Ask(way)),
             Self::Ignore { .. } => TextKey::Settings(SettingsNote::AlwaysIgnore),
         };
         text(model.locale, key)
@@ -543,8 +550,9 @@ impl SideLayout {
             .iter()
             .flat_map(|text| wrap(text, text_width, |text| measure.width(text)))
             .collect();
-        let has_buttons = !words.actions.is_empty();
-        let fixed = TITLE + 2.0 * GAP + if has_buttons { BUTTON + GAP } else { 0.0 };
+        let places = flow_right(&widths, inner);
+        let buttons_height = places.first().map_or(0.0, |first| inner.bottom - first.top);
+        let fixed = TITLE + 2.0 * GAP + buttons_height;
         let most = ((bounds.height() * 0.6 - fixed) / LINE).floor().max(1.0) as usize;
         let shown = lines.len().max(LEAST_DETAIL).min(most);
         let height = fixed + shown as f32 * LINE;
@@ -566,18 +574,13 @@ impl SideLayout {
             layout.picture_size = (pixels(rect.width()), pixels(rect.height()));
             layout.picture = Some((rect, kind));
         }
-        let mut right = inner.right;
-        for (&(action, enabled), width) in words.actions.iter().zip(&widths).rev() {
-            let bottom = bounds.bottom - GAP;
-            let left = (right - width).max(inner.left);
-            layout.buttons.push(SideButton {
-                action,
-                rect: Rect::new(left, bottom - BUTTON, right.max(left), bottom),
-                enabled,
-            });
-            right = left - GAP;
-        }
-        layout.buttons.reverse();
+        let buttons = words.actions.iter().zip(places);
+        let buttons = buttons.map(|(&(action, enabled), rect)| SideButton {
+            action,
+            rect,
+            enabled,
+        });
+        layout.buttons = buttons.collect();
         let mut list = bounds;
         if words.columns {
             let header = line(bounds, 0.0, HEADER);
@@ -1005,6 +1008,23 @@ fn paint_column(
         gfx.focus_ring(rect.inset(2.0, 2.0), 5.0, color);
     }
     Ok(())
+}
+
+/// From the right, above a gap at the bottom of `area`, on as many lines as they need.
+fn flow_right(widths: &[f32], area: Rect) -> Vec<Rect> {
+    let (mut right, mut bottom) = (area.right, area.bottom - GAP);
+    let mut places = Vec::new();
+    for width in widths.iter().rev() {
+        if right < area.right && right - width < area.left {
+            right = area.right;
+            bottom -= BUTTON + GAP;
+        }
+        let rect = Rect::new(right - width, bottom - BUTTON, right, bottom);
+        right = rect.left - GAP;
+        places.push(rect);
+    }
+    places.reverse();
+    places
 }
 
 /// From the left, on as many lines as they need.
