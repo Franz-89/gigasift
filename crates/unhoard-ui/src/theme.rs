@@ -1,4 +1,5 @@
 use std::{mem::size_of, ptr::null_mut, sync::OnceLock};
+use unhoard_app::settings;
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_SUCCESS, FreeLibrary, HWND},
@@ -14,7 +15,10 @@ use windows_sys::{
         },
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
+            WindowsAndMessaging::{
+                DefWindowProcW, GetForegroundWindow, IsWindowVisible, SPI_GETHIGHCONTRAST,
+                SystemParametersInfoW, WM_NCACTIVATE,
+            },
         },
     },
     core::PCWSTR,
@@ -80,8 +84,15 @@ pub(crate) struct Theme {
 const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 
 impl Theme {
-    pub(crate) fn current() -> Self {
-        let dark = registry_dword(PERSONALIZE, w!("AppsUseLightTheme")) == Some(0);
+    /// That of the system, but for what the user chose. High contrast comes first.
+    pub(crate) fn current(chosen: settings::Theme) -> Self {
+        let dark = match chosen {
+            settings::Theme::System => {
+                registry_dword(PERSONALIZE, w!("AppsUseLightTheme")) == Some(0)
+            }
+            settings::Theme::Light => false,
+            settings::Theme::Dark => true,
+        };
         let accent = registry_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"))
             .map_or(Color::rgb(0x0067c0), |abgr| Color::rgb(from_colorref(abgr)));
         let transparent = registry_dword(PERSONALIZE, w!("EnableTransparency")) != Some(0);
@@ -142,7 +153,8 @@ impl Theme {
 
     pub(crate) fn apply_window(self, window: HWND) {
         let enabled = i32::from(self.dark && !self.high_contrast);
-        // SAFETY: DWM consumes the BOOL synchronously. Both attributes take a BOOL.
+        // SAFETY: DWM consumes the BOOL synchronously. Both attributes take a BOOL. The window
+        // belongs to this thread.
         unsafe {
             if DwmSetWindowAttribute(
                 window,
@@ -157,6 +169,12 @@ impl Theme {
                     (&raw const enabled).cast(),
                     size_of::<i32>() as u32,
                 );
+            }
+            // Windows 10 repaints the title bar only when the window becomes active or stops being.
+            if IsWindowVisible(window) != 0 {
+                let active = usize::from(GetForegroundWindow() == window);
+                DefWindowProcW(window, WM_NCACTIVATE, 1 - active, 0);
+                DefWindowProcW(window, WM_NCACTIVATE, active, 0);
             }
         }
         if let Some((set, flush)) = *menu_api() {

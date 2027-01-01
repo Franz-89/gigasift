@@ -10,8 +10,9 @@ use unhoard_app::{
     duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, Picture},
     host::ScanTarget,
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
+    settings::SettingChange,
     suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
-    text::{Locale, SuggestNote, TextKey, text},
+    text::{Locale, SettingsNote, SuggestNote, TextKey, text, will_ignore},
 };
 use unhoard_core::scan::Method;
 
@@ -21,6 +22,7 @@ use crate::{
     grid::{PageWindow, Scroll},
     input::{Focus, next_sort},
     review::{Review, ReviewControl, ReviewInput, ReviewWork, StopRequest},
+    settings::{self, SettingsControl, SettingsPage, Step},
     side::{PageId, Side, SideList, SidePage, Tab},
     suggestions,
 };
@@ -167,6 +169,8 @@ pub(crate) struct Model {
     pub view: ViewState,
     pub pages: PageWindow,
     pub review: Option<Review>,
+    /// Open over everything else. Never together with a review.
+    pub settings: Option<SettingsPage>,
     pub volumes: Scroll,
     pub drive_current: u64,
     pub focus: Focus,
@@ -215,6 +219,7 @@ impl Model {
             view: ViewState::default(),
             pages: PageWindow::default(),
             review: None,
+            settings: None,
             volumes: Scroll::default(),
             drive_current: 0,
             focus: Focus::List,
@@ -354,9 +359,14 @@ impl Model {
         self.leave_side_button();
     }
 
+    /// Whether the page is in view, with nothing open over it.
+    pub fn uncovered(&self) -> bool {
+        self.review.is_none() && self.settings.is_none()
+    }
+
     /// Whether suggestions or duplicates can be looked for now.
     pub fn can_seek(&self) -> bool {
-        self.review.is_none()
+        self.uncovered()
             && self.folders()
             && !self.view.previous
             && !self.view.result_refreshing
@@ -382,7 +392,7 @@ impl Model {
     }
 
     pub fn can_search(&self) -> bool {
-        self.review.is_none()
+        self.uncovered()
             && self.folders()
             && !self.busy()
             && self.view.error != Some(Problem::WorkerStopped)
@@ -402,7 +412,7 @@ impl Model {
     }
 
     pub fn can_use_rows(&self) -> bool {
-        self.review.is_none() && self.folders() && !self.previous() && !self.waiting_query
+        self.uncovered() && self.folders() && !self.previous() && !self.waiting_query
     }
 
     pub fn usable_generation(&self) -> Option<u64> {
@@ -516,6 +526,8 @@ impl Model {
 
     pub fn notices(&self) -> Vec<TextKey> {
         let mut notices: Vec<_> = self.shell_notice.into_iter().collect();
+        let settings = self.view.settings_notice.map(SettingsNote::Notice);
+        notices.extend(settings.map(TextKey::Settings));
         notices.extend(self.review_notice.map(TextKey::ReviewError));
         if self.choose {
             notices.extend(
@@ -679,6 +691,12 @@ impl Model {
                     preview.picture.clone_from(picture);
                 }
             }
+            Event::Ignored {
+                name,
+                path: Some(_),
+            } if self.view.settings_notice.is_none() => {
+                self.selection_notice = Some(will_ignore(self.locale, name));
+            }
             Event::Covered(message) => self.selection_notice = Some(message.clone()),
             Event::ReviewPage(_) => {
                 if let Some(review) = &mut self.review {
@@ -802,7 +820,7 @@ impl Model {
     }
 
     pub fn can_open_journal(&self) -> bool {
-        self.review.is_none()
+        self.uncovered()
             && (!self.choose || self.listed)
             && !self.cancellable()
             && self.view.error != Some(Problem::WorkerStopped)
@@ -1104,6 +1122,50 @@ impl Controller {
         });
         self.app.cancel_review();
         self.seek();
+    }
+
+    pub fn open_settings(&mut self) {
+        let model = &mut self.model;
+        if model.uncovered() {
+            model.settings = Some(SettingsPage::new(model.focus));
+            model.focus = Focus::Settings(SettingsControl::List);
+        }
+    }
+
+    pub fn close_settings(&mut self) {
+        if let Some(page) = self.model.settings.take() {
+            self.model.focus = page.return_focus;
+            self.app.dismiss_settings_notice();
+            self.model.view.settings_notice = None;
+            self.seek();
+        }
+    }
+
+    /// Does what a control of a row says, by default of the current one.
+    pub fn change_setting(&mut self, rank: Option<u64>, step: Step) {
+        let model = &mut self.model;
+        let Some(page) = &mut model.settings else {
+            return;
+        };
+        page.rank = rank.unwrap_or(page.rank);
+        if let Some(change) = settings::change(&model.view.settings, page.rank, step) {
+            self.apply_setting(change);
+        }
+    }
+
+    pub fn reset_settings(&mut self) {
+        self.apply_setting(SettingChange::Reset);
+    }
+
+    fn apply_setting(&mut self, change: SettingChange) {
+        self.app.change_setting(change);
+        let view = self.app.view();
+        let shown = &mut self.model.view;
+        shown.settings = view.settings;
+        shown.settings_notice = view.settings_notice;
+        shown.suggestions = view.suggestions;
+        shown.duplicates = view.duplicates;
+        self.model.asking = false;
     }
 
     pub fn show_tab(&mut self, tab: Tab) {

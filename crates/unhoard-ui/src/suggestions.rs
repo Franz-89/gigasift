@@ -94,8 +94,19 @@ fn actions(model: &Model) -> Vec<(SideAction, bool)> {
         Suggestions::Seeking(_) => (SideAction::Stop, true),
         Suggestions::Stopped | Suggestions::Failed(_) => (SideAction::Suggest, model.can_seek()),
         Suggestions::Found(page) => {
-            let Some(SuggestionRow::Suggestion(suggested)) = &model.suggestions.detail else {
-                return Vec::new();
+            let suggested = match &model.suggestions.detail {
+                Some(SuggestionRow::Suggestion(suggested)) => suggested,
+                Some(SuggestionRow::Item {
+                    suggestion, item, ..
+                }) => {
+                    let ignore = SideAction::Ignore {
+                        id: page.id,
+                        index: *suggestion,
+                        item: *item,
+                    };
+                    return vec![(ignore, model.can_use_rows())];
+                }
+                _ => return Vec::new(),
             };
             match suggested.action {
                 Action::Zip => (

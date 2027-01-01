@@ -114,6 +114,28 @@ impl Amount {
         }
     }
 
+    /// The next round value after `value`, or before it, within the limits.
+    pub fn step(self, value: u64, up: bool) -> Option<u64> {
+        const DAYS: [u64; 15] = [
+            1, 3, 7, 14, 30, 60, 90, 120, 180, 270, 365, 730, 1095, 1825, MOST_DAYS,
+        ];
+        let sizes = [KIB, MIB, 1 << 30, TIB]
+            .into_iter()
+            .flat_map(|unit| [1, 2, 5, 10, 20, 50, 100, 200, 500].map(|count| count * unit));
+        let rounds: Vec<_> = if self.is_size() {
+            sizes.collect()
+        } else {
+            DAYS.into()
+        };
+        let limits = self.limits();
+        let mut within = rounds.into_iter().filter(|round| limits.contains(round));
+        if up {
+            within.find(|&round| round > value)
+        } else {
+            within.rfind(|&round| round < value)
+        }
+    }
+
     const fn key(self) -> &'static str {
         match self {
             Self::DuplicateSize => "duplicate_bytes",
@@ -214,6 +236,13 @@ impl Settings {
                 };
             }
         }
+    }
+
+    /// Whether [`SettingChange::Reset`] would change nothing.
+    pub fn is_initial(&self) -> bool {
+        let initial = Self::default();
+        (self.theme, self.ask_for_rights, self.amounts)
+            == (initial.theme, initial.ask_for_rights, initial.amounts)
     }
 
     pub fn ignored(&self) -> &[String] {

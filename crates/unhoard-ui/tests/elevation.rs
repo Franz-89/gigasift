@@ -34,12 +34,12 @@ fn elevation_is_asked_once_at_start_and_a_refusal_keeps_the_window() {
     use ElevationState::*;
 
     let mut window = FakeWindow::new(FirstStart);
-    window.input(Shown);
+    window.input(Shown { ask: true });
     assert_eq!(window.launches, 1);
     window.input(Finished(false));
     assert_eq!(window.closes, 0);
     assert_eq!(window.state, Ready);
-    window.input(Shown);
+    window.input(Shown { ask: true });
     assert_eq!(window.launches, 1);
 
     window.input(Retry);
@@ -51,7 +51,7 @@ fn elevation_is_asked_once_at_start_and_a_refusal_keeps_the_window() {
 
     for state in [Elevated, Ready] {
         let mut window = FakeWindow::new(state);
-        window.input(Shown);
+        window.input(Shown { ask: true });
         assert_eq!(window.launches, 0);
     }
 }

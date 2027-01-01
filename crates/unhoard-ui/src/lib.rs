@@ -10,6 +10,7 @@ mod menus;
 mod metrics;
 mod model;
 mod review;
+mod settings;
 mod side;
 mod suggestions;
 mod theme;

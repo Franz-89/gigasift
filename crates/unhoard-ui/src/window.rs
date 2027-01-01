@@ -8,6 +8,7 @@ use crate::{
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, MenuRow, Model, RefreshTrigger, picker_result},
     review::{ReviewControl, review_intent},
+    settings::{SettingsControl, settings_intent},
     side::{SideAction, Tab},
     theme::Theme,
     tooltip::{self, Tooltip},
@@ -25,10 +26,10 @@ use std::{
     time::Instant,
 };
 use unhoard_app::{
-    Command, RowMove,
+    Command, RowMove, ToIgnore,
     host::{Host, ScanTarget},
     removal::RemovalMode,
-    start_worker,
+    settings, start_worker,
     text::{Locale, TextKey, text},
 };
 use unhoard_win::{
@@ -89,7 +90,10 @@ pub enum ElevationState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElevationInput {
-    Shown,
+    /// The window is there, and the user lets it ask for the rights by itself, or does not.
+    Shown {
+        ask: bool,
+    },
     Retry,
     Finished(bool),
 }
@@ -111,8 +115,10 @@ pub fn elevation_intent(state: ElevationState, input: ElevationInput) -> Elevati
     use ElevationState::*;
 
     let (state, action) = match (state, input) {
-        (FirstStart, Shown) | (Ready, Retry) => (Pending, ElevationAction::Launch),
-        (Pending, Finished(false)) => (Ready, ElevationAction::None),
+        (FirstStart, Shown { ask: true }) | (Ready, Retry) => (Pending, ElevationAction::Launch),
+        (FirstStart, Shown { ask: false }) | (Pending, Finished(false)) => {
+            (Ready, ElevationAction::None)
+        }
         (Pending, Finished(true)) => (Closing, ElevationAction::Close),
         _ => (state, ElevationAction::None),
     };
@@ -308,7 +314,7 @@ fn run_window_inner(
     elevation: ElevationState,
 ) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
-    let theme = Theme::current();
+    let theme = Theme::current(settings::Theme::System);
     let class = instance.map_or_else(
         || wide("Unhoard.HostWindow"),
         |owner| owner.window_class().to_vec(),
@@ -330,13 +336,15 @@ fn run_window_inner(
         .monitor
         .set(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
     theme.apply_window(hwnd);
+    refresh_theme(hwnd, &state);
     update(hwnd, &state);
     // SAFETY: The HWND is live and no state is borrowed across these callbacks.
     unsafe {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
     }
-    apply_elevation(hwnd, &state, ElevationInput::Shown);
+    let ask = (state.controller.borrow().model.view.settings).ask_for_rights;
+    apply_elevation(hwnd, &state, ElevationInput::Shown { ask });
     message_loop(hwnd, &state)
 }
 
@@ -579,13 +587,7 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
             if let Some(state) = state {
                 state.wheel_lines.set(wheel_lines());
-                let theme = Theme::current();
-                if state.theme.replace(theme) != theme {
-                    theme.apply_window(hwnd);
-                    invalidate(hwnd);
-                    // SAFETY: The child belongs to this window and may be invalidated.
-                    unsafe { InvalidateRect(state.edit.hwnd, null(), 1) };
-                }
+                refresh_theme(hwnd, state);
             }
         }
         WORK_READY if let Some(state) = state => {
@@ -784,6 +786,17 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Follows the system and the settings.
+fn refresh_theme(hwnd: HWND, state: &State) {
+    let theme = Theme::current(state.controller.borrow().model.view.settings.theme);
+    if state.theme.replace(theme) != theme {
+        theme.apply_window(hwnd);
+        invalidate(hwnd);
+        // SAFETY: The child belongs to this window and may be invalidated.
+        unsafe { InvalidateRect(state.edit.hwnd, null(), 1) };
+    }
+}
+
 fn invalidate(hwnd: HWND) {
     // SAFETY: The HWND is the callback's window. Null invalidates its client area.
     unsafe { InvalidateRect(hwnd, null(), 0) };
@@ -852,7 +865,10 @@ fn paint(hwnd: HWND, state: Option<&State>) {
         return;
     }
 
-    let theme = state.map_or_else(Theme::current, |state| state.theme.get());
+    let theme = state.map_or_else(
+        || Theme::current(settings::Theme::System),
+        |state| state.theme.get(),
+    );
     // SAFETY: The paint DC is live, the stock brush is system-owned, and the rect is readable.
     unsafe {
         SetDCBrushColor(dc, theme.background.colorref());
@@ -994,8 +1010,7 @@ fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
                 model.view.phase
             },
             page: model
-                .review
-                .is_none()
+                .uncovered()
                 .then(|| model.pages.shown.clone())
                 .flatten(),
             current: model.current,
@@ -1005,7 +1020,7 @@ fn snapshot_for(hwnd: HWND, state: &State) -> Option<Arc<AccessSnapshot>> {
             search: model
                 .view
                 .search
-                .filter(|_| model.review.is_none() && model.search_active && !model.waiting_query),
+                .filter(|_| model.uncovered() && model.search_active && !model.waiting_query),
             ..Default::default()
         };
         Arc::new(uia::accessibility_snapshot(view, layout))
@@ -1184,6 +1199,8 @@ pub(crate) fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
         } else {
             ReviewControl::Back
         });
+    } else if model.settings.is_some() && !order.contains(&focus) {
+        model.focus = Focus::Settings(SettingsControl::List);
     } else if matches!(
         focus,
         Focus::ClearSelection | Focus::ReviewSelection | Focus::SideAction(_)
@@ -1267,6 +1284,8 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
         let model = &controller.model;
         if let Some(review) = model.review_input() {
             review_intent(key, review)
+        } else if model.settings.is_some() {
+            settings_intent(key, model.focus)
         } else {
             key_intent(key, model.input_state())
         }
@@ -1276,7 +1295,10 @@ fn handle_key(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) -> bool
         if lparam & (1 << 30) == 0 || intent.accepts_repeat() {
             if matches!(
                 intent,
-                InputIntent::Tab { .. } | InputIntent::FocusSearch | InputIntent::Move(_)
+                InputIntent::Tab { .. }
+                    | InputIntent::FocusSearch
+                    | InputIntent::Move(_)
+                    | InputIntent::Setting(..)
             ) && !std::mem::replace(
                 &mut state.controller.borrow_mut().model.keyboard_focus,
                 true,
@@ -1403,6 +1425,17 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
                 set_focus(hwnd, state, Focus::Review(ReviewControl::List));
             }
         }
+        InputIntent::SettingsRow(rank) => {
+            if let Some(page) = &mut state.controller.borrow_mut().model.settings {
+                page.rank = rank;
+            }
+            set_focus(hwnd, state, Focus::Settings(SettingsControl::List));
+        }
+        InputIntent::Setting(rank, step) => {
+            state.controller.borrow_mut().change_setting(rank, step);
+            refresh_theme(hwnd, state);
+            update(hwnd, state);
+        }
         InputIntent::ConfirmReview(id) => press(hwnd, state, Hit::ConfirmReview(id)),
         InputIntent::ReviewDetails => {
             let help =
@@ -1430,6 +1463,8 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
                         controller.request_review_page();
                     }
                     moved
+                } else if let Some(page) = &mut controller.model.settings {
+                    page.scroll.move_to(first)
                 } else if let Some(scroll) = controller.model.side_scroll_mut() {
                     let moved = scroll.move_to(first);
                     controller.request_side();
@@ -1486,6 +1521,13 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
             state.controller.borrow_mut().move_review(movement);
             redraw(hwnd, state);
         }
+        InputIntent::Move(movement) if state.controller.borrow().model.settings.is_some() => {
+            let model = &mut state.controller.borrow_mut().model;
+            if let Some(page) = &mut model.settings {
+                page.navigate(&model.view.settings, movement);
+            }
+            redraw(hwnd, state);
+        }
         InputIntent::Move(movement) if state.controller.borrow().model.beside() => {
             state.controller.borrow_mut().move_side(movement);
             // The text of the row can change the height of the list.
@@ -1513,6 +1555,18 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
             Hit::Header(column) => {
                 return apply_intent(hwnd, state, InputIntent::Sort(column), None);
             }
+            Hit::OpenSettings => state.controller.borrow_mut().open_settings(),
+            Hit::Settings(SettingsControl::Close) => {
+                state.controller.borrow_mut().close_settings();
+            }
+            Hit::Settings(SettingsControl::Reset) => {
+                state.controller.borrow_mut().reset_settings();
+                refresh_theme(hwnd, state);
+            }
+            Hit::Settings(SettingsControl::List) => return,
+            Hit::Setting(rank, step) => {
+                return apply_intent(hwnd, state, InputIntent::Setting(Some(rank), step), None);
+            }
             Hit::Back => state.controller.borrow_mut().back(),
             Hit::Tab(tab) => state.controller.borrow_mut().show_tab(tab),
             Hit::Side(action) => {
@@ -1527,6 +1581,10 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                     }
                     SideAction::NewSearch => controller.ask_where(true),
                     SideAction::ToResults => controller.ask_where(false),
+                    SideAction::Ignore { id, index, item } => {
+                        let item = ToIgnore::Suggested { id, index, item };
+                        controller.command(Command::Ignore(item));
+                    }
                     SideAction::RecycleBin => {
                         let request = ShellRequest {
                             session: controller.model.view.session,
@@ -1717,6 +1775,10 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
                     controller.start_review(mode, Some(row.key));
                 }
                 menus::RowAction::Review(_) => return,
+                menus::RowAction::Ignore if row.valid(&controller.model) => {
+                    controller.command(Command::Ignore(ToIgnore::Row(row.key)));
+                }
+                menus::RowAction::Ignore => return,
                 menus::RowAction::Journal => controller.open_journal(),
             }
         }
@@ -1741,6 +1803,10 @@ fn hover_help(hwnd: HWND, state: &State, point: Option<Point>) {
                     .review
                     .as_ref()
                     .is_some_and(|review| review.scroll.grab.is_some())
+                || model
+                    .settings
+                    .as_ref()
+                    .is_some_and(|page| page.scroll.grab.is_some())
             {
                 return None;
             }
@@ -1773,7 +1839,8 @@ fn double_click(hwnd: HWND, state: &State, point: Point) {
         let layout = state.layout.borrow();
         let controller = state.controller.borrow();
         let model = &controller.model;
-        layout.as_ref().and_then(|layout| match &layout.side {
+        let layout = layout.as_ref().filter(|layout| layout.settings.is_none());
+        layout.and_then(|layout| match &layout.side {
             Some(side) => side.intent(model, point, true),
             None => layout.grid.row_intent(model, point, true),
         })
@@ -1807,6 +1874,8 @@ fn wheel(hwnd: HWND, state: &State, delta: i32) {
                 controller.request_review_page();
             }
             moved
+        } else if let Some(page) = &mut controller.model.settings {
+            page.scroll.wheel(delta, state.wheel_lines.get())
         } else if let Some(scroll) = controller.model.side_scroll_mut() {
             let moved = scroll.wheel(delta, state.wheel_lines.get());
             controller.request_side();
@@ -1844,6 +1913,9 @@ fn click(hwnd: HWND, state: &State, point: Point) {
             controller.model.focus = match hit {
                 Hit::Back => Focus::Back,
                 Hit::Tab(tab) => Focus::Tab(tab),
+                Hit::OpenSettings => Focus::OpenSettings,
+                Hit::Settings(control) => Focus::Settings(control),
+                Hit::Setting(..) => Focus::Settings(SettingsControl::List),
                 Hit::Side(_) => {
                     let side = layout.side.as_ref().and_then(|side| side.hit(point));
                     side.map_or(Focus::List, |(focus, _)| focus)
@@ -1987,6 +2059,19 @@ fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> boo
         }
         return false;
     }
+    if let (Some(page), Some(layout)) = (&mut model.settings, &layout.settings) {
+        if let Some((track, thumb)) = page.scroll.track(layout.body)
+            && track.contains(point)
+        {
+            press_scrollbar(&mut page.scroll, thumb, point);
+            return page.scroll.grab.is_some();
+        }
+        if let Some(rank) = layout.rank_at(page, point) {
+            page.choose(&model.view.settings, rank);
+            model.focus = Focus::Settings(SettingsControl::List);
+        }
+        return false;
+    }
     if model.choose {
         if let Some((track, thumb)) = model.volumes.track(layout.volumes)
             && track.contains(point)
@@ -2072,6 +2157,10 @@ fn drag(hwnd: HWND, state: &State, point: Point) {
                 controller.request_review_page();
             }
             moved
+        } else if let (Some(page), Some(layout)) =
+            (&mut controller.model.settings, &layout.settings)
+        {
+            page.scroll.drag(layout.body, point.y)
         } else if let (Some(layout), Some(scroll)) =
             (&layout.side, controller.model.side_scroll_mut())
         {
@@ -2111,7 +2200,12 @@ fn stop_drag(hwnd: HWND, state: &State) -> bool {
             .model
             .side_scroll_mut()
             .is_some_and(|scroll| scroll.grab.take().is_some());
-        rows || volumes || review || side
+        let settings = controller
+            .model
+            .settings
+            .as_mut()
+            .is_some_and(|page| page.scroll.grab.take().is_some());
+        rows || volumes || review || side || settings
     };
     if stopped {
         redraw(hwnd, state);
@@ -2337,7 +2431,7 @@ mod tests {
     fn a_restarted_process_only_asks_when_the_button_is_pressed() {
         let parent = restarted_from(["--restarted-from".into(), "42".into()]);
         let state = initial_elevation(false, parent.is_some());
-        let shown = elevation_intent(state, ElevationInput::Shown);
+        let shown = elevation_intent(state, ElevationInput::Shown { ask: true });
         assert_eq!(shown.action, ElevationAction::None);
         assert_eq!(shown.state, ElevationState::Ready);
         let retry = elevation_intent(shown.state, ElevationInput::Retry);

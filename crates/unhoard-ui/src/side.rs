@@ -6,7 +6,7 @@ use unhoard_app::{
     CheckState, RowKey, RowMove, Viewport,
     duplicates::{CopyId, DuplicatesId},
     suggest::SuggestId,
-    text::{DupeNote, SuggestNote, TextKey, find_in, text},
+    text::{DupeNote, SettingsNote, SuggestNote, TextKey, find_in, text},
 };
 
 use crate::{
@@ -291,6 +291,12 @@ pub(crate) enum SideAction {
     },
     NewSearch,
     ToResults,
+    /// An item of a suggestion.
+    Ignore {
+        id: SuggestId,
+        index: u32,
+        item: u32,
+    },
 }
 
 impl SideAction {
@@ -309,6 +315,7 @@ impl SideAction {
             Self::Others { .. } => TextKey::Dupes(DupeNote::SelectOthers),
             Self::NewSearch => TextKey::Dupes(DupeNote::NewSearch),
             Self::ToResults => TextKey::Dupes(DupeNote::ToResults),
+            Self::Ignore { .. } => TextKey::Settings(SettingsNote::AlwaysIgnore),
         };
         text(model.locale, key)
     }
