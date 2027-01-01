@@ -313,6 +313,42 @@ deletion is tried: the item is `in_bin` with `action` `delete_from_bin` and `rea
 }
 ```
 
+## programs
+
+| Field | Type | Meaning |
+|---|---|---|
+| `programs` | list | The largest first, those of unknown size last; `--top` sets how many (default 20). |
+| `total` | number | How many there are in all. |
+| `components_left_out` | number | Those that only `--components` lists. |
+
+Each program:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | Where Windows keeps it. It can change when the program is updated. |
+| `name` | string | |
+| `publisher`, `version` | string or null | |
+| `kind` | string | `program`, `store_app`, or `component`: needed by other programs, told by its name. |
+| `folder` | string or null | Its own folder, where it is known. |
+| `bytes` | number or null | |
+| `bytes_from` | string or null | `measured` on the disk, or `declared` by the program and often wrong. Null with `bytes`. |
+| `installed` | number or null | For a Store app, when it was last updated. Many others write that too. |
+| `last_used` | number or null | Null if Windows keeps no trace, which does not mean that it was never used. |
+| `little_used` | boolean | At least 500 MiB and last used 90 days ago or more. |
+| `removal` | string | `own_uninstaller`, `windows`, or `windows_settings`: only from there, as how to start its uninstaller is not clear. |
+
+```json
+{
+  "format": 1, "command": "programs", "total": 1, "components_left_out": 4,
+  "programs": [
+    { "id": "machine64\\Kite", "name": "Kite", "publisher": "Kite Works", "version": "2.1",
+      "kind": "program", "folder": "D:\\Programs\\Kite", "bytes": 3221225472,
+      "bytes_from": "measured", "installed": 1764547200, "last_used": 1781481600,
+      "little_used": true, "removal": "own_uninstaller" }
+  ]
+}
+```
+
 ## log
 
 | Field | Type | Meaning |

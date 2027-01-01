@@ -10,7 +10,7 @@ use unhoard_app::display::printable;
 use unhoard_app::host::HostError;
 use unhoard_app::programs::{Program, Programs};
 
-use self::folder::{General, look, own_folder};
+use self::folder::{General, below, look, own_folder};
 use self::last_use::{Traces, Used, program_names};
 use crate::act::places::system::{known_folder, known_folders};
 use crate::shell::Apartment;
@@ -18,8 +18,11 @@ use crate::shell::Apartment;
 mod command;
 mod folder;
 mod last_use;
+mod measure;
 mod registered;
 mod store_apps;
+
+pub use measure::measure_folders;
 
 pub struct WinPrograms;
 
@@ -102,6 +105,7 @@ fn add_last_use(found: &mut [Found], go_on: impl Fn() -> io::Result<()>) -> io::
     for name in names.iter().flatten() {
         *owners.entry(name.clone()).or_default() += 1;
     }
+    let own = std::env::current_exe().ok();
     for (names, found) in names.iter_mut().zip(found) {
         names.retain(|name| owners[name] == 1);
         found.program.last_used = traces.last(
@@ -112,6 +116,12 @@ fn add_last_use(found: &mut [Found], go_on: impl Fn() -> io::Result<()>) -> io::
             },
             now,
         );
+        // This very program is being used.
+        if let (Some(own), Some(folder)) = (&own, &found.folder)
+            && below(own, folder)
+        {
+            found.program.last_used = Some(now);
+        }
     }
     Ok(())
 }
