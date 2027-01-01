@@ -1373,7 +1373,8 @@ fn unavailable_review_keeps_the_search_scroll_and_context_selection() {
     controller.edit("Sheet".into(), now);
     controller.search_tick(now + SEARCH_PAUSE);
     until(&mut controller, |model| {
-        model.view.search.is_some_and(|search| !search.running)
+        // The search can be over before its first page is here, with no rows to scroll yet.
+        model.view.search.is_some_and(|search| !search.running) && model.pages.scroll.total > 20
     });
     controller.model.pages.scroll.move_to(20);
     controller.request_page();
