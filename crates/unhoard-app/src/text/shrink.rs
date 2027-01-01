@@ -16,6 +16,25 @@ pub enum ShrinkNote {
     /// The yes to it.
     Start(Way),
     Close,
+    /// The folders that a search found worth compressing.
+    Advised,
+    AdvisedWhy,
+    AskAll,
+    Estimating {
+        number: u64,
+        of: u64,
+    },
+    NotEstimated(u64),
+    /// What the files of one take, and would take.
+    Would {
+        before: u64,
+        expected: u64,
+    },
+    /// Beside the name of one.
+    LittleUsed,
+    LittleUsedWhy,
+    /// Stands for the name where all of them are meant.
+    Programs(u64),
 }
 
 pub(super) fn shrink_note(locale: Locale, note: ShrinkNote) -> String {
@@ -25,8 +44,49 @@ pub(super) fn shrink_note(locale: Locale, note: ShrinkNote) -> String {
         ShrinkNote::Start(Way::Compress) => ("Comprimi", "Compress"),
         ShrinkNote::Start(Way::Decompress) => ("Decomprimi", "Restore"),
         ShrinkNote::Close => ("Chiudi", "Close"),
+        ShrinkNote::Advised => ("Programmi da comprimere", "Programs to compress"),
+        ShrinkNote::AdvisedWhy => (
+            "I programmi continuano a funzionare come prima e occupano meno spazio. Non viene rimosso nulla, quindi lo spazio risparmiato non è incluso nei totali qui.",
+            "They go on working as before and take less space. Nothing is removed, so what they would save is not in the totals here.",
+        ),
+        ShrinkNote::AskAll => ("Comprimi tutto…", "Compress all…"),
+        ShrinkNote::Estimating { .. } => (
+            "Stima dello spazio risparmiabile: cartella {n} di {of}…",
+            "Estimating what can be saved: folder {n} of {of}…",
+        ),
+        ShrinkNote::NotEstimated(1) => (
+            "Non è stato possibile stimare 1 cartella.",
+            "1 folder was not estimated.",
+        ),
+        ShrinkNote::NotEstimated(_) => (
+            "Non è stato possibile stimare {n} cartelle.",
+            "{n} folders were not estimated.",
+        ),
+        ShrinkNote::Would { .. } => (
+            "I file occupano ora {before} e, una volta compressi, occuperanno circa {after}.",
+            "The files take {before} now, and about {after} once compressed.",
+        ),
+        ShrinkNote::LittleUsed => ("poco usato", "little used"),
+        ShrinkNote::LittleUsedWhy => (
+            "Non lo usi da molto tempo. Disinstallandolo libereresti più spazio.",
+            "It has not been used for long. Uninstalling it would free more space.",
+        ),
+        ShrinkNote::Programs(1) => ("1 programma", "1 program"),
+        ShrinkNote::Programs(_) => ("{n} programmi", "{n} programs"),
     };
-    localized(locale, words).to_owned()
+    let words = localized(locale, words);
+    match note {
+        ShrinkNote::Estimating { number, of } => words
+            .replace("{n}", &grouped(locale, number))
+            .replace("{of}", &grouped(locale, of)),
+        ShrinkNote::NotEstimated(count) | ShrinkNote::Programs(count) => {
+            words.replace("{n}", &grouped(locale, count))
+        }
+        ShrinkNote::Would { before, expected } => words
+            .replace("{before}", &format_size(locale, before))
+            .replace("{after}", &format_size(locale, expected)),
+        _ => words.to_owned(),
+    }
 }
 
 /// What is going on, in one line.

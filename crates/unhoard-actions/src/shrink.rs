@@ -135,11 +135,7 @@ impl<'t> InPlacePlan<'t> {
         way: Way,
         chosen: &[NodeId],
     ) -> Result<Self, UnknownPlace> {
-        let places: Vec<Place> = places
-            .iter()
-            .copied()
-            .filter(|place| place.kind != PlaceKind::Program)
-            .collect();
+        let places = without_programs(places);
         let guard = Guard::new(tree, &places)?;
         let mut plan = Self {
             tree,
@@ -165,6 +161,20 @@ impl<'t> InPlacePlan<'t> {
         Ok(plan)
     }
 
+    /// Those that [`new`](Self::new) would not refuse.
+    pub fn allowed(
+        tree: &Tree,
+        places: &[Place],
+        nodes: &[NodeId],
+    ) -> Result<Vec<NodeId>, UnknownPlace> {
+        let places = without_programs(places);
+        let guard = Guard::new(tree, &places)?;
+        let nodes = nodes.iter().copied();
+        Ok(nodes
+            .filter(|&node| unfit(&guard, node).is_none())
+            .collect())
+    }
+
     pub fn tree(&self) -> &'t Tree {
         self.tree
     }
@@ -188,6 +198,14 @@ impl<'t> InPlacePlan<'t> {
             .map(|item| item.logical.saturating_sub(item.allocated))
             .fold(0, u64::saturating_add)
     }
+}
+
+/// An installed program goes on working when compressed.
+fn without_programs(places: &[Place]) -> Vec<Place> {
+    let places = places.iter().copied();
+    places
+        .filter(|place| place.kind != PlaceKind::Program)
+        .collect()
 }
 
 fn unfit(guard: &Guard<'_>, node: NodeId) -> Option<Unfit> {

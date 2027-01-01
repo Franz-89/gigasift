@@ -1,15 +1,18 @@
 //! The search for suggestions, and what the window shows of it.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
+use unhoard_actions::{InPlaceItem, InPlacePlan};
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_rules::{Action, Answer, Evidence, Level, Outcome, Question, RuleId};
 
+use super::shrinks::{SHRINKS, ShrinkSums, Shrinks, ToCompress};
 use super::{Settled, ZipCount, largest_first, settle, sum};
 use crate::Viewport;
 use crate::display::display_name;
@@ -18,6 +21,8 @@ use crate::programs::known::LittleUsed;
 use crate::selection::{CheckState, Selection};
 use crate::session::Problem;
 use crate::settings::{Limits, Settings};
+use crate::shrink::Shrinker;
+use crate::shrink::advice::{self, Step, Within};
 use crate::text::Locale;
 
 /// Goes to the thread that looks for suggestions, away from the [`Host`].
@@ -138,6 +143,9 @@ pub enum SuggestionRow {
         count: u32,
         bytes: u64,
     },
+    /// What holds the folders worth compressing where they are. They are in no sum either.
+    Shrinks(ShrinkSums),
+    Shrink(ToCompress),
     Item {
         /// The [`Suggested::index`] it belongs to.
         suggestion: u32,
@@ -180,6 +188,7 @@ pub(crate) struct Found {
     gone: Vec<bool>,
     open: Vec<bool>,
     programs: LittleUsed,
+    pub shrinks: Shrinks,
     rows: Vec<Place>,
 }
 
@@ -189,6 +198,8 @@ enum Place {
     Suggestion(usize),
     Item(usize, usize),
     Programs,
+    /// One of the folders worth compressing, or what holds them.
+    Shrink(Option<u32>),
 }
 
 impl Found {
@@ -217,6 +228,7 @@ impl Found {
             gone: vec![false; suggestions.len()],
             open: vec![false; suggestions.len()],
             programs: LittleUsed::default(),
+            shrinks: Shrinks::default(),
             rows: Vec::new(),
             settled,
         };
@@ -224,7 +236,7 @@ impl Found {
         found
     }
 
-    fn place_rows(&mut self) {
+    pub fn place_rows(&mut self) {
         self.rows.clear();
         for level in [Level::Safe, Level::Review, Level::Info] {
             let suggestions = self.settled.outcome.suggestions.iter().enumerate();
@@ -232,7 +244,9 @@ impl Found {
                 .filter(|&(index, suggestion)| suggestion.level == level && !self.gone[index])
                 .peekable();
             let programs = level == Level::Review && self.programs.count > 0;
-            if of_level.peek().is_some() || programs {
+            let shrinks = self.shrinks.rows().filter(|_| level == Level::Review);
+            let mut shrinks = shrinks.map(Place::Shrink).peekable();
+            if of_level.peek().is_some() || programs || shrinks.peek().is_some() {
                 self.rows.push(Place::Level(level));
             }
             for (index, _) in of_level {
@@ -245,7 +259,13 @@ impl Found {
             if programs {
                 self.rows.push(Place::Programs);
             }
+            self.rows.extend(shrinks);
         }
+    }
+
+    /// Whether folders worth compressing may be looked for.
+    pub fn can_shrink(&self) -> bool {
+        !self.summary.cloud_drive
     }
 
     pub fn set_programs(&mut self, programs: LittleUsed) {
@@ -255,6 +275,11 @@ impl Found {
     }
 
     pub fn set_open(&mut self, index: u32, open: bool) -> bool {
+        if index == SHRINKS {
+            let changed = self.shrinks.set_open(open);
+            self.place_rows();
+            return changed;
+        }
         let Some(is_open) = self.open.get_mut(index as usize) else {
             return false;
         };
@@ -292,6 +317,9 @@ impl Found {
 
     /// The node of an item that is shown.
     pub fn item(&self, index: u32, item: u32) -> Option<NodeId> {
+        if index == SHRINKS {
+            return self.shrinks.node(item);
+        }
         let at = self
             .numbers
             .get(index as usize)?
@@ -307,6 +335,7 @@ impl Found {
         };
         let touched = |node: &NodeId| lies_in(*node, ignored) || lies_in(ignored, *node);
         self.summary.ignored = true;
+        self.shrinks.leave_out(tree, ignored);
         for (index, suggestion) in self.settled.outcome.suggestions.iter_mut().enumerate() {
             let nodes = &mut self.nodes[index];
             // What a zip saves is known of all of it together.
@@ -391,20 +420,22 @@ impl Found {
             total,
             rows: shown
                 .iter()
-                .map(|&place| self.row(shown_in, place))
+                .filter_map(|&place| self.row(shown_in, place))
                 .collect(),
         }
     }
 
-    fn row(&self, shown: &Shown<'_>, place: Place) -> SuggestionRow {
+    /// Every place has one: they are laid anew whenever something is left out.
+    fn row(&self, shown: &Shown<'_>, place: Place) -> Option<SuggestionRow> {
         let &Shown {
             tree,
-            host,
             selection,
             locale,
+            ..
         } = shown;
         let suggestions = &self.settled.outcome.suggestions;
-        match place {
+        Some(match place {
+            Place::Shrink(number) => return self.shrinks.row(shown, number),
             Place::Programs => SuggestionRow::Programs {
                 count: self.programs.count,
                 bytes: self.programs.bytes,
@@ -445,7 +476,6 @@ impl Found {
             }
             Place::Item(index, item) => {
                 let node = self.nodes[index][item];
-                let path: Vec<_> = tree.path(node).into_iter().map(<[u8]>::to_vec).collect();
                 SuggestionRow::Item {
                     suggestion: index as u32,
                     item: self.numbers[index][item],
@@ -456,14 +486,14 @@ impl Found {
                         _ => CheckState::Unavailable,
                     },
                     name: display_name(tree.name(node)),
-                    path: host.display_path(&path),
+                    path: shown.path(node),
                     bytes: tree.totals(node).allocated,
                     directory: tree
                         .flags(node)
                         .contains(unhoard_core::record::Flags::DIRECTORY),
                 }
             }
-        }
+        })
     }
 }
 
@@ -473,6 +503,61 @@ pub(crate) struct Shown<'a> {
     pub host: &'a dyn Host,
     pub selection: Option<&'a Selection>,
     pub locale: Locale,
+    /// The folders of the programs that were not used for long, once they are known.
+    pub little_used: Option<&'a HashSet<NodeId>>,
+}
+
+impl Shown<'_> {
+    pub fn path(&self, node: NodeId) -> String {
+        let path = self.tree.path(node).into_iter();
+        let path: Vec<_> = path.map(<[u8]>::to_vec).collect();
+        self.host.display_path(&path)
+    }
+
+    pub fn is_little_used(&self, node: NodeId) -> bool {
+        self.little_used.is_some_and(|used| used.contains(&node))
+    }
+}
+
+/// Where to look for folders worth compressing.
+pub(crate) struct Looking {
+    pub shrinker: Box<dyn Shrinker>,
+    /// The folders of the programs that are known.
+    pub programs: Vec<NodeId>,
+    pub settings: Arc<Settings>,
+}
+
+/// Runs on a thread of its own, as [`run`]. Returns how many were not estimated: without the
+/// places that are protected nothing is proposed, nor missed.
+pub(crate) fn advise(
+    looking: &Looking,
+    scan: Arc<OpenedScan>,
+    stop: &Progress,
+    tell: impl Fn(Step),
+) -> u64 {
+    let Looking {
+        shrinker,
+        programs,
+        settings,
+    } = looking;
+    let found = catch_unwind(AssertUnwindSafe(|| {
+        let tree = &scan.outcome.as_ref()?.tree;
+        let places = shrinker.places(&scan).ok()?;
+        let within = Within {
+            places: &places,
+            program_folders: &shrinker.program_folders(),
+            programs,
+            ignored: &settings.ignored_in(tree),
+        };
+        let expected = |plan: &InPlacePlan<'_>, item: &InPlaceItem| {
+            let expected = shrinker.expected(plan, item, stop);
+            expected.filter(|_| !stop.is_cancelled())
+        };
+        let least = settings.least_shrunk();
+        advice::advise(tree, &within, least, expected, tell, Instant::now).ok()
+    }));
+    drop(scan);
+    found.ok().flatten().unwrap_or(0)
 }
 
 pub(crate) enum Seen {

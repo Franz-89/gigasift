@@ -201,3 +201,19 @@ The list for the trial, with the demo, then with a program chosen by the user.
 | From the suggestions and from the menu of a folder to the programs | To be tried |
 | Real program uninstalled | To be tried |
 | Real Store app uninstalled | To be tried |
+
+### Compressing in place
+
+`window_compresses_and_brings_back_where_it_can` does it on a virtual disk of GitHub. The demo
+compresses files that do not exist. The developer tried it through the interface that screen readers
+use: from the menu of a folder, from the programs and from the suggestions, with the work left
+running, a refresh at the end, and the window closed meanwhile.
+The list for the trial, with the demo, then with a program chosen by the user.
+
+| Check | Result |
+| --- | --- |
+| The question is clear: space, what changes, what does not | To be tried |
+| Demo: compressed, then brought back | To be tried |
+| Demo: the work is stopped, and the window used meanwhile | To be tried |
+| Suggestions: one program, then all of them | To be tried |
+| Real program: compressed, used, brought back | To be tried |

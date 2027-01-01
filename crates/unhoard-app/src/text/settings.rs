@@ -2,7 +2,7 @@
 
 use super::{Locale, format_size, grouped, localized};
 use crate::change_journal::{ChangeJournal, JournalError, VolumeJournal};
-use crate::settings::{Amount, SettingsNotice, Theme};
+use crate::settings::{Amount, SettingsNotice, Theme, Unit};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsGroup {
@@ -53,9 +53,6 @@ pub enum SettingsNote {
 
 pub(super) fn settings_note(locale: Locale, note: SettingsNote) -> String {
     let words = match note {
-        SettingsNote::Value(amount, bytes) if amount.is_size() => {
-            return format_size(locale, bytes);
-        }
         SettingsNote::Amount(amount) => amount_name(amount),
         SettingsNote::AmountHelp(amount) => amount_help(amount),
         SettingsNote::Open => ("Impostazioni", "Settings"),
@@ -84,8 +81,12 @@ pub(super) fn settings_note(locale: Locale, note: SettingsNote) -> String {
             "Con questi diritti, i dischi NTFS vengono analizzati in pochi secondi. Vale dal prossimo avvio.",
             "With them, NTFS drives are scanned in seconds. Applies from the next start.",
         ),
-        SettingsNote::Value(_, 1) => ("1 giorno", "1 day"),
-        SettingsNote::Value(..) => ("{count} giorni", "{count} days"),
+        SettingsNote::Value(amount, value) => match (amount.unit(), value) {
+            (Unit::Bytes, bytes) => return format_size(locale, bytes),
+            (Unit::Percent, _) => ("{count}%", "{count}%"),
+            (Unit::Days, 1) => ("1 giorno", "1 day"),
+            (Unit::Days, _) => ("{count} giorni", "{count} days"),
+        },
         SettingsNote::Less => ("Meno", "Less"),
         SettingsNote::More => ("Più", "More"),
         SettingsNote::StopIgnoring => ("Suggerisci di nuovo", "Suggest again"),
@@ -179,6 +180,14 @@ const fn amount_name(amount: Amount) -> (&'static str, &'static str) {
             "Little-used programs: size",
         ),
         Amount::ProgramDays => ("Programmi poco usati: attesa", "Little-used programs: wait"),
+        Amount::ShrinkSize => (
+            "Programmi da comprimere: dimensione",
+            "Programs to compress: size",
+        ),
+        Amount::ShrinkPercent => (
+            "Programmi da comprimere: risparmio",
+            "Programs to compress: saving",
+        ),
     }
 }
 
@@ -227,6 +236,14 @@ const fn amount_help(amount: Amount) -> (&'static str, &'static str) {
         Amount::ProgramDays => (
             "Da quanto tempo un programma deve essere rimasto inutilizzato.",
             "How long a program must have gone unused.",
+        ),
+        Amount::ShrinkSize => (
+            "Le cartelle dei programmi più piccole di questo valore sono escluse dai suggerimenti per la compressione sul posto.",
+            "Folders of programs smaller than this are not suggested for compressing in place.",
+        ),
+        Amount::ShrinkPercent => (
+            "Di quanto si prevede che la cartella si riduca, come minimo.",
+            "How much smaller the folder is expected to get, at least.",
         ),
     }
 }

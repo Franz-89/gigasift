@@ -12,6 +12,7 @@ use crate::act::{
 };
 use crate::app_actions::WindowsActions;
 use crate::app_suggest::ScannedRoot;
+use crate::programs::program_folders;
 
 /// Leaves everything that can wait for a disk to the thread that compresses.
 pub(crate) struct WinShrinker(pub Option<ScannedRoot>);
@@ -34,6 +35,10 @@ impl Shrinker for WinShrinker {
         let places = protected_places(&outcome.tree, &root.path)
             .map_err(|error| ShrinkError::System(printable(&error.to_string())))?;
         Ok(places.places)
+    }
+
+    fn program_folders(&self) -> Vec<String> {
+        program_folders()
     }
 
     fn free_space(&self) -> Option<u64> {

@@ -511,8 +511,9 @@ impl Host for WinHost {
             ScanTarget::Volume { key } => self.choices.get(key)?.volume.clone(),
             ScanTarget::Folder { path } => self.volume_at(&folder_path(path).ok()?).ok()?,
         };
-        let can = volume.file_system == "NTFS" && volume.kind != DriveKind::Network;
-        can.then(|| Box::new(WinShrinker(self.scanned_root.clone())) as _)
+        volume
+            .compresses_in_place()
+            .then(|| Box::new(WinShrinker(self.scanned_root.clone())) as _)
     }
 
     fn programs(&self) -> Box<dyn Programs> {

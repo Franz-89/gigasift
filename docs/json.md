@@ -100,6 +100,8 @@ A drive that cannot be read is left out and named on standard error.
 | `suggestions` | list | See below. |
 | `sums` | object | `safe` and `review`: the bytes of the suggestions of that level. |
 | `not_estimated` | number | Folders for which there was no time to estimate a zip, or to finish estimating it. |
+| `compress` | list | The folders of programs worth compressing where they are, the largest first. They are in no sum. See below. |
+| `compress_not_estimated` | number | Folders of programs for which there was no time to estimate that. |
 | `unreadable` | number | What the scan could not read. |
 | `cloud_drive` | boolean | The drive is a cloud drive: nothing is suggested there. |
 | `whole_volume` | boolean | A whole volume was looked at. False for a folder: what lies outside it is not judged. |
@@ -120,6 +122,15 @@ Each suggestion:
 | `days_still` | number or null | Days since the last change, where the rule looks at that. |
 | `use_unchecked` | boolean | It could not be checked whether a program is using it. |
 
+Each folder in `compress`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `path` | string | The folder, to give to `compress`. |
+| `files` | number | How many of its files can be compressed. |
+| `bytes`, `expected` | number | What those files take on disk now, and what they are expected to take. |
+| `saving` | number | The difference. |
+
 The rules are `temp_files`, `browser_cache`, `thumbnails`, `graphics_cache`, `crash_reports`,
 `app_cache`, `installers`, `old_downloads`, `phone_backup`, `recycle_bin`, `regenerable`,
 `package_cache`, `still_folders`, `large_files`, `virtual_memory`, `hibernation`,
@@ -135,7 +146,8 @@ The rules are `temp_files`, `browser_cache`, `thumbnails`, `graphics_cache`, `cr
       "why": "folders that can be built again, ...", "what_happens": "goes to the Recycle Bin, ..." }
   ],
   "sums": { "safe": 5242880, "review": 0 },
-  "not_estimated": 0, "unreadable": 0, "cloud_drive": false, "whole_volume": false
+  "not_estimated": 0, "compress": [], "compress_not_estimated": 0,
+  "unreadable": 0, "cloud_drive": false, "whole_volume": false
 }
 ```
 

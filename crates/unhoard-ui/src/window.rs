@@ -1644,6 +1644,9 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                     SideAction::ReviewLeft => controller.review_left(Instant::now()),
                     SideAction::CloseRemoval => controller.close_removal(),
                     SideAction::Shrink(way) => controller.estimate_program(way),
+                    SideAction::ShrinkAdvised(id, number) => {
+                        controller.estimate_advised(id, number);
+                    }
                 }
             }
             Hit::Shrink(press) => state.controller.borrow_mut().press_shrink(press),

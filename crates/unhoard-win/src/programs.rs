@@ -15,6 +15,11 @@ use unhoard_app::programs::{
 };
 use unhoard_core::scan::Progress;
 
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
+    FOLDERID_UserProgramFiles,
+};
+
 use self::folder::{General, below, look, own_folder};
 use self::last_use::{Traces, Used, program_names};
 use self::store_apps::{Removed, is_app};
@@ -45,6 +50,24 @@ struct Found {
     program: Program,
     folder: Option<PathBuf>,
     family: Option<String>,
+}
+
+/// The folders that hold an installed program in each of theirs: those of the PC, and the one of
+/// this user. What Windows does not tell is left out.
+pub fn program_folders() -> Vec<String> {
+    let folders = [
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+        &FOLDERID_ProgramFilesX64,
+        &FOLDERID_UserProgramFiles,
+    ];
+    let folders = folders.into_iter().filter_map(|id| known_folder(id).ok()?);
+    let mut folders: Vec<_> = folders
+        .filter_map(|path| path.into_os_string().into_string().ok())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
 }
 
 /// How often to look whether a program is gone.

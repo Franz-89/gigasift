@@ -1,7 +1,7 @@
 //! Files compressed where they are, and brought back: the estimate, the question and the work, on
 //! a thread of their own beside everything else.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,9 @@ use unhoard_core::tree::NodeId;
 
 use crate::host::{OpenedScan, ScanTarget};
 use crate::rows::RowKey;
+use crate::suggest::SuggestId;
+
+pub mod advice;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ShrinkId(pub(crate) u64);
@@ -27,6 +30,12 @@ pub enum ToShrink {
     Row(RowKey),
     /// By their full paths. Those that are not in the scan are left out.
     Folders(Vec<String>),
+    /// What a search for suggestions found worth it: one of them, or all. They are not
+    /// estimated again.
+    Advised {
+        id: SuggestId,
+        number: Option<u32>,
+    },
 }
 
 /// Why nothing was done.
@@ -51,6 +60,11 @@ pub enum ShrinkError {
 pub trait Shrinker: Send {
     /// What is protected there now.
     fn places(&self, scan: &OpenedScan) -> Result<Vec<Place>, ShrinkError>;
+
+    /// The full paths of the folders that hold a program in each of theirs.
+    fn program_folders(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// What is free there, if that can be told.
     fn free_space(&self) -> Option<u64>;
@@ -180,6 +194,19 @@ impl Shrinking {
 
 /// What was chosen, with the paths to show.
 pub(crate) type Chosen = Arc<[(NodeId, String)]>;
+
+/// Of what was chosen, what is no longer as it was scanned, or has nothing left to do.
+pub(crate) fn gone_through(chosen: &Chosen, done: &Shrunk) -> Vec<NodeId> {
+    let paths = paths(chosen);
+    let through = done.folders.iter();
+    let through = through.filter(|(_, done)| done.files > 0 || done.not_reached == 0);
+    let through: HashSet<&String> = through.map(|(path, _)| path).collect();
+    let nodes = paths.into_iter();
+    nodes
+        .filter(|(_, path)| through.contains(path))
+        .map(|(node, _)| node)
+        .collect()
+}
 
 fn plan<'t>(
     shrinker: &dyn Shrinker,
