@@ -115,16 +115,16 @@ fn mounted_only_in_a_folder() {
         _ = refused_places();
         let moved = ours.put(&item_there).map(drop);
         let refused = refused_places();
-        // It gives up after three paths, and each is the old one, which leads nowhere now. A try
-        // for which Windows told none is printed, and counts as another refusal.
+        // It gives up after three paths, and each is the old one, which leads nowhere now, or none
+        // at all, which Windows can tell for a moment.
         let by_path = refused.len() == 3
-            && refused.iter().all(|path| {
-                path.as_deref()
-                    .is_some_and(|path| old.as_deref().is_some_and(|old| old.as_os_str() == path))
+            && refused.iter().flatten().all(|path| {
+                old.as_deref()
+                    .is_some_and(|old| old.as_os_str() == path.as_os_str())
             });
         let same = all() == before;
         let unknown = moved == Err(RecycleError::NoBin(NoBin::Unknown));
-        let expected = unknown && by_path && same && told == old;
+        let expected = unknown && by_path && same && (told.is_none() || told == old);
         if !expected || start.elapsed() > Duration::from_secs(30) {
             break (told, moved, same, by_path, refused);
         }
@@ -161,7 +161,11 @@ fn mounted_only_in_a_folder() {
             by_path,
             "refused for another reason than its path: {refused:?}"
         );
-        assert_eq!(told, old);
+        // That one was told for all this time, and not only no path.
+        let old = old.as_deref().map(Path::as_os_str);
+        let mut paths = refused.iter().map(Option::as_deref);
+        assert!(paths.any(|path| path == old), "{refused:?}");
+        assert!(told.is_none() || told.as_deref().map(Path::as_os_str) == old);
         assert!(same && cards.is_empty(), "something changed");
     }
 

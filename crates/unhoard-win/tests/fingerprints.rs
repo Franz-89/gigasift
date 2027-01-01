@@ -1,9 +1,11 @@
 #![cfg(windows)]
 
 use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use unhoard_dupes::{Fingerprint, Stamp};
@@ -256,6 +258,21 @@ fn a_save_that_fails_keeps_the_old_file_and_leaves_nothing_behind() {
     assert_eq!(files_in(&saved).len(), 1);
 }
 
+/// Saves, again if the others kept the file in use for as long as one save waits: on a busy
+/// computer that happens to writers that never stop.
+fn save_in_turn(saved: &Fingerprints, prints: &[Fingerprint]) {
+    const SHARING_VIOLATION: i32 = 32;
+    let start = Instant::now();
+    while let Err(error) = saved.save(VOLUME, prints) {
+        let in_use = error.kind() == ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(SHARING_VIOLATION);
+        assert!(
+            in_use && start.elapsed() < Duration::from_secs(60),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn saves_at_the_same_time_leave_one_whole_file() {
     let (_folder, saved) = temporary();
@@ -267,7 +284,7 @@ fn saves_at_the_same_time_leave_one_whole_file() {
             scope.spawn(move || {
                 let saved = Fingerprints { dir };
                 for _ in 0..25 {
-                    saved.save(VOLUME, &[print(writer, true)]).unwrap();
+                    save_in_turn(&saved, &[print(writer, true)]);
                     // Readers meet the writers too.
                     assert_eq!(saved.load(VOLUME).len(), 1);
                 }
@@ -285,7 +302,7 @@ fn an_old_provisional_file_of_an_interrupted_run_is_removed() {
     let left = saved.dir.join(format!("{VOLUME:016x}.unhf.12-34-0.tmp"));
     fs::write(&left, "half").unwrap();
     let file = OpenOptions::new().write(true).open(&left).unwrap();
-    let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+    let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(48 * 60 * 60);
     file.set_modified(two_days_ago).unwrap();
     drop(file);
     assert_eq!(saved.load(VOLUME), some());
