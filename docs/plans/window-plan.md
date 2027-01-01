@@ -722,9 +722,9 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **File** — Crea `crates/unhoard-app/src/map.rs` con `map/{kind,layout,tests}.rs`. Modifica `crates/unhoard-app/src/{session,worker}.rs`.
 - **Produce** Tipo di un file, rettangoli di una cartella per una dimensione data e pagina della mappa con caselle e nomi. Nessun codice di sistema: serve anche al Mac.
 
-- [ ] **Passo 1:** Provare aree proporzionali, somma uguale alla cartella, nessuna sovrapposizione, file vuoti, un solo elemento enorme, elementi raccolti e risultato ripetibile.
-- [ ] **Passo 2:** Implementare. Su `300_000` elementi il ricalcolo resta sotto `50 ms` al 95º percentile, in build release.
-- [ ] **Passo 3:** Commit `Lay out the map of a folder`.
+- [x] **Passo 1:** Provare aree proporzionali, somma uguale alla cartella, nessuna sovrapposizione, file vuoti, un solo elemento enorme, elementi raccolti e risultato ripetibile.
+- [x] **Passo 2:** Implementare. Su `300_000` elementi il ricalcolo resta sotto `50 ms` al 95º percentile, in build release.
+- [x] **Passo 3:** Commit `Lay out the map of a folder`.
 
 ### Task 5.6: Scheda Mappa
 

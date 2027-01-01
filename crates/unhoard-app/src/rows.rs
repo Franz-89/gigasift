@@ -23,7 +23,7 @@ pub struct RowKey {
 }
 
 impl RowKey {
-    fn new(generation: u64, slot: u32) -> Self {
+    pub(crate) fn new(generation: u64, slot: u32) -> Self {
         Self { generation, slot }
     }
 
@@ -285,6 +285,24 @@ impl FolderRows {
         }
         self.current = Some(node);
         true
+    }
+
+    /// Makes the node current, with every folder above it open.
+    pub(crate) fn show(&mut self, tree: &Tree, node: NodeId) {
+        let mut above: Vec<_> = std::iter::successors(tree.parent(node), |&id| tree.parent(id))
+            .filter(|&id| id != tree.root())
+            .collect();
+        while let Some(folder) = above.pop() {
+            self.set_open(tree, RowKey::new(self.generation, folder.0), true);
+        }
+        self.set_current(tree, RowKey::new(self.generation, node.0));
+    }
+
+    /// Brings the current row into view.
+    pub(crate) fn reveal_current(&mut self, tree: &Tree, viewport: &mut Viewport) {
+        if let Some(row) = self.current(tree) {
+            self.reveal(tree, row, viewport);
+        }
     }
 
     pub(crate) fn current(&mut self, tree: &Tree) -> Option<RowKey> {

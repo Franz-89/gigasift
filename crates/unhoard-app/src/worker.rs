@@ -19,6 +19,7 @@ use crate::display::display_name;
 use crate::duplicates::{self, CopyId, Duplicates, DuplicatesId, Previews, Wanted};
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::journal::JournalPage;
+use crate::map::{Map, MapCommand};
 use crate::removal::{
     FollowUp, RemovalConsent, RemovalError, RemovalMode, RemovalResult, ResultMessage, ResultPage,
     ResultSummary, ReviewId, ReviewPage, ReviewSummary,
@@ -103,6 +104,7 @@ pub(crate) fn start(
                     checks_changed: false,
                     result: None,
                     restoring_search: false,
+                    map: None,
                 }
                 .run(inbox);
             }));
@@ -294,6 +296,8 @@ struct Worker<'a> {
     /// The boxes of the suggestions and of the duplicates may no longer be as last shown.
     checks_changed: bool,
     restoring_search: bool,
+    /// While it is shown.
+    map: Option<Map>,
 }
 
 /// A search for suggestions or for duplicates on its own thread.
@@ -734,15 +738,22 @@ impl Worker<'_> {
         self.emit(Event::Suggestions { id, state });
     }
 
-    fn row_node(&mut self, row: RowKey) -> Option<NodeId> {
-        if !self.can_change_rows() {
-            return None;
+    fn row_node(&self, row: RowKey) -> Option<NodeId> {
+        self.can_change_rows().then(|| self.shown_node(row))?
+    }
+
+    /// The node of a row of what is shown: what was found, the rows, or the map.
+    fn shown_node(&self, row: RowKey) -> Option<NodeId> {
+        let rows = self.rows.as_ref().expect("live rows");
+        let scan = self.scan.as_ref().expect("open scan");
+        let tree = &scan.outcome.as_ref().expect("live tree").tree;
+        if self.map.is_some() {
+            node_of(tree, rows.generation(), row)
+        } else if let Some(search) = &self.search {
+            search.node(row)
+        } else {
+            rows.node(tree, row)
         }
-        if let Some(search) = &self.search {
-            return search.node(row);
-        }
-        let (rows, tree) = self.live_rows();
-        rows.node(tree, row)
     }
 
     /// Drops what was found of it, and leaves it to the window to remember it.
@@ -1167,6 +1178,21 @@ impl Worker<'_> {
                 }
                 self.dirty = true;
             }
+            Command::Map(MapCommand::Hide) if action.session == self.session => {
+                self.apply_viewport(action.viewport);
+                self.request = action.request;
+                self.map = None;
+                if self.search.is_none() && self.can_change_rows() {
+                    let mut viewport = self.viewport;
+                    let (rows, tree) = self.live_rows();
+                    rows.reveal_current(tree, &mut viewport);
+                    self.viewport = viewport;
+                }
+                self.dirty = true;
+            }
+            Command::Map(command) if action.session == self.session && self.can_change_rows() => {
+                self.change_map(command);
+            }
             Command::OpenBranch { row, toggle } if action.session == self.session => {
                 self.apply_viewport(action.viewport);
                 self.request = action.request;
@@ -1187,12 +1213,7 @@ impl Worker<'_> {
                 && self.active(action.session) =>
             {
                 let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
-                let node = if let Some(search) = &self.search {
-                    search.node(row)
-                } else {
-                    self.rows.as_ref().unwrap().node(tree, row)
-                };
-                if let Some(node) = node {
+                if let Some(node) = self.shown_node(row) {
                     self.emit(Event::RowPath {
                         row,
                         parts: tree.path(node).into_iter().map(<[u8]>::to_vec).collect(),
@@ -1259,22 +1280,75 @@ impl Worker<'_> {
         }
     }
 
-    fn toggle_checked(&mut self, row: RowKey, make_current: bool) {
-        let Some(selection) = &mut self.selection else {
+    fn change_map(&mut self, command: MapCommand) {
+        let found = self.search.as_mut().and_then(Search::current);
+        let rows = self.rows.as_mut().expect("live rows");
+        let scan = self.scan.as_ref().expect("open scan");
+        let tree = &scan.outcome.as_ref().expect("live tree").tree;
+        let generation = rows.generation();
+        let node = |row| node_of(tree, generation, row);
+        let current = match (command, &mut self.map) {
+            (MapCommand::Show { width, height }, Some(map)) => {
+                map.resize(width, height);
+                None
+            }
+            (MapCommand::Show { width, height }, map @ None) => {
+                // What was found is shown in its folder.
+                let found = found.and_then(node);
+                let current = found.or_else(|| Some(NodeId(rows.current(tree)?.slot)));
+                *map = Some(Map::new(tree, current, width, height));
+                current
+            }
+            (_, None) => return,
+            (MapCommand::Current(row), Some(map)) => {
+                node(row).inspect(|&node| map.follow(tree, node))
+            }
+            (MapCommand::Enter(row), Some(map)) => {
+                node(row).and_then(|folder| map.enter(tree, folder))
+            }
+            (MapCommand::Up(levels), Some(map)) => map.up(tree, levels),
+            (MapCommand::Hide, _) => unreachable!("handled before"),
+        };
+        if let Some(node) = current {
+            rows.show(tree, node);
+        }
+        self.dirty = true;
+    }
+
+    fn publish_map(&mut self) {
+        let Some(map) = &mut self.map else {
             return;
         };
+        let rows = self.rows.as_mut().expect("live rows");
+        let scan = self.scan.as_ref().expect("open scan");
+        let tree = &scan.outcome.as_ref().expect("live tree").tree;
+        let current = rows.current(tree).map(|row| NodeId(row.slot));
+        let page = map.page(
+            tree,
+            rows.generation(),
+            current,
+            self.selection.as_ref(),
+            self.host.as_ref(),
+            self.locale,
+        );
+        self.emit(Event::Map(Arc::new(page)));
+    }
+
+    fn toggle_checked(&mut self, row: RowKey, make_current: bool) {
+        if self.selection.is_none() {
+            return;
+        }
+        let node = self.shown_node(row);
+        let selection = self.selection.as_mut().unwrap();
         let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
-        let node = if let Some(search) = &self.search {
-            search.node(row)
-        } else {
-            self.rows.as_ref().unwrap().node(tree, row)
-        };
         if let Some(node) = node {
             match selection.toggle(tree, node) {
                 Ok(()) => {
                     self.dirty = true;
                     self.checks_changed = true;
-                    if make_current {
+                    if make_current && self.map.is_some() {
+                        self.change_map(MapCommand::Current(row));
+                    } else if make_current {
                         self.set_current(row);
                     }
                 }
@@ -1360,6 +1434,7 @@ impl Worker<'_> {
         self.duplicates = None;
         self.scan = None;
         self.rows = None;
+        self.map = None;
         self.selection = None;
         self.search = None;
         self.save_pending = false;
@@ -1517,6 +1592,12 @@ impl Worker<'_> {
                 self.search_viewport.first = 0;
             }
         }
+        if self.map.is_some() {
+            let (rows, tree) = self.live_rows();
+            let current = rows.current(tree).map(|row| NodeId(row.slot));
+            let tree = &self.scan.as_ref().unwrap().outcome.as_ref().unwrap().tree;
+            self.map.as_mut().unwrap().renew(tree, current);
+        }
         self.update_viewport();
         self.dirty = true;
         self.publish_page();
@@ -1607,6 +1688,7 @@ impl Worker<'_> {
                 selection.summary(tree.totals(tree.root()).allocated)
             });
         self.dirty = false;
+        self.publish_map();
         self.emit(Event::Page {
             request: self.request,
             query_revision: self.query_revision,
@@ -1628,6 +1710,13 @@ impl Worker<'_> {
             warning: self.save_warning,
         });
     }
+}
+
+/// The node of any row, also one that is not in sight. Not of the root.
+fn node_of(tree: &Tree, generation: u64, row: RowKey) -> Option<NodeId> {
+    let node = NodeId(row.slot);
+    let here = row.generation == generation && node != tree.root();
+    (here && tree.contains(node)).then_some(node)
 }
 
 fn problem(error: HostError) -> Problem {
