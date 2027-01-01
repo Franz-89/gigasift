@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 
 use unhoard_actions::{History, Irrevocable, Request};
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
+use unhoard_dupes::Group;
 
 use crate::duplicates::{Finder, NoFinder};
 use crate::removal::{
@@ -165,6 +166,7 @@ pub trait Host: Send + 'static {
         &mut self,
         _scan: &mut OpenedScan,
         _requests: &[Request],
+        _kept_copies: &[Group],
         _mode: RemovalMode,
         _progress: Arc<Progress>,
         _review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,

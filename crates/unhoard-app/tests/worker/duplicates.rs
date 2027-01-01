@@ -3,9 +3,14 @@
 use std::sync::mpsc::Sender;
 
 use super::support::{Call, Find, Harness, Refresh, opened, target, tree};
-use unhoard_app::duplicates::{DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, FindStep};
+use unhoard_app::duplicates::{
+    Blocked, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, FindStep,
+};
+use unhoard_app::removal::RemovalMode;
 use unhoard_app::suggest::Suggestions;
-use unhoard_app::{Command, Event, Problem, RowKey, SortColumn, SortOrder, Submit, Viewport};
+use unhoard_app::{
+    CheckState, Command, Event, Problem, RowKey, SortColumn, SortOrder, Submit, Viewport,
+};
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::KeepReason;
 
@@ -231,4 +236,95 @@ fn a_search_that_panics_is_an_error_and_leaves_the_tree() {
     release.send(Refresh::Keep).unwrap();
     h.ready();
     assert_eq!(find(&mut h, None).total, 2);
+}
+
+fn checks(page: &DuplicatesPage) -> Vec<(CheckState, Option<Blocked>)> {
+    page.rows
+        .iter()
+        .map(|row| match row {
+            DuplicateRow::Group { check, blocked, .. }
+            | DuplicateRow::Copy { check, blocked, .. } => (check.clone(), *blocked),
+        })
+        .collect()
+}
+
+fn checked(h: &mut Harness, command: Command) -> Vec<(CheckState, Option<Blocked>)> {
+    h.submit(command);
+    checks(&found(h))
+}
+
+fn in_folders(h: &mut Harness, name: &str) {
+    let row = h.row(name).key;
+    h.submit(Command::ToggleChecked {
+        row,
+        make_current: false,
+    });
+}
+
+#[test]
+fn the_last_copy_cannot_be_checked() {
+    use CheckState::{Checked, Empty};
+
+    let mut h = ready(1);
+    let id = find(&mut h, None).id;
+    let all = checked(&mut h, open(id, 0, true));
+    assert_eq!(all, vec![(Empty, None); 4]);
+
+    let other = Command::ToggleOtherCopies { id, group: 0 };
+    let one_left = vec![
+        (Checked, None),
+        (Empty, Some(Blocked::LastCopy)),
+        (Checked, None),
+        (Empty, None),
+    ];
+    assert_eq!(checked(&mut h, other.clone()), one_left);
+    let first = Command::ToggleCopy {
+        id,
+        group: 0,
+        copy: 0,
+    };
+    assert_eq!(checked(&mut h, first.clone()), one_left);
+    // The button takes back what it did.
+    assert_eq!(checked(&mut h, other), vec![(Empty, None); 4]);
+
+    // Any copy can be the one that stays.
+    let second_left = checked(&mut h, first);
+    assert_eq!(second_left[1], (Checked, None));
+    assert_eq!(second_left[2], (Empty, Some(Blocked::LastCopy)));
+
+    // A box that is checked among the folders counts as well.
+    h.submit(Command::ClearSelection {
+        generation: h.app.view().scan.unwrap().generation,
+    });
+    assert_eq!(checks(&found(&mut h)), vec![(Empty, None); 4]);
+    in_folders(&mut h, "first");
+    let page = checks(&found(&mut h));
+    assert_eq!(page[1], (Checked, None));
+    assert_eq!(page[2], (Empty, Some(Blocked::LastCopy)));
+}
+
+#[test]
+fn the_groups_of_the_chosen_copies_reach_the_engine() {
+    let mut h = ready(1);
+    let id = find(&mut h, None).id;
+    h.submit(Command::ToggleOtherCopies { id, group: 0 });
+    found(&mut h);
+    // Also when the copy that was to stay is checked elsewhere.
+    in_folders(&mut h, "first");
+    found(&mut h);
+    let generation = h.app.view().scan.unwrap().generation;
+    h.submit(Command::Review {
+        generation,
+        mode: RemovalMode::Recycle,
+        row_if_empty: None,
+        limit: 9,
+    });
+    let Call::KeptCopies(groups) = h.calls.recv().unwrap() else {
+        panic!("expected the groups");
+    };
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        (groups[0].members.len(), groups[0].recoverable),
+        (2, 3 * MIB)
+    );
 }

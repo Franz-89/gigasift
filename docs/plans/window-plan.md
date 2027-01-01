@@ -631,11 +631,11 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 ### Task 4.3: Scegliere le copie senza perdere l'ultima
 
 - **File** — Modifica `crates/unhoard-app/src/{duplicates,selection,worker}.rs`, `crates/unhoard-app/src/removal/execute.rs` e `crates/unhoard-app/src/host.rs`. Prova nei test del worker e in `crates/unhoard-win/tests/bin/operate.rs`.
-- **Produce** Comandi `ToggleCopy` e `SelectOtherCopies`. `Host::remove` riceve i gruppi da cui si è scelto e li passa a `operate`, che oggi dalla finestra riceve un elenco vuoto.
+- **Produce** Comandi `ToggleCopy` e `ToggleOtherCopies`. `Host::remove` riceve i gruppi da cui si è scelto e li passa a `operate`, che oggi dalla finestra riceve un elenco vuoto.
 
-- [ ] **Passo 1:** Scrivere `the_last_copy_cannot_be_checked`, `overlapping_groups_wait_for_the_next_search` e `the_groups_of_the_chosen_copies_reach_the_engine`. Provare anche la spunta messa da `Cartelle` sulla copia rimasta.
-- [ ] **Passo 2:** Nei job Cestino scrivere `a_copy_stays_if_the_one_to_keep_changed`: se la copia da tenere cambia dopo la revisione, l'altra non viene spostata.
-- [ ] **Passo 3:** Commit `Never let the last copy go`.
+- [x] **Passo 1:** Scrivere `the_last_copy_cannot_be_checked`, `overlapping_groups_wait_for_the_next_search` e `the_groups_of_the_chosen_copies_reach_the_engine`. Provare anche la spunta messa da `Cartelle` sulla copia rimasta.
+- [x] **Passo 2:** Nei job Cestino scrivere `a_copy_stays_if_the_one_to_keep_changed`: se la copia da tenere cambia dopo la revisione, l'altra non viene spostata.
+- [x] **Passo 3:** Commit `Never let the last copy go`.
 
 ### Task 4.4: Anteprima delle immagini
 

@@ -10,10 +10,10 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Report};
 
 pub use seek::{
-    DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, DuplicatesSummary, FindStep, Finder,
-    SearchNotes, Sought,
+    Blocked, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, DuplicatesSummary, FindStep,
+    Finder, SearchNotes, Sought,
 };
-pub(crate) use seek::{End, Found, NoFinder, Seen, is_folder, run};
+pub(crate) use seek::{End, Found, NoFinder, Seen, Shown, is_folder, run};
 
 /// The groups to show, those that give back the most first. The order of the report is the
 /// one in which copies can be deleted, so it is left as it is.

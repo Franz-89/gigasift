@@ -21,6 +21,7 @@ use unhoard_core::record::{Flags, Link, Record};
 use unhoard_core::scan::{Method, Progress, ScanOutcome};
 use unhoard_core::snapshot::SnapshotMeta;
 use unhoard_core::tree::TreeBuilder;
+use unhoard_dupes::Group;
 
 #[test]
 fn cancel_keeps_the_window_responsive_and_stops_before_the_next_item() {
@@ -79,6 +80,7 @@ fn cancel_keeps_the_window_responsive_and_stops_before_the_next_item() {
             &scan,
             &[],
             &requests,
+            &[],
             RemovalMode::Recycle,
             &worker_progress,
             &mut |_| Some(RemovalConsent::confirmed_by_user()),
@@ -399,4 +401,91 @@ fn zip_preflight_preserves_refusals_unknowns_and_space() {
 
     engine.free.set(537_971_916);
     assert!(zip_space_warnings(&engine, [&review]).is_empty());
+}
+
+#[test]
+fn what_would_leave_no_copy_is_refused_in_the_review() {
+    let mut builder = TreeBuilder::new(1, b"root");
+    for (id, parent_id, name) in [
+        (2, 1, &b"one"[..]),
+        (3, 1, b"folder"),
+        (4, 3, b"two"),
+        (5, 1, b"other"),
+        (6, 5, b"three"),
+        (7, 1, b"apart"),
+    ] {
+        builder.add(&Record {
+            file_id: id,
+            links: &[Link { parent_id, name }],
+            flags: if [3, 5].contains(&id) {
+                Flags::DIRECTORY
+            } else {
+                Flags::default()
+            },
+            allocated: 4096,
+            logical: 4096,
+            modified: 0,
+        });
+    }
+    let scan = ScanOutcome {
+        tree: builder.finish(),
+        meta: SnapshotMeta {
+            volume_id: 1,
+            taken_at: 0,
+            cursor: vec![],
+        },
+        method: Method::Walk,
+        unreadable: 0,
+        unreadable_folders: vec![],
+    };
+    let node = |id| scan.tree.nodes_of(id)[0];
+    // What goes and what is refused, by file number.
+    let reviewed = |requests: &[u64], copies: &[u64]| {
+        let members: Vec<_> = copies.iter().map(|&id| node(id)).collect();
+        let group = Group {
+            tree: scan.tree.number(),
+            kind: unhoard_dupes::Kind::Files,
+            seen: vec![0; members.len()],
+            keep: members[0],
+            members,
+            reason: unhoard_dupes::KeepReason::Oldest,
+            recoverable: 4096,
+            digest: [0; 32],
+        };
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|&id| Request {
+                node: node(id),
+                choice: Choice::Recycle,
+            })
+            .collect();
+        let mut seen = (Vec::new(), Vec::new());
+        let result = unhoard_app::removal::run_window_removal(
+            &TestEngine::default(),
+            &Disk::default(),
+            &scan,
+            &[],
+            &requests,
+            &[group],
+            RemovalMode::Recycle,
+            &Progress::default(),
+            &mut |review| {
+                let items = review.prepared.plan.items().iter();
+                seen.0 = items.map(|item| scan.tree.file_id(item.node)).collect();
+                let last = review.last_copies.iter();
+                seen.1 = last.map(|&node| scan.tree.file_id(node)).collect();
+                None
+            },
+            &mut None,
+        );
+        assert!(result.unwrap().is_none());
+        seen
+    };
+
+    // One stays by itself.
+    assert_eq!(reviewed(&[2, 7], &[2, 4]), (vec![2, 7], vec![]));
+    // The copy that was chosen stays, and the folder with the other one goes.
+    assert_eq!(reviewed(&[2, 3, 7], &[2, 4]), (vec![3, 7], vec![2]));
+    // With a folder around each of them, neither goes.
+    assert_eq!(reviewed(&[3, 5, 7], &[4, 6]), (vec![7], vec![3, 5]));
 }

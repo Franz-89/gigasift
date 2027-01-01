@@ -65,10 +65,17 @@ impl RemovalEngine for TestEngine<'_> {
     fn left_without_copy_by(
         &self,
         _: &Disk,
-        _: &Plan<'_>,
-        _: &[unhoard_dupes::Group],
+        plan: &Plan<'_>,
+        groups: &[unhoard_dupes::Group],
     ) -> io::Result<Vec<usize>> {
-        Ok(Vec::new())
+        let tree = plan.tree();
+        let goes = |&node: &NodeId| {
+            std::iter::successors(Some(node), |&node| tree.parent(node))
+                .any(|node| plan.items().iter().any(|item| item.node == node))
+        };
+        let lost = groups.iter().enumerate();
+        let lost = lost.filter(|(_, group)| group.members.iter().all(goes));
+        Ok(lost.map(|(at, _)| at).collect())
     }
 
     fn finds_again(&self, _: &Disk) -> bool {

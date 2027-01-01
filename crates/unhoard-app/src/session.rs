@@ -110,6 +110,17 @@ pub enum Command {
         open: bool,
         viewport: Viewport,
     },
+    /// Does nothing to the last copy that is not checked.
+    ToggleCopy {
+        id: DuplicatesId,
+        group: u32,
+        copy: u32,
+    },
+    /// Checks all the copies of a group but the one proposed to stay, or unchecks them.
+    ToggleOtherCopies {
+        id: DuplicatesId,
+        group: u32,
+    },
     /// Of a suggestion, or of one of its items.
     ToggleSuggestion {
         id: SuggestId,
@@ -499,7 +510,10 @@ impl WindowApp {
             {
                 return Submit::Ignored;
             }
-            Command::DuplicatesPage { id, .. } | Command::SetGroupOpen { id, .. }
+            Command::DuplicatesPage { id, .. }
+            | Command::SetGroupOpen { id, .. }
+            | Command::ToggleCopy { id, .. }
+            | Command::ToggleOtherCopies { id, .. }
                 if self.find.as_ref().is_none_or(|(open, _)| open != id) =>
             {
                 return Submit::Ignored;

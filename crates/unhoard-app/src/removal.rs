@@ -68,6 +68,8 @@ pub enum RemovalError {
 pub struct ReviewDetails<'r, 't> {
     pub prepared: &'r PreparedReview<'t>,
     pub unopenable: &'r [NodeId],
+    /// Duplicates of which no other copy would stay.
+    pub last_copies: &'r [NodeId],
     pub zip_refusals: &'r [(NodeId, ZipRefusal)],
     pub all_names: bool,
     pub zip_space_warnings: &'r [ZipSpaceWarning],
@@ -142,6 +144,8 @@ pub enum ReviewRow {
 pub enum ReviewRefusal {
     Plan(Reason),
     Unopenable,
+    /// A duplicate of which no other copy would stay.
+    LastCopy,
     ZipVolume(NoArchive),
     ZipExists,
     ZipCannotKeep(ArchiveProblem),
@@ -220,7 +224,8 @@ impl ReviewPage {
             + included.len()
             + refused.len()
             + review.zip_refusals.len()
-            + review.unopenable.len()) as u64;
+            + review.unopenable.len()
+            + review.last_copies.len()) as u64;
         let count = Viewport {
             first: 0,
             ..viewport
@@ -257,10 +262,14 @@ impl ReviewPage {
                     {
                         (*node, reason.into())
                     } else {
-                        (
-                            review.unopenable[index - refused.len() - review.zip_refusals.len()],
-                            ReviewRefusal::Unopenable,
-                        )
+                        let index = index - refused.len() - review.zip_refusals.len();
+                        match review.unopenable.get(index) {
+                            Some(&node) => (node, ReviewRefusal::Unopenable),
+                            None => (
+                                review.last_copies[index - review.unopenable.len()],
+                                ReviewRefusal::LastCopy,
+                            ),
+                        }
                     };
                     ReviewRow::Refused {
                         path: describe_existing_path(tree, node),

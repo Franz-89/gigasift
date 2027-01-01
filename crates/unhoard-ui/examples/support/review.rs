@@ -95,6 +95,7 @@ pub fn offer(
     Ok(review(&ReviewDetails {
         prepared: &prepared,
         unopenable: &[],
+        last_copies: &[],
         zip_refusals: &refusals,
         all_names: has_all_names(outcome),
         zip_space_warnings: &warnings,

@@ -1,5 +1,6 @@
 //! The search for duplicates, and what the window shows of it.
 
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -9,14 +10,16 @@ use std::time::Duration;
 use unhoard_core::record::Flags;
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
-use unhoard_dupes::{KeepReason, Kind, Report};
+use unhoard_dupes::{Group, KeepReason, Kind, Report};
 
-use super::{ordered, shown};
+use super::{Taken, ordered, shown};
 use crate::Viewport;
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan};
 use crate::removal::has_all_names;
+use crate::selection::{CheckState, Selection};
 use crate::session::Problem;
+use crate::text::Locale;
 
 /// How often a running search tells how far it is.
 const STEP: Duration = Duration::from_millis(100);
@@ -117,6 +120,16 @@ pub struct DuplicatesPage {
     pub rows: Vec<DuplicateRow>,
 }
 
+/// Why a copy cannot be checked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Blocked {
+    /// All the others are checked, and one has to stay.
+    LastCopy,
+    /// One operation cannot take from a folder and also from what lies in it, and a copy was
+    /// chosen in another group that holds or lies in one of these.
+    OtherGroup,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DuplicateRow {
     Group {
@@ -129,6 +142,9 @@ pub enum DuplicateRow {
         each: u64,
         recoverable: u64,
         open: bool,
+        /// [`CheckState::Checked`] once a single copy is left to stay.
+        check: CheckState,
+        blocked: Option<Blocked>,
     },
     Copy {
         /// The [`DuplicateRow::Group::index`] it belongs to.
@@ -141,6 +157,8 @@ pub enum DuplicateRow {
         bytes: u64,
         /// Why this is the copy proposed to stay.
         keep: Option<KeepReason>,
+        check: CheckState,
+        blocked: Option<Blocked>,
     },
 }
 
@@ -152,6 +170,16 @@ pub(crate) struct Found {
     copies: Vec<Option<Vec<(NodeId, String)>>>,
     open: Vec<bool>,
     rows: Vec<Place>,
+    /// The groups in which a copy was chosen here. Those of which none is checked any more do
+    /// not count.
+    chosen: BTreeSet<usize>,
+}
+
+/// What the rows are written from.
+pub(crate) struct Shown<'a> {
+    pub tree: &'a Tree,
+    pub selection: Option<&'a Selection>,
+    pub locale: Locale,
 }
 
 #[derive(Clone, Copy)]
@@ -161,7 +189,7 @@ enum Place {
 }
 
 impl Found {
-    fn new(mut report: Report, notes: SearchNotes, at_most: bool) -> Self {
+    pub(super) fn new(mut report: Report, notes: SearchNotes, at_most: bool) -> Self {
         report.groups = shown(&report, usize::MAX).into_iter().cloned().collect();
         let groups = report.groups.len();
         let mut found = Self {
@@ -175,6 +203,7 @@ impl Found {
             copies: vec![None; groups],
             open: vec![false; groups],
             rows: Vec::new(),
+            chosen: BTreeSet::new(),
             report,
         };
         found.place_rows();
@@ -210,7 +239,86 @@ impl Found {
         self.place_rows();
     }
 
-    pub fn page(&self, id: DuplicatesId, tree: &Tree, viewport: Viewport) -> DuplicatesPage {
+    /// The groups of which a copy is to go, for whoever acts to compare the one that stays.
+    pub fn kept<'a>(
+        &'a self,
+        tree: &'a Tree,
+        selection: &'a Selection,
+    ) -> impl Iterator<Item = &'a Group> {
+        let groups = self.chosen.iter().map(|&index| &self.report.groups[index]);
+        groups.filter(|group| held(tree, selection, group) > 0)
+    }
+
+    fn taken(&self, tree: &Tree, selection: &Selection) -> Taken {
+        let mut taken = Taken::default();
+        for group in self.kept(tree, selection) {
+            taken.take(tree, group);
+        }
+        taken
+    }
+
+    /// Whether another group keeps this one from being chosen from.
+    fn overlaps(&self, tree: &Tree, selection: &Selection, taken: &Taken, index: usize) -> bool {
+        let group = &self.report.groups[index];
+        let is_chosen = self.chosen.contains(&index) && held(tree, selection, group) > 0;
+        !is_chosen && taken.overlaps(tree, group)
+    }
+
+    /// Checks or unchecks one copy, but never the last. Fails with the checked folder around it.
+    pub fn toggle(
+        &mut self,
+        tree: &Tree,
+        selection: &mut Selection,
+        index: u32,
+        copy: u32,
+    ) -> Result<(), NodeId> {
+        let index = index as usize;
+        let copies = self.copies.get(index).and_then(Option::as_ref);
+        let Some(&(node, _)) = copies.and_then(|copies| copies.get(copy as usize)) else {
+            return Ok(());
+        };
+        let taken = self.taken(tree, selection);
+        if self.overlaps(tree, selection, &taken, index) {
+            return Ok(());
+        }
+        let group = &self.report.groups[index];
+        if !selection.holds(tree, node) {
+            if held(tree, selection, group) + 1 >= group.members.len() {
+                return Ok(());
+            }
+            self.chosen.insert(index);
+        }
+        selection.toggle(tree, node)
+    }
+
+    /// Checks all the copies but the one proposed to stay, or none if a single one is left.
+    /// Fails with the checked folder around one that should not be checked.
+    pub fn toggle_others(
+        &mut self,
+        tree: &Tree,
+        selection: &mut Selection,
+        index: u32,
+    ) -> Result<(), NodeId> {
+        let index = index as usize;
+        let Some(group) = self.report.groups.get(index) else {
+            return Ok(());
+        };
+        let taken = self.taken(tree, selection);
+        if self.overlaps(tree, selection, &taken, index) {
+            return Ok(());
+        }
+        if held(tree, selection, group) + 1 >= group.members.len() {
+            return selection.remove_all(tree, &group.members);
+        }
+        selection.remove_all(tree, &[group.keep])?;
+        let others = group.members.iter().copied();
+        let others: Vec<NodeId> = others.filter(|&node| node != group.keep).collect();
+        selection.add_all(tree, &others);
+        self.chosen.insert(index);
+        Ok(())
+    }
+
+    pub fn page(&self, id: DuplicatesId, shown: &Shown<'_>, viewport: Viewport) -> DuplicatesPage {
         let total = self.rows.len() as u64;
         let count = Viewport {
             first: 0,
@@ -219,16 +327,32 @@ impl Found {
         .count(total);
         let first = viewport.first.min(total - count as u64);
         let rows = self.rows[first as usize..][..count].iter();
+        let taken = shown
+            .selection
+            .map(|selection| self.taken(shown.tree, selection))
+            .unwrap_or_default();
         DuplicatesPage {
             id,
             summary: self.summary,
             first,
             total,
-            rows: rows.filter_map(|&place| self.row(tree, place)).collect(),
+            rows: rows
+                .filter_map(|&place| self.row(shown, &taken, place))
+                .collect(),
         }
     }
 
-    fn row(&self, tree: &Tree, place: Place) -> Option<DuplicateRow> {
+    fn row(&self, shown: &Shown<'_>, taken: &Taken, place: Place) -> Option<DuplicateRow> {
+        let &Shown {
+            tree,
+            selection,
+            locale,
+        } = shown;
+        let blocked = |index| {
+            selection
+                .is_some_and(|selection| self.overlaps(tree, selection, taken, index))
+                .then_some(Blocked::OtherGroup)
+        };
         match place {
             Place::Group(index) => {
                 let group = &self.report.groups[index];
@@ -240,6 +364,13 @@ impl Found {
                     each: tree.totals(group.keep).logical,
                     recoverable: group.recoverable,
                     open: self.open[index],
+                    check: selection.map_or(CheckState::Unavailable, |selection| {
+                        match held(tree, selection, group) {
+                            held if held + 1 >= group.members.len() => CheckState::Checked,
+                            _ => selection.check_all(tree, &group.members),
+                        }
+                    }),
+                    blocked: blocked(index),
                 })
             }
             Place::Copy(index, copy) => {
@@ -254,10 +385,25 @@ impl Found {
                     modified: tree.totals(*node).newest,
                     bytes: tree.totals(*node).allocated,
                     keep: (*node == group.keep).then_some(group.reason),
+                    check: selection.map_or(CheckState::Unavailable, |selection| {
+                        selection.check_node(tree, *node, locale)
+                    }),
+                    blocked: blocked(index).or_else(|| {
+                        let selection = selection?;
+                        let last = !selection.holds(tree, *node)
+                            && held(tree, selection, group) + 1 >= group.members.len();
+                        last.then_some(Blocked::LastCopy)
+                    }),
                 })
             }
         }
     }
+}
+
+/// How many copies of a group the selection takes.
+fn held(tree: &Tree, selection: &Selection, group: &Group) -> usize {
+    let members = group.members.iter();
+    members.filter(|&&node| selection.holds(tree, node)).count()
 }
 
 pub(crate) enum Seen {
@@ -266,7 +412,7 @@ pub(crate) enum Seen {
 }
 
 pub(crate) enum End {
-    Found(Found),
+    Found(Box<Found>),
     Stopped { kept: bool },
 }
 
@@ -305,7 +451,7 @@ pub(crate) fn run(
     let at_most = !scan.outcome.as_ref().is_some_and(has_all_names);
     drop(scan);
     let end = end.map(|sought| match sought.report {
-        Some(report) => End::Found(Found::new(report, sought.notes, at_most)),
+        Some(report) => End::Found(Box::new(Found::new(report, sought.notes, at_most))),
         None => End::Stopped { kept: sought.kept },
     });
     let _ = seen.send(Seen::End(end));

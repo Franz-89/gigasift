@@ -71,6 +71,7 @@ impl Trial {
             scan,
             &[],
             &requests,
+            &[],
             RemovalMode::Recycle,
             &Progress::default(),
             &mut |_| Some(RemovalConsent::confirmed_by_user()),

@@ -997,6 +997,10 @@ pub(crate) fn review_refusal(locale: Locale, refusal: &ReviewRefusal) -> String 
             "Il percorso non si può aprire.",
             "The path cannot be opened.",
         ),
+        ReviewRefusal::LastCopy => (
+            "Non rimarrebbe nessun’altra copia.",
+            "No other copy would remain.",
+        ),
         ReviewRefusal::ZipVolume(NoArchive::Network) => (
             "Sul disco di rete non è possibile escludere modifiche durante la creazione dello zip.",
             "On a network drive, changes during zip creation cannot be ruled out.",
