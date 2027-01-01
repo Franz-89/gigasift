@@ -65,6 +65,11 @@ pub enum ProgramNote {
     LeftNotFound,
     LeftUnknown,
     ShowInReview,
+    /// The line among the suggestions, and why, from how many days on.
+    LittleUsedLine,
+    LittleUsedWhy(u32),
+    ShowPrograms,
+    ShowInPrograms,
     Close,
 }
 
@@ -213,6 +218,13 @@ fn words(locale: Locale, note: ProgramNote) -> &'static str {
                 "Impossibile verificare se sono rimaste delle cartelle.",
                 "Whether it left folders behind could not be checked.",
             ),
+            ProgramNote::LittleUsedLine => ("Programmi poco usati", "Little-used programs"),
+            ProgramNote::LittleUsedWhy(_) => (
+                "Programmi di grandi dimensioni non usati da almeno {days} giorni. Vengono rimossi con i propri programmi di disinstallazione, quindi non sono inclusi nei totali qui.",
+                "Large programs that were not used for at least {days} days. They are removed with their own uninstallers, so they are not in the totals here.",
+            ),
+            ProgramNote::ShowPrograms => ("Mostra programmi", "Show programs"),
+            ProgramNote::ShowInPrograms => ("Mostra in Programmi", "Show in Programs"),
             ProgramNote::ShowInReview => ("Esamina i residui", "Review what it left"),
             ProgramNote::Close => ("Chiudi", "Close"),
         },
@@ -226,7 +238,9 @@ pub(super) fn program_note(locale: Locale, note: ProgramNote) -> String {
         ProgramNote::Summary { count, bytes } => words
             .replace("{n}", &grouped(locale, count.into()))
             .replace("{size}", &format_size(locale, bytes)),
-        ProgramNote::WorthALook(days) => words.replace("{days}", &days.to_string()),
+        ProgramNote::WorthALook(days) | ProgramNote::LittleUsedWhy(days) => {
+            words.replace("{days}", &days.to_string())
+        }
         ProgramNote::Declared(bytes) | ProgramNote::Freed(bytes) => {
             words.replace("{size}", &format_size(locale, bytes))
         }

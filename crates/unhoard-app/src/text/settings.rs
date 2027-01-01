@@ -174,6 +174,11 @@ const fn amount_name(amount: Amount) -> (&'static str, &'static str) {
         Amount::ProjectDays => ("Progetti fermi: attesa", "Still projects: wait"),
         Amount::StillFolderSize => ("Cartelle da zippare: dimensione", "Folders to zip: size"),
         Amount::StillFolderDays => ("Cartelle da zippare: attesa", "Folders to zip: wait"),
+        Amount::ProgramSize => (
+            "Programmi poco usati: dimensione",
+            "Little-used programs: size",
+        ),
+        Amount::ProgramDays => ("Programmi poco usati: attesa", "Little-used programs: wait"),
     }
 }
 
@@ -214,6 +219,14 @@ const fn amount_help(amount: Amount) -> (&'static str, &'static str) {
         Amount::StillFolderDays => (
             "Da quanto tempo tutto nella cartella deve essere rimasto invariato.",
             "How long everything in the folder must have stayed unchanged.",
+        ),
+        Amount::ProgramSize => (
+            "I programmi più piccoli non vengono segnalati come poco usati.",
+            "Smaller programs are not pointed out as little used.",
+        ),
+        Amount::ProgramDays => (
+            "Da quanto tempo un programma deve essere rimasto inutilizzato.",
+            "How long a program must have gone unused.",
         ),
     }
 }

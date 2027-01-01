@@ -10,6 +10,7 @@ use crate::host::{HostError, LocalDateTime};
 
 mod advice;
 pub(crate) mod desk;
+pub(crate) mod known;
 mod leftovers;
 mod page;
 mod size;

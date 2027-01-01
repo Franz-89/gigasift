@@ -10,7 +10,7 @@ use unhoard_app::{
     duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, Picture},
     host::ScanTarget,
     map::{MapCommand, MapPage, Towards},
-    programs::{ListedProgram, Listing, LittleUse, Outcome, Told},
+    programs::{ListedProgram, Listing, LittleUse, Outcome, ProgramId, ProgramKind, Told},
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     settings::SettingChange,
     suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
@@ -407,7 +407,7 @@ impl Model {
     }
 
     pub fn little_use(&self) -> LittleUse {
-        LittleUse::default()
+        self.view.settings.little_use()
     }
 
     /// What is typed in the search field, which on the page of the programs is for them alone.
@@ -1383,7 +1383,9 @@ impl Controller {
         {
             self.suggest();
         }
-        if self.model.shown_tab() == Tab::Programs
+        // As soon as there is a scan, where the folders of the programs are told from the others.
+        let scanned = matches!(self.model.view.phase, Phase::Ready | Phase::Saving);
+        if (scanned || self.model.shown_tab() == Tab::Programs)
             && self.model.view.programs.listing == Listing::None
         {
             self.list_programs();
@@ -1401,6 +1403,23 @@ impl Controller {
         change(&mut model.programs);
         let from = model.little_use();
         model.programs.filter(&model.view.programs, from);
+    }
+
+    /// Opens the page of the programs on this one.
+    pub fn show_program(&mut self, id: &ProgramId) {
+        self.show_tab(Tab::Programs);
+        let programs = self.model.view.programs.programs.iter();
+        let mut kinds = programs.filter(|listed| listed.program.id == *id);
+        let Some(kind) = kinds.next().map(|listed| listed.program.kind) else {
+            return;
+        };
+        self.filter_programs(|programs| {
+            programs.filter.query.clear();
+            programs.filter.components |= kind == ProgramKind::Component;
+        });
+        let model = &mut self.model;
+        model.programs.choose(&model.view.programs, id);
+        model.focus = Focus::List;
     }
 
     pub fn program_folder(&self) -> Option<ShellTask> {
@@ -1642,6 +1661,9 @@ impl Controller {
                         (suggested.index, Ok(suggested.open))
                     }
                     Some(SuggestionRow::Item { item, .. }) => (0, Err(u64::from(*item) + 1)),
+                    Some(SuggestionRow::Programs { .. }) if open.is_none() => {
+                        return self.show_tab(Tab::Programs);
+                    }
                     _ => return,
                 }
             }

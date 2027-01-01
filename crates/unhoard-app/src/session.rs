@@ -14,6 +14,7 @@ use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::journal::JournalPage;
 use crate::map::{MapCommand, MapPage};
 use crate::programs::desk::Desk;
+use crate::programs::known::Known;
 use crate::programs::{Listing, ProgramId, ProgramsView, Removal, RemovalWay, Told};
 use crate::removal::{
     FollowUp, RemovalError, RemovalMode, ResultPage, ResultSummary, ReviewId, ReviewPage,
@@ -541,6 +542,14 @@ impl WindowApp {
         Submit::Accepted
     }
 
+    /// Lets the worker find them in what was scanned.
+    fn tell_programs(&self) {
+        let from = self.view.settings.little_use();
+        let known = Known::new(&self.view.programs.programs, from);
+        *self.shared.programs.lock().unwrap() = Some(known);
+        self.worker.unpark();
+    }
+
     fn uninstall(&mut self, id: &ProgramId) -> Submit {
         let removing = self.shared.review.load(Ordering::Acquire) != 0;
         let programs = &mut self.view.programs;
@@ -885,6 +894,9 @@ impl WindowApp {
         if new.amount(Amount::DuplicateSize) != old.amount(Amount::DuplicateSize) || ignores_differ
         {
             self.hide_duplicates();
+        }
+        if new.little_use() != old.little_use() {
+            self.tell_programs();
         }
         let sent = self.saver.save(new);
         self.view.settings_notice = (!sent).then_some(SettingsNotice::NotSaved);
@@ -1250,7 +1262,12 @@ impl WindowApp {
             Event::JournalPage(_) | Event::JournalEnlarged(_) => {}
             Event::ChangeJournals(journals) => self.view.journals = Some(journals.clone()),
             Event::Suggestions { state, .. } => self.view.suggestions = state.clone(),
-            Event::Programs(told) => self.view.programs.follow(told),
+            Event::Programs(told) => {
+                self.view.programs.follow(told);
+                if !self.view.programs.is_reading() {
+                    self.tell_programs();
+                }
+            }
             Event::Duplicates { state, .. } => self.view.duplicates = state.clone(),
             Event::SaveFinished { saved_at, warning } => {
                 self.view.phase = Phase::Ready;
@@ -1339,6 +1356,8 @@ pub(crate) struct Shared {
     pub refresh_progress: Mutex<Option<Arc<Progress>>>,
     pending: AtomicUsize,
     pub viewport: Mutex<Option<ViewportRequest>>,
+    /// Newer than what the worker knows.
+    pub programs: Mutex<Option<Known>>,
 }
 
 impl Shared {

@@ -3,7 +3,10 @@
 use unhoard_app::{
     CheckState,
     suggest::{SuggestionPage, SuggestionRow, Suggestions},
-    text::{DupeNote, SuggestNote, TextKey, format_size, level_title, suggestion_text, text},
+    text::{
+        DupeNote, ProgramNote, SuggestNote, TextKey, format_size, level_title, suggestion_text,
+        text,
+    },
 };
 use unhoard_rules::Action;
 
@@ -73,6 +76,25 @@ pub(crate) fn side_row(model: &Model, row: &SuggestionRow) -> SideRow {
                 dates: None,
             }
         }
+        SuggestionRow::Programs { count, bytes } => SideRow {
+            name: {
+                let title = text(locale, TextKey::Programs(ProgramNote::LittleUsedLine));
+                let items = text(locale, TextKey::Items(u64::from(*count)));
+                format!("{title}  ·  {items}")
+            },
+            below: {
+                let days = model.little_use().days;
+                text(locale, TextKey::Programs(ProgramNote::LittleUsedWhy(days)))
+            },
+            size: format_size(locale, *bytes),
+            heading: false,
+            level: 2,
+            open: None,
+            check: CheckState::Unavailable,
+            blocked: None,
+            icon: None,
+            dates: None,
+        },
         SuggestionRow::Item {
             name,
             path,
@@ -111,6 +133,9 @@ fn actions(model: &Model) -> Vec<(SideAction, bool)> {
                         item: *item,
                     };
                     return vec![(ignore, model.can_use_rows())];
+                }
+                Some(SuggestionRow::Programs { .. }) => {
+                    return vec![(SideAction::ShowPrograms, true)];
                 }
                 _ => return Vec::new(),
             };
@@ -166,7 +191,7 @@ pub(crate) fn side_text(model: &Model) -> SideText {
         words.title = format!("{name}  ·  {size}");
         words.paragraphs.push(below);
         let group = match row {
-            SuggestionRow::Level { .. } => None,
+            SuggestionRow::Level { .. } | SuggestionRow::Programs { .. } => None,
             SuggestionRow::Suggestion(_) => Some(row),
             SuggestionRow::Item { suggestion, .. } => list.groups.get(suggestion),
         };

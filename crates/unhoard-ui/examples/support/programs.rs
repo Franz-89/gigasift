@@ -42,6 +42,9 @@ pub fn add_items(builder: &mut TreeBuilder) {
         add(id + 1, id, "Paper Atelier", 0, Flags::DIRECTORY);
         add(id + 2, id + 1, "Sketchbook.dat", size, Flags::default());
     }
+    let viewer = (2 * GIB) + 200 * MIB;
+    add(950_020, 950_000, "Lantern Viewer", 0, Flags::DIRECTORY);
+    add(950_021, 950_020, "Lanterns.pak", viewer, Flags::default());
 }
 
 pub struct Demo {

@@ -14,6 +14,7 @@ use super::{Settled, ZipCount, largest_first, settle, sum};
 use crate::Viewport;
 use crate::display::display_name;
 use crate::host::{Host, HostError, OpenedScan};
+use crate::programs::known::LittleUsed;
 use crate::selection::{CheckState, Selection};
 use crate::session::Problem;
 use crate::settings::{Limits, Settings};
@@ -132,6 +133,11 @@ pub enum SuggestionRow {
         suggestions: u64,
     },
     Suggestion(Suggested),
+    /// The little-used programs in what was scanned. They are in no sum, and are removed elsewhere.
+    Programs {
+        count: u32,
+        bytes: u64,
+    },
     Item {
         /// The [`Suggested::index`] it belongs to.
         suggestion: u32,
@@ -173,6 +179,7 @@ pub(crate) struct Found {
     /// The suggestions of which nothing is left.
     gone: Vec<bool>,
     open: Vec<bool>,
+    programs: LittleUsed,
     rows: Vec<Place>,
 }
 
@@ -181,6 +188,7 @@ enum Place {
     Level(Level),
     Suggestion(usize),
     Item(usize, usize),
+    Programs,
 }
 
 impl Found {
@@ -208,6 +216,7 @@ impl Found {
             nodes,
             gone: vec![false; suggestions.len()],
             open: vec![false; suggestions.len()],
+            programs: LittleUsed::default(),
             rows: Vec::new(),
             settled,
         };
@@ -222,7 +231,8 @@ impl Found {
             let mut of_level = suggestions
                 .filter(|&(index, suggestion)| suggestion.level == level && !self.gone[index])
                 .peekable();
-            if of_level.peek().is_some() {
+            let programs = level == Level::Review && self.programs.count > 0;
+            if of_level.peek().is_some() || programs {
                 self.rows.push(Place::Level(level));
             }
             for (index, _) in of_level {
@@ -232,6 +242,15 @@ impl Found {
                     self.rows.extend(items.map(|item| Place::Item(index, item)));
                 }
             }
+            if programs {
+                self.rows.push(Place::Programs);
+            }
+        }
+    }
+
+    pub fn set_programs(&mut self, programs: LittleUsed) {
+        if std::mem::replace(&mut self.programs, programs) != programs {
+            self.place_rows();
         }
     }
 
@@ -386,6 +405,10 @@ impl Found {
         } = shown;
         let suggestions = &self.settled.outcome.suggestions;
         match place {
+            Place::Programs => SuggestionRow::Programs {
+                count: self.programs.count,
+                bytes: self.programs.bytes,
+            },
             Place::Level(level) => SuggestionRow::Level {
                 level,
                 bytes: match level {
@@ -455,7 +478,7 @@ pub(crate) struct Shown<'a> {
 pub(crate) enum Seen {
     Step(SeekStep),
     /// `None` if stopped.
-    End(Result<Option<Found>, HostError>),
+    End(Result<Option<Box<Found>>, HostError>),
 }
 
 /// Runs on a thread of its own. The scan is let go before the end is told.
@@ -486,7 +509,7 @@ pub(crate) fn run(
             || stop.is_cancelled(),
             |step| tell(Seen::Step(step)),
         );
-        Ok(settled.map(|settled| Found::new(tree, settled, facts.as_ref(), ignored)))
+        Ok(settled.map(|settled| Box::new(Found::new(tree, settled, facts.as_ref(), ignored))))
     }))
     .unwrap_or_else(|_| Err(HostError::ReadFailed("the search failed".into())));
     drop(scan);

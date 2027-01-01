@@ -186,7 +186,7 @@ Alla fine la quinta scheda è completa.
 ### Task 3.2: Disegno della scheda
 
 - **File** — Nuovo `crates/unhoard-ui/src/programs.rs`, `side.rs`, `chrome.rs`, `input.rs`, `uia`. Testi in `crates/unhoard-app/src/text/programs.rs`.
-- **Decisioni** — Stesso stile delle altre schede, con le icone di sistema. Nessuna casella. Il campo di ricerca filtra per nome ed editore. A finestra stretta restano nome e spazio, e il resto passa nel dettaglio. Cinque schede devono stare nella larghezza minima anche in italiano.
+- **Decisioni** — Stesso stile delle altre schede, con le icone di sistema. Nessuna casella. Il campo di ricerca filtra per nome ed editore. L'editore sta sotto il nome, senza una colonna propria. A finestra stretta restano nome e spazio, e l'ultimo uso passa sotto il nome. Cinque schede devono stare nella larghezza minima anche in italiano.
 
 - [x] **Passo 1:** Scrivere i test di disposizione a larghezza minima, tastiera, ordinamento dalle intestazioni e nomi per il lettore di schermo.
 - [x] **Passo 2:** Implementare. Guardare le immagini in chiaro, scuro e contrasto elevato, a 96 e 144 DPI. Commit `Show the programs in the window`.
@@ -194,7 +194,7 @@ Alla fine la quinta scheda è completa.
 ### Task 3.3: Disinstallare dalla finestra
 
 - **File** — `crates/unhoard-ui/src/programs.rs`, `model.rs`, esempio `window_fixture`.
-- **Decisioni** — `Disinstalla…` apre una conferma con il pulsante sicuro predefinito. Durante l'attesa il resto della finestra si usa normalmente, tranne altre disinstallazioni e rimozioni. Alla fine: esito, spazio liberato misurato dopo l'aggiornamento e, se ci sono, le cartelle rimaste con `Mostra in Rivedi e libera`.
+- **Decisioni** — `Disinstalla…` apre una conferma dentro la scheda, al posto dell'elenco, con il pulsante sicuro predefinito. Durante l'attesa il resto della finestra si usa normalmente, tranne altre disinstallazioni e rimozioni. Alla fine: esito, spazio liberato, misurando di nuovo la cartella del programma, e, se ci sono, le cartelle rimaste con `Esamina i residui`, che aggiorna l'analisi e apre Rivedi e libera solo su di esse.
 - **Demo** — Programmi inventati: uno che si disinstalla, uno annullato, uno senza comando utilizzabile, un'app dello Store, uno che lascia cartelle.
 
 - [x] **Passo 1:** Scrivere i test del flusso sulla demo, con `0` accessi al registro e `0` programmi avviati.
@@ -205,8 +205,8 @@ Alla fine la quinta scheda è completa.
 - **File** — `crates/unhoard-app/src/suggest.rs`, `crates/unhoard-ui/src/suggestions.rs`, `menus.rs`, `settings.rs`.
 - **Decisioni** — In Suggerimenti, tra quelli da valutare, una sola riga `Programmi poco usati` con numero e spazio, senza casella, che apre la scheda. In Cartelle, il menu di una cartella di un programma ha `Mostra in Programmi`. Le due soglie entrano nelle impostazioni, e quelle salvate da versioni precedenti si leggono ancora.
 
-- [ ] **Passo 1:** Scrivere i test: la riga non entra nella selezione né nel totale da liberare, il menu trova il programma giusto e manca altrove.
-- [ ] **Passo 2:** Implementare. Commit `Lead to the programs from the other views`.
+- [x] **Passo 1:** Scrivere i test: la riga non entra nella selezione né nel totale da liberare, il menu trova il programma giusto e manca altrove.
+- [x] **Passo 2:** Implementare. Commit `Lead to the programs from the other views`.
 
 ### Task 3.5: Verificare e provare con l'utente
 

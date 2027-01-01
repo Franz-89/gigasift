@@ -14,6 +14,7 @@ const WIDE: (u32, u32) = (1000, 760);
 fn controller(locale: Locale, step: Duration) -> Controller {
     let fixture = Fixture {
         programs: true,
+        suggestions: true,
         programs_step: step,
         refresh_works: true,
         removal: Some(ReviewFixture {
@@ -101,13 +102,71 @@ pub(super) fn pictures(locale: Locale) -> Vec<(&'static str, Model)> {
     page.ask_uninstall();
     page.answer_uninstall(true);
     pictures.push(("programs-waiting-narrow", page.model.clone()));
+    page.command(Command::StopWaiting);
+    until(&mut page, |model| !model.view.programs.is_waiting());
+    page.close_removal();
+    until(&mut page, |model| {
+        model.view.programs.listing == Listing::Ready
+    });
+    lead(&mut page);
+    pictures.push(("programs-suggested", page.model.clone()));
     pictures
 }
 
+/// Chooses the row that leads here from the suggestions.
+fn lead(controller: &mut Controller) -> (PageId, u64) {
+    use unhoard_app::suggest::SuggestionRow;
+    let row = |model: &Model| {
+        let page = model.suggestion_page()?;
+        let mut rows = page.rows.iter();
+        let slot = rows.position(|row| matches!(row, SuggestionRow::Programs { .. }))?;
+        Some((PageId::Suggestions(page.id), page.first + slot as u64))
+    };
+    controller.show_tab(Tab::Suggestions);
+    until(controller, |model| model.suggestion_page().is_some());
+    laid_out(controller, TALL);
+    until(controller, |model| row(model).is_some());
+    let (id, rank) = row(&controller.model).unwrap();
+    assert!(controller.choose_side(id, rank));
+    (id, rank)
+}
+
 #[test]
-fn programs_are_read_when_their_page_is_opened() {
+fn a_suggestion_leads_to_the_programs_and_selects_nothing() {
+    let mut controller = listed(Locale::En);
+    let (id, rank) = lead(&mut controller);
+    let selected = controller.model.view.selection.count;
+    controller.check_side(id, rank);
+    controller.events(Instant::now());
+    assert_eq!(controller.model.view.selection.count, selected);
+    assert_eq!(actions(&mut controller, TALL), [SideAction::ShowPrograms]);
+    controller.open_side(id, rank, None);
+    assert_eq!(controller.model.shown_tab(), Tab::Programs);
+}
+
+#[test]
+fn a_folder_leads_to_its_program() {
+    let mut controller = listed(Locale::En);
+    controller.edit("pier".into(), Instant::now());
+    let of = |controller: &Controller, name: &str| {
+        let programs = controller.model.view.programs.programs.iter();
+        let mut named = programs.filter(|listed| listed.program.name == name);
+        named.next().unwrap().program.id.clone()
+    };
+    for name in ["Lantern Viewer", "Shared Kite Runtime"] {
+        controller.show_tab(Tab::Folders);
+        let id = of(&controller, name);
+        controller.show_program(&id);
+        assert_eq!(controller.model.shown_tab(), Tab::Programs);
+        assert_eq!(current(&controller), name);
+    }
+}
+
+#[test]
+fn programs_are_read_once_there_is_a_scan() {
     let mut controller = controller(Locale::En, Duration::ZERO);
-    assert_eq!(controller.model.view.programs.listing, Listing::None);
+    controller.events(Instant::now());
+    assert_ne!(controller.model.view.programs.listing, Listing::None);
     controller.show_tab(Tab::Programs);
     until(&mut controller, |model| {
         model.view.programs.listing == Listing::Ready

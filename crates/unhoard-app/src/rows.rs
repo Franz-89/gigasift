@@ -8,6 +8,7 @@ use unhoard_core::tree::{NodeId, Tree};
 
 use crate::display::display_name;
 use crate::host::Host;
+use crate::programs::ProgramId;
 use crate::selection::CheckState;
 use crate::session::RowMove;
 use crate::text::{Locale, format_date, format_share, format_size, grouped};
@@ -73,6 +74,8 @@ pub struct Row {
     pub open: bool,
     /// The containing folder, for a search result's tooltip.
     pub folder_path: Option<String>,
+    /// The program of which this is the folder, once the programs are known.
+    pub program: Option<ProgramId>,
     pub allocated: u64,
     /// The part of the whole scan, in hundredths of a percent.
     pub share: Option<u16>,
@@ -607,6 +610,7 @@ pub(crate) fn format_row(
         expandable: folder_path.is_none() && tree.children(node).next().is_some(),
         open,
         folder_path,
+        program: None,
         allocated: totals.allocated,
         share,
         files: totals.files,

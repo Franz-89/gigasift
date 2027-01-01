@@ -18,6 +18,8 @@ use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::Options;
 use unhoard_rules::Thresholds;
 
+use crate::programs::LittleUse;
+
 pub(crate) use ignored::{nodes_at, path_of};
 
 const VERSION: u64 = 1;
@@ -62,10 +64,12 @@ pub enum Amount {
     ProjectDays,
     StillFolderSize,
     StillFolderDays,
+    ProgramSize,
+    ProgramDays,
 }
 
 impl Amount {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::DuplicateSize,
         Self::LargeFileSize,
         Self::LargeFileDays,
@@ -75,6 +79,8 @@ impl Amount {
         Self::ProjectDays,
         Self::StillFolderSize,
         Self::StillFolderDays,
+        Self::ProgramSize,
+        Self::ProgramDays,
     ];
 
     pub const fn is_size(self) -> bool {
@@ -84,6 +90,7 @@ impl Amount {
                 | Self::LargeFileSize
                 | Self::OldDownloadSize
                 | Self::StillFolderSize
+                | Self::ProgramSize
         )
     }
 
@@ -100,6 +107,8 @@ impl Amount {
             Self::ProjectDays => rules.project_still_days.into(),
             Self::StillFolderSize => rules.still_folder_bytes,
             Self::StillFolderDays => rules.still_folder_days.into(),
+            Self::ProgramSize => LittleUse::default().bytes,
+            Self::ProgramDays => LittleUse::default().days.into(),
         }
     }
 
@@ -147,6 +156,8 @@ impl Amount {
             Self::ProjectDays => "project_still_days",
             Self::StillFolderSize => "still_folder_bytes",
             Self::StillFolderDays => "still_folder_days",
+            Self::ProgramSize => "program_bytes",
+            Self::ProgramDays => "program_days",
         }
     }
 }
@@ -262,6 +273,14 @@ impl Settings {
             still_folder_bytes: self.amount(Amount::StillFolderSize),
             still_folder_days: days(Amount::StillFolderDays),
             ..Thresholds::default()
+        }
+    }
+
+    /// From where on a program is pointed out.
+    pub fn little_use(&self) -> LittleUse {
+        LittleUse {
+            bytes: self.amount(Amount::ProgramSize),
+            days: u32::try_from(self.amount(Amount::ProgramDays)).unwrap_or(u32::MAX),
         }
     }
 

@@ -20,6 +20,7 @@ use crate::duplicates::{self, CopyId, Duplicates, DuplicatesId, Previews, Wanted
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::journal::JournalPage;
 use crate::map::{Map, MapCommand};
+use crate::programs::known::{InTree, Known};
 use crate::removal::{
     FollowUp, RemovalConsent, RemovalError, RemovalMode, RemovalResult, ResultMessage, ResultPage,
     ResultSummary, ReviewId, ReviewPage, ReviewSummary,
@@ -105,6 +106,8 @@ pub(crate) fn start(
                     result: None,
                     restoring_search: false,
                     map: None,
+                    programs: Known::default(),
+                    programs_in: None,
                 }
                 .run(inbox);
             }));
@@ -306,6 +309,9 @@ struct Worker<'a> {
     restoring_search: bool,
     /// While it is shown.
     map: Option<Map>,
+    programs: Known,
+    /// Where they are in the tree of this generation.
+    programs_in: Option<(u64, InTree)>,
 }
 
 /// A search for suggestions or for duplicates on its own thread.
@@ -379,6 +385,7 @@ impl Worker<'_> {
                     result.publish_requested(self.shared, self.events);
                 }
                 self.update_viewport();
+                self.follow_programs();
                 if std::mem::take(&mut self.checks_changed) {
                     if let Some((id, _)) = self.found {
                         self.emit_suggestions(id, self.suggestion_viewport);
@@ -759,13 +766,31 @@ impl Worker<'_> {
                     found.preselect(&outcome.tree, selection);
                     self.dirty = true;
                 }
-                self.found = Some((id, found));
+                self.found = Some((id, *found));
                 return self.emit_suggestions(id, Viewport { first: 0, limit });
             }
             Ok(None) => Suggestions::Stopped,
             Err(error) => Suggestions::Failed(problem(error)),
         };
         self.emit(Event::Suggestions { id, state });
+    }
+
+    fn follow_programs(&mut self) {
+        if let Some(programs) = self.shared.programs.lock().unwrap().take() {
+            self.programs = programs;
+            self.programs_in = None;
+            self.dirty = true;
+            self.checks_changed = true;
+        }
+    }
+
+    /// Looks for the programs in a tree where that was not done yet.
+    fn find_programs(&mut self) {
+        let known = (self.programs_in.as_ref()).is_some_and(|(of, _)| *of == self.generation);
+        let outcome = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref());
+        if let Some(outcome) = outcome.filter(|_| !known) {
+            self.programs_in = Some((self.generation, self.programs.find(&outcome.tree)));
+        }
     }
 
     fn row_node(&self, row: RowKey) -> Option<NodeId> {
@@ -1051,6 +1076,10 @@ impl Worker<'_> {
     }
 
     fn emit_suggestions(&mut self, id: SuggestId, viewport: Viewport) {
+        self.find_programs();
+        if let (Some((_, found)), Some((_, programs))) = (&mut self.found, &self.programs_in) {
+            found.set_programs(programs.little);
+        }
         let (Some((found_id, found)), Some(scan)) = (&self.found, &self.scan) else {
             return;
         };
@@ -1694,6 +1723,7 @@ impl Worker<'_> {
             }
             self.restoring_search = false;
         }
+        self.find_programs();
         let rows = self.rows.as_mut().expect("live rows");
         let scan = self.scan.as_ref().expect("open scan");
         let tree = &scan.outcome.as_ref().expect("live tree").tree;
@@ -1720,6 +1750,12 @@ impl Worker<'_> {
                 }
                 selection.summary(tree.totals(tree.root()).allocated)
             });
+        if let Some((_, programs)) = &self.programs_in {
+            for row in &mut page.rows {
+                let node = NodeId(row.key.parts().1);
+                row.program = programs.folders.get(&node).cloned();
+            }
+        }
         if self.map.is_some() {
             current = rows.current(tree);
         }

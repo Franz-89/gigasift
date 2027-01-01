@@ -159,7 +159,11 @@ impl Programs for FakePrograms {
     }
 
     fn measure(&mut self, programs: &[Program], _: &Progress) -> Option<Vec<Space>> {
-        Some(vec![Space::Measured(7); programs.len()])
+        let space = |program: &Program| match program.declared {
+            Some(bytes) if bytes > 1 << 20 => Space::Measured(bytes),
+            _ => Space::Measured(7),
+        };
+        Some(programs.iter().map(space).collect())
     }
 
     fn start(&mut self, _: &ProgramId) -> Result<(), UninstallError> {

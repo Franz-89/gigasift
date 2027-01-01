@@ -3808,8 +3808,8 @@ fn the_mouse_changes_the_setting_it_points_at() {
         assert!(hit == expected, "{:?}", node.id);
         assert_eq!(node.kind == AccessKind::CheckBox, step == Step::Act);
     }
-    // The theme and nine amounts, with two buttons each, and a box.
-    assert_eq!(steps, 21);
+    // The theme and eleven amounts, with two buttons each, and a box.
+    assert_eq!(steps, 25);
 }
 
 #[test]

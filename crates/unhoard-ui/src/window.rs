@@ -1634,6 +1634,7 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                     SideAction::KeepProgram => controller.answer_uninstall(false),
                     SideAction::Uninstall => controller.answer_uninstall(true),
                     SideAction::StopWaiting => controller.command(Command::StopWaiting),
+                    SideAction::ShowPrograms => controller.show_tab(Tab::Programs),
                     SideAction::ReviewLeft => controller.review_left(Instant::now()),
                     SideAction::CloseRemoval => controller.close_removal(),
                 }
@@ -1808,7 +1809,18 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
         let model = &state.controller.borrow().model;
         (model.can_review_row(row.key), model.can_open_journal())
     };
-    let action = menus::row_menu(hwnd, point, locale, can_review, can_open_journal);
+    let program = {
+        let pages = &state.controller.borrow().model.pages;
+        let slot = state.controller.borrow().model.row_slot(row.key);
+        let rows = pages.shown.as_ref().map(|page| &page.rows);
+        rows.and_then(|rows| rows[slot?].program.clone())
+    };
+    let can = menus::CanDo {
+        review: can_review,
+        open_journal: can_open_journal,
+        show_program: program.is_some(),
+    };
+    let action = menus::row_menu(hwnd, point, locale, can);
     state.modal.set(false);
     if state.alive.get()
         && let Some(action) = action
@@ -1832,6 +1844,11 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
                 }
                 menus::RowAction::Ignore => return,
                 menus::RowAction::Journal => controller.open_journal(),
+                menus::RowAction::Program => {
+                    if let Some(id) = program {
+                        controller.show_program(&id);
+                    }
+                }
             }
         }
         arm_search(hwnd, state);

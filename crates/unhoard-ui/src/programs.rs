@@ -86,6 +86,14 @@ impl ProgramsList {
         self.list.stay_at(&self.page, rank);
     }
 
+    pub fn choose(&mut self, view: &ProgramsView, id: &ProgramId) {
+        let same =
+            |row: &ProgramRow| listed(view, row).is_some_and(|listed| listed.program.id == *id);
+        if let Some(rank) = self.page.rows.iter().position(same) {
+            self.list.stay_at(&self.page, rank as u64);
+        }
+    }
+
     /// The order, the search or what is shown changed: from the top again.
     pub fn filter(&mut self, view: &ProgramsView, from: LittleUse) {
         self.page.serial += 1;

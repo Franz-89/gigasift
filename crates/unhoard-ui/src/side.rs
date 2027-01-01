@@ -348,6 +348,8 @@ pub(crate) enum SideAction {
     Uninstall,
     StopWaiting,
     CloseRemoval,
+    /// Opens the page of the programs.
+    ShowPrograms,
     /// Reviews the folders that a program left.
     ReviewLeft,
 }
@@ -378,6 +380,7 @@ impl SideAction {
             Self::KeepProgram => TextKey::Cancel,
             Self::Uninstall => TextKey::Programs(ProgramNote::UninstallNow),
             Self::StopWaiting => TextKey::Programs(ProgramNote::StopWaiting),
+            Self::ShowPrograms => TextKey::Programs(ProgramNote::ShowPrograms),
             Self::ReviewLeft => TextKey::Programs(ProgramNote::ShowInReview),
             Self::CloseRemoval => TextKey::Programs(ProgramNote::Close),
             Self::Ignore { .. } => TextKey::Settings(SettingsNote::AlwaysIgnore),
