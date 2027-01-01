@@ -590,9 +590,9 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Obiettivo** — Ricerca su richiesta, limitabile a una cartella, con annullamento e ripresa, gruppi ordinati per spazio recuperabile, cammini, date e anteprima immagini. La proposta di copia da tenere è spiegata e la selezione iniziale è vuota.
 - **Dalla CLI** — Spostare da `cli/duplicates.rs` la ricerca, la gestione delle impronte, le esclusioni e l'ordine dei gruppi. Spostare da `cli/remove/copies.rs` le decisioni condivise sulle copie da tenere. Conservare argomenti, dialoghi e risultati della CLI.
 - **Manca al motore della finestra** — Gruppi e anteprime paginati per generazione, coordinamento di gruppi e modifiche dell'albero e stato per la ripresa. Riusare ricerca, verifica e persistenza delle impronte.
-- **Rischi principali** — Ultima copia rimossa, copia rimasta cambiata, gruppi annidati contati due volte, hard link scambiati per duplicati e lettura di un segnaposto cloud. Il confronto tra volumi richiede una scelta esplicita e l'avviso sui backup.
+- **Rischi principali** — Ultima copia rimossa, copia rimasta cambiata, gruppi annidati contati due volte, hard link scambiati per duplicati e lettura di un segnaposto cloud.
 
-- [ ] **Passo preliminare:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
+- [x] **Passo preliminare:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
 
 ### Decisioni della tappa
 
@@ -608,7 +608,6 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Solo Cestino** — Da questa scheda non si propongono zip. L'eliminazione definitiva segue la seconda conferma della tappa 2.
 - **Anteprima** — Solo della riga corrente e solo per le immagini che Windows sa aprire, su un thread proprio, con un limite di dimensione. Un file nel cloud o cambiato dopo la scansione non viene aperto. Se l'immagine non si legge, resta l'icona testuale del tipo e non compare alcun errore.
 - **Dopo un'azione o F5** — I gruppi spariscono e la scheda propone di cercare di nuovo. Con le impronte salvate la seconda ricerca è breve.
-- **Rimandato** — Il confronto tra dischi diversi: il motore lavora su una scansione per volta, e serve un avviso sui backup pensato a parte.
 
 ### Task 4.1: Estrarre la ricerca e le regole di scelta dalla CLI
 

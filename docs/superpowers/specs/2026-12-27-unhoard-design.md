@@ -192,7 +192,7 @@ Richiesti dall'utente, che ha escluso i file di sistema. **[Utente]** I dettagli
 - **Come li riconosce:** stessa dimensione, poi stesso inizio e stessa fine, infine stesso contenuto completo tramite impronta a 256 bit. Nome e data non contano. I nomi aggiuntivi dello stesso file non sono duplicati, perché non occupano spazio.
 - **Soglia:** da 1 MB in su, modificabile.
 - **Cartelle identiche:** se due cartelle hanno lo stesso contenuto, compaiono come un solo gruppo invece di migliaia di file.
-- **Dischi diversi:** il confronto resta nello stesso volume. Tra dischi diversi si attiva a scelta, con l'avviso che potrebbe trattarsi di un backup voluto.
+- **Dischi diversi:** il confronto resta nello stesso volume. **[Utente]** Il confronto tra dischi diversi non serve.
 - **Scelta:** livello "Da valutare", nulla è preselezionato. `Seleziona le copie` propone quale tenere, preferendo quella fuori da Download, Desktop e cartelle temporanee e poi la più vecchia, e ne spiega il motivo.
 - **Protezione:** almeno una copia per gruppo resta sempre; non si possono selezionare tutte. Subito prima di eliminare si verifica di nuovo che la copia da tenere esista e sia identica.
 - **Impronte:** si conservano in locale e si ricalcolano solo per i file cambiati.
