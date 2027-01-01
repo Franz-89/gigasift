@@ -33,3 +33,11 @@ Starting the workflow by hand prepares the same draft without a tag. Delete it a
 `packaging/build.ps1` needs Inno Setup 6 and the C++ build tools for x64 and ARM64, and writes in
 `target\package`. `packaging/test-install.ps1` runs only on GitHub, because it changes the `PATH` and
 the programs of the PC.
+
+## The pictures of the README
+
+`docs/images` holds pictures of the demo data, never of a real disk. When the window changes, make them
+again with
+`cargo test -p gigasift-ui --lib -- --ignored --exact model::fixture::pictures`, which writes in
+`target\gigasift-ui-pictures`, and convert `map`, `suggestions`, `duplicates` and `programs`, in
+English, light and dark, at 144 dpi, to PNG.
