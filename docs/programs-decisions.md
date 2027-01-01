@@ -11,7 +11,7 @@ Measured on one real PC on 2027-01-01, reading only. Counts, no names.
 | Removed only from the settings of Windows | 4 | 0 | 0 |
 
 The whole list takes about 0.9 s. Repeat it with
-`cargo test -p unhoard-win --lib programs::tests::count -- --ignored --nocapture`.
+`cargo test -p gigasift-win --lib programs::tests::count -- --ignored --nocapture`.
 
 - **Traces of use.** Four of them, and the latest counts: what the user started from the desktop
   and the Start menu (`UserAssist`, with the targets of the shortcuts), what ran in the last days

@@ -1,0 +1,19 @@
+[package]
+name = "gigasift-archive"
+description = "Verified zip archives of the Gigasift disk space analyzer"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
+gigasift-core.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

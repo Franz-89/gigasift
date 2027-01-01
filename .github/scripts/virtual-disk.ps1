@@ -17,17 +17,17 @@ if (-not $env:RUNNER_TEMP -or -not (Test-Path -LiteralPath $env:RUNNER_TEMP)) {
 }
 
 # Built first, so that the disk is attached only while the tests run.
-cargo test -p unhoard-win --test $Binary --no-run
+cargo test -p gigasift-win --test $Binary --no-run
 if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
 # The program as it is shipped, for the tests that run it.
 if ($Tests -split ',' -like 'program::*') {
-    cargo build -p unhoard
+    cargo build -p gigasift
     if ($LASTEXITCODE -ne 0) { throw 'the program does not build' }
-    $env:UNHOARD_TEST_PROGRAM = (Resolve-Path -LiteralPath 'target\debug\unhoard.exe').Path
+    $env:GIGASIFT_TEST_PROGRAM = (Resolve-Path -LiteralPath 'target\debug\gigasift.exe').Path
 }
 
 # A folder of this run alone, for the image and the commands of diskpart. Fails if it exists.
-$work = Join-Path $env:RUNNER_TEMP "unhoard-$([guid]::NewGuid().ToString('N'))"
+$work = Join-Path $env:RUNNER_TEMP "gigasift-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $work | Out-Null
 $image = Join-Path $work 'disk.vhd'
 $dataImage = Join-Path $work 'data.vhd'
@@ -58,7 +58,7 @@ try {
         $code = Invoke-DiskPart @(
             "select vdisk file=`"$image`"",
             "select partition $number",
-            "format fs=$($FileSystem.ToLower()) unit=$Cluster label=UNHOARDTEST quick"
+            "format fs=$($FileSystem.ToLower()) unit=$Cluster label=GIGASIFTTST quick"
         )
         if ($code -ne 0) { throw "diskpart could not format the disk ($code)" }
     }
@@ -89,16 +89,16 @@ try {
         }
     }
 
-    $env:UNHOARD_TEST_DRIVE = "${letter}:"
-    $env:UNHOARD_TEST_VOLUME = $volume[0]
-    $env:UNHOARD_TEST_FILE_SYSTEM = $FileSystem
-    $env:UNHOARD_TEST_CLUSTER = "$Cluster"
+    $env:GIGASIFT_TEST_DRIVE = "${letter}:"
+    $env:GIGASIFT_TEST_VOLUME = $volume[0]
+    $env:GIGASIFT_TEST_FILE_SYSTEM = $FileSystem
+    $env:GIGASIFT_TEST_CLUSTER = "$Cluster"
     if ($twin) {
         $other = Get-Partition -DiskNumber $disk.Number |
             Where-Object { $_.AccessPaths -notcontains $volume[0] }
         $name = @($other.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' })
         if ($name.Count -ne 1) { throw 'no single name for the second volume' }
-        $env:UNHOARD_TEST_TWIN = $name[0]
+        $env:GIGASIFT_TEST_TWIN = $name[0]
     }
     # Where the tests of `operate` and of the program have their log: on the disk under
     # test, or on one of NTFS beside exFAT, which keeps no owner of a file and so takes no
@@ -115,7 +115,7 @@ try {
                 "select vdisk file=`"$dataImage`"",
                 'attach vdisk',
                 'create partition primary',
-                'format fs=ntfs label=UNHOARDDATA quick',
+                'format fs=ntfs label=GIGASIFTDAT quick',
                 "assign letter=$dataLetter"
             )
             if ($code -ne 0) { throw "diskpart could not make the disk of the log ($code)" }
@@ -125,16 +125,16 @@ try {
                 throw "${dataLetter}: is not on the disk of the log"
             }
         }
-        $env:UNHOARD_TEST_DATA = "${dataLetter}:\unhoard-data"
+        $env:GIGASIFT_TEST_DATA = "${dataLetter}:\gigasift-data"
         $names = (Get-Partition -DriveLetter $dataLetter).AccessPaths
-        $env:UNHOARD_TEST_DATA_VOLUME = $names | Where-Object { $_ -like '\\?\Volume{*' }
-        New-Item -ItemType Directory -Path $env:UNHOARD_TEST_DATA | Out-Null
+        $env:GIGASIFT_TEST_DATA_VOLUME = $names | Where-Object { $_ -like '\\?\Volume{*' }
+        New-Item -ItemType Directory -Path $env:GIGASIFT_TEST_DATA | Out-Null
     }
     # One run for each name, so that a test that is not there cannot pass unnoticed.
     $failed = foreach ($name in $Tests -split ',') {
         $logs = $name -like 'operate::*' -or $name -like 'program::*'
-        $env:LOCALAPPDATA = $logs ? $env:UNHOARD_TEST_DATA : $profileData
-        cargo test -p unhoard-win --test $Binary -- --ignored --exact --nocapture $name |
+        $env:LOCALAPPDATA = $logs ? $env:GIGASIFT_TEST_DATA : $profileData
+        cargo test -p gigasift-win --test $Binary -- --ignored --exact --nocapture $name |
             Tee-Object -Variable output | Out-Host
         if ($LASTEXITCODE -ne 0 -or
             @($output -match '^test result: ok\. 1 passed; 0 failed').Count -ne 1) {

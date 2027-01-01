@@ -1,4 +1,4 @@
-# Compressing in place: what Windows does and what Unhoard decided
+# Compressing in place: what Windows does and what Gigasift decided
 
 Measured on Windows 10 22H2 and NTFS, on copies of a program folder of 800 MB and 6,000 files. The
 figures are for orientation: they change with the files and the disk.
@@ -7,7 +7,7 @@ figures are for orientation: they change with the files and the disk.
 
 Windows can hold the content of a file compressed in a hidden stream of the file, and give whoever
 opens it what was there before. It does so for its own programs, and `compact /exe` does it for
-others. Unhoard asks Windows for the same, without running `compact`: 8 seconds instead of 50.
+others. Gigasift asks Windows for the same, without running `compact`: 8 seconds instead of 50.
 
 - The content, the dates, the attributes, the id, the other names and the other streams of a file
   stay as they are.
@@ -26,7 +26,7 @@ others. Unhoard asks Windows for the same, without running `compact`: 8 seconds 
 | XPRESS, 16 KiB | 441 MB |
 | LZX | 355 MB |
 
-Unhoard uses XPRESS with 8 KiB. LZX is smaller, but it was made for files that are hardly ever
+Gigasift uses XPRESS with 8 KiB. LZX is smaller, but it was made for files that are hardly ever
 read, as it costs the processor more at each read.
 
 Files are done one at a time. On an SSD four at once took 3.8 seconds instead of 5.0, and eight
@@ -52,13 +52,13 @@ there the difference can be larger.
 - Encrypted and sparse files, which Windows does not compress so, and files in the cloud.
 - Drivers (`.sys`): Windows can need them before it can read what is compressed.
 - Files that a program holds open for writing, and files that the user has no right to change.
-  Windows checks neither: with only the right to read, it compresses. Unhoard opens each file with
+  Windows checks neither: with only the right to read, it compresses. Gigasift opens each file with
   the right to change its attributes and lets no one else write meanwhile.
 - Files that are not as the scan saw them.
 - What does not get smaller: Windows says so and changes nothing.
 
 Folders of Windows, whole disks, `Program Files` as a whole, other users' folders, synced folders
-and the data of Unhoard are refused. A folder inside `Program Files` is not: programs go on
+and the data of Gigasift are refused. A folder inside `Program Files` is not: programs go on
 working, which is the point.
 
 ## What is suggested
@@ -86,5 +86,5 @@ the cache of Windows.
   less than 2 points in 100.
 - What was freed is never the estimate: each file is measured before and after. NTFS keeps room
   aside for a file just brought back until it is closed, which is not counted.
-- Bringing files back needs room. Unhoard does not begin without that room and 1 GiB more, and
+- Bringing files back needs room. Gigasift does not begin without that room and 1 GiB more, and
   checks it again before each file.

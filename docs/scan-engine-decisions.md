@@ -29,7 +29,7 @@ real file has to be looked at again before it is touched.
 - **R21** a $FILE_NAME that is empty or contains NUL, "/" or "\" makes the record an error, counted as unreadable, never a link — such a path could name a different file — cost: an exotic file is missing from the tree but counted.
 - **R22** embed-manifest stays as a build dependency: it does not reach the binary — cost: none.
 - **R23** list_volumes keeps its signature; a second function also returns the volumes left out with a reason, and the command line warns on stderr — cost: none.
-- **R24** a saved scan with a name that is ".", "..", empty or contains NUL or "/" below the root is Corrupt; "\" is legal on macOS, so unhoard-win must refuse it before any action on a path — cost if wrong: one unnecessary full scan.
+- **R24** a saved scan with a name that is ".", "..", empty or contains NUL or "/" below the root is Corrupt; "\" is legal on macOS, so gigasift-win must refuse it before any action on a path — cost if wrong: one unnecessary full scan.
 - **R25** the cursor limit is 64 KiB, documented as a public constant; journal cursors are tens of bytes — cost: none.
 - **R26** callers share a running network probe and wait for it with their own limit, so that a healthy drive does not look dead to a second caller — cost: none.
 - **R27** Set without names counts in skipped(), which only grows — matches the builder — cost: the count can exceed the files missing now.
@@ -52,10 +52,10 @@ real file has to be looked at again before it is touched.
 - **R44** volume id 0 or a volume that is not refreshed (folder scan) is not saved, since folder ids are invented and nothing could be refreshed — cost: such volumes are always scanned in full.
 - **R45** a file whose records stay inconsistent during a refresh keeps its old entry (or the base alone when new) and the cursor is not advanced if the journal named it — a full scan for one odd file would remove the fast reopening — cost: some changes are read twice, one stale size until the next refresh.
 - **R46** an extension its base does not name leaves a consistent base whole, is reported apart and counted — otherwise the result would depend on the order of reading — cost: none known.
-- **R47** links above the Unhoard folder are allowed when they lead to a local volume; Unhoard, scans and the file must be real and owned by user, SYSTEM or Administrators; work goes through the final path — people move AppData with junctions — cost: an unprivileged program can still choose which local folder holds the saved scan.
+- **R47** links above the Gigasift folder are allowed when they lead to a local volume; Gigasift, scans and the file must be real and owned by user, SYSTEM or Administrators; work goes through the final path — people move AppData with junctions — cost: an unprivileged program can still choose which local folder holds the saved scan.
 - **R48** JSON is complete and printed before saving, without the save time.
 - **R49** disk tests write only on the volume whose GUID path the CI script passes, and only on a hosted runner — a label could match a person's disk — cost: the tests cannot be run by hand on a local virtual disk.
-- **R50** the race on a link above Unhoard swapped for a server path is accepted — needs an attacker already running as the same user and NtCreateFile to close — cost: an outgoing connection in that case.
+- **R50** the race on a link above Gigasift swapped for a server path is accepted — needs an attacker already running as the same user and NtCreateFile to close — cost: an outgoing connection in that case.
 - **R51** the store works relative to checked directory handles (NtCreateFile with RootDirectory) — ends the whole class of check-then-use findings — cost: a little more low-level code; replacing a file the same user puts at our own name in the last instant is accepted.
 - **R52** (extends R45) a damaged base record also keeps its old entry; pauses for new readings add up to at most 1 s per refresh, beyond the limits a full scan is asked for — cost: an entry of a file that is really gone may stay until its record can be read.
 - **R53** when two names of one id report different sizes or times, ask the file itself; a single name met in the scan stays as it is, documented — cost: one query for each file whose names disagree. Then change the assertion in virtual_disk.rs.

@@ -1,0 +1,52 @@
+{
+  "cancel_during_last_item": [
+    0,
+    "To the Recycle Bin:\n     4.0 MiB       2 files  C:\\dl\\old\n\n1 item, 4.0 MiB to the Recycle Bin. This frees no space until the Recycle Bin is emptied.\n\nIn the Recycle Bin now:\n     4.0 MiB       2 files  C:\\dl\\old\n\nIn the Recycle Bin: 4.0 MiB, not free until it is emptied\nFreed: nothing\n",
+    ""
+  ],
+  "closed_pipe": [
+    1,
+    "",
+    "gigasift: nothing was done, as the list could not be shown: broken pipe\n"
+  ],
+  "duplicates_delete": [
+    0,
+    "1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable\n  1  C:\\dl\\big.iso  (proposed to stay: it lies in the fewest folders, or has the shortest name, or comes first by name)\n  2  C:\\dl\\big copy.iso\n\n2. 2 files of 1.0 MiB each, at most 1.0 MiB recoverable\n  1  C:\\dl\\song.mp3  (proposed to stay: it lies in the fewest folders, or has the shortest name, or comes first by name)\n  2  C:\\dl\\song2.mp3\n\nTo the Recycle Bin:\n     1.0 MiB        1 file  C:\\dl\\song.mp3\n\n1 item, 1.0 MiB to the Recycle Bin. This frees no space until the Recycle Bin is emptied.\n\nIn the Recycle Bin now:\n     1.0 MiB        1 file  C:\\dl\\song.mp3\n\nIn the Recycle Bin: 1.0 MiB, not free until it is emptied\nFreed: nothing\n",
+    ""
+  ],
+  "permanent": [
+    0,
+    "To the Recycle Bin:\n     4.0 MiB       2 files  C:\\dl\\old\n     2.0 MiB        1 file  C:\\dl\\setup.exe\n\n2 items, 6.0 MiB to the Recycle Bin. This frees no space until the Recycle Bin is emptied.\n\nNot done:\n  C:\\dl\\setup.exe\n      not moved: it is too large for the Recycle Bin\n\nIn the Recycle Bin now:\n     4.0 MiB       2 files  C:\\dl\\old\n\nDeleted for good:\n     4.0 MiB       2 files  C:\\dl\\old\n\nNot taken by the Recycle Bin:\n     2.0 MiB        1 file  C:\\dl\\setup.exe\n                            not moved: it is too large for the Recycle Bin\n\nDeleted for good:\n     2.0 MiB        1 file  C:\\dl\\setup.exe\n\nIn the Recycle Bin: nothing from this command\nFreed: at most 6.0 MiB\n",
+    ""
+  ],
+  "permanent_json": [
+    0,
+    "{\n  \"command\": \"delete\",\n  \"dry_run\": false,\n  \"format\": 1,\n  \"included\": [],\n  \"items\": [\n    {\n      \"action\": \"delete_from_bin\",\n      \"detail\": null,\n      \"files\": 2,\n      \"outcome\": \"deleted\",\n      \"path\": \"C:\\\\dl\\\\old\",\n      \"reason\": null,\n      \"size\": 4194304,\n      \"warnings\": []\n    },\n    {\n      \"action\": \"delete_for_good\",\n      \"detail\": null,\n      \"files\": 1,\n      \"outcome\": \"deleted\",\n      \"path\": \"C:\\\\dl\\\\setup.exe\",\n      \"reason\": null,\n      \"size\": 2097152,\n      \"warnings\": []\n    }\n  ],\n  \"missing\": [],\n  \"permanently\": true,\n  \"refused\": [],\n  \"shared\": [],\n  \"stopped\": null,\n  \"sums\": {\n    \"freed\": 6291456,\n    \"freed_at_most\": true,\n    \"in_bin\": 0,\n    \"in_bin_at_most\": false,\n    \"to_bin\": 6291456\n  }\n}\n",
+    "To the Recycle Bin:\n     4.0 MiB       2 files  C:\\dl\\old\n     2.0 MiB        1 file  C:\\dl\\setup.exe\n\n2 items, 6.0 MiB to the Recycle Bin. This frees no space until the Recycle Bin is emptied.\n\nNot done:\n  C:\\dl\\setup.exe\n      not moved: it is too large for the Recycle Bin\n\nIn the Recycle Bin now:\n     4.0 MiB       2 files  C:\\dl\\old\n\nNot taken by the Recycle Bin:\n     2.0 MiB        1 file  C:\\dl\\setup.exe\n                            not moved: it is too large for the Recycle Bin\n"
+  ],
+  "published_zip_original_stayed": [
+    3,
+    "{\n  \"command\": \"zip\",\n  \"dry_run\": false,\n  \"format\": 1,\n  \"included\": [],\n  \"items\": [\n    {\n      \"action\": \"zip\",\n      \"archive\": \"C:\\\\dl\\\\old.zip\",\n      \"archive_size\": 2097152,\n      \"detail\": \"skipped: the original stays, as it is too large for the Recycle Bin\",\n      \"expected_size\": 2097152,\n      \"files\": 2,\n      \"outcome\": \"skipped\",\n      \"path\": \"C:\\\\dl\\\\old\",\n      \"reason\": \"too_large\",\n      \"size\": 4194304,\n      \"warnings\": [],\n      \"zip_to\": \"C:\\\\dl\\\\old.zip\"\n    }\n  ],\n  \"missing\": [],\n  \"permanently\": false,\n  \"refused\": [],\n  \"shared\": [],\n  \"short_of_space\": [],\n  \"stopped\": null,\n  \"sums\": {\n    \"freed\": 0,\n    \"freed_at_most\": false,\n    \"in_bin\": 0,\n    \"in_bin_at_most\": false,\n    \"to_bin\": 4194304\n  }\n}\n",
+    "To zip. Each folder goes to the Recycle Bin after its zip has been checked:\n     4.0 MiB       2 files  C:\\dl\\old\n                            zip: C:\\dl\\old.zip, about 2.0 MiB, saves about 2.0 MiB\n\n1 item, 4.0 MiB. About 2.0 MiB of zips will be written. The folders go to the Recycle Bin, so their space is free only once it is emptied.\nA zip does not keep owners, permissions, or whether a file is read-only or hidden.\n"
+  ],
+  "two_volumes": [
+    0,
+    "To the Recycle Bin:\n     4.0 MiB       2 files  C:\\dl\\old\n     8.0 MiB        1 file  D:\\big\\film.mkv\n\n2 items, 12.0 MiB to the Recycle Bin. This frees no space until the Recycle Bin is emptied.\n\nIn the Recycle Bin now:\n     4.0 MiB       2 files  C:\\dl\\old\n     8.0 MiB        1 file  D:\\big\\film.mkv\n\nIn the Recycle Bin: 12.0 MiB, not free until it is emptied\nFreed: nothing\n",
+    ""
+  ],
+  "two_volumes_journal_error": [
+    3,
+    "{\n  \"command\": \"delete\",\n  \"dry_run\": false,\n  \"format\": 1,\n  \"included\": [],\n  \"items\": [\n    {\n      \"action\": \"recycle\",\n      \"detail\": null,\n      \"files\": 2,\n      \"outcome\": \"in_bin\",\n      \"path\": \"C:\\\\dl\\\\old\",\n      \"reason\": null,\n      \"size\": 4194304,\n      \"warnings\": []\n    },\n    {\n      \"action\": \"recycle\",\n      \"detail\": \"not reached, the operation stopped before it\",\n      \"files\": 1,\n      \"outcome\": \"not_reached\",\n      \"path\": \"D:\\\\big\\\\film.mkv\",\n      \"reason\": null,\n      \"size\": 8388608,\n      \"warnings\": []\n    }\n  ],\n  \"missing\": [],\n  \"permanently\": false,\n  \"refused\": [],\n  \"shared\": [],\n  \"stopped\": \"log_failed\",\n  \"sums\": {\n    \"freed\": 0,\n    \"freed_at_most\": false,\n    \"in_bin\": 4194304,\n    \"in_bin_at_most\": false,\n    \"to_bin\": 12582912\n  }\n}\n",
+    "To the Recycle Bin:\n     4.0 MiB       2 files  C:\\dl\\old\n     8.0 MiB        1 file  D:\\big\\film.mkv\n\n2 items, 12.0 MiB to the Recycle Bin. This frees no space until the Recycle Bin is emptied.\ngigasift: the log could not be written, it may be incomplete: the disk is full\n"
+  ],
+  "usage": [
+    2,
+    "",
+    "gigasift: C:\\dl\\*.tmp: Gigasift does not expand * or ?: give each file or folder by its full name\n"
+  ],
+  "zip_space_warning": [
+    4,
+    "To zip. Each folder goes to the Recycle Bin after its zip has been checked:\n     4.0 MiB       2 files  C:\\dl\\old\n                            zip: C:\\dl\\old.zip, about 2.0 MiB, saves about 2.0 MiB\n\nwarning: C:\\ has 1.0 MiB free, and zipping needs about 514.1 MiB while the folders are still in the Recycle Bin\n\n1 item, 4.0 MiB. About 2.0 MiB of zips will be written. The folders go to the Recycle Bin, so their space is free only once it is emptied.\nA zip does not keep owners, permissions, or whether a file is read-only or hidden.\n",
+    "Nothing was done.\n"
+  ]
+}

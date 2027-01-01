@@ -8,7 +8,7 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr;
 use std::thread;
 
-use unhoard_win::volume::Volume;
+use gigasift_win::volume::Volume;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,

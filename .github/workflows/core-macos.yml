@@ -3,7 +3,7 @@ name: Core on macOS
 on:
   push:
     paths:
-      - 'crates/unhoard-core/**'
+      - 'crates/gigasift-core/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -36,4 +36,4 @@ jobs:
           tool: cargo-nextest
 
       - name: Tests
-        run: cargo nextest run -p unhoard-core
+        run: cargo nextest run -p gigasift-core

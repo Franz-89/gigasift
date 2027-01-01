@@ -18,7 +18,7 @@ result as one JSON object.
 Every object has `format`, the version of this shape, now `1`, and `command`, the name of the
 command. The names listed below (outcomes, reasons, rules and so on) are meant for programs and
 are not meant to change. The sentences in `detail`, `why`, `what_happens` and `short_of_space` are
-for people and can change at any time: do not parse them. There is no released version of Unhoard
+for people and can change at any time: do not parse them. There is no released version of Gigasift
 yet, so the shape is not frozen. New fields and new names can appear: ignore what you do not know.
 The order of the fields means nothing.
 
@@ -30,7 +30,7 @@ The order of the fields means nothing.
   content.
 - Paths are as they are on disk, not escaped beyond what JSON needs. Half of a surrogate pair,
   which a Windows name can have, is written as `<U+D800>` and the like.
-- A path that the Windows Unhoard runs on would read as another one has `\\?\` in front
+- A path that the Windows Gigasift runs on would read as another one has `\\?\` in front
   (`\\?\UNC\` on a share): one with a name that ends in a dot or a space, or with the name of a
   device, such as `NUL` or, in some versions, `CON`. `scan`, `suggest` and `duplicates` take it back
   as it is; `delete` and `zip` take it as that name, and remove or zip nothing by a name that ends
@@ -291,7 +291,7 @@ deletion is tried: the item is `in_bin` with `action` `delete_from_bin` and `rea
 - It may not be removed: `not_in_scan`, `scanned_root`, `no_position`, `protected`,
   `holds_protected`, `listed_twice`, `conflict`.
 - It cannot be opened by its name: `unopenable_name` (it, or a folder around it, has a name that
-  ends in a dot or a space, for instance). Unhoard removes and zips nothing by such a name.
+  ends in a dot or a space, for instance). Gigasift removes and zips nothing by such a name.
 - The path cannot be chosen: `null_character`, `device`, `ends_in_dot_or_space` (nor is anything
   removed or zipped by the name written in full), `volume_root`, `mounted_volume`, `not_a_folder`, `link_to_server`, `link_off_share`, `unreadable`, `unsure`, `changed`,
   `no_mount`, `unknown_volume`, `system_error`. (`wildcard` ends the command with exit 2, and

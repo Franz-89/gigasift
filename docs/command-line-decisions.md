@@ -199,7 +199,7 @@ Besides those above (B14, B26, B28, B31, B32, B33, B41, B42):
 - **B43** One wording for a check of a zip cut short by Ctrl+C is never reached with a real disk.
 - **B20** Walk the folders first and read the index only if a file has other names.
 - **B40** Make the guard cheaper for `suggest`.
-- Remove the trial command of `xtask`, which `unhoard delete` replaces, and with it the second copy
+- Remove the trial command of `xtask`, which `gigasift delete` replaces, and with it the second copy
   of `Terminal` (B1).
 
 ## Tried by hand

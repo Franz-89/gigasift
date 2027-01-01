@@ -9,21 +9,21 @@ use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::ExitCode;
 
-use unhoard_actions::{
+use gigasift_actions::{
     Action, Choice, Done, Failure, Freeing, Guard, Irrevocable, Item, Kind, NoBin, Place, Plan,
     Request, Size, Skip, Status, Stop,
 };
-use unhoard_archive::{ErrorKind, estimate, survey};
-use unhoard_core::scan::{Method, Progress, Scanner};
-use unhoard_core::tree::{NodeId, Tree, TreeBuilder};
-use unhoard_dupes::{Group, Options, find};
-use unhoard_win::act::places::protected_places;
-use unhoard_win::act::{
+use gigasift_archive::{ErrorKind, estimate, survey};
+use gigasift_core::scan::{Method, Progress, Scanner};
+use gigasift_core::tree::{NodeId, Tree, TreeBuilder};
+use gigasift_dupes::{Group, Options, find};
+use gigasift_win::act::places::protected_places;
+use gigasift_win::act::{
     ArchivePlatform, DupeSource, Held, Operated, Receipt, WinPlatform, free, journal_path,
     left_without_copy, operate,
 };
-use unhoard_win::volume::{is_elevated, is_substituted, volume_of};
-use unhoard_win::walk::{self, WalkScanner};
+use gigasift_win::volume::{is_elevated, is_substituted, volume_of};
+use gigasift_win::walk::{self, WalkScanner};
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
@@ -76,7 +76,7 @@ trait Actions {
     fn log(&self) -> Option<PathBuf>;
 
     /// The bytes an archive of `folder` would take, as far as can be told before making it.
-    fn archive_size(&self, folder: &Path) -> Result<u64, unhoard_archive::Error>;
+    fn archive_size(&self, folder: &Path) -> Result<u64, gigasift_archive::Error>;
 
     /// Whether the Bin would take what `held` has open.
     fn bin_accepts(&self, platform: &WinPlatform, held: &Held, size: &Size) -> Result<(), NoBin>;
@@ -161,7 +161,7 @@ impl Actions for Windows {
         journal_path()
     }
 
-    fn archive_size(&self, folder: &Path) -> Result<u64, unhoard_archive::Error> {
+    fn archive_size(&self, folder: &Path) -> Result<u64, gigasift_archive::Error> {
         archive_size(folder)
     }
 
@@ -237,7 +237,7 @@ fn windows_version() -> Option<String> {
     (status == 0).then(|| format!("{major}.{minor}.{build}"))
 }
 
-fn archive_size(folder: &Path) -> Result<u64, unhoard_archive::Error> {
+fn archive_size(folder: &Path) -> Result<u64, gigasift_archive::Error> {
     let survey = survey(folder, &ArchivePlatform, &Progress::default())?;
     Ok(estimate(&survey, &Progress::default())?.archive_bytes)
 }
@@ -431,8 +431,8 @@ fn planned<'t>(
     let mut left_out = None;
     let archive = match actions.archive_size(&trial.folder.join(ZIPPED)) {
         Ok(bytes) => Some(bytes),
-        // Unhoard does not zip where a change to a file could not be ruled out.
-        Err(unhoard_archive::Error {
+        // Gigasift does not zip where a change to a file could not be ruled out.
+        Err(gigasift_archive::Error {
             kind: ErrorKind::Io { source, .. },
             ..
         }) if source.kind() == io::ErrorKind::Unsupported => {
@@ -478,7 +478,7 @@ fn planned<'t>(
     }
     if let Some(why) = &left_out {
         talk.say(&format!(
-            "  {ZIPPED} is left out, as Unhoard does not zip it: {why}."
+            "  {ZIPPED} is left out, as Gigasift does not zip it: {why}."
         ));
     }
     talk.say(&format!(

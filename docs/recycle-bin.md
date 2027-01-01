@@ -1,7 +1,7 @@
 # How the Recycle Bin of Windows behaves
 
 Found out by experiment, because the code that moves files rests on it and Microsoft documents
-little of it. Every answer names the test in `crates/unhoard-win/tests/bin.rs` that proves it: the
+little of it. Every answer names the test in `crates/gigasift-win/tests/bin.rs` that proves it: the
 tests hold Windows to these answers, so a change in Windows makes them fail. What was only seen,
 with no test that holds it, says so. The tests run only on virtual disks of GitHub's machines, never
 on anyone's PC: `gh workflow run virtual-disk.yml --ref <branch> -f only=bin`.
@@ -544,7 +544,7 @@ A folder open only for its attributes can be renamed all the same (`with_things_
 ## Not tried
 
 - **Windows 10** with these tests, and Windows 11 on x64. By hand, on Windows 10 Pro 22H2 (19045)
-  and a local NTFS system drive, `unhoard` moved made-up files and folders to the Bin, one file was
+  and a local NTFS system drive, `gigasift` moved made-up files and folders to the Bin, one file was
   restored from there, and one was deleted for good from it. This says nothing about the cases above
   in which something is refused or can be lost.
 - A user who is no administrator at all: only the administrator without the rights was. An

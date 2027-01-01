@@ -139,6 +139,116 @@ dependencies = [
 ]
 
 [[package]]
+name = "gigasift"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "embed-manifest",
+ "gigasift-actions",
+ "gigasift-app",
+ "gigasift-archive",
+ "gigasift-core",
+ "gigasift-dupes",
+ "gigasift-rules",
+ "gigasift-win",
+ "lexopt",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "gigasift-actions"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "gigasift-core",
+ "tempfile",
+]
+
+[[package]]
+name = "gigasift-app"
+version = "0.1.0"
+dependencies = [
+ "gigasift-actions",
+ "gigasift-archive",
+ "gigasift-core",
+ "gigasift-dupes",
+ "gigasift-rules",
+ "serde_json",
+]
+
+[[package]]
+name = "gigasift-archive"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "gigasift-core",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
+name = "gigasift-core"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
+name = "gigasift-dupes"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "gigasift-core",
+ "tempfile",
+]
+
+[[package]]
+name = "gigasift-rules"
+version = "0.1.0"
+dependencies = [
+ "gigasift-core",
+]
+
+[[package]]
+name = "gigasift-ui"
+version = "0.1.0"
+dependencies = [
+ "embed-manifest",
+ "gigasift-actions",
+ "gigasift-app",
+ "gigasift-archive",
+ "gigasift-core",
+ "gigasift-dupes",
+ "gigasift-rules",
+ "gigasift-win",
+ "windows",
+ "windows-core",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "gigasift-win"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "gigasift-actions",
+ "gigasift-app",
+ "gigasift-archive",
+ "gigasift-core",
+ "gigasift-dupes",
+ "gigasift-rules",
+ "gigasift-win",
+ "serde_json",
+ "tempfile",
+ "windows",
+ "windows-core",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -361,116 +471,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
-name = "unhoard"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "embed-manifest",
- "lexopt",
- "serde_json",
- "tempfile",
- "unhoard-actions",
- "unhoard-app",
- "unhoard-archive",
- "unhoard-core",
- "unhoard-dupes",
- "unhoard-rules",
- "unhoard-win",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "unhoard-actions"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "tempfile",
- "unhoard-core",
-]
-
-[[package]]
-name = "unhoard-app"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "unhoard-actions",
- "unhoard-archive",
- "unhoard-core",
- "unhoard-dupes",
- "unhoard-rules",
-]
-
-[[package]]
-name = "unhoard-archive"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "flate2",
- "tempfile",
- "unhoard-core",
- "zip",
-]
-
-[[package]]
-name = "unhoard-core"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
-]
-
-[[package]]
-name = "unhoard-dupes"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "tempfile",
- "unhoard-core",
-]
-
-[[package]]
-name = "unhoard-rules"
-version = "0.1.0"
-dependencies = [
- "unhoard-core",
-]
-
-[[package]]
-name = "unhoard-ui"
-version = "0.1.0"
-dependencies = [
- "embed-manifest",
- "unhoard-actions",
- "unhoard-app",
- "unhoard-archive",
- "unhoard-core",
- "unhoard-dupes",
- "unhoard-rules",
- "unhoard-win",
- "windows",
- "windows-core",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "unhoard-win"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "serde_json",
- "tempfile",
- "unhoard-actions",
- "unhoard-app",
- "unhoard-archive",
- "unhoard-core",
- "unhoard-dupes",
- "unhoard-rules",
- "unhoard-win",
- "windows",
- "windows-core",
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -678,13 +678,13 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "gigasift-actions",
+ "gigasift-archive",
+ "gigasift-core",
+ "gigasift-dupes",
+ "gigasift-win",
  "serde_json",
  "tempfile",
- "unhoard-actions",
- "unhoard-archive",
- "unhoard-core",
- "unhoard-dupes",
- "unhoard-win",
  "windows-sys 0.101.0",
 ]
 

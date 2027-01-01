@@ -45,8 +45,8 @@
 
 - **File:** tutti i crate, `README.md`, `docs/`, workflow, script.
 
-- [ ] **Passo 1:** Cambiare nome a crate, eseguibili, testi, cartella dei dati, finestra, blocchi tra processi e manifest. I piani archiviati restano come sono.
-- [ ] **Passo 2:** Verificare che nessun file salvato della versione vecchia venga letto, toccato o eliminato.
+- [x] **Passo 1:** Cambiare nome a crate, eseguibili, testi, cartella dei dati, finestra, blocchi tra processi e manifest. I piani archiviati restano come sono.
+- [x] **Passo 2:** Verificare che nessun file salvato della versione vecchia venga letto, toccato o eliminato.
 - [ ] **Passo 3:** Tutte le prove, comprese quelle sui dischi virtuali e su macOS.
 - [ ] **Passo 4:** PR, CI verde, unione. Poi rinominare il repository su GitHub, dopo il sì dell'utente.
 

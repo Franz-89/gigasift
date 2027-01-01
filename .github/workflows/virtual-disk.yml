@@ -122,4 +122,4 @@ jobs:
           cache-shared-key: virtual-disk
 
       - name: Uninstall made-up programs
-        run: cargo test -p unhoard-win -p unhoard --test programs -- --ignored --test-threads=1
+        run: cargo test -p gigasift-win -p gigasift --test programs -- --ignored --test-threads=1

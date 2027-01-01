@@ -69,6 +69,6 @@ jobs:
       - name: No test hooks in a release
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
-          $said = cargo check --release -p unhoard-win --all-features 2>&1 | Out-String
+          $said = cargo check --release -p gigasift-win --all-features 2>&1 | Out-String
           if ($said -notmatch 'test-hooks is only for tests') { throw "it was accepted: $said" }
           exit 0
