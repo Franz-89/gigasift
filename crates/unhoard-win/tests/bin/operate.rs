@@ -86,6 +86,7 @@ fn window_removal_moves_and_logs_the_reviewed_item() {
         .remove(
             &mut scan,
             &[request],
+            &[],
             RemovalMode::Recycle,
             progress,
             &mut |review| {
@@ -171,6 +172,7 @@ impl Window {
             .remove(
                 &mut self.scan,
                 &[request],
+                &[],
                 mode,
                 Arc::default(),
                 &mut |_| Some(RemovalConsent::confirmed_by_user()),
@@ -385,6 +387,7 @@ fn a_suggested_item_that_changed_or_is_open_stays() {
         .remove(
             &mut window.scan,
             &requests,
+            &[],
             RemovalMode::Recycle,
             Arc::default(),
             &mut |_| Some(RemovalConsent::confirmed_by_user()),
@@ -398,6 +401,70 @@ fn a_suggested_item_that_changed_or_is_open_stays() {
     let packages = still.ancestors().nth(2).unwrap().to_owned();
     assert!(!there(&packages) && there(packages.parent().unwrap()));
     assert_eq!(disk.fate(&[packages]), Fate::in_bin(1));
+}
+
+/// The window passes the groups that were chosen from, and the copy that is to stay is compared
+/// again at the very last moment.
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn a_copy_stays_if_the_one_to_keep_changed() {
+    use unhoard_app::host::Host;
+    use unhoard_app::removal::{RemovalConsent, RemovalMode};
+
+    let disk = Disk::new();
+    let folder = disk.folder();
+    for (size, names) in [(2, ["a1.bin", "a2.bin"]), (3, ["b1.bin", "b2.bin"])] {
+        for name in names {
+            written(folder.join(name), size << 20);
+        }
+    }
+    let mut window = Window::new(&disk, &folder);
+    let finder = window.host.finder();
+    let progress = Progress::default();
+    let found = finder.find(&window.scan, None, &progress).unwrap();
+    let groups = found.report.unwrap().groups;
+    assert_eq!(groups.len(), 2);
+    let tree = &window.scan.outcome.as_ref().unwrap().tree;
+    let path = |node| folder.join(std::str::from_utf8(tree.name(node)).unwrap());
+    let changed = groups
+        .iter()
+        .position(|group| path(group.keep).to_str().unwrap().contains("a"))
+        .map(|at| (at, path(groups[at].keep)));
+    let (at, keep) = changed.unwrap();
+    let other = |group: &Group| {
+        *group
+            .members
+            .iter()
+            .find(|&&node| node != group.keep)
+            .unwrap()
+    };
+    let requests: Vec<_> = groups
+        .iter()
+        .map(|group| Request {
+            node: other(group),
+            choice: Choice::Recycle,
+        })
+        .collect();
+    let [stays, goes] = [at, 1 - at].map(|at| path(other(&groups[at])));
+    let report = window
+        .host
+        .remove(
+            &mut window.scan,
+            &requests,
+            &groups,
+            RemovalMode::Recycle,
+            Arc::default(),
+            &mut |_| {
+                // After the review was prepared.
+                fs::write(&keep, "newer").unwrap();
+                Some(RemovalConsent::confirmed_by_user())
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!((report.completed, report.undone), (1, 1));
+    assert!(there(&stays) && !there(&goes));
+    assert_eq!(disk.fate(&[goes]), Fate::in_bin(1));
 }
 
 /// A folder of the disk, scanned.

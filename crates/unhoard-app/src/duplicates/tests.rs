@@ -122,3 +122,53 @@ fn a_group_inside_or_around_one_taken_from_overlaps() {
     // By the copy that they share.
     assert!(taken.overlaps(&tree, &apart));
 }
+
+#[test]
+fn overlapping_groups_wait_for_the_next_search() {
+    use crate::Viewport;
+    use crate::selection::{CheckState, Selection};
+    use crate::text::Locale;
+
+    let tree = tree();
+    let report = Report {
+        groups: vec![
+            group(&tree, &["left", "right"], 3),
+            group(&tree, &["c.bin", "a.bin"], 2),
+        ],
+        recoverable: 5,
+        unread: Vec::new(),
+        fingerprints: Vec::new(),
+    };
+    let mut found = Found::new(report, SearchNotes::default(), false);
+    let mut selection = Selection::new(1);
+    let groups = |found: &Found, selection: &Selection| -> Vec<_> {
+        let shown = Shown {
+            tree: &tree,
+            selection: Some(selection),
+            locale: Locale::En,
+        };
+        let all = Viewport { first: 0, limit: 9 };
+        let rows = found.page(DuplicatesId(1), &shown, all).rows.into_iter();
+        rows.map(|row| match row {
+            DuplicateRow::Group { check, blocked, .. } => (check, blocked),
+            DuplicateRow::Copy { .. } => panic!("no group is open"),
+        })
+        .collect()
+    };
+
+    found.toggle_others(&tree, &mut selection, 0).unwrap();
+    let blocked = (CheckState::Empty, Some(Blocked::OtherGroup));
+    assert_eq!(
+        groups(&found, &selection),
+        [(CheckState::Checked, None), blocked.clone()]
+    );
+    found.toggle_others(&tree, &mut selection, 1).unwrap();
+    assert_eq!(groups(&found, &selection)[1], blocked);
+    assert_eq!(found.kept(&tree, &selection).count(), 1);
+
+    // Nothing is chosen any more, so the other group can be.
+    found.toggle_others(&tree, &mut selection, 0).unwrap();
+    assert!(selection.is_empty());
+    found.toggle_others(&tree, &mut selection, 1).unwrap();
+    assert_eq!(groups(&found, &selection)[0].1, Some(Blocked::OtherGroup));
+}

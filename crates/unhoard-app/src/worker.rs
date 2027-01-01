@@ -9,7 +9,11 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use unhoard_actions::{History, Irrevocable, Request};
-use unhoard_core::{scan::Progress, tree::Tree};
+use unhoard_core::{
+    scan::Progress,
+    tree::{NodeId, Tree},
+};
+use unhoard_dupes::Group;
 
 use crate::display::display_name;
 use crate::duplicates::{self, Duplicates, DuplicatesId};
@@ -97,6 +101,7 @@ pub(crate) fn start(
                     found: None,
                     finding: None,
                     duplicates: None,
+                    duplicates_viewport: FIRST_PAGE,
                     suggestion_viewport: FIRST_PAGE,
                     checks_changed: false,
                     result: None,
@@ -278,8 +283,9 @@ struct Worker<'a> {
     found: Option<(SuggestId, Found)>,
     finding: Option<Seeking<DuplicatesId, duplicates::Seen>>,
     duplicates: Option<(DuplicatesId, duplicates::Found)>,
+    duplicates_viewport: Viewport,
     suggestion_viewport: Viewport,
-    /// The boxes of the suggestions may no longer be as last shown.
+    /// The boxes of the suggestions and of the duplicates may no longer be as last shown.
     checks_changed: bool,
     restoring_search: bool,
 }
@@ -352,10 +358,13 @@ impl Worker<'_> {
                     result.publish_requested(self.shared, self.events);
                 }
                 self.update_viewport();
-                if std::mem::take(&mut self.checks_changed)
-                    && let Some((id, _)) = self.found
-                {
-                    self.emit_suggestions(id, self.suggestion_viewport);
+                if std::mem::take(&mut self.checks_changed) {
+                    if let Some((id, _)) = self.found {
+                        self.emit_suggestions(id, self.suggestion_viewport);
+                    }
+                    if let Some((id, _)) = self.duplicates {
+                        self.emit_duplicates(id, self.duplicates_viewport);
+                    }
                 }
                 if self.dirty && self.rows.is_some() {
                     self.publish_page();
@@ -438,6 +447,16 @@ impl Worker<'_> {
                     nodes.iter().map(|&node| Request { node, choice }).collect()
                 }
             };
+            // The zips of a suggestion go without the selection, and so without its copies.
+            let kept: Vec<Group> = match (&self.duplicates, &self.scan) {
+                (Some((_, found)), Some(scan)) if zip.is_none() => scan
+                    .outcome
+                    .iter()
+                    .flat_map(|outcome| found.kept(&outcome.tree, selection))
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            };
             if !requests.is_empty() {
                 let scan = sole(self.scan.as_mut().expect("live scan"));
                 let call = ReviewCall {
@@ -455,6 +474,7 @@ impl Worker<'_> {
                     host.remove(
                         scan,
                         &requests,
+                        &kept,
                         mode,
                         Arc::clone(&progress),
                         &mut |review| {
@@ -791,7 +811,7 @@ impl Worker<'_> {
     ) {
         let state = match end {
             Ok(duplicates::End::Found(found)) => {
-                self.duplicates = Some((id, found));
+                self.duplicates = Some((id, *found));
                 return self.emit_duplicates(id, Viewport { first: 0, limit });
             }
             Ok(duplicates::End::Stopped { kept }) => Duplicates::Stopped { kept },
@@ -814,15 +834,50 @@ impl Worker<'_> {
         }
     }
 
-    fn emit_duplicates(&self, id: DuplicatesId, viewport: Viewport) {
+    fn emit_duplicates(&mut self, id: DuplicatesId, viewport: Viewport) {
         if let Some((_, found)) = self.duplicates.as_ref().filter(|(open, _)| *open == id)
             && let Some(outcome) = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref())
         {
-            let page = found.page(id, &outcome.tree, viewport);
+            let shown = duplicates::Shown {
+                tree: &outcome.tree,
+                selection: self.selection.as_ref(),
+                locale: self.locale,
+            };
+            let page = found.page(id, &shown, viewport);
+            self.duplicates_viewport = viewport;
             self.emit(Event::Duplicates {
                 id,
                 state: Duplicates::Found(page),
             });
+        }
+    }
+
+    /// Of one copy, or of all but the one proposed to stay.
+    fn toggle_copies(&mut self, id: DuplicatesId, group: u32, copy: Option<u32>) {
+        let (Some((found_id, found)), Some(selection), Some(scan)) =
+            (&mut self.duplicates, &mut self.selection, &self.scan)
+        else {
+            return;
+        };
+        let Some(outcome) = scan.outcome.as_ref().filter(|_| *found_id == id) else {
+            return;
+        };
+        let tree = &outcome.tree;
+        let around = match copy {
+            Some(copy) => found.toggle(tree, selection, group, copy),
+            None => found.toggle_others(tree, selection, group),
+        };
+        self.show_toggled(around.err());
+    }
+
+    /// Shows the boxes again, and the checked folder around one that could not change.
+    fn show_toggled(&mut self, around: Option<NodeId>) {
+        self.dirty = true;
+        self.checks_changed = true;
+        let outcome = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref());
+        if let (Some(folder), Some(outcome)) = (around, outcome) {
+            let folder = display_name(outcome.tree.name(folder));
+            self.emit(Event::Covered(covered_selection(self.locale, &folder)));
         }
     }
 
@@ -844,13 +899,7 @@ impl Worker<'_> {
             return;
         };
         let around = found.toggle(&outcome.tree, selection, index, item).err();
-        let covered = around
-            .map(|folder| covered_selection(self.locale, &display_name(outcome.tree.name(folder))));
-        self.dirty = true;
-        self.checks_changed = true;
-        if let Some(covered) = covered {
-            self.emit(Event::Covered(covered));
-        }
+        self.show_toggled(around);
     }
 
     fn emit_suggestions(&mut self, id: SuggestId, viewport: Viewport) {
@@ -939,6 +988,12 @@ impl Worker<'_> {
             } => {
                 self.set_group_open(id, index, open);
                 self.emit_duplicates(id, viewport);
+            }
+            Command::ToggleCopy { id, group, copy } if self.active(action.session) => {
+                self.toggle_copies(id, group, Some(copy));
+            }
+            Command::ToggleOtherCopies { id, group } if self.active(action.session) => {
+                self.toggle_copies(id, group, None);
             }
             Command::SuggestPage { id, viewport } => self.emit_suggestions(id, viewport),
             Command::ToggleSuggestion { id, index, item } if self.active(action.session) => {

@@ -326,6 +326,7 @@ impl Host for Fixture {
         &mut self,
         scan: &mut OpenedScan,
         requests: &[Request],
+        _: &[unhoard_dupes::Group],
         mode: RemovalMode,
         progress: Arc<Progress>,
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,

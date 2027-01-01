@@ -97,6 +97,7 @@ fn removal_refuses_a_replaced_folder_on_the_same_volume_before_review() {
     let result = host.remove(
         &mut opened,
         &[],
+        &[],
         RemovalMode::Recycle,
         Arc::new(Progress::default()),
         &mut |_| panic!("a replaced source must not open a review"),
@@ -130,6 +131,7 @@ fn removal_refuses_a_replaced_volume_before_review() {
     assert_eq!(
         host.remove(
             &mut scan,
+            &[],
             &[],
             RemovalMode::Recycle,
             Arc::new(Progress::default()),

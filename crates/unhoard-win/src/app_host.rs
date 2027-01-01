@@ -23,6 +23,7 @@ use unhoard_app::suggest::Suggester;
 use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
+use unhoard_dupes::Group;
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_BAD_UNIT, ERROR_DEV_NOT_EXIST,
     ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED, ERROR_DEVICE_UNREACHABLE, ERROR_FILE_INVALID,
@@ -436,6 +437,7 @@ impl Host for WinHost {
         &mut self,
         scan: &mut OpenedScan,
         requests: &[Request],
+        kept_copies: &[Group],
         mode: RemovalMode,
         progress: Arc<Progress>,
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
@@ -448,6 +450,7 @@ impl Host for WinHost {
             source.outcome,
             &source.places,
             requests,
+            kept_copies,
             mode,
             &progress,
             review,

@@ -188,6 +188,7 @@ impl Host for Fixture {
         &mut self,
         scan: &mut OpenedScan,
         requests: &[Request],
+        _: &[unhoard_dupes::Group],
         mode: RemovalMode,
         progress: Arc<Progress>,
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
@@ -517,7 +518,7 @@ fn fixture_exercises_the_whole_removal_flow_in_memory() {
                 answer(&asked).then(RemovalConsent::confirmed_by_user)
             };
             self.host
-                .remove(&mut self.opened, &requests, mode, progress, review)
+                .remove(&mut self.opened, &requests, &[], mode, progress, review)
                 .unwrap()
         }
 
@@ -618,6 +619,7 @@ fn demo_refreshes_the_simulated_disk_after_a_partial_zip() {
         .remove(
             &mut opened,
             &requests,
+            &[],
             RemovalMode::Zip,
             Arc::new(Progress::default()),
             &mut |_| Some(RemovalConsent::confirmed_by_user()),

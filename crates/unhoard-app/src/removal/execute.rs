@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::io;
+use std::iter::successors;
 use std::path::PathBuf;
 
 use unhoard_actions::{
-    Action, FinalPlan, Freeing, Guard, Irrevocable, Outcome, Place, Request, Status, Stop,
+    Action, FinalPlan, Freeing, Guard, Irrevocable, Outcome, Place, Plan, Request, Status, Stop,
 };
 use unhoard_core::scan::{Progress, ScanOutcome};
+use unhoard_core::tree::NodeId;
 use unhoard_dupes::Group;
 
 use super::{
@@ -14,6 +16,53 @@ use super::{
     has_all_names, item_status, prepare, zip_space_warnings,
 };
 
+/// Takes out of `requests` what would leave one of `groups` without any copy, and returns it.
+fn keep_a_copy<E: RemovalEngine>(
+    engine: &E,
+    platform: &E::Platform,
+    guard: &Guard<'_>,
+    requests: &mut Vec<Request>,
+    groups: &[Group],
+) -> Result<Vec<NodeId>, RemovalError> {
+    let mut last = Vec::new();
+    while !groups.is_empty() && !requests.is_empty() {
+        let plan = Plan::new(guard, requests);
+        let lost = engine
+            .left_without_copy_by(platform, &plan, groups)
+            .map_err(|_| RemovalError::Failed)?;
+        let members: HashSet<NodeId> = lost
+            .iter()
+            .flat_map(|&at| &groups[at].members)
+            .copied()
+            .collect();
+        if members.is_empty() {
+            break;
+        }
+        // A copy that was chosen stays, rather than the folder that holds another one.
+        let tree = plan.tree();
+        let holds_one = |folder| {
+            members.iter().any(|&member| {
+                successors(tree.parent(member), |&node| tree.parent(node))
+                    .any(|node| node == folder)
+            })
+        };
+        let mut refused: HashSet<NodeId> = requests.iter().map(|request| request.node).collect();
+        if refused.iter().any(|node| members.contains(node)) {
+            refused.retain(|node| members.contains(node));
+        } else if refused.iter().any(|&node| holds_one(node)) {
+            refused.retain(|&node| holds_one(node));
+        }
+        requests.retain(|request| {
+            let stays = refused.contains(&request.node);
+            if stays {
+                last.push(request.node);
+            }
+            !stays
+        });
+    }
+    Ok(last)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_window_removal<E: RemovalEngine>(
     engine: &E,
@@ -21,6 +70,7 @@ pub fn run_window_removal<E: RemovalEngine>(
     scan: &ScanOutcome,
     places: &[Place],
     requests: &[Request],
+    kept_copies: &[Group],
     mode: RemovalMode,
     progress: &Progress,
     review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
@@ -30,7 +80,7 @@ pub fn run_window_removal<E: RemovalEngine>(
     let tree = &scan.tree;
     let guard = Guard::new(tree, places).map_err(|_| RemovalError::SourceChanged)?;
     let mut unopenable = Vec::new();
-    let requests: Vec<_> = requests
+    let mut requests: Vec<_> = requests
         .iter()
         .copied()
         .filter(|request| {
@@ -42,6 +92,7 @@ pub fn run_window_removal<E: RemovalEngine>(
             }
         })
         .collect();
+    let last_copies = keep_a_copy(engine, platform, &guard, &mut requests, kept_copies)?;
     let mut zip_refusals = Vec::new();
     let prepared = prepare(
         engine,
@@ -61,6 +112,7 @@ pub fn run_window_removal<E: RemovalEngine>(
     let Some(consent) = review(&ReviewDetails {
         prepared: &prepared,
         unopenable: &unopenable,
+        last_copies: &last_copies,
         zip_refusals: &zip_refusals,
         all_names,
         zip_space_warnings: &warnings,
@@ -74,8 +126,7 @@ pub fn run_window_removal<E: RemovalEngine>(
     };
     if !result.cancelled {
         result.executed = true;
-        // A window removal by path has no duplicate groups chosen by the user.
-        match engine.operate(platform, plan, &[], consent, progress) {
+        match engine.operate(platform, plan, kept_copies, consent, progress) {
             Ok(operated) => *last_operation = Some(operated),
             Err(error) => result.not_begun(engine, &error),
         }
@@ -137,6 +188,11 @@ pub fn run_window_removal<E: RemovalEngine>(
             unopenable
                 .into_iter()
                 .map(|node| (node, ReviewRefusal::Unopenable)),
+        )
+        .chain(
+            last_copies
+                .into_iter()
+                .map(|node| (node, ReviewRefusal::LastCopy)),
         )
         .chain(
             zip_refusals

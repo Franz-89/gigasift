@@ -51,6 +51,8 @@ pub enum Call {
     InUse(Arc<Progress>, Sender<InUse>),
     /// A search for duplicates in this folder, which goes on once it is told to.
     Finding(Option<NodeId>, Sender<Find>),
+    /// The groups that came with what is to go.
+    KeptCopies(Vec<Group>),
     Dropped,
 }
 
@@ -384,10 +386,15 @@ impl Host for FakeHost {
         &mut self,
         scan: &mut OpenedScan,
         requests: &[Request],
+        kept_copies: &[Group],
         mode: RemovalMode,
         progress: Arc<Progress>,
         review: &mut dyn FnMut(&ReviewDetails<'_, '_>) -> Option<RemovalConsent>,
     ) -> Result<Option<RemovalResult>, RemovalError> {
+        if !kept_copies.is_empty() {
+            let kept = Call::KeptCopies(kept_copies.to_vec());
+            self.calls.send(kept).unwrap();
+        }
         let outcome = scan.outcome.as_ref().unwrap();
         let tree = &outcome.tree;
         let all;
@@ -432,6 +439,7 @@ impl Host for FakeHost {
         if review(&ReviewDetails {
             prepared: &prepared,
             unopenable: &[],
+            last_copies: &[],
             zip_refusals: &zip_refusals,
             all_names: has_all_names(outcome),
             zip_space_warnings: &warnings,
