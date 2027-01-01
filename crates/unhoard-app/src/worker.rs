@@ -20,6 +20,7 @@ use crate::duplicates::{self, CopyId, Duplicates, DuplicatesId, Previews, Wanted
 use crate::host::{Host, HostError, OpenedScan, ScanSignals, ScanTarget};
 use crate::journal::JournalPage;
 use crate::map::{Map, MapCommand};
+use crate::programs::known::{InTree, Known};
 use crate::removal::{
     FollowUp, RemovalConsent, RemovalError, RemovalMode, RemovalResult, ResultMessage, ResultPage,
     ResultSummary, ReviewId, ReviewPage, ReviewSummary,
@@ -31,9 +32,9 @@ use crate::session::{
     Action, Command, Envelope, Event, Phase, Problem, RetainedScan, ScanInfo, ScanProgress, Shared,
     ToIgnore, ViewportRequest, Warning,
 };
-use crate::settings::{Settings, path_of};
+use crate::settings::{Settings, nodes_at, path_of};
 use crate::suggest::{self, Found, Seen, Shown, SuggestId, Suggestions};
-use crate::text::{Locale, TextKey, covered_selection, format_date, text};
+use crate::text::{Locale, ProgramNote, TextKey, covered_selection, format_date, text};
 
 const FIRST_PAGE: Viewport = Viewport {
     first: 0,
@@ -105,6 +106,8 @@ pub(crate) fn start(
                     result: None,
                     restoring_search: false,
                     map: None,
+                    programs: Known::default(),
+                    programs_in: None,
                 }
                 .run(inbox);
             }));
@@ -191,6 +194,14 @@ impl Publisher {
 /// Shows one page of a review, waits for the answer and, if it is a yes, runs what is given
 /// before the action starts.
 type Ask<'a> = dyn FnMut(&dyn Fn(Viewport) -> ReviewPage, bool, &mut dyn FnMut()) -> bool + 'a;
+
+/// What a review is about.
+#[derive(Eq, PartialEq)]
+enum Reviewed {
+    Selection,
+    Zip(SuggestId, u32),
+    Folders(Vec<String>),
+}
 
 struct ReviewCall<'a> {
     events: &'a Publisher,
@@ -298,6 +309,9 @@ struct Worker<'a> {
     restoring_search: bool,
     /// While it is shown.
     map: Option<Map>,
+    programs: Known,
+    /// Where they are in the tree of this generation.
+    programs_in: Option<(u64, InTree)>,
 }
 
 /// A search for suggestions or for duplicates on its own thread.
@@ -349,7 +363,9 @@ impl Worker<'_> {
                 .or_else(|| self.events.take_action(self.shared, &inbox))
             {
                 match action.command {
-                    Command::Review { .. } | Command::ReviewSuggestedZip { .. } => {
+                    Command::Review { .. }
+                    | Command::ReviewSuggestedZip { .. }
+                    | Command::ReviewFolders { .. } => {
                         self.stop_seeking();
                         self.stop_finding();
                         self.review(action, &inbox, &mut next);
@@ -369,6 +385,7 @@ impl Worker<'_> {
                     result.publish_requested(self.shared, self.events);
                 }
                 self.update_viewport();
+                self.follow_programs();
                 if std::mem::take(&mut self.checks_changed) {
                     if let Some((id, _)) = self.found {
                         self.emit_suggestions(id, self.suggestion_viewport);
@@ -403,16 +420,19 @@ impl Worker<'_> {
     }
 
     fn review(&mut self, action: Action, inbox: &Receiver<Action>, next: &mut Option<Action>) {
-        let (mode, limit, row_if_empty, zip) = match action.command {
+        let (mode, limit, row_if_empty, of) = match action.command {
             Command::Review {
                 mode,
                 limit,
                 row_if_empty,
                 ..
-            } => (mode, limit, row_if_empty, None),
+            } => (mode, limit, row_if_empty, Reviewed::Selection),
             Command::ReviewSuggestedZip {
                 id, index, limit, ..
-            } => (RemovalMode::Zip, limit, None, Some((id, index))),
+            } => (RemovalMode::Zip, limit, None, Reviewed::Zip(id, index)),
+            Command::ReviewFolders { paths, limit, .. } => {
+                (RemovalMode::Recycle, limit, None, Reviewed::Folders(paths))
+            }
             _ => unreachable!(),
         };
         let id = action.review_id.expect("review id");
@@ -447,20 +467,37 @@ impl Worker<'_> {
                 );
                 return;
             };
-            let requests = match zip {
-                None => selection.requests(id.generation, mode.choice()),
-                Some((suggest_id, index)) => {
+            let choice = mode.choice();
+            let asked = |nodes: &[NodeId]| -> Vec<Request> {
+                nodes.iter().map(|&node| Request { node, choice }).collect()
+            };
+            let requests = match &of {
+                Reviewed::Selection => selection.requests(id.generation, choice),
+                Reviewed::Zip(suggest_id, index) => {
                     let found = self.found.as_ref().filter(|(found_id, _)| {
-                        *found_id == suggest_id && id.generation == self.generation
+                        found_id == suggest_id && id.generation == self.generation
                     });
-                    let nodes = found.map_or(&[][..], |(_, found)| found.zip(index));
-                    let choice = mode.choice();
-                    nodes.iter().map(|&node| Request { node, choice }).collect()
+                    asked(found.map_or(&[][..], |(_, found)| found.zip(*index)))
+                }
+                Reviewed::Folders(paths) => {
+                    let outcome = self.scan.iter().flat_map(|scan| &scan.outcome);
+                    let nodes: Vec<_> = outcome
+                        .flat_map(|outcome| {
+                            let tree = &outcome.tree;
+                            let nodes = paths.iter().flat_map(|path| nodes_at(tree, path));
+                            nodes.filter(|&node| node != tree.root())
+                        })
+                        .collect();
+                    if nodes.is_empty() {
+                        let note = TextKey::Programs(ProgramNote::LeftNotFound);
+                        events.emit(id.session, Event::Covered(text(self.locale, note)));
+                    }
+                    asked(&nodes)
                 }
             };
             // The zips of a suggestion go without the selection, and so without its copies.
             let kept: Vec<Group> = match (&self.duplicates, &self.scan) {
-                (Some((_, found)), Some(scan)) if zip.is_none() => scan
+                (Some((_, found)), Some(scan)) if of == Reviewed::Selection => scan
                     .outcome
                     .iter()
                     .flat_map(|outcome| found.kept(&outcome.tree, selection))
@@ -729,13 +766,31 @@ impl Worker<'_> {
                     found.preselect(&outcome.tree, selection);
                     self.dirty = true;
                 }
-                self.found = Some((id, found));
+                self.found = Some((id, *found));
                 return self.emit_suggestions(id, Viewport { first: 0, limit });
             }
             Ok(None) => Suggestions::Stopped,
             Err(error) => Suggestions::Failed(problem(error)),
         };
         self.emit(Event::Suggestions { id, state });
+    }
+
+    fn follow_programs(&mut self) {
+        if let Some(programs) = self.shared.programs.lock().unwrap().take() {
+            self.programs = programs;
+            self.programs_in = None;
+            self.dirty = true;
+            self.checks_changed = true;
+        }
+    }
+
+    /// Looks for the programs in a tree where that was not done yet.
+    fn find_programs(&mut self) {
+        let known = (self.programs_in.as_ref()).is_some_and(|(of, _)| *of == self.generation);
+        let outcome = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref());
+        if let Some(outcome) = outcome.filter(|_| !known) {
+            self.programs_in = Some((self.generation, self.programs.find(&outcome.tree)));
+        }
     }
 
     fn row_node(&self, row: RowKey) -> Option<NodeId> {
@@ -1021,6 +1076,10 @@ impl Worker<'_> {
     }
 
     fn emit_suggestions(&mut self, id: SuggestId, viewport: Viewport) {
+        self.find_programs();
+        if let (Some((_, found)), Some((_, programs))) = (&mut self.found, &self.programs_in) {
+            found.set_programs(programs.little);
+        }
         let (Some((found_id, found)), Some(scan)) = (&self.found, &self.scan) else {
             return;
         };
@@ -1664,6 +1723,7 @@ impl Worker<'_> {
             }
             self.restoring_search = false;
         }
+        self.find_programs();
         let rows = self.rows.as_mut().expect("live rows");
         let scan = self.scan.as_ref().expect("open scan");
         let tree = &scan.outcome.as_ref().expect("live tree").tree;
@@ -1690,6 +1750,12 @@ impl Worker<'_> {
                 }
                 selection.summary(tree.totals(tree.root()).allocated)
             });
+        if let Some((_, programs)) = &self.programs_in {
+            for row in &mut page.rows {
+                let node = NodeId(row.key.parts().1);
+                row.program = programs.folders.get(&node).cloned();
+            }
+        }
         if self.map.is_some() {
             current = rows.current(tree);
         }

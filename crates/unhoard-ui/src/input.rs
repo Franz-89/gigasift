@@ -47,7 +47,7 @@ impl Focus {
             Self::Journal => 13,
             Self::Review(control) => 14 + control.order(),
             Self::Tab(tab) => 40 + tab as u8,
-            Self::SideAction(index) => 43 + index,
+            Self::SideAction(index) => 50 + index,
             Self::OpenSettings => 120,
             Self::Settings(control) => 121 + control as u8,
             Self::MapUp(levels) => 130 + levels,
@@ -80,6 +80,10 @@ pub struct InputState {
     /// The row of the list beside the folders, if that is what is shown.
     pub side_row: Option<(PageId, u64)>,
     pub side: bool,
+    /// The page asks or tells something in place of its list, and Escape presses this button.
+    pub answer: Option<Focus>,
+    /// What is typed in the search field filters the page that is shown.
+    pub filter: bool,
     pub map: bool,
     /// What the current item of the map leads into.
     pub map_folder: Option<RowKey>,
@@ -152,7 +156,8 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
     Some(match key {
         Key::Tab { backwards } => InputIntent::Tab { backwards },
         Key::Find if state.can_search => FocusSearch,
-        Key::Escape if state.side => return None,
+        Key::Escape if state.answer.is_some() && state.focus != Search => Press(state.answer?),
+        Key::Escape if state.side && !state.filter => return None,
         Key::Escape if state.can_search || state.search => ClearSearch,
         Key::Refresh => Refresh,
         Key::Backspace if state.map && list => Map(MapCommand::Up(1)),

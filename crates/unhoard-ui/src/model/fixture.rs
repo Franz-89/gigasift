@@ -54,6 +54,9 @@ use crate::side::{PageId, Tab};
 mod duplicates;
 #[path = "../../examples/support/map.rs"]
 mod map;
+#[path = "../../examples/support/programs.rs"]
+mod programs;
+mod programs_page;
 #[path = "../../examples/support/suggestions.rs"]
 mod suggestions;
 
@@ -78,6 +81,10 @@ pub(crate) struct Fixture {
     duplicates: bool,
     /// For each part of a search for duplicates.
     duplicates_step: Duration,
+    /// What a program leaves is in the scan.
+    programs: bool,
+    /// For each thing that is done with the programs.
+    programs_step: Duration,
     /// How far the change journal of a drive can grow, for a window with administrator rights.
     journal: Option<u64>,
     map: bool,
@@ -90,6 +97,10 @@ impl Host for Fixture {
         Box::new(duplicates::Demo {
             step: self.duplicates_step,
         })
+    }
+
+    fn programs(&self) -> Box<dyn unhoard_app::programs::Programs> {
+        Box::new(programs::Demo::new(self.programs_step))
     }
 
     fn previewer(&self) -> Box<dyn unhoard_app::duplicates::Previewer> {
@@ -195,7 +206,15 @@ impl Host for Fixture {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        let mut builder = TreeBuilder::new(1, b"Sample archive from the winter workshop");
+        let root = if self.programs {
+            "V:"
+        } else {
+            "Sample archive from the winter workshop"
+        };
+        let mut builder = TreeBuilder::new(1, root.as_bytes());
+        if self.programs {
+            programs::add_items(&mut builder);
+        }
         if self.suggestions {
             suggestions::add_items(&mut builder);
         }
@@ -918,7 +937,7 @@ fn select_only_review_refusal(controller: &mut Controller) {
     until(controller, |model| model.view.selection.count == 1);
 }
 
-fn review_pictures(locale: Locale) -> [(&'static str, Model); 12] {
+fn review_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
     use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
 
     let dpi = Dpi::new(96);
@@ -976,7 +995,7 @@ fn review_pictures(locale: Locale) -> [(&'static str, Model); 12] {
         (scene, model)
     };
     use crate::review::StopRequest::{Cancel, Close};
-    [
+    vec![
         running("removal-running-bin", &shared.1, None),
         running("removal-running-zip", &zip.1, None),
         running("removal-stopping", &shared.1, Some(Cancel)),
@@ -1036,7 +1055,7 @@ fn follow_up_pictures(locale: Locale, base: &Model) -> Vec<(&'static str, Model)
     pictures
 }
 
-fn result_pictures(locale: Locale, base: &Model) -> [(&'static str, Model); 9] {
+fn result_pictures(locale: Locale, base: &Model) -> Vec<(&'static str, Model)> {
     use crate::{chrome::Layout, gfx::Text, metrics::Dpi};
     use unhoard_actions::{Failure, NoBin, Skip, Status};
     use unhoard_app::{Viewport, removal::ResultMessage};
@@ -1141,6 +1160,7 @@ fn result_pictures(locale: Locale, base: &Model) -> [(&'static str, Model); 9] {
         review.receive_result(locale, report.page(id, locale, viewport(limit)));
         (scene, model)
     })
+    .into()
 }
 
 fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
@@ -1232,7 +1252,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
         (scene, controller.model)
     });
     let finals = follow_up_pictures(locale, &results[0].1);
-    [
+    let mut scenes = [
         ("volumes", volumes.clone()),
         ("drives-restart", restart.clone()),
         ("drives-restart-narrow", restart.clone()),
@@ -1255,14 +1275,17 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
         ("narrow", folders),
     ]
     .into_iter()
-    .chain(reviews)
-    .chain(results)
-    .chain(finals)
-    .chain(journals)
-    .chain(suggestion_pictures(locale))
-    .chain(duplicate_pictures(locale))
-    .chain(settings_pictures(locale))
-    .collect()
+    .collect::<Vec<_>>();
+    // One after the other: in a chain they would all lie on the stack at once.
+    scenes.extend(reviews);
+    scenes.extend(results);
+    scenes.extend(finals);
+    scenes.extend(journals);
+    scenes.extend(suggestion_pictures(locale));
+    scenes.extend(duplicate_pictures(locale));
+    scenes.extend(programs_page::pictures(locale));
+    scenes.extend(settings_pictures(locale));
+    scenes
 }
 
 fn picture_size(scene: &str, dpi: crate::metrics::Dpi) -> (u32, u32) {
@@ -2414,8 +2437,13 @@ fn scrolling_frame_time() {
     for rank in [5, 4, 1] {
         open_group(&mut duplicates, id, rank);
     }
+    let programs = programs_page::listed(Locale::En);
     let size = (1650, 1000);
-    for (name, mut controller) in [("Suggestions", suggestions), ("Duplicates", duplicates)] {
+    for (name, mut controller) in [
+        ("Suggestions", suggestions),
+        ("Duplicates", duplicates),
+        ("Programs", programs),
+    ] {
         let mut gfx = Graphics::new(HWND::default(), size, dpi).unwrap();
         let mut times = Vec::new();
         for sample in 0..1000 {
@@ -2427,6 +2455,8 @@ fn scrolling_frame_time() {
             let there = |model: &Model| {
                 let first = match model.shown_tab() {
                     Tab::Suggestions => model.suggestion_page().unwrap().first,
+                    // All of them are always there.
+                    Tab::Programs => return true,
                     _ => model.duplicates_page().unwrap().first,
                 };
                 first == model.side_scroll().unwrap().first
@@ -2750,6 +2780,8 @@ fn laid_out(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Lay
             Tab::Duplicates => model
                 .duplicates_page()
                 .map(|page| (page.first, page.total, page.rows.len())),
+            // All of them are always there.
+            Tab::Programs => None,
         };
         let ready = shown.is_none_or(|(first, total, rows)| {
             let scroll = model.side_scroll().unwrap();
@@ -3783,8 +3815,8 @@ fn the_mouse_changes_the_setting_it_points_at() {
         assert!(hit == expected, "{:?}", node.id);
         assert_eq!(node.kind == AccessKind::CheckBox, step == Step::Act);
     }
-    // The theme and nine amounts, with two buttons each, and a box.
-    assert_eq!(steps, 21);
+    // The theme and eleven amounts, with two buttons each, and a box.
+    assert_eq!(steps, 25);
 }
 
 #[test]

@@ -10,6 +10,7 @@ mod map;
 mod menus;
 mod metrics;
 mod model;
+mod programs;
 mod review;
 mod settings;
 mod side;

@@ -3,14 +3,17 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use unhoard_actions::{Ending, Ticket};
 use unhoard_app::display::printable;
-use unhoard_app::host::HostError;
-use unhoard_app::programs::{Program, ProgramId, Programs, UninstallError, Waited};
+use unhoard_app::host::{HostError, LocalDateTime};
+use unhoard_app::programs::{
+    ListedProgram, Program, ProgramId, Programs, Space, UninstallError, Waited,
+};
+use unhoard_core::scan::Progress;
 
 use self::folder::{General, below, look, own_folder};
 use self::last_use::{Traces, Used, program_names};
@@ -27,8 +30,9 @@ mod registered;
 mod start;
 mod store_apps;
 
-pub use left::left_behind;
-pub use measure::measure_folders;
+use crate::act::{log_uninstall, log_uninstalled};
+use crate::display::local_date;
+use measure::measure_folders;
 
 #[derive(Default)]
 pub struct WinPrograms {
@@ -60,8 +64,29 @@ impl Programs for WinPrograms {
         start::start(id, entry, &|path| path.is_file(), start::through_explorer)
     }
 
-    fn wait(&mut self, id: &ProgramId, stop: &AtomicBool) -> Waited {
-        let stopped = || stop.load(Ordering::Relaxed);
+    fn measure(&mut self, programs: &[Program], progress: &Progress) -> Option<Vec<Space>> {
+        measure_folders(programs, progress)
+    }
+
+    fn local_date(&self, unix_seconds: i64) -> Option<LocalDateTime> {
+        local_date(unix_seconds)
+    }
+
+    fn log_start(&mut self, listed: &ListedProgram) -> Result<Ticket, String> {
+        log_uninstall(&listed.program.name, listed.space.bytes().unwrap_or(0))
+            .map_err(|error| printable(&error.to_string()))
+    }
+
+    fn log_end(&mut self, ticket: Ticket, ending: &Ending) -> Result<(), String> {
+        log_uninstalled(ticket, ending).map_err(|error| printable(&error.to_string()))
+    }
+
+    fn left_behind(&mut self, program: &Program, others: &[Program]) -> Option<Vec<String>> {
+        left::left_behind(program, others).ok()
+    }
+
+    fn wait(&mut self, id: &ProgramId, stop: &Progress) -> Waited {
+        let stopped = || stop.is_cancelled();
         if !is_app(id.key()) {
             return wait_until_gone(|| is_registered(id.key()), stopped, || thread::sleep(LOOK));
         }
@@ -82,8 +107,8 @@ impl Programs for WinPrograms {
         }
     }
 
-    fn list(&mut self, cancel: &AtomicBool) -> Result<Vec<Program>, HostError> {
-        let cancelled = || cancel.load(Ordering::Relaxed);
+    fn list(&mut self, progress: &Progress) -> Result<Vec<Program>, HostError> {
+        let cancelled = || progress.is_cancelled();
         let failed = |error: io::Error| {
             if cancelled() {
                 HostError::Cancelled
@@ -219,9 +244,7 @@ mod tests {
         use unhoard_app::programs::{ProgramKind, RemovalWay};
 
         let started = std::time::Instant::now();
-        let programs = WinPrograms::default()
-            .list(&AtomicBool::new(false))
-            .unwrap();
+        let programs = WinPrograms::default().list(&Progress::default()).unwrap();
         let took = started.elapsed();
         for kind in [
             ProgramKind::Program,
@@ -285,7 +308,9 @@ mod tests {
 
     #[test]
     fn a_cancelled_list_says_so() {
-        let cancelled = WinPrograms::default().list(&AtomicBool::new(true));
+        let progress = Progress::default();
+        progress.cancel();
+        let cancelled = WinPrograms::default().list(&progress);
         assert_eq!(cancelled, Err(HostError::Cancelled));
     }
 }

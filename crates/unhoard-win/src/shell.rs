@@ -244,12 +244,22 @@ pub fn open_in_explorer(parts: &[Vec<u8>], folder: bool) -> io::Result<()> {
 
 /// Shows the Recycle Bin of Windows, where the user can look at it and empty it.
 pub fn open_recycle_bin() -> io::Result<()> {
+    open_place(w!("shell:RecycleBinFolder"))
+}
+
+/// Shows the installed programs in the settings of Windows, where they can be removed.
+pub fn open_program_settings() -> io::Result<()> {
+    open_place(w!("ms-settings:appsfeatures"))
+}
+
+/// `place` is static and terminated.
+fn open_place(place: windows_sys::core::PCWSTR) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
     let mut request = Shell::SHELLEXECUTEINFOW {
         cbSize: size_of::<Shell::SHELLEXECUTEINFOW>() as u32,
         fMask: Shell::SEE_MASK_NOASYNC | Shell::SEE_MASK_FLAG_NO_UI,
         lpVerb: w!("open"),
-        lpFile: w!("shell:RecycleBinFolder"),
+        lpFile: place,
         nShow: SW_SHOWNORMAL,
         ..Default::default()
     };

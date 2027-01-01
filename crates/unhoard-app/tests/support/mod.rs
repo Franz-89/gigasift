@@ -4,14 +4,19 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use removal_fixture::TestEngine;
-use unhoard_actions::{Action, Ending, Guard, History, Irrevocable, Logged, NoBin, Request};
+use unhoard_actions::{
+    Action, Ending, Guard, History, Irrevocable, Logged, NoBin, Request, Ticket,
+};
 use unhoard_app::duplicates::{CopyFile, Finder, Picture, Previewer, SearchNotes, Sought};
 use unhoard_app::host::{
     Host, HostError, LocalDateTime, OpenedScan, SaveHistory, ScanSignals, ScanTarget, VolumeListing,
+};
+use unhoard_app::programs::{
+    ListedProgram, Program, ProgramId, Programs, Space, UninstallError, Waited,
 };
 use unhoard_app::removal::{
     FinalItem, FollowUp, FollowUpDetails, RemovalConsent, RemovalEngine, RemovalError, RemovalMode,
@@ -55,6 +60,10 @@ pub enum Call {
     Previewing(CopyFile, Sender<Option<Picture>>),
     /// The groups that came with what is to go.
     KeptCopies(Vec<Group>),
+    Listing(Sender<Result<Vec<Program>, HostError>>),
+    /// An uninstaller was started, and is waited for.
+    Waiting(Sender<Waited>),
+    WaitStopped,
     Dropped,
 }
 
@@ -137,6 +146,60 @@ impl Previewer for FakePreviewer {
         let (send, answer) = mpsc::channel();
         self.0.send(Call::Previewing(file.clone(), send)).unwrap();
         answer.recv().expect("the preview failed")
+    }
+}
+
+struct FakePrograms(Sender<Call>);
+
+impl Programs for FakePrograms {
+    fn list(&mut self, _: &Progress) -> Result<Vec<Program>, HostError> {
+        let (send, receive) = mpsc::channel();
+        self.0.send(Call::Listing(send)).unwrap();
+        receive.recv().expect("a fault asked for by the test")
+    }
+
+    fn measure(&mut self, programs: &[Program], _: &Progress) -> Option<Vec<Space>> {
+        let space = |program: &Program| match program.declared {
+            Some(bytes) if bytes > 1 << 20 => Space::Measured(bytes),
+            _ => Space::Measured(7),
+        };
+        Some(programs.iter().map(space).collect())
+    }
+
+    fn start(&mut self, _: &ProgramId) -> Result<(), UninstallError> {
+        Ok(())
+    }
+
+    fn wait(&mut self, _: &ProgramId, stop: &Progress) -> Waited {
+        let (send, receive) = mpsc::channel();
+        self.0.send(Call::Waiting(send)).unwrap();
+        loop {
+            match receive.recv_timeout(Duration::from_millis(5)) {
+                Ok(waited) => return waited,
+                Err(RecvTimeoutError::Disconnected) => panic!("asked for by the test"),
+                Err(RecvTimeoutError::Timeout) if stop.is_cancelled() => {
+                    let _ = self.0.send(Call::WaitStopped);
+                    return Waited::StillThere;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn local_date(&self, _: i64) -> Option<LocalDateTime> {
+        None
+    }
+
+    fn log_start(&mut self, _: &ListedProgram) -> Result<Ticket, String> {
+        Ok(Ticket(1))
+    }
+
+    fn log_end(&mut self, _: Ticket, _: &Ending) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn left_behind(&mut self, _: &Program, _: &[Program]) -> Option<Vec<String>> {
+        Some(vec!["left".into()])
     }
 }
 
@@ -313,6 +376,10 @@ impl Host for FakeHost {
 
     fn previewer(&self) -> Box<dyn Previewer> {
         Box::new(FakePreviewer(self.calls.clone()))
+    }
+
+    fn programs(&self) -> Box<dyn Programs> {
+        Box::new(FakePrograms(self.calls.clone()))
     }
 
     fn finder(&self) -> Box<dyn Finder> {

@@ -240,6 +240,7 @@ fn empty_row(slot: u32) -> Row {
         expandable: false,
         open: false,
         folder_path: None,
+        program: None,
         allocated: 0,
         share: None,
         files: 0,

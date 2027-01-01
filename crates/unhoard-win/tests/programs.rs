@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use unhoard_app::programs::{Program, ProgramKind, Programs, RemovalWay, UninstallError, Waited};
+use unhoard_core::scan::Progress;
 use unhoard_win::programs::WinPrograms;
 
 use ci_disk::only_on_hosted_runners;
@@ -61,9 +62,7 @@ impl Drop for Registered {
 }
 
 fn listed(name: &str) -> Option<Program> {
-    let programs = WinPrograms::default()
-        .list(&AtomicBool::new(false))
-        .unwrap();
+    let programs = WinPrograms::default().list(&Progress::default()).unwrap();
     programs.into_iter().find(|program| program.name == name)
 }
 
@@ -74,7 +73,7 @@ fn start(program: &Program) -> Result<WinPrograms, UninstallError> {
 
 /// Waits for at most `most`.
 fn wait(programs: &mut WinPrograms, program: &Program, most: Duration) -> Waited {
-    let stop = AtomicBool::new(false);
+    let stop = Progress::default();
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -82,7 +81,7 @@ fn wait(programs: &mut WinPrograms, program: &Program, most: Duration) -> Waited
             while !done.load(Ordering::Relaxed) && started.elapsed() < most {
                 thread::sleep(Duration::from_millis(50));
             }
-            stop.store(true, Ordering::Relaxed);
+            stop.cancel();
         });
         let waited = programs.wait(&program.id, &stop);
         done.store(true, Ordering::Relaxed);

@@ -614,7 +614,10 @@ fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             match (wparam >> 16) as u32 & 0xffff {
                 EN_CHANGE => {
                     let text = state.edit.text();
-                    state.controller.borrow_mut().edit(text, Instant::now());
+                    let filtered = state.controller.borrow_mut().edit(text, Instant::now());
+                    if filtered {
+                        update(hwnd, state);
+                    }
                     arm_search(hwnd, state);
                 }
                 EN_SETFOCUS | EN_KILLFOCUS => {
@@ -1233,13 +1236,15 @@ fn position_edit(hwnd: HWND, state: &State, focus: bool) {
     let Some(rect) = state.layout.borrow().as_ref().map(|layout| layout.edit) else {
         return;
     };
-    let (field, enabled, has_text) = {
+    let (field, enabled, has_text, programs, query) = {
         let controller = state.controller.borrow();
         let model = &controller.model;
         (
             model.folders(),
             model.can_search(),
-            !model.search_text.is_empty(),
+            !model.query().is_empty(),
+            model.shown_tab() == Tab::Programs,
+            model.query().to_owned(),
         )
     };
     // Draw the idle cue in the parent so its color follows the chrome.
@@ -1250,6 +1255,11 @@ fn position_edit(hwnd: HWND, state: &State, focus: bool) {
     if state.edit.has_field.replace(field) && !field {
         // SAFETY: The edit is live, the string is terminated and no model borrow is held.
         unsafe { SetWindowTextW(state.edit.hwnd, w!("")) };
+    }
+    if state.edit.programs.replace(programs) != programs && field {
+        let query: Vec<u16> = query.encode_utf16().chain([0]).collect();
+        // SAFETY: As above. What the edit then tells is what the model already has.
+        unsafe { SetWindowTextW(state.edit.hwnd, query.as_ptr()) };
     }
     if focus && shown {
         // SAFETY: The editor is visible and belongs to this thread.
@@ -1341,8 +1351,7 @@ fn set_focus(hwnd: HWND, state: &State, focus: Focus) {
         }
     }
     if focus == Focus::Search {
-        // It searches among the folders.
-        state.controller.borrow_mut().show_tab(Tab::Folders);
+        state.controller.borrow_mut().show_searched();
         update(hwnd, state);
         position_edit(hwnd, state, true);
     } else {
@@ -1604,14 +1613,30 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                         controller.command(Command::Ignore(item));
                     }
                     SideAction::RecycleBin => {
-                        let request = ShellRequest {
-                            session: controller.model.view.session,
-                            task: ShellTask::RecycleBin,
-                        };
-                        if let Some(key) = state.shell.send(request) {
-                            controller.shell_result(Err(key));
+                        ask_shell(state, &mut controller, ShellTask::RecycleBin);
+                    }
+                    SideAction::List => controller.list_programs(),
+                    SideAction::Sort(column) => {
+                        controller.filter_programs(|programs| programs.sort(column));
+                    }
+                    SideAction::Components(shown) => {
+                        controller.filter_programs(|programs| programs.filter.components = shown);
+                    }
+                    SideAction::OpenFolder => {
+                        if let Some(task) = controller.program_folder() {
+                            ask_shell(state, &mut controller, task);
                         }
                     }
+                    SideAction::OpenSettings => {
+                        ask_shell(state, &mut controller, ShellTask::ProgramSettings);
+                    }
+                    SideAction::AskUninstall => controller.ask_uninstall(),
+                    SideAction::KeepProgram => controller.answer_uninstall(false),
+                    SideAction::Uninstall => controller.answer_uninstall(true),
+                    SideAction::StopWaiting => controller.command(Command::StopWaiting),
+                    SideAction::ShowPrograms => controller.show_tab(Tab::Programs),
+                    SideAction::ReviewLeft => controller.review_left(Instant::now()),
+                    SideAction::CloseRemoval => controller.close_removal(),
                 }
             }
             Hit::ReviewSelection => state
@@ -1648,6 +1673,13 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
     }
     arm_search(hwnd, state);
     update(hwnd, state);
+}
+
+fn ask_shell(state: &State, controller: &mut Controller, task: ShellTask) {
+    let session = controller.model.view.session;
+    if let Some(key) = state.shell.send(ShellRequest { session, task }) {
+        controller.shell_result(Err(key));
+    }
 }
 
 fn apply_elevation(hwnd: HWND, state: &State, input: ElevationInput) {
@@ -1777,7 +1809,18 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
         let model = &state.controller.borrow().model;
         (model.can_review_row(row.key), model.can_open_journal())
     };
-    let action = menus::row_menu(hwnd, point, locale, can_review, can_open_journal);
+    let program = {
+        let pages = &state.controller.borrow().model.pages;
+        let slot = state.controller.borrow().model.row_slot(row.key);
+        let rows = pages.shown.as_ref().map(|page| &page.rows);
+        rows.and_then(|rows| rows[slot?].program.clone())
+    };
+    let can = menus::CanDo {
+        review: can_review,
+        open_journal: can_open_journal,
+        show_program: program.is_some(),
+    };
+    let action = menus::row_menu(hwnd, point, locale, can);
     state.modal.set(false);
     if state.alive.get()
         && let Some(action) = action
@@ -1801,6 +1844,11 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
                 }
                 menus::RowAction::Ignore => return,
                 menus::RowAction::Journal => controller.open_journal(),
+                menus::RowAction::Program => {
+                    if let Some(id) = program {
+                        controller.show_program(&id);
+                    }
+                }
             }
         }
         arm_search(hwnd, state);
@@ -1968,8 +2016,7 @@ fn click(hwnd: HWND, state: &State, point: Point) {
             (true, false, Some(hit))
         } else if controller.model.can_search() && layout.search.contains(point) {
             controller.model.focus = Focus::Search;
-            // It searches among the folders.
-            controller.show_tab(Tab::Folders);
+            controller.show_searched();
             (false, true, None)
         } else {
             if controller.model.focus == Focus::Search {
@@ -2275,6 +2322,8 @@ struct SearchEdit {
     shown: Cell<bool>,
     enabled: Cell<bool>,
     has_field: Cell<bool>,
+    /// What it holds is for the programs.
+    programs: Cell<bool>,
     variable_font: bool,
 }
 
@@ -2311,6 +2360,7 @@ impl SearchEdit {
             shown: Cell::new(false),
             enabled: Cell::new(true),
             has_field: Cell::new(false),
+            programs: Cell::new(false),
             variable_font,
         })
     }

@@ -1,6 +1,7 @@
 //! Suggestions looked for beside the view.
 
 use super::support::{CLOUD, Call, Harness, InUse, Refresh, opened, target, tree};
+use unhoard_app::programs::{Listing, Program, ProgramId, ProgramKind, RemovalWay, Told};
 use unhoard_app::removal::RemovalMode;
 use unhoard_app::settings::{Amount, SettingChange, SettingsNotice};
 use unhoard_app::suggest::{
@@ -215,7 +216,7 @@ fn time_that_runs_out_leaves_review_and_never_safe() {
     assert!(page.rows.iter().all(|row| match row {
         SuggestionRow::Suggestion(suggested) => suggested.evidence.use_unchecked,
         SuggestionRow::Level { level, .. } => *level == Level::Review,
-        SuggestionRow::Item { .. } => false,
+        SuggestionRow::Item { .. } | SuggestionRow::Programs { .. } => false,
     }));
 }
 
@@ -510,4 +511,86 @@ fn a_new_search_first_takes_back_what_the_last_one_checked() {
     answer.send(InUse::Unknown).unwrap();
     assert_eq!(found(&mut h).summary.preselected, 0);
     assert_eq!(selected(&mut h), (1, 2 * MIB));
+}
+
+/// Little used, in the folder `root/{name}`.
+fn old_program(name: &str, mib: u64) -> Program {
+    Program {
+        id: ProgramId::new(name.into(), 1),
+        name: name.into(),
+        publisher: None,
+        version: None,
+        folder: Some(["root", name].join(std::path::MAIN_SEPARATOR_STR)),
+        declared: Some(mib * MIB),
+        installed: None,
+        last_used: Some(1000),
+        kind: ProgramKind::Program,
+        removal: RemovalWay::Own,
+    }
+}
+
+fn list_programs(h: &mut Harness, programs: Vec<Program>) {
+    h.submit(Command::ListPrograms);
+    let Call::Listing(send) = h.calls.recv().unwrap() else {
+        panic!("expected a list of programs");
+    };
+    send.send(Ok(programs)).unwrap();
+    h.until(|event| {
+        matches!(event, Event::Programs(Told::Programs { listing, .. })
+            if *listing == Listing::Ready)
+    });
+}
+
+fn programs_row(page: &SuggestionPage) -> Option<(u32, u64)> {
+    page.rows.iter().find_map(|row| match *row {
+        SuggestionRow::Programs { count, bytes } => Some((count, bytes)),
+        _ => None,
+    })
+}
+
+#[test]
+fn little_used_programs_of_the_scan_are_one_row_out_of_every_sum() {
+    let mut h = ready(1);
+    let before = suggestions(&mut h);
+    assert_eq!(programs_row(&before), None);
+    let selection = selected(&mut h);
+
+    let programs = [("Temp", 600), ("other", 400), ("elsewhere", 900)];
+    let programs = programs.map(|(name, mib)| old_program(name, mib));
+    list_programs(&mut h, programs.into());
+    let page = found(&mut h);
+    assert_eq!(programs_row(&page), Some((1, 600 * MIB)));
+    assert_eq!(page.summary, before.summary);
+    assert_eq!(selected(&mut h), selection);
+    assert!(page.rows.windows(2).any(|rows| matches!(
+        rows,
+        [
+            SuggestionRow::Level {
+                level: Level::Review,
+                bytes: 0,
+                suggestions: 0
+            },
+            SuggestionRow::Programs { .. }
+        ]
+    )));
+
+    // With another limit the other one is there too.
+    let limit = SettingChange::Amount(Amount::ProgramSize, 300 * MIB);
+    h.app.change_setting(limit);
+    assert_eq!(programs_row(&found(&mut h)), Some((2, 1000 * MIB)));
+}
+
+#[test]
+fn only_the_row_of_the_folder_of_a_program_leads_to_it() {
+    let mut h = ready(1);
+    assert!(h.row("Temp").program.is_none());
+    let twice = Program {
+        id: ProgramId::new("again".into(), 1),
+        ..old_program("other", 1)
+    };
+    let programs = vec![old_program("Temp", 1), old_program("other", 1), twice];
+    list_programs(&mut h, programs);
+    h.until(|event| matches!(event, Event::Page { .. }));
+    assert_eq!(h.row("Temp").program, Some(old_program("Temp", 1).id));
+    assert_eq!(h.row("other").program, None);
 }

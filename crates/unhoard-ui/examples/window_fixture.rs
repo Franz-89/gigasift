@@ -34,6 +34,8 @@ mod duplicates;
 #[cfg(windows)]
 #[path = "support/map.rs"]
 mod map;
+#[path = "support/programs.rs"]
+mod programs;
 #[cfg(windows)]
 #[path = "support/review.rs"]
 mod review;
@@ -476,6 +478,10 @@ impl Host for Fixture {
         })
     }
 
+    fn programs(&self) -> Box<dyn unhoard_app::programs::Programs> {
+        Box::new(programs::Demo::new(Duration::from_millis(1500)))
+    }
+
     fn previewer(&self) -> Box<dyn unhoard_app::duplicates::Previewer> {
         Box::new(duplicates::Pictures)
     }
@@ -781,6 +787,7 @@ fn scan(target: &ScanTarget, signals: ScanSignals, refresh: bool) -> Result<Open
         flags: Flags::default(),
     });
     suggestions::add_items(&mut builder);
+    programs::add_items(&mut builder);
     duplicates::add_items(&mut builder);
     map::add_items(&mut builder);
     progress.set_bytes_total(limit * 4096);

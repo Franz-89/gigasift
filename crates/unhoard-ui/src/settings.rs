@@ -68,7 +68,7 @@ enum Item {
     Ignored(usize),
 }
 
-const ITEMS: [Item; 15] = [
+const ITEMS: [Item; 17] = [
     Item::Heading(SettingsGroup::Start),
     Item::Theme,
     Item::Ask,
@@ -83,6 +83,8 @@ const ITEMS: [Item; 15] = [
     Item::Amount(Amount::ProjectDays),
     Item::Amount(Amount::StillFolderSize),
     Item::Amount(Amount::StillFolderDays),
+    Item::Amount(Amount::ProgramSize),
+    Item::Amount(Amount::ProgramDays),
     Item::Heading(SettingsGroup::Journal),
 ];
 
