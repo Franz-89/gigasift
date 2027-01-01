@@ -20,6 +20,9 @@ Usage:
                              find files and folders with the same content
   unhoard suggest <drive or folder> [--top N] [--json]
                              tell what could be removed and why, removes nothing
+  unhoard programs [--top N] [--components] [--little-used] [--json]
+                             list the installed programs with their space and
+                             last use, removes nothing
   unhoard log [--top N] [--json]
                              list what was done, the newest first
   unhoard --help             show this help, also with --help or -h anywhere
@@ -59,6 +62,13 @@ Options of suggest:
   --top N     name the N largest paths of each suggestion (default 5); with
               --json all paths are there
 
+Options of programs:
+  --json         print the result as JSON
+  --top N        list the N largest (default 20)
+  --components   list also what other programs need, such as shared libraries
+                 and drivers
+  --little-used  list only large programs that were not used for long
+
 Options of log:
   --json      print the result as JSON
   --top N     list the N newest operations (default 50)
@@ -66,6 +76,7 @@ Options of log:
 
 const DEFAULT_TOP: usize = 10;
 const DEFAULT_GROUPS: usize = 20;
+const DEFAULT_PROGRAMS: usize = 20;
 const DEFAULT_LOG_TOP: usize = 50;
 const DEFAULT_PATHS: usize = 5;
 
@@ -80,6 +91,7 @@ pub enum Command {
     Zip(RemoveArgs),
     Duplicates(DuplicatesArgs),
     Suggest(SuggestArgs),
+    Programs(ProgramsArgs),
     Log {
         json: bool,
         top: usize,
@@ -92,6 +104,13 @@ pub struct SuggestArgs {
     pub target: PathBuf,
     pub json: bool,
     pub top: usize,
+}
+
+pub struct ProgramsArgs {
+    pub json: bool,
+    pub top: usize,
+    pub components: bool,
+    pub little_used: bool,
 }
 
 pub struct ScanArgs {
@@ -162,6 +181,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("zip") => removal(rest, Verb::Zip),
         Some("duplicates") => duplicates(rest),
         Some("suggest") => suggestions(rest),
+        Some("programs") => programs(rest),
         Some("log") => log(rest),
         Some("bench-read") => {
             let mut raw = rest.raw_args().map_err(complaint)?;
@@ -198,6 +218,25 @@ fn suggestions(mut args: Parser) -> Result<Command, String> {
     }
     let target = target.ok_or("nothing to look at")?;
     Ok(Command::Suggest(SuggestArgs { target, json, top }))
+}
+
+fn programs(mut args: Parser) -> Result<Command, String> {
+    let mut asked = ProgramsArgs {
+        json: false,
+        top: DEFAULT_PROGRAMS,
+        components: false,
+        little_used: false,
+    };
+    while let Some(arg) = args.next().map_err(complaint)? {
+        match arg {
+            Arg::Long("json") => asked.json = true,
+            Arg::Long("top") => asked.top = number(&mut args)?,
+            Arg::Long("components") => asked.components = true,
+            Arg::Long("little-used") => asked.little_used = true,
+            other => return Err(unexpected(other)),
+        }
+    }
+    Ok(Command::Programs(asked))
 }
 
 fn log(mut args: Parser) -> Result<Command, String> {
@@ -416,6 +455,37 @@ mod tests {
             &["suggest", "x", "y"],
             &["suggest", "x", "--all"],
             &["suggest", "x", "--top"],
+        ] {
+            assert!(of(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn programs_takes_options_and_no_path() {
+        let of = |line: &[&str]| match parse(line.iter().map(OsString::from)) {
+            Ok(Command::Programs(args)) => {
+                Ok((args.top, args.json, args.components, args.little_used))
+            }
+            Ok(_) => Err("another command".to_string()),
+            Err(complaint) => Err(complaint),
+        };
+
+        assert_eq!(of(&["programs"]), Ok((20, false, false, false)));
+        assert_eq!(
+            of(&[
+                "programs",
+                "--components",
+                "--top",
+                "3",
+                "--json",
+                "--little-used"
+            ]),
+            Ok((3, true, true, true))
+        );
+        for wrong in [
+            &["programs", "x"][..],
+            &["programs", "--yes"],
+            &["programs", "--top"],
         ] {
             assert!(of(wrong).is_err(), "{wrong:?}");
         }

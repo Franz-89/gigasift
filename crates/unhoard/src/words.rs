@@ -27,6 +27,7 @@ use unhoard_actions::{
     Action, Ending, Failure, ItemWarning, Loss, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip,
     Status, Stop, Warning,
 };
+use unhoard_app::programs::{ProgramKind, RemovalWay, Space};
 use unhoard_archive::{ErrorKind, Reason as ZipReason};
 use unhoard_core::scan::{Method, ScanError};
 use unhoard_dupes::{KeepReason, Kind, Mismatch, UnreadCause, VerifyError};
@@ -1712,7 +1713,68 @@ pub fn files(count: Option<u64>) -> String {
     )
 }
 
+// The installed programs.
+
+pub const NO_PROGRAMS: &str = "None.";
+pub const PROGRAMS_STOPPED: &str = "Cancelled.";
+pub const UNKNOWN: &str = "unknown";
+pub const NOT_DETECTED: &str = "not detected";
+pub const WHAT_DECLARED_IS: &str =
+    "declared: what the program says, as its folder is not known or is shared.";
+
+pub fn what_not_detected_is(elevated: bool) -> String {
+    let known =
+        "not detected: Windows keeps no trace of a use, which does not mean that there was none.";
+    match elevated {
+        true => known.to_owned(),
+        false => format!("{known}\nAn administrator sees more of these dates."),
+    }
+}
+
+pub fn components_left_out(count: usize) -> String {
+    let what = match count {
+        1 => "component that other programs need is",
+        _ => "components that other programs need are",
+    };
+    format!("{count} {what} not listed: add --components to see all.")
+}
+
+pub fn little_used(size: &str, days: u32) -> String {
+    format!("Programs of at least {size}, last used {days} days ago or more:")
+}
+
+pub fn programs_not_read(why: &str) -> String {
+    format!("cannot read the installed programs: {why}")
+}
+
+pub fn program_kind_name(kind: ProgramKind) -> &'static str {
+    match kind {
+        ProgramKind::Program => "program",
+        ProgramKind::StoreApp => "store_app",
+        ProgramKind::Component => "component",
+    }
+}
+
+/// Where the size comes from.
+pub fn space_name(space: Space) -> Option<&'static str> {
+    match space {
+        Space::Measured(_) => Some("measured"),
+        Space::Declared(_) => Some("declared"),
+        Space::Unknown => None,
+    }
+}
+
+pub fn removal_way_name(way: RemovalWay) -> &'static str {
+    match way {
+        RemovalWay::Own => "own_uninstaller",
+        RemovalWay::System => "windows",
+        RemovalWay::SettingsOnly => "windows_settings",
+    }
+}
+
 // Shown beside the progress.
+
+pub const MEASURING_PROGRAMS: &str = "Measuring the programs";
 
 pub const SCANNING: &str = "Scanning";
 pub const MOVING: &str = "Moving to the Recycle Bin";

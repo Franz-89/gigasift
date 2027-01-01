@@ -177,6 +177,25 @@ A zip does not keep owners, permissions, or whether a file is read-only or hidde
 Dry run: nothing was done.
 ```
 
+### programs
+
+Lists the installed programs and Store apps with the space they take and when they were last used.
+It reads only. `--little-used` lists those of at least 500 MiB last used 90 days ago or more, and
+`--components` adds what other programs need, such as shared libraries and drivers.
+
+The space is measured on the folder of each program. Where that is not known, or is shared, it is
+what the program says. The last use comes from traces that Windows keeps for itself, so many
+programs have none, and that does not mean they were never used.
+
+```text
+> unhoard programs --top 3
+              SPACE  LAST USED     PROGRAM
+            3.0 GiB  2026-06-15    Lantern 2.1, Kite Works
+   declared 1.0 GiB  not detected  Atelier 4.0, North Pier
+          200.5 MiB  2026-12-31    Harbour 1.3, Kite Works
+and 40 more
+```
+
 ### log
 
 Lists what Unhoard did, the newest first.

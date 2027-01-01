@@ -6,11 +6,13 @@ use std::sync::atomic::AtomicBool;
 use crate::display::printable;
 use crate::host::HostError;
 
+mod advice;
 mod size;
 #[cfg(test)]
 mod tests;
 
-pub use size::measure;
+pub use advice::{LittleUse, little_used};
+pub use size::{measure, measure_with};
 
 /// Goes to the thread that reads the programs, away from the [`Host`](crate::host::Host).
 pub trait Programs: Send {

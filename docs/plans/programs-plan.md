@@ -85,12 +85,12 @@ Alla fine `unhoard programs` mostra l'elenco, senza poter disinstallare.
 
 ### Task 1.5: Programmi poco usati
 
-- **File** — `crates/unhoard-app/src/programs/advice.rs`, `settings.rs`.
+- **File** — `crates/unhoard-app/src/programs/advice.rs`.
 - **Produce** — `little_used(program: &Program, space: Space, thresholds, now: i64) -> bool`.
-- **Decisioni** — Almeno 500 MB e ultimo uso rilevato da almeno 90 giorni. Entrambe le soglie si cambiano nelle impostazioni, come le altre. Mai un componente, mai Unhoard.
+- **Decisioni** — Almeno 500 MB e ultimo uso rilevato da almeno 90 giorni. Le soglie sono un parametro: entrano nelle impostazioni con la Task 3.4, quando la scheda le usa. Mai un componente, mai Unhoard, che risulta in uso adesso.
 
-- [ ] **Passo 1:** Scrivere i test ai bordi: 499 e 500 MB, 89 e 90 giorni, uso non rilevato, componente, dimensione solo dichiarata (ammessa, con l'etichetta).
-- [ ] **Passo 2:** Implementare. Le impostazioni salvate da versioni precedenti si leggono ancora. Commit `Point out the programs used little`.
+- [x] **Passo 1:** Scrivere i test ai bordi: 499 e 500 MB, 89 e 90 giorni, uso non rilevato, componente, dimensione solo dichiarata (ammessa, con l'etichetta).
+- [x] **Passo 2:** Implementare. Commit `Point out the programs used little`.
 
 ### Task 1.6: `unhoard programs`
 
@@ -98,9 +98,9 @@ Alla fine `unhoard programs` mostra l'elenco, senza poter disinstallare.
 - **Produce** — `unhoard programs [--json] [--top N] [--components] [--little-used]`. JSON con `format: 1`.
 - **Decisioni** — Senza un'analisi, la dimensione è misurata sulle sole cartelle dei programmi, con avanzamento e annullamento. "declared", "unknown" e "not detected" sono scritti per esteso.
 
-- [ ] **Passo 1:** Scrivere i test di argomenti, tabella, JSON e codici di uscita su un elenco finto.
-- [ ] **Passo 2:** Implementare. Le suite `cli` e `console` restano verdi senza cambiare gli altri comandi.
-- [ ] **Passo 3:** Provare il comando sul PC di sviluppo. Commit `List the installed programs from the command line`.
+- [x] **Passo 1:** Scrivere i test di argomenti, tabella, JSON e codici di uscita su un elenco finto.
+- [x] **Passo 2:** Implementare. Le suite `cli` e `console` restano verdi senza cambiare gli altri comandi.
+- [x] **Passo 3:** Provare il comando sul PC di sviluppo. Commit `List the installed programs from the command line`.
 
 ## Fase 2 — Disinstallare
 
@@ -203,7 +203,7 @@ Alla fine la quinta scheda è completa.
 ### Task 3.4: Collegamenti con le altre schede
 
 - **File** — `crates/unhoard-app/src/suggest.rs`, `crates/unhoard-ui/src/suggestions.rs`, `menus.rs`, `settings.rs`.
-- **Decisioni** — In Suggerimenti, tra quelli da valutare, una sola riga `Programmi poco usati` con numero e spazio, senza casella, che apre la scheda. In Cartelle, il menu di una cartella di un programma ha `Mostra in Programmi`. Le due soglie entrano nelle impostazioni.
+- **Decisioni** — In Suggerimenti, tra quelli da valutare, una sola riga `Programmi poco usati` con numero e spazio, senza casella, che apre la scheda. In Cartelle, il menu di una cartella di un programma ha `Mostra in Programmi`. Le due soglie entrano nelle impostazioni, e quelle salvate da versioni precedenti si leggono ancora.
 
 - [ ] **Passo 1:** Scrivere i test: la riga non entra nella selezione né nel totale da liberare, il menu trova il programma giusto e manca altrove.
 - [ ] **Passo 2:** Implementare. Commit `Lead to the programs from the other views`.
