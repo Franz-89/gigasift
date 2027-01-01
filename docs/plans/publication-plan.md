@@ -67,16 +67,16 @@
 
 - **File:** `packaging/installer.iss`, `packaging/build.ps1`, `packaging/test-install.ps1`, `xtask/src/notices.rs`, `.github/workflows/package.yml`.
 
-- [ ] **Passo 1:** Raccogliere le licenze delle librerie in un file, che fallisce se resta vuoto.
-- [ ] **Passo 2:** Installazione in italiano e inglese, x64 e ARM64: menu Start, `PATH`, aggiornamento sopra una copia aperta, disinstallazione con la domanda sui dati.
-- [ ] **Passo 3:** Zip portatile con gli stessi file.
-- [ ] **Passo 4:** Prova su GitHub: installare, avviare il comando, aggiornare dalla versione precedente, disinstallare. Controllare che restino solo i dati dichiarati e che il `PATH` di prima sia intatto, anche se lungo.
+- [x] **Passo 1:** Raccogliere le licenze delle librerie in un file, che fallisce se resta vuoto.
+- [x] **Passo 2:** Installazione in italiano e inglese, x64 e ARM64: menu Start, `PATH`, aggiornamento sopra una copia aperta, disinstallazione con la domanda sui dati.
+- [x] **Passo 3:** Zip portatile con gli stessi file.
+- [x] **Passo 4:** Prova su GitHub: installare, avviare il comando, aggiornare dalla versione precedente, disinstallare. Controllare che restino solo i dati dichiarati e che il `PATH` di prima sia intatto, anche se lungo.
 
 ### Task 2.2: Pubblicazione
 
 - **File:** `.github/workflows/release.yml`, `docs/release.md`, `CHANGELOG.md`.
 
-- [ ] **Passo 1:** Da un'etichetta, GitHub esegue tutte le prove e prepara una bozza con pacchetti e impronte. Una versione diversa da `Cargo.toml` fallisce.
+- [x] **Passo 1:** Da un'etichetta, GitHub esegue tutte le prove e prepara una bozza con pacchetti e impronte. Una versione diversa da `Cargo.toml` fallisce.
 - [ ] **Passo 2:** Prova completa fino alla bozza, senza pubblicare; poi la bozza di prova si elimina.
 - [ ] **Passo 3:** PR, CI verde, unione.
 

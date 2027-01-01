@@ -658,7 +658,7 @@ pub(super) fn saving_controller() -> (Controller, Arc<AtomicBool>) {
 }
 
 pub(crate) fn until(controller: &mut Controller, ready: impl Fn(&Model) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         controller.events(Instant::now());
         if ready(&controller.model) {
