@@ -649,10 +649,10 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 - **File** — Crea `crates/unhoard-ui/src/duplicates.rs` e `examples/support/duplicates.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,uia}.rs`, `model/fixture.rs`, `examples/window_fixture.rs` e i testi in `crates/unhoard-app/src/text/`.
 
-- [ ] **Passo 1:** Disegnare scelta di dove cercare, avanzamento, gruppi, dettaglio con anteprima e pulsante del gruppo. Estrarre da `suggestions.rs` ciò che le due liste hanno in comune.
-- [ ] **Passo 2:** Verificare mouse, tastiera, UIA, temi, contrasto elevato, finestra stretta e scala `150%`.
-- [ ] **Passo 3:** Dare alla demo gruppi inventati di file, cartelle e immagini, gruppi sovrapposti e una ricerca lenta da annullare.
-- [ ] **Passo 4:** Commit `Show duplicates in the window`.
+- [x] **Passo 1:** Disegnare scelta di dove cercare, avanzamento, gruppi, dettaglio con anteprima e pulsante del gruppo. Estrarre da `suggestions.rs` ciò che le due liste hanno in comune.
+- [x] **Passo 2:** Verificare mouse, tastiera, UIA, temi, contrasto elevato, finestra stretta e scala `150%`.
+- [x] **Passo 3:** Dare alla demo gruppi inventati di file, cartelle e immagini, gruppi sovrapposti e una ricerca lenta da annullare.
+- [x] **Passo 4:** Commit `Show duplicates in the window`.
 
 ### Task 4.6: Verificare la tappa e provarla con l'utente
 
