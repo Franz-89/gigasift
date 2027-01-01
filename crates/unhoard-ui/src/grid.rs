@@ -168,6 +168,8 @@ const CELL_PAD: f32 = 8.0;
 const SORT_MARK: f32 = 16.0;
 const CHECK_SIZE: f32 = 16.0;
 const CHECK_COLUMN: f32 = 28.0;
+const ICON: f32 = 16.0;
+const ICON_GAP: f32 = 6.0;
 
 impl GridLayout {
     pub fn new(bounds: Rect, dpi: Dpi, locale: Locale, measure: &mut Text) -> Self {
@@ -283,7 +285,7 @@ impl GridLayout {
                 message: message.clone(),
             });
         }
-        let available = (self.columns[0]?.right - 8.0) - (self.arrow(anchor, row).right + 3.0);
+        let available = (self.columns[0]?.right - 8.0) - self.icon(anchor, row).right - ICON_GAP;
         let name = &row.cells.name;
         let clipped = measure.width(name) > available;
         let message = match (clipped, &row.folder_path) {
@@ -301,6 +303,12 @@ impl GridLayout {
         let left = (start + 6.0 + row.depth as f32 * 16.0).min((right - 44.0).max(start));
         Rect::new(left, rect.top, (left + 20.0).min(right), rect.bottom)
     }
+
+    /// What tells a folder from a file, between the arrow and the name.
+    fn icon(self, rect: Rect, row: &Row) -> Rect {
+        let left = self.arrow(rect, row).right + 1.0;
+        Rect::new(left, rect.top, left + ICON, rect.bottom)
+    }
 }
 
 pub(crate) fn padded(rect: Rect) -> Rect {
@@ -317,13 +325,16 @@ fn header_label(rect: Rect, sorted: bool) -> Rect {
 
 use crate::{
     chrome::focus_color,
-    gfx::{Graphics, Text, TextStyle},
+    gfx::{Graphics, Icon, Text, TextStyle},
     input::{Focus, InputIntent, row_intent},
     model::Model,
-    theme::Theme,
+    theme::{Color, Theme},
     tooltip::Help,
 };
-use unhoard_app::text::{Locale, TextKey, text};
+use unhoard_app::{
+    map::FileKind,
+    text::{Locale, TextKey, text},
+};
 
 impl GridLayout {
     pub fn paint(
@@ -444,7 +455,14 @@ impl GridLayout {
                 if row.expandable {
                     chevron(gfx, arrow, row.open, self.body.bottom, color);
                 }
-                cell.left = arrow.right + 3.0;
+                let place = self.icon(rect, row);
+                if row.is_directory {
+                    paint_folder(gfx, place, self.body.bottom, theme);
+                } else {
+                    let kind = FileKind::of_name(&row.cells.name);
+                    gfx.icon(Icon::File(kind), place, theme.secondary)?;
+                }
+                cell.left = place.right + ICON_GAP;
                 let name = cells[index];
                 if let Some(path) = &row.folder_path {
                     let name_width = gfx.width(name).ceil();
@@ -482,6 +500,22 @@ impl GridLayout {
         }
         Ok(())
     }
+}
+
+/// Drawn, as the folder of the icon fonts looks like a sheet.
+fn paint_folder(gfx: &mut Graphics, place: Rect, bottom: f32, theme: Theme) {
+    let (back, front) = if theme.high_contrast {
+        (theme.accent, theme.accent)
+    } else {
+        (Color::rgb(0xd08f1d), Color::rgb(0xf0bd4b))
+    };
+    let (x, y) = (place.left, place.top + place.height() / 2.0 - 6.0);
+    if y + 12.0 > bottom {
+        return;
+    }
+    gfx.round(Rect::new(x + 1.0, y, x + 8.0, y + 6.0), 1.5, back);
+    gfx.round(Rect::new(x + 1.0, y + 1.5, x + 15.0, y + 8.0), 1.5, back);
+    gfx.round(Rect::new(x + 1.0, y + 3.5, x + 15.0, y + 12.0), 1.5, front);
 }
 
 pub(crate) fn paint_check(gfx: &mut Graphics, rect: Rect, check: &CheckState, theme: Theme) {

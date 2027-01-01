@@ -8,7 +8,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
 };
-use unhoard_app::duplicates::Picture;
+use unhoard_app::{duplicates::Picture, map::FileKind};
 use windows::Win32::{
     Foundation::{COLORREF, E_FAIL, HWND},
     Graphics::{
@@ -394,6 +394,46 @@ impl Graphics {
         );
     }
 
+    /// A tone over what is behind it: dark on a light theme, light on a dark one.
+    pub(crate) fn tint(&mut self, rect: Rect, radius: f32, theme: Theme, strength: f32) {
+        let rect = self.to_pixels(rect);
+        let tone = Color::rgb(if theme.dark { 0xffffff } else { 0x000000 });
+        glass::tint(
+            &mut self.dib.surface(),
+            rect,
+            self.dpi.pixels(radius),
+            pixel(tone),
+            (255.0 * strength).round() as u32,
+        );
+    }
+
+    /// The raised part of a track, over the one of several views that is shown.
+    pub(crate) fn lens(&mut self, rect: Rect, theme: Theme) {
+        let radius = rect.height() / 2.0;
+        if theme.high_contrast {
+            self.round(rect, radius, theme.text);
+            self.round(rect.inset(2.0, 2.0), radius - 2.0, theme.surface);
+        } else if theme.dark {
+            self.tint(rect, radius, theme, 0.17);
+        } else {
+            self.tint(rect.inset(-1.0, -0.5), radius + 1.0, theme, 0.05);
+            self.tint(rect.inset(0.0, -1.0), radius, theme, 0.08);
+            self.round(rect, radius, theme.surface);
+        }
+    }
+
+    /// A sign of the system's own icon font. Nothing is drawn where there is none.
+    pub(crate) fn icon(&mut self, icon: Icon, rect: Rect, color: Color) -> Result<()> {
+        if !self.text.icons {
+            return Ok(());
+        }
+        let style = match icon {
+            Icon::Settings => TextStyle::Icon,
+            _ => TextStyle::SmallIcon,
+        };
+        self.styled(icon.sign(), rect, style, color)
+    }
+
     /// In the middle of `rect`, pixel by pixel.
     pub(crate) fn picture(&mut self, picture: &Picture, rect: Rect) {
         let room = self.to_pixels(rect);
@@ -524,16 +564,46 @@ pub(crate) enum TextStyle {
     Numeric,
     NumericHeader,
     Title,
+    Icon,
+    SmallIcon,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Icon {
+    Settings,
+    Search,
+    Drive,
+    File(FileKind),
+}
+
+impl Icon {
+    /// In both icon fonts.
+    fn sign(self) -> &'static str {
+        match self {
+            Self::Settings => "\u{e713}",
+            Self::Search => "\u{e721}",
+            Self::Drive => "\u{eda2}",
+            Self::File(FileKind::Video) => "\u{e714}",
+            Self::File(FileKind::Image) => "\u{e8b9}",
+            Self::File(FileKind::Audio) => "\u{e8d6}",
+            Self::File(FileKind::Archive) => "\u{e7b8}",
+            Self::File(FileKind::Program) => "\u{ecaa}",
+            Self::File(FileKind::System) => "\u{e770}",
+            Self::File(FileKind::Document | FileKind::Other) => "\u{e8a5}",
+        }
+    }
 }
 
 impl TextStyle {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Body,
         Self::Header,
         Self::Center,
         Self::Numeric,
         Self::NumericHeader,
         Self::Title,
+        Self::Icon,
+        Self::SmallIcon,
     ];
 
     fn numeric(self) -> bool {
@@ -544,19 +614,24 @@ impl TextStyle {
         self,
         factory: &IDWriteFactory,
         family: windows_core::PCWSTR,
+        icons: windows_core::PCWSTR,
     ) -> Result<IDWriteTextFormat> {
+        let icon = matches!(self, Self::Icon | Self::SmallIcon);
+        let family = if icon { icons } else { family };
         let weight = match self {
-            Self::Body | Self::Numeric => DWRITE_FONT_WEIGHT_NORMAL,
+            Self::Body | Self::Numeric | Self::Icon | Self::SmallIcon => DWRITE_FONT_WEIGHT_NORMAL,
             _ => DWRITE_FONT_WEIGHT_SEMI_BOLD,
         };
         let size = match self {
             Self::Title => 18.0,
+            Self::Icon => 18.0,
+            Self::SmallIcon => 14.0,
             Self::Center => m::TAB_TEXT,
             _ => m::BODY_TEXT,
         };
         let alignment = match self {
             Self::Numeric | Self::NumericHeader => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            Self::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            Self::Center | Self::Icon | Self::SmallIcon => DWRITE_TEXT_ALIGNMENT_CENTER,
             _ => DWRITE_TEXT_ALIGNMENT_LEADING,
         };
         // SAFETY: The family name and locale are terminated and the factory owns the format.
@@ -601,6 +676,8 @@ pub(crate) struct Text {
     params: IDWriteRenderingParams,
     tabular: IDWriteTypography,
     variable_font: bool,
+    /// Whether there is a font with the signs of [`Icon`].
+    icons: bool,
     layouts: TextLayouts,
     entries: usize,
     saved_ink: Vec<u32>,
@@ -621,15 +698,22 @@ impl Text {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut fonts = None;
             factory.GetSystemFontCollection(&mut fonts, false)?;
-            let mut found = BOOL::default();
-            if let Some(fonts) = fonts {
-                fonts.FindFamilyName(w!("Segoe UI Variable Text"), &mut 0, &mut found)?;
-            }
-            let variable_font = found.as_bool();
+            let has = |family| {
+                let mut found = BOOL::default();
+                if let Some(fonts) = &fonts {
+                    fonts.FindFamilyName(family, &mut 0, &mut found)?;
+                }
+                Result::Ok(found.as_bool())
+            };
+            let variable_font = has(w!("Segoe UI Variable Text"))?;
+            // Windows 11 has the first, Windows 10 the second.
+            let (fluent, older) = (w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"));
+            let icon_family = if has(fluent)? { fluent } else { older };
+            let icons = has(icon_family)?;
             let family = ui_font_family(variable_font);
-            let [body, header, center, numeric, numeric_header, title] =
-                TextStyle::ALL.map(|style| style.format(&factory, family));
-            let formats = [body?, header?, center?, numeric?, numeric_header?, title?];
+            let [a, b, c, d, e, f, g, h] =
+                TextStyle::ALL.map(|style| style.format(&factory, family, icon_family));
+            let formats = [a?, b?, c?, d?, e?, f?, g?, h?];
             let params = factory.CreateRenderingParams()?;
             let tabular = factory.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE {
@@ -642,6 +726,7 @@ impl Text {
                 params,
                 tabular,
                 variable_font,
+                icons,
                 layouts: HashMap::new(),
                 entries: 0,
                 saved_ink: Vec::new(),

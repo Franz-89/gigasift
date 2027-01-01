@@ -10,7 +10,7 @@ use unhoard_app::{
 
 use crate::{
     ElevationState,
-    gfx::{Graphics, Text, TextStyle},
+    gfx::{Graphics, Icon, Text, TextStyle},
     grid::{GridLayout, bar, padded, paint_scrollbar},
     input::Focus,
     map::MapLayout,
@@ -32,8 +32,11 @@ const VOLUME_HEIGHT: f32 = 74.0;
 const CARD_RADIUS: f32 = 12.0;
 const BUTTON_RADIUS: f32 = 8.0;
 const CARD_INSET: f32 = 14.0;
-const TAB: f32 = 30.0;
-const SETTINGS_SIGN: &str = "\u{2699}\u{fe0e}";
+const TAB: f32 = 28.0;
+/// From the edge of the search field to its text.
+const SEARCH_ICON: f32 = 32.0;
+/// Around the tabs, in their track.
+const TRACK_PAD: f32 = 3.0;
 const SEPARATOR: &str = "  ·  ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,7 +172,10 @@ impl Layout {
             toolbar_action.left - GAP,
             controls.bottom,
         );
-        let edit = search.inset(12.0, (search.height() - LINE) / 2.0);
+        let edit = Rect {
+            left: search.left + SEARCH_ICON,
+            ..search.inset(12.0, (search.height() - LINE) / 2.0)
+        };
         let button_width = measure
             .styled_width(
                 &text(model.locale, TextKey::ChooseFolder),
@@ -366,21 +372,21 @@ impl Layout {
             )
         });
         let tabs = model.folders().then(|| {
-            let bar = line(top, content_top - top.top, TAB);
-            let mut left = bar.left;
+            let bar = line(top, content_top - top.top + TRACK_PAD, TAB);
+            let mut left = bar.left + TRACK_PAD;
             Tab::ALL.map(|tab| {
                 let width = measure
                     .styled_width(&text(model.locale, tab.label()), TextStyle::Center)
                     .ceil()
                     + 32.0;
                 let rect = Rect::new(left, bar.top, left + width, bar.bottom);
-                left = rect.right + GAP;
+                left = rect.right;
                 rect
             })
         });
         let page = Rect::new(
             top.left,
-            tabs.map_or(content_top, |tabs| tabs[0].bottom + GAP),
+            tabs.map_or(content_top, |tabs| tabs[0].bottom + TRACK_PAD + GAP),
             top.right,
             content_bottom,
         );
@@ -1221,21 +1227,8 @@ pub(crate) fn paint(
     } else if let Some(card) = layout.activity {
         paint_activity(gfx, card, model, theme)?;
     }
-    for (tab, rect) in Tab::ALL.into_iter().zip(layout.tabs.into_iter().flatten()) {
-        let shown = tab == model.shown_tab();
-        button_lines(
-            gfx,
-            rect,
-            &[text(model.locale, tab.label())],
-            theme,
-            Visual::new(Hit::Tab(tab), true, hovered, pointer.pressed),
-            model.focus_indicator(Focus::Tab(tab)),
-            if shown {
-                Emphasis::Default
-            } else {
-                Emphasis::Plain
-            },
-        )?;
+    if let Some(tabs) = layout.tabs {
+        paint_tabs(gfx, tabs, model, theme, hovered, pointer.pressed)?;
     }
     paint_bottom(gfx, layout, theme)?;
     if let Some((rect, generation)) = layout.clear_selection {
@@ -1254,10 +1247,11 @@ pub(crate) fn paint(
         )?;
     }
     if let Some(rect) = layout.review_selection {
-        button(
+        // It only opens the list: nothing is removed yet.
+        button_lines(
             gfx,
             rect,
-            &text(model.locale, TextKey::Review),
+            &[text(model.locale, TextKey::Review)],
             theme,
             Visual::new(
                 Hit::ReviewSelection,
@@ -1266,6 +1260,7 @@ pub(crate) fn paint(
                 pointer.pressed,
             ),
             model.focus_indicator(Focus::ReviewSelection),
+            Emphasis::Default,
         )?;
     }
     paint_top(gfx, layout, model, theme, native_search)?;
@@ -1276,7 +1271,7 @@ pub(crate) fn paint(
             hovered,
             pointer.pressed,
         );
-        button(
+        tool(
             gfx,
             rect,
             &text(model.locale, TextKey::ChooseFolder),
@@ -1291,7 +1286,13 @@ pub(crate) fn paint(
         hovered,
         pointer.pressed,
     );
-    button(
+    // In the middle of the page it is a button like the others.
+    let draw = if layout.activity.is_some() {
+        button
+    } else {
+        tool
+    };
+    draw(
         gfx,
         layout.action,
         &text(model.locale, layout.action_label()),
@@ -1299,17 +1300,13 @@ pub(crate) fn paint(
         visual,
         model.focus_indicator(Focus::Action) && layout.action_enabled,
     )?;
-    button(
-        gfx,
-        layout.open_settings,
-        SETTINGS_SIGN,
-        theme,
-        Visual::new(Hit::OpenSettings, true, hovered, pointer.pressed),
-        model.focus_indicator(Focus::OpenSettings),
-    )?;
+    let visual = Visual::new(Hit::OpenSettings, true, hovered, pointer.pressed);
+    let focused = model.focus_indicator(Focus::OpenSettings);
+    let ink = tool_back(gfx, layout.open_settings, theme, visual, focused);
+    gfx.icon(Icon::Settings, layout.open_settings, ink)?;
     if !model.choose {
         let visual = Visual::new(Hit::Back, true, hovered, pointer.pressed);
-        button(
+        tool(
             gfx,
             layout.back,
             &text(model.locale, TextKey::Volumes),
@@ -1390,6 +1387,12 @@ fn paint_top(
             rim,
             if search_focused { 2.0 } else { 1.0 },
         );
+        let icon = Rect {
+            left: layout.search.left + 6.0,
+            right: layout.search.left + SEARCH_ICON - 2.0,
+            ..layout.search
+        };
+        gfx.icon(Icon::Search, icon, theme.secondary)?;
         if !native_search {
             let (query, color) = if model.search_text.is_empty() {
                 (label(TextKey::Search), theme.secondary)
@@ -1426,14 +1429,21 @@ impl Visual {
         }
     }
 
-    fn danger(self) -> (Color, Color, Color) {
-        let (red, white) = (Color::rgb(0xb3261e), Color::rgb(0xffffff));
-        let fill = match self {
-            Self::Hover => red.mix(white, 0.1),
-            Self::Pressed => red.mix(Color::rgb(0x000000), 0.2),
-            Self::Rest | Self::Disabled => red,
+    /// For a button that is all of one color, with what is on it in white or in black.
+    fn filled(self, color: Color) -> (Color, Color, Color) {
+        let [white, black] = [0xffffff, 0x000000].map(Color::rgb);
+        let ink = if color.contrast(white) >= 4.5 {
+            white
+        } else {
+            black
         };
-        (fill, fill, white)
+        let fill = match self {
+            // Away from the ink, so that it is read as well as before.
+            Self::Hover => color.mix(if ink == white { black } else { white }, 0.1),
+            Self::Pressed => color.mix(if ink == white { black } else { white }, 0.2),
+            Self::Rest | Self::Disabled => color,
+        };
+        (fill, fill, ink)
     }
 
     fn colors(self, theme: Theme) -> (Color, Color, Color) {
@@ -1494,6 +1504,83 @@ pub(crate) fn button(
     gfx.styled(label, padded(rect), TextStyle::Center, ink)
 }
 
+/// The shape of a button of the top bar, flat on the bar. Returns the color of what is on it.
+fn tool_back(gfx: &mut Graphics, rect: Rect, theme: Theme, visual: Visual, focused: bool) -> Color {
+    let radius = rect.height() / 2.0;
+    let (fill, rim, ink) = visual.colors(theme);
+    if theme.high_contrast {
+        panel(gfx, rect, radius, fill, rim, 1.0);
+    } else {
+        let strength = match visual {
+            Visual::Rest => 0.05,
+            Visual::Hover => 0.10,
+            Visual::Pressed => 0.18,
+            Visual::Disabled => 0.0,
+        };
+        gfx.tint(rect, radius, theme, strength);
+    }
+    if focused {
+        gfx.focus_ring(rect, radius, focus_color(theme, fill, ink));
+    }
+    ink
+}
+
+fn tool(
+    gfx: &mut Graphics,
+    rect: Rect,
+    label: &str,
+    theme: Theme,
+    visual: Visual,
+    focused: bool,
+) -> windows_core::Result<()> {
+    let ink = tool_back(gfx, rect, theme, visual, focused);
+    gfx.styled(label, padded(rect), TextStyle::Center, ink)
+}
+
+/// One track for all the views, with a lens on the one that is shown.
+fn paint_tabs(
+    gfx: &mut Graphics,
+    tabs: [Rect; 4],
+    model: &Model,
+    theme: Theme,
+    hovered: Option<Hit>,
+    pressed: Option<Hit>,
+) -> windows_core::Result<()> {
+    let track = Rect {
+        right: tabs[tabs.len() - 1].right,
+        ..tabs[0]
+    }
+    .inset(-TRACK_PAD, -TRACK_PAD);
+    gfx.glass(track, track.height() / 2.0, true);
+    if !theme.high_contrast && !theme.dark {
+        // A darker track makes the lens look raised.
+        gfx.tint(track, track.height() / 2.0, theme, 0.04);
+    }
+    for (tab, rect) in Tab::ALL.into_iter().zip(tabs) {
+        let radius = rect.height() / 2.0;
+        let shown = tab == model.shown_tab();
+        let strength = match Visual::new(Hit::Tab(tab), true, hovered, pressed) {
+            Visual::Hover => 0.05,
+            Visual::Pressed => 0.10,
+            _ => 0.0,
+        };
+        if shown {
+            gfx.lens(rect, theme);
+        } else if strength > 0.0 && theme.high_contrast {
+            panel(gfx, rect, radius, theme.surface, theme.accent, 1.0);
+        } else {
+            gfx.tint(rect, radius, theme, strength);
+        }
+        if model.focus_indicator(Focus::Tab(tab)) {
+            gfx.focus_ring(rect, radius, focus_color(theme, theme.surface, theme.text));
+        }
+        let ink = if shown { theme.text } else { theme.secondary };
+        let label = text(model.locale, tab.label());
+        gfx.styled(&label, padded(rect), TextStyle::Center, ink)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Emphasis {
     Plain,
@@ -1511,20 +1598,30 @@ pub(crate) fn button_lines(
     focused: bool,
     emphasis: Emphasis,
 ) -> windows_core::Result<()> {
-    let danger = emphasis == Emphasis::Danger && visual != Visual::Disabled;
-    let (fill, rim, ink) = if danger && !theme.high_contrast {
-        visual.danger()
-    } else {
-        visual.colors(theme)
+    let stands_out = emphasis != Emphasis::Plain && visual != Visual::Disabled;
+    let (fill, rim, ink) = match emphasis {
+        Emphasis::Danger if stands_out && !theme.high_contrast => {
+            visual.filled(Color::rgb(0xb3261e))
+        }
+        Emphasis::Default if stands_out && !theme.high_contrast => visual.filled(theme.accent),
+        _ => visual.colors(theme),
     };
-    let (rim, stroke) = if focused {
-        (focus_color(theme, fill, ink), 2.0)
-    } else if emphasis == Emphasis::Default || danger {
-        (theme.text, 2.0)
+    if stands_out && !theme.high_contrast {
+        panel(gfx, rect, BUTTON_RADIUS, fill, rim, 1.0);
+        if focused {
+            // Inside, where it is seen whatever is around the button.
+            gfx.focus_ring(rect.inset(2.0, 2.0), BUTTON_RADIUS - 2.0, ink);
+        }
     } else {
-        (rim, 1.0)
-    };
-    panel(gfx, rect, BUTTON_RADIUS, fill, rim, stroke);
+        let (rim, stroke) = if focused {
+            (focus_color(theme, fill, ink), 2.0)
+        } else if stands_out {
+            (theme.text, 2.0)
+        } else {
+            (rim, 1.0)
+        };
+        panel(gfx, rect, BUTTON_RADIUS, fill, rim, stroke);
+    }
     let offset = (rect.height() - labels.len() as f32 * LINE) / 2.0;
     for (index, label) in labels.iter().enumerate() {
         gfx.styled(
@@ -1612,6 +1709,12 @@ fn paint_volumes(
             let right_width = 132.0;
             let mut title = line(inner, 4.0, 22.0);
             title.right -= right_width;
+            let icon = Rect {
+                right: title.left + 16.0,
+                ..title
+            };
+            gfx.icon(Icon::Drive, icon, amount_ink)?;
+            title.left = icon.right + 7.0;
             gfx.styled(&name, title, TextStyle::Header, ink)?;
             let right = Rect::new(
                 inner.right - right_width,
@@ -1784,6 +1887,18 @@ mod tests {
     use crate::{ElevationState, input::tab_focus, uia::accessibility_snapshot};
     use unhoard_app::ScanProgress;
     use unhoard_app::text::Locale;
+
+    #[test]
+    fn filled_buttons_can_be_read_in_any_color() {
+        for color in [
+            0x0067c0, 0x72b5ff, 0xb3261e, 0xffb900, 0x767676, 0x777777, 0, 0xffffff,
+        ] {
+            for visual in [Visual::Rest, Visual::Hover, Visual::Pressed] {
+                let (fill, _, ink) = visual.filled(Color::rgb(color));
+                assert!(ink.contrast(fill) >= 4.5, "{color:06x}");
+            }
+        }
+    }
 
     #[test]
     fn scan_item_count_waits_for_the_first_items() {

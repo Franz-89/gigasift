@@ -27,6 +27,11 @@ impl FileKind {
         Self::System,
         Self::Other,
     ];
+
+    /// By the name alone, so never [`Self::System`].
+    pub fn of_name(name: &str) -> Self {
+        by_name(name.as_bytes())
+    }
 }
 
 const KINDS: [(FileKind, &[&str]); 6] = [

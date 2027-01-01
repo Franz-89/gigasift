@@ -2351,7 +2351,7 @@ fn scrolling_frame_time() {
     fn shown(model: &Model) -> &Page {
         model.pages.shown.as_ref().unwrap()
     }
-    let (dpi, mut text, size) = (Dpi::new(144), Text::new().unwrap(), (1650, 2559));
+    let (dpi, mut text, size) = (Dpi::new(144), Text::new().unwrap(), (1650, 2565));
     let layout = Layout::for_controller(size, dpi, &mut controller, &mut text);
     assert_eq!(layout.grid.limit, 64);
     until(&mut controller, |model| shown(model).rows.len() == 64);

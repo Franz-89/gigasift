@@ -7,6 +7,28 @@ pub(super) struct Material {
     ramp: Vec<u32>,
     scratch: Scratch,
     layer: Layer,
+    /// Made once for each size, as the same few shapes are drawn on every frame.
+    shadows: Kept<(i32, i32, u8), Shadow>,
+    rims: Kept<(i32, i32, i32, bool), Rim>,
+}
+
+struct Kept<K, V>(Vec<(K, V)>);
+
+impl<K: PartialEq, V> Kept<K, V> {
+    /// More than one page has. A window that is being resized asks for new ones all the time.
+    const MOST: usize = 16;
+
+    fn get(&mut self, key: K, make: impl FnOnce() -> V) -> &V {
+        let index = self.0.iter().position(|(known, _)| *known == key);
+        let index = index.unwrap_or_else(|| {
+            if self.0.len() == Self::MOST {
+                self.0.remove(0);
+            }
+            self.0.push((key, make()));
+            self.0.len() - 1
+        });
+        &self.0[index].1
+    }
 }
 
 #[derive(Default)]
@@ -50,6 +72,8 @@ impl Material {
             ramp,
             scratch: Scratch::default(),
             layer: Layer::default(),
+            shadows: Kept(Vec::new()),
+            rims: Kept(Vec::new()),
         }
     }
 
@@ -125,7 +149,10 @@ impl Material {
         let quad = corner_mask(r, theme.high_contrast);
         if shadow && !theme.high_contrast {
             let peak = if theme.dark { 77 } else { 36 };
-            let shadow = Shadow::new(r, dpi.pixels(8.0).max(1), peak);
+            let spread = dpi.pixels(8.0).max(1);
+            let shadow = self
+                .shadows
+                .get((r, spread, peak), || Shadow::new(r, spread, peak));
             shadow.paint(surface, rect, clip, dpi.pixels(2.5));
         }
         if glass {
@@ -137,13 +164,11 @@ impl Material {
         if theme.high_contrast {
             outline(surface, rect, clip, r, pixel(theme.border));
         } else {
-            Rim::new(
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                r,
-                theme.dark,
-            )
-            .paint(surface, rect, clip);
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            let key = (width, height, r, theme.dark);
+            self.rims
+                .get(key, || Rim::new(width, height, r, theme.dark))
+                .paint(surface, rect, clip);
         }
     }
 }
@@ -194,6 +219,26 @@ pub(super) fn solid(canvas: &mut Surface<'_>, rect: Px, r: i32, color: u32, cris
     let r = limit_radius(rect, r);
     if !rect.intersect(bounds).is_empty() {
         fill_solid(canvas, rect, bounds, r, color, &corner_mask(r, crisp));
+    }
+}
+
+/// A color laid over what is there, so strong out of 255.
+pub(super) fn tint(canvas: &mut Surface<'_>, rect: Px, r: i32, color: u32, strength: u32) {
+    let r = limit_radius(rect, r);
+    let quad = corner_mask(r, false);
+    let vis = rect.intersect(canvas.bounds());
+    for y in vis.top..vis.bottom {
+        let dy = (y - rect.top).min(rect.bottom - 1 - y);
+        let row = canvas.row(y);
+        for x in vis.left..vis.right {
+            let dx = (x - rect.left).min(rect.right - 1 - x);
+            let cover = if dx < r && dy < r {
+                u32::from(quad[(dy * r + dx) as usize])
+            } else {
+                255
+            };
+            row[x as usize] = blend(row[x as usize], color, cover * strength / 255);
+        }
     }
 }
 
