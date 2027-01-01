@@ -1,12 +1,11 @@
 //! `unhoard duplicates --delete`: which copy of each group stays is asked, and what the others
 //! amount to goes the way of any removal.
 
-use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
-use std::iter::successors;
 use std::mem;
 
 use unhoard_actions::{Choice, Guard, Place, Plan, Request, Verdict};
+use unhoard_app::duplicates::{Taken, ordered, shown};
 use unhoard_core::record::Flags;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_dupes::{Group, Report as Search};
@@ -19,7 +18,6 @@ use super::report::Report;
 use super::scanned::{Area, Found, Scanned};
 use super::{Desk, finish, from_list};
 use crate::cli::args::RemoveArgs;
-use crate::cli::duplicates::{ordered, shown};
 use crate::cli::{Exit, Failure};
 use crate::show::{joined, printable, size};
 use crate::terminal::{self, Talk, terminal};
@@ -164,20 +162,14 @@ fn choose<E: Engine, T: Talk, O: Write, W: Write>(
     choices: &mut Choices,
 ) -> End {
     let &Shown { tree, guard, .. } = shown_with;
-    // The members of the groups in which a copy was named, and the folders around them.
-    let (mut taken, mut around) = (HashSet::new(), HashSet::new());
-    let above = |node| successors(Some(node), |&node| tree.parent(node));
+    let mut taken = Taken::default();
     let mut later = 0;
     for (number, &group) in groups.iter().enumerate() {
-        // One operation cannot take from a folder and also from what lies in it.
-        let overlaps = group.members.iter().any(|&member| {
-            around.contains(&member) || above(member).any(|node| taken.contains(&node))
-        });
-        if overlaps {
+        if taken.overlaps(tree, group) {
             later += 1;
             continue;
         }
-        let copies = ordered(tree, group);
+        let copies = ordered(group, |node| joined(tree.path(node)));
         // What cannot be opened by its name can neither go nor be compared with what goes.
         let unopenable: Vec<Option<String>> = copies
             .iter()
@@ -243,10 +235,7 @@ fn choose<E: Engine, T: Talk, O: Write, W: Write>(
         if going.is_empty() {
             continue;
         }
-        for &member in &group.members {
-            taken.insert(member);
-            around.extend(above(member).skip(1));
-        }
+        taken.take(tree, group);
         choices.going.push(going);
         choices.chosen.push(group.clone());
         choices.named.push(choices.asked.len() - 1);

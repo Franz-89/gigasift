@@ -1,6 +1,7 @@
 //! Shared application logic.
 
 pub mod display;
+pub mod duplicates;
 pub mod host;
 mod journal;
 pub mod removal;
