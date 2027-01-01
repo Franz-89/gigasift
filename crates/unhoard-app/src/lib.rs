@@ -9,6 +9,7 @@ mod rows;
 mod search;
 mod selection;
 mod session;
+pub mod settings;
 pub mod suggest;
 pub mod text;
 mod worker;

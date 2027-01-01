@@ -17,6 +17,7 @@ use unhoard_app::removal::{
     FinalItem, FollowUp, FollowUpDetails, RemovalConsent, RemovalEngine, RemovalError, RemovalMode,
     RemovalResult, ReviewDetails, ReviewRow, has_all_names, prepare, zip_space_warnings,
 };
+use unhoard_app::settings::{NoStore, SettingsStore};
 use unhoard_app::suggest::{Suggester, SuggestionFacts};
 use unhoard_app::text::Locale;
 use unhoard_app::{
@@ -285,6 +286,7 @@ struct FakeHost {
     review_all: bool,
     block_estimate: bool,
     result_fixture: bool,
+    settings: Option<Box<dyn SettingsStore>>,
 }
 
 impl Drop for FakeHost {
@@ -337,6 +339,10 @@ impl Host for FakeHost {
 
     fn is_elevated(&self) -> bool {
         true
+    }
+
+    fn settings_store(&mut self) -> Box<dyn SettingsStore> {
+        self.settings.take().expect("asked for once")
     }
 
     fn open_scan(
@@ -570,12 +576,34 @@ impl Harness {
         Self::with_review_fixture(|| {}, on_wake, false, true, false)
     }
 
+    pub fn with_settings(store: Box<dyn SettingsStore>) -> Self {
+        Self::with_store(|| {}, |_| {}, false, false, false, store)
+    }
+
     fn with_review_fixture(
         path: impl Fn() + Send + 'static,
         on_wake: impl Fn(&AtomicUsize) + Send + 'static,
         review_all: bool,
         block_estimate: bool,
         result_fixture: bool,
+    ) -> Self {
+        Self::with_store(
+            path,
+            on_wake,
+            review_all,
+            block_estimate,
+            result_fixture,
+            Box::new(NoStore),
+        )
+    }
+
+    fn with_store(
+        path: impl Fn() + Send + 'static,
+        on_wake: impl Fn(&AtomicUsize) + Send + 'static,
+        review_all: bool,
+        block_estimate: bool,
+        result_fixture: bool,
+        settings: Box<dyn SettingsStore>,
     ) -> Self {
         let (calls, receive) = mpsc::channel();
         let (wake, wakes) = mpsc::channel();
@@ -591,6 +619,7 @@ impl Harness {
                 review_all,
                 block_estimate,
                 result_fixture,
+                settings: Some(settings),
             }),
             Locale::En,
             Box::new(move || {

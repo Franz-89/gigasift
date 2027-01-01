@@ -1,5 +1,7 @@
 #[path = "worker/duplicates.rs"]
 mod duplicates;
+#[path = "worker/settings.rs"]
+mod settings;
 #[path = "worker/suggest.rs"]
 mod suggest;
 mod support;

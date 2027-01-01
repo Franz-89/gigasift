@@ -30,6 +30,7 @@ mod reparse;
 #[path = "../tests/support/reparse.rs"]
 mod reparse_point;
 pub mod scanner;
+pub mod settings;
 #[cfg(test)]
 #[path = "../tests/support/setup.rs"]
 mod setup;

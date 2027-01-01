@@ -407,7 +407,7 @@ fn thousands_of_open_siblings_keep_rank_and_updates_indexed() {
             descending: false,
         },
     );
-    assert_eq!(page(&rows, &tree, 0, 1).total, WIDE.into());
+    assert_eq!(page(&rows, &tree, 0, 1).total, u64::from(WIDE));
     for i in (STEP..=WIDE).step_by(STEP as usize) {
         assert!(rows.set_open(&tree, key(i), true));
     }

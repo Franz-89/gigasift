@@ -678,7 +678,7 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 - **Entrare e uscire** — Doppio clic o `Invio` entra, il percorso in alto e `Backspace` tornano indietro. `Cartelle` e `Mappa` conservano la stessa posizione e la stessa selezione.
 - **Colori** — Otto tipi: video, immagini, audio, documenti, archivi, programmi, file di Windows e altro. La legenda li nomina e il dettaglio scrive il tipo, quindi il colore non è mai l'unica informazione. A contrasto elevato restano soltanto bordi e testi.
 - **Pagina delle impostazioni** — Si apre da un pulsante nella barra in alto. Ogni modifica vale e si salva subito, e un pulsante riporta ai valori iniziali.
-- **Che cosa si può cambiare** — Tema (di Windows, chiaro, scuro), richiesta dei diritti di amministratore all'avvio, dimensione minima dei duplicati e soglie dei suggerimenti da valutare: file grandi, download vecchi, programmi di installazione scaricati, progetti fermi, cartelle da zippare. Le soglie di ciò che è `Sicuro` restano fisse, perché proteggono i file ancora in uso.
+- **Che cosa si può cambiare** — Tema (di Windows, chiaro, scuro), richiesta dei diritti di amministratore all'avvio, dimensione minima dei duplicati e soglie dei suggerimenti da valutare: file grandi, download vecchi, programmi di installazione scaricati, progetti fermi, cartelle da zippare. Le soglie di ciò che è `Sicuro` restano fisse, perché proteggono i file ancora in uso. I progetti fermi entrano tra i `Sicuri`, quindi la loro attesa si può soltanto allungare oltre i 30 giorni iniziali.
 - **Dove si salvano** — In un file leggibile nella cartella dati di Unhoard, scritto per intero prima di sostituire il precedente. Se è danneggiato la finestra parte con i valori iniziali, lo dice e conserva da parte il file rovinato. Un valore fuori dai limiti torna a quello iniziale, gli altri restano.
 - **Ignora sempre** — È nel menu di una riga di `Cartelle` e nel dettaglio di un suggerimento. L'elemento e ciò che contiene non compaiono più tra suggerimenti e duplicati, ma contano ancora nello spazio occupato. L'elenco si vede nelle impostazioni, dove ogni voce si può togliere.
 - **Registro modifiche** — Le impostazioni spiegano che un registro più grande permette riaperture rapide anche dopo molta attività, e mostrano la dimensione attuale. Si può soltanto ingrandire, a una misura scelta tra poche, dopo una conferma che dice disco, dimensione e spazio usato. Servono i diritti di amministratore. Mai da solo.
@@ -686,11 +686,11 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 ### Task 5.1: Modello e salvataggio delle impostazioni
 
 - **File** — Crea `crates/unhoard-app/src/settings.rs` e `crates/unhoard-win/src/settings.rs` con le loro prove. Modifica `crates/unhoard-app/src/{host,session,worker}.rs` e `crates/unhoard-win/src/app_host.rs`.
-- **Produce** `Settings` con valori iniziali uguali a quelli di oggi, limiti per ogni valore, lettura e scrittura attraverso `Host`, `Command::ChangeSettings` e l'evento con lo stato salvato.
+- **Produce** `Settings` con valori iniziali uguali a quelli di oggi, limiti per ogni valore, lettura e scrittura attraverso `SettingsStore`, `WindowApp::change_setting` e l'evento con l'esito del salvataggio. Una modifica vale subito, anche durante una scansione, e si salva su un thread proprio.
 
-- [ ] **Passo 1:** Provare file assente, danneggiato, di una versione successiva, con un valore fuori dai limiti e con un salvataggio interrotto.
-- [ ] **Passo 2:** Implementare il modello nella logica comune e il file in `unhoard-win`.
-- [ ] **Passo 3:** Commit `Keep the settings of the window`.
+- [x] **Passo 1:** Provare file assente, danneggiato, di una versione successiva, con un valore fuori dai limiti e con un salvataggio interrotto.
+- [x] **Passo 2:** Implementare il modello nella logica comune e il file in `unhoard-win`.
+- [x] **Passo 3:** Commit `Keep the settings of the window`.
 
 ### Task 5.2: Soglie ed elementi ignorati nelle ricerche
 

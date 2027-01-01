@@ -132,7 +132,7 @@ fn a_volume_without_a_journal_has_no_cursor() {
     let mut volume = populated();
     volume.disk.journal = None;
     let mut outcome = volume.scan();
-    assert_eq!(outcome.meta.cursor, []);
+    assert!(outcome.meta.cursor.is_empty());
 
     let (scanner, _) = populated().scanner(None);
     let refresh = scanner

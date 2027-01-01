@@ -19,6 +19,7 @@ use unhoard_app::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
     ReviewDetails, run_follow_up, run_window_removal,
 };
+use unhoard_app::settings::{NoStore, SettingsStore};
 use unhoard_app::suggest::Suggester;
 use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
@@ -45,6 +46,7 @@ use crate::display::{disk, joined, local_date};
 use crate::fingerprints::Fingerprints;
 use crate::locate::loses_a_name;
 use crate::scanner::{NtfsScanner, Target};
+use crate::settings::SettingsFile;
 use crate::store::{
     Opened, Store, can_save, open_unsaved_with_history, refresh_loaded, save_after_refresh,
     scan_replacing,
@@ -70,6 +72,7 @@ pub struct WinHost {
     store: Option<Store>,
     /// What earlier searches for duplicates read, also those of the command line.
     fingerprints: Option<Fingerprints>,
+    settings: Option<SettingsFile>,
     choices: HashMap<VolumeKey, Choice>,
     scanned_root: Option<ScannedRoot>,
     last_operation: Option<Operated<Receipt>>,
@@ -81,6 +84,7 @@ impl WinHost {
     pub fn new() -> Self {
         Self {
             fingerprints: Fingerprints::for_user(),
+            settings: SettingsFile::for_user(),
             ..Self::with_store(Store::for_user())
         }
     }
@@ -89,6 +93,7 @@ impl WinHost {
         Self {
             store,
             fingerprints: None,
+            settings: None,
             choices: HashMap::new(),
             scanned_root: None,
             last_operation: None,
@@ -494,6 +499,13 @@ impl Host for WinHost {
             root: self.scanned_root.clone(),
             saved: self.fingerprints.clone(),
         })
+    }
+
+    fn settings_store(&mut self) -> Box<dyn SettingsStore> {
+        match self.settings.take() {
+            Some(file) => Box::new(file),
+            None => Box::new(NoStore),
+        }
     }
 
     fn action_history(&self) -> Result<History, HostError> {

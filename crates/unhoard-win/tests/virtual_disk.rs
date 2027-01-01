@@ -1181,7 +1181,10 @@ fn window_sample(
         .map(|row| (row.cells.name, row.allocated))
         .collect();
     files.sort_unstable();
-    assert_eq!(folder.allocated, files.iter().map(|(_, bytes)| bytes).sum());
+    assert_eq!(
+        folder.allocated,
+        files.iter().map(|(_, bytes)| bytes).sum::<u64>()
+    );
     (folder.allocated, files)
 }
 
