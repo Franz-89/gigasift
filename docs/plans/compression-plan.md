@@ -113,9 +113,9 @@ Alla fine si comprime e si torna indietro dalla finestra.
 - **File** — Nuovo `crates/unhoard-app/src/shrink.rs`; `session.rs`, `worker.rs`, `text/`.
 - **Produce** — `Command::Estimate`, `Command::Compress`, `Command::Decompress`, annullamento ed eventi. Una sola operazione che cambia il disco alla volta, comprese rimozioni e disinstallazioni. Alla fine l'analisi si aggiorna da sola.
 
-- [ ] **Passo 1:** Scrivere i test di stato con un sistema finto: stima, avanzamento, annullamento, errore, operazione rifiutata mentre ne corre un'altra.
-- [ ] **Passo 2:** Implementare. Testi italiani tradotti da Codex.
-- [ ] **Passo 3:** Commit `Compress in place from the shared state`.
+- [x] **Passo 1:** Scrivere i test di stato con un sistema finto: stima, avanzamento, annullamento, errore, operazione rifiutata mentre ne corre un'altra.
+- [x] **Passo 2:** Implementare. Testi italiani tradotti da Codex.
+- [x] **Passo 3:** Commit `Compress in place from the shared state`.
 
 ### Task 2.2: Menu, Programmi e conferma
 

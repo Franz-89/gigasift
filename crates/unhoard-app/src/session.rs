@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::Thread;
 
+use unhoard_actions::Way;
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
 use crate::change_journal::{ChangeJournal, Enlargement, JournalError, VolumeJournal};
@@ -22,6 +23,7 @@ use crate::removal::{
 use crate::rows::{Page, RowKey, SortOrder, Viewport};
 use crate::selection::SelectionSummary;
 use crate::settings::{Amount, MOST_IGNORED, Saver, SettingChange, Settings, SettingsNotice};
+use crate::shrink::{ShrinkError, ShrinkId, Shrinking, Stage, ToShrink};
 use crate::suggest::{SeekStep, SuggestId, Suggestions};
 use crate::text::{Locale, TextKey, text};
 use crate::worker::{ProgressClock, Publisher};
@@ -117,6 +119,19 @@ pub enum Command {
     StopWaiting,
     /// How the last removal ended was seen.
     DismissUninstall,
+    /// Looks at what compressing files where they are would save, or at what bringing them back
+    /// would take. It ends with a question, in place of any other that was open.
+    Estimate {
+        way: Way,
+        what: ToShrink,
+        /// What the user knows it by.
+        name: String,
+    },
+    /// The yes to the question with this id. One thing that changes the disk goes on at a time.
+    Shrink(ShrinkId),
+    /// The no to the question, or the stop of the work, which ends after the file that it is at.
+    /// Once it has ended, its end was seen.
+    LeaveShrink,
     DuplicatesPage {
         id: DuplicatesId,
         viewport: Viewport,
@@ -284,6 +299,8 @@ pub struct ScanInfo {
     pub scanned_at: i64,
     pub local_scan_time: Option<LocalDateTime>,
     pub saved_at: Option<i64>,
+    /// Files can be compressed where they are.
+    pub can_shrink: bool,
 }
 
 /// Save and fallback status of a scan kept after a refresh.
@@ -348,6 +365,11 @@ pub enum Event {
         state: Duplicates,
     },
     Programs(Told),
+    /// How the compression of files where they are goes on. It does not stop with a new scan.
+    Shrink {
+        id: ShrinkId,
+        stage: Stage,
+    },
     /// `None` if there is nothing to show of it.
     Preview {
         of: CopyId,
@@ -408,6 +430,8 @@ pub struct ViewState {
     pub suggestions: Suggestions,
     pub duplicates: Duplicates,
     pub programs: ProgramsView,
+    /// Files being compressed where they are, or about to be.
+    pub shrinking: Option<Shrinking>,
     /// The page is from before a refresh. Its row actions are suspended.
     pub previous: bool,
     pub progress: Option<ScanProgress>,
@@ -423,6 +447,11 @@ pub struct ViewState {
 }
 
 impl ViewState {
+    /// Files are being compressed or brought back.
+    pub fn is_shrinking(&self) -> bool {
+        self.shrinking.as_ref().is_some_and(Shrinking::is_working)
+    }
+
     pub fn problem_text(&self, locale: Locale) -> Option<String> {
         let mut message = text(locale, TextKey::Problem(self.error?));
         if self.no_scan_to_show {
@@ -464,6 +493,7 @@ pub struct WindowApp {
     suggest: Option<(SuggestId, Arc<Progress>)>,
     find: Option<(DuplicatesId, Arc<Progress>)>,
     review: Option<(ReviewId, Arc<Progress>)>,
+    shrink: Option<Arc<Progress>>,
     request: u64,
     query_revision: u64,
     viewport: Option<ViewportRequest>,
@@ -520,6 +550,7 @@ fn start_with_clock(
         suggest: None,
         find: None,
         review: None,
+        shrink: None,
         request: 0,
         query_revision: 0,
         viewport: None,
@@ -551,7 +582,7 @@ impl WindowApp {
     }
 
     fn uninstall(&mut self, id: &ProgramId) -> Submit {
-        let removing = self.shared.review.load(Ordering::Acquire) != 0;
+        let removing = self.shared.review.load(Ordering::Acquire) != 0 || self.view.is_shrinking();
         let programs = &mut self.view.programs;
         let mut listed = programs.programs.iter();
         let Some(listed) = listed.find(|listed| listed.program.id == *id) else {
@@ -569,6 +600,40 @@ impl WindowApp {
         Submit::Accepted
     }
 
+    /// Whether files can be compressed now, or brought back.
+    fn can_shrink(&self) -> bool {
+        self.view.scan.is_some_and(|scan| scan.can_shrink)
+            && matches!(self.view.phase, Phase::Ready | Phase::Saving)
+            && !self.view.previous
+            && !self.view.is_shrinking()
+            && !self.view.programs.is_waiting()
+            && self.shared.review.load(Ordering::Acquire) == 0
+    }
+
+    fn leave_shrink(&mut self) -> Submit {
+        let Some(shrinking) = &mut self.view.shrinking else {
+            return Submit::Ignored;
+        };
+        if let Some(progress) = &self.shrink {
+            progress.cancel();
+        }
+        if let Stage::Working { stopping, .. } = &mut shrinking.stage {
+            *stopping = true;
+        } else {
+            self.view.shrinking = None;
+            self.shrink = None;
+        }
+        Submit::Accepted
+    }
+
+    /// A question about a scan that is going, or that something else is about to change.
+    fn withdraw_shrink(&mut self) {
+        let asks = self.view.shrinking.as_ref();
+        if asks.is_some_and(|it| matches!(it.stage, Stage::Estimating | Stage::Asking(_))) {
+            self.leave_shrink();
+        }
+    }
+
     pub fn submit(&mut self, command: Command) -> Submit {
         if self.shared.closed.load(Ordering::Acquire) {
             return Submit::Closed;
@@ -584,6 +649,19 @@ impl WindowApp {
             }
             Command::ListPrograms => return self.list_programs(),
             Command::StopWaiting | Command::DismissUninstall => return Submit::Ignored,
+            Command::LeaveShrink => return self.leave_shrink(),
+            // The scan has to stay as it is, and the disk to itself.
+            Command::Refresh
+            | Command::Suggest { .. }
+            | Command::FindDuplicates { .. }
+            | Command::Review { .. }
+            | Command::ReviewSuggestedZip { .. }
+            | Command::ReviewFolders { .. }
+            | Command::FollowUp { .. }
+                if self.view.is_shrinking() =>
+            {
+                return Submit::Ignored;
+            }
             // An uninstaller and a removal could be after the same files.
             Command::Review { .. }
             | Command::ReviewSuggestedZip { .. }
@@ -638,6 +716,14 @@ impl WindowApp {
                 return Submit::Accepted;
             }
             Command::Uninstall(id) => return self.uninstall(id),
+            Command::Estimate { .. } if !self.can_shrink() => return Submit::Ignored,
+            Command::Shrink(id)
+                if !self.can_shrink()
+                    || (self.view.shrinking.as_ref())
+                        .is_none_or(|open| open.id != *id || !open.can_start()) =>
+            {
+                return Submit::Ignored;
+            }
             Command::CancelDuplicates => {
                 self.stop_finding();
                 return Submit::Accepted;
@@ -776,6 +862,10 @@ impl WindowApp {
             Command::FollowUp { .. } => Some(self.view.scan.map_or(0, |scan| scan.generation)),
             _ => None,
         };
+        if review.is_some() {
+            self.withdraw_shrink();
+        }
+        let mut shrink_id = None;
         let mut suggest_id = None;
         let mut duplicates_id = None;
         let (review_id, action_progress) = if let Some(generation) = review {
@@ -801,6 +891,34 @@ impl WindowApp {
             self.find = Some((id, Arc::clone(&progress)));
             self.view.duplicates = Duplicates::Seeking(FindStep::default());
             duplicates_id = Some(id);
+            (None, Some(progress))
+        } else if let Command::Estimate { way, name, .. } = &command {
+            self.leave_shrink();
+            let progress = Arc::new(Progress::default());
+            let id = ShrinkId(NEXT_REVIEW.fetch_add(1, Ordering::Relaxed));
+            self.shrink = Some(Arc::clone(&progress));
+            self.view.shrinking = Some(Shrinking {
+                id,
+                way: *way,
+                name: name.clone(),
+                stage: Stage::Estimating,
+                target: self.view.target.clone(),
+            });
+            shrink_id = Some(id);
+            (None, Some(progress))
+        } else if let Command::Shrink(id) = command {
+            self.stop_seeking();
+            self.stop_finding();
+            let progress = Arc::new(Progress::default());
+            self.shrink = Some(Arc::clone(&progress));
+            if let Some(shrinking) = &mut self.view.shrinking {
+                shrinking.stage = Stage::Working {
+                    done: 0,
+                    total: 0,
+                    stopping: false,
+                };
+            }
+            shrink_id = Some(id);
             (None, Some(progress))
         } else if matches!(command, Command::Journal { .. }) {
             let id = ReviewId {
@@ -831,6 +949,7 @@ impl WindowApp {
             review_id,
             suggest_id,
             duplicates_id,
+            shrink_id,
             settings: Arc::clone(&self.view.settings),
         };
         if self.actions.send(action).is_err() {
@@ -1013,6 +1132,7 @@ impl WindowApp {
                 | Event::JournalPage(_)
                 | Event::ChangeJournals(_)
                 | Event::Programs(_)
+                | Event::Shrink { .. }
                 | Event::JournalEnlarged(_)
                 | Event::Ignored { .. }
                 | Event::SettingsSaved(_)
@@ -1070,6 +1190,11 @@ impl WindowApp {
                 {
                     continue;
                 }
+                Event::Shrink { id, .. }
+                    if (self.view.shrinking.as_ref()).is_none_or(|open| open.id != *id) =>
+                {
+                    continue;
+                }
                 Event::ResultPage(page)
                     if self
                         .view
@@ -1111,6 +1236,7 @@ impl WindowApp {
 
     fn begin(&mut self, session: u64, progress: Arc<Progress>) {
         self.cancel();
+        self.withdraw_shrink();
         self.clear_found();
         self.review = None;
         self.progress = Some(progress);
@@ -1269,6 +1395,16 @@ impl WindowApp {
                 }
             }
             Event::Duplicates { state, .. } => self.view.duplicates = state.clone(),
+            Event::Shrink { stage, .. } => {
+                if let Some(shrinking) = &mut self.view.shrinking {
+                    let was_stopping =
+                        matches!(shrinking.stage, Stage::Working { stopping: true, .. });
+                    shrinking.stage = stage.clone();
+                    if let Stage::Working { stopping, .. } = &mut shrinking.stage {
+                        *stopping = was_stopping;
+                    }
+                }
+            }
             Event::SaveFinished { saved_at, warning } => {
                 self.view.phase = Phase::Ready;
                 if let Some(scan) = &mut self.view.scan {
@@ -1298,6 +1434,14 @@ impl WindowApp {
             }
             Event::Stopped => {
                 self.cancel();
+                if let Some(shrinking) = self.view.shrinking.take_if(|it| it.is_working()) {
+                    // Nobody is left to tell how it ended.
+                    self.view.shrinking = Some(Shrinking {
+                        stage: Stage::Ended(Err(ShrinkError::Broken)),
+                        ..shrinking
+                    });
+                }
+                self.withdraw_shrink();
                 self.clear_found();
                 self.review = None;
                 self.clear_notices();
@@ -1327,6 +1471,9 @@ impl WindowApp {
 impl Drop for WindowApp {
     fn drop(&mut self) {
         self.cancel();
+        if let Some(progress) = &self.shrink {
+            progress.cancel();
+        }
         self.shared.closed.store(true, Ordering::Release);
         self.worker.unpark();
     }
@@ -1342,6 +1489,7 @@ pub(crate) struct Action {
     pub review_id: Option<ReviewId>,
     pub suggest_id: Option<SuggestId>,
     pub duplicates_id: Option<DuplicatesId>,
+    pub shrink_id: Option<ShrinkId>,
     pub settings: Arc<Settings>,
 }
 

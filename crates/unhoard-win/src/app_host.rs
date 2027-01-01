@@ -22,6 +22,7 @@ use unhoard_app::removal::{
     ReviewDetails, run_follow_up, run_window_removal,
 };
 use unhoard_app::settings::{NoStore, SettingsStore};
+use unhoard_app::shrink::Shrinker;
 use unhoard_app::suggest::Suggester;
 use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
@@ -43,6 +44,7 @@ use crate::act::{
 };
 use crate::app_actions::WindowsActions;
 use crate::app_duplicates::WinFinder;
+use crate::app_shrink::WinShrinker;
 use crate::app_suggest::{ScannedRoot, WinSuggester};
 use crate::display::{disk, joined, local_date};
 use crate::fingerprints::Fingerprints;
@@ -501,6 +503,16 @@ impl Host for WinHost {
 
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(WinSuggester(self.scanned_root.clone()))
+    }
+
+    /// Asked again when the work begins, with the disk itself.
+    fn shrinker(&self, scan: &OpenedScan) -> Option<Box<dyn Shrinker>> {
+        let volume = match &scan.target {
+            ScanTarget::Volume { key } => self.choices.get(key)?.volume.clone(),
+            ScanTarget::Folder { path } => self.volume_at(&folder_path(path).ok()?).ok()?,
+        };
+        let can = volume.file_system == "NTFS" && volume.kind != DriveKind::Network;
+        can.then(|| Box::new(WinShrinker(self.scanned_root.clone())) as _)
     }
 
     fn programs(&self) -> Box<dyn Programs> {

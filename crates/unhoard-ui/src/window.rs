@@ -2484,6 +2484,7 @@ mod tests {
             scanned_at: 0,
             local_scan_time: None,
             saved_at: None,
+            can_shrink: false,
         });
         model
     }

@@ -15,6 +15,7 @@ use crate::removal::{
     ReviewDetails,
 };
 use crate::settings::{NoStore, SettingsStore};
+use crate::shrink::Shrinker;
 use crate::suggest::{NoSuggester, Suggester};
 
 /// A choice in a volume listing, meaningful only to the host that issued it.
@@ -205,6 +206,12 @@ pub trait Host: Send + 'static {
     /// Who looks for duplicates, on a thread beside the one of the host.
     fn finder(&self) -> Box<dyn Finder> {
         Box::new(NoFinder)
+    }
+
+    /// Who compresses files where they are on the disk of the scan, on a thread beside the one of
+    /// the host. `None` if they cannot be there.
+    fn shrinker(&self, _scan: &OpenedScan) -> Option<Box<dyn Shrinker>> {
+        None
     }
 
     /// Who lists the installed programs, on a thread beside the one of the host.

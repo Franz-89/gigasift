@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use removal_fixture::TestEngine;
 use unhoard_actions::{
-    Action, Ending, Guard, History, Irrevocable, Logged, NoBin, Request, Ticket,
+    Action, Ending, Guard, History, InPlaceItem, InPlaceOutcome, InPlacePlan, InPlaceStop,
+    Irrevocable, Logged, NoBin, Place as Protected, ROOM_TO_LEAVE, Request, Resized, Ticket, Way,
 };
 use unhoard_app::duplicates::{CopyFile, Finder, Picture, Previewer, SearchNotes, Sought};
 use unhoard_app::host::{
@@ -23,6 +24,7 @@ use unhoard_app::removal::{
     RemovalResult, ReviewDetails, ReviewRow, has_all_names, prepare, zip_space_warnings,
 };
 use unhoard_app::settings::{Limits, NoStore, SettingsStore};
+use unhoard_app::shrink::{ShrinkError, Shrinker};
 use unhoard_app::suggest::{Suggester, SuggestionFacts};
 use unhoard_app::text::Locale;
 use unhoard_app::{
@@ -64,7 +66,18 @@ pub enum Call {
     /// An uninstaller was started, and is waited for.
     Waiting(Sender<Waited>),
     WaitStopped,
+    /// How small one of the chosen folders can get is asked for.
+    Expecting(Sender<u64>),
+    /// So many files are being compressed or brought back.
+    Shrinking(Way, usize, Sender<Shrinking>),
     Dropped,
+}
+
+pub enum Shrinking {
+    /// Goes on by this much of this whole.
+    Step(u64, u64),
+    Done,
+    Panic,
 }
 
 pub enum Find {
@@ -136,6 +149,70 @@ impl Suggester for FakeSuggester {
             stop,
             cloud: scan.target == target(CLOUD),
         }))
+    }
+}
+
+struct FakeShrinker(Sender<Call>);
+
+impl Shrinker for FakeShrinker {
+    fn places(&self, _: &OpenedScan) -> Result<Vec<Protected>, ShrinkError> {
+        Ok(Vec::new())
+    }
+
+    fn free_space(&self) -> Option<u64> {
+        Some(ROOM_TO_LEAVE + 4096)
+    }
+
+    fn expected(&self, _: &InPlacePlan<'_>, _: &InPlaceItem, stop: &Progress) -> Option<u64> {
+        let (send, receive) = mpsc::channel();
+        self.0.send(Call::Expecting(send)).unwrap();
+        loop {
+            match receive.recv_timeout(Duration::from_millis(5)) {
+                Ok(bytes) => return Some(bytes),
+                Err(RecvTimeoutError::Disconnected) => panic!("asked for by the test"),
+                Err(RecvTimeoutError::Timeout) if stop.is_cancelled() => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn carry_out(
+        &self,
+        _: &OpenedScan,
+        plan: &InPlacePlan<'_>,
+        progress: &Progress,
+    ) -> Result<InPlaceOutcome, ShrinkError> {
+        let (send, receive) = mpsc::channel();
+        let files = plan.items().iter().map(|item| item.files.len()).sum();
+        let call = Call::Shrinking(plan.way(), files, send);
+        self.0.send(call).unwrap();
+        loop {
+            let stopped = match receive.recv_timeout(Duration::from_millis(5)) {
+                Ok(Shrinking::Step(done, total)) => {
+                    progress.set_bytes_total(total);
+                    progress.add_bytes(done);
+                    continue;
+                }
+                Ok(Shrinking::Done) => None,
+                Ok(Shrinking::Panic) | Err(RecvTimeoutError::Disconnected) => {
+                    panic!("asked for by the test")
+                }
+                Err(RecvTimeoutError::Timeout) if progress.is_cancelled() => {
+                    Some(InPlaceStop::Cancelled)
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+            };
+            let results = plan.items().iter().map(|item| Resized {
+                before: item.allocated,
+                after: item.allocated / 2,
+                files: item.files.len() as u64,
+                ..Resized::default()
+            });
+            return Ok(InPlaceOutcome {
+                results: results.collect(),
+                stopped,
+            });
+        }
     }
 }
 
@@ -376,6 +453,12 @@ impl Host for FakeHost {
 
     fn previewer(&self) -> Box<dyn Previewer> {
         Box::new(FakePreviewer(self.calls.clone()))
+    }
+
+    /// Not in the cloud, as on a disk that is not NTFS.
+    fn shrinker(&self, scan: &OpenedScan) -> Option<Box<dyn Shrinker>> {
+        let can = scan.target != target(CLOUD);
+        can.then(|| Box::new(FakeShrinker(self.calls.clone())) as _)
     }
 
     fn programs(&self) -> Box<dyn Programs> {

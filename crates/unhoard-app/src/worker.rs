@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use unhoard_actions::{History, Irrevocable, Request};
+use unhoard_actions::{History, Irrevocable, Request, Way};
 use unhoard_core::{
     scan::Progress,
     tree::{NodeId, Tree},
@@ -33,6 +33,7 @@ use crate::session::{
     ToIgnore, ViewportRequest, Warning,
 };
 use crate::settings::{Settings, nodes_at, path_of};
+use crate::shrink::{self, Chosen, ShrinkError, ShrinkId, Shrinker, Stage, ToShrink};
 use crate::suggest::{self, Found, Seen, Shown, SuggestId, Suggestions};
 use crate::text::{Locale, ProgramNote, TextKey, covered_selection, format_date, text};
 
@@ -68,6 +69,7 @@ pub(crate) fn start(
     let handle = thread::Builder::new()
         .name("unhoard-worker".into())
         .spawn(move || {
+            let clock = Arc::new(clock);
             let result = catch_unwind(AssertUnwindSafe(|| {
                 Worker {
                     host,
@@ -98,6 +100,7 @@ pub(crate) fn start(
                     seeking: None,
                     found: None,
                     finding: None,
+                    shrinking: None,
                     previews: None,
                     duplicates: None,
                     duplicates_viewport: FIRST_PAGE,
@@ -272,8 +275,8 @@ struct Worker<'a> {
     host: Box<dyn Host>,
     locale: Locale,
     shared: &'a Shared,
-    events: &'a Publisher,
-    clock: &'a ProgressClock,
+    events: &'a Arc<Publisher>,
+    clock: &'a Arc<ProgressClock>,
     session: u64,
     generation: u64,
     choice: u64,
@@ -299,6 +302,7 @@ struct Worker<'a> {
     seeking: Option<Seeking<SuggestId, Seen>>,
     found: Option<(SuggestId, Found)>,
     finding: Option<Seeking<DuplicatesId, duplicates::Seen>>,
+    shrinking: Option<ToldToShrink>,
     /// Started by the first question.
     previews: Option<Previews>,
     duplicates: Option<(DuplicatesId, duplicates::Found)>,
@@ -321,6 +325,16 @@ struct Seeking<I, S> {
     stop: Arc<Progress>,
     seen: Receiver<S>,
     thread: thread::JoinHandle<()>,
+}
+
+/// What was last asked to be compressed or brought back.
+struct ToldToShrink {
+    id: ShrinkId,
+    way: Way,
+    chosen: Chosen,
+    stop: Arc<Progress>,
+    /// It has a hold on the scan until it ends.
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 /// The scan to change. The search has been stopped before.
@@ -368,11 +382,13 @@ impl Worker<'_> {
                     | Command::ReviewFolders { .. } => {
                         self.stop_seeking();
                         self.stop_finding();
+                        self.stop_shrinking();
                         self.review(action, &inbox, &mut next);
                     }
                     Command::FollowUp { .. } => {
                         self.stop_seeking();
                         self.stop_finding();
+                        self.stop_shrinking();
                         self.follow_up(action, &inbox, &mut next);
                     }
                     _ => self.act(action),
@@ -416,6 +432,7 @@ impl Worker<'_> {
         if let Some(seeking) = self.seeking.take() {
             seeking.stop.cancel();
         }
+        self.stop_shrinking();
         self.finish_pending_save();
     }
 
@@ -961,6 +978,124 @@ impl Worker<'_> {
         }
     }
 
+    fn estimate(&mut self, id: ShrinkId, way: Way, what: &ToShrink, stop: Arc<Progress>) {
+        // A save changes the scan, so none may be left for later.
+        self.finish_pending_save();
+        self.stop_shrinking();
+        let nodes = self.nodes_to_shrink(what);
+        let shown = |node: NodeId, tree: &Tree| {
+            let parts: Vec<_> = tree.path(node).into_iter().map(<[u8]>::to_vec).collect();
+            (node, self.host.display_path(&parts))
+        };
+        let outcome = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref());
+        let chosen: Chosen = outcome
+            .into_iter()
+            .flat_map(|outcome| nodes.iter().map(|&node| shown(node, &outcome.tree)))
+            .collect();
+        self.shrinking = Some(ToldToShrink {
+            id,
+            way,
+            chosen: Arc::clone(&chosen),
+            stop: Arc::clone(&stop),
+            thread: None,
+        });
+        if chosen.is_empty() {
+            return self.end_shrink(id, ShrinkError::NotFound);
+        }
+        self.start_shrink(move |shrinker, scan, events, _| {
+            let found = shrink::offer(shrinker, scan, way, &chosen, &stop);
+            let stage = match found {
+                Ok(Some(offer)) => Stage::Asking(offer),
+                // Nobody waits for it any more.
+                Ok(None) => return,
+                Err(error) => Stage::Ended(Err(error)),
+            };
+            events.emit(0, Event::Shrink { id, stage });
+        });
+    }
+
+    fn nodes_to_shrink(&self, what: &ToShrink) -> Vec<NodeId> {
+        if !self.can_change_rows() {
+            return Vec::new();
+        }
+        match what {
+            ToShrink::Row(row) => self.shown_node(*row).into_iter().collect(),
+            ToShrink::Folders(paths) => {
+                let outcome = self.scan.iter().flat_map(|scan| &scan.outcome);
+                let nodes = outcome.flat_map(|outcome| {
+                    paths.iter().flat_map(|path| nodes_at(&outcome.tree, path))
+                });
+                nodes.collect()
+            }
+        }
+    }
+
+    /// Carries out what the user has said yes to.
+    fn shrink(&mut self, id: ShrinkId, progress: Arc<Progress>) {
+        self.finish_pending_save();
+        self.stop_seeking();
+        self.stop_finding();
+        self.stop_shrinking();
+        let asked = self.shrinking.as_mut().filter(|asked| asked.id == id);
+        let Some(asked) = asked else {
+            return self.end_shrink(id, ShrinkError::Changed);
+        };
+        asked.stop = Arc::clone(&progress);
+        let (way, chosen) = (asked.way, Arc::clone(&asked.chosen));
+        self.start_shrink(move |shrinker, scan, events, clock| {
+            let tell = |done: &AtomicBool| watch_shrink(events, clock, id, &progress, done);
+            let ended = shrink::carry_out(shrinker, scan, way, &chosen, &progress, tell);
+            let stage = Stage::Ended(ended);
+            events.emit(0, Event::Shrink { id, stage });
+        });
+    }
+
+    /// Runs `work` on a thread of its own, which has its own hold on the scan.
+    fn start_shrink(
+        &mut self,
+        work: impl FnOnce(&dyn Shrinker, &OpenedScan, &Publisher, &ProgressClock) + Send + 'static,
+    ) {
+        let Some(asked) = &mut self.shrinking else {
+            return;
+        };
+        let id = asked.id;
+        let scan = self.scan.as_ref().filter(|scan| scan.outcome.is_some());
+        let shrinker = scan.and_then(|scan| self.host.shrinker(scan));
+        let (Some(scan), Some(shrinker)) = (scan.map(Arc::clone), shrinker) else {
+            return self.end_shrink(id, ShrinkError::Changed);
+        };
+        let (events, clock) = (Arc::clone(self.events), Arc::clone(self.clock));
+        let thread = thread::Builder::new()
+            .name("unhoard-shrink".into())
+            .spawn(move || {
+                let work = || work(shrinker.as_ref(), &scan, &events, &clock);
+                if catch_unwind(AssertUnwindSafe(work)).is_err() {
+                    let stage = Stage::Ended(Err(ShrinkError::Broken));
+                    events.emit(0, Event::Shrink { id, stage });
+                }
+            });
+        match thread {
+            Ok(thread) => asked.thread = Some(thread),
+            Err(error) => self.end_shrink(id, ShrinkError::System(error.to_string())),
+        }
+    }
+
+    fn end_shrink(&self, id: ShrinkId, error: ShrinkError) {
+        let stage = Stage::Ended(Err(error));
+        self.events.emit(0, Event::Shrink { id, stage });
+    }
+
+    /// Waits for the thread to let go of the scan. While files are being changed nothing that
+    /// needs this is asked for, but for the end of the program.
+    fn stop_shrinking(&mut self) {
+        if let Some(asked) = &mut self.shrinking
+            && let Some(thread) = asked.thread.take()
+        {
+            asked.stop.cancel();
+            let _ = thread.join();
+        }
+    }
+
     fn preview(&mut self, of: CopyId, width: u32, height: u32) {
         let found = self.duplicates.as_ref().filter(|(id, _)| *id == of.found);
         let outcome = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref());
@@ -1169,6 +1304,11 @@ impl Worker<'_> {
                 self.find_duplicates(id, within, limit, action.settings, progress());
             }
             Command::DuplicatesPage { id, viewport } => self.emit_duplicates(id, viewport),
+            Command::Estimate { way, what, .. } if action.session == self.session => {
+                let id = action.shrink_id.expect("shrink id");
+                self.estimate(id, way, &what, progress());
+            }
+            Command::Shrink(id) => self.shrink(id, progress()),
             Command::SetGroupOpen {
                 id,
                 index,
@@ -1553,6 +1693,7 @@ impl Worker<'_> {
         };
         self.stop_seeking();
         self.stop_finding();
+        self.stop_shrinking();
         self.found = None;
         self.duplicates = None;
         let Some(scan) = self.scan.as_mut().map(sole) else {
@@ -1679,6 +1820,7 @@ impl Worker<'_> {
             scanned_at: outcome.meta.taken_at,
             local_scan_time: self.host.local_date(outcome.meta.taken_at),
             saved_at: scan.save_history.saved_at,
+            can_shrink: self.host.shrinker(scan).is_some(),
         }));
     }
 
@@ -1886,6 +2028,31 @@ fn watch_removal(
         if items != last_items && sampler.due((clock.now)().saturating_sub(started)) {
             last_items = items;
             events.emit(id.session, Event::ReviewProgress { id, items });
+        }
+        (clock.wait)();
+    }
+}
+
+fn watch_shrink(
+    events: &Publisher,
+    clock: &ProgressClock,
+    id: ShrinkId,
+    progress: &Progress,
+    ended: &AtomicBool,
+) {
+    let started = (clock.now)();
+    let mut last = None;
+    let mut sampler = ProgressSampler::default();
+    while !ended.load(Ordering::Acquire) {
+        let now = (progress.bytes_done(), progress.bytes_total());
+        if last != Some(now) && sampler.due((clock.now)().saturating_sub(started)) {
+            last = Some(now);
+            let stage = Stage::Working {
+                done: now.0,
+                total: now.1,
+                stopping: false,
+            };
+            events.emit(0, Event::Shrink { id, stage });
         }
         (clock.wait)();
     }
