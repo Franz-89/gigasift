@@ -1,0 +1,91 @@
+# Runs every check and prepares a draft with what people download. A person publishes it: see
+# docs/release.md. It starts from a tag such as v0.9.0, or by hand to try it without one.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version and notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then echo '::error::Cargo.toml has no version'; exit 1; fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --silent 2>/dev/null; then
+            echo "::error::$version is already published"; exit 1
+          fi
+          awk -v title="## $version" '$0 == title { on = 1; next } /^## / { on = 0 } on' \
+            CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md says nothing of $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: notes.md
+
+  checks:
+    needs: version
+    permissions:
+      contents: read
+      checks: write
+    uses: ./.github/workflows/ci.yml
+
+  disks:
+    needs: version
+    uses: ./.github/workflows/virtual-disk.yml
+
+  package:
+    needs: version
+    uses: ./.github/workflows/package.yml
+
+  draft:
+    name: Draft
+    needs: [version, checks, disks, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: package
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+
+      - name: Prepare the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          (cd package && sha256sum --check SHA256SUMS.txt)
+          gh release create "v$VERSION" package/* --draft --target "$GITHUB_SHA" \
+            --title "Gigasift $VERSION" --notes-file notes.md

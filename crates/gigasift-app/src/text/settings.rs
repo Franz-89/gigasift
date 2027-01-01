@@ -55,6 +55,8 @@ pub enum SettingsNote {
     License,
     Project,
     ProjectAddress,
+    Libraries,
+    LibrariesHelp,
 }
 
 pub(super) fn settings_note(locale: Locale, note: SettingsNote) -> String {
@@ -170,6 +172,11 @@ pub(super) fn settings_note(locale: Locale, note: SettingsNote) -> String {
             let address = env!("CARGO_PKG_REPOSITORY");
             return address.trim_start_matches("https://").to_owned();
         }
+        SettingsNote::Libraries => ("Licenze delle librerie", "Library licenses"),
+        SettingsNote::LibrariesHelp => (
+            "In THIRD-PARTY-NOTICES.txt, accanto al programma.",
+            "In THIRD-PARTY-NOTICES.txt, next to the program.",
+        ),
     };
     let text = localized(locale, words);
     match note {

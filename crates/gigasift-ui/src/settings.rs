@@ -69,6 +69,7 @@ enum Item {
     Version,
     /// Only its address: a browser opened from here would get the rights of an administrator.
     Project,
+    Libraries,
 }
 
 const ITEMS: [Item; 19] = [
@@ -116,6 +117,7 @@ fn items(view: &ViewState, asks: bool) -> Vec<Item> {
         Item::Heading(SettingsGroup::About),
         Item::Version,
         Item::Project,
+        Item::Libraries,
     ]);
     items
 }
@@ -425,6 +427,11 @@ fn row(model: &Model, page: &SettingsPage, item: Item) -> Row {
         Item::Project => (
             say(SettingsNote::Project),
             say(SettingsNote::ProjectAddress),
+            Control::None,
+        ),
+        Item::Libraries => (
+            say(SettingsNote::Libraries),
+            say(SettingsNote::LibrariesHelp),
             Control::None,
         ),
     };

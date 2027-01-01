@@ -65,7 +65,7 @@
 
 ### Task 2.1: Pacchetti
 
-- **File:** `packaging/installer.iss`, `packaging/build.ps1`, `xtask/`, `.github/workflows/release.yml`.
+- **File:** `packaging/installer.iss`, `packaging/build.ps1`, `packaging/test-install.ps1`, `xtask/src/notices.rs`, `.github/workflows/package.yml`.
 
 - [ ] **Passo 1:** Raccogliere le licenze delle librerie in un file, che fallisce se resta vuoto.
 - [ ] **Passo 2:** Installazione in italiano e inglese, x64 e ARM64: menu Start, `PATH`, aggiornamento sopra una copia aperta, disinstallazione con la domanda sui dati.

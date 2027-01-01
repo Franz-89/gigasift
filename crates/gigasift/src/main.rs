@@ -9,6 +9,7 @@ mod words;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
+    let _running = gigasift_win::running::announce();
     cli::run(std::env::args_os().skip(1))
 }
 
