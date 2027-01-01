@@ -2647,7 +2647,10 @@ fn laid_out(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Lay
 
 fn found(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Layout {
     controller.show_tab(Tab::Suggestions);
-    until(controller, |model| model.suggestion_page().is_some());
+    // The safe items are selected just after the page is there.
+    until(controller, |model| {
+        model.suggestion_page().is_some() && model.view.selection.count > 0
+    });
     laid_out(controller, size)
 }
 
@@ -3245,8 +3248,9 @@ fn the_button_of_a_group_is_right_with_its_row_out_of_sight() {
     // Pressed again before it changed, it does no more than it says.
     controller.choose_others(found, 1, false);
     controller.choose_others(found, 1, true);
-    until(&mut controller, |model| !clears(model));
-    assert_eq!(controller.model.view.selection.count, 0);
+    until(&mut controller, |model| {
+        !clears(model) && model.view.selection.count == 0
+    });
 }
 
 /// The settings over the folders, with the window as large as in this picture.
