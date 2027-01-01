@@ -575,9 +575,9 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 - **File** — Modifica `crates/unhoard-win/src/app_host.rs`. Prova nei test di `unhoard-win` e in `.github/workflows/virtual-disk.yml`.
 
-- [ ] **Passo 1:** Collegare `protected_places` e `Known` a `Suggester`. Scrivere `the_window_suggests_what_the_command_line_does` su una cartella creata dal test.
-- [ ] **Passo 2:** Nei job Cestino scrivere `a_suggested_item_that_changed_or_is_open_stays`: un elemento modificato o aperto dopo la ricerca non viene spostato.
-- [ ] **Passo 3:** Commit `Answer the suggestions from Windows`.
+- [x] **Passo 1:** Collegare `protected_places` e `Known` a `Suggester`. Scrivere `the_window_suggests_what_the_command_line_does` su una cartella creata dal test.
+- [x] **Passo 2:** Nei job Cestino scrivere `a_suggested_item_that_changed_or_is_open_stays`: un elemento modificato o aperto dopo la ricerca non viene spostato.
+- [x] **Passo 3:** Commit `Answer the suggestions from Windows`.
 
 ### Task 3.7: Verificare la tappa e provarla con l'utente
 

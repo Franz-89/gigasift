@@ -2,17 +2,23 @@
 
 use std::fs::{File, FileTimes};
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::Path;
-use std::process::{Command, Output};
-use std::time::{Duration, SystemTime};
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
+use unhoard_app::host::ScanTarget;
+use unhoard_app::suggest::{SuggestionRow, SuggestionSummary, Suggestions};
+use unhoard_app::text::Locale;
+use unhoard_app::{Command, Submit, Viewport, start_worker};
+use unhoard_rules::{Level, RuleId};
+use unhoard_win::app_host::WinHost;
 
 /// `FILE_FLAG_BACKUP_SEMANTICS`.
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 fn unhoard(local: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_unhoard"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_unhoard"))
         .args(args)
         .env("LOCALAPPDATA", local)
         .output()
@@ -29,12 +35,9 @@ fn age(path: &Path, days: u64) {
     file.set_times(FileTimes::new().set_modified(then)).unwrap();
 }
 
-#[test]
-fn the_packages_of_an_old_project_are_suggested_and_left_where_they_are() {
-    let local = tempfile::tempdir().unwrap();
-    // A temporary folder of its own: what lies this deep is judged as it would be anywhere.
-    let folder = tempfile::tempdir().unwrap();
-    let project = folder.path().join("site");
+/// A project that nobody has touched for two months. Returns its packages.
+fn old_project(folder: &Path) -> PathBuf {
+    let project = folder.join("site");
     let packages = project.join("node_modules");
     std::fs::create_dir_all(packages.join("left-pad")).unwrap();
     for file in [
@@ -48,6 +51,15 @@ fn the_packages_of_an_old_project_are_suggested_and_left_where_they_are() {
     for folder in [&packages.join("left-pad"), &packages, &project] {
         age(folder, 60);
     }
+    packages
+}
+
+#[test]
+fn the_packages_of_an_old_project_are_suggested_and_left_where_they_are() {
+    let local = tempfile::tempdir().unwrap();
+    // A temporary folder of its own: what lies this deep is judged as it would be anywhere.
+    let folder = tempfile::tempdir().unwrap();
+    let packages = old_project(folder.path());
     let target = folder.path().to_str().unwrap();
 
     let output = unhoard(local.path(), &["suggest", target, "--json"]);
@@ -96,4 +108,89 @@ fn an_empty_folder_has_nothing_to_suggest_and_a_missing_one_fails() {
 
     let wrong = unhoard(local.path(), &["suggest"]);
     assert_eq!(wrong.status.code(), Some(2));
+}
+
+/// What the window finds in `folder`, with the paths of all the items.
+fn found_by_the_window(
+    folder: &Path,
+) -> (SuggestionSummary, Vec<(RuleId, Level, u64)>, Vec<String>) {
+    let host = Box::new(WinHost::with_store(None));
+    let mut app = start_worker(host, Locale::En, Box::new(|| {})).unwrap();
+    let path = folder.as_os_str().as_encoded_bytes().to_vec();
+    app.submit(Command::Open(ScanTarget::Folder { path }));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut asked = false;
+    let (mut groups, mut paths) = (Vec::new(), Vec::new());
+    loop {
+        assert!(Instant::now() < deadline, "{:?}", app.view());
+        while app.try_event().is_some() {}
+        let view = app.view();
+        assert_eq!(view.error, None);
+        if !asked {
+            asked = app.submit(Command::Suggest { limit: 50 }) == Submit::Accepted;
+        }
+        match view.suggestions {
+            Suggestions::Found(page) => {
+                groups.clear();
+                paths.clear();
+                let mut closed = None;
+                for row in &page.rows {
+                    match row {
+                        SuggestionRow::Suggestion(group) => {
+                            groups.push((group.rule, group.level, group.bytes));
+                            if !group.open {
+                                closed = closed.or(Some(group.index));
+                            }
+                        }
+                        SuggestionRow::Item { path, .. } => paths.push(path.clone()),
+                        SuggestionRow::Level { .. } => {}
+                    }
+                }
+                let Some(index) = closed else {
+                    return (page.summary, groups, paths);
+                };
+                let viewport = Viewport {
+                    first: 0,
+                    limit: 50,
+                };
+                let id = page.id;
+                let open = true;
+                app.submit(Command::SetSuggestionOpen {
+                    id,
+                    index,
+                    open,
+                    viewport,
+                });
+            }
+            Suggestions::Failed(problem) => panic!("{problem:?}"),
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_window_suggests_what_the_command_line_does() {
+    let local = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let packages = old_project(folder.path());
+    let target = folder.path().to_str().unwrap();
+
+    let output = unhoard(local.path(), &["suggest", target, "--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let told = report["suggestions"].as_array().unwrap();
+    let (summary, groups, paths) = found_by_the_window(folder.path());
+
+    assert_eq!((told.len(), groups.len()), (1, 1));
+    assert_eq!(told[0]["rule"], "regenerable");
+    assert_eq!(told[0]["level"], "safe");
+    let bytes = told[0]["bytes"].as_u64().unwrap();
+    assert_eq!(groups[0], (RuleId::Regenerable, Level::Safe, bytes));
+    assert_eq!(told[0]["paths"], serde_json::json!(paths));
+    assert_eq!(report["sums"]["safe"], summary.safe);
+    assert_eq!(report["sums"]["review"], summary.review);
+    assert_eq!(report["whole_volume"], summary.whole_volume);
+    assert_eq!(report["cloud_drive"], summary.cloud_drive);
+    assert_eq!(summary.preselected, 1);
+    assert!(packages.is_dir());
 }
