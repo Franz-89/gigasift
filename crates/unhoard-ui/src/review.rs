@@ -148,6 +148,8 @@ pub(crate) struct Review {
     /// The result that offered this permanent action.
     pub behind: Option<Box<Review>>,
     journal: bool,
+    /// Of the zips of one suggestion, so without a choice of the action.
+    pub suggested: bool,
 }
 
 impl Review {
@@ -164,6 +166,7 @@ impl Review {
             pending: None,
             behind: None,
             journal: false,
+            suggested: false,
         }
     }
 
@@ -197,6 +200,11 @@ impl Review {
             ReviewKind::FollowUp(follow_up) => Some(follow_up),
             ReviewKind::Remove(_) => None,
         }
+    }
+
+    /// Whether the user chooses what is done.
+    fn has_modes(&self) -> bool {
+        self.follow_up().is_none() && !self.suggested
     }
 
     fn viewport(&self) -> Viewport {
@@ -489,7 +497,7 @@ impl ReviewLayout {
                 })
             })
             .collect();
-        let notes_top = if result || review.follow_up().is_some() {
+        let notes_top = if result || !review.has_modes() {
             title.bottom + 8.0
         } else {
             modes[0].bottom + 12.0
@@ -667,7 +675,7 @@ impl ReviewLayout {
         let modes = MODES
             .into_iter()
             .zip(self.modes)
-            .filter(|_| review.follow_up().is_none())
+            .filter(|_| review.has_modes())
             .map(|(mode, rect)| (ReviewControl::Mode(mode), rect, idle));
         let confirm = review.confirmable().is_some();
         modes
@@ -789,7 +797,7 @@ impl ReviewLayout {
             TextStyle::Title,
             theme.text,
         )?;
-        if !review.result() && review.follow_up().is_none() {
+        if !review.result() && review.has_modes() {
             gfx.text(
                 &text(locale, TextKey::ReviewModeChoice),
                 self.mode_label,
@@ -1024,7 +1032,7 @@ impl ReviewLayout {
             title.detail = review.notice(locale);
         }
         let mut nodes = vec![title];
-        if !result && review.follow_up().is_none() {
+        if !result && review.has_modes() {
             nodes.push(AccessNode::new(
                 AccessId::ReviewModes,
                 AccessKind::Group,

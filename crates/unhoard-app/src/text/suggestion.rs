@@ -3,7 +3,7 @@
 use unhoard_rules::{Action, Level, RuleId, Thresholds};
 
 use super::{Locale, format_size, grouped, localized};
-use crate::suggest::Suggested;
+use crate::suggest::{SeekStep, Suggested};
 
 type Words = (&'static str, &'static str);
 
@@ -382,4 +382,170 @@ fn capitalized(text: &str) -> String {
     let mut letters = text.chars();
     let first = letters.next().into_iter().flat_map(char::to_uppercase);
     first.chain(letters).collect()
+}
+
+/// What the page of the suggestions says and offers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SuggestNote {
+    Tab,
+    Stopped,
+    Failed,
+    Again,
+    Empty,
+    CloudDrive,
+    Waiting,
+    OnlyFolder,
+    CreateZip,
+    OpenRecycleBin,
+    OpenRecycleBinFailed,
+    List,
+    Details,
+    Views,
+    Step(SeekStep),
+    Level(Level),
+    Preselected(u64),
+    NotEstimated(u64),
+}
+
+pub(super) fn suggest_note(locale: Locale, note: SuggestNote) -> String {
+    let (words, items) = match note {
+        SuggestNote::Tab => (("Suggerimenti", "Suggestions"), 0),
+        SuggestNote::Stopped => (
+            (
+                "La ricerca di suggerimenti è stata interrotta.",
+                "The search for suggestions was stopped.",
+            ),
+            0,
+        ),
+        SuggestNote::Failed => (
+            (
+                "La ricerca di suggerimenti non è riuscita. La scansione è ancora disponibile.",
+                "The search for suggestions failed. The scan is still available.",
+            ),
+            0,
+        ),
+        SuggestNote::Again => (("Cerca suggerimenti", "Look for suggestions"), 0),
+        SuggestNote::Empty => (("Nessun suggerimento qui.", "Nothing to suggest here."), 0),
+        SuggestNote::CloudDrive => (
+            (
+                "Questa è un’unità cloud: eliminando i file qui li elimini anche dal cloud, quindi non ci sono suggerimenti.",
+                "This is a cloud drive: deleting here also deletes from the cloud, so nothing is suggested.",
+            ),
+            0,
+        ),
+        SuggestNote::Waiting => (
+            (
+                "La ricerca di suggerimenti inizierà quando la scansione sarà pronta.",
+                "The suggestions start when the scan is ready.",
+            ),
+            0,
+        ),
+        SuggestNote::OnlyFolder => (
+            (
+                "È stata esaminata solo questa cartella: i file temporanei, le cache e il Cestino al di fuori di essa non sono inclusi.",
+                "Only this folder was examined: temporary files, caches and the Recycle Bin outside it are not included.",
+            ),
+            0,
+        ),
+        SuggestNote::CreateZip => (("Crea zip…", "Create zip…"), 0),
+        SuggestNote::OpenRecycleBin => (("Apri Cestino", "Open Recycle Bin"), 0),
+        SuggestNote::OpenRecycleBinFailed => (
+            (
+                "Impossibile aprire il Cestino.",
+                "The Recycle Bin could not be opened.",
+            ),
+            0,
+        ),
+        SuggestNote::List => (("Elenco dei suggerimenti", "List of suggestions"), 0),
+        SuggestNote::Details => (
+            ("Dettagli del suggerimento", "Details of the suggestion"),
+            0,
+        ),
+        SuggestNote::Views => (("Vista", "View"), 0),
+        SuggestNote::Level(Level::Safe) => (
+            (
+                "Sono selezionati al termine della ricerca. Puoi deselezionarli.",
+                "They are selected when the search ends. You can deselect them.",
+            ),
+            0,
+        ),
+        SuggestNote::Level(Level::Review) => (
+            (
+                "Non vengono mai selezionati automaticamente.",
+                "They are never selected automatically.",
+            ),
+            0,
+        ),
+        SuggestNote::Level(Level::Info) => (
+            (
+                "Non puoi selezionarli qui. Questo spazio non viene conteggiato negli altri totali.",
+                "They cannot be selected here. This space is not counted in the other totals.",
+            ),
+            0,
+        ),
+        SuggestNote::Preselected(1) => (
+            (
+                "1 elemento sicuro è stato selezionato. Nulla viene rimosso finché non confermi.",
+                "1 safe item is now selected. Nothing is removed until you confirm.",
+            ),
+            1,
+        ),
+        SuggestNote::Preselected(items) => (
+            (
+                "{items} elementi sicuri sono stati selezionati. Nulla viene rimosso finché non confermi.",
+                "{items} safe items are now selected. Nothing is removed until you confirm.",
+            ),
+            items,
+        ),
+        SuggestNote::NotEstimated(1) => (
+            (
+                "Non c’è stato tempo per stimare lo zip di 1 cartella.",
+                "There was no time to estimate the zip of 1 folder.",
+            ),
+            1,
+        ),
+        SuggestNote::NotEstimated(items) => (
+            (
+                "Non c’è stato tempo per stimare gli zip di {items} cartelle.",
+                "There was no time to estimate the zips of {items} folders.",
+            ),
+            items,
+        ),
+        SuggestNote::Step(SeekStep::Looking) => {
+            (("Ricerca di suggerimenti", "Looking for suggestions"), 0)
+        }
+        SuggestNote::Step(SeekStep::AskingGit) => (
+            (
+                "Verifica dei file tracciati da Git",
+                "Asking Git what it tracks",
+            ),
+            0,
+        ),
+        SuggestNote::Step(SeekStep::CheckingUse { items: 1 }) => (
+            (
+                "Verifica se 1 elemento è in uso",
+                "Checking whether 1 item is in use",
+            ),
+            1,
+        ),
+        SuggestNote::Step(SeekStep::CheckingUse { items }) => (
+            (
+                "Verifica se {items} elementi sono in uso",
+                "Checking whether {items} items are in use",
+            ),
+            items,
+        ),
+        SuggestNote::Step(SeekStep::EstimatingZip { number, of }) => {
+            return localized(
+                locale,
+                (
+                    "Stima dello zip {number} di {of}",
+                    "Estimating zip {number} of {of}",
+                ),
+            )
+            .replace("{number}", &grouped(locale, number))
+            .replace("{of}", &grouped(locale, of));
+        }
+    };
+    localized(locale, words).replace("{items}", &grouped(locale, items))
 }

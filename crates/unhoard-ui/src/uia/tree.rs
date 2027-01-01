@@ -2,6 +2,7 @@ use unhoard_app::{
     CheckState, Phase, RowKey, ScanProgress, ViewState, Viewport,
     host::VolumeKey,
     removal::ReviewId,
+    suggest::SuggestId,
     text::{Locale, TextKey, text},
 };
 
@@ -39,6 +40,10 @@ pub enum AccessId {
     ResultClose(ReviewId),
     ResultRow(ReviewId, u64),
     Text(u16),
+    Tabs,
+    SuggestionList,
+    SuggestionRow(SuggestId, u64),
+    SuggestionCheck(SuggestId, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +51,7 @@ pub enum AccessKind {
     Window,
     Button,
     Radio,
+    Tab,
     Group,
     Edit,
     Header,
@@ -247,7 +253,9 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                 nodes.extend(checkbox);
             }
         }
-        Some(AccessId::List { drives: true, .. } | AccessId::ReviewList) => {
+        Some(
+            AccessId::List { drives: true, .. } | AccessId::ReviewList | AccessId::SuggestionList,
+        ) => {
             total = layout.list_total;
         }
         _ => {}
@@ -370,6 +378,12 @@ pub fn accessibility_intent(
         } else {
             crate::input::Focus::List
         }),
+        (Focus(_) | Select(_), SuggestionRow(id, rank)) => InputIntent::SuggestRow(id, rank),
+        (Open(_, open), SuggestionRow(id, rank)) if node.open.is_some() => {
+            InputIntent::SuggestOpen(id, rank, Some(open))
+        }
+        (Toggle(_), SuggestionCheck(id, rank)) => InputIntent::SuggestCheck(id, rank),
+        (Select(_), _) if node.kind == AccessKind::Tab => InputIntent::Press(node.tab?),
         (Focus(_), Row(key)) => InputIntent::FocusRow(key),
         (Focus(_) | Select(_), ReviewRow(id, rank) | ResultRow(id, rank)) => {
             InputIntent::FocusReviewRow(id, rank)
@@ -392,12 +406,14 @@ pub fn accessibility_intent(
         }
         (Open(_, open), Row(key)) if node.open.is_some() => InputIntent::SetOpen { row: key, open },
         (Menu(_), Row(key)) => InputIntent::RowMenu(Some(key)),
-        (Scroll(_, percent), List { .. } | ReviewList) if (0.0..=100.0).contains(&percent) => {
+        (Scroll(_, percent), List { .. } | ReviewList | SuggestionList)
+            if (0.0..=100.0).contains(&percent) =>
+        {
             InputIntent::ScrollTo(
                 (snapshot.scroll().end() as f64 * (percent / 100.0)).round() as u64
             )
         }
-        (ScrollBy(_, amount), List { .. } | ReviewList) => InputIntent::ScrollTo(
+        (ScrollBy(_, amount), List { .. } | ReviewList | SuggestionList) => InputIntent::ScrollTo(
             snapshot
                 .viewport
                 .first

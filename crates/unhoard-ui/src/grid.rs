@@ -484,7 +484,7 @@ impl GridLayout {
     }
 }
 
-fn paint_check(gfx: &mut Graphics, rect: Rect, check: &CheckState, theme: Theme) {
+pub(crate) fn paint_check(gfx: &mut Graphics, rect: Rect, check: &CheckState, theme: Theme) {
     let (rim, fill, ink) = match check {
         CheckState::Unavailable => return,
         CheckState::Empty => (theme.secondary, theme.surface, theme.text),
@@ -560,7 +560,13 @@ fn path_tail(path: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Op
         .map(|&start| format!("· …{}", &leaf[start..]))
 }
 
-fn chevron(gfx: &mut Graphics, rect: Rect, open: bool, bottom: f32, color: crate::theme::Color) {
+pub(crate) fn chevron(
+    gfx: &mut Graphics,
+    rect: Rect,
+    open: bool,
+    bottom: f32,
+    color: crate::theme::Color,
+) {
     let x = rect.left + rect.width() * 0.5;
     let y = rect.top + rect.height() * 0.5;
     for offset in -3i32..=3 {

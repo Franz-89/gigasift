@@ -19,6 +19,7 @@ windows = { version = "0.101", features = [
 windows-core = "0.101"
 unhoard-app.workspace = true
 unhoard-core.workspace = true
+unhoard-rules.workspace = true
 unhoard-win = { path = "../unhoard-win" }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

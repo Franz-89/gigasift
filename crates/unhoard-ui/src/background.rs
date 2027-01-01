@@ -64,14 +64,56 @@ use std::{
     sync::{Arc, atomic::AtomicU64, mpsc},
     thread,
 };
-use unhoard_app::{PathAction, text::TextKey};
+use unhoard_app::{
+    PathAction,
+    text::{SuggestNote, TextKey},
+};
 use unhoard_win::shell;
 
 pub(crate) struct ShellRequest {
     pub session: u64,
-    pub parts: Vec<Vec<u8>>,
-    pub folder: bool,
-    pub action: PathAction,
+    pub task: ShellTask,
+}
+
+pub(crate) enum ShellTask {
+    Path {
+        parts: Vec<Vec<u8>>,
+        folder: bool,
+        action: PathAction,
+    },
+    RecycleBin,
+}
+
+impl ShellTask {
+    fn failure(&self) -> TextKey {
+        match self {
+            Self::Path {
+                action: PathAction::OpenInExplorer,
+                ..
+            } => TextKey::OpenInExplorerFailed,
+            Self::Path {
+                action: PathAction::Copy,
+                ..
+            } => TextKey::CopyPathFailed,
+            Self::RecycleBin => TextKey::Suggest(SuggestNote::OpenRecycleBinFailed),
+        }
+    }
+
+    fn run(&self) -> io::Result<()> {
+        match self {
+            Self::Path {
+                parts,
+                folder,
+                action: PathAction::OpenInExplorer,
+            } => shell::open_in_explorer(parts, *folder),
+            Self::Path {
+                parts,
+                action: PathAction::Copy,
+                ..
+            } => shell::copy_path(parts),
+            Self::RecycleBin => shell::open_recycle_bin(),
+        }
+    }
 }
 
 pub(crate) struct ShellService {
@@ -93,19 +135,8 @@ impl ShellService {
                     if request.session != live.load(Ordering::Acquire) {
                         continue;
                     }
-                    let (result, key) = match request.action {
-                        PathAction::OpenInExplorer => (
-                            shell::open_in_explorer(&request.parts, request.folder),
-                            TextKey::OpenInExplorerFailed,
-                        ),
-                        PathAction::Copy => {
-                            (shell::copy_path(&request.parts), TextKey::CopyPathFailed)
-                        }
-                    };
-                    if outbox
-                        .send((request.session, result.map_err(|_| key)))
-                        .is_ok()
-                    {
+                    let result = request.task.run().map_err(|_| request.task.failure());
+                    if outbox.send((request.session, result)).is_ok() {
                         wake.post();
                     }
                 }
@@ -128,9 +159,6 @@ impl ShellService {
         self.inbox
             .send(request)
             .err()
-            .map(|error| match error.0.action {
-                PathAction::OpenInExplorer => TextKey::OpenInExplorerFailed,
-                PathAction::Copy => TextKey::CopyPathFailed,
-            })
+            .map(|error| error.0.task.failure())
     }
 }

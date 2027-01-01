@@ -90,6 +90,8 @@ fn property(
         AccessKind::Window => UIA_WindowControlTypeId,
         AccessKind::Button => UIA_ButtonControlTypeId,
         AccessKind::Radio => UIA_RadioButtonControlTypeId,
+        AccessKind::Tab => UIA_TabItemControlTypeId,
+        AccessKind::Group if node.id == AccessId::Tabs => UIA_TabControlTypeId,
         AccessKind::Group => UIA_GroupControlTypeId,
         AccessKind::Drive => UIA_ListItemControlTypeId,
         AccessKind::Edit => UIA_EditControlTypeId,
@@ -113,6 +115,7 @@ fn property(
             if matches!(
                 node.id,
                 AccessId::CheckBox(_)
+                    | AccessId::SuggestionCheck(..)
                     | AccessId::ReviewList
                     | AccessId::ReviewRow(..)
                     | AccessId::ResultRow(..)
@@ -360,7 +363,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             }
             (
                 UIA_SelectionItemPatternId,
-                (AccessKind::Drive | AccessKind::Row | AccessKind::Radio, _),
+                (AccessKind::Drive | AccessKind::Row | AccessKind::Radio | AccessKind::Tab, _),
             ) => {
                 pattern!(ISelectionItemProvider)
             }
@@ -444,6 +447,18 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
                     14
                 } else {
                     10
+                };
+                return runtime_id(&[prefix, kind, low, high, rank_low, rank_high]);
+            }
+            AccessId::Tabs => return runtime_id(&[prefix, 15]),
+            AccessId::SuggestionList => return runtime_id(&[prefix, 16]),
+            AccessId::SuggestionRow(found, rank) | AccessId::SuggestionCheck(found, rank) => {
+                let [low, high] = split(found.serial());
+                let [rank_low, rank_high] = split(rank);
+                let kind = if matches!(self.id, AccessId::SuggestionRow(..)) {
+                    17
+                } else {
+                    18
                 };
                 return runtime_id(&[prefix, kind, low, high, rank_low, rank_high]);
             }

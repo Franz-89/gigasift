@@ -1,4 +1,7 @@
-use unhoard_app::{Command, PathAction, RowKey, RowMove, SortColumn, SortOrder, removal::ReviewId};
+use unhoard_app::{
+    Command, PathAction, RowKey, RowMove, SortColumn, SortOrder, removal::ReviewId,
+    suggest::SuggestId,
+};
 
 pub use crate::review::ReviewControl;
 
@@ -16,6 +19,10 @@ pub enum Focus {
     ClearSelection,
     ReviewSelection,
     Review(ReviewControl),
+    FoldersTab,
+    SuggestionsTab,
+    /// The button of the page of the suggestions.
+    SuggestAction,
 }
 
 impl Focus {
@@ -32,6 +39,9 @@ impl Focus {
             Self::ReviewSelection => 12,
             Self::Journal => 13,
             Self::Review(control) => 14 + control.order(),
+            Self::FoldersTab => 40,
+            Self::SuggestionsTab => 41,
+            Self::SuggestAction => 42,
         }
     }
 }
@@ -57,11 +67,16 @@ pub struct InputState {
     pub can_search: bool,
     pub can_use_rows: bool,
     pub current: Option<RowKey>,
+    /// The row of the list of suggestions, if that is what is shown.
+    pub suggestion: Option<(SuggestId, u64)>,
+    pub suggesting: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputIntent {
-    Tab { backwards: bool },
+    Tab {
+        backwards: bool,
+    },
     Press(Focus),
     ScrollTo(u64),
     ConfirmReview(ReviewId),
@@ -71,17 +86,30 @@ pub enum InputIntent {
     FocusDrive(unhoard_app::host::VolumeKey),
     OpenDrive(unhoard_app::host::VolumeKey),
     FocusRow(RowKey),
-    SetOpen { row: RowKey, open: bool },
+    SetOpen {
+        row: RowKey,
+        open: bool,
+    },
     FocusSearch,
     ClearSearch,
     Refresh,
     Move(RowMove),
     Current(RowKey),
-    Check { row: RowKey, make_current: bool },
+    Check {
+        row: RowKey,
+        make_current: bool,
+    },
     ClearSelection(u64),
-    OpenBranch { row: Option<RowKey>, toggle: bool },
+    OpenBranch {
+        row: Option<RowKey>,
+        toggle: bool,
+    },
     RowMenu(Option<RowKey>),
     Sort(SortColumn),
+    SuggestRow(SuggestId, u64),
+    SuggestCheck(SuggestId, u64),
+    /// Turns it if not told which way.
+    SuggestOpen(SuggestId, u64, Option<bool>),
 }
 
 impl InputIntent {
@@ -100,8 +128,25 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
     Some(match key {
         Key::Tab { backwards } => Tab { backwards },
         Key::Find if state.can_search => FocusSearch,
+        Key::Escape if state.suggesting => return None,
         Key::Escape if state.can_search || state.search => ClearSearch,
         Key::Refresh => Refresh,
+        Key::Move(movement) if list && state.suggesting => {
+            let (id, rank) = state.suggestion?;
+            match movement {
+                RowMove::Left => SuggestOpen(id, rank, Some(false)),
+                RowMove::Right => SuggestOpen(id, rank, Some(true)),
+                _ => Move(movement),
+            }
+        }
+        Key::Enter if list && state.suggesting => {
+            let (id, rank) = state.suggestion?;
+            SuggestOpen(id, rank, None)
+        }
+        Key::Space if list && state.suggesting => {
+            let (id, rank) = state.suggestion?;
+            SuggestCheck(id, rank)
+        }
         Key::Move(movement)
             if list && (state.drives || state.can_use_rows) && !(state.search && branch) =>
         {
@@ -117,6 +162,9 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
                     | Header(_)
                     | Focus::ClearSelection
                     | ReviewSelection
+                    | FoldersTab
+                    | SuggestionsTab
+                    | SuggestAction
             ) || list && state.drives =>
         {
             Press(state.focus)

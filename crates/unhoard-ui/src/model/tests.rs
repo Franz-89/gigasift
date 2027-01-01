@@ -714,10 +714,18 @@ fn the_worker_returns_path_parts_for_a_live_row() {
         let (_, _, mut requests) = controller.events(Instant::now());
         if let Some(request) = requests.pop() {
             assert_eq!(request.session, controller.model.view.session);
-            assert_eq!(request.action, PathAction::OpenInExplorer);
-            assert!(request.folder);
+            let crate::background::ShellTask::Path {
+                parts,
+                folder,
+                action,
+            } = request.task
+            else {
+                panic!("expected a path");
+            };
+            assert_eq!(action, PathAction::OpenInExplorer);
+            assert!(folder);
             assert_eq!(
-                request.parts,
+                parts,
                 [
                     b"Sample archive from the winter workshop".to_vec(),
                     b"Studio".to_vec()
