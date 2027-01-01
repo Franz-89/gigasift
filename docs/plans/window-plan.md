@@ -656,17 +656,86 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 ### Task 4.6: Verificare la tappa e provarla con l'utente
 
-- [ ] **Passo 1:** Ripetere le misure di scorrimento durante una ricerca, con gli stessi obiettivi. Aggiornare `docs/window-verification.md`.
-- [ ] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` e `release-check.yml`.
+- [x] **Passo 1:** Ripetere le misure di scorrimento durante una ricerca, con gli stessi obiettivi. Aggiornare `docs/window-verification.md`.
+- [x] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` e `release-check.yml`.
 - [ ] **Passo 3:** Provare con l'utente ricerca limitata, anteprima, proposta di copia e rifiuto di selezionare tutte le copie, sulla demo e poi su una cartella di prova.
 
 ## Fase 5 — Mappa e impostazioni
 
-- **Obiettivo** — Mappa proporzionale ai byte allocati, colori per tipo, clic per selezionare e doppio clic per entrare, con la stessa selezione di Cartelle. Impostazioni per tema, soglie, esclusioni permanenti e dimensione del registro modifiche.
-- **Dalla CLI** — Nessun nuovo spostamento previsto. Riusare formati, selezione, protezioni e contratti già estratti nelle tappe precedenti.
-- **Manca al motore della finestra** — Classificazione per estensione, layout e hit test della mappa, aggregazione delle aree troppo piccole, navigazione accessibile e modello di impostazioni persistenti. La modifica del registro richiede un'operazione Windows esplicita e confermata.
-- **Rischi principali** — Layout lento su cartelle grandi, selezione discordante tra viste, impostazioni danneggiate, aumento del registro senza consenso e contrasto insufficiente nella mappa.
+- **Obiettivo** — Mappa proporzionale allo spazio su disco, colorata per tipo di file, con la stessa selezione di Cartelle. Impostazioni per tema, avvio, soglie, elementi da ignorare e dimensione del registro modifiche.
+- **Dalla CLI** — Nessuno spostamento. La CLI conserva testi, JSON, codici di uscita e soglie di oggi: le impostazioni valgono per la finestra.
+- **Manca al motore della finestra** — Tipo di un file dalla sua estensione, disposizione dei rettangoli e ricerca di quello sotto il puntatore, impostazioni salvate.
+- **Rischi principali** — Mappa lenta su cartelle grandi, selezione diversa tra le schede, impostazioni danneggiate, registro ingrandito senza consenso e colori poco leggibili.
 
-- [ ] **Passo 1:** Dettagliare questa tappa in questo piano e mostrarla all'utente.
-- [ ] **Passo 2:** Implementare mappa e impostazioni con dati sintetici, provare selezione condivisa, zoom, contrasto e rilettura dopo un salvataggio interrotto. Verificare la modifica del registro soltanto in CI su un disco virtuale.
-- [ ] **Passo 3:** Provare con l'utente mappa, navigazione da tastiera, modifica delle soglie, esclusione permanente e spiegazione del registro modifiche.
+- [ ] **Passo preliminare:** Dettagliare questa tappa in questo piano, mostrarla e farla approvare all'utente.
+
+### Decisioni della tappa
+
+- **Ordine** — Prima le impostazioni, poi la mappa. Così `Ignora sempre` e le soglie, attese dalle tappe 3 e 4, arrivano per prime.
+- **Scheda Mappa** — Sta tra `Cartelle` e `Suggerimenti` e mostra la cartella in cui ci si trova. Ogni sottocartella è un riquadro con il suo nome e dentro i suoi elementi, per un solo livello. Il resto si vede entrando.
+- **Elementi piccoli** — Quelli troppo piccoli per essere visti o toccati si raccolgono in un solo riquadro `Altri N elementi`, con la loro somma. I riquadri disegnati hanno un limite fisso, anche in cartelle con centinaia di migliaia di file.
+- **Clic** — Un clic rende corrente il riquadro e ne mostra sotto nome, spazio, tipo e data. La spunta si mette con la casella del dettaglio, con `Spazio` o con `Ctrl+clic`, così un clic per curiosare non sceglie nulla da eliminare. Cambia la specifica, che chiedeva il clic per selezionare.
+- **Entrare e uscire** — Doppio clic o `Invio` entra, il percorso in alto e `Backspace` tornano indietro. `Cartelle` e `Mappa` conservano la stessa posizione e la stessa selezione.
+- **Colori** — Otto tipi: video, immagini, audio, documenti, archivi, programmi, file di Windows e altro. La legenda li nomina e il dettaglio scrive il tipo, quindi il colore non è mai l'unica informazione. A contrasto elevato restano soltanto bordi e testi.
+- **Pagina delle impostazioni** — Si apre da un pulsante nella barra in alto. Ogni modifica vale e si salva subito, e un pulsante riporta ai valori iniziali.
+- **Che cosa si può cambiare** — Tema (di Windows, chiaro, scuro), richiesta dei diritti di amministratore all'avvio, dimensione minima dei duplicati e soglie dei suggerimenti da valutare: file grandi, download vecchi, programmi di installazione scaricati, progetti fermi, cartelle da zippare. Le soglie di ciò che è `Sicuro` restano fisse, perché proteggono i file ancora in uso.
+- **Dove si salvano** — In un file leggibile nella cartella dati di Unhoard, scritto per intero prima di sostituire il precedente. Se è danneggiato la finestra parte con i valori iniziali, lo dice e conserva da parte il file rovinato. Un valore fuori dai limiti torna a quello iniziale, gli altri restano.
+- **Ignora sempre** — È nel menu di una riga di `Cartelle` e nel dettaglio di un suggerimento. L'elemento e ciò che contiene non compaiono più tra suggerimenti e duplicati, ma contano ancora nello spazio occupato. L'elenco si vede nelle impostazioni, dove ogni voce si può togliere.
+- **Registro modifiche** — Le impostazioni spiegano che un registro più grande permette riaperture rapide anche dopo molta attività, e mostrano la dimensione attuale. Si può soltanto ingrandire, a una misura scelta tra poche, dopo una conferma che dice disco, dimensione e spazio usato. Servono i diritti di amministratore. Mai da solo.
+
+### Task 5.1: Modello e salvataggio delle impostazioni
+
+- **File** — Crea `crates/unhoard-app/src/settings.rs` e `crates/unhoard-win/src/settings.rs` con le loro prove. Modifica `crates/unhoard-app/src/{host,session,worker}.rs` e `crates/unhoard-win/src/app_host.rs`.
+- **Produce** `Settings` con valori iniziali uguali a quelli di oggi, limiti per ogni valore, lettura e scrittura attraverso `Host`, `Command::ChangeSettings` e l'evento con lo stato salvato.
+
+- [ ] **Passo 1:** Provare file assente, danneggiato, di una versione successiva, con un valore fuori dai limiti e con un salvataggio interrotto.
+- [ ] **Passo 2:** Implementare il modello nella logica comune e il file in `unhoard-win`.
+- [ ] **Passo 3:** Commit `Keep the settings of the window`.
+
+### Task 5.2: Soglie ed elementi ignorati nelle ricerche
+
+- **File** — Modifica `crates/unhoard-app/src/{suggest,duplicates,worker}.rs`, `crates/unhoard-win/src/{app_suggest,app_duplicates}.rs` e i testi.
+- **Produce** Soglie e dimensione minima scelte dall'utente, `Command::Ignore` e `Command::StopIgnoring`. I percorsi ignorati si cercano nell'albero a ogni ricerca.
+
+- [ ] **Passo 1:** Provare che i motivi mostrino le soglie scelte, che un elemento ignorato e il suo contenuto manchino da entrambe le ricerche, che un percorso sparito non dia errore e che la CLI dia gli stessi risultati di prima.
+- [ ] **Passo 2:** Implementare. Cambiare una soglia o ignorare un elemento toglie i risultati ormai vecchi e propone una nuova ricerca, senza toccare la selezione fatta a mano.
+- [ ] **Passo 3:** Commit `Search with the chosen thresholds`.
+
+### Task 5.3: Pagina delle impostazioni
+
+- **File** — Crea `crates/unhoard-ui/src/settings.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,theme,uia}.rs` e la demo.
+
+- [ ] **Passo 1:** Disegnare pagina, scelte, elenco degli ignorati e ritorno ai valori iniziali. Aggiungere `Ignora sempre` al menu delle righe e al dettaglio dei suggerimenti.
+- [ ] **Passo 2:** Verificare mouse, tastiera, UIA, temi, contrasto elevato, finestra stretta e scala `150%`. Il tema cambia senza riavviare.
+- [ ] **Passo 3:** Commit `Change the settings in the window`.
+
+### Task 5.4: Dimensione del registro modifiche
+
+- **File** — Modifica `crates/unhoard-win/src/ntfs/journal.rs`, `crates/unhoard-app/src/{host,session,worker}.rs`, la pagina delle impostazioni e `.github/workflows/virtual-disk.yml`.
+
+- [ ] **Passo 1:** Provare su un disco virtuale in CI ingrandimento, rifiuto di rimpicciolire, mancanza di diritti, disco senza registro e riapertura rapida ancora valida subito dopo.
+- [ ] **Passo 2:** Implementare lettura e ingrandimento, con conferma legata a disco e misura. Mai su questo PC durante le prove.
+- [ ] **Passo 3:** Commit `Enlarge the change journal on request`.
+
+### Task 5.5: Calcolo della mappa
+
+- **File** — Crea `crates/unhoard-app/src/map.rs` con `map/{kind,layout,tests}.rs`. Modifica `crates/unhoard-app/src/{session,worker}.rs`.
+- **Produce** Tipo di un file, rettangoli di una cartella per una dimensione data e pagina della mappa con caselle e nomi. Nessun codice di sistema: serve anche al Mac.
+
+- [ ] **Passo 1:** Provare aree proporzionali, somma uguale alla cartella, nessuna sovrapposizione, file vuoti, un solo elemento enorme, elementi raccolti e risultato ripetibile.
+- [ ] **Passo 2:** Implementare. Su `300_000` elementi il ricalcolo resta sotto `50 ms` al 95º percentile, in build release.
+- [ ] **Passo 3:** Commit `Lay out the map of a folder`.
+
+### Task 5.6: Scheda Mappa
+
+- **File** — Crea `crates/unhoard-ui/src/map.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,theme,uia}.rs` e la demo.
+
+- [ ] **Passo 1:** Disegnare riquadri, legenda, dettaglio e percorso. Le frecce passano al riquadro vicino in quella direzione.
+- [ ] **Passo 2:** Verificare selezione e posizione comuni con `Cartelle`, UIA, contrasto dei testi su ogni colore, contrasto elevato, finestra stretta e scala `150%`.
+- [ ] **Passo 3:** Commit `Show the map of a folder`.
+
+### Task 5.7: Verificare la tappa e provarla con l'utente
+
+- [ ] **Passo 1:** Misurare il disegno della mappa con l'obiettivo di `16,7 ms` e aggiornare `docs/window-verification.md`.
+- [ ] **Passo 2:** Eseguire i controlli del workspace, macOS, `virtual-disk.yml` e `release-check.yml`.
+- [ ] **Passo 3:** Provare con l'utente mappa, navigazione da tastiera, modifica delle soglie, elemento ignorato e spiegazione del registro modifiche.
