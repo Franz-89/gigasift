@@ -1524,7 +1524,7 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
         InputIntent::Move(movement) if state.controller.borrow().model.settings.is_some() => {
             let model = &mut state.controller.borrow_mut().model;
             if let Some(page) = &mut model.settings {
-                page.navigate(&model.view.settings, movement);
+                page.navigate(&model.view, movement);
             }
             redraw(hwnd, state);
         }
@@ -2067,7 +2067,7 @@ fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> boo
             return page.scroll.grab.is_some();
         }
         if let Some(rank) = layout.rank_at(page, point) {
-            page.choose(&model.view.settings, rank);
+            page.choose(&model.view, rank);
             model.focus = Focus::Settings(SettingsControl::List);
         }
         return false;

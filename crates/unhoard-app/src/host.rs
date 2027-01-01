@@ -7,6 +7,7 @@ use unhoard_actions::{History, Irrevocable, Request};
 use unhoard_core::scan::{FullScanReason, Progress, ScanOutcome};
 use unhoard_dupes::Group;
 
+use crate::change_journal::{ChangeJournal, Enlargement, JournalError, VolumeJournal};
 use crate::duplicates::{Finder, NoFinder, NoPreviewer, Previewer};
 use crate::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
@@ -213,6 +214,16 @@ pub trait Host: Send + 'static {
     /// Where the settings of the window are kept. Asked for once, when the worker starts.
     fn settings_store(&mut self) -> Box<dyn SettingsStore> {
         Box::new(NoStore)
+    }
+
+    /// The change journals of the volumes that can have one, by the keys of the last listing.
+    fn change_journals(&mut self) -> Vec<VolumeJournal> {
+        Vec::new()
+    }
+
+    /// Lets a change journal grow further, only if it is still as it was shown.
+    fn enlarge_journal(&mut self, _asked: &Enlargement) -> Result<ChangeJournal, JournalError> {
+        Err(JournalError::Failed)
     }
 
     /// Reads the journal of the operations, and never writes to it.

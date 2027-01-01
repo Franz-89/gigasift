@@ -713,9 +713,9 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 - **File** — Modifica `crates/unhoard-win/src/ntfs/journal.rs`, `crates/unhoard-app/src/{host,session,worker}.rs`, la pagina delle impostazioni e `.github/workflows/virtual-disk.yml`.
 
-- [ ] **Passo 1:** Provare su un disco virtuale in CI ingrandimento, rifiuto di rimpicciolire, mancanza di diritti, disco senza registro e riapertura rapida ancora valida subito dopo.
-- [ ] **Passo 2:** Implementare lettura e ingrandimento, con conferma legata a disco e misura. Mai su questo PC durante le prove.
-- [ ] **Passo 3:** Commit `Enlarge the change journal on request`.
+- [x] **Passo 1:** Provare su un disco virtuale in CI ingrandimento, rifiuto di rimpicciolire, mancanza di diritti, disco senza registro e riapertura rapida ancora valida subito dopo.
+- [x] **Passo 2:** Implementare lettura e ingrandimento, con conferma legata a disco e misura. Mai su questo PC durante le prove.
+- [x] **Passo 3:** Commit `Enlarge the change journal on request`.
 
 ### Task 5.5: Calcolo della mappa
 

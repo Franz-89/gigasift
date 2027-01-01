@@ -12,7 +12,10 @@ use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
 
 pub use duplicates::{DupeNote, changed_on, find_in};
-pub use settings::{SettingsGroup, SettingsNote, will_ignore};
+pub use settings::{
+    SettingsGroup, SettingsNote, enlarge_question, enlarge_title, enlarged, journal_help,
+    journal_name, will_ignore,
+};
 pub use suggestion::{SuggestNote, SuggestionText, level_title, suggestion_text};
 
 use crate::display::{self, unattributed};

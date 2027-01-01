@@ -100,6 +100,11 @@ pub fn open_volume(root: &str) -> Result<(VolumeSource, Geometry), ScanError> {
     Ok((source.described(volume_id, &geometry), geometry))
 }
 
+/// What an NTFS volume says of itself. Errors as those of [`open_volume`].
+pub(super) fn geometry(root: &str) -> Result<Geometry, ScanError> {
+    open_device(root)?.describe().map(|(_, geometry)| geometry)
+}
+
 /// [`open_volume`], as far as the system allows to be cancelled.
 pub(crate) fn open_volume_for(
     root: &str,
@@ -159,7 +164,7 @@ fn open_device_for(root: &str, progress: &Progress) -> Result<VolumeSource, Scan
     result
 }
 
-fn is_one_of(error: &io::Error, codes: &[u32]) -> bool {
+pub(super) fn is_one_of(error: &io::Error, codes: &[u32]) -> bool {
     error
         .raw_os_error()
         .is_some_and(|code| codes.contains(&(code as u32)))

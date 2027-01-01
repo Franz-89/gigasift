@@ -1,5 +1,6 @@
 //! Shared application logic.
 
+pub mod change_journal;
 pub mod display;
 pub mod duplicates;
 pub mod host;

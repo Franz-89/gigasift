@@ -117,7 +117,7 @@ impl Layout {
         } else if let (Some(layout), Some(page)) =
             (&layout.settings, &mut controller.model.settings)
         {
-            page.resize(layout.limit, &controller.model.view.settings);
+            page.resize(layout.limit, &controller.model.view);
         } else {
             controller.geometry(layout.grid.limit, layout.volume_limit);
             if let Some(side) = &layout.side {
@@ -411,7 +411,7 @@ impl Layout {
                 .as_ref()
                 .map(|review| ReviewLayout::new(over, dpi, model, review, measure)),
             settings: (model.settings.as_ref())
-                .map(|_| SettingsLayout::new(over, dpi, model, measure)),
+                .map(|page| SettingsLayout::new(over, dpi, model, page, measure)),
             notice_lines,
             status_lines,
             help,
