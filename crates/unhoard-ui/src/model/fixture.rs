@@ -9,6 +9,7 @@ use std::{
 
 use unhoard_app::{
     Row,
+    change_journal::{ChangeJournal, Enlargement, JournalError, VolumeJournal},
     host::{
         Host, HostError, LocalDateTime, OpenedScan, ScanSignals, SkippedVolume, VolumeInfo,
         VolumeKey, VolumeKind, VolumeListing, VolumeSkipReason,
@@ -75,6 +76,8 @@ pub(crate) struct Fixture {
     duplicates: bool,
     /// For each part of a search for duplicates.
     duplicates_step: Duration,
+    /// How far the change journal of a drive can grow, for a window with administrator rights.
+    journal: Option<u64>,
 }
 
 impl Host for Fixture {
@@ -136,7 +139,42 @@ impl Host for Fixture {
     }
 
     fn is_elevated(&self) -> bool {
-        false
+        self.journal.is_some()
+    }
+
+    fn change_journals(&mut self) -> Vec<VolumeJournal> {
+        let of = |key, root: &str, journal| VolumeJournal {
+            volume: VolumeKey::new(key),
+            root: root.into(),
+            free: 24 << 30,
+            journal,
+        };
+        vec![
+            of(
+                1,
+                "V:",
+                Ok(ChangeJournal {
+                    id: 1,
+                    limit: self.journal.unwrap_or(0),
+                }),
+            ),
+            of(2, "W:", Err(JournalError::Absent)),
+        ]
+    }
+
+    fn enlarge_journal(&mut self, asked: &Enlargement) -> Result<ChangeJournal, JournalError> {
+        asked.check(
+            ChangeJournal {
+                id: 1,
+                limit: self.journal.unwrap_or(0),
+            },
+            24 << 30,
+        )?;
+        self.journal = Some(asked.to());
+        Ok(ChangeJournal {
+            id: 1,
+            limit: asked.to(),
+        })
     }
 
     fn open_scan(
@@ -3275,14 +3313,122 @@ fn settings_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
         if scene == "settings-end" {
             let model = &mut controller.model;
             let page = model.settings.as_mut().unwrap();
-            page.navigate(&model.view.settings, unhoard_app::RowMove::End);
+            page.navigate(&model.view, unhoard_app::RowMove::End);
         } else if scene == "settings-narrow" {
             controller.model.view.settings_notice = Some(SettingsNotice::NotSaved);
         }
         laid_out(&mut controller, size);
         pictures.push((scene, controller.model.clone()));
     }
+    for scene in [
+        "settings-journals",
+        "settings-enlarge",
+        "settings-enlarge-narrow",
+    ] {
+        let size = picture_size(scene, crate::metrics::Dpi::new(96));
+        let mut controller = journal_controller(locale, size);
+        if scene != "settings-journals" {
+            controller.change_setting(None, crate::input::Step::Act);
+        }
+        controller.model.keyboard_focus = true;
+        laid_out(&mut controller, size);
+        pictures.push((scene, controller.model.clone()));
+    }
     pictures
+}
+
+/// The settings with administrator rights, at the change journal of the first drive.
+fn journal_controller(locale: Locale, size: (u32, u32)) -> Controller {
+    let mut controller = create(
+        locale,
+        Fixture {
+            journal: Some(32 << 20),
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    open_settings(&mut controller, size);
+    until(&mut controller, |model| model.view.journals.is_some());
+    laid_out(&mut controller, size);
+    let model = &mut controller.model;
+    let page = model.settings.as_mut().unwrap();
+    page.navigate(&model.view, unhoard_app::RowMove::End);
+    // Over the heading of the ignored items, to the second journal, then to the first.
+    for _ in 0..2 {
+        page.navigate(&model.view, unhoard_app::RowMove::Up);
+    }
+    controller
+}
+
+#[test]
+fn a_change_journal_is_enlarged_only_after_a_question() {
+    use crate::{
+        chrome::Hit,
+        input::{SettingsControl, Step},
+        uia::AccessId,
+    };
+
+    let size = (600, 500);
+    let list = Focus::Settings(SettingsControl::List);
+    let close = Focus::Settings(SettingsControl::Close);
+    let reset = Focus::Settings(SettingsControl::Reset);
+    let mut controller = journal_controller(Locale::En, size);
+    let limit = |model: &Model| {
+        model.view.journals.as_ref().unwrap()[0]
+            .journal
+            .unwrap()
+            .limit
+    };
+    let rank = controller.model.settings.as_ref().unwrap().rank;
+
+    // The safe button has the focus, and leads back where the page was.
+    controller.change_setting(None, Step::Act);
+    assert_eq!(controller.model.focus, close);
+    let layout = laid_out(&mut controller, size);
+    assert_eq!(layout.focus_order(&controller.model), [list, close, reset]);
+    assert!(
+        layout.focus_hit(&controller.model, reset) == Some(Hit::Settings(SettingsControl::Reset))
+    );
+    controller.close_settings();
+    assert_eq!(controller.model.focus, list);
+    assert_eq!(controller.model.settings.as_ref().unwrap().rank, rank);
+
+    // The next size but one, which the question names.
+    controller.change_setting(None, Step::Act);
+    controller.change_setting(Some(0), Step::Less);
+    controller.change_setting(Some(0), Step::More);
+    let layout = laid_out(&mut controller, size);
+    let dpi = crate::metrics::Dpi::new(96);
+    let snapshot = accessible_picture(&controller.model, &layout, dpi, size);
+    let question = &snapshot.node(AccessId::Text(1)).unwrap().name;
+    for part in ["V:", "32.0 MiB", "128.0 MiB", "24.0 GiB"] {
+        assert!(question.contains(part), "{question}");
+    }
+    assert_eq!(limit(&controller.model), 32 << 20);
+
+    controller.reset_settings();
+    until(&mut controller, |model| {
+        model.settings.as_ref().unwrap().outcome.is_some()
+    });
+    assert_eq!(limit(&controller.model), 128 << 20);
+    let said = crate::settings::notice(&controller.model).unwrap();
+    assert!(said.contains("V:") && said.contains("128.0 MiB"), "{said}");
+    assert_eq!(controller.model.settings.as_ref().unwrap().rank, rank);
+
+    // The other drive keeps none, and has no button.
+    laid_out(&mut controller, size);
+    controller.change_setting(Some(rank + 1), Step::Act);
+    assert!(
+        controller
+            .model
+            .settings
+            .as_ref()
+            .unwrap()
+            .enlarging
+            .is_none()
+    );
+    controller.close_settings();
+    assert!(controller.model.settings.is_none());
 }
 
 #[test]
@@ -3323,7 +3469,7 @@ fn the_settings_open_over_the_page_and_give_the_focus_back() {
     let down = |controller: &mut Controller| {
         let model = &mut controller.model;
         let page = model.settings.as_mut().unwrap();
-        page.navigate(&model.view.settings, RowMove::Down);
+        page.navigate(&model.view, RowMove::Down);
         page.rank
     };
     assert_eq!(down(&mut controller), 2);
@@ -3398,7 +3544,7 @@ fn an_ignored_item_can_be_suggested_again() {
     open_settings(&mut controller, size);
     let model = &mut controller.model;
     let page = model.settings.as_mut().unwrap();
-    page.navigate(&model.view.settings, RowMove::End);
+    page.navigate(&model.view, RowMove::End);
     assert_eq!(page.scroll.first, page.scroll.end());
     assert_eq!(page.rank, page.scroll.total - 1);
     controller.change_setting(None, Step::Act);

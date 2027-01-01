@@ -1,9 +1,13 @@
 //! The page of the settings: a list with what changes each of them at its right.
 
 use unhoard_app::{
-    CheckState, RowMove,
-    settings::{Amount, SettingChange, Settings, Theme as Chosen},
-    text::{SettingsGroup, SettingsNote, TextKey, text},
+    CheckState, RowMove, ViewState,
+    change_journal::{JournalError, VolumeJournal},
+    settings::{Amount, SettingChange, Theme as Chosen},
+    text::{
+        SettingsGroup, SettingsNote, TextKey, enlarge_question, enlarge_title, enlarged,
+        format_size, journal_help, journal_name, text,
+    },
 };
 
 use crate::{
@@ -53,12 +57,17 @@ enum Item {
     Theme,
     Ask,
     Amount(Amount),
+    /// What is said in place of the change journals.
+    NoJournal(SettingsNote),
+    /// By its place among those of the volumes.
+    Journal(usize),
+    /// To what the chosen journal is to be enlarged, alone on its page.
+    NewSize,
     NothingIgnored,
     /// By its place among those that are ignored.
     Ignored(usize),
 }
 
-/// Those before the ignored items.
 const ITEMS: [Item; 15] = [
     Item::Heading(SettingsGroup::Start),
     Item::Theme,
@@ -74,59 +83,108 @@ const ITEMS: [Item; 15] = [
     Item::Amount(Amount::ProjectDays),
     Item::Amount(Amount::StillFolderSize),
     Item::Amount(Amount::StillFolderDays),
-    Item::Heading(SettingsGroup::Ignored),
+    Item::Heading(SettingsGroup::Journal),
 ];
 
-fn total(settings: &Settings) -> u64 {
-    (ITEMS.len() + settings.ignored().len().max(1)) as u64
+/// The rows of the page, from the first.
+fn items(view: &ViewState, asks: bool) -> Vec<Item> {
+    if asks {
+        return vec![Item::NewSize];
+    }
+    let mut items = ITEMS.to_vec();
+    match &view.journals {
+        _ if !view.elevated => items.push(Item::NoJournal(SettingsNote::JournalRights)),
+        None => items.push(Item::NoJournal(SettingsNote::JournalWaiting)),
+        Some(journals) if journals.is_empty() => {
+            items.push(Item::NoJournal(SettingsNote::NoJournals));
+        }
+        Some(journals) => items.extend((0..journals.len()).map(Item::Journal)),
+    }
+    items.push(Item::Heading(SettingsGroup::Ignored));
+    match view.settings.ignored().len() {
+        0 => items.push(Item::NothingIgnored),
+        ignored => items.extend((0..ignored).map(Item::Ignored)),
+    }
+    items
 }
 
-fn item(settings: &Settings, rank: u64) -> Option<Item> {
-    let rank = usize::try_from(rank).ok()?;
-    if let Some(item) = ITEMS.get(rank) {
-        return Some(*item);
-    }
-    let place = rank - ITEMS.len();
-    if place < settings.ignored().len() {
-        Some(Item::Ignored(place))
-    } else {
-        (place == 0).then_some(Item::NothingIgnored)
-    }
+/// What a control of a row does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Setting(SettingChange),
+    /// Asks to what size to enlarge this journal.
+    Enlarge(VolumeJournal),
+    /// Another size in that question.
+    NewSize(u64),
 }
 
-/// What a control of a row would change. `None` if the row has no such control, or at the end of
-/// its values.
-pub(crate) fn change(settings: &Settings, rank: u64, step: Step) -> Option<SettingChange> {
-    match (item(settings, rank)?, step) {
+/// `None` if the row has no such control, or at the end of its values.
+pub(crate) fn change(
+    view: &ViewState,
+    page: &SettingsPage,
+    rank: u64,
+    step: Step,
+) -> Option<Change> {
+    let items = items(view, page.enlarging.is_some());
+    change_of(view, page, *items.get(usize::try_from(rank).ok()?)?, step)
+}
+
+fn change_of(view: &ViewState, page: &SettingsPage, item: Item, step: Step) -> Option<Change> {
+    let settings = &view.settings;
+    let next = |place: usize| match step {
+        Step::More => Some(place + 1),
+        _ => place.checked_sub(1),
+    };
+    let change = match (item, step) {
         (Item::Theme, Step::Less | Step::More) => {
             let place = Chosen::ALL
                 .iter()
                 .position(|theme| *theme == settings.theme)?;
-            let next = if step == Step::More {
-                place + 1
-            } else {
-                place.checked_sub(1)?
-            };
-            Some(SettingChange::Theme(*Chosen::ALL.get(next)?))
+            SettingChange::Theme(*Chosen::ALL.get(next(place)?)?)
         }
-        (Item::Ask, Step::Act) => Some(SettingChange::AskForRights(!settings.ask_for_rights)),
+        (Item::Ask, Step::Act) => SettingChange::AskForRights(!settings.ask_for_rights),
         (Item::Amount(amount), Step::Less | Step::More) => {
             let next = amount.step(settings.amount(amount), step == Step::More)?;
-            Some(SettingChange::Amount(amount, next))
+            SettingChange::Amount(amount, next)
         }
         (Item::Ignored(place), Step::Act) => {
-            let path = settings.ignored().get(place)?;
-            Some(SettingChange::StopIgnoring(path.clone()))
+            SettingChange::StopIgnoring(settings.ignored().get(place)?.clone())
         }
-        _ => None,
-    }
+        (Item::Journal(place), Step::Act) => {
+            let of = view.journals.as_ref()?.get(place)?;
+            return (!of.sizes().is_empty()).then(|| Change::Enlarge(of.clone()));
+        }
+        (Item::NewSize, Step::Less | Step::More) => {
+            let asked = page.enlarging.as_ref()?;
+            let sizes = asked.of.sizes();
+            let place = sizes.iter().position(|size| *size == asked.to)?;
+            return Some(Change::NewSize(*sizes.get(next(place)?)?));
+        }
+        _ => return None,
+    };
+    Some(Change::Setting(change))
 }
 
-/// What went wrong with the settings, if anything did.
+/// What is said above the rows: the question, or else what came of the last change.
 pub(crate) fn notice(model: &Model) -> Option<String> {
-    let notice = model.view.settings_notice?;
-    let note = SettingsNote::Notice(notice);
+    let page = model.settings.as_ref()?;
+    if let Some(asked) = &page.enlarging {
+        return Some(enlarge_question(model.locale, &asked.of, asked.to));
+    }
+    let note = match &page.outcome {
+        Some(Ok((root, size))) => return Some(enlarged(model.locale, root, *size)),
+        Some(Err(error)) => SettingsNote::NotEnlarged(*error),
+        None => SettingsNote::Notice(model.view.settings_notice?),
+    };
     Some(text(model.locale, TextKey::Settings(note)))
+}
+
+/// The name of the page.
+fn title(model: &Model, page: &SettingsPage) -> String {
+    match &page.enlarging {
+        Some(asked) => enlarge_title(model.locale, &asked.of.root),
+        None => text(model.locale, TextKey::Settings(SettingsNote::Open)),
+    }
 }
 
 pub(crate) fn settings_intent(key: Key, focus: Focus) -> Option<InputIntent> {
@@ -149,6 +207,25 @@ pub(crate) struct SettingsPage {
     pub scroll: Scroll,
     pub rank: u64,
     pub return_focus: Focus,
+    /// Open in place of the settings until it is answered.
+    pub enlarging: Option<Enlarging>,
+    /// The volume whose journal is being enlarged.
+    pub waiting: Option<String>,
+    /// What came of it: the volume and the new size.
+    pub outcome: Option<Result<(String, u64), JournalError>>,
+    /// Whether the change journals were asked for since the page opened.
+    pub asked_journals: bool,
+}
+
+/// The question before a change journal is enlarged.
+#[derive(Clone)]
+pub(crate) struct Enlarging {
+    pub of: VolumeJournal,
+    /// One of its sizes.
+    pub to: u64,
+    /// Where the page was.
+    rank: u64,
+    first: u64,
 }
 
 impl SettingsPage {
@@ -158,14 +235,41 @@ impl SettingsPage {
             // Past the first heading.
             rank: 1,
             return_focus,
+            enlarging: None,
+            waiting: None,
+            outcome: None,
+            asked_journals: false,
         }
     }
 
-    /// Follows the height of the window and the number of ignored items.
-    pub fn resize(&mut self, limit: u16, settings: &Settings) {
-        let changed = (self.scroll.limit, self.scroll.total) != (limit, total(settings));
+    pub fn ask(&mut self, of: VolumeJournal) {
+        let Some(&to) = of.sizes().first() else {
+            return;
+        };
+        self.outcome = None;
+        self.enlarging = Some(Enlarging {
+            of,
+            to,
+            rank: self.rank,
+            first: self.scroll.first,
+        });
+        self.rank = 0;
+    }
+
+    /// Goes back to the settings, and gives what was asked.
+    pub fn answered(&mut self) -> Option<Enlarging> {
+        let asked = self.enlarging.take()?;
+        self.rank = asked.rank;
+        self.scroll.first = asked.first;
+        Some(asked)
+    }
+
+    /// Follows the height of the window and the number of rows.
+    pub fn resize(&mut self, limit: u16, view: &ViewState) {
+        let total = items(view, self.enlarging.is_some()).len() as u64;
+        let changed = (self.scroll.limit, self.scroll.total) != (limit, total);
         self.scroll.limit = limit;
-        self.scroll.total = total(settings);
+        self.scroll.total = total;
         self.rank = self.rank.min(self.scroll.total - 1);
         if changed {
             self.scroll.move_to(self.scroll.first);
@@ -173,9 +277,10 @@ impl SettingsPage {
         }
     }
 
-    pub fn navigate(&mut self, settings: &Settings, movement: RowMove) {
+    pub fn navigate(&mut self, view: &ViewState, movement: RowMove) {
+        let items = items(view, self.enlarging.is_some());
         let limit = u64::from(self.scroll.limit.max(1));
-        let last = total(settings) - 1;
+        let last = items.len() as u64 - 1;
         let rank = match movement {
             RowMove::Up => self.rank.saturating_sub(1),
             RowMove::Down => self.rank + 1,
@@ -187,7 +292,7 @@ impl SettingsPage {
         }
         .min(last);
         let up = matches!(movement, RowMove::Up | RowMove::PageUp);
-        self.rank = match item(settings, rank) {
+        self.rank = match items.get(rank as usize) {
             // There is nothing to change in a heading.
             Some(Item::Heading(_)) if up && rank > 0 => rank - 1,
             Some(Item::Heading(_)) => rank + 1,
@@ -196,8 +301,9 @@ impl SettingsPage {
         self.reveal();
     }
 
-    pub fn choose(&mut self, settings: &Settings, rank: u64) {
-        if !matches!(item(settings, rank), None | Some(Item::Heading(_))) {
+    pub fn choose(&mut self, view: &ViewState, rank: u64) {
+        let items = items(view, self.enlarging.is_some());
+        if !matches!(items.get(rank as usize), None | Some(Item::Heading(_))) {
             self.rank = rank;
         }
     }
@@ -221,7 +327,7 @@ enum Control {
     /// The value, between what makes it less and more.
     Value(String),
     Check(bool),
-    Remove(String),
+    Button(String),
 }
 
 struct Row {
@@ -231,7 +337,7 @@ struct Row {
     control: Control,
 }
 
-fn row(model: &Model, item: Item) -> Row {
+fn row(model: &Model, page: &SettingsPage, item: Item) -> Row {
     let settings = &model.view.settings;
     let say = |note| text(model.locale, TextKey::Settings(note));
     let (name, below, control) = match item {
@@ -255,6 +361,34 @@ fn row(model: &Model, item: Item) -> Row {
             say(SettingsNote::AmountHelp(amount)),
             Control::Value(say(SettingsNote::Value(amount, settings.amount(amount)))),
         ),
+        Item::NoJournal(note) => {
+            let (name, below) = match note {
+                SettingsNote::NoJournals => (say(note), String::new()),
+                _ => (say(SettingsNote::JournalSize), say(note)),
+            };
+            (name, below, Control::None)
+        }
+        Item::Journal(place) => {
+            let of = &model.view.journals.as_ref().expect("its row")[place];
+            let below = match of.journal {
+                Ok(journal) => journal_help(model.locale, journal),
+                Err(JournalError::Absent) => say(SettingsNote::JournalAbsent),
+                Err(_) => say(SettingsNote::JournalUnread),
+            };
+            let control = match of.journal {
+                Ok(_) => Control::Button(say(SettingsNote::Enlarge)),
+                Err(_) => Control::None,
+            };
+            (journal_name(model.locale, &of.root), below, control)
+        }
+        Item::NewSize => {
+            let to = page.enlarging.as_ref().map_or(0, |asked| asked.to);
+            (
+                say(SettingsNote::NewSize),
+                say(SettingsNote::NewSizeHelp),
+                Control::Value(format_size(model.locale, to)),
+            )
+        }
         Item::NothingIgnored => (
             say(SettingsNote::NothingIgnored),
             say(SettingsNote::NothingIgnoredHelp),
@@ -268,7 +402,7 @@ fn row(model: &Model, item: Item) -> Row {
                     .unwrap_or(path)
                     .to_owned(),
                 path.clone(),
-                Control::Remove(say(SettingsNote::StopIgnoring)),
+                Control::Button(say(SettingsNote::StopIgnoring)),
             )
         }
     };
@@ -291,11 +425,26 @@ pub(crate) struct SettingsLayout {
     close: Rect,
     reset: Rect,
     can_reset: bool,
-    remove_width: f32,
+    /// Those of the two buttons, which answer the question while there is one.
+    close_note: SettingsNote,
+    reset_note: SettingsNote,
+    button_width: f32,
 }
 
 impl SettingsLayout {
-    pub fn new(bounds: Rect, dpi: Dpi, model: &Model, measure: &mut Text) -> Self {
+    pub fn new(
+        bounds: Rect,
+        dpi: Dpi,
+        model: &Model,
+        page: &SettingsPage,
+        measure: &mut Text,
+    ) -> Self {
+        let asks = page.enlarging.is_some();
+        let (close_note, reset_note) = if asks {
+            (SettingsNote::CancelEnlarge, SettingsNote::EnlargeNow)
+        } else {
+            (SettingsNote::Close, SettingsNote::Reset)
+        };
         let title = line(bounds, 0.0, 32.0);
         let notice_lines: Vec<_> = notice(model)
             .iter()
@@ -317,9 +466,10 @@ impl SettingsLayout {
             width.min(most)
         };
         let half = (bounds.width() - GAP) / 2.0;
-        let close_width = width(SettingsNote::Close, half).max(100.0);
-        let reset_width = width(SettingsNote::Reset, half);
-        let remove_width = width(SettingsNote::StopIgnoring, half);
+        let close_width = width(close_note, half).max(100.0);
+        let reset_width = width(reset_note, half);
+        let button_width =
+            width(SettingsNote::StopIgnoring, half).max(width(SettingsNote::Enlarge, half));
         let buttons = Rect {
             top: bounds.bottom - BUTTON,
             ..bounds
@@ -348,20 +498,23 @@ impl SettingsLayout {
                 left: bounds.right - reset_width,
                 ..buttons
             },
-            can_reset: !model.view.settings.is_initial(),
-            remove_width,
+            can_reset: asks || !model.view.settings.is_initial(),
+            close_note,
+            reset_note,
+            button_width,
         }
     }
 
     fn rows<'a>(
         &'a self,
         model: &'a Model,
-        page: &SettingsPage,
+        page: &'a SettingsPage,
     ) -> impl Iterator<Item = (u64, Rect, Row)> + use<'a> {
         let first = page.scroll.first;
+        let items = items(&model.view, page.enlarging.is_some());
         (0..self.limit).map_while(move |slot| {
             let rank = first + u64::from(slot);
-            let item = item(&model.view.settings, rank)?;
+            let item = *items.get(rank as usize)?;
             let rect = line(
                 self.body,
                 f32::from(slot) * self.row_height,
@@ -371,7 +524,7 @@ impl SettingsLayout {
                 right: rect.right - TRACK,
                 ..rect
             };
-            Some((rank, rect, row(model, item)))
+            Some((rank, rect, row(model, page, item)))
         })
     }
 
@@ -400,7 +553,7 @@ impl SettingsLayout {
                 ]
             }
             Control::Check(_) => vec![(Step::Act, place(right - CHECK, right, CHECK))],
-            Control::Remove(_) => vec![(Step::Act, place(right - self.remove_width, right, STEP))],
+            Control::Button(_) => vec![(Step::Act, place(right - self.button_width, right, STEP))],
         }
     }
 
@@ -450,7 +603,7 @@ impl SettingsLayout {
             .controls(rect, &row.control)
             .into_iter()
             .find(|(_, place)| place.inset(-spare, -spare).contains(point))?;
-        change(&model.view.settings, at, step).map(|_| Hit::Setting(at, step))
+        change(&model.view, page, at, step).map(|_| Hit::Setting(at, step))
     }
 
     /// All the words of a row that has no room for them.
@@ -465,7 +618,7 @@ impl SettingsLayout {
         let (_, rect, row) = self.rows(model, page).find(|(rank, ..)| *rank == at)?;
         let width = measure.width(&row.name).max(measure.width(&row.below));
         let words = self.words(rect, &row.control);
-        (words.contains(point) && width > words.width()).then(|| Help {
+        (!row.heading && words.contains(point) && width > words.width()).then(|| Help {
             anchor: rect,
             message: format!("{}\n{}", row.name, row.below),
         })
@@ -482,7 +635,7 @@ impl SettingsLayout {
         let say = |note| text(model.locale, TextKey::Settings(note));
         let hovered = pointer.point.and_then(|point| self.hit(model, page, point));
         gfx.styled(
-            &say(SettingsNote::Open),
+            &title(model, page),
             self.title,
             TextStyle::Title,
             theme.text,
@@ -509,14 +662,14 @@ impl SettingsLayout {
             (
                 SettingsControl::Close,
                 self.close,
-                SettingsNote::Close,
+                self.close_note,
                 true,
                 Emphasis::Default,
             ),
             (
                 SettingsControl::Reset,
                 self.reset,
-                SettingsNote::Reset,
+                self.reset_note,
                 self.can_reset,
                 Emphasis::Plain,
             ),
@@ -555,7 +708,7 @@ impl SettingsLayout {
         gfx.text(&row.below, line(words, 24.0, LINE), theme.secondary)?;
         let controls = self.controls(rect, &row.control);
         for (step, place) in &controls {
-            let enabled = change(&model.view.settings, rank, *step).is_some();
+            let enabled = change(&model.view, page, rank, *step).is_some();
             let hit = Hit::Setting(rank, *step);
             let visual = Visual::new(hit, enabled, hovered, pointer.pressed);
             let label = match (&row.control, step) {
@@ -568,7 +721,7 @@ impl SettingsLayout {
                     paint_check(gfx, *place, &check, theme);
                     continue;
                 }
-                (Control::Remove(label), _) => label.as_str(),
+                (Control::Button(label), _) => label.as_str(),
                 (_, Step::Less) => "−",
                 _ => "+",
             };
@@ -592,7 +745,7 @@ impl SettingsLayout {
         screen: impl Fn(Rect) -> AccessBounds,
     ) -> Vec<AccessNode> {
         let say = |note| text(model.locale, TextKey::Settings(note));
-        let title = say(SettingsNote::Open);
+        let title = title(model, page);
         let mut nodes = vec![AccessNode::new(
             AccessId::Text(0),
             AccessKind::Text,
@@ -635,7 +788,7 @@ impl SettingsLayout {
             for (step, place) in self.controls(rect, &row.control) {
                 let (kind, name) = match (&row.control, step) {
                     (Control::Check(_), _) => (AccessKind::CheckBox, row.name.clone()),
-                    (Control::Remove(label), _) => {
+                    (Control::Button(label), _) => {
                         (AccessKind::Button, format!("{label}: {}", row.name))
                     }
                     (_, Step::Less) => (
@@ -650,7 +803,7 @@ impl SettingsLayout {
                 let step_id = AccessId::SettingsStep(rank, step);
                 let mut node = AccessNode::new(step_id, kind, name, screen(place));
                 node.parent = id;
-                node.enabled = change(&model.view.settings, rank, step).is_some();
+                node.enabled = change(&model.view, page, rank, step).is_some();
                 if let Control::Check(on) = row.control {
                     node.check = if on {
                         CheckState::Checked
@@ -662,16 +815,11 @@ impl SettingsLayout {
             }
         }
         for (control, rect, note, enabled) in [
-            (
-                SettingsControl::Close,
-                self.close,
-                SettingsNote::Close,
-                true,
-            ),
+            (SettingsControl::Close, self.close, self.close_note, true),
             (
                 SettingsControl::Reset,
                 self.reset,
-                SettingsNote::Reset,
+                self.reset_note,
                 self.can_reset,
             ),
         ] {

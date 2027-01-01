@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use unhoard_actions::{History, Irrevocable, Place, Request, read_journal};
+use unhoard_app::change_journal::{ChangeJournal, Enlargement, JournalError, VolumeJournal};
 use unhoard_app::display::printable;
 use unhoard_app::duplicates::{Finder, Previewer};
 use unhoard_app::host::{
@@ -45,6 +46,7 @@ use crate::app_suggest::{ScannedRoot, WinSuggester};
 use crate::display::{disk, joined, local_date};
 use crate::fingerprints::Fingerprints;
 use crate::locate::loses_a_name;
+use crate::ntfs::journal_size::{change_journal, enlarge_change_journal};
 use crate::scanner::{NtfsScanner, Target};
 use crate::settings::SettingsFile;
 use crate::store::{
@@ -506,6 +508,35 @@ impl Host for WinHost {
             Some(file) => Box::new(file),
             None => Box::new(NoStore),
         }
+    }
+
+    fn change_journals(&mut self) -> Vec<VolumeJournal> {
+        let mut journals: Vec<_> = self
+            .choices
+            .iter()
+            .filter(|(_, choice)| choice.volume.file_system == "NTFS")
+            .filter(|(_, choice)| choice.volume.kind != DriveKind::Network)
+            .map(|(&key, choice)| {
+                let now = self.chosen_volume(key);
+                VolumeJournal {
+                    volume: key,
+                    root: shown_root(&choice.volume.root),
+                    free: now.as_ref().map_or(0, |(volume, _)| volume.free),
+                    journal: now
+                        .map_err(|_| JournalError::Changed)
+                        .and_then(|(volume, _)| change_journal(&volume.root)),
+                }
+            })
+            .collect();
+        journals.sort_by(|a, b| a.root.cmp(&b.root));
+        journals
+    }
+
+    fn enlarge_journal(&mut self, asked: &Enlargement) -> Result<ChangeJournal, JournalError> {
+        let (volume, _) = self
+            .chosen_volume(asked.volume())
+            .map_err(|_| JournalError::Changed)?;
+        enlarge_change_journal(&volume.root, asked, volume.free)
     }
 
     fn action_history(&self) -> Result<History, HostError> {

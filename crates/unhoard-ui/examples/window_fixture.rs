@@ -7,6 +7,7 @@ use unhoard_actions::{
 };
 #[cfg(windows)]
 use unhoard_app::{
+    change_journal::{ChangeJournal, Enlargement, JournalError, VolumeJournal},
     display::display_name,
     host::{
         Host, HostError, LocalDateTime, OpenedScan, ScanSignals, ScanTarget, SkippedVolume,
@@ -42,16 +43,22 @@ use windows_sys::Win32::UI::HiDpi::{
 
 #[cfg(windows)]
 fn main() -> io::Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    // As if the window had administrator rights.
+    let admin = args.pop_if(|last| last == "--admin").is_some();
     let locale = match args.as_slice() {
         [] => Locale::En,
         [flag, locale] if flag == "--locale" && locale == "en" => Locale::En,
         [flag, locale] if flag == "--locale" && locale == "it" => Locale::It,
-        _ => return Err(io::Error::other("usage: window_fixture [--locale it|en]")),
+        _ => {
+            return Err(io::Error::other(
+                "usage: window_fixture [--locale it|en] [--admin]",
+            ));
+        }
     };
     // SAFETY: No window exists yet. The program itself has this in its manifest, which examples lack.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    unhoard_ui::run_window(fixture_host(), locale)
+    unhoard_ui::run_window(fixture_host(admin), locale)
 }
 
 #[cfg(not(windows))]
@@ -67,6 +74,8 @@ struct Fixture {
     /// What the last action put in the simulated Bin, and what that did not take.
     last: Vec<FinalItem>,
     history: History,
+    /// How far a change journal can grow, if the window is to have administrator rights.
+    journal: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -80,8 +89,9 @@ const DRIVES: [(&str, &str, &str); 3] = [
 ];
 
 #[cfg(windows)]
-fn fixture_host() -> Box<dyn Host> {
+fn fixture_host(admin: bool) -> Box<dyn Host> {
     Box::new(Fixture {
+        journal: admin.then_some(32 << 20),
         history: review::history(),
         ..Fixture::default()
     })
@@ -161,7 +171,42 @@ impl Host for Fixture {
     }
 
     fn is_elevated(&self) -> bool {
-        false
+        self.journal.is_some()
+    }
+
+    fn change_journals(&mut self) -> Vec<VolumeJournal> {
+        let of = |key, root: &str, journal| VolumeJournal {
+            volume: VolumeKey::new(key),
+            root: root.into(),
+            free: 24 << 30,
+            journal,
+        };
+        vec![
+            of(
+                0,
+                "V:",
+                Ok(ChangeJournal {
+                    id: 1,
+                    limit: self.journal.unwrap_or(0),
+                }),
+            ),
+            of(1, "W:", Err(JournalError::Absent)),
+        ]
+    }
+
+    fn enlarge_journal(&mut self, asked: &Enlargement) -> Result<ChangeJournal, JournalError> {
+        asked.check(
+            ChangeJournal {
+                id: 1,
+                limit: self.journal.unwrap_or(0),
+            },
+            24 << 30,
+        )?;
+        self.journal = Some(asked.to());
+        Ok(ChangeJournal {
+            id: 1,
+            limit: asked.to(),
+        })
     }
 
     fn open_scan(

@@ -22,7 +22,7 @@ use crate::{
     grid::{PageWindow, Scroll},
     input::{Focus, next_sort},
     review::{Review, ReviewControl, ReviewInput, ReviewWork, StopRequest},
-    settings::{self, SettingsControl, SettingsPage, Step},
+    settings::{self, Change, SettingsControl, SettingsPage, Step},
     side::{PageId, Side, SideList, SidePage, Tab},
     suggestions,
 };
@@ -697,6 +697,13 @@ impl Model {
             } if self.view.settings_notice.is_none() => {
                 self.selection_notice = Some(will_ignore(self.locale, name));
             }
+            Event::JournalEnlarged(result) => {
+                if let Some(page) = &mut self.settings
+                    && let Some(root) = page.waiting.take()
+                {
+                    page.outcome = Some(result.map(|journal| (root, journal.limit)));
+                }
+            }
             Event::Covered(message) => self.selection_notice = Some(message.clone()),
             Event::ReviewPage(_) => {
                 if let Some(review) = &mut self.review {
@@ -1129,10 +1136,18 @@ impl Controller {
         if model.uncovered() {
             model.settings = Some(SettingsPage::new(model.focus));
             model.focus = Focus::Settings(SettingsControl::List);
+            self.ask_journals();
         }
     }
 
+    /// From the question it goes back to the settings.
     pub fn close_settings(&mut self) {
+        if let Some(page) = &mut self.model.settings
+            && page.answered().is_some()
+        {
+            self.model.focus = Focus::Settings(SettingsControl::List);
+            return;
+        }
         if let Some(page) = self.model.settings.take() {
             self.model.focus = page.return_focus;
             self.app.dismiss_settings_notice();
@@ -1148,16 +1163,54 @@ impl Controller {
             return;
         };
         page.rank = rank.unwrap_or(page.rank);
-        if let Some(change) = settings::change(&model.view.settings, page.rank, step) {
-            self.apply_setting(change);
+        match settings::change(&model.view, page, page.rank, step) {
+            Some(Change::Setting(change)) => self.apply_setting(change),
+            Some(Change::Enlarge(of)) => {
+                page.ask(of);
+                // The button that changes nothing is the one a key finds.
+                model.focus = Focus::Settings(SettingsControl::Close);
+            }
+            Some(Change::NewSize(size)) => {
+                if let Some(asked) = &mut page.enlarging {
+                    asked.to = size;
+                }
+            }
+            None => {}
         }
     }
 
+    /// The other button of the page: the initial values, or the yes to its question.
     pub fn reset_settings(&mut self) {
-        self.apply_setting(SettingChange::Reset);
+        let Some(page) = &mut self.model.settings else {
+            return;
+        };
+        let Some(asked) = page.answered() else {
+            return self.apply_setting(SettingChange::Reset);
+        };
+        self.model.focus = Focus::Settings(SettingsControl::List);
+        if let Some(enlargement) = asked.of.enlarge(asked.to) {
+            page.waiting = Some(asked.of.root);
+            self.command(Command::EnlargeJournal(enlargement));
+        }
+    }
+
+    /// Asks once for the change journals, when nothing keeps the worker.
+    fn ask_journals(&mut self) {
+        let model = &mut self.model;
+        let can_ask = model.view.elevated && model.listed && !model.cancellable();
+        if let Some(page) = &mut model.settings
+            && can_ask
+            && !page.asked_journals
+        {
+            page.asked_journals = true;
+            self.command(Command::ChangeJournals);
+        }
     }
 
     fn apply_setting(&mut self, change: SettingChange) {
+        if let Some(page) = &mut self.model.settings {
+            page.outcome = None;
+        }
         self.app.change_setting(change);
         let view = self.app.view();
         let shown = &mut self.model.view;
@@ -1651,6 +1704,7 @@ impl Controller {
             self.model.refresh_pending = false;
             self.refresh(RefreshTrigger::Manual, now);
         }
+        self.ask_journals();
         self.seek();
         (dirty, remaining == 0, shell)
     }

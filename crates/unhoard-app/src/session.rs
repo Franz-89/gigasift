@@ -8,6 +8,7 @@ use std::thread::Thread;
 
 use unhoard_core::scan::{FullScanReason, Method, Progress};
 
+use crate::change_journal::{ChangeJournal, Enlargement, JournalError, VolumeJournal};
 use crate::duplicates::{CopyId, Duplicates, DuplicatesId, FindStep, Picture};
 use crate::host::{Host, LocalDateTime, ScanTarget, VolumeListing};
 use crate::journal::JournalPage;
@@ -76,6 +77,9 @@ pub enum Command {
         viewport: Viewport,
     },
     CloseJournal(ReviewId),
+    /// Reads how far the change journals of the volumes can grow.
+    ChangeJournals,
+    EnlargeJournal(Enlargement),
     /// Looks for suggestions in the live scan, beside everything else.
     Suggest {
         limit: u16,
@@ -311,6 +315,8 @@ pub enum Event {
     },
     ResultPage(ResultPage),
     JournalPage(JournalPage),
+    ChangeJournals(Vec<VolumeJournal>),
+    JournalEnlarged(Result<ChangeJournal, JournalError>),
     Suggestions {
         id: SuggestId,
         state: Suggestions,
@@ -386,6 +392,8 @@ pub struct ViewState {
     pub no_scan_to_show: bool,
     pub settings: Arc<Settings>,
     pub settings_notice: Option<SettingsNotice>,
+    /// Of the volumes that can have one, once asked.
+    pub journals: Option<Vec<VolumeJournal>>,
 }
 
 impl ViewState {
@@ -897,6 +905,8 @@ impl WindowApp {
                 Event::ActionSpace
                 | Event::Volumes { .. }
                 | Event::JournalPage(_)
+                | Event::ChangeJournals(_)
+                | Event::JournalEnlarged(_)
                 | Event::Ignored { .. }
                 | Event::SettingsSaved(_)
                 | Event::Stopped => {
@@ -1137,7 +1147,8 @@ impl WindowApp {
                 }
             }
             Event::ResultPage(page) => self.view.result = Some(page.clone()),
-            Event::JournalPage(_) => {}
+            Event::JournalPage(_) | Event::JournalEnlarged(_) => {}
+            Event::ChangeJournals(journals) => self.view.journals = Some(journals.clone()),
             Event::Suggestions { state, .. } => self.view.suggestions = state.clone(),
             Event::Duplicates { state, .. } => self.view.duplicates = state.clone(),
             Event::SaveFinished { saved_at, warning } => {

@@ -1031,6 +1031,11 @@ impl Worker<'_> {
         }
     }
 
+    fn emit_change_journals(&mut self) {
+        let journals = self.host.change_journals();
+        self.events.emit(0, Event::ChangeJournals(journals));
+    }
+
     fn emit_journal(&self, id: ReviewId, viewport: Viewport) {
         if let Some((_, history)) = self.journal.as_ref().filter(|(open, _)| *open == id) {
             let date = |seconds| self.host.local_date(seconds);
@@ -1077,6 +1082,13 @@ impl Worker<'_> {
             Command::JournalPage { id, viewport } => self.emit_journal(id, viewport),
             Command::CloseJournal(id) => {
                 self.journal.take_if(|(open, _)| *open == id);
+            }
+            Command::ChangeJournals => self.emit_change_journals(),
+            Command::EnlargeJournal(asked) => {
+                let result = self.host.enlarge_journal(&asked);
+                // First how they are now, so that what is said of it finds them right.
+                self.emit_change_journals();
+                self.events.emit(0, Event::JournalEnlarged(result));
             }
             Command::Suggest { limit } if action.session == self.session => {
                 let id = action.suggest_id.expect("suggest id");

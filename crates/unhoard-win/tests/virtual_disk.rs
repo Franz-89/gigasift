@@ -34,7 +34,10 @@ use std::time::{Duration, SystemTime};
 
 use unhoard_actions::{Deletion, Failure, Kind, State};
 use unhoard_app::{
-    Command as WindowCommand, Event, Submit, WindowApp, host::ScanTarget, start_worker,
+    Command as WindowCommand, Event, Submit, WindowApp,
+    change_journal::{ChangeJournal, JournalError, VolumeJournal},
+    host::{Host, ScanTarget},
+    start_worker,
     text::Locale,
 };
 use unhoard_archive::{Platform, survey};
@@ -1348,6 +1351,93 @@ fn window_host_refresh_matches_a_full_scan() {
         "the window run without administrator rights failed"
     );
     assert!(!store_root.try_exists().unwrap());
+}
+
+#[test]
+#[ignore = "needs a virtual disk, made only in CI"]
+fn the_change_journal_only_grows() {
+    let (root, volume) = drive();
+    assert_eq!(volume.file_system, "NTFS");
+    let mut host = WinHost::with_store(None);
+    host.volumes();
+    let letter = root.to_str().unwrap()[..2].to_owned();
+    let mut shown = || {
+        let mut journals = host.change_journals().into_iter();
+        journals.find(|of| of.root.starts_with(&letter)).unwrap()
+    };
+    if env::args().any(|argument| argument == AS_STANDARD_USER) {
+        assert!(!is_elevated());
+        assert_eq!(shown().journal, Err(JournalError::Denied));
+        std::process::exit(PASSED as i32);
+    }
+
+    if query_journal().is_ok() {
+        delete_journal();
+    }
+    assert_eq!(shown().journal, Err(JournalError::Absent));
+    assert!(shown().sizes().is_empty());
+
+    create_journal();
+    let _journal = WindowJournal;
+    let id = journal().UsnJournalID;
+    let before = shown();
+    let limit = 64 << 20;
+    assert_eq!(before.journal, Ok(ChangeJournal { id, limit }));
+    assert_eq!(before.sizes()[0], 128 << 20);
+
+    let store_root = root.join("journal-store");
+    let _store_guard = WindowTestFolder(store_root.clone());
+    let store = || {
+        Some(Store {
+            dir: store_root.join("scans"),
+        })
+    };
+    let mut worker = open_window_volume(&root, store(), Method::FileIndex);
+    window_event(worker.app.as_mut().unwrap(), &worker.wake, |event| {
+        matches!(event, Event::SaveFinished { warning: None, .. })
+    });
+    drop(worker);
+
+    // What was shown is not what is there, or is smaller than it.
+    let forged = VolumeJournal {
+        journal: Ok(ChangeJournal {
+            id,
+            limit: 32 << 20,
+        }),
+        ..before.clone()
+    };
+    let refused = forged.enlarge(64 << 20).unwrap();
+    assert_eq!(host.enlarge_journal(&refused), Err(JournalError::Changed));
+    assert_eq!(journal().MaximumSize, limit);
+
+    let asked = before.enlarge(128 << 20).unwrap();
+    let limit = 128 << 20;
+    assert_eq!(
+        host.enlarge_journal(&asked),
+        Ok(ChangeJournal { id, limit })
+    );
+    let now = journal();
+    assert_eq!((now.UsnJournalID, now.MaximumSize), (id, limit));
+    assert_eq!(host.enlarge_journal(&asked), Err(JournalError::Changed));
+    assert_eq!(journal().MaximumSize, limit);
+
+    // The saved scan is brought up to date, not made again.
+    write_data(root.join("after-enlarging.bin"), 8192);
+    flush(&root);
+    let worker = open_window_volume(&root, store(), Method::FileIndex);
+    let scan = worker.app.as_ref().unwrap().view().scan.unwrap();
+    assert_eq!(scan.full_scan_reason, None);
+    drop(worker);
+    fs::remove_file(root.join("after-enlarging.bin")).unwrap();
+
+    let code = run_with_token(
+        &restricted_token(),
+        &format!(
+            "--exact the_change_journal_only_grows --ignored --nocapture --skip {AS_STANDARD_USER}"
+        ),
+        Duration::from_secs(60),
+    );
+    assert_eq!(code, PASSED, "the run without administrator rights failed");
 }
 
 /// A drive letter or a share that stands for a folder of the test disk, until this is dropped.
