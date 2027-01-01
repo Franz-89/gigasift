@@ -18,6 +18,7 @@ use unhoard_app::removal::{
     FollowUp, FollowUpDetails, RemovalConsent, RemovalError, RemovalMode, RemovalResult,
     ReviewDetails, run_follow_up, run_window_removal,
 };
+use unhoard_app::suggest::Suggester;
 use unhoard_core::scan::{
     FullScanReason, Method, Progress, Refresh, ScanError, ScanOutcome, Scanner,
 };
@@ -32,9 +33,10 @@ use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 use crate::act::places::system::{names_volume, same_name};
 use crate::act::{
-    ChangedRoot, Operated, Receipt, WinPlatform, item::Mark, journal_path, places::protected_places,
+    ChangedRoot, Operated, Receipt, WinPlatform, journal_path, places::protected_places,
 };
 use crate::app_actions::WindowsActions;
+use crate::app_suggest::{ScannedRoot, WinSuggester};
 use crate::display::{disk, joined, local_date};
 use crate::locate::loses_a_name;
 use crate::scanner::{NtfsScanner, Target};
@@ -62,7 +64,7 @@ impl Choice {
 pub struct WinHost {
     store: Option<Store>,
     choices: HashMap<VolumeKey, Choice>,
-    scanned_root: Option<(u64, Mark)>,
+    scanned_root: Option<ScannedRoot>,
     last_operation: Option<Operated<Receipt>>,
     #[cfg(feature = "test-hooks")]
     test: Option<TestIo>,
@@ -170,7 +172,7 @@ impl WinHost {
         progress: &Progress,
         previous_serial: Option<u64>,
         run: impl FnOnce(&Target) -> Result<(Opened, SaveHistory), HostError>,
-    ) -> Result<(OpenedScan, Option<(u64, Mark)>), HostError> {
+    ) -> Result<(OpenedScan, Option<ScannedRoot>), HostError> {
         check_cancelled(progress)?;
         let result = (|| {
             let target = match choice {
@@ -193,7 +195,11 @@ impl WinHost {
             #[cfg(not(feature = "test-hooks"))]
             let mark = WinPlatform::read_root_mark(target.root()).ok();
             let (opened, save_history) = run(&target)?;
-            let mark = mark.map(|mark| (opened.outcome.tree.number(), mark));
+            let scanned = mark.map(|mark| ScannedRoot {
+                tree: opened.outcome.tree.number(),
+                mark,
+                path: target.root().to_owned(),
+            });
             check_cancelled(progress)?;
 
             let used_bytes = if let ScanTarget::Volume { key } = choice {
@@ -219,7 +225,7 @@ impl WinHost {
                     save_due: matches!(choice, ScanTarget::Volume { .. }) && opened.save_due,
                     save_history,
                 },
-                mark,
+                scanned,
             ))
         })();
         check_cancelled(progress)?;
@@ -264,7 +270,10 @@ impl WinHost {
                 RemovalError::Unavailable
             }
         })?;
-        if self.scanned_root != Some((outcome.tree.number(), platform.root_mark())) {
+        let known = self.scanned_root.as_ref().is_some_and(|scanned| {
+            scanned.tree == outcome.tree.number() && scanned.mark == platform.root_mark()
+        });
+        if !known {
             return Err(RemovalError::SourceChanged);
         }
         let places =
@@ -451,6 +460,10 @@ impl Host for WinHost {
             review,
             &mut self.last_operation,
         )
+    }
+
+    fn suggester(&self) -> Box<dyn Suggester> {
+        Box::new(WinSuggester(self.scanned_root.clone()))
     }
 
     fn action_history(&self) -> Result<History, HostError> {

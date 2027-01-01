@@ -11,6 +11,7 @@ compile_error!(
 pub mod act;
 pub mod app_actions;
 pub mod app_host;
+mod app_suggest;
 pub mod display;
 pub mod elevation;
 pub mod facts;

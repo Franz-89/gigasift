@@ -308,6 +308,98 @@ fn window_flow_moves_zips_and_frees_only_its_receipts() {
     assert_eq!((report.can_free, report.in_bin), (0, 0));
 }
 
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn a_suggested_item_that_changed_or_is_open_stays() {
+    use unhoard_app::host::Host;
+    use unhoard_app::removal::{RemovalConsent, RemovalMode};
+    use unhoard_app::suggest::settle;
+    use unhoard_rules::RuleId;
+
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let month = std::time::Duration::from_secs(60 * 86_400);
+    let projects = ["changed", "open", "still"].map(|name| {
+        let project = folder.join(name);
+        let packages = project.join("node_modules");
+        fs::create_dir_all(packages.join("left-pad")).unwrap();
+        for file in ["package.json", "package-lock.json"] {
+            written(project.join(file), 8192);
+        }
+        written(packages.join("left-pad").join("index.js"), 65_536)
+    });
+    let mut parts = vec![folder.clone()];
+    while let Some(part) = parts.pop() {
+        if part.is_dir() {
+            parts.extend(
+                fs::read_dir(&part)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        }
+        let mut options = fs::OpenOptions::new();
+        // `FILE_FLAG_BACKUP_SEMANTICS`, without which no folder is opened.
+        let options = options.write(true).custom_flags(0x0200_0000);
+        let then = std::time::SystemTime::now() - month;
+        options.open(&part).unwrap().set_modified(then).unwrap();
+    }
+
+    let mut window = Window::new(&disk, &folder);
+    let found = {
+        let suggester = window.host.suggester();
+        let facts = suggester.facts(&window.scan, Arc::default()).unwrap();
+        let tree = &window.scan.outcome.as_ref().unwrap().tree;
+        settle(
+            tree,
+            |answers| facts.suggest(tree, answers),
+            |nodes, until| facts.answers_in_use(tree, nodes, until),
+            |question, until| facts.answer(tree, question, until, &Progress::default()),
+            std::time::Instant::now,
+            || false,
+        )
+        .unwrap()
+    };
+    let [suggestion] = &found.outcome.suggestions[..] else {
+        panic!("{:?}", found.outcome.suggestions);
+    };
+    assert_eq!(suggestion.rule, RuleId::Regenerable);
+    assert_eq!(suggestion.nodes.len(), 3);
+
+    let [changed, open, still] = projects;
+    fs::write(&changed, "newer").unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&open)
+        .unwrap();
+    let requests: Vec<_> = suggestion
+        .nodes
+        .iter()
+        .map(|&node| Request {
+            node,
+            choice: Choice::Recycle,
+        })
+        .collect();
+    let report = window
+        .host
+        .remove(
+            &mut window.scan,
+            &requests,
+            RemovalMode::Recycle,
+            Arc::default(),
+            &mut |_| Some(RemovalConsent::confirmed_by_user()),
+        )
+        .unwrap()
+        .unwrap();
+    drop(held);
+    assert_eq!((report.completed, report.undone), (1, 2));
+    assert_eq!(fs::read(&changed).unwrap(), b"newer");
+    assert_eq!(fs::read(&open).unwrap().len(), 65_536);
+    let packages = still.ancestors().nth(2).unwrap().to_owned();
+    assert!(!there(&packages) && there(packages.parent().unwrap()));
+    assert_eq!(disk.fate(&[packages]), Fate::in_bin(1));
+}
+
 /// A folder of the disk, scanned.
 struct Scanned {
     folder: PathBuf,

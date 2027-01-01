@@ -191,7 +191,6 @@ pub trait Host: Send + 'static {
     /// Path parts, root first, for display with invisible characters made visible.
     fn display_path(&self, parts: &[Vec<u8>]) -> String;
 
-    /// The local date and time at `unix_seconds`, if it can be represented.
     /// Who answers the rules, on a thread beside the one of the host.
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(NoSuggester)
@@ -202,5 +201,6 @@ pub trait Host: Send + 'static {
         Err(HostError::Unsupported("no journal".into()))
     }
 
+    /// The local date and time at `unix_seconds`, if it can be represented.
     fn local_date(&self, unix_seconds: i64) -> Option<LocalDateTime>;
 }
