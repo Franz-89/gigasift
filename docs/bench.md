@@ -9,7 +9,7 @@ cargo xtask bench C:
 ```
 
 `C:` is the root of the local NTFS drive to measure. The command builds the release of
-`unhoard` and runs it as a new process for every measure. It does one round that is reported
+`gigasift` and runs it as a new process for every measure. It does one round that is reported
 apart and then six measured ones; `--rounds N` changes the six, and an even number keeps the two
 orders balanced. Progress goes to standard error, the results to standard output as Markdown
 tables, with no names of files or folders.
@@ -26,8 +26,8 @@ that other users of the PC cannot change.
 
 ### What it writes
 
-- Everything goes in one new folder, `unhoard-bench-*`, at the root of the measured drive, never
-  in the temporary folder or in `%LOCALAPPDATA%\Unhoard`: the saved scans and the 10,000 small
+- Everything goes in one new folder, `gigasift-bench-*`, at the root of the measured drive, never
+  in the temporary folder or in `%LOCALAPPDATA%\Gigasift`: the saved scans and the 10,000 small
   files.
 - From the moment it exists only administrators and SYSTEM can change that folder; a drive whose
   root lets others delete what is in it would let them move it, so nothing is deleted in it
@@ -56,7 +56,7 @@ the program itself is not yet in the file cache; the volume is always read witho
 
 | Measure | Meaning |
 |---|---|
-| Read of the file table, time | `unhoard bench-read`: opening the volume and reading its file table with the plan of a scan (same handle, reads at a time and gap limit), making nothing of the data. The few records that a scan reads a second time are left out |
+| Read of the file table, time | `gigasift bench-read`: opening the volume and reading its file table with the plan of a scan (same handle, reads at a time and gap limit), making nothing of the data. The few records that a scan reads a second time are left out |
 | scan | Full scan, from the start until the tree is ready in memory; saving is not in it |
 | save | Writing the saved scan |
 | load | Reading the saved scan and, on a disk that does not seek, getting the volume ready for the refresh at the same time |
@@ -101,12 +101,12 @@ Same machine and volume, time of the whole process, from the start to the end.
 
 | Program | Full scan (s) | Peak memory (MiB) | How |
 |---|---|---|---|
-| Unhoard 91e0bcf | 9.4, 11.4, 11.5 | 405 | `unhoard scan C:\ --full --no-save --json`, in turns with WizTree |
+| Gigasift 91e0bcf | 9.4, 11.4, 11.5 | 405 | `gigasift scan C:\ --full --no-save --json`, in turns with WizTree |
 | WizTree 4.35 | 22.0, 22.3, 23.5 | 978 | as administrator, with the export of the first level of folders, without which it cannot be timed |
 | TreeSize Free 4.8.1 | 45.0, 45.8, 57.3 | 392 | elevated, until its process stops working; measured five hours earlier |
 
-Without administrator rights Unhoard reads folder by folder: 17.8 s on the same volume, with 607
+Without administrator rights Gigasift reads folder by folder: 17.8 s on the same volume, with 607
 folders or files it may not read and 5% of the used space unattributed (one run, by hand).
 
-Unhoard has no window yet, so the time to draw one is not in its figures. The peak memory of
+Gigasift has no window yet, so the time to draw one is not in its figures. The peak memory of
 WizTree is from an earlier run on the same day.

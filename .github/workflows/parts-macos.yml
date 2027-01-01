@@ -9,10 +9,10 @@ on:
         required: true
         type: choice
         options:
-          - unhoard-dupes
-          - unhoard-archive
-          - unhoard-rules
-          - unhoard-actions
+          - gigasift-dupes
+          - gigasift-archive
+          - gigasift-rules
+          - gigasift-actions
 
 permissions:
   contents: read

@@ -3,12 +3,12 @@ name: App on macOS
 on:
   push:
     paths:
-      - 'crates/unhoard-actions/**'
-      - 'crates/unhoard-app/**'
-      - 'crates/unhoard-archive/**'
-      - 'crates/unhoard-core/**'
-      - 'crates/unhoard-dupes/**'
-      - 'crates/unhoard-rules/**'
+      - 'crates/gigasift-actions/**'
+      - 'crates/gigasift-app/**'
+      - 'crates/gigasift-archive/**'
+      - 'crates/gigasift-core/**'
+      - 'crates/gigasift-dupes/**'
+      - 'crates/gigasift-rules/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -41,4 +41,4 @@ jobs:
           tool: cargo-nextest
 
       - name: Tests
-        run: cargo nextest run -p unhoard-app
+        run: cargo nextest run -p gigasift-app

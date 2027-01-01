@@ -406,7 +406,7 @@ Windows 10 Pro 22H2 (19045) and made-up files on a local NTFS system drive.
 - The log listed all of this, and all was found as it should be.
 
 The trial with `cargo xtask try-actions` was not made. For moving and for freeing it is not needed
-any more: `unhoard delete` and `zip` use the same `operate` and `free`.
+any more: `gigasift delete` and `zip` use the same `operate` and `free`.
 
 What stays untried by hand: a run that is known to be as administrator, or known to be without
 those rights, as it was not recorded; a network drive, for which `look-at` was not run either; and

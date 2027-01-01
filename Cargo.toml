@@ -10,12 +10,12 @@ version = "0.1.0"
 
 [workspace.dependencies]
 crc32fast = "1"
-unhoard-actions = { path = "crates/unhoard-actions" }
-unhoard-app = { path = "crates/unhoard-app" }
-unhoard-archive = { path = "crates/unhoard-archive" }
-unhoard-core = { path = "crates/unhoard-core" }
-unhoard-dupes = { path = "crates/unhoard-dupes" }
-unhoard-rules = { path = "crates/unhoard-rules" }
+gigasift-actions = { path = "crates/gigasift-actions" }
+gigasift-app = { path = "crates/gigasift-app" }
+gigasift-archive = { path = "crates/gigasift-archive" }
+gigasift-core = { path = "crates/gigasift-core" }
+gigasift-dupes = { path = "crates/gigasift-dupes" }
+gigasift-rules = { path = "crates/gigasift-rules" }
 # `pure` avoids a C compiler.
 blake3 = { version = "1.8", features = ["pure"] }
 # The backend `zip` uses, to measure what it will write.

@@ -27,15 +27,15 @@ The page test checks 1,000 pages with 64 rows each, 64,000 formatted rows, zero 
 and zero disk-facing host calls during scrolling. It counts wide orders by the allocation of their
 inverse positions. Debug builds and CI check the counters without timing.
 
-Run the tests separately on a Windows developer PC. Set `UNHOARD_MEASURE=1` to enforce the p95
+Run the tests separately on a Windows developer PC. Set `GIGASIFT_MEASURE=1` to enforce the p95
 targets of 8 ms per page and 16.7 ms per frame.
 
 ```powershell
-$env:UNHOARD_MEASURE = '1'
-cargo test --release -p unhoard-ui --test scroll_scale -- --nocapture
-cargo test --release -p unhoard-ui --lib model::fixture::scrolling_frame_time -- --ignored --exact --nocapture
-cargo test --release -p unhoard-app --lib a_large_folder_is_laid_out_in_time -- --ignored --nocapture
-Remove-Item Env:UNHOARD_MEASURE
+$env:GIGASIFT_MEASURE = '1'
+cargo test --release -p gigasift-ui --test scroll_scale -- --nocapture
+cargo test --release -p gigasift-ui --lib model::fixture::scrolling_frame_time -- --ignored --exact --nocapture
+cargo test --release -p gigasift-app --lib a_large_folder_is_laid_out_in_time -- --ignored --nocapture
+Remove-Item Env:GIGASIFT_MEASURE
 ```
 
 | Check | Desktop PC, Windows 10 x64 22H2 |
@@ -91,10 +91,10 @@ Paper Moons has 300,000 siblings and F5 adds `Fresh report.txt`. Weather Kites o
 and refuses F5, so you can check that the previous rows remain visible.
 
 ```sh
-cargo run --release -p unhoard-ui --example window_fixture
+cargo run --release -p gigasift-ui --example window_fixture
 ```
 
-Use `cargo run --release -p unhoard-ui` with a dedicated temporary sample folder for the Windows
+Use `cargo run --release -p gigasift-ui` with a dedicated temporary sample folder for the Windows
 prompt and shell actions. Use the fixture or that folder for the Windows 10 1809 visual check.
 
 The user tried stage 1 on Windows 10 x64 on 2026-12-31. The report covers the whole trial, not
@@ -143,7 +143,7 @@ folder.
 
 ### Stage 3, suggestions
 
-`the_window_suggests_what_the_command_line_does` compares the window with `unhoard suggest` on one
+`the_window_suggests_what_the_command_line_does` compares the window with `gigasift suggest` on one
 folder. The list for the trial, with the demo, then only reading on a real drive.
 
 | Check | Result |
@@ -157,7 +157,7 @@ folder. The list for the trial, with the demo, then only reading on a real drive
 
 ### Stage 4, duplicates
 
-`the_window_finds_the_duplicates_of_the_command_line` compares the window with `unhoard duplicates`
+`the_window_finds_the_duplicates_of_the_command_line` compares the window with `gigasift duplicates`
 on one folder. The developer tried the demo with the mouse and with the keyboard alone, up to the
 simulated move, and the real program on a folder with two copies of an image, without moving any.
 The list for the trial, with the demo, then on a dedicated temporary folder.

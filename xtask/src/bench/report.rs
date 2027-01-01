@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-/// What one run of `unhoard scan` measured.
+/// What one run of `gigasift scan` measured.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Run {
     /// From the start until the tree was ready in memory, saving aside.

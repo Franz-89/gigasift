@@ -8,11 +8,11 @@ version.workspace = true
 publish = false
 
 [target.'cfg(windows)'.dependencies]
-unhoard-actions.workspace = true
-unhoard-archive.workspace = true
-unhoard-core.workspace = true
-unhoard-dupes.workspace = true
-unhoard-win = { path = "../crates/unhoard-win" }
+gigasift-actions.workspace = true
+gigasift-archive.workspace = true
+gigasift-core.workspace = true
+gigasift-dupes.workspace = true
+gigasift-win = { path = "../crates/gigasift-win" }
 serde_json = "1"
 windows-sys = { workspace = true, features = [
     "Wdk_System_SystemServices",

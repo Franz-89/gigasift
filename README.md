@@ -1,23 +1,23 @@
-# Unhoard
+# Gigasift
 
-Unhoard is a disk space analyzer: it shows what takes up the space on a disk and helps you get it
+Gigasift is a disk space analyzer: it shows what takes up the space on a disk and helps you get it
 back. It moves things to the Recycle Bin, can zip folders, and finds files with the same content.
 
-**Status: in development.** Unhoard runs on Windows. Build it from source.
+**Status: in development.** Gigasift runs on Windows. Build it from source.
 
 ## Build
 
 You need Windows and Rust. The Rust version is pinned in `rust-toolchain.toml`.
 
 ```sh
-cargo build --release -p unhoard
+cargo build --release -p gigasift
 ```
 
-The program is then `target\release\unhoard.exe`. The examples below call it `unhoard`.
+The program is then `target\release\gigasift.exe`. The examples below call it `gigasift`.
 
 ## Window
 
-Run `cargo run --release -p unhoard-ui` on Windows. The window scans a drive or folder and lets
+Run `cargo run --release -p gigasift-ui` on Windows. The window scans a drive or folder and lets
 you browse, sort, search and refresh the results, as a list or as a map where everything is as
 large as the space it takes up. It suggests what can go, finds duplicates, and lists the installed
 programs with the space they take and when they were last used.
@@ -36,13 +36,13 @@ commands below.
 are, without removing anything. The suggestions name the programs for which that is worth it. It
 always asks first, with the space it expects to free, and `Restore to normal size…` brings the files back.
 
-Windows asks for administrator rights so Unhoard can read the file index on local NTFS drives.
+Windows asks for administrator rights so Gigasift can read the file index on local NTFS drives.
 If you decline, the window stays open and scans folder by folder. It can only read folders your
 account can access.
 
 ## Commands
 
-`unhoard --help` lists every command and option. Most commands take `--json`: see
+`gigasift --help` lists every command and option. Most commands take `--json`: see
 [docs/json.md](docs/json.md). The outputs below are shortened.
 
 A path must name one file or folder: `*` and `?` are not expanded.
@@ -52,7 +52,7 @@ A path must name one file or folder: `*` and `?` are not expanded.
 Lists the drives and how full they are.
 
 ```text
-> unhoard volumes
+> gigasift volumes
 ROOT  LABEL   FILE SYSTEM  KIND   DISK      TOTAL       FREE
 C:\   System  NTFS         fixed  SSD   500.0 GiB  120.0 GiB
 D:\   Data    NTFS         fixed  HDD     2.0 TiB  800.0 GiB
@@ -65,7 +65,7 @@ next one of the same drive can be faster; `--no-save` turns that off, and `--ful
 was saved. Only `scan` has these two: `suggest` and `duplicates` use a saved scan and save theirs.
 
 ```text
-> unhoard scan D:\demo --top 3
+> gigasift scan D:\demo --top 3
 Scanned D:\demo in 0.0 s
 
 Method        folder by folder
@@ -97,7 +97,7 @@ On the NTFS disks of this PC it then names the folders of programs and games of 
 in no sum. These estimates have one more minute together.
 
 ```text
-> unhoard suggest D:\demo
+> gigasift suggest D:\demo
 Only this folder was looked at, not a whole volume: temporary files, the Recycle Bin, caches and the like outside it are not judged.
 
 Safe to delete: 5.0 MiB
@@ -109,9 +109,9 @@ Safe to delete: 5.0 MiB
 
 Nothing was removed.
 To delete what is proposed for deletion:
-  unhoard delete <path>
+  gigasift delete <path>
 To look for copies of the same content:
-  unhoard duplicates <drive or folder>
+  gigasift duplicates <drive or folder>
 ```
 
 ### duplicates
@@ -123,7 +123,7 @@ give back the most are listed unless `--top` does. What tools keep inside projec
 inside it.
 
 ```text
-> unhoard duplicates D:\demo
+> gigasift duplicates D:\demo
 1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
   * D:\demo\backup\holiday.mp4  (proposed to stay: it lies in the fewest folders, or has the shortest name, or comes first by name)
     D:\demo\videos\holiday.mp4
@@ -139,7 +139,7 @@ that would be listed. A copy that may not be removed stays, and says why. A grou
 around what was already chosen is left for a further run.
 
 ```text
-> unhoard duplicates D:\demo --delete
+> gigasift duplicates D:\demo --delete
 1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
   1  D:\demo\backup\holiday.mp4  (proposed to stay: ...)
   2  D:\demo\videos\holiday.mp4
@@ -153,7 +153,7 @@ Moves files and folders to the Recycle Bin. It first lists what it would move an
 `yes`.
 
 ```text
-> unhoard delete D:\demo\videos D:\demo\nothing C:\Windows --dry-run
+> gigasift delete D:\demo\videos D:\demo\nothing C:\Windows --dry-run
 To the Recycle Bin:
      5.0 MiB       2 files  D:\demo\videos
 
@@ -180,7 +180,7 @@ the command to remove the folder only where the zip was checked against it and o
 Bin did not take it.
 
 ```text
-> unhoard zip D:\demo\backup --dry-run
+> gigasift zip D:\demo\backup --dry-run
 To zip. Each folder goes to the Recycle Bin after its zip has been checked:
      8.7 MiB       5 files  D:\demo\backup
                             zip: D:\demo\backup.zip, about 6.2 MiB, saves about 2.5 MiB
@@ -192,12 +192,12 @@ Dry run: nothing was done.
 
 ### Compressing in place
 
-`unhoard compress` makes files smaller where they are. Windows gives whoever opens them what was
+`gigasift compress` makes files smaller where they are. Windows gives whoever opens them what was
 there before, so programs and games go on working. It suits what is large and seldom changes: a
 file that a program writes to goes back to its full size.
 
 ```text
-> unhoard compress D:\demo\app
+> gigasift compress D:\demo\app
 To compress where it is:
   D:\demo\app
       2888 files, 808.0 MiB on the disk: about 464.5 MiB once compressed, 343.5 MiB less
@@ -205,9 +205,9 @@ To compress where it is:
 Compress these files? They open as before. Type yes to go on.
 ```
 
-`unhoard decompress` brings them back. Folders of Windows, synced folders and whole disks are
+`gigasift decompress` brings them back. Folders of Windows, synced folders and whole disks are
 refused, and only NTFS disks of this PC can do it. See
-[what Unhoard decided](docs/compression-decisions.md), with the sizes and speeds measured.
+[what Gigasift decided](docs/compression-decisions.md), with the sizes and speeds measured.
 
 ### programs
 
@@ -220,7 +220,7 @@ what the program says. The last use comes from traces that Windows keeps for its
 programs have none, and that does not mean they were never used.
 
 ```text
-> unhoard programs --top 3
+> gigasift programs --top 3
               SPACE  LAST USED     PROGRAM
             3.0 GiB  2026-06-15    Lantern 2.1, Kite Works
    declared 1.0 GiB  not detected  Atelier 4.0, North Pier
@@ -232,7 +232,7 @@ and 40 more
 
 Starts the uninstaller of a program, by its whole name, and waits until the program is gone. It
 always asks first, so it needs a terminal. The uninstaller shows its own windows and decides what
-goes. It starts with your normal rights, also when Unhoard runs as administrator, and asks for more
+goes. It starts with your normal rights, also when Gigasift runs as administrator, and asks for more
 if it needs them. Store apps are removed by Windows, with their data.
 
 An uninstaller that is closed tells nobody: press Ctrl+C to stop waiting. At the end, folders that
@@ -241,10 +241,10 @@ only that program used are named with the command that moves them to the Recycle
 
 ### log
 
-Lists what Unhoard did, the newest first.
+Lists what Gigasift did, the newest first.
 
 ```text
-> unhoard log
+> gigasift log
 2026-12-29 15:08     1.0 MiB  D:\demo\old.iso
     delete for good from the Recycle Bin, which cannot be undone: deleted for good
 2026-12-29 15:05     1.0 MiB  D:\demo\old.iso
@@ -281,7 +281,7 @@ Never removed:
 - installed programs under `Program Files`: their uninstaller removes them;
 - folders of other users;
 - the Recycle Bin and the other folders Windows keeps for itself on a drive;
-- Unhoard and its data.
+- Gigasift and its data.
 
 Some folders stay while what is in them may go: among them `Users`, your profile, `AppData`,
 `ProgramData`, `Program Files`, Desktop, Documents, Downloads, Pictures, Music and Videos. What
@@ -295,19 +295,19 @@ ARM. On Windows 10 it has had only a short trial by hand, on a local NTFS drive:
 
 ## Names that end in a dot or a space
 
-Windows reads `D:\old.` as `D:\old`, so Unhoard takes no name that ends in a dot or a space as it
+Windows reads `D:\old.` as `D:\old`, so Gigasift takes no name that ends in a dot or a space as it
 is typed: it says so instead of choosing one of the two. `scan`, `suggest` and `duplicates` read such
 a name written with `\\?\` before the whole path, as in `\\?\D:\old.`. `delete`, `zip` and
 `duplicates --delete` do not remove or zip anything by such a name, nor what lies in a folder with
 one, however it is written: most of Windows drops the ending and finds another file by it. `suggest`
 proposes none of it, and `duplicates --delete` shows such a copy as one that stays, which cannot be
-the copy that the others are compared with. A path that the Windows Unhoard runs on would read as
+the copy that the others are compared with. A path that the Windows Gigasift runs on would read as
 another one, as with such a name or, in some versions, that of a device such as `CON`, is printed with
 `\\?\` in front.
 
 ## With and without administrator rights
 
-Unhoard runs without them. Run as administrator, on a local NTFS drive, it reads the file index
+Gigasift runs without them. Run as administrator, on a local NTFS drive, it reads the file index
 of the drive instead of going folder by folder.
 
 | On one system drive of about 2.5 million entries | As administrator | Without |
@@ -318,7 +318,7 @@ of the drive instead of going folder by folder.
 
 These numbers come from [docs/bench.md](docs/bench.md), which says how they were measured.
 
-Without the file index, or if something could not be read, Unhoard cannot know every name of a
+Without the file index, or if something could not be read, Gigasift cannot know every name of a
 file. What `duplicates` says can be recovered, the question about deleting for good and the sum
 of what was freed then say "at most".
 

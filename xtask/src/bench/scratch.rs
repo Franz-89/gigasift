@@ -5,7 +5,7 @@
 //! the system can change. Where the root of the drive lets others delete what is in it, they
 //! could still put a link in its place, so anything is deleted by path only while the folder is
 //! held and has been found to be ours. The one exception to who may change it is the
-//! folder of the saved scans, which `unhoard` makes for the user as it does its own, and which
+//! folder of the saved scans, which `gigasift` makes for the user as it does its own, and which
 //! is only ever removed as a whole, without following links.
 
 use std::ffi::c_void;
@@ -38,14 +38,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     SetFileInformationByHandle,
 };
 
-const PREFIX: &str = "unhoard-bench-";
+const PREFIX: &str = "gigasift-bench-";
 /// Says that a folder of that name is one of ours. A run holds it open while it goes on.
-const MARKER: &str = "unhoard-bench.marker";
-const MARKER_TEXT: &str = "A folder of the Unhoard benchmark, which removes it.\n";
+const MARKER: &str = "gigasift-bench.marker";
+const MARKER_TEXT: &str = "A folder of the Gigasift benchmark, which removes it.\n";
 /// The small files that are made and deleted.
 const FILES: &str = "files";
-/// The folder `unhoard` makes for its saved scans, and the one it makes in it.
-const STORE: &str = "Unhoard";
+/// The folder `gigasift` makes for its saved scans, and the one it makes in it.
+const STORE: &str = "Gigasift";
 const SCANS: &str = "scans";
 /// Owned by the administrators, open to them and the system only, passed on to what is made
 /// inside, and nothing inherited.
@@ -113,7 +113,7 @@ impl Scratch {
         let files = scratch.dir.join(FILES);
         fs::create_dir(&files)?;
         scratch.held_files = Some(hold(&files)?);
-        // Made here: `unhoard` would make it open to the user.
+        // Made here: `gigasift` would make it open to the user.
         fs::create_dir(scratch.dir.join(STORE))?;
         Ok(scratch)
     }
@@ -122,7 +122,7 @@ impl Scratch {
         &self.dir
     }
 
-    /// Where `unhoard` is to keep its saved scans.
+    /// Where `gigasift` is to keep its saved scans.
     pub fn store(&self) -> PathBuf {
         self.dir.join(STORE).join(SCANS)
     }
@@ -514,8 +514,8 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
+    use gigasift_win::volume::is_elevated;
     use tempfile::TempDir;
-    use unhoard_win::volume::is_elevated;
 
     use super::*;
 
@@ -565,17 +565,17 @@ mod tests {
 
     #[test]
     fn only_names_of_our_own_shape_are_ours() {
-        assert!(is_run_folder("unhoard-bench-12-345"));
+        assert!(is_run_folder("gigasift-bench-12-345"));
         for name in [
-            "unhoard-bench-",
-            "unhoard-bench-12",
-            "unhoard-bench-12-",
-            "unhoard-bench--345",
-            "unhoard-bench-12-345-6",
-            "unhoard-bench-12-345.old",
-            "unhoard-bench-a-345",
-            "Unhoard",
-            "my-unhoard-bench-12-345",
+            "gigasift-bench-",
+            "gigasift-bench-12",
+            "gigasift-bench-12-",
+            "gigasift-bench--345",
+            "gigasift-bench-12-345-6",
+            "gigasift-bench-12-345.old",
+            "gigasift-bench-a-345",
+            "Gigasift",
+            "my-gigasift-bench-12-345",
         ] {
             assert!(!is_run_folder(name), "{name}");
         }
@@ -592,7 +592,7 @@ mod tests {
             access_list(&dir).unwrap(),
             "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
         );
-        for inside in ["files", "Unhoard", "files/00000", MARKER] {
+        for inside in ["files", "Gigasift", "files/00000", MARKER] {
             let list = access_list(&dir.join(inside)).unwrap();
             let entries = &list[list.find('(').unwrap()..];
             let trustees: Vec<&str> = entries
@@ -749,8 +749,8 @@ mod tests {
         for unknown in [
             "note",
             "files/note",
-            "Unhoard/note",
-            "Unhoard/scans/note.txt",
+            "Gigasift/note",
+            "Gigasift/scans/note.txt",
         ] {
             let parent = root.path().join(unknown.replace('/', "_"));
             fs::create_dir(&parent).unwrap();
@@ -772,7 +772,7 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("00000"), b"keep").unwrap();
         fs::write(target.join("0000000000000001.unhd"), b"keep").unwrap();
-        for (at, name) in ["files", "Unhoard", "Unhoard/scans"].iter().enumerate() {
+        for (at, name) in ["files", "Gigasift", "Gigasift/scans"].iter().enumerate() {
             let parent = root.path().join(at.to_string());
             fs::create_dir(&parent).unwrap();
             let dir = killed(&parent);
@@ -794,7 +794,7 @@ mod tests {
         let Some(root) = root() else { return };
         // Made by someone else: the marker is right, the access list is the usual one.
         let parent = root.path().join("usual");
-        let dir = parent.join("unhoard-bench-1-2");
+        let dir = parent.join("gigasift-bench-1-2");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(MARKER), MARKER_TEXT).unwrap();
         assert_left(&parent, &dir);
@@ -817,14 +817,14 @@ mod tests {
         let target = killed(&real);
         let parent = root.path().join("linked");
         fs::create_dir(&parent).unwrap();
-        let link = parent.join("unhoard-bench-7-8");
+        let link = parent.join("gigasift-bench-7-8");
         junction(&link, &target);
         assert_left(&parent, &link);
         assert!(target.join("files").join("00000").exists());
 
         // Other names are none of our business.
         let parent = root.path().join("others");
-        fs::create_dir_all(parent.join("unhoard-bench-old")).unwrap();
+        fs::create_dir_all(parent.join("gigasift-bench-old")).unwrap();
         let found = remove_leftovers(&parent);
         assert_eq!((found.removed, found.left.len()), (0, 0));
     }

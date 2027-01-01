@@ -1,7 +1,7 @@
 //! What the crates answer, in words for a person.
 
-use unhoard_actions::{Failure, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip, Status, Stop};
-use unhoard_win::volume::DriveKind;
+use gigasift_actions::{Failure, NoBin, NoZip, PlaceKind, Reason, Refusal, Skip, Status, Stop};
+use gigasift_win::volume::DriveKind;
 
 pub(super) fn no_bin(why: NoBin) -> &'static str {
     match why {
@@ -73,7 +73,7 @@ fn place(kind: PlaceKind) -> &'static str {
         PlaceKind::RootOnly => "a folder of which only the content may go",
         PlaceKind::Program => "an installed program",
         PlaceKind::OtherProfile => "the profile of another user",
-        PlaceKind::OwnData => "the data of Unhoard",
+        PlaceKind::OwnData => "the data of Gigasift",
         PlaceKind::Synced => "a synced folder",
         PlaceKind::FreeInside => "a folder of which only the content may go",
         PlaceKind::Free => "a free folder",

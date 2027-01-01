@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gigasift_win::volume::{DriveKind, Volume, is_elevated, is_substituted, volume_of};
 use serde_json::Value;
-use unhoard_win::volume::{DriveKind, Volume, is_elevated, is_substituted, volume_of};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::core::BOOL;
 
@@ -106,7 +106,7 @@ fn parse(args: &[OsString]) -> Option<(OsString, usize)> {
 }
 
 fn measure(volume: &Volume, rounds: usize) -> Result<String, String> {
-    let unhoard = build()?;
+    let gigasift = build()?;
     // SAFETY: the handler only stores to an atomic and sleeps, on a thread of its own.
     if unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) } == 0 {
         return Err("cannot watch for Ctrl+C".to_string());
@@ -125,7 +125,7 @@ fn measure(volume: &Volume, rounds: usize) -> Result<String, String> {
     let mut scratch = Scratch::create(&root)
         .map_err(|error| format!("cannot make the folder of the benchmark: {error}"))?;
 
-    let measured = measure_rounds(&unhoard, volume, rounds, &mut scratch);
+    let measured = measure_rounds(&gigasift, volume, rounds, &mut scratch);
     let removed = scratch.remove().map_err(|error| {
         let dir = scratch.dir().display();
         format!("could not remove everything, look for {dir}: {error}")
@@ -162,7 +162,7 @@ fn read_goes_first(round: usize) -> bool {
 }
 
 fn measure_rounds(
-    unhoard: &Path,
+    gigasift: &Path,
     volume: &Volume,
     rounds: usize,
     scratch: &mut Scratch,
@@ -173,7 +173,7 @@ fn measure_rounds(
 
     let read = || -> Result<(f64, u64, u64), String> {
         settle(volume)?;
-        let (json, _) = run_unhoard(unhoard, &["bench-read".as_ref(), drive.as_ref()])?;
+        let (json, _) = run_gigasift(gigasift, &["bench-read".as_ref(), drive.as_ref()])?;
         Ok((
             number(&json, "/read_seconds")?,
             whole(&json, "/bytes")?,
@@ -189,7 +189,7 @@ fn measure_rounds(
         if kind == Kind::Full {
             args.push("--full".as_ref());
         }
-        let (json, seconds) = run_unhoard(unhoard, &args)?;
+        let (json, seconds) = run_gigasift(gigasift, &args)?;
         parse_run(&json, kind, seconds)
     };
 
@@ -208,7 +208,7 @@ fn measure_rounds(
         for index in 0..FILES {
             check_interrupted()?;
             scratch
-                .make_file(&format!("{index:05}"), b"unhoard")
+                .make_file(&format!("{index:05}"), b"gigasift")
                 .map_err(failed)?;
         }
         scratch.delete_files().map_err(failed)?;
@@ -293,22 +293,22 @@ fn whole(json: &Value, at: &str) -> Result<u64, String> {
 }
 
 /// Runs the program once: its result and how long the process took.
-fn run_unhoard(unhoard: &Path, args: &[&OsStr]) -> Result<(Value, f64), String> {
+fn run_gigasift(gigasift: &Path, args: &[&OsStr]) -> Result<(Value, f64), String> {
     check_interrupted()?;
     let started = Instant::now();
-    let output = Command::new(unhoard)
+    let output = Command::new(gigasift)
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("cannot run unhoard: {error}"))?;
+        .map_err(|error| format!("cannot run gigasift: {error}"))?;
     let seconds = started.elapsed().as_secs_f64();
     check_interrupted()?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("unhoard failed: {}", said.trim()));
+        return Err(format!("gigasift failed: {}", said.trim()));
     }
     let json = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("unhoard did not print a result: {error}"))?;
+        .map_err(|error| format!("gigasift did not print a result: {error}"))?;
     Ok((json, seconds))
 }
 
@@ -316,7 +316,7 @@ fn run_unhoard(unhoard: &Path, args: &[&OsStr]) -> Result<(Value, f64), String> 
 fn build() -> Result<PathBuf, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
-        .args(["build", "--release", "--package", "unhoard"])
+        .args(["build", "--release", "--package", "gigasift"])
         .arg("--message-format=json-render-diagnostics")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stderr(Stdio::inherit())
@@ -329,7 +329,7 @@ fn build() -> Result<PathBuf, String> {
         .stdout
         .split(|&byte| byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .filter(|message| message["target"]["name"] == "unhoard")
+        .filter(|message| message["target"]["name"] == "gigasift")
         .find_map(|message| message["executable"].as_str().map(PathBuf::from))
         .ok_or_else(|| "cargo did not say where the program is".to_string())
 }

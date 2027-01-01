@@ -1,0 +1,13 @@
+[package]
+name = "gigasift-core"
+description = "Platform-independent file tree of the Gigasift disk space analyzer"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+
+[lints]
+workspace = true

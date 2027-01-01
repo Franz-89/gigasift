@@ -9,8 +9,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use unhoard_core::record::Flags;
-use unhoard_core::tree::Tree;
+use gigasift_core::record::Flags;
+use gigasift_core::tree::Tree;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
     FileIdInfo, GetFileInformationByHandleEx,

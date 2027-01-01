@@ -5,9 +5,9 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::rc::Rc;
 
+use gigasift_actions::{Action, Failure, NoBin, Skip, Status};
+use gigasift_win::act::Held;
 use tempfile::TempDir;
-use unhoard_actions::{Action, Failure, NoBin, Skip, Status};
-use unhoard_win::act::Held;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
@@ -249,9 +249,9 @@ impl Actions for Stand {
         Some(self.bin.path().join("operations.log"))
     }
 
-    fn archive_size(&self, folder: &Path) -> Result<u64, unhoard_archive::Error> {
+    fn archive_size(&self, folder: &Path) -> Result<u64, gigasift_archive::Error> {
         match self.no_zip {
-            Some(reason) => Err(unhoard_archive::ErrorKind::Io {
+            Some(reason) => Err(gigasift_archive::ErrorKind::Io {
                 path: folder.to_owned(),
                 source: io::Error::new(io::ErrorKind::Unsupported, reason),
             }
@@ -483,7 +483,7 @@ fn a_zip_that_is_left_out_says_the_reason_that_was_given() {
         assert_eq!(stand.operated.get(), 1, "{said}");
         assert_eq!(stand.freed.get(), 1, "{said}");
         assert!(folder.join("to-zip").join("text-1.txt").exists());
-        let expected = format!("to-zip is left out, as Unhoard does not zip it: {reason}.");
+        let expected = format!("to-zip is left out, as Gigasift does not zip it: {reason}.");
         assert!(said.contains(&expected), "{said}");
         assert_eq!(
             said.contains("time of the last change"),

@@ -1,0 +1,19 @@
+[package]
+name = "gigasift-app"
+description = "Shared application logic for the Gigasift disk space analyzer"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+# Reads and writes the settings.
+serde_json = "1"
+gigasift-actions.workspace = true
+gigasift-archive.workspace = true
+gigasift-core.workspace = true
+gigasift-dupes.workspace = true
+gigasift-rules.workspace = true
+
+[lints]
+workspace = true
