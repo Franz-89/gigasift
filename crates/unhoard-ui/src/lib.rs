@@ -2,6 +2,7 @@
 
 mod background;
 mod chrome;
+mod duplicates;
 mod gfx;
 mod grid;
 pub mod input;
@@ -9,6 +10,7 @@ mod menus;
 mod metrics;
 mod model;
 mod review;
+mod side;
 mod suggestions;
 mod theme;
 mod tooltip;

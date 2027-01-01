@@ -148,8 +148,8 @@ pub(crate) struct Review {
     /// The result that offered this permanent action.
     pub behind: Option<Box<Review>>,
     journal: bool,
-    /// Of the zips of one suggestion, so without a choice of the action.
-    pub suggested: bool,
+    /// The page it comes from proposes this action alone, so there is no choice of it.
+    pub only_mode: bool,
 }
 
 impl Review {
@@ -166,7 +166,7 @@ impl Review {
             pending: None,
             behind: None,
             journal: false,
-            suggested: false,
+            only_mode: false,
         }
     }
 
@@ -204,7 +204,7 @@ impl Review {
 
     /// Whether the user chooses what is done.
     fn has_modes(&self) -> bool {
-        self.follow_up().is_none() && !self.suggested
+        self.follow_up().is_none() && !self.only_mode
     }
 
     fn viewport(&self) -> Viewport {

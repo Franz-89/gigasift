@@ -118,6 +118,8 @@ pub struct DuplicatesPage {
     pub first: u64,
     pub total: u64,
     pub rows: Vec<DuplicateRow>,
+    /// The group of the first row, if it is scrolled out of sight.
+    pub above: Option<DuplicateRow>,
 }
 
 /// Why a copy cannot be checked.
@@ -152,8 +154,9 @@ pub enum DuplicateRow {
         copy: u32,
         kind: Kind,
         path: String,
-        /// In Unix seconds. Of a folder, that of the newest file in it.
-        modified: i64,
+        /// The local date, or nothing if it is not known. Of a folder, that of the newest file in
+        /// it.
+        modified: String,
         bytes: u64,
         /// Why this is the copy proposed to stay.
         keep: Option<KeepReason>,
@@ -178,6 +181,8 @@ pub(crate) struct Found {
 /// What the rows are written from.
 pub(crate) struct Shown<'a> {
     pub tree: &'a Tree,
+    /// Writes the local date of a time in Unix seconds, or nothing if it is not known.
+    pub date: &'a dyn Fn(i64) -> String,
     pub selection: Option<&'a Selection>,
     pub locale: Locale,
 }
@@ -307,13 +312,15 @@ impl Found {
         selection.toggle(tree, node)
     }
 
-    /// Checks all the copies but the one proposed to stay, or none if a single one is left.
+    /// Checks all the copies but the one proposed to stay, or none if `clear`. Without it, none if
+    /// a single one is left.
     /// Fails with the checked folder around one that should not be checked.
     pub fn toggle_others(
         &mut self,
         tree: &Tree,
         selection: &mut Selection,
         index: u32,
+        clear: Option<bool>,
     ) -> Result<(), NodeId> {
         let index = index as usize;
         let Some(group) = self.report.groups.get(index) else {
@@ -323,7 +330,8 @@ impl Found {
         if self.overlaps(tree, selection, &taken, index) {
             return Ok(());
         }
-        if held(tree, selection, group) + 1 >= group.members.len() {
+        let single_left = || held(tree, selection, group) + 1 >= group.members.len();
+        if clear.unwrap_or_else(single_left) {
             return selection.remove_all(tree, &group.members);
         }
         selection.remove_all(tree, &[group.keep])?;
@@ -355,12 +363,17 @@ impl Found {
             rows: rows
                 .filter_map(|&place| self.row(shown, &taken, place))
                 .collect(),
+            above: match self.rows.get(first as usize) {
+                Some(&Place::Copy(group, _)) => self.row(shown, &taken, Place::Group(group)),
+                _ => None,
+            },
         }
     }
 
     fn row(&self, shown: &Shown<'_>, taken: &Taken, place: Place) -> Option<DuplicateRow> {
         let &Shown {
             tree,
+            date,
             selection,
             locale,
         } = shown;
@@ -398,7 +411,7 @@ impl Found {
                     copy: copy as u32,
                     kind: group.kind,
                     path: path.clone(),
-                    modified: tree.totals(*node).newest,
+                    modified: date(tree.totals(*node).newest),
                     bytes: tree.totals(*node).allocated,
                     keep: (*node == group.keep).then_some(group.reason),
                     check: selection.map_or(CheckState::Unavailable, |selection| {

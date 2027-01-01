@@ -123,10 +123,12 @@ pub enum Command {
         group: u32,
         copy: u32,
     },
-    /// Checks all the copies of a group but the one proposed to stay, or unchecks them.
+    /// Checks all the copies of a group but the one proposed to stay, or unchecks them if
+    /// `clear`. Without it, does the one of the two that changes something.
     ToggleOtherCopies {
         id: DuplicatesId,
         group: u32,
+        clear: Option<bool>,
     },
     /// Of a suggestion, or of one of its items.
     ToggleSuggestion {

@@ -1,11 +1,13 @@
 use std::{
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use unhoard_app::{
     CheckState, Command, Event, PathAction, Phase, Problem, RowKey, RowMove, SortColumn, SortOrder,
     Submit, ViewState, WindowApp,
+    duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, Picture},
     host::ScanTarget,
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
@@ -15,10 +17,12 @@ use unhoard_core::scan::Method;
 
 use crate::{
     background::{EVENT_BATCH, ShellRequest, ShellTask},
+    duplicates,
     grid::{PageWindow, Scroll},
     input::{Focus, next_sort},
     review::{Review, ReviewControl, ReviewInput, ReviewWork, StopRequest},
-    suggestions::{SuggestionList, notes, row_at},
+    side::{PageId, Side, SideList, SidePage, Tab},
+    suggestions,
 };
 
 const RETURN_PAUSE: Duration = Duration::from_secs(3);
@@ -184,7 +188,23 @@ pub(crate) struct Model {
     refreshing: bool,
     last_refresh: Option<Instant>,
     folder_position: (u64, u64),
-    pub suggestions: SuggestionList,
+    /// The page chosen, that is shown once there are folders to go with it.
+    tab: Tab,
+    pub suggestions: SideList<SuggestionPage>,
+    pub duplicates: SideList<DuplicatesPage>,
+    /// Where to search is being chosen again, with the results of the last search at hand.
+    pub asking: bool,
+    /// The current row of the folders, if it is a folder, and its name.
+    pub folder: Option<(RowKey, String)>,
+    preview: Option<Preview>,
+}
+
+/// The picture last asked for, with the size it was to fit.
+#[derive(Clone)]
+struct Preview {
+    of: CopyId,
+    size: (u32, u32),
+    picture: Option<Arc<Picture>>,
 }
 
 impl Model {
@@ -215,13 +235,27 @@ impl Model {
             refresh_pending: false,
             last_refresh: None,
             folder_position: (0, 0),
-            suggestions: SuggestionList::default(),
+            tab: Tab::default(),
+            suggestions: SideList::default(),
+            duplicates: SideList::default(),
+            asking: false,
+            folder: None,
+            preview: None,
         }
     }
 
-    /// The page of the suggestions is shown in place of the folders.
-    pub fn suggesting(&self) -> bool {
-        self.suggestions.active && self.folders()
+    /// The page that is shown, if the folders are or could be.
+    pub fn shown_tab(&self) -> Tab {
+        if self.folders() {
+            self.tab
+        } else {
+            Tab::Folders
+        }
+    }
+
+    /// A page is shown in place of the folders.
+    pub fn beside(&self) -> bool {
+        self.shown_tab() != Tab::Folders
     }
 
     pub fn suggestion_page(&self) -> Option<&SuggestionPage> {
@@ -231,7 +265,97 @@ impl Model {
         }
     }
 
-    pub fn can_suggest(&self) -> bool {
+    pub fn duplicates_page(&self) -> Option<&DuplicatesPage> {
+        match &self.view.duplicates {
+            Duplicates::Found(page) => Some(page),
+            _ => None,
+        }
+    }
+
+    pub fn side_scroll(&self) -> Option<&Scroll> {
+        match self.shown_tab() {
+            Tab::Folders => None,
+            Tab::Suggestions => Some(&self.suggestions.scroll),
+            Tab::Duplicates => Some(&self.duplicates.scroll),
+        }
+    }
+
+    pub fn side_scroll_mut(&mut self) -> Option<&mut Scroll> {
+        match self.shown_tab() {
+            Tab::Folders => None,
+            Tab::Suggestions => Some(&mut self.suggestions.scroll),
+            Tab::Duplicates => Some(&mut self.duplicates.scroll),
+        }
+    }
+
+    pub fn side_current(&self) -> Option<u64> {
+        match self.shown_tab() {
+            Tab::Folders => None,
+            Tab::Suggestions => Some(self.suggestions.current),
+            Tab::Duplicates => Some(self.duplicates.current),
+        }
+    }
+
+    fn side_row(&self) -> Option<(PageId, u64)> {
+        let (id, total) = match self.shown_tab() {
+            Tab::Folders => return None,
+            Tab::Suggestions => self.suggestion_page().map(|page| (page.id(), page.total))?,
+            Tab::Duplicates => self.duplicates_page().map(|page| (page.id(), page.total))?,
+        };
+        (total > 0).then_some((id, self.side_current()?))
+    }
+
+    /// The list that is shown, if its search has found anything to list.
+    fn with_side<R>(&mut self, act: impl FnOnce(&mut dyn Side) -> R) -> Option<R> {
+        match self.shown_tab() {
+            Tab::Suggestions => match &self.view.suggestions {
+                Suggestions::Found(page) => Some(act(&mut (&mut self.suggestions, page))),
+                _ => None,
+            },
+            Tab::Duplicates => match &self.view.duplicates {
+                Duplicates::Found(page) => Some(act(&mut (&mut self.duplicates, page))),
+                _ => None,
+            },
+            Tab::Folders => None,
+        }
+    }
+
+    /// Of the current row, once it is made.
+    pub fn picture(&self) -> Option<&Picture> {
+        let preview = self.preview.as_ref()?;
+        let shown = duplicates::current_copy(self) == Some(preview.of);
+        preview.picture.as_deref().filter(|_| shown)
+    }
+
+    /// The row may be scrolled out of sight by the time its name is needed.
+    fn keep_folder(&mut self) {
+        let Some(key) = self.current else {
+            self.folder = None;
+            return;
+        };
+        let slot = self.row_slot(key);
+        if let Some(row) = slot.and_then(|slot| self.pages.row(slot)) {
+            let name = row.cells.name.clone();
+            self.folder = row.is_directory.then_some((key, name));
+        } else if self.folder.as_ref().is_some_and(|(kept, _)| *kept != key) {
+            self.folder = None;
+        }
+    }
+
+    /// The buttons changed, and a key meant for one of them must not press another.
+    fn leave_side_button(&mut self) {
+        if matches!(self.focus, Focus::SideAction(_)) {
+            self.focus = Focus::List;
+        }
+    }
+
+    fn show_results(&mut self) {
+        self.asking = false;
+        self.leave_side_button();
+    }
+
+    /// Whether suggestions or duplicates can be looked for now.
+    pub fn can_seek(&self) -> bool {
         self.review.is_none()
             && self.folders()
             && !self.view.previous
@@ -270,7 +394,7 @@ impl Model {
 
     pub fn can_sort(&self) -> bool {
         self.folders()
-            && !self.suggesting()
+            && !self.beside()
             && !self.removing()
             && !self.view.result_refreshing
             && !self.cancellable()
@@ -345,13 +469,10 @@ impl Model {
                 && self.view.error != Some(Problem::WorkerStopped),
             search: self.search_active,
             can_search: self.can_search(),
-            can_use_rows: self.can_use_rows() && !self.suggesting(),
+            can_use_rows: self.can_use_rows() && !self.beside(),
             current: self.current,
-            suggesting: self.suggesting(),
-            suggestion: self
-                .suggestion_page()
-                .filter(|page| page.total > 0)
-                .map(|page| (page.id, self.suggestions.current)),
+            side: self.beside(),
+            side_row: self.side_row().filter(|_| !self.asking),
         }
     }
 
@@ -418,10 +539,17 @@ impl Model {
             .into_iter()
             .map(|key| text(self.locale, key))
             .collect();
-        if self.suggesting()
-            && let Some(page) = self.suggestion_page()
-        {
-            messages.extend(notes(page).map(|key| text(self.locale, key)));
+        let say = |key| text(self.locale, key);
+        match self.shown_tab() {
+            Tab::Folders => {}
+            Tab::Suggestions => {
+                let page = self.suggestion_page().into_iter();
+                messages.extend(page.flat_map(suggestions::notes).map(say));
+            }
+            Tab::Duplicates => {
+                let page = self.duplicates_page().into_iter();
+                messages.extend(page.flat_map(duplicates::notes).map(say));
+            }
         }
         messages.extend(self.selection_notice.clone());
         messages
@@ -489,10 +617,21 @@ impl Model {
         self.waiting_query = false;
         self.search_text.clear();
         self.folder_position = (0, 0);
-        self.suggestions = SuggestionList::default();
+        self.tab = Tab::default();
+        self.suggestions = SideList::default();
+        self.duplicates = SideList::default();
+        self.asking = false;
+        self.folder = None;
+        self.preview = None;
     }
 
-    fn apply(&mut self, event: &Event, mut view: ViewState, now: Instant) -> bool {
+    fn apply(&mut self, event: &Event, view: ViewState, now: Instant) -> bool {
+        let correct = self.take(event, view, now);
+        self.keep_folder();
+        correct
+    }
+
+    fn take(&mut self, event: &Event, mut view: ViewState, now: Instant) -> bool {
         let page = view.page.take();
         let review_page = view.review.take();
         let result_page = view.result.take();
@@ -517,10 +656,27 @@ impl Model {
             Event::Suggestions { .. } => {
                 if let Suggestions::Found(page) = &self.view.suggestions {
                     let first = self.suggestions.receive(page);
-                    if first && page.summary.preselected > 0 {
-                        let note = SuggestNote::Preselected(page.summary.preselected);
+                    let preselected = page.summary.preselected;
+                    if first {
+                        self.leave_side_button();
+                    }
+                    if first && preselected > 0 {
+                        let note = SuggestNote::Preselected(preselected);
                         self.selection_notice = Some(text(self.locale, TextKey::Suggest(note)));
                     }
+                }
+            }
+            Event::Duplicates { .. } => {
+                if let Duplicates::Found(page) = &self.view.duplicates
+                    && self.duplicates.receive(page)
+                {
+                    self.show_results();
+                }
+            }
+            Event::Preview { of, picture } => {
+                let asked = self.preview.as_mut().filter(|preview| preview.of == *of);
+                if let Some(preview) = asked {
+                    preview.picture.clone_from(picture);
                 }
             }
             Event::Covered(message) => self.selection_notice = Some(message.clone()),
@@ -619,6 +775,7 @@ impl Model {
 
     fn close_review(&mut self) {
         self.suggestions.forget_request();
+        self.duplicates.forget_request();
         if let Some(review) = self.review.take() {
             self.focus = review.return_focus;
             self.review = review.behind.map(|result| *result);
@@ -690,6 +847,8 @@ impl Controller {
             Command::ToggleChecked { .. }
                 | Command::ClearSelection { .. }
                 | Command::ToggleSuggestion { .. }
+                | Command::ToggleCopy { .. }
+                | Command::ToggleOtherCopies { .. }
         );
         let sorts = matches!(command, Command::SetSort(_));
         let changes_projection = matches!(command, Command::SetOpen { .. });
@@ -697,7 +856,13 @@ impl Controller {
             command,
             Command::Review { .. } | Command::ReviewSuggestedZip { .. } | Command::FollowUp { .. }
         );
-        let seeks = matches!(command, Command::Suggest { .. } | Command::CancelSuggest);
+        let seeks = matches!(
+            command,
+            Command::Suggest { .. }
+                | Command::CancelSuggest
+                | Command::FindDuplicates { .. }
+                | Command::CancelDuplicates
+        );
         let starts_journal = matches!(command, Command::Journal { .. });
         let closes_result = matches!(command, Command::CloseResult(_));
         let search = match &command {
@@ -715,7 +880,9 @@ impl Controller {
             return result;
         }
         if seeks {
-            model.view.suggestions = app.view().suggestions;
+            let view = app.view();
+            model.view.suggestions = view.suggestions;
+            model.view.duplicates = view.duplicates;
         }
         if starts_review && let Some(review) = &mut model.review {
             review.id = app.review_id();
@@ -853,7 +1020,10 @@ impl Controller {
             !matches!(command, Command::Review { .. } | Command::ReviewPage { .. })
         });
         self.model.review_notice = None;
-        self.model.review = Some(Review::new(mode.into(), return_focus, row_if_empty));
+        let mut review = Review::new(mode.into(), return_focus, row_if_empty);
+        // A zip of a copy would keep what the other copies already keep.
+        review.only_mode = self.model.shown_tab() == Tab::Duplicates;
+        self.model.review = Some(review);
         self.command(Command::Review {
             generation,
             mode,
@@ -936,105 +1106,199 @@ impl Controller {
         self.seek();
     }
 
-    pub fn show_tab(&mut self, suggestions: bool) {
-        self.model.suggestions.active = suggestions;
+    pub fn show_tab(&mut self, tab: Tab) {
+        self.model.tab = tab;
+        self.model.asking = false;
         self.seek();
     }
 
     /// Looks for suggestions if their page is open and nobody has looked yet.
     fn seek(&mut self) {
-        if self.model.suggesting() && self.model.view.suggestions == Suggestions::None {
+        if self.model.shown_tab() == Tab::Suggestions
+            && self.model.view.suggestions == Suggestions::None
+        {
             self.suggest();
         }
     }
 
     pub fn suggest(&mut self) {
         let waiting = |command: &Command| matches!(command, Command::Suggest { .. });
-        if self.model.can_suggest() && !self.actions.0.iter().any(waiting) {
+        if self.model.can_seek() && !self.actions.0.iter().any(waiting) {
             let limit = self.model.suggestions.scroll.limit;
             self.command(Command::Suggest { limit });
         }
     }
 
-    pub fn stop_suggesting(&mut self) {
-        self.command(Command::CancelSuggest);
-    }
-
-    pub fn request_suggestions(&mut self) {
-        if let Suggestions::Found(page) = &self.model.view.suggestions
-            && let Some(viewport) = self.model.suggestions.request(page)
-        {
-            let id = page.id;
-            self.command(Command::SuggestPage { id, viewport });
+    pub fn find_duplicates(&mut self, within: Option<RowKey>) {
+        let waiting = |command: &Command| matches!(command, Command::FindDuplicates { .. });
+        if self.model.can_seek() && !self.actions.0.iter().any(waiting) {
+            self.model.asking = false;
+            let limit = self.model.duplicates.scroll.limit;
+            self.command(Command::FindDuplicates { within, limit });
         }
     }
 
-    pub fn suggestion_geometry(&mut self, limit: u16) {
-        self.model.suggestions.resize(limit);
-        self.request_suggestions();
+    /// Chooses again where to look for duplicates, or goes back to those that were found.
+    pub fn ask_where(&mut self, asking: bool) {
+        if asking {
+            self.model.asking = true;
+            self.model.focus = Focus::SideAction(0);
+        } else {
+            self.model.show_results();
+        }
     }
 
-    pub fn move_suggestion(&mut self, movement: RowMove) {
-        if let Suggestions::Found(page) = &self.model.view.suggestions {
-            self.model.suggestions.navigate(movement, page);
-            self.request_suggestions();
+    /// Stops the search of the page that is shown.
+    pub fn stop_seeking(&mut self) {
+        match self.model.shown_tab() {
+            Tab::Folders => {}
+            Tab::Suggestions => self.command(Command::CancelSuggest),
+            Tab::Duplicates => self.command(Command::CancelDuplicates),
         }
+    }
+
+    /// Asks for the picture of a copy, unless it is the one last asked for.
+    pub fn show_preview(&mut self, of: CopyId, size: (u32, u32)) {
+        let asked = self.model.preview.as_ref();
+        if asked.is_some_and(|preview| (preview.of, preview.size) == (of, size)) {
+            return;
+        }
+        self.model.preview = Some(Preview {
+            of,
+            size,
+            picture: None,
+        });
+        self.actions
+            .0
+            .retain(|command| !matches!(command, Command::Preview { .. }));
+        let (width, height) = size;
+        self.command(Command::Preview { of, width, height });
+    }
+
+    pub fn request_side(&mut self) {
+        match self.model.with_side(|side| side.request()).flatten() {
+            Some((PageId::Suggestions(id), viewport)) => {
+                self.command(Command::SuggestPage { id, viewport });
+            }
+            Some((PageId::Duplicates(id), viewport)) => {
+                self.command(Command::DuplicatesPage { id, viewport });
+            }
+            None => {}
+        }
+    }
+
+    pub fn side_geometry(&mut self, limit: u16) {
+        match self.model.shown_tab() {
+            Tab::Folders => {}
+            Tab::Suggestions => self.model.suggestions.resize(limit),
+            Tab::Duplicates => self.model.duplicates.resize(limit),
+        }
+        self.request_side();
+    }
+
+    pub fn move_side(&mut self, movement: RowMove) {
+        self.model.with_side(|side| side.navigate(movement));
+        self.request_side();
     }
 
     /// Makes the row current. Fails if the list is of another search.
-    pub fn choose_suggestion(&mut self, id: SuggestId, rank: u64) -> bool {
-        let Suggestions::Found(page) = &self.model.view.suggestions else {
-            return false;
-        };
-        if page.id != id || rank >= page.total {
-            return false;
-        }
-        self.model.suggestions.set_current(rank, page);
-        self.request_suggestions();
-        true
+    pub fn choose_side(&mut self, id: PageId, rank: u64) -> bool {
+        let chosen = self.model.with_side(|side| side.choose(id, rank));
+        self.request_side();
+        chosen == Some(true)
     }
 
-    fn suggestion(&self, rank: u64) -> Option<&SuggestionRow> {
-        row_at(self.model.suggestion_page()?, rank)
+    /// Does what the button of a group says, and shows the row that it is of.
+    pub fn choose_others(&mut self, id: DuplicatesId, group: u32, clear: bool) {
+        let clear = Some(clear);
+        self.command(Command::ToggleOtherCopies { id, group, clear });
+        self.choose_side(PageId::Duplicates(id), self.model.duplicates.current);
     }
 
-    pub fn check_suggestion(&mut self, id: SuggestId, rank: u64) {
-        if !self.model.can_use_rows() || !self.choose_suggestion(id, rank) {
+    pub fn check_side(&mut self, id: PageId, rank: u64) {
+        if !self.model.can_use_rows() || !self.choose_side(id, rank) {
             return;
         }
-        let (index, item) = match self.suggestion(rank) {
-            Some(SuggestionRow::Suggestion(suggested)) => (suggested.index, None),
-            Some(SuggestionRow::Item {
-                suggestion, item, ..
-            }) => (*suggestion, Some(*item)),
-            _ => return,
-        };
-        self.command(Command::ToggleSuggestion { id, index, item });
-    }
-
-    pub fn open_suggestion(&mut self, id: SuggestId, rank: u64, open: Option<bool>) {
-        if !self.choose_suggestion(id, rank) {
-            return;
-        }
-        match self.suggestion(rank) {
-            Some(SuggestionRow::Suggestion(suggested)) => {
-                let open = open.unwrap_or(!suggested.open);
-                if open != suggested.open {
-                    let command = Command::SetSuggestionOpen {
+        let model = &self.model;
+        let command = match id {
+            PageId::Suggestions(id) => {
+                let row = model.suggestion_page().and_then(|page| page.row_at(rank));
+                let (index, item) = match row {
+                    Some(SuggestionRow::Suggestion(suggested)) => (suggested.index, None),
+                    Some(SuggestionRow::Item {
+                        suggestion, item, ..
+                    }) => (*suggestion, Some(*item)),
+                    _ => return,
+                };
+                Command::ToggleSuggestion { id, index, item }
+            }
+            PageId::Duplicates(id) => {
+                let row = model.duplicates_page().and_then(|page| page.row_at(rank));
+                match row {
+                    Some(&DuplicateRow::Group { index, .. }) => Command::ToggleOtherCopies {
                         id,
-                        index: suggested.index,
-                        open,
-                        viewport: self.model.suggestions.viewport(),
-                    };
-                    self.command(command);
+                        group: index,
+                        clear: None,
+                    },
+                    Some(&DuplicateRow::Copy { group, copy, .. }) => {
+                        Command::ToggleCopy { id, group, copy }
+                    }
+                    None => return,
                 }
             }
-            // As in a tree, back to what holds the item.
-            Some(SuggestionRow::Item { item, .. }) if open == Some(false) => {
-                let parent = rank - u64::from(*item) - 1;
-                self.choose_suggestion(id, parent);
+        };
+        self.command(command);
+    }
+
+    pub fn open_side(&mut self, id: PageId, rank: u64, open: Option<bool>) {
+        if !self.choose_side(id, rank) {
+            return;
+        }
+        let model = &self.model;
+        // Whether the row is open, or else how far above it is the one that holds it.
+        let (index, is_open) = match id {
+            PageId::Suggestions(_) => {
+                match model.suggestion_page().and_then(|page| page.row_at(rank)) {
+                    Some(SuggestionRow::Suggestion(suggested)) => {
+                        (suggested.index, Ok(suggested.open))
+                    }
+                    Some(SuggestionRow::Item { item, .. }) => (0, Err(u64::from(*item) + 1)),
+                    _ => return,
+                }
             }
-            _ => {}
+            PageId::Duplicates(_) => {
+                match model.duplicates_page().and_then(|page| page.row_at(rank)) {
+                    Some(&DuplicateRow::Group { index, open, .. }) => (index, Ok(open)),
+                    Some(&DuplicateRow::Copy { copy, .. }) => (0, Err(u64::from(copy) + 1)),
+                    None => return,
+                }
+            }
+        };
+        match is_open {
+            Ok(is_open) => {
+                let open = open.unwrap_or(!is_open);
+                if open != is_open {
+                    self.command(match id {
+                        PageId::Suggestions(id) => Command::SetSuggestionOpen {
+                            id,
+                            index,
+                            open,
+                            viewport: self.model.suggestions.viewport(),
+                        },
+                        PageId::Duplicates(id) => Command::SetGroupOpen {
+                            id,
+                            index,
+                            open,
+                            viewport: self.model.duplicates.viewport(),
+                        },
+                    });
+                }
+            }
+            // As in a tree, back to what holds the row.
+            Err(above) if open == Some(false) => {
+                self.choose_side(id, rank - above);
+            }
+            Err(_) => {}
         }
     }
 
@@ -1044,8 +1308,8 @@ impl Controller {
         let Some(generation) = model.usable_generation() else {
             return;
         };
-        let mut review = Review::new(RemovalMode::Zip.into(), Focus::SuggestAction, None);
-        review.suggested = true;
+        let mut review = Review::new(RemovalMode::Zip.into(), Focus::SideAction(0), None);
+        review.only_mode = true;
         model.review = Some(review);
         model.review_notice = None;
         model.focus = Focus::Review(ReviewControl::Back);
@@ -1208,6 +1472,10 @@ impl Controller {
                 || matches!(
                     model.view.suggestions,
                     Suggestions::Seeking(_) | Suggestions::Found(_)
+                )
+                || matches!(
+                    model.view.duplicates,
+                    Duplicates::Seeking(_) | Duplicates::Found(_)
                 ),
             since_refresh: model
                 .last_refresh

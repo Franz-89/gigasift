@@ -144,6 +144,7 @@ fn overlapping_groups_wait_for_the_next_search() {
     let groups = |found: &Found, selection: &Selection| -> Vec<_> {
         let shown = Shown {
             tree: &tree,
+            date: &|_| String::new(),
             selection: Some(selection),
             locale: Locale::En,
         };
@@ -156,19 +157,19 @@ fn overlapping_groups_wait_for_the_next_search() {
         .collect()
     };
 
-    found.toggle_others(&tree, &mut selection, 0).unwrap();
+    found.toggle_others(&tree, &mut selection, 0, None).unwrap();
     let blocked = (CheckState::Empty, Some(Blocked::OtherGroup));
     assert_eq!(
         groups(&found, &selection),
         [(CheckState::Checked, None), blocked.clone()]
     );
-    found.toggle_others(&tree, &mut selection, 1).unwrap();
+    found.toggle_others(&tree, &mut selection, 1, None).unwrap();
     assert_eq!(groups(&found, &selection)[1], blocked);
     assert_eq!(found.kept(&tree, &selection).count(), 1);
 
     // Nothing is chosen any more, so the other group can be.
-    found.toggle_others(&tree, &mut selection, 0).unwrap();
+    found.toggle_others(&tree, &mut selection, 0, None).unwrap();
     assert!(selection.is_empty());
-    found.toggle_others(&tree, &mut selection, 1).unwrap();
+    found.toggle_others(&tree, &mut selection, 1, None).unwrap();
     assert_eq!(groups(&found, &selection)[0].1, Some(Blocked::OtherGroup));
 }

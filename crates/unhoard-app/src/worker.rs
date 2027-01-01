@@ -31,7 +31,7 @@ use crate::session::{
     ViewportRequest, Warning,
 };
 use crate::suggest::{self, Found, Seen, Shown, SuggestId, Suggestions};
-use crate::text::{Locale, TextKey, covered_selection, text};
+use crate::text::{Locale, TextKey, covered_selection, format_date, text};
 
 const FIRST_PAGE: Viewport = Viewport {
     first: 0,
@@ -754,8 +754,9 @@ impl Worker<'_> {
         let within = match within {
             None => None,
             Some(row) => {
+                let found = self.search.as_ref().map(|search| search.node(row));
                 let (rows, tree) = self.live_rows();
-                match rows.node(tree, row) {
+                match found.unwrap_or_else(|| rows.node(tree, row)) {
                     Some(node) if duplicates::is_folder(tree, node) => Some(node),
                     _ => return self.emit(fail(Problem::RescanRequired)),
                 }
@@ -876,8 +877,14 @@ impl Worker<'_> {
         if let Some((_, found)) = self.duplicates.as_ref().filter(|(open, _)| *open == id)
             && let Some(outcome) = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref())
         {
+            let date = |time| {
+                let known = (time != i64::MIN).then(|| self.host.local_date(time));
+                let local = known.flatten();
+                local.map_or_else(String::new, |local| format_date(self.locale, Some(local)))
+            };
             let shown = duplicates::Shown {
                 tree: &outcome.tree,
+                date: &date,
                 selection: self.selection.as_ref(),
                 locale: self.locale,
             };
@@ -891,7 +898,13 @@ impl Worker<'_> {
     }
 
     /// Of one copy, or of all but the one proposed to stay.
-    fn toggle_copies(&mut self, id: DuplicatesId, group: u32, copy: Option<u32>) {
+    fn toggle_copies(
+        &mut self,
+        id: DuplicatesId,
+        group: u32,
+        copy: Option<u32>,
+        clear: Option<bool>,
+    ) {
         let (Some((found_id, found)), Some(selection), Some(scan)) =
             (&mut self.duplicates, &mut self.selection, &self.scan)
         else {
@@ -903,7 +916,7 @@ impl Worker<'_> {
         let tree = &outcome.tree;
         let around = match copy {
             Some(copy) => found.toggle(tree, selection, group, copy),
-            None => found.toggle_others(tree, selection, group),
+            None => found.toggle_others(tree, selection, group, clear),
         };
         self.show_toggled(around.err());
     }
@@ -1029,10 +1042,10 @@ impl Worker<'_> {
             }
             Command::Preview { of, width, height } => self.preview(of, width, height),
             Command::ToggleCopy { id, group, copy } if self.active(action.session) => {
-                self.toggle_copies(id, group, Some(copy));
+                self.toggle_copies(id, group, Some(copy), None);
             }
-            Command::ToggleOtherCopies { id, group } if self.active(action.session) => {
-                self.toggle_copies(id, group, None);
+            Command::ToggleOtherCopies { id, group, clear } if self.active(action.session) => {
+                self.toggle_copies(id, group, None, clear);
             }
             Command::SuggestPage { id, viewport } => self.emit_suggestions(id, viewport),
             Command::ToggleSuggestion { id, index, item } if self.active(action.session) => {

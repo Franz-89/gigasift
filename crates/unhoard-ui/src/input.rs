@@ -1,9 +1,7 @@
-use unhoard_app::{
-    Command, PathAction, RowKey, RowMove, SortColumn, SortOrder, removal::ReviewId,
-    suggest::SuggestId,
-};
+use unhoard_app::{Command, PathAction, RowKey, RowMove, SortColumn, SortOrder, removal::ReviewId};
 
 pub use crate::review::ReviewControl;
+pub use crate::side::{PageId, Tab};
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum Focus {
@@ -19,10 +17,9 @@ pub enum Focus {
     ClearSelection,
     ReviewSelection,
     Review(ReviewControl),
-    FoldersTab,
-    SuggestionsTab,
-    /// The button of the page of the suggestions.
-    SuggestAction,
+    Tab(Tab),
+    /// A button of a page beside the folders, from the first.
+    SideAction(u8),
 }
 
 impl Focus {
@@ -39,9 +36,8 @@ impl Focus {
             Self::ReviewSelection => 12,
             Self::Journal => 13,
             Self::Review(control) => 14 + control.order(),
-            Self::FoldersTab => 40,
-            Self::SuggestionsTab => 41,
-            Self::SuggestAction => 42,
+            Self::Tab(tab) => 40 + tab as u8,
+            Self::SideAction(index) => 43 + index,
         }
     }
 }
@@ -67,9 +63,9 @@ pub struct InputState {
     pub can_search: bool,
     pub can_use_rows: bool,
     pub current: Option<RowKey>,
-    /// The row of the list of suggestions, if that is what is shown.
-    pub suggestion: Option<(SuggestId, u64)>,
-    pub suggesting: bool,
+    /// The row of the list beside the folders, if that is what is shown.
+    pub side_row: Option<(PageId, u64)>,
+    pub side: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,10 +102,10 @@ pub enum InputIntent {
     },
     RowMenu(Option<RowKey>),
     Sort(SortColumn),
-    SuggestRow(SuggestId, u64),
-    SuggestCheck(SuggestId, u64),
+    SideRow(PageId, u64),
+    SideCheck(PageId, u64),
     /// Turns it if not told which way.
-    SuggestOpen(SuggestId, u64, Option<bool>),
+    SideOpen(PageId, u64, Option<bool>),
 }
 
 impl InputIntent {
@@ -126,26 +122,26 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
     let list = state.focus == List;
     let branch = matches!(key, Key::Move(RowMove::Left | RowMove::Right));
     Some(match key {
-        Key::Tab { backwards } => Tab { backwards },
+        Key::Tab { backwards } => InputIntent::Tab { backwards },
         Key::Find if state.can_search => FocusSearch,
-        Key::Escape if state.suggesting => return None,
+        Key::Escape if state.side => return None,
         Key::Escape if state.can_search || state.search => ClearSearch,
         Key::Refresh => Refresh,
-        Key::Move(movement) if list && state.suggesting => {
-            let (id, rank) = state.suggestion?;
+        Key::Move(movement) if list && state.side => {
+            let (id, rank) = state.side_row?;
             match movement {
-                RowMove::Left => SuggestOpen(id, rank, Some(false)),
-                RowMove::Right => SuggestOpen(id, rank, Some(true)),
+                RowMove::Left => SideOpen(id, rank, Some(false)),
+                RowMove::Right => SideOpen(id, rank, Some(true)),
                 _ => Move(movement),
             }
         }
-        Key::Enter if list && state.suggesting => {
-            let (id, rank) = state.suggestion?;
-            SuggestOpen(id, rank, None)
+        Key::Enter if list && state.side => {
+            let (id, rank) = state.side_row?;
+            SideOpen(id, rank, None)
         }
-        Key::Space if list && state.suggesting => {
-            let (id, rank) = state.suggestion?;
-            SuggestCheck(id, rank)
+        Key::Space if list && state.side => {
+            let (id, rank) = state.side_row?;
+            SideCheck(id, rank)
         }
         Key::Move(movement)
             if list && (state.drives || state.can_use_rows) && !(state.search && branch) =>
@@ -162,9 +158,8 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
                     | Header(_)
                     | Focus::ClearSelection
                     | ReviewSelection
-                    | FoldersTab
-                    | SuggestionsTab
-                    | SuggestAction
+                    | Focus::Tab(_)
+                    | SideAction(_)
             ) || list && state.drives =>
         {
             Press(state.focus)
