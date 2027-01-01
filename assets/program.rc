@@ -1,0 +1,35 @@
+// Icon and version information of both programs. What differs comes from their build.rs, which also embeds
+// the manifest: it must not be repeated here.
+#include <winver.h>
+
+// Made from gigasift.svg.
+1 ICON "gigasift.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION    VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+FILEFLAGS      0
+FILEOS         VOS_NT_WINDOWS32
+FILETYPE       VFT_APP
+FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Franz-89"
+            VALUE "FileDescription",  PROGRAM_DESCRIPTION
+            VALUE "FileVersion",      VERSION_TEXT
+            VALUE "InternalName",     PROGRAM_NAME
+            VALUE "LegalCopyright",   "MIT OR Apache-2.0"
+            VALUE "OriginalFilename", PROGRAM_FILE
+            VALUE "ProductName",      "Gigasift"
+            VALUE "ProductVersion",   VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

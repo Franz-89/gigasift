@@ -3657,8 +3657,8 @@ fn journal_controller(locale: Locale, size: (u32, u32)) -> Controller {
     let model = &mut controller.model;
     let page = model.settings.as_mut().unwrap();
     page.navigate(&model.view, gigasift_app::RowMove::End);
-    // Over the heading of the ignored items, to the second journal, then to the first.
-    for _ in 0..2 {
+    // Over what is said of the program and the ignored items, to the first of the two journals.
+    for _ in 0..4 {
         page.navigate(&model.view, gigasift_app::RowMove::Up);
     }
     controller
@@ -3851,6 +3851,9 @@ fn an_ignored_item_can_be_suggested_again() {
     page.navigate(&model.view, RowMove::End);
     assert_eq!(page.scroll.first, page.scroll.end());
     assert_eq!(page.rank, page.scroll.total - 1);
+    // Over what is said of the program.
+    page.navigate(&model.view, RowMove::Up);
+    page.navigate(&model.view, RowMove::Up);
     controller.change_setting(None, Step::Act);
     assert!(controller.model.view.settings.ignored().is_empty());
     // What says that nothing is ignored takes its place, and does nothing.

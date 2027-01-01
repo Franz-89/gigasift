@@ -66,6 +66,9 @@ enum Item {
     NothingIgnored,
     /// By its place among those that are ignored.
     Ignored(usize),
+    Version,
+    /// Only its address: a browser opened from here would get the rights of an administrator.
+    Project,
 }
 
 const ITEMS: [Item; 19] = [
@@ -109,6 +112,11 @@ fn items(view: &ViewState, asks: bool) -> Vec<Item> {
         0 => items.push(Item::NothingIgnored),
         ignored => items.extend((0..ignored).map(Item::Ignored)),
     }
+    items.extend([
+        Item::Heading(SettingsGroup::About),
+        Item::Version,
+        Item::Project,
+    ]);
     items
 }
 
@@ -409,6 +417,16 @@ fn row(model: &Model, page: &SettingsPage, item: Item) -> Row {
                 Control::Button(say(SettingsNote::StopIgnoring)),
             )
         }
+        Item::Version => (
+            say(SettingsNote::Version),
+            say(SettingsNote::License),
+            Control::None,
+        ),
+        Item::Project => (
+            say(SettingsNote::Project),
+            say(SettingsNote::ProjectAddress),
+            Control::None,
+        ),
     };
     Row {
         name,

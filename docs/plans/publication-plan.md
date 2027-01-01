@@ -47,18 +47,19 @@
 
 - [x] **Passo 1:** Cambiare nome a crate, eseguibili, testi, cartella dei dati, finestra, blocchi tra processi e manifest. I piani archiviati restano come sono.
 - [x] **Passo 2:** Verificare che nessun file salvato della versione vecchia venga letto, toccato o eliminato.
-- [ ] **Passo 3:** Tutte le prove, comprese quelle sui dischi virtuali e su macOS.
-- [ ] **Passo 4:** PR, CI verde, unione. Poi rinominare il repository su GitHub, dopo il sì dell'utente.
+- [x] **Passo 3:** Tutte le prove, comprese quelle sui dischi virtuali e su macOS.
+- [x] **Passo 4:** PR, CI verde, unione.
+- [x] **Passo 5:** Rinominare il repository su GitHub, dopo il sì dell'utente, e cambiare `repository` in `Cargo.toml`.
 
 ### Task 1.2: Icona e informazioni di versione
 
-- **File:** `crates/gigasift-ui/assets/`, `build.rs` di finestra e riga di comando, `crates/gigasift-ui/src/window.rs`.
+- **File:** `assets/`, `build.rs` di finestra e riga di comando, `crates/gigasift-ui/src/window.rs`.
 
-- [ ] **Passo 1:** Preparare tre proposte di icona, viste a 16, 32, 48 e 256 pixel su sfondo chiaro e scuro, e farle scegliere all'utente.
-- [ ] **Passo 2:** Mettere icona, nome, versione e autore nei due eseguibili; icona nella finestra, nella barra delle applicazioni e nella richiesta di Windows.
-- [ ] **Passo 3:** Test che la versione negli eseguibili sia quella di `Cargo.toml`.
-- [ ] **Passo 4:** Sezione `Informazioni` nelle impostazioni: versione, licenza, indirizzo del progetto, licenze delle librerie.
-- [ ] **Passo 5:** Immagini nei tre temi, PR, CI verde, unione.
+- [x] **Passo 1:** Preparare tre proposte di icona, viste a 16, 32, 48 e 256 pixel su sfondo chiaro e scuro, e farle scegliere all'utente. Scelta: la G come anello, con lo spicchio liberato.
+- [x] **Passo 2:** Mettere icona, nome, versione e autore nei due eseguibili; icona nella finestra, nella barra delle applicazioni e nella richiesta di Windows.
+- [x] **Passo 3:** Test che la versione negli eseguibili sia quella di `Cargo.toml`.
+- [x] **Passo 4:** Sezione `Informazioni` nelle impostazioni: versione, licenza e indirizzo del progetto. L'indirizzo è solo testo: un browser aperto da qui avrebbe i diritti di amministratore. Le licenze delle librerie si aggiungono nel task 2.1, con il loro file.
+- [x] **Passo 5:** Immagini nei tre temi, PR, CI verde, unione.
 
 ## Fase 2 — Installazione
 

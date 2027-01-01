@@ -11,6 +11,7 @@ pub enum SettingsGroup {
     Suggestions,
     Journal,
     Ignored,
+    About,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +50,11 @@ pub enum SettingsNote {
     EnlargeNow,
     /// Why a change journal was not enlarged.
     NotEnlarged(JournalError),
+    /// The name of the program with its version.
+    Version,
+    License,
+    Project,
+    ProjectAddress,
 }
 
 pub(super) fn settings_note(locale: Locale, note: SettingsNote) -> String {
@@ -65,6 +71,7 @@ pub(super) fn settings_note(locale: Locale, note: SettingsNote) -> String {
             ("Registro modifiche di Windows", "Change journal of Windows")
         }
         SettingsNote::Group(SettingsGroup::Ignored) => ("Mai suggeriti", "Never suggested"),
+        SettingsNote::Group(SettingsGroup::About) => ("Informazioni", "About"),
         SettingsNote::Theme => ("Tema", "Theme"),
         SettingsNote::ThemeHelp => (
             "Il contrasto elevato di Windows ha sempre la precedenza.",
@@ -153,6 +160,16 @@ pub(super) fn settings_note(locale: Locale, note: SettingsNote) -> String {
             "Il registro modifiche non è stato ingrandito: Windows ha rifiutato la richiesta.",
             "The change journal was not enlarged: Windows refused.",
         ),
+        SettingsNote::Version => return concat!("Gigasift ", env!("CARGO_PKG_VERSION")).to_owned(),
+        SettingsNote::License => (
+            "Gratuito e open source, con licenza MIT o Apache 2.0.",
+            "Free and open source, under the MIT or the Apache 2.0 license.",
+        ),
+        SettingsNote::Project => ("Pagina del progetto", "Project page"),
+        SettingsNote::ProjectAddress => {
+            let address = env!("CARGO_PKG_REPOSITORY");
+            return address.trim_start_matches("https://").to_owned();
+        }
     };
     let text = localized(locale, words);
     match note {

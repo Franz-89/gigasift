@@ -62,7 +62,7 @@ use windows_sys::{
         },
         UI::{
             Controls::{EM_LIMITTEXT, EM_SETMARGINS, WM_MOUSELEAVE},
-            HiDpi::{GetDpiForSystem, GetDpiForWindow},
+            HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
         },
@@ -183,6 +183,8 @@ impl Window {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 hCursor: cursor,
+                hIcon: icon(instance, SM_CXICON),
+                hIconSm: icon(instance, SM_CXSMICON),
                 lpszClassName: name.as_ptr(),
                 ..Default::default()
             };
@@ -215,6 +217,17 @@ impl Window {
             }
             Ok(window)
         }
+    }
+}
+
+/// The icon of the program, as large as Windows wants it there. It is null where the program has
+/// none, as in the tests, and then Windows shows its own.
+fn icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: The name is the number of a resource, and the icon is kept until the program ends.
+    unsafe {
+        let side = GetSystemMetricsForDpi(metric, GetDpiForSystem());
+        let name = std::ptr::without_provenance(1);
+        LoadImageW(instance, name, IMAGE_ICON, side, side, LR_DEFAULTCOLOR)
     }
 }
 
