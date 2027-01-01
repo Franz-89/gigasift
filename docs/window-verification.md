@@ -9,7 +9,7 @@ with an already built tree and includes opening the scan, the first sort and del
 
 The frame test uses the same scroll positions at 144 DPI with varied sizes, file counts and dates.
 It warms up once, then times from the start of layout to the end of composition in a reused
-1650 × 2559 off-screen bitmap, including `GdiFlush`. It also times the first frame after the Name
+1650 × 2565 off-screen bitmap, including `GdiFlush`. It also times the first frame after the Name
 sort arrives.
 
 Both tests then look at the suggestions and at the duplicates. The page test repeats the same
