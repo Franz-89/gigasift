@@ -4,6 +4,7 @@ mod duplicates;
 mod map;
 mod programs;
 mod settings;
+mod shrink;
 mod suggestion;
 
 use unhoard_actions::{
@@ -20,6 +21,7 @@ pub use settings::{
     SettingsGroup, SettingsNote, enlarge_question, enlarge_title, enlarged, journal_help,
     journal_name, will_ignore,
 };
+pub use shrink::{ShrinkNote, shrink_text, shrink_title};
 pub use suggestion::{SuggestNote, SuggestionText, level_title, suggestion_text};
 
 use crate::display::{self, unattributed};
@@ -96,6 +98,7 @@ pub enum TextKey {
     Suggest(SuggestNote),
     Dupes(DupeNote),
     Programs(ProgramNote),
+    Shrink(ShrinkNote),
     Settings(SettingsNote),
     Map(MapNote),
     ReviewBack,
@@ -135,6 +138,7 @@ pub fn text(locale: Locale, key: TextKey) -> String {
     let (it, en) = match key {
         TextKey::Suggest(note) => return suggestion::suggest_note(locale, note),
         TextKey::Programs(note) => return programs::program_note(locale, note),
+        TextKey::Shrink(note) => return shrink::shrink_note(locale, note),
         TextKey::Dupes(note) => return duplicates::dupe_note(locale, note),
         TextKey::Settings(note) => return settings::settings_note(locale, note),
         TextKey::Map(note) => return map::map_note(locale, note),

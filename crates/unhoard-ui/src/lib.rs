@@ -13,6 +13,7 @@ mod model;
 mod programs;
 mod review;
 mod settings;
+mod shrink;
 mod side;
 mod suggestions;
 mod theme;

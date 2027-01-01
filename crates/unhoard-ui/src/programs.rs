@@ -11,6 +11,7 @@ use unhoard_app::{
         ProgramOrder, ProgramRow, ProgramsFilter, ProgramsView, Removal, RemovalWay, Space,
         UninstallError, little_used, program_rows,
     },
+    shrink::Way,
     text::{Locale, ProgramNote, TextKey, about_program, format_size, program_date, text},
 };
 
@@ -421,6 +422,12 @@ pub(crate) fn side_text(model: &Model) -> SideText {
     .collect();
     if program.folder.is_some() {
         words.actions.push((SideAction::OpenFolder, true));
+    }
+    if model.shrinkable_program(program) {
+        let can = model.can_shrink();
+        let ways = [Way::Compress, Way::Decompress];
+        let ways = ways.map(|way| (SideAction::Shrink(way), can));
+        words.actions.extend(ways);
     }
     words.actions.push(if only_settings {
         (SideAction::OpenSettings, true)

@@ -2,7 +2,8 @@ use std::ptr::null;
 use unhoard_app::{
     PathAction,
     removal::RemovalMode,
-    text::{Locale, ProgramNote, SettingsNote, TextKey, text},
+    shrink::Way,
+    text::{Locale, ProgramNote, SettingsNote, ShrinkNote, TextKey, text},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
@@ -17,6 +18,7 @@ pub(crate) enum RowAction {
     Ignore,
     Journal,
     Program,
+    Shrink(Way),
 }
 
 /// What the menu offers of this row.
@@ -26,6 +28,8 @@ pub(crate) struct CanDo {
     pub open_journal: bool,
     /// Left out of the menu if not.
     pub show_program: bool,
+    /// Left out of the menu if not.
+    pub shrink: bool,
 }
 
 struct Menu(HMENU);
@@ -49,26 +53,40 @@ pub(crate) fn row_menu(
         return None;
     }
     let menu = Menu(handle);
-    for (index, key) in [
-        TextKey::OpenInExplorer,
-        TextKey::CopyPath,
-        TextKey::DeleteMenu,
-        TextKey::ZipMenu,
-        TextKey::Settings(SettingsNote::AlwaysIgnore),
-        TextKey::Journal,
-        TextKey::Programs(ProgramNote::ShowInPrograms),
-    ]
-    .into_iter()
-    .take(if can.show_program { 7 } else { 6 })
-    .enumerate()
-    {
-        let label: Vec<_> = text(locale, key).encode_utf16().chain([0]).collect();
-        let flags = MF_STRING
-            | if matches!(index, 2 | 3) && !can.review || index == 5 && !can.open_journal {
-                MF_GRAYED
-            } else {
-                0
-            };
+    let [open, copy] = ROW_ACTIONS.map(RowAction::Path);
+    let note = |way| TextKey::Shrink(ShrinkNote::Ask(way));
+    let recycle = RowAction::Review(RemovalMode::Recycle);
+    let zip = RowAction::Review(RemovalMode::Zip);
+    let ignore = TextKey::Settings(SettingsNote::AlwaysIgnore);
+    let show_program = TextKey::Programs(ProgramNote::ShowInPrograms);
+    // Whether each one is there, and whether it can be chosen.
+    let items = [
+        (TextKey::OpenInExplorer, open, true, true),
+        (TextKey::CopyPath, copy, true, true),
+        (TextKey::DeleteMenu, recycle, true, can.review),
+        (TextKey::ZipMenu, zip, true, can.review),
+        (
+            note(Way::Compress),
+            RowAction::Shrink(Way::Compress),
+            can.shrink,
+            true,
+        ),
+        (
+            note(Way::Decompress),
+            RowAction::Shrink(Way::Decompress),
+            can.shrink,
+            true,
+        ),
+        (ignore, RowAction::Ignore, true, true),
+        (TextKey::Journal, RowAction::Journal, true, can.open_journal),
+        (show_program, RowAction::Program, can.show_program, true),
+    ];
+    for (index, (key, _, there, enabled)) in items.iter().enumerate() {
+        if !there {
+            continue;
+        }
+        let label: Vec<_> = text(locale, *key).encode_utf16().chain([0]).collect();
+        let flags = MF_STRING | if *enabled { 0 } else { MF_GRAYED };
         // SAFETY: The menu is live and AppendMenuW copies the terminated label.
         if unsafe { AppendMenuW(menu.0, flags, index + 1, label.as_ptr()) } == 0 {
             return None;
@@ -85,13 +103,7 @@ pub(crate) fn row_menu(
             null(),
         )
     };
-    match selected {
-        1 | 2 => Some(RowAction::Path(ROW_ACTIONS[(selected - 1) as usize])),
-        3 if can.review => Some(RowAction::Review(RemovalMode::Recycle)),
-        4 if can.review => Some(RowAction::Review(RemovalMode::Zip)),
-        5 => Some(RowAction::Ignore),
-        6 if can.open_journal => Some(RowAction::Journal),
-        7 => Some(RowAction::Program),
-        _ => None,
-    }
+    let chosen = usize::try_from(selected).ok()?.checked_sub(1)?;
+    let (_, action, there, enabled) = items.into_iter().nth(chosen)?;
+    (there && enabled).then_some(action)
 }

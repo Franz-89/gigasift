@@ -9,6 +9,7 @@ use unhoard_actions::{
     Action, Choice, Ending, Failure, Guard, Irrevocable, Item, Logged, NoBin, Outcome, Place,
     PlaceKind, Plan, Reason, Request, Skip, Status, Stop, read_journal,
 };
+use unhoard_app::shrink::ShrinkError;
 use unhoard_core::change::{Change, OwnedLink, OwnedRecord};
 use unhoard_core::record::Flags;
 use unhoard_core::scan::{Progress, ScanOutcome, Scanner};
@@ -115,6 +116,56 @@ fn window_removal_moves_and_logs_the_reviewed_item() {
     assert!(
         matches!(entries.as_slice(), [entry] if entry.path.last().unwrap() == b"window.txt" && matches!(entry.ending, Some(Ending::InBin)))
     );
+}
+
+#[test]
+#[ignore = "only on the virtual disks of CI"]
+fn window_compresses_and_brings_back_where_it_can() {
+    use unhoard_actions::{InPlacePlan, Way};
+    use unhoard_app::host::Host;
+
+    let disk = Disk::new();
+    let folder = disk.folder();
+    let path = written(folder.join("words.txt"), 1 << 20);
+    let content = fs::read(&path).unwrap();
+    let mut window = Window::new(&disk, &folder);
+    let Some(shrinker) = window.host.shrinker(&window.scan) else {
+        assert_ne!(disk.file_system, "NTFS");
+        return;
+    };
+    assert_eq!(disk.file_system, "NTFS");
+    for way in [Way::Compress, Way::Decompress] {
+        let shrinker = window.host.shrinker(&window.scan).unwrap();
+        let scan = &window.scan;
+        let tree = &scan.outcome.as_ref().unwrap().tree;
+        let node = tree.children(tree.root()).next().unwrap();
+        let places = shrinker.places(scan).unwrap();
+        let plan = InPlacePlan::new(tree, &places, way, &[node]).unwrap();
+        if way == Way::Compress {
+            let item = &plan.items()[0];
+            let expected = shrinker.expected(&plan, item, &Progress::default());
+            assert!(expected.unwrap() < item.allocated / 2);
+        }
+        let progress = Progress::default();
+        let outcome = shrinker.carry_out(scan, &plan, &progress).unwrap();
+        assert!(outcome.stopped.is_none(), "{way:?}: {outcome:?}");
+        let done = &outcome.results[0];
+        let reached = progress.bytes_done();
+        assert_eq!((done.files, reached), (1, 1 << 20), "{way:?}: {outcome:?}");
+        assert_eq!(done.after < done.before, way == Way::Compress);
+        assert_eq!(fs::read(&path).unwrap(), content);
+        let logged = window.host.action_history().unwrap().operations;
+        let last = logged.iter().max_by_key(|logged| logged.started).unwrap();
+        assert!(matches!(last.ending, Some(Ending::Resized { .. })));
+        let Window { host, target, scan } = &mut window;
+        host.refresh_scan(target, scan, Window::signals()).unwrap();
+    }
+    // Of a scan that has been replaced nothing is done.
+    let tree = &window.scan.outcome.as_ref().unwrap().tree;
+    let node = tree.children(tree.root()).next().unwrap();
+    let plan = InPlacePlan::new(tree, &[], Way::Compress, &[node]).unwrap();
+    let gone = shrinker.carry_out(&window.scan, &plan, &Progress::default());
+    assert_eq!(gone.unwrap_err(), ShrinkError::Changed);
 }
 
 /// The host of the window on a folder of the disk, as its worker calls it.

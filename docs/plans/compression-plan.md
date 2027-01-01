@@ -100,9 +100,9 @@ Alla fine `unhoard compress` e `unhoard decompress` funzionano su una cartella.
 
 - [x] **Passo 1:** Scrivere i test dei comandi, compresi senza terminale, annullamento con Ctrl+C e disco non NTFS.
 - [x] **Passo 2:** Implementare e aggiornare la documentazione.
-- [ ] **Passo 3:** Aggiungere ai dischi virtuali di GitHub `killed_halfway_every_file_is_whole`, `a_refresh_sees_what_was_compressed`, l'accordo tra indice e cartelle su file compressi, e il rifiuto su exFAT e ReFS.
+- [x] **Passo 3:** Aggiungere ai dischi virtuali di GitHub `killed_halfway_every_file_is_whole`, `a_refresh_sees_what_was_compressed`, l'accordo tra indice e cartelle su file compressi, e il rifiuto su exFAT e ReFS.
 - [x] **Passo 4:** Misurare la lettura a freddo, normale e compressa, alternando le prove finché i numeri sono stabili. Scriverla nei documenti e usarla per il testo di avviso sui giochi.
-- [ ] **Passo 5:** PR, CI verde, unione. Dare all'utente i comandi per provare su una cartella scelta da lui.
+- [x] **Passo 5:** PR, CI verde, unione. Dare all'utente i comandi per provare su una cartella scelta da lui.
 
 ## Fase 2 — Finestra
 
@@ -113,18 +113,18 @@ Alla fine si comprime e si torna indietro dalla finestra.
 - **File** — Nuovo `crates/unhoard-app/src/shrink.rs`; `session.rs`, `worker.rs`, `text/`.
 - **Produce** — `Command::Estimate`, `Command::Compress`, `Command::Decompress`, annullamento ed eventi. Una sola operazione che cambia il disco alla volta, comprese rimozioni e disinstallazioni. Alla fine l'analisi si aggiorna da sola.
 
-- [ ] **Passo 1:** Scrivere i test di stato con un sistema finto: stima, avanzamento, annullamento, errore, operazione rifiutata mentre ne corre un'altra.
-- [ ] **Passo 2:** Implementare. Testi italiani tradotti da Codex.
-- [ ] **Passo 3:** Commit `Compress in place from the shared state`.
+- [x] **Passo 1:** Scrivere i test di stato con un sistema finto: stima, avanzamento, annullamento, errore, operazione rifiutata mentre ne corre un'altra.
+- [x] **Passo 2:** Implementare. Testi italiani tradotti da Codex.
+- [x] **Passo 3:** Commit `Compress in place from the shared state`.
 
 ### Task 2.2: Menu, Programmi e conferma
 
 - **File** — `crates/unhoard-ui/src/menus.rs`, `programs.rs`, `side.rs`, `model.rs`, `window.rs`; programmi finti della demo.
 - **Produce** — `Comprimi…` e `Decomprimi…` nel menu di una cartella e nel dettaglio di un programma, mostrati solo dove si possono usare.
 
-- [ ] **Passo 1:** Conferma con cartella, spazio attuale, risparmio stimato, file saltati e che cosa succede dopo un aggiornamento del programma. Pulsante sicuro predefinito. Per i giochi, l'avviso basato sulla misura del task 1.5.
-- [ ] **Passo 2:** Avanzamento con `Annulla` mentre il resto della finestra si usa, poi spazio liberato davvero e file saltati, con il motivo.
-- [ ] **Passo 3:** Tastiera, lettore di schermo, immagini nei tre temi a 96 e 144 DPI, prova della demo.
+- [x] **Passo 1:** Conferma con cartella, spazio attuale, risparmio stimato, file saltati e che cosa succede dopo un aggiornamento del programma. Pulsante sicuro predefinito. Per i giochi, l'avviso basato sulla misura del task 1.5.
+- [x] **Passo 2:** Avanzamento con `Annulla` mentre il resto della finestra si usa, poi spazio liberato davvero e file saltati, con il motivo.
+- [x] **Passo 3:** Tastiera, lettore di schermo, immagini nei tre temi a 96 e 144 DPI, prova della demo.
 - [ ] **Passo 4:** PR, CI verde, unione.
 
 ## Fase 3 — Suggerimenti

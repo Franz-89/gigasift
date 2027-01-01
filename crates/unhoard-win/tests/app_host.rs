@@ -469,6 +469,32 @@ fn a_folder_walk_is_read_only() {
 }
 
 #[test]
+fn what_compressing_a_folder_would_save_is_only_read() {
+    use unhoard_actions::{InPlacePlan, Way};
+    use unhoard_app::shrink::ShrinkError;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("words");
+    fs::write(&path, b"the same again. ".repeat(1 << 16)).unwrap();
+    let mut host = WinHost::with_store(None);
+    let scan = host.open_scan(&folder(temp.path()), signals().0).unwrap();
+    let shrinker = host.shrinker(&scan).expect("a folder on NTFS");
+    let tree = &scan.outcome.as_ref().unwrap().tree;
+    let node = tree.children(tree.root()).next().unwrap();
+    let places = shrinker.places(&scan).unwrap();
+    let plan = InPlacePlan::new(tree, &places, Way::Compress, &[node]).unwrap();
+    let item = &plan.items()[0];
+    let stop = Progress::default();
+    assert!(shrinker.expected(&plan, item, &stop).unwrap() < item.allocated / 2);
+    assert!(shrinker.free_space().is_some());
+    stop.cancel();
+    assert_eq!(shrinker.expected(&plan, item, &stop), None);
+
+    let other = host.open_scan(&folder(temp.path()), signals().0).unwrap();
+    assert_eq!(shrinker.places(&other), Err(ShrinkError::Changed));
+}
+
+#[test]
 fn a_folder_refresh_walks_the_same_folder_again() {
     let temp = tempfile::tempdir().unwrap();
     let files = temp.path().join("files");

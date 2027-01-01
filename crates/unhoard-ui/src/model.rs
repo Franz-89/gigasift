@@ -10,9 +10,10 @@ use unhoard_app::{
     duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, Picture},
     host::ScanTarget,
     map::{MapCommand, MapPage, Towards},
-    programs::{ListedProgram, Listing, LittleUse, Outcome, ProgramId, ProgramKind, Told},
+    programs::{ListedProgram, Listing, LittleUse, Outcome, Program, ProgramId, ProgramKind, Told},
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     settings::SettingChange,
+    shrink::{Stage, ToShrink, Way},
     suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
     text::{Locale, SettingsNote, SuggestNote, TextKey, text, will_ignore},
 };
@@ -26,6 +27,7 @@ use crate::{
     programs::{self, ProgramsList},
     review::{Review, ReviewControl, ReviewInput, ReviewWork, StopRequest},
     settings::{self, Change, SettingsControl, SettingsPage, Step},
+    shrink::ShrinkPress,
     side::{PageId, Side, SideList, SidePage, Tab},
     suggestions,
 };
@@ -209,6 +211,8 @@ pub(crate) struct Model {
     preview: Option<Preview>,
     /// The size last asked for, and in which session. None while the map is not open.
     map_asked: Option<(u64, f32, f32)>,
+    /// What compressing has changed since it was scanned.
+    stale: Option<ScanTarget>,
 }
 
 /// The picture last asked for, with the size it was to fit.
@@ -257,6 +261,7 @@ impl Model {
             folder: None,
             preview: None,
             map_asked: None,
+            stale: None,
         }
     }
 
@@ -354,8 +359,15 @@ impl Model {
         }
     }
 
-    /// The button that puts away what the page of the programs asks or tells.
+    /// The button that puts away what is asked or told beside the list.
     fn answer(&self) -> Option<Focus> {
+        if let Some(shrinking) = &self.view.shrinking {
+            // The work goes on while other things are left with the same key.
+            let here = !shrinking.is_working() || matches!(self.focus, Focus::Shrink(_));
+            if here {
+                return Some(Focus::Shrink(0));
+            }
+        }
         let ended = (self.view.programs.removal.as_ref()).is_some_and(|it| it.end.is_some());
         let shown = self.shown_tab() == Tab::Programs;
         (shown && (ended || self.asked_program().is_some())).then_some(Focus::SideAction(0))
@@ -369,6 +381,14 @@ impl Model {
         else {
             return Vec::new();
         };
+        left.iter()
+            .filter(|path| self.is_here(path))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether what has this full path is within what is scanned.
+    fn is_here(&self, path: &str) -> bool {
         let root = match &self.view.target {
             Some(ScanTarget::Volume { key }) => {
                 let mut volumes = self.view.volumes.volumes.iter();
@@ -380,13 +400,53 @@ impl Model {
         };
         let separator = std::path::MAIN_SEPARATOR as u8;
         let Some(root) = root.map(|root| root.strip_suffix(&[separator]).unwrap_or(root)) else {
-            return Vec::new();
+            return false;
         };
-        let here = |path: &&String| {
-            let below = path.as_bytes().strip_prefix(root);
-            below.is_some_and(|rest| rest.first() == Some(&separator))
+        let (above, below) = match path.as_bytes().split_at_checked(root.len()) {
+            Some(parts) => parts,
+            None => return false,
         };
-        left.iter().filter(here).cloned().collect()
+        above.eq_ignore_ascii_case(root) && below.len() > 1 && below[0] == separator
+    }
+
+    /// Whether files can be compressed now, or brought back.
+    pub fn can_shrink(&self) -> bool {
+        self.view.scan.is_some_and(|scan| scan.can_shrink)
+            && self.usable_generation().is_some()
+            && !self.view.programs.is_waiting()
+    }
+
+    /// The folder of a program, where it can be compressed.
+    pub fn shrinkable_program(&self, program: &Program) -> bool {
+        self.view.scan.is_some_and(|scan| scan.can_shrink)
+            && (program.folder.as_ref()).is_some_and(|folder| self.is_here(folder))
+    }
+
+    /// The name of the row, if it is a folder that can be compressed.
+    pub fn shrinkable_row(&self, key: RowKey) -> Option<String> {
+        let shown = self.row_slot(key).and_then(|slot| self.pages.row(slot));
+        let on_map = || {
+            let (row, _) = self.map()?.current.as_ref()?;
+            (row.key == key).then_some(row)
+        };
+        let row = shown.or_else(on_map);
+        let name = match row {
+            Some(row) => row.is_directory.then(|| row.cells.name.clone())?,
+            None => {
+                let (kept, name) = self.folder.as_ref()?;
+                (*kept == key).then(|| name.clone())?
+            }
+        };
+        self.can_shrink().then_some(name)
+    }
+
+    /// Something is at work that the end of the program would stop.
+    pub fn at_work(&self) -> bool {
+        self.removing() || self.view.is_shrinking()
+    }
+
+    pub fn can_restart(&self) -> bool {
+        self.elevation == crate::ElevationState::Ready && !self.view.is_shrinking()
     }
 
     /// Something stands in place of the list of the programs.
@@ -403,7 +463,7 @@ impl Model {
 
     /// Whether a program could be uninstalled now.
     pub fn can_uninstall(&self) -> bool {
-        self.uncovered() && !self.removing() && self.view.programs.listing == Listing::Ready
+        self.uncovered() && !self.at_work() && self.view.programs.listing == Listing::Ready
     }
 
     pub fn little_use(&self) -> LittleUse {
@@ -464,6 +524,7 @@ impl Model {
             && self.folders()
             && !self.view.previous
             && !self.view.result_refreshing
+            && !self.view.is_shrinking()
             && matches!(self.view.phase, Phase::Ready | Phase::Saving)
     }
 
@@ -514,6 +575,7 @@ impl Model {
             .scan
             .filter(|scan| {
                 self.can_use_rows()
+                    && !self.view.is_shrinking()
                     && matches!(self.view.phase, Phase::Ready | Phase::Saving)
                     && self
                         .pages
@@ -537,6 +599,20 @@ impl Model {
                     .and_then(|slot| self.pages.row(slot))
                     .is_some_and(|row| row.check == CheckState::Empty)
                     || self.row_slot(key).is_none() && self.current == Some(key))
+    }
+
+    /// Something is selected, open or found that a scan would take away.
+    fn has_found(&self) -> bool {
+        self.view.selection.count > 0
+            || self.review.is_some()
+            || matches!(
+                self.view.suggestions,
+                Suggestions::Seeking(_) | Suggestions::Found(_)
+            )
+            || matches!(
+                self.view.duplicates,
+                Duplicates::Seeking(_) | Duplicates::Found(_)
+            )
     }
 
     pub fn removing(&self) -> bool {
@@ -887,6 +963,13 @@ impl Model {
                     review.receive_journal(self.locale, page.clone());
                 }
             }
+            Event::Shrink {
+                stage: Stage::Ended(Ok(done)),
+                ..
+            } if done.files() > 0 => {
+                let shrinking = self.view.shrinking.as_ref();
+                self.stale = shrinking.and_then(|shrinking| shrinking.target.clone());
+            }
             Event::Stopped => self.closed(),
             _ => {}
         }
@@ -1024,6 +1107,10 @@ impl Controller {
                 | Command::StopWaiting
                 | Command::DismissUninstall
         );
+        let about_shrinking = matches!(
+            command,
+            Command::Estimate { .. } | Command::Shrink(_) | Command::LeaveShrink
+        );
         let starts_journal = matches!(command, Command::Journal { .. });
         let closes_result = matches!(command, Command::CloseResult(_));
         let search = match &command {
@@ -1048,6 +1135,10 @@ impl Controller {
         if about_programs {
             model.view.programs = app.view().programs;
         }
+        // What is asked is withdrawn by what would change the same files.
+        if about_shrinking || about_programs || starts_review {
+            model.view.shrinking = app.view().shrinking;
+        }
         if starts_review && let Some(review) = &mut model.review {
             review.id = app.review_id();
         }
@@ -1059,6 +1150,7 @@ impl Controller {
             model.review_notice = None;
         }
         if opens || refreshes {
+            model.stale = None;
             model.selection_notice = (model.view.selection.count > 0)
                 .then(|| text(model.locale, TextKey::SelectionCleared));
             if refreshes
@@ -1465,6 +1557,53 @@ impl Controller {
         });
     }
 
+    /// Looks at how much a folder could shrink, or how much it would grow, and then asks.
+    pub fn estimate(&mut self, way: Way, what: ToShrink, name: String) {
+        if !self.model.can_shrink() {
+            return;
+        }
+        self.command(Command::Estimate { way, what, name });
+        if self.model.view.shrinking.is_some() {
+            self.model.focus = Focus::Shrink(0);
+            self.model.keyboard_focus = true;
+        }
+    }
+
+    pub fn estimate_program(&mut self, way: Way) {
+        let listed = programs::current(&self.model);
+        let program = listed.map(|listed| listed.program.clone());
+        if let Some(program) = program.filter(|program| self.model.shrinkable_program(program))
+            && let Some(folder) = program.folder
+        {
+            self.estimate(way, ToShrink::Folders(vec![folder]), program.name);
+        }
+    }
+
+    pub fn press_shrink(&mut self, press: ShrinkPress) {
+        self.command(match press {
+            ShrinkPress::Leave => Command::LeaveShrink,
+            ShrinkPress::Start(id) => Command::Shrink(id),
+        });
+        // On what stops it, or back where there is nothing more to press.
+        self.model.focus = match self.model.view.shrinking {
+            Some(_) => Focus::Shrink(0),
+            None => Focus::List,
+        };
+    }
+
+    /// Scans again what was compressed, as soon as nothing is lost by it.
+    fn renew_stale(&mut self, now: Instant) {
+        let model = &self.model;
+        let free = model.stale.is_some()
+            && model.stale == model.view.target
+            && model.usable_generation().is_some()
+            && !model.busy()
+            && !model.has_found();
+        if free {
+            self.refresh(RefreshTrigger::Manual, now);
+        }
+    }
+
     /// How the last removal ended was read.
     pub fn close_removal(&mut self) {
         self.model.focus = Focus::List;
@@ -1801,10 +1940,13 @@ impl Controller {
     }
 
     pub fn close_when_stopped(&mut self) -> bool {
-        if !self.model.removing() {
+        if !self.model.at_work() {
             return false;
         }
         self.model.closing = true;
+        if self.model.view.is_shrinking() {
+            self.command(Command::LeaveShrink);
+        }
         self.stop_removal(StopRequest::Close);
         true
     }
@@ -1841,6 +1983,14 @@ impl Controller {
         if self.model.view.error == Some(Problem::WorkerStopped) {
             return;
         }
+        // It would take away the question, or it has to wait for the end of the work.
+        let shrinking = self.model.view.shrinking.as_ref();
+        if shrinking.is_some_and(|it| {
+            it.is_working() || trigger == RefreshTrigger::Return && !it.has_ended()
+        }) && !self.model.choose
+        {
+            return;
+        }
         if self.model.has_result() {
             self.model.refresh_pending |= trigger == RefreshTrigger::Manual;
             return;
@@ -1874,16 +2024,7 @@ impl Controller {
                 && model.view.error.is_none()
                 && matches!(model.view.target, Some(ScanTarget::Volume { .. })),
             busy: model.busy() || self.actions.0.contains(&Command::Refresh),
-            has_selection: model.view.selection.count > 0
-                || model.review.is_some()
-                || matches!(
-                    model.view.suggestions,
-                    Suggestions::Seeking(_) | Suggestions::Found(_)
-                )
-                || matches!(
-                    model.view.duplicates,
-                    Duplicates::Seeking(_) | Duplicates::Found(_)
-                ),
+            has_selection: model.has_found(),
             since_refresh: model
                 .last_refresh
                 .map(|end| now.saturating_duration_since(end)),
@@ -2011,6 +2152,7 @@ impl Controller {
         if self.model.left_asked.is_some() {
             self.start_left_review();
         }
+        self.renew_stale(now);
         self.ask_journals();
         self.seek();
         (dirty, remaining == 0, shell)

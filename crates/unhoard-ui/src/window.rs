@@ -30,7 +30,9 @@ use unhoard_app::{
     host::{Host, ScanTarget},
     map::MapCommand,
     removal::RemovalMode,
-    settings, start_worker,
+    settings,
+    shrink::ToShrink,
+    start_worker,
     text::{Locale, TextKey, text},
 };
 use unhoard_win::{
@@ -1094,7 +1096,7 @@ fn drain_worker(hwnd: HWND, state: &State) {
     let (mut changed, mut more, requests) = state.controller.borrow_mut().events(Instant::now());
     let close = {
         let controller = state.controller.borrow();
-        controller.model.closing && !controller.model.removing()
+        controller.model.closing && !controller.model.at_work()
     };
     if close {
         state.wake.finish_batch();
@@ -1213,7 +1215,11 @@ pub(crate) fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
         model.focus = Focus::Settings(SettingsControl::List);
     } else if matches!(
         focus,
-        Focus::ClearSelection | Focus::ReviewSelection | Focus::SideAction(_) | Focus::MapUp(_)
+        Focus::ClearSelection
+            | Focus::ReviewSelection
+            | Focus::SideAction(_)
+            | Focus::MapUp(_)
+            | Focus::Shrink(_)
     ) && !order.contains(&focus)
     {
         model.focus = Focus::List;
@@ -1637,8 +1643,10 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                     SideAction::ShowPrograms => controller.show_tab(Tab::Programs),
                     SideAction::ReviewLeft => controller.review_left(Instant::now()),
                     SideAction::CloseRemoval => controller.close_removal(),
+                    SideAction::Shrink(way) => controller.estimate_program(way),
                 }
             }
+            Hit::Shrink(press) => state.controller.borrow_mut().press_shrink(press),
             Hit::ReviewSelection => state
                 .controller
                 .borrow_mut()
@@ -1683,7 +1691,7 @@ fn ask_shell(state: &State, controller: &mut Controller, task: ShellTask) {
 }
 
 fn apply_elevation(hwnd: HWND, state: &State, input: ElevationInput) {
-    if state.controller.borrow().model.removing() && matches!(input, ElevationInput::Retry) {
+    if state.controller.borrow().model.at_work() && matches!(input, ElevationInput::Retry) {
         return;
     }
     let (action, changed) = {
@@ -1815,10 +1823,12 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
         let rows = pages.shown.as_ref().map(|page| &page.rows);
         rows.and_then(|rows| rows[slot?].program.clone())
     };
+    let shrinkable = state.controller.borrow().model.shrinkable_row(row.key);
     let can = menus::CanDo {
         review: can_review,
         open_journal: can_open_journal,
         show_program: program.is_some(),
+        shrink: shrinkable.is_some(),
     };
     let action = menus::row_menu(hwnd, point, locale, can);
     state.modal.set(false);
@@ -1843,6 +1853,12 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
                     controller.command(Command::Ignore(ToIgnore::Row(row.key)));
                 }
                 menus::RowAction::Ignore => return,
+                menus::RowAction::Shrink(way) if row.valid(&controller.model) => {
+                    if let Some(name) = controller.model.shrinkable_row(row.key) {
+                        controller.estimate(way, ToShrink::Row(row.key), name);
+                    }
+                }
+                menus::RowAction::Shrink(_) => return,
                 menus::RowAction::Journal => controller.open_journal(),
                 menus::RowAction::Program => {
                     if let Some(id) = program {
@@ -1992,6 +2008,10 @@ fn click(hwnd: HWND, state: &State, point: Point) {
                     side.map_or(Focus::List, |(focus, _)| focus)
                 }
                 Hit::ClearSelection(_) => Focus::ClearSelection,
+                Hit::Shrink(press) => {
+                    let panel = layout.shrink.as_ref();
+                    panel.map_or(Focus::List, |panel| panel.focus_of(press))
+                }
                 Hit::ReviewSelection => Focus::ReviewSelection,
                 Hit::Review(control) => Focus::Review(control),
                 Hit::ConfirmReview(_) => Focus::Review(ReviewControl::Confirm),
@@ -2484,6 +2504,7 @@ mod tests {
             scanned_at: 0,
             local_scan_time: None,
             saved_at: None,
+            can_shrink: false,
         });
         model
     }

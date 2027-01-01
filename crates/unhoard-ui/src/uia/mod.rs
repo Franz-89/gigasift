@@ -288,6 +288,11 @@ impl Events {
         if snapshot.notices != old.notices && !snapshot.notices.is_empty() {
             messages.push(snapshot.notices.clone());
         }
+        if let Some(panel) = snapshot.node(AccessId::Shrink)
+            && old.node(panel.id).is_none_or(|old| old.name != panel.name)
+        {
+            messages.push(panel.name.clone());
+        }
         // The arrows change a setting whose row keeps the focus.
         if let Some(id @ AccessId::SettingsRow(_)) = snapshot.focused
             && old.focused == Some(id)
@@ -364,6 +369,12 @@ impl Events {
                 {
                     messages.push(node.detail.clone());
                 }
+            } else if let Some(node) = snapshot.node(AccessId::ShrinkProgress)
+                && let Some(old) = old.node(node.id)
+                // At each tenth of it.
+                && old.position != node.position
+            {
+                messages.push(node.detail.clone());
             } else if let Some(search) = snapshot
                 .search
                 .filter(|search| search.running && Some(*search) != old.search)

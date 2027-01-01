@@ -39,6 +39,9 @@ mod programs;
 #[cfg(windows)]
 #[path = "support/review.rs"]
 mod review;
+#[cfg(windows)]
+#[path = "support/shrink.rs"]
+mod shrink;
 #[path = "support/suggestions.rs"]
 mod suggestions;
 #[cfg(windows)]
@@ -74,7 +77,8 @@ fn main() {
 #[cfg(windows)]
 #[derive(Default)]
 struct Fixture {
-    edits: Vec<(ScanTarget, Vec<Change>)>,
+    /// Shared with what compresses, on a thread of its own.
+    edits: shrink::Edits,
     archives_created: u64,
     /// What the last action put in the simulated Bin, and what that did not take.
     last: Vec<FinalItem>,
@@ -143,7 +147,8 @@ impl Fixture {
     ) -> Result<OpenedScan, HostError> {
         let mut opened = scan(target, signals, refresh)?;
         let tree = &mut opened.outcome.as_mut().unwrap().tree;
-        for (_, edit) in self.edits.iter().filter(|(source, _)| source == target) {
+        let edits = self.edits.lock().unwrap();
+        for (_, edit) in edits.iter().filter(|(source, _)| source == target) {
             tree.apply(edit);
         }
         Ok(opened)
@@ -396,7 +401,8 @@ impl Host for Fixture {
         self.offer(&mut result);
         let mut changes = removal_changes(tree, moved.into_iter());
         changes.extend(archives);
-        self.edits.push((scan.target.clone(), changes));
+        let edit = (scan.target.clone(), changes);
+        self.edits.lock().unwrap().push(edit);
         Ok(Some(result))
     }
 
@@ -467,7 +473,8 @@ impl Host for Fixture {
         self.offer(report);
         if follow_up == FollowUp::DeleteSetAside {
             let changes = removal_changes(tree, deleted.into_iter());
-            self.edits.push((scan.target.clone(), changes));
+            let edit = (scan.target.clone(), changes);
+            self.edits.lock().unwrap().push(edit);
         }
         Ok(true)
     }
@@ -480,6 +487,24 @@ impl Host for Fixture {
 
     fn programs(&self) -> Box<dyn unhoard_app::programs::Programs> {
         Box::new(programs::Demo::new(Duration::from_millis(1500)))
+    }
+
+    /// Where the disk of the demo is NTFS.
+    fn shrinker(&self, scan: &OpenedScan) -> Option<Box<dyn unhoard_app::shrink::Shrinker>> {
+        let can = match &scan.target {
+            ScanTarget::Volume { key } => {
+                let mut drives = DRIVES.iter().enumerate();
+                let drive = drives.find(|(index, _)| VolumeKey::new(*index as u64) == *key);
+                drive.is_some_and(|(_, (_, _, file_system))| *file_system == "NTFS")
+            }
+            ScanTarget::Folder { .. } => true,
+        };
+        can.then(|| {
+            Box::new(shrink::Demo {
+                step: Duration::from_millis(600),
+                edits: Arc::clone(&self.edits),
+            }) as _
+        })
     }
 
     fn previewer(&self) -> Box<dyn unhoard_app::duplicates::Previewer> {
@@ -610,7 +635,8 @@ fn fixture_exercises_the_whole_removal_flow_in_memory() {
 
     // A no at the first list changes nothing.
     assert!(demo.remove(&[8], RemovalMode::Recycle, |_| false).is_none());
-    assert!(demo.host.edits.is_empty() && demo.host.history.operations.is_empty());
+    let untouched = demo.host.edits.lock().unwrap().is_empty();
+    assert!(untouched && demo.host.history.operations.is_empty());
 
     // A nested file goes to the Bin, which refuses the last one. The protected folder stays.
     let mut report = demo.remove(&[1, 4, 8], RemovalMode::Recycle, yes).unwrap();

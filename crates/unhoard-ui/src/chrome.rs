@@ -18,6 +18,7 @@ use crate::{
     model::{Controller, Model},
     review::{ReviewControl, ReviewLayout},
     settings::{self, SettingsControl, SettingsLayout, Step},
+    shrink::{ShrinkLayout, ShrinkPress},
     side::{SideAction, SideLayout, Tab},
     theme::{Color, Theme},
     tooltip::Help,
@@ -60,6 +61,7 @@ pub(crate) enum Hit {
     OpenSettings,
     Settings(SettingsControl),
     Setting(u64, Step),
+    Shrink(ShrinkPress),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -97,6 +99,7 @@ pub(crate) struct Layout {
     pub tabs: Option<[Rect; 5]>,
     pub side: Option<SideLayout>,
     pub map: Option<MapLayout>,
+    pub shrink: Option<ShrinkLayout>,
     pub notices: Rect,
     pub status: Rect,
     clear_selection: Option<(Rect, u64)>,
@@ -204,7 +207,8 @@ impl Layout {
             Hit::Cancel => true,
             Hit::Refresh | Hit::Retry => {
                 model.view.error != Some(Problem::WorkerStopped)
-                    && (model.choose || model.view.phase != Phase::Saving)
+                    && (model.choose
+                        || model.view.phase != Phase::Saving && !model.view.is_shrinking())
                     && (!model.choose || model.listed)
             }
             _ => false,
@@ -303,6 +307,15 @@ impl Layout {
         );
         let content_top = m::TOP + GAP;
         let content_bottom = notices.top - if notice_height > 0.0 { GAP } else { 0.0 };
+        let below_tabs = content_top + TRACK_PAD + TAB + TRACK_PAD + GAP;
+        let shrink = ShrinkLayout::new(
+            Rect::new(top.left, below_tabs, top.right, content_bottom),
+            model,
+            measure,
+        );
+        let content_bottom = (shrink.as_ref())
+            .map_or(content_bottom, |panel| panel.bounds.top - GAP)
+            .max(below_tabs);
         let volume_height = dpi.dips(dpi.pixels(VOLUME_HEIGHT));
         let heading_line = line(top, content_top - top.top, 26.0);
         let journal = model.choose.then(|| {
@@ -420,6 +433,7 @@ impl Layout {
             tabs,
             side,
             map,
+            shrink,
             notices,
             status,
             clear_selection,
@@ -704,6 +718,9 @@ impl Layout {
             let place = nodes.iter().position(after).unwrap_or(nodes.len());
             nodes.splice(place..place, beside);
         }
+        if let Some(panel) = &self.shrink {
+            nodes.extend(panel.access_nodes(model, |rect| bounds(rect, false)));
+        }
         let sort = model.displayed_sort();
         if let Some(node) = nodes
             .iter_mut()
@@ -877,8 +894,7 @@ impl Layout {
             model.can_search().then_some(Focus::Search),
             self.action_enabled.then_some(Focus::Action),
             Some(Focus::OpenSettings),
-            (self.restart.is_some() && model.elevation == ElevationState::Ready)
-                .then_some(Focus::Restart),
+            (self.restart.is_some() && model.can_restart()).then_some(Focus::Restart),
             (self.journal.is_some() && model.can_open_journal()).then_some(Focus::Journal),
         ]
         .into_iter()
@@ -901,6 +917,7 @@ impl Layout {
             .then_some(Focus::List),
         )
         .chain(self.side.iter().flat_map(SideLayout::controls))
+        .chain(self.shrink.iter().flat_map(ShrinkLayout::controls))
         .chain(self.clear_selection.map(|_| Focus::ClearSelection))
         .chain(
             (self.review_selection.is_some() && model.can_review())
@@ -930,6 +947,7 @@ impl Layout {
                 Some(Hit::MapUp(levels))
             }
             Focus::SideAction(index) => self.side.as_ref()?.action(index).map(Hit::Side),
+            Focus::Shrink(index) => self.shrink.as_ref()?.focus_hit(index),
             Focus::ChooseFolder if self.choose_folder.is_some() && model.can_choose_folder() => {
                 Some(Hit::ChooseFolder)
             }
@@ -938,11 +956,7 @@ impl Layout {
                 .clear_selection
                 .map(|(_, generation)| Hit::ClearSelection(generation)),
             Focus::ReviewSelection if model.can_review() => Some(Hit::ReviewSelection),
-            Focus::Restart
-                if self.restart.is_some() && model.elevation == ElevationState::Ready =>
-            {
-                Some(Hit::Restart)
-            }
+            Focus::Restart if self.restart.is_some() && model.can_restart() => Some(Hit::Restart),
             Focus::Journal if self.journal.is_some() && model.can_open_journal() => {
                 Some(Hit::Journal)
             }
@@ -972,6 +986,11 @@ impl Layout {
                 message: text(model.locale, TextKey::Settings(SettingsNote::Open)),
             });
         }
+        if let Some(panel) = &self.shrink
+            && panel.bounds.contains(point)
+        {
+            return panel.help_at(point);
+        }
         self.help
             .iter()
             .find(|help| help.anchor.contains(point))
@@ -993,7 +1012,11 @@ impl Layout {
         if let (Some(layout), Some(page)) = (&self.settings, &model.settings) {
             return layout.hit(model, page, point);
         }
-        if self.open_settings.contains(point) {
+        if let Some(panel) = &self.shrink
+            && panel.bounds.contains(point)
+        {
+            panel.hit(point)
+        } else if self.open_settings.contains(point) {
             Some(Hit::OpenSettings)
         } else if self.action.contains(point) && self.action_enabled {
             Some(self.action_kind)
@@ -1022,7 +1045,7 @@ impl Layout {
             && self.choose_folder.is_some_and(|rect| rect.contains(point))
         {
             Some(Hit::ChooseFolder)
-        } else if model.elevation == ElevationState::Ready
+        } else if model.can_restart()
             && self
                 .restart
                 .is_some_and(|restart| restart.button.contains(point))
@@ -1232,6 +1255,9 @@ pub(crate) fn paint(
     }
     if let Some(tabs) = layout.tabs {
         paint_tabs(gfx, tabs, model, theme, hovered, pointer.pressed)?;
+    }
+    if let Some(shrink) = &layout.shrink {
+        shrink.paint(gfx, model, theme, hovered, pointer.pressed)?;
     }
     paint_bottom(gfx, layout, theme)?;
     if let Some((rect, generation)) = layout.clear_selection {
@@ -1664,12 +1690,7 @@ fn paint_volumes(
         )?;
     }
     if let Some(restart) = layout.restart {
-        let visual = Visual::new(
-            Hit::Restart,
-            model.elevation == ElevationState::Ready,
-            hovered,
-            pressed,
-        );
+        let visual = Visual::new(Hit::Restart, model.can_restart(), hovered, pressed);
         button(
             gfx,
             restart.button,

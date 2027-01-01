@@ -21,6 +21,7 @@ fn channels() -> (WindowApp, Receiver<Action>, Sender<Envelope>) {
         worker: std::thread::current(),
         progress: None,
         review: None,
+        shrink: None,
         request: 0,
         query_revision: 0,
         viewport: None,
@@ -45,6 +46,7 @@ fn an_answer_for_the_pending_id_is_ignored_before_its_page_is_seen() {
         scanned_at: 0,
         local_scan_time: None,
         saved_at: None,
+        can_shrink: false,
     });
     app.view.phase = Phase::Ready;
     assert_eq!(
@@ -172,6 +174,7 @@ fn queued_pages_and_ready_events_cannot_cross_sessions() {
         scanned_at: 0,
         local_scan_time: None,
         saved_at: None,
+        can_shrink: false,
     });
     queue(&outbox, 0, ready.clone());
     assert_eq!(app.submit(Command::Open(target())), Submit::Accepted);
@@ -239,6 +242,7 @@ fn a_queued_query_after_an_unsuccessful_open_does_not_survive_retry() {
                     review_id: None,
                     suggest_id: None,
                     duplicates_id: None,
+                    shrink_id: None,
                     settings: Arc::default(),
                 })
                 .is_ok()
@@ -415,6 +419,7 @@ fn a_path_from_an_earlier_generation_is_discarded_in_the_same_session() {
         scanned_at: 0,
         local_scan_time: None,
         saved_at: None,
+        can_shrink: false,
     });
     let row = RowKey {
         generation: 1,

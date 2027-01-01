@@ -6,6 +6,8 @@ mod map;
 mod programs;
 #[path = "worker/settings.rs"]
 mod settings;
+#[path = "worker/shrink.rs"]
+mod shrink;
 #[path = "worker/suggest.rs"]
 mod suggest;
 mod support;
