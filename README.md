@@ -32,6 +32,10 @@ The settings hold the theme, the thresholds of the suggestions and of the little
 is never suggested, and how far the change journal of Windows can grow. They do not change the
 commands below.
 
+`Compress…`, in the menu of a folder and on the page of the programs, makes files smaller where they
+are, without removing anything. The suggestions name the programs for which that is worth it. It
+always asks first, with the space it expects to free, and `Restore to normal size…` brings the files back.
+
 Windows asks for administrator rights so Unhoard can read the file index on local NTFS drives.
 If you decline, the window stays open and scans folder by folder. It can only read folders your
 account can access.
@@ -87,6 +91,10 @@ other devices too. Nothing is proposed that `delete` or `zip` would refuse, and 
 with the name of the folder is already there. Of a temporary folder only what lies directly in it
 counts as temporary files: a folder further down that you look at is judged like any other. The
 estimates of the zips have one minute together, and what was not estimated is counted.
+
+On the NTFS disks of this PC it then names the folders of programs and games of at least 1 GiB that
+`compress` would make at least 15% smaller. They go on working, and nothing is removed, so they are
+in no sum. These estimates have one more minute together.
 
 ```text
 > unhoard suggest D:\demo

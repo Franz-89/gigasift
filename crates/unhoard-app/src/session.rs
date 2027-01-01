@@ -712,6 +712,12 @@ impl WindowApp {
                 return Submit::Accepted;
             }
             Command::CancelSuggest => {
+                // What is still estimated after it stops too.
+                if let (Suggestions::Found(_), Some((_, progress))) =
+                    (&self.view.suggestions, &self.suggest)
+                {
+                    progress.cancel();
+                }
                 self.stop_seeking();
                 return Submit::Accepted;
             }

@@ -61,6 +61,24 @@ Folders of Windows, whole disks, `Program Files` as a whole, other users' folder
 and the data of Unhoard are refused. A folder inside `Program Files` is not: programs go on
 working, which is the point.
 
+## What is suggested
+
+Only folders of programs and games: what lies directly in `Program Files` and in the folder of this
+user's programs, in the folders of the known game stores up to four levels below the root, and the
+folders of the installed programs. A document folder would gain as much, but there a zip or a
+deletion is often the better answer, and that is what the other suggestions are for.
+
+- At least 1 GiB on the disk, and at least 15% less once compressed. The window can change both.
+- What is compressed already counts for what it takes now, so it does not come up again.
+- Of a folder in another only one is proposed: those inside if they hold at least half of it, or
+  else the outer one. So games are named one by one, and a program is not proposed in pieces.
+- The estimates begin once the other suggestions are there, the largest folder first, and have one
+  minute together. What they would save is in no sum, as nothing is removed.
+- A program that was not used for long is marked: uninstalling it gives back more.
+
+On a PC with 16 such folders, 37 GiB in all, the estimates took about 2 seconds with the files in
+the cache of Windows.
+
 ## Figures
 
 - The estimate compresses up to 400 samples of 8 KiB and adds a tenth, as the method of Windows

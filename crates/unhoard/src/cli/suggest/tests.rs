@@ -106,9 +106,14 @@ fn suggestion(rule: RuleId, level: Level, bytes: u64, nodes: Vec<NodeId>) -> Sug
 }
 
 fn report<'a>(tree: &'a Tree, settled: &'a Settled) -> Report<'a> {
+    static NOTHING: Compress = Compress {
+        found: Vec::new(),
+        not_estimated: 0,
+    };
     Report {
         tree,
         settled,
+        compress: &NOTHING,
         unreadable: 0,
         elevated: true,
         cloud_drive: false,
@@ -450,5 +455,65 @@ fn the_line_on_the_screen_moves() {
     assert_eq!(
         doing.line(start),
         "Estimating zips: 2 of 5, 1.0 MiB of 4.0 MiB read"
+    );
+}
+
+#[test]
+fn programs_worth_compressing_come_last_with_their_command_and_in_no_sum() {
+    let tree = built(&[
+        (r"Games\Kites\data", 3000 * MIB, 1),
+        (r"Games\Boats\data", 2000 * MIB, 1),
+    ]);
+    let advised = |path, before, expected| Advised {
+        node: node(&tree, path),
+        files: 1,
+        before: before * MIB,
+        expected: expected * MIB,
+        left: Default::default(),
+    };
+    let compress = Compress {
+        found: vec![
+            advised(r"Games\Kites", 3000, 1976),
+            advised(r"Games\Boats", 2000, 976),
+        ],
+        not_estimated: 2,
+    };
+    let settled = said(Vec::new());
+    let mut report = report(&tree, &settled);
+    assert!(text(&report).contains(words::NOTHING_SUGGESTED));
+    report.compress = &compress;
+    let told = text(&report);
+    places_in(
+        &told,
+        &[
+            "There was no time to estimate what compressing 2 folders would save.",
+            "Programs worth compressing where they are: about 2.0 GiB less",
+            r"T:\Games\Kites, 2.9 GiB now, about 1.9 GiB once compressed",
+            r"T:\Games\Boats, ",
+            words::NOTHING_REMOVED,
+            "  unhoard compress <path>",
+        ],
+    );
+    assert!(!told.contains(words::NOTHING_SUGGESTED));
+    report.top = 1;
+    let told = text(&report);
+    assert!(told.contains("and 1 more") && !told.contains("Boats"));
+
+    let mut out = Vec::new();
+    write_json(&report, &mut out).unwrap();
+    let told: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(told["suggestions"], json!([]));
+    assert_eq!(told["sums"], json!({ "safe": 0, "review": 0 }));
+    assert_eq!(told["compress_not_estimated"], 2);
+    assert_eq!(told["compress"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        told["compress"][1],
+        json!({
+            "path": r"T:\Games\Boats",
+            "files": 1,
+            "bytes": 2000 * MIB,
+            "expected": 976 * MIB,
+            "saving": 1024 * MIB,
+        })
     );
 }

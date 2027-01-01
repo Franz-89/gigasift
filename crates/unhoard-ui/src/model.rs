@@ -14,8 +14,8 @@ use unhoard_app::{
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     settings::SettingChange,
     shrink::{Stage, ToShrink, Way},
-    suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
-    text::{Locale, SettingsNote, SuggestNote, TextKey, text, will_ignore},
+    suggest::{SHRINKS, SuggestId, SuggestionPage, SuggestionRow, Suggestions},
+    text::{Locale, SettingsNote, ShrinkNote, SuggestNote, TextKey, text, will_ignore},
 };
 use unhoard_core::scan::Method;
 
@@ -1579,6 +1579,21 @@ impl Controller {
         }
     }
 
+    /// Asks about one of the folders that a search found worth it, or about all of them.
+    pub fn estimate_advised(&mut self, id: SuggestId, number: Option<u32>) {
+        let name = match &self.model.suggestions.detail {
+            Some(SuggestionRow::Shrink(folder)) if Some(folder.number) == number => {
+                folder.name.clone()
+            }
+            Some(SuggestionRow::Shrinks(sums)) if number.is_none() => {
+                let all = ShrinkNote::Programs(sums.folders);
+                text(self.model.locale, TextKey::Shrink(all))
+            }
+            _ => return,
+        };
+        self.estimate(Way::Compress, ToShrink::Advised { id, number }, name);
+    }
+
     pub fn press_shrink(&mut self, press: ShrinkPress) {
         self.command(match press {
             ShrinkPress::Leave => Command::LeaveShrink,
@@ -1800,6 +1815,8 @@ impl Controller {
                         (suggested.index, Ok(suggested.open))
                     }
                     Some(SuggestionRow::Item { item, .. }) => (0, Err(u64::from(*item) + 1)),
+                    Some(SuggestionRow::Shrinks(sums)) => (SHRINKS, Ok(sums.open)),
+                    Some(SuggestionRow::Shrink(folder)) => (0, Err(u64::from(folder.place) + 1)),
                     Some(SuggestionRow::Programs { .. }) if open.is_none() => {
                         return self.show_tab(Tab::Programs);
                     }

@@ -1216,6 +1216,13 @@ pub const HOW_TO_FIND_COPIES: &[&str] = &[
     "To look for copies of the same content:",
     "  unhoard duplicates <drive or folder>",
 ];
+pub const HOW_TO_COMPRESS: &[&str] = &[
+    "To compress what is worth it where it is:",
+    "  unhoard compress <path>",
+];
+pub const COMPRESS_HEADING: &str = "Programs worth compressing where they are";
+pub const COMPRESS_WHY: &str = "they go on working as before, and their files are read a little \
+                                more slowly; what an update writes goes back to its full size";
 pub const ONLY_A_FOLDER: &str = "Only this folder was looked at, not a whole volume: temporary \
                                  files, the Recycle Bin, caches and the like outside it are not \
                                  judged.";
@@ -1234,6 +1241,24 @@ pub fn not_seen(places: u64, elevated: bool) -> String {
 pub fn not_estimated(folders: usize) -> String {
     let folders = counted(folders as u64, "folder", "folders");
     format!("There was no time to estimate a zip of {folders}.")
+}
+
+/// What a folder of programs would save, in one line after its path.
+pub fn worth_compressing(before: u64, expected: u64, size: Sizes) -> String {
+    format!(
+        "{} now, about {} once compressed",
+        size(before),
+        size(expected)
+    )
+}
+
+pub fn not_estimated_in_place(folders: u64) -> String {
+    let folders = counted(folders, "folder", "folders");
+    format!("There was no time to estimate what compressing {folders} would save.")
+}
+
+pub fn estimating_in_place(number: u64, of: u64) -> String {
+    format!("Estimating what compressing programs would save: {number} of {of}")
 }
 
 pub fn checking_use(items: usize) -> String {

@@ -1,3 +1,5 @@
+#[path = "worker/advice.rs"]
+mod advice;
 #[path = "worker/duplicates.rs"]
 mod duplicates;
 #[path = "worker/map.rs"]

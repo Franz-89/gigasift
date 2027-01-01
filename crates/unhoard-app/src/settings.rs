@@ -19,8 +19,10 @@ use unhoard_dupes::Options;
 use unhoard_rules::Thresholds;
 
 use crate::programs::LittleUse;
+use crate::shrink::advice::Least;
 
-pub(crate) use ignored::{nodes_at, path_of};
+pub use ignored::nodes_at;
+pub(crate) use ignored::path_of;
 
 const VERSION: u64 = 1;
 const KIB: u64 = 1 << 10;
@@ -66,10 +68,21 @@ pub enum Amount {
     StillFolderDays,
     ProgramSize,
     ProgramDays,
+    ShrinkSize,
+    /// What compressing a folder has to save, of what it takes.
+    ShrinkPercent,
+}
+
+/// What an [`Amount`] counts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unit {
+    Bytes,
+    Days,
+    Percent,
 }
 
 impl Amount {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::DuplicateSize,
         Self::LargeFileSize,
         Self::LargeFileDays,
@@ -81,17 +94,26 @@ impl Amount {
         Self::StillFolderDays,
         Self::ProgramSize,
         Self::ProgramDays,
+        Self::ShrinkSize,
+        Self::ShrinkPercent,
     ];
 
-    pub const fn is_size(self) -> bool {
-        matches!(
-            self,
+    pub const fn unit(self) -> Unit {
+        match self {
             Self::DuplicateSize
-                | Self::LargeFileSize
-                | Self::OldDownloadSize
-                | Self::StillFolderSize
-                | Self::ProgramSize
-        )
+            | Self::LargeFileSize
+            | Self::OldDownloadSize
+            | Self::StillFolderSize
+            | Self::ProgramSize
+            | Self::ShrinkSize => Unit::Bytes,
+            Self::LargeFileDays
+            | Self::OldDownloadDays
+            | Self::InstallerDays
+            | Self::ProjectDays
+            | Self::StillFolderDays
+            | Self::ProgramDays => Unit::Days,
+            Self::ShrinkPercent => Unit::Percent,
+        }
     }
 
     /// The value of a new installation, the same as that of the command line.
@@ -109,6 +131,8 @@ impl Amount {
             Self::StillFolderDays => rules.still_folder_days.into(),
             Self::ProgramSize => LittleUse::default().bytes,
             Self::ProgramDays => LittleUse::default().days.into(),
+            Self::ShrinkSize => Least::default().bytes,
+            Self::ShrinkPercent => Least::default().percent,
         }
     }
 
@@ -118,8 +142,11 @@ impl Amount {
             // What a still project can make again is proposed as safe: the wait before that can
             // grow, and never shrink.
             Self::ProjectDays => self.initial()..=MOST_DAYS,
-            _ if self.is_size() => MIB..=TIB,
-            _ => 1..=MOST_DAYS,
+            _ => match self.unit() {
+                Unit::Bytes => MIB..=TIB,
+                Unit::Days => 1..=MOST_DAYS,
+                Unit::Percent => 5..=90,
+            },
         }
     }
 
@@ -131,10 +158,10 @@ impl Amount {
         let sizes = [KIB, MIB, 1 << 30, TIB]
             .into_iter()
             .flat_map(|unit| [1, 2, 5, 10, 20, 50, 100, 200, 500].map(|count| count * unit));
-        let rounds: Vec<_> = if self.is_size() {
-            sizes.collect()
-        } else {
-            DAYS.into()
+        let rounds: Vec<_> = match self.unit() {
+            Unit::Bytes => sizes.collect(),
+            Unit::Days => DAYS.into(),
+            Unit::Percent => (1..=20).map(|step| step * 5).collect(),
         };
         let limits = self.limits();
         let mut within = rounds.into_iter().filter(|round| limits.contains(round));
@@ -158,6 +185,8 @@ impl Amount {
             Self::StillFolderDays => "still_folder_days",
             Self::ProgramSize => "program_bytes",
             Self::ProgramDays => "program_days",
+            Self::ShrinkSize => "compress_bytes",
+            Self::ShrinkPercent => "compress_percent",
         }
     }
 }
@@ -284,16 +313,25 @@ impl Settings {
         }
     }
 
+    /// From where on a folder is worth compressing.
+    pub fn least_shrunk(&self) -> Least {
+        Least {
+            bytes: self.amount(Amount::ShrinkSize),
+            percent: self.amount(Amount::ShrinkPercent),
+        }
+    }
+
     pub(crate) fn limits(&self, tree: &Tree) -> Limits {
         Limits {
             rules: self.thresholds(),
             duplicate_bytes: self.amount(Amount::DuplicateSize),
-            ignored: self
-                .ignored
-                .iter()
-                .flat_map(|path| ignored::nodes_at(tree, path))
-                .collect(),
+            ignored: self.ignored_in(tree),
         }
+    }
+
+    pub(crate) fn ignored_in(&self, tree: &Tree) -> Vec<NodeId> {
+        let paths = self.ignored.iter();
+        paths.flat_map(|path| nodes_at(tree, path)).collect()
     }
 
     pub fn to_json(&self) -> String {

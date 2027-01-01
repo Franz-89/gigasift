@@ -216,7 +216,7 @@ fn time_that_runs_out_leaves_review_and_never_safe() {
     assert!(page.rows.iter().all(|row| match row {
         SuggestionRow::Suggestion(suggested) => suggested.evidence.use_unchecked,
         SuggestionRow::Level { level, .. } => *level == Level::Review,
-        SuggestionRow::Item { .. } | SuggestionRow::Programs { .. } => false,
+        _ => false,
     }));
 }
 

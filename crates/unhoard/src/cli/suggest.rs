@@ -7,15 +7,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use unhoard_actions::{InPlaceItem, InPlacePlan, Place};
+use unhoard_app::programs::Programs as _;
+use unhoard_app::settings::nodes_at;
+use unhoard_app::shrink::advice::{Advised, Least, Step, Within, advise};
 use unhoard_app::suggest::{Settled, ZipCount, largest_first, settle, sum};
 use unhoard_core::scan::Progress;
 use unhoard_core::tree::{NodeId, Tree};
 use unhoard_rules::{Action, Level, Question, Suggestion, Thresholds, suggest};
+use unhoard_win::act::estimate_item;
 use unhoard_win::act::places::protected_places;
 use unhoard_win::facts::Known;
+use unhoard_win::programs::{WinPrograms, program_folders};
 use unhoard_win::scanner::Target;
 use unhoard_win::store::Store;
-use unhoard_win::volume::is_elevated;
+use unhoard_win::volume::{is_elevated, volume_of};
 
 use super::args::SuggestArgs;
 use super::scan::{full_path, open_watched, save_watched, target_of};
@@ -33,8 +39,24 @@ struct Report<'a> {
     elevated: bool,
     cloud_drive: bool,
     whole_volume: bool,
+    compress: &'a Compress,
     /// The most paths of a suggestion that the text names.
     top: usize,
+}
+
+/// The folders of programs that are worth compressing where they are.
+#[derive(Default)]
+struct Compress {
+    /// The largest first.
+    found: Vec<Advised>,
+    not_estimated: u64,
+}
+
+impl Compress {
+    fn saving(&self) -> u64 {
+        let savings = self.found.iter().map(Advised::saving);
+        savings.fold(0, u64::saturating_add)
+    }
 }
 
 /// The paths of `nodes`, the largest first, at most `top` of them and how many are left.
@@ -88,8 +110,13 @@ fn write_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
         let not_estimated = words::not_estimated(report.settled.not_estimated);
         writeln!(out, "{not_estimated}")?;
     }
+    let compress = report.compress;
+    if compress.not_estimated > 0 {
+        let not_estimated = words::not_estimated_in_place(compress.not_estimated);
+        writeln!(out, "{not_estimated}")?;
+    }
     let suggestions = &report.settled.outcome.suggestions;
-    if suggestions.is_empty() {
+    if suggestions.is_empty() && compress.found.is_empty() {
         return writeln!(out, "{}", words::NOTHING_SUGGESTED);
     }
     let parts = [
@@ -110,7 +137,8 @@ fn write_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
             write_suggestion(report, suggestion, out)?;
         }
     }
-    if suggestions.iter().any(|s| s.level != Level::Info) {
+    write_compress(report, out)?;
+    if !compress.found.is_empty() || suggestions.iter().any(|s| s.level != Level::Info) {
         writeln!(out)?;
         writeln!(out, "{}", words::NOTHING_REMOVED)?;
         let proposed = |action| suggestions.iter().any(|s| s.action == action);
@@ -118,6 +146,7 @@ fn write_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
         let lines = [
             (deletes, words::HOW_TO_DELETE),
             (proposed(Action::Zip), words::HOW_TO_ZIP),
+            (!compress.found.is_empty(), words::HOW_TO_COMPRESS),
             (true, words::HOW_TO_FIND_COPIES),
         ];
         for line in lines
@@ -129,6 +158,39 @@ fn write_text(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Out of every sum: nothing is removed.
+fn write_compress(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
+    let compress = report.compress;
+    if compress.found.is_empty() {
+        return Ok(());
+    }
+    let heading = words::COMPRESS_HEADING;
+    writeln!(out, "\n{heading}: about {} less", size(compress.saving()))?;
+    writeln!(out, "  {}", words::COMPRESS_WHY)?;
+    if report.top == 0 {
+        return Ok(());
+    }
+    for advised in compress.found.iter().take(report.top) {
+        let path = printable(&full_path(report.tree, advised.node));
+        let would = words::worth_compressing(advised.before, advised.expected, size);
+        writeln!(out, "      {path}, {would}")?;
+    }
+    match compress.found.len().saturating_sub(report.top) {
+        0 => Ok(()),
+        more => writeln!(out, "      and {more} more"),
+    }
+}
+
+fn compress_json(tree: &Tree, advised: &Advised) -> Value {
+    json!({
+        "path": full_path(tree, advised.node),
+        "files": advised.files,
+        "bytes": advised.before,
+        "expected": advised.expected,
+        "saving": advised.saving(),
+    })
 }
 
 fn suggestion_json(tree: &Tree, suggestion: &Suggestion) -> Value {
@@ -174,6 +236,16 @@ fn write_json(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
                 }),
             ),
             ("not_estimated", json!(report.settled.not_estimated)),
+            (
+                "compress",
+                (report.compress.found.iter())
+                    .map(|advised| compress_json(report.tree, advised))
+                    .collect(),
+            ),
+            (
+                "compress_not_estimated",
+                json!(report.compress.not_estimated),
+            ),
             ("unreadable", json!(report.unreadable)),
             ("cloud_drive", json!(report.cloud_drive)),
             ("whole_volume", json!(report.whole_volume)),
@@ -188,6 +260,10 @@ pub fn run(args: &SuggestArgs, out: &mut impl Write) -> Result<Exit, Failure> {
     let root = match &target {
         Target::Volume(volume) => PathBuf::from(&volume.root),
         Target::Folder(folder) => folder.clone(),
+    };
+    let can_compress = match &target {
+        Target::Volume(volume) => volume.compresses_in_place(),
+        Target::Folder(folder) => volume_of(folder).is_ok_and(|on| on.compresses_in_place()),
     };
     let store = Store::for_user();
     let mut opened = open_watched(&args.target, &target, store.as_ref(), false)?;
@@ -210,10 +286,18 @@ pub fn run(args: &SuggestArgs, out: &mut impl Write) -> Result<Exit, Failure> {
                 .map_err(|error| error.to_string())?
                 .stopping_with(watched.clone());
             let settled = ask(tree, &known, &doing, || watched.is_cancelled());
-            Ok::<_, String>((settled, protected.cloud_drive, known.whole_volume()))
+            let compress = if protected.cloud_drive || !can_compress {
+                Compress::default()
+            } else {
+                worth_compressing(tree, &protected.places, &doing, &watched)
+            };
+            // Stopped here too, it tells nothing.
+            let settled = settled.filter(|_| !watched.is_cancelled());
+            let about = (protected.cloud_drive, known.whole_volume());
+            Ok::<_, String>((settled, compress, about))
         },
     );
-    let (settled, cloud_drive, whole_volume) = match asked {
+    let (settled, compress, (cloud_drive, whole_volume)) = match asked {
         Ok(asked) => asked,
         Err(why) => return Ok(failed(&why)),
     };
@@ -229,6 +313,7 @@ pub fn run(args: &SuggestArgs, out: &mut impl Write) -> Result<Exit, Failure> {
         elevated: is_elevated(),
         cloud_drive,
         whole_volume,
+        compress: &compress,
         top: args.top,
     };
     if args.json {
@@ -316,6 +401,45 @@ fn ask(
         Instant::now,
         stopped,
     )
+}
+
+/// The folders of programs worth compressing, with the limits of a new installation.
+fn worth_compressing(
+    tree: &Tree,
+    places: &[Place],
+    doing: &Mutex<Doing>,
+    stop: &Progress,
+) -> Compress {
+    *lock(doing) = Doing::Looking(Instant::now());
+    let listed = WinPrograms::default().list(stop).unwrap_or_default();
+    let folders = listed.iter().filter_map(|program| program.folder.as_ref());
+    let programs: Vec<_> = folders.flat_map(|folder| nodes_at(tree, folder)).collect();
+    let within = Within {
+        places,
+        program_folders: &program_folders(),
+        programs: &programs,
+        ignored: &[],
+    };
+    let mut compress = Compress::default();
+    let tell = |step| match step {
+        Step::Estimating { number, of } => {
+            let line = words::estimating_in_place(number, of);
+            *lock(doing) = Doing::Saying(line);
+        }
+        Step::Found(advised) => compress.found.push(advised),
+    };
+    let expected = |plan: &InPlacePlan<'_>, item: &InPlaceItem| estimate_item(plan, item, stop);
+    let left = advise(
+        tree,
+        &within,
+        Least::default(),
+        expected,
+        tell,
+        Instant::now,
+    );
+    // Without all the places that are protected nothing is proposed.
+    compress.not_estimated = left.unwrap_or(0);
+    compress
 }
 
 fn warn(text: &str) {

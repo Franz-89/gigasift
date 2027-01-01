@@ -22,6 +22,8 @@ pub struct Demo {
     /// How long an estimate takes, and how long each tenth of the work.
     pub step: Duration,
     pub edits: Edits,
+    /// Where each folder is a program.
+    pub program_folders: Vec<String>,
 }
 
 /// What the file takes once it is as asked, if it is not so already.
@@ -49,6 +51,10 @@ impl Demo {
 impl Shrinker for Demo {
     fn places(&self, _: &OpenedScan) -> Result<Vec<Place>, ShrinkError> {
         Ok(Vec::new())
+    }
+
+    fn program_folders(&self) -> Vec<String> {
+        self.program_folders.clone()
     }
 
     fn free_space(&self) -> Option<u64> {

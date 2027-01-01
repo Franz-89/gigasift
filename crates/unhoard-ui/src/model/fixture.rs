@@ -50,6 +50,7 @@ struct ReviewFixture {
 
 use crate::side::{PageId, Tab};
 
+mod advice_page;
 #[path = "../../examples/support/duplicates.rs"]
 mod duplicates;
 #[path = "../../examples/support/map.rs"]
@@ -112,6 +113,7 @@ impl Host for Fixture {
         let demo = shrink::Demo {
             step: self.shrink_step?,
             edits: shrink::Edits::default(),
+            program_folders: vec![r"V:\Programs".into()],
         };
         Some(Box::new(demo))
     }
@@ -1298,6 +1300,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     scenes.extend(duplicate_pictures(locale));
     scenes.extend(programs_page::pictures(locale));
     scenes.extend(shrink_panel::pictures(locale));
+    scenes.extend(advice_page::pictures(locale));
     scenes.extend(settings_pictures(locale));
     scenes
 }

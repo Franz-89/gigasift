@@ -148,7 +148,7 @@ fn found_by_the_window(
                             }
                         }
                         SuggestionRow::Item { path, .. } => paths.push(path.clone()),
-                        SuggestionRow::Level { .. } | SuggestionRow::Programs { .. } => {}
+                        _ => {}
                     }
                 }
                 let Some(index) = closed else {

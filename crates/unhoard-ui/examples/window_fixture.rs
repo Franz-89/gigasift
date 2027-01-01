@@ -503,6 +503,7 @@ impl Host for Fixture {
             Box::new(shrink::Demo {
                 step: Duration::from_millis(600),
                 edits: Arc::clone(&self.edits),
+                program_folders: vec![r"V:\Programs".into()],
             }) as _
         })
     }

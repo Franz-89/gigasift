@@ -1,6 +1,6 @@
 //! What the worker knows of the programs, to tell them in what was scanned.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use unhoard_core::tree::{NodeId, Tree};
@@ -25,6 +25,7 @@ struct KnownProgram {
 pub(crate) struct InTree {
     pub folders: HashMap<NodeId, ProgramId>,
     pub little: LittleUsed,
+    pub little_folders: HashSet<NodeId>,
 }
 
 /// Those that take much and were not used for long.
@@ -65,6 +66,7 @@ impl Known {
                 shared.push(node);
             }
             if program.little {
+                found.little_folders.insert(node);
                 found.little.count += 1;
                 found.little.bytes = found.little.bytes.saturating_add(program.bytes);
             }

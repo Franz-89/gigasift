@@ -45,6 +45,9 @@ pub fn add_items(builder: &mut TreeBuilder) {
     let viewer = (2 * GIB) + 200 * MIB;
     add(950_020, 950_000, "Lantern Viewer", 0, Flags::DIRECTORY);
     add(950_021, 950_020, "Lanterns.pak", viewer, Flags::default());
+    let studio = (8 * GIB) + 100 * MIB;
+    add(950_030, 950_000, "Harbour Studio", 0, Flags::DIRECTORY);
+    add(950_031, 950_030, "Harbours.pak", studio, Flags::default());
 }
 
 pub struct Demo {

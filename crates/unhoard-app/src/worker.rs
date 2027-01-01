@@ -33,8 +33,8 @@ use crate::session::{
     ToIgnore, ViewportRequest, Warning,
 };
 use crate::settings::{Settings, nodes_at, path_of};
-use crate::shrink::{self, Chosen, ShrinkError, ShrinkId, Shrinker, Stage, ToShrink};
-use crate::suggest::{self, Found, Seen, Shown, SuggestId, Suggestions};
+use crate::shrink::{self, Chosen, ShrinkError, ShrinkId, Shrinker, Stage, ToShrink, advice};
+use crate::suggest::{self, Found, Looking, Seen, Shown, SuggestId, Suggestions};
 use crate::text::{Locale, ProgramNote, TextKey, covered_selection, format_date, text};
 
 const FIRST_PAGE: Viewport = Viewport {
@@ -99,6 +99,8 @@ pub(crate) fn start(
                     journal: None,
                     seeking: None,
                     found: None,
+                    advising: None,
+                    sought_by: Arc::default(),
                     finding: None,
                     shrinking: None,
                     previews: None,
@@ -301,6 +303,10 @@ struct Worker<'a> {
     journal: Option<(ReviewId, Result<History, HostError>)>,
     seeking: Option<Seeking<SuggestId, Seen>>,
     found: Option<(SuggestId, Found)>,
+    /// What of it is worth compressing, looked for after the rest.
+    advising: Option<Seeking<SuggestId, Advice>>,
+    /// The settings of the last search.
+    sought_by: Arc<Settings>,
     finding: Option<Seeking<DuplicatesId, duplicates::Seen>>,
     shrinking: Option<ToldToShrink>,
     /// Started by the first question.
@@ -327,6 +333,13 @@ struct Seeking<I, S> {
     thread: thread::JoinHandle<()>,
 }
 
+/// What the search for folders worth compressing tells.
+enum Advice {
+    Step(advice::Step),
+    /// How many were not estimated.
+    End(u64),
+}
+
 /// What was last asked to be compressed or brought back.
 struct ToldToShrink {
     id: ShrinkId,
@@ -335,6 +348,8 @@ struct ToldToShrink {
     stop: Arc<Progress>,
     /// It has a hold on the scan until it ends.
     thread: Option<thread::JoinHandle<()>>,
+    /// What was gone through, once it has ended.
+    done: Arc<Mutex<Option<Vec<NodeId>>>>,
 }
 
 /// The scan to change. The search has been stopped before.
@@ -370,6 +385,8 @@ impl Worker<'_> {
         let mut next = None;
         while !self.shared.closed.load(Ordering::Acquire) {
             self.follow_seeking();
+            self.follow_advice();
+            self.follow_shrinking();
             self.follow_finding();
             self.follow_previews();
             if let Some(action) = next
@@ -429,8 +446,11 @@ impl Worker<'_> {
             }
             thread::park();
         }
-        if let Some(seeking) = self.seeking.take() {
-            seeking.stop.cancel();
+        for stop in [
+            self.seeking.take().map(|seeking| seeking.stop),
+            self.advising.take().map(|advising| advising.stop),
+        ] {
+            stop.inspect(|stop| stop.cancel());
         }
         self.stop_shrinking();
         self.finish_pending_save();
@@ -733,6 +753,7 @@ impl Worker<'_> {
         let (suggester, scan) = (self.host.suggester(), Arc::clone(scan));
         let (send, seen) = mpsc::channel();
         let (stopped, worker) = (Arc::clone(&stop), thread::current());
+        self.sought_by = Arc::clone(&settings);
         let thread = thread::Builder::new()
             .name("unhoard-suggest".into())
             .spawn(move || {
@@ -771,9 +792,11 @@ impl Worker<'_> {
         let Some(end) = end else {
             return;
         };
-        if let Some(seeking) = self.seeking.take() {
-            let _ = seeking.thread.join();
-        }
+        let Some(seeking) = self.seeking.take() else {
+            return;
+        };
+        let _ = seeking.thread.join();
+        let stop = seeking.stop;
         let state = match end {
             Ok(Some(mut found)) => {
                 if let (Some(selection), Some(outcome)) = (
@@ -784,12 +807,123 @@ impl Worker<'_> {
                     self.dirty = true;
                 }
                 self.found = Some((id, *found));
+                self.start_advising(id, limit, stop);
+                // Whoever hears of them finds them selected too.
+                if self.active(self.session) && self.dirty && self.rows.is_some() {
+                    self.publish_page();
+                }
                 return self.emit_suggestions(id, Viewport { first: 0, limit });
             }
             Ok(None) => Suggestions::Stopped,
             Err(error) => Suggestions::Failed(problem(error)),
         };
         self.emit(Event::Suggestions { id, state });
+    }
+
+    /// Looks for folders worth compressing, until `stop`. What was found can be used meanwhile.
+    fn start_advising(&mut self, id: SuggestId, limit: u16, stop: Arc<Progress>) {
+        self.find_programs();
+        let Some((_, found)) = self.found.as_mut().filter(|(_, found)| found.can_shrink()) else {
+            return;
+        };
+        let scan = self.scan.as_ref();
+        let shrinker = scan.and_then(|scan| self.host.shrinker(scan));
+        let (Some(scan), Some(shrinker)) = (scan, shrinker) else {
+            return;
+        };
+        let programs = self.programs_in.iter();
+        let programs = programs.flat_map(|(_, programs)| programs.folders.keys());
+        let looking = Looking {
+            shrinker,
+            programs: programs.copied().collect(),
+            settings: Arc::clone(&self.sought_by),
+        };
+        let (send, seen) = mpsc::channel();
+        let (scan, stopped, worker) = (Arc::clone(scan), Arc::clone(&stop), thread::current());
+        let thread = thread::Builder::new()
+            .name("unhoard-advise".into())
+            .spawn(move || {
+                let tell = |advice| {
+                    let _ = send.send(advice);
+                    worker.unpark();
+                };
+                let step = |step| tell(Advice::Step(step));
+                let left = suggest::advise(&looking, scan, &stopped, step);
+                tell(Advice::End(left));
+            });
+        if let Ok(thread) = thread {
+            found.shrinks.begin();
+            self.advising = Some(Seeking {
+                id,
+                limit,
+                stop,
+                seen,
+                thread,
+            });
+        }
+    }
+
+    fn follow_advice(&mut self) {
+        let Some(advising) = &self.advising else {
+            return;
+        };
+        let (id, told) = (advising.id, advising.seen.try_iter().collect());
+        if self.hear_advice(id, told)
+            && let Some(advising) = self.advising.take()
+        {
+            let _ = advising.thread.join();
+        }
+    }
+
+    /// Returns whether that was all.
+    fn hear_advice(&mut self, id: SuggestId, told: Vec<Advice>) -> bool {
+        let tree = (self.scan.as_ref()).and_then(|scan| Some(&scan.outcome.as_ref()?.tree));
+        let found = self.found.as_mut().filter(|(found, _)| *found == id);
+        let (Some(tree), Some((_, found))) = (tree, found) else {
+            return told.iter().any(|advice| matches!(advice, Advice::End(_)));
+        };
+        let mut ended = false;
+        for advice in told {
+            let was_shown = found.shrinks.is_shown();
+            match advice {
+                Advice::Step(step) => found.shrinks.follow(tree, step),
+                Advice::End(left) => {
+                    found.shrinks.end(left);
+                    ended = true;
+                }
+            }
+            // Where nothing is worth it, no one hears of it.
+            if was_shown || found.shrinks.is_shown() {
+                found.place_rows();
+                self.checks_changed = true;
+            }
+        }
+        ended
+    }
+
+    /// Waits for the thread to let go of the scan. What it has found stays.
+    fn stop_advising(&mut self) {
+        if let Some(advising) = self.advising.take() {
+            advising.stop.cancel();
+            let _ = advising.thread.join();
+            self.hear_advice(advising.id, advising.seen.try_iter().collect());
+        }
+    }
+
+    /// What was compressed is no longer among what could be.
+    fn follow_shrinking(&mut self) {
+        let asked = self.shrinking.as_ref();
+        let Some(through) = asked.and_then(|asked| asked.done.lock().unwrap().take()) else {
+            return;
+        };
+        let tree = (self.scan.as_ref()).and_then(|scan| Some(&scan.outcome.as_ref()?.tree));
+        if let (Some(tree), Some((_, found))) = (tree, &mut self.found) {
+            for node in through {
+                found.shrinks.leave_out(tree, node);
+            }
+            found.place_rows();
+            self.checks_changed = true;
+        }
     }
 
     fn follow_programs(&mut self) {
@@ -850,8 +984,9 @@ impl Worker<'_> {
         self.events.emit(0, Event::Ignored { name, path });
     }
 
-    /// Waits for the thread to let go of the scan.
+    /// Waits for the threads to let go of the scan.
     fn stop_seeking(&mut self) {
+        self.stop_advising();
         if let Some(seeking) = self.seeking.take() {
             seeking.stop.cancel();
             let _ = seeking.thread.join();
@@ -988,19 +1123,33 @@ impl Worker<'_> {
             (node, self.host.display_path(&parts))
         };
         let outcome = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref());
-        let chosen: Chosen = outcome
+        let mut chosen: Chosen = outcome
             .into_iter()
             .flat_map(|outcome| nodes.iter().map(|&node| shown(node, &outcome.tree)))
             .collect();
+        let mut known = None;
+        if let (&ToShrink::Advised { id, number }, Some(outcome)) = (what, outcome)
+            && let Some((_, found)) = self.found.as_ref().filter(|(found, _)| *found == id)
+            && self.can_change_rows()
+        {
+            let path = |node| shown(node, &outcome.tree).1;
+            let (advised, offer) = found.shrinks.offer(number, path);
+            (chosen, known) = (advised, Some(offer));
+        }
         self.shrinking = Some(ToldToShrink {
             id,
             way,
             chosen: Arc::clone(&chosen),
             stop: Arc::clone(&stop),
             thread: None,
+            done: Arc::default(),
         });
         if chosen.is_empty() {
             return self.end_shrink(id, ShrinkError::NotFound);
+        }
+        if let Some(offer) = known {
+            let stage = Stage::Asking(offer);
+            return self.events.emit(0, Event::Shrink { id, stage });
         }
         self.start_shrink(move |shrinker, scan, events, _| {
             let found = shrink::offer(shrinker, scan, way, &chosen, &stop);
@@ -1027,6 +1176,8 @@ impl Worker<'_> {
                 });
                 nodes.collect()
             }
+            // Known to what was found.
+            ToShrink::Advised { .. } => Vec::new(),
         }
     }
 
@@ -1042,9 +1193,14 @@ impl Worker<'_> {
         };
         asked.stop = Arc::clone(&progress);
         let (way, chosen) = (asked.way, Arc::clone(&asked.chosen));
+        let (through, worker) = (Arc::clone(&asked.done), thread::current());
         self.start_shrink(move |shrinker, scan, events, clock| {
             let tell = |done: &AtomicBool| watch_shrink(events, clock, id, &progress, done);
             let ended = shrink::carry_out(shrinker, scan, way, &chosen, &progress, tell);
+            if let Ok(ended) = &ended {
+                *through.lock().unwrap() = Some(shrink::gone_through(&chosen, ended));
+                worker.unpark();
+            }
             let stage = Stage::Ended(ended);
             events.emit(0, Event::Shrink { id, stage });
         });
@@ -1226,6 +1382,8 @@ impl Worker<'_> {
                 host: self.host.as_ref(),
                 selection: self.selection.as_ref(),
                 locale: self.locale,
+                little_used: (self.programs_in.as_ref())
+                    .map(|(_, programs)| &programs.little_folders),
             };
             let page = found.page(id, &shown, viewport);
             self.suggestion_viewport = viewport;
@@ -1628,6 +1786,9 @@ impl Worker<'_> {
         // Another drive need not wait for a search on this one, which has its own hold on it.
         if let Some(seeking) = self.seeking.take() {
             seeking.stop.cancel();
+        }
+        if let Some(advising) = self.advising.take() {
+            advising.stop.cancel();
         }
         if let Some(finding) = self.finding.take() {
             finding.stop.cancel();

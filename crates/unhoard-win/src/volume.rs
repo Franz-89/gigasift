@@ -72,6 +72,13 @@ pub struct Volume {
     pub rotational: Option<bool>,
 }
 
+impl Volume {
+    /// Windows can compress files where they are here, and read them.
+    pub fn compresses_in_place(&self) -> bool {
+        self.file_system.eq_ignore_ascii_case("NTFS") && self.kind != DriveKind::Network
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SkipReason {
     /// Encrypted and not unlocked.

@@ -2,10 +2,10 @@
 
 use unhoard_app::{
     CheckState,
-    suggest::{SuggestionPage, SuggestionRow, Suggestions},
+    suggest::{SHRINKS, ShrinkSums, SuggestionPage, SuggestionRow, Suggestions},
     text::{
-        DupeNote, ProgramNote, SuggestNote, TextKey, format_size, level_title, suggestion_text,
-        text,
+        DupeNote, ProgramNote, ShrinkNote, SuggestNote, TextKey, format_size, level_title,
+        suggestion_text, text,
     },
 };
 use unhoard_rules::Action;
@@ -40,7 +40,20 @@ impl SidePage for SuggestionPage {
     fn group(row: &SuggestionRow) -> Option<u32> {
         match row {
             SuggestionRow::Suggestion(suggested) => Some(suggested.index),
+            SuggestionRow::Shrinks(_) => Some(SHRINKS),
             _ => None,
+        }
+    }
+
+    fn is_same(one: &SuggestionRow, other: &SuggestionRow) -> bool {
+        use SuggestionRow::{Item, Level, Programs, Shrink, Shrinks, Suggestion};
+        match (one, other) {
+            (Level { level: one, .. }, Level { level: other, .. }) => one == other,
+            (Suggestion(one), Suggestion(other)) => one.index == other.index,
+            (Shrink(one), Shrink(other)) => one.number == other.number,
+            (Item { path: one, .. }, Item { path: other, .. }) => one == other,
+            (Programs { .. }, Programs { .. }) | (Shrinks(_), Shrinks(_)) => true,
+            _ => false,
         }
     }
 }
@@ -95,6 +108,39 @@ pub(crate) fn side_row(model: &Model, row: &SuggestionRow) -> SideRow {
             icon: None,
             dates: None,
         },
+        SuggestionRow::Shrinks(sums) => SideRow {
+            name: {
+                let title = text(locale, TextKey::Shrink(ShrinkNote::Advised));
+                let items = text(locale, TextKey::Items(sums.folders));
+                format!("{title}  ·  {items}")
+            },
+            below: shrinks_note(model, *sums),
+            size: format_size(locale, sums.saving),
+            heading: false,
+            level: 2,
+            open: Some(sums.open),
+            check: CheckState::Unavailable,
+            blocked: None,
+            icon: None,
+            dates: None,
+        },
+        SuggestionRow::Shrink(folder) => SideRow {
+            name: if folder.little_used {
+                let tag = text(locale, TextKey::Shrink(ShrinkNote::LittleUsed));
+                format!("{}  ·  {tag}", folder.name)
+            } else {
+                folder.name.clone()
+            },
+            below: folder.path.clone(),
+            size: format_size(locale, folder.before.saturating_sub(folder.expected)),
+            heading: false,
+            level: 3,
+            open: None,
+            check: CheckState::Unavailable,
+            blocked: None,
+            icon: None,
+            dates: None,
+        },
         SuggestionRow::Item {
             name,
             path,
@@ -114,6 +160,15 @@ pub(crate) fn side_row(model: &Model, row: &SuggestionRow) -> SideRow {
             dates: None,
         },
     }
+}
+
+/// How the estimates go, or else what the row is about.
+fn shrinks_note(model: &Model, sums: ShrinkSums) -> String {
+    let note = match sums.estimating {
+        Some((number, of)) => ShrinkNote::Estimating { number, of },
+        None => ShrinkNote::AdvisedWhy,
+    };
+    text(model.locale, TextKey::Shrink(note))
 }
 
 fn actions(model: &Model) -> Vec<(SideAction, bool)> {
@@ -136,6 +191,21 @@ fn actions(model: &Model) -> Vec<(SideAction, bool)> {
                 }
                 Some(SuggestionRow::Programs { .. }) => {
                     return vec![(SideAction::ShowPrograms, true)];
+                }
+                Some(SuggestionRow::Shrinks(sums)) => {
+                    let all = SideAction::ShrinkAdvised(page.id, None);
+                    let can = sums.folders > 0 && model.can_shrink();
+                    let stop = sums.estimating.map(|_| (SideAction::Stop, true));
+                    return stop.into_iter().chain([(all, can)]).collect();
+                }
+                Some(SuggestionRow::Shrink(folder)) => {
+                    let ignore = SideAction::Ignore {
+                        id: page.id,
+                        index: SHRINKS,
+                        item: folder.number,
+                    };
+                    let one = SideAction::ShrinkAdvised(page.id, Some(folder.number));
+                    return vec![(ignore, model.can_use_rows()), (one, model.can_shrink())];
                 }
                 _ => return Vec::new(),
             };
@@ -191,7 +261,10 @@ pub(crate) fn side_text(model: &Model) -> SideText {
         words.title = format!("{name}  ·  {size}");
         words.paragraphs.push(below);
         let group = match row {
-            SuggestionRow::Level { .. } | SuggestionRow::Programs { .. } => None,
+            SuggestionRow::Level { .. }
+            | SuggestionRow::Programs { .. }
+            | SuggestionRow::Shrinks(_)
+            | SuggestionRow::Shrink(_) => None,
             SuggestionRow::Suggestion(_) => Some(row),
             SuggestionRow::Item { suggestion, .. } => list.groups.get(suggestion),
         };
@@ -199,6 +272,24 @@ pub(crate) fn side_text(model: &Model) -> SideText {
             let follows = suggestion_text(locale, group, &model.view.settings.thresholds()).then;
             words.paragraphs.push(follows);
         }
+        let notes = match row {
+            SuggestionRow::Shrinks(sums) if sums.not_estimated > 0 => {
+                vec![ShrinkNote::NotEstimated(sums.not_estimated)]
+            }
+            SuggestionRow::Shrink(folder) => {
+                let would = ShrinkNote::Would {
+                    before: folder.before,
+                    expected: folder.expected,
+                };
+                let little = folder.little_used.then_some(ShrinkNote::LittleUsedWhy);
+                [would].into_iter().chain(little).collect()
+            }
+            _ => Vec::new(),
+        };
+        let notes = notes
+            .into_iter()
+            .map(|note| text(locale, TextKey::Shrink(note)));
+        words.paragraphs.extend(notes);
     }
     words
 }

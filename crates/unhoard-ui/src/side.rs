@@ -120,6 +120,12 @@ pub(crate) trait SidePage {
     /// The index of a row that holds others.
     fn group(row: &Self::Row) -> Option<u32>;
 
+    /// Whether two rows are of the same thing. Only lists that grow above their current row
+    /// need to tell.
+    fn is_same(_: &Self::Row, _: &Self::Row) -> bool {
+        true
+    }
+
     fn row_at(&self, rank: u64) -> Option<&Self::Row> {
         let slot = usize::try_from(rank.checked_sub(self.first())?).ok()?;
         self.rows().get(slot)
@@ -170,6 +176,7 @@ impl<P: SidePage> SideList<P> {
         self.scroll.total = page.total();
         self.scroll.move_to(self.scroll.first);
         self.current = self.current.min(page.total().saturating_sub(1));
+        self.follow_current(page);
         for row in page.rows().iter().chain(page.above()) {
             if let Some(index) = P::group(row) {
                 self.groups.insert(index, row.clone());
@@ -177,6 +184,18 @@ impl<P: SidePage> SideList<P> {
         }
         self.keep_detail(page);
         first
+    }
+
+    /// Keeps to the current row if others came or went above it.
+    fn follow_current(&mut self, page: &P) {
+        let (Some(was), Some(now)) = (&self.detail, page.row_at(self.current)) else {
+            return;
+        };
+        if !P::is_same(was, now)
+            && let Some(slot) = page.rows().iter().position(|row| P::is_same(was, row))
+        {
+            self.current = page.first() + slot as u64;
+        }
     }
 
     /// Makes the row current where the page has changed under it.
@@ -358,6 +377,8 @@ pub(crate) enum SideAction {
     ReviewLeft,
     /// Asks about the folder of the current program.
     Shrink(Way),
+    /// Asks about one of the folders that a search found worth compressing, or about all.
+    ShrinkAdvised(SuggestId, Option<u32>),
 }
 
 impl SideAction {
@@ -390,6 +411,8 @@ impl SideAction {
             Self::ReviewLeft => TextKey::Programs(ProgramNote::ShowInReview),
             Self::CloseRemoval => TextKey::Programs(ProgramNote::Close),
             Self::Shrink(way) => TextKey::Shrink(ShrinkNote::Ask(way)),
+            Self::ShrinkAdvised(_, None) => TextKey::Shrink(ShrinkNote::AskAll),
+            Self::ShrinkAdvised(..) => TextKey::Shrink(ShrinkNote::Ask(Way::Compress)),
             Self::Ignore { .. } => TextKey::Settings(SettingsNote::AlwaysIgnore),
         };
         text(model.locale, key)

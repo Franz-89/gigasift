@@ -125,7 +125,7 @@ Alla fine si comprime e si torna indietro dalla finestra.
 - [x] **Passo 1:** Conferma con cartella, spazio attuale, risparmio stimato, file saltati e che cosa succede dopo un aggiornamento del programma. Pulsante sicuro predefinito. Per i giochi, l'avviso basato sulla misura del task 1.5.
 - [x] **Passo 2:** Avanzamento con `Annulla` mentre il resto della finestra si usa, poi spazio liberato davvero e file saltati, con il motivo.
 - [x] **Passo 3:** Tastiera, lettore di schermo, immagini nei tre temi a 96 e 144 DPI, prova della demo.
-- [ ] **Passo 4:** PR, CI verde, unione.
+- [x] **Passo 4:** PR, CI verde, unione.
 
 ## Fase 3 — Suggerimenti
 
@@ -136,11 +136,11 @@ Alla fine Unhoard dice da solo dove conviene.
 - **File** — Nuovo `crates/unhoard-app/src/shrink/advice.rs`; `settings.rs`; `crates/unhoard-ui/src/suggestions.rs`.
 - **Produce** — Cartelle dei programmi elencati, sottocartelle di `Program Files` e dei negozi di giochi: almeno 1 GiB e almeno il 15% di risparmio stimato. Le due soglie sono nelle impostazioni.
 
-- [ ] **Passo 1:** Scrivere i test: soglie, cartelle annidate contate una volta, cartella già compressa non riproposta, cartella ignorata, spazio fuori da ogni totale.
-- [ ] **Passo 2:** Stimare in sottofondo dopo gli altri suggerimenti, con annullamento e risultati man mano. Un programma poco usato resta proposto prima per la disinstallazione, con una nota.
-- [ ] **Passo 3:** Riga `Programmi da comprimere` che si apre sulle singole cartelle. `Comprimi…` vale per una o per tutte, una dopo l'altra, con una sola conferma che le elenca.
-- [ ] **Passo 4:** `unhoard suggest` li mostra con il comando da usare. Il formato JSON aggiunge soltanto.
-- [ ] **Passo 5:** Commit `Suggest what to compress in place`.
+- [x] **Passo 1:** Scrivere i test: soglie, cartelle annidate contate una volta, cartella già compressa non riproposta, cartella ignorata, spazio fuori da ogni totale.
+- [x] **Passo 2:** Stimare in sottofondo dopo gli altri suggerimenti, con annullamento e risultati man mano. Un programma poco usato resta proposto prima per la disinstallazione, con una nota.
+- [x] **Passo 3:** Riga `Programmi da comprimere` che si apre sulle singole cartelle. `Comprimi…` vale per una o per tutte, una dopo l'altra, con una sola conferma che le elenca.
+- [x] **Passo 4:** `unhoard suggest` li mostra con il comando da usare. Il formato JSON aggiunge soltanto.
+- [x] **Passo 5:** Commit `Suggest what to compress in place`.
 
 ### Task 3.2: Verificare e provare con l'utente
 
