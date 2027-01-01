@@ -28,9 +28,11 @@ use unhoard_core::{
     tree::TreeBuilder,
 };
 #[cfg(windows)]
+#[path = "support/duplicates.rs"]
+mod duplicates;
+#[cfg(windows)]
 #[path = "support/review.rs"]
 mod review;
-#[cfg(windows)]
 #[path = "support/suggestions.rs"]
 mod suggestions;
 #[cfg(windows)]
@@ -420,6 +422,16 @@ impl Host for Fixture {
         Ok(true)
     }
 
+    fn finder(&self) -> Box<dyn unhoard_app::duplicates::Finder> {
+        Box::new(duplicates::Demo {
+            step: Duration::from_millis(700),
+        })
+    }
+
+    fn previewer(&self) -> Box<dyn unhoard_app::duplicates::Previewer> {
+        Box::new(duplicates::Pictures)
+    }
+
     fn suggester(&self) -> Box<dyn Suggester> {
         Box::new(suggestions::Demo {
             step: Duration::from_secs(2),
@@ -721,6 +733,7 @@ fn scan(target: &ScanTarget, signals: ScanSignals, refresh: bool) -> Result<Open
         flags: Flags::default(),
     });
     suggestions::add_items(&mut builder);
+    duplicates::add_items(&mut builder);
     progress.set_bytes_total(limit * 4096);
     for batch in 0..20 {
         check()?;

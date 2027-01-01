@@ -47,6 +47,10 @@ struct ReviewFixture {
     followed: Arc<Mutex<Vec<FollowUp>>>,
 }
 
+use crate::side::{PageId, Tab};
+
+#[path = "../../examples/support/duplicates.rs"]
+mod duplicates;
 #[path = "../../examples/support/suggestions.rs"]
 mod suggestions;
 
@@ -68,9 +72,22 @@ pub(crate) struct Fixture {
     suggestions: bool,
     /// For each question of a search for suggestions.
     suggestion_step: Duration,
+    duplicates: bool,
+    /// For each part of a search for duplicates.
+    duplicates_step: Duration,
 }
 
 impl Host for Fixture {
+    fn finder(&self) -> Box<dyn unhoard_app::duplicates::Finder> {
+        Box::new(duplicates::Demo {
+            step: self.duplicates_step,
+        })
+    }
+
+    fn previewer(&self) -> Box<dyn unhoard_app::duplicates::Previewer> {
+        Box::new(duplicates::Pictures)
+    }
+
     fn suggester(&self) -> Box<dyn unhoard_app::suggest::Suggester> {
         Box::new(suggestions::Demo {
             step: self.suggestion_step,
@@ -138,6 +155,9 @@ impl Host for Fixture {
         let mut builder = TreeBuilder::new(1, b"Sample archive from the winter workshop");
         if self.suggestions {
             suggestions::add_items(&mut builder);
+        }
+        if self.duplicates {
+            duplicates::add_items(&mut builder);
         }
         if let Some(count) = self.wide_rows {
             for id in 2..count + 2 {
@@ -1178,6 +1198,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     .chain(finals)
     .chain(journals)
     .chain(suggestion_pictures(locale))
+    .chain(duplicate_pictures(locale))
     .collect()
 }
 
@@ -2328,7 +2349,7 @@ fn scrolling_frame_time() {
     let mut gfx = Graphics::new(HWND::default(), size, dpi).unwrap();
     let mut times = Vec::new();
     for sample in 0..1000 {
-        controller.move_suggestion(if sample % 24 < 12 {
+        controller.move_side(if sample % 24 < 12 {
             unhoard_app::RowMove::Down
         } else {
             unhoard_app::RowMove::Up
@@ -2345,7 +2366,7 @@ fn scrolling_frame_time() {
         }
         let start = Instant::now();
         let layout = Layout::for_controller(size, dpi, &mut controller, &mut text);
-        assert!(layout.suggestions.is_some());
+        assert!(layout.side.is_some());
         let pointer = Default::default();
         chrome::paint(&mut gfx, &layout, &controller.model, theme, false, pointer).unwrap();
         // SAFETY: Flush only affects this thread's GDI batch.
@@ -2391,115 +2412,126 @@ fn pictures() {
         ),
     ];
     let mut measure = Text::new().unwrap();
-    for (language, locale) in [("en", Locale::En), ("it", Locale::It)] {
-        let scenes = picture_scenes(locale);
-        for dpi_value in [96, 144] {
-            let dpi = Dpi::new(dpi_value);
-            for (name, theme) in themes {
-                for (scene, model) in &scenes {
-                    let scene = *scene;
-                    let size = picture_size(scene, dpi);
-                    let layout = Layout::new(size, dpi, model, &mut measure);
-                    let mut view = model.clone();
-                    if scene == "review-detail-narrow" {
-                        view.focus = Focus::Review(ReviewControl::List);
-                    } else if scene == "review-compact-narrow" {
-                        let review = layout.review.as_ref().unwrap();
-                        assert!(
-                            review.limit > 0,
-                            "{locale:?} {dpi:?}, list begins at {}",
-                            review.body.top
-                        );
-                    } else if scene == "focus-button" {
-                        view.focus = Focus::Back;
-                        view.keyboard_focus = true;
-                    } else if scene == "drives-choose-folder" {
-                        view.focus = Focus::ChooseFolder;
-                        view.keyboard_focus = true;
-                    } else if scene.starts_with("search") && view.can_search() {
-                        view.focus = Focus::Search;
-                        view.keyboard_focus = true;
-                    }
-                    view.volumes.limit = layout.volume_limit;
-                    view.pages.resize(layout.grid.limit);
-                    if scene == "notice-full" {
-                        assert!(layout.notices.height() > 0.0);
-                        assert!(
-                            model.pages.shown.as_ref().unwrap().rows.len()
-                                >= usize::from(layout.grid.limit)
-                        );
-                    }
-                    let center = |rect: Rect| Point {
-                        x: (rect.left + rect.right) / 2.0,
-                        y: (rect.top + rect.bottom) / 2.0,
-                    };
-                    let pointer = Pointer {
-                        point: match scene {
-                            "hover-drive" => Some(center(layout.volume_card(2))),
-                            "hover-button" => Some(center(layout.action)),
-                            _ => None,
-                        },
-                        pressed: None,
-                    };
-                    let mut graphics = Graphics::new(HWND::default(), size, dpi).unwrap();
-                    chrome::paint(&mut graphics, &layout, &view, theme, false, pointer).unwrap();
-                    if scene == "review-detail-narrow" {
-                        let help = layout
-                            .review
-                            .as_ref()
-                            .unwrap()
-                            .help(view.review.as_ref().unwrap(), 0)
-                            .unwrap();
-                        assert!(help.message.contains(LONG_FOLDER));
-                        tooltip::paint(
-                            &mut graphics,
-                            &help,
-                            Rect::new(
-                                12.0,
-                                0.0,
-                                dpi.dips(size.0 as i32) - 12.0,
-                                dpi.dips(size.1 as i32),
-                            ),
-                            theme,
-                        )
-                        .unwrap();
-                    }
-                    if scene == "tooltip" {
-                        let row = layout.grid.row(4);
-                        let point = Point {
-                            x: row.left + 10.0,
-                            y: (row.top + row.bottom) / 2.0,
+    let languages = [("en", Locale::En), ("it", Locale::It)];
+    let parts = languages.map(|language| [96, 144].map(|dpi| (language, dpi)));
+    let (dir, themes) = (&dir, &themes);
+    thread::scope(|scope| {
+        for ((language, locale), dpi_value) in parts.into_iter().flatten() {
+            scope.spawn(move || {
+                let scenes = picture_scenes(locale);
+                let mut measure = Text::new().unwrap();
+                let dpi = Dpi::new(dpi_value);
+                for &(name, theme) in themes {
+                    for (scene, model) in &scenes {
+                        let scene = *scene;
+                        let size = picture_size(scene, dpi);
+                        let layout = Layout::new(size, dpi, model, &mut measure);
+                        let mut view = model.clone();
+                        if scene == "review-detail-narrow" {
+                            view.focus = Focus::Review(ReviewControl::List);
+                        } else if scene == "review-compact-narrow" {
+                            let review = layout.review.as_ref().unwrap();
+                            assert!(
+                                review.limit > 0,
+                                "{locale:?} {dpi:?}, list begins at {}",
+                                review.body.top
+                            );
+                        } else if scene == "focus-button" {
+                            view.focus = Focus::Back;
+                            view.keyboard_focus = true;
+                        } else if scene == "drives-choose-folder" {
+                            view.focus = Focus::ChooseFolder;
+                            view.keyboard_focus = true;
+                        } else if scene.starts_with("search") && view.can_search() {
+                            view.focus = Focus::Search;
+                            view.keyboard_focus = true;
+                        }
+                        view.volumes.limit = layout.volume_limit;
+                        view.pages.resize(layout.grid.limit);
+                        if scene == "notice-full" {
+                            assert!(layout.notices.height() > 0.0);
+                            assert!(
+                                model.pages.shown.as_ref().unwrap().rows.len()
+                                    >= usize::from(layout.grid.limit)
+                            );
+                        }
+                        let center = |rect: Rect| Point {
+                            x: (rect.left + rect.right) / 2.0,
+                            y: (rect.top + rect.bottom) / 2.0,
                         };
-                        let help = layout
-                            .help_at(&view, point, &mut measure)
-                            .or_else(|| {
-                                let rect = layout.status;
-                                let y = rect.top + 16.0;
-                                (rect.left as i32..rect.right as i32).find_map(|x| {
-                                    layout.help_at(&view, Point { x: x as f32, y }, &mut measure)
+                        let pointer = Pointer {
+                            point: match scene {
+                                "hover-drive" => Some(center(layout.volume_card(2))),
+                                "hover-button" => Some(center(layout.action)),
+                                _ => None,
+                            },
+                            pressed: None,
+                        };
+                        let mut graphics = Graphics::new(HWND::default(), size, dpi).unwrap();
+                        chrome::paint(&mut graphics, &layout, &view, theme, false, pointer)
+                            .unwrap();
+                        if scene == "review-detail-narrow" {
+                            let help = layout
+                                .review
+                                .as_ref()
+                                .unwrap()
+                                .help(view.review.as_ref().unwrap(), 0)
+                                .unwrap();
+                            assert!(help.message.contains(LONG_FOLDER));
+                            tooltip::paint(
+                                &mut graphics,
+                                &help,
+                                Rect::new(
+                                    12.0,
+                                    0.0,
+                                    dpi.dips(size.0 as i32) - 12.0,
+                                    dpi.dips(size.1 as i32),
+                                ),
+                                theme,
+                            )
+                            .unwrap();
+                        }
+                        if scene == "tooltip" {
+                            let row = layout.grid.row(4);
+                            let point = Point {
+                                x: row.left + 10.0,
+                                y: (row.top + row.bottom) / 2.0,
+                            };
+                            let help = layout
+                                .help_at(&view, point, &mut measure)
+                                .or_else(|| {
+                                    let rect = layout.status;
+                                    let y = rect.top + 16.0;
+                                    (rect.left as i32..rect.right as i32).find_map(|x| {
+                                        layout.help_at(
+                                            &view,
+                                            Point { x: x as f32, y },
+                                            &mut measure,
+                                        )
+                                    })
                                 })
-                            })
-                            .expect("fixture tooltip target");
-                        let mut delay = tooltip::Tooltip::default();
-                        assert!(delay.hover(Some(help)));
-                        assert!(delay.visible().is_none());
-                        assert!(delay.fire());
-                        tooltip::paint(
-                            &mut graphics,
-                            &delay.visible().unwrap(),
-                            Rect::new(12.0, 48.0, dpi.dips(size.0 as i32) - 12.0, 666.0),
-                            theme,
-                        )
-                        .unwrap();
+                                .expect("fixture tooltip target");
+                            let mut delay = tooltip::Tooltip::default();
+                            assert!(delay.hover(Some(help)));
+                            assert!(delay.visible().is_none());
+                            assert!(delay.fire());
+                            tooltip::paint(
+                                &mut graphics,
+                                &delay.visible().unwrap(),
+                                Rect::new(12.0, 48.0, dpi.dips(size.0 as i32) - 12.0, 666.0),
+                                theme,
+                            )
+                            .unwrap();
+                        }
+                        let file = dir.join(format!("{scene}-{language}-{name}-{dpi_value}.bmp"));
+                        let mut out = BufWriter::new(fs::File::create(file).unwrap());
+                        graphics.write_bmp(&mut out).unwrap();
+                        std::io::Write::flush(&mut out).unwrap();
                     }
-                    let file = dir.join(format!("{scene}-{language}-{name}-{dpi_value}.bmp"));
-                    let mut out = BufWriter::new(fs::File::create(file).unwrap());
-                    graphics.write_bmp(&mut out).unwrap();
-                    std::io::Write::flush(&mut out).unwrap();
                 }
-            }
+            });
         }
-    }
+    });
 
     let mut controller = controller();
     open(&mut controller);
@@ -2574,10 +2606,20 @@ fn laid_out(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Lay
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let layout = crate::chrome::Layout::for_controller(size, dpi, controller, &mut measure);
-        let list = &controller.model.suggestions;
-        let ready = controller.model.suggestion_page().is_none_or(|page| {
-            let needed = (page.total - list.scroll.first).min(list.scroll.limit.into());
-            page.first == list.scroll.first && page.rows.len() as u64 >= needed
+        let model = &controller.model;
+        let shown = match model.shown_tab() {
+            Tab::Folders => None,
+            Tab::Suggestions => model
+                .suggestion_page()
+                .map(|page| (page.first, page.total, page.rows.len())),
+            Tab::Duplicates => model
+                .duplicates_page()
+                .map(|page| (page.first, page.total, page.rows.len())),
+        };
+        let ready = shown.is_none_or(|(first, total, rows)| {
+            let scroll = model.side_scroll().unwrap();
+            let needed = (total - scroll.first).min(scroll.limit.into());
+            first == scroll.first && rows as u64 >= needed
         });
         if ready {
             return layout;
@@ -2589,7 +2631,7 @@ fn laid_out(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Lay
 }
 
 fn found(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Layout {
-    controller.show_tab(true);
+    controller.show_tab(Tab::Suggestions);
     until(controller, |model| model.suggestion_page().is_some());
     laid_out(controller, size)
 }
@@ -2611,13 +2653,13 @@ fn suggestion_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
     for scene in ["suggestions", "suggestions-narrow", "suggestions-zip"] {
         let mut controller = suggestions_controller(locale, Duration::ZERO);
         found(&mut controller, tall);
-        let id = controller.model.suggestion_page().unwrap().id;
+        let id = PageId::Suggestions(controller.model.suggestion_page().unwrap().id);
         if scene == "suggestions-zip" {
             let rank = rank_of(&controller, RuleId::StillFolders, true);
-            controller.choose_suggestion(id, rank);
+            controller.choose_side(id, rank);
         } else {
             let rank = rank_of(&controller, RuleId::TempFiles, false);
-            controller.open_suggestion(id, rank, Some(true));
+            controller.open_side(id, rank, Some(true));
             until(&mut controller, |model| {
                 model.suggestion_page().is_some_and(|page| page.total > 13)
             });
@@ -2628,7 +2670,7 @@ fn suggestion_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
         pictures.push((scene, controller.model.clone()));
     }
     let mut seeking = suggestions_controller(locale, Duration::from_secs(5));
-    seeking.show_tab(true);
+    seeking.show_tab(Tab::Suggestions);
     until(&mut seeking, |model| {
         use unhoard_app::suggest::{SeekStep, Suggestions};
         matches!(
@@ -2637,7 +2679,7 @@ fn suggestion_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
         )
     });
     pictures.push(("suggestions-seeking", seeking.model.clone()));
-    seeking.stop_suggesting();
+    seeking.stop_seeking();
     pictures.push(("suggestions-stopped-narrow", seeking.model.clone()));
     pictures
 }
@@ -2661,30 +2703,33 @@ fn the_tab_of_suggestions_keeps_the_place_of_the_folders() {
     assert_eq!(model.view.selection.count, 4);
     let order = layout.focus_order(model);
     assert!(!order.iter().any(|focus| matches!(focus, Focus::Header(_))));
-    assert!(order.contains(&Focus::FoldersTab) && order.contains(&Focus::List));
-    assert!(layout.focus_hit(model, Focus::FoldersTab) == Some(Hit::Tab(false)));
+    assert!(order.contains(&Focus::Tab(Tab::Folders)) && order.contains(&Focus::List));
+    assert!(layout.focus_hit(model, Focus::Tab(Tab::Folders)) == Some(Hit::Tab(Tab::Folders)));
 
     let snapshot = accessible_picture(model, &layout, crate::metrics::Dpi::new(96), size);
     let tab = snapshot
-        .node(AccessId::Control(Focus::SuggestionsTab))
+        .node(AccessId::Control(Focus::Tab(Tab::Suggestions)))
         .unwrap();
     assert!(tab.current && tab.parent == AccessId::Tabs);
     assert_eq!(snapshot.total, model.suggestions.scroll.total);
-    let id = model.suggestion_page().unwrap().id;
-    let first = snapshot.node(AccessId::SuggestionRow(id, 1)).unwrap();
+    let id = PageId::Suggestions(model.suggestion_page().unwrap().id);
+    let first = snapshot.node(AccessId::SideRow(id, 1)).unwrap();
     assert!(first.current && first.open == Some(false));
     assert!(first.name.starts_with("Temporary files"));
-    let check = snapshot.node(AccessId::SuggestionCheck(id, 1)).unwrap();
+    let check = snapshot.node(AccessId::SideCheck(id, 1)).unwrap();
     assert_eq!(check.check, CheckState::Checked);
     // Nothing can be checked on a heading.
-    assert!(snapshot.node(AccessId::SuggestionCheck(id, 0)).is_none());
+    assert!(snapshot.node(AccessId::SideCheck(id, 0)).is_none());
 
-    controller.show_tab(false);
+    controller.show_tab(Tab::Folders);
     let layout = laid_out(&mut controller, size);
-    assert!(layout.suggestions.is_none());
+    assert!(layout.side.is_none());
     assert_eq!(controller.model.current, Some(row));
-    controller.show_tab(true);
-    assert_eq!(controller.model.suggestion_page().unwrap().id, id);
+    controller.show_tab(Tab::Suggestions);
+    assert_eq!(
+        PageId::Suggestions(controller.model.suggestion_page().unwrap().id),
+        id
+    );
 }
 
 #[test]
@@ -2695,27 +2740,27 @@ fn keys_move_open_and_check_the_suggestions() {
     let mut controller = suggestions_controller(Locale::En, Duration::ZERO);
     let size = (900, 900);
     found(&mut controller, size);
-    let id = controller.model.suggestion_page().unwrap().id;
+    let id = PageId::Suggestions(controller.model.suggestion_page().unwrap().id);
     controller.model.focus = Focus::List;
     let intent = |controller: &Controller, key| key_intent(key, controller.model.input_state());
     assert_eq!(
         intent(&controller, Key::Move(RowMove::Right)),
-        Some(InputIntent::SuggestOpen(id, 1, Some(true)))
+        Some(InputIntent::SideOpen(id, 1, Some(true)))
     );
     assert_eq!(
         intent(&controller, Key::Space),
-        Some(InputIntent::SuggestCheck(id, 1))
+        Some(InputIntent::SideCheck(id, 1))
     );
     assert_eq!(intent(&controller, Key::ContextMenu), None);
     assert_eq!(intent(&controller, Key::Escape), None);
 
-    controller.open_suggestion(id, 1, Some(true));
+    controller.open_side(id, 1, Some(true));
     until(&mut controller, |model| {
         let page = model.suggestion_page().unwrap();
         matches!(page.rows[2], SuggestionRow::Item { .. })
     });
-    controller.move_suggestion(RowMove::Down);
-    controller.check_suggestion(id, 2);
+    controller.move_side(RowMove::Down);
+    controller.check_side(id, 2);
     until(&mut controller, |model| model.view.selection.count == 3);
     until(&mut controller, |model| {
         matches!(&model.suggestion_page().unwrap().rows[1],
@@ -2724,16 +2769,16 @@ fn keys_move_open_and_check_the_suggestions() {
     assert!(controller.model.notice_messages().is_empty());
 
     // Left goes back to the group, then closes it.
-    controller.move_suggestion(RowMove::Down);
-    controller.open_suggestion(id, 3, Some(false));
+    controller.move_side(RowMove::Down);
+    controller.open_side(id, 3, Some(false));
     assert_eq!(controller.model.suggestions.current, 1);
     let total = controller.model.suggestions.scroll.total;
-    controller.open_suggestion(id, 1, Some(false));
+    controller.open_side(id, 1, Some(false));
     until(&mut controller, |model| {
         model.suggestions.scroll.total < total
     });
 
-    controller.move_suggestion(RowMove::End);
+    controller.move_side(RowMove::End);
     let last = controller.model.suggestions.scroll.total - 1;
     assert_eq!(controller.model.suggestions.current, last);
     laid_out(&mut controller, size);
@@ -2741,9 +2786,11 @@ fn keys_move_open_and_check_the_suggestions() {
     let before = controller.model.view.selection.count;
     controller.refresh(RefreshTrigger::Manual, Instant::now());
     until(&mut controller, |model| {
-        model.suggestion_page().is_some_and(|page| page.id != id)
+        model
+            .suggestion_page()
+            .is_some_and(|page| PageId::Suggestions(page.id) != id)
     });
-    assert!(!controller.choose_suggestion(id, 1));
+    assert!(!controller.choose_side(id, 1));
     assert_eq!(before, 3);
     assert_eq!(controller.model.view.selection.count, 4);
 }
@@ -2752,58 +2799,58 @@ fn keys_move_open_and_check_the_suggestions() {
 fn a_suggested_zip_has_its_own_button_and_waits_for_what_goes_first() {
     use crate::chrome::Hit;
     use crate::review::ReviewControl;
-    use crate::suggestions::SuggestAction;
+    use crate::side::SideAction;
     use unhoard_rules::RuleId;
 
     let size = (900, 1400);
     let mut controller = suggestions_controller(Locale::En, Duration::ZERO);
     found(&mut controller, size);
-    let id = controller.model.suggestion_page().unwrap().id;
+    let id = PageId::Suggestions(controller.model.suggestion_page().unwrap().id);
     let mut at = |waits| {
         let rank = rank_of(&controller, RuleId::StillFolders, waits);
-        controller.choose_suggestion(id, rank);
+        controller.choose_side(id, rank);
         let layout = laid_out(&mut controller, size);
-        layout.focus_hit(&controller.model, Focus::SuggestAction)
+        layout.focus_hit(&controller.model, Focus::SideAction(0))
     };
     assert!(at(true).is_none());
-    let Some(Hit::Suggest(SuggestAction::Zip(zip, index))) = at(false) else {
+    let Some(Hit::Side(SideAction::Zip(zip, index))) = at(false) else {
         panic!("expected the button of the zip");
     };
     controller.start_suggested_zip(zip, index);
     let review = controller.model.review.as_ref().unwrap();
-    assert!(review.id.is_some() && review.suggested);
+    assert!(review.id.is_some() && review.only_mode);
     let layout = laid_out(&mut controller, size);
     let order = layout.focus_order(&controller.model);
     let mode = |focus: &Focus| matches!(focus, Focus::Review(ReviewControl::Mode(_)));
     assert!(!order.iter().any(mode));
     controller.leave_review();
-    assert_eq!(controller.model.focus, Focus::SuggestAction);
+    assert_eq!(controller.model.focus, Focus::SideAction(0));
     assert_eq!(controller.model.view.selection.count, 4);
 }
 
 #[test]
 fn a_stopped_search_offers_to_start_again() {
     use crate::chrome::Hit;
-    use crate::suggestions::SuggestAction;
+    use crate::side::SideAction;
     use unhoard_app::suggest::Suggestions;
 
     let size = (450, 670);
     let mut controller = suggestions_controller(Locale::En, Duration::from_secs(8));
-    controller.show_tab(true);
+    controller.show_tab(Tab::Suggestions);
     assert!(matches!(
         controller.model.view.suggestions,
         Suggestions::Seeking(_)
     ));
     let layout = laid_out(&mut controller, size);
-    let action = layout.focus_hit(&controller.model, Focus::SuggestAction);
-    assert!(action == Some(Hit::Suggest(SuggestAction::Stop)));
-    controller.stop_suggesting();
+    let action = layout.focus_hit(&controller.model, Focus::SideAction(0));
+    assert!(action == Some(Hit::Side(SideAction::Stop)));
+    controller.stop_seeking();
     controller.events(Instant::now());
     // It does not start again by itself.
     assert_eq!(controller.model.view.suggestions, Suggestions::Stopped);
     let layout = laid_out(&mut controller, size);
-    let action = layout.focus_hit(&controller.model, Focus::SuggestAction);
-    assert!(action == Some(Hit::Suggest(SuggestAction::Search)));
+    let action = layout.focus_hit(&controller.model, Focus::SideAction(0));
+    assert!(action == Some(Hit::Side(SideAction::Suggest)));
     controller.suggest();
     assert!(matches!(
         controller.model.view.suggestions,
@@ -2818,22 +2865,332 @@ fn the_mouse_checks_opens_and_chooses_and_a_lost_button_gives_the_focus_to_the_l
     let size = (900, 900);
     let mut controller = suggestions_controller(Locale::En, Duration::ZERO);
     let layout = found(&mut controller, size);
-    let list = layout.suggestions.as_ref().unwrap();
+    let list = layout.side.as_ref().unwrap();
     let page = controller.model.suggestion_page().unwrap();
     // The second row, the first that is not a heading.
     let y = list.body.top + 66.0;
     let at = |x: f32, double| {
         let x = list.body.left + x;
-        list.intent(page, Point { x, y }, double)
+        list.intent(&controller.model, Point { x, y }, double)
     };
-    assert_eq!(at(10.0, false), Some(InputIntent::SuggestCheck(page.id, 1)));
+    assert_eq!(
+        at(10.0, false),
+        Some(InputIntent::SideCheck(PageId::Suggestions(page.id), 1))
+    );
     assert_eq!(at(10.0, true), None);
-    let open = Some(InputIntent::SuggestOpen(page.id, 1, None));
+    let open = Some(InputIntent::SideOpen(PageId::Suggestions(page.id), 1, None));
     assert_eq!(at(38.0, false), open);
     assert_eq!(at(200.0, true), open);
-    assert_eq!(at(200.0, false), Some(InputIntent::SuggestRow(page.id, 1)));
+    assert_eq!(
+        at(200.0, false),
+        Some(InputIntent::SideRow(PageId::Suggestions(page.id), 1))
+    );
 
-    controller.model.focus = Focus::SuggestAction;
+    controller.model.focus = Focus::SideAction(0);
     assert!(!recover_focus(&layout, &mut controller.model));
     assert_eq!(controller.model.focus, Focus::List);
+}
+
+fn duplicates_controller(locale: Locale, step: Duration) -> Controller {
+    let mut controller = create(
+        locale,
+        Fixture {
+            duplicates: true,
+            duplicates_step: step,
+            refresh_works: true,
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    controller.show_tab(Tab::Duplicates);
+    controller
+}
+
+const TALL: (u32, u32) = (1000, 2000);
+
+/// The id of the search, with the layout of its page.
+fn found_duplicates(controller: &mut Controller) -> (PageId, crate::chrome::Layout) {
+    laid_out(controller, TALL);
+    controller.find_duplicates(None);
+    until(controller, |model| model.duplicates_page().is_some());
+    let layout = laid_out(controller, TALL);
+    let id = controller.model.duplicates_page().unwrap().id;
+    (PageId::Duplicates(id), layout)
+}
+
+/// The check of each row, with whether it is blocked.
+fn checks(model: &Model) -> Vec<(CheckState, bool)> {
+    use unhoard_app::duplicates::DuplicateRow::{Copy, Group};
+    let rows = model.duplicates_page().unwrap().rows.iter();
+    rows.map(|row| match row {
+        Group { check, blocked, .. } | Copy { check, blocked, .. } => {
+            (check.clone(), blocked.is_some())
+        }
+    })
+    .collect()
+}
+
+fn open_group(controller: &mut Controller, id: PageId, rank: u64) {
+    let total = controller.model.duplicates.scroll.total;
+    controller.open_side(id, rank, Some(true));
+    until(controller, |model| model.duplicates.scroll.total > total);
+    laid_out(controller, TALL);
+}
+
+fn duplicate_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
+    let mut pictures = Vec::new();
+    let ask = duplicates_controller(locale, Duration::ZERO);
+    pictures.push(("duplicates-ask", ask.model.clone()));
+    for scene in ["duplicates", "duplicates-narrow", "duplicates-overlap"] {
+        let mut controller = duplicates_controller(locale, Duration::ZERO);
+        let (id, _) = found_duplicates(&mut controller);
+        // The pictures of the harbour, or the folders, which hold what is in another group.
+        let rank = if scene == "duplicates-overlap" { 2 } else { 4 };
+        open_group(&mut controller, id, rank);
+        controller.check_side(id, rank);
+        until(&mut controller, |model| model.view.selection.count > 0);
+        controller.choose_side(id, rank + 1);
+        controller.model.keyboard_focus = true;
+        let size = picture_size(scene, crate::metrics::Dpi::new(96));
+        laid_out(&mut controller, size);
+        if scene == "duplicates" {
+            until(&mut controller, |model| model.picture().is_some());
+        }
+        pictures.push((scene, controller.model.clone()));
+        if scene == "duplicates-narrow" {
+            controller.model.asking = true;
+            pictures.push(("duplicates-again-narrow", controller.model.clone()));
+        }
+    }
+    let mut seeking = duplicates_controller(locale, Duration::from_millis(40));
+    seeking.find_duplicates(None);
+    until(&mut seeking, |model| {
+        use unhoard_app::duplicates::Duplicates;
+        matches!(model.view.duplicates, Duplicates::Seeking(step) if step.of > 0)
+    });
+    pictures.push(("duplicates-seeking", seeking.model.clone()));
+    seeking.stop_seeking();
+    until(&mut seeking, |model| {
+        use unhoard_app::duplicates::Duplicates;
+        model.view.duplicates == Duplicates::Stopped { kept: true }
+    });
+    pictures.push(("duplicates-stopped-narrow", seeking.model.clone()));
+    pictures
+}
+
+#[test]
+fn duplicates_are_looked_for_only_on_request_and_where_asked() {
+    use crate::chrome::Hit;
+    use crate::side::SideAction;
+    use unhoard_app::duplicates::Duplicates;
+
+    let mut controller = duplicates_controller(Locale::En, Duration::ZERO);
+    controller.show_tab(Tab::Folders);
+    laid_out(&mut controller, TALL);
+    let rows = &controller.model.pages.shown.as_ref().unwrap().rows;
+    let samples = rows
+        .iter()
+        .find(|row| row.cells.name == "Duplicate samples");
+    let samples = samples.unwrap().key;
+    controller.command(Command::SetCurrent(samples));
+    until(&mut controller, |model| model.current == Some(samples));
+    controller.show_tab(Tab::Duplicates);
+    let layout = laid_out(&mut controller, TALL);
+    assert_eq!(controller.model.view.duplicates, Duplicates::None);
+    assert!(layout.side.as_ref().unwrap().limit == 0);
+    let action = |controller: &mut Controller, index| {
+        let layout = laid_out(controller, TALL);
+        match layout.focus_hit(&controller.model, Focus::SideAction(index)) {
+            Some(Hit::Side(action)) => Some(action),
+            _ => None,
+        }
+    };
+    assert_eq!(action(&mut controller, 0), Some(SideAction::Find(None)));
+    let (folder, name) = controller.model.folder.clone().unwrap();
+    assert_eq!(name, "Duplicate samples");
+    let within = SideAction::Find(Some(folder));
+    assert_eq!(action(&mut controller, 1), Some(within));
+    assert_eq!(
+        within.label(&controller.model),
+        "Only in \u{201c}Duplicate samples\u{201d}"
+    );
+
+    controller.find_duplicates(Some(folder));
+    until(&mut controller, |model| model.duplicates_page().is_some());
+    let page = controller.model.duplicates_page().unwrap();
+    assert_eq!(page.summary.groups, 7);
+    assert!(!page.summary.notes.internals_left_out);
+    assert_eq!(controller.model.view.selection.count, 0);
+    assert_eq!(action(&mut controller, 1), Some(SideAction::NewSearch));
+
+    // Choosing where to search again leaves the results at hand.
+    controller.model.asking = true;
+    assert_eq!(action(&mut controller, 2), Some(SideAction::ToResults));
+    controller.show_tab(Tab::Folders);
+    controller.show_tab(Tab::Duplicates);
+    assert!(!controller.model.asking);
+}
+
+#[test]
+fn a_stopped_search_for_duplicates_says_what_it_kept() {
+    use unhoard_app::duplicates::Duplicates;
+
+    let mut controller = duplicates_controller(Locale::En, Duration::from_secs(5));
+    controller.find_duplicates(None);
+    assert!(matches!(
+        controller.model.view.duplicates,
+        Duplicates::Seeking(_)
+    ));
+    controller.stop_seeking();
+    until(&mut controller, |model| {
+        model.view.duplicates == Duplicates::Stopped { kept: true }
+    });
+    let layout = laid_out(&mut controller, TALL);
+    let dpi = crate::metrics::Dpi::new(96);
+    let snapshot = accessible_picture(&controller.model, &layout, dpi, TALL);
+    let note = snapshot.node(crate::uia::AccessId::Text(3)).unwrap();
+    assert!(note.name.contains("the next one will be faster"));
+}
+
+#[test]
+fn a_group_gives_all_its_copies_but_one() {
+    use crate::uia::AccessId;
+    use crate::{chrome::Hit, side::SideAction};
+
+    let mut controller = duplicates_controller(Locale::En, Duration::ZERO);
+    let (id, _) = found_duplicates(&mut controller);
+    // Three sound libraries.
+    open_group(&mut controller, id, 1);
+    let empty = (CheckState::Empty, false);
+    assert!(
+        checks(&controller.model)
+            .iter()
+            .all(|check| *check == empty)
+    );
+    controller.choose_side(id, 3);
+    let layout = laid_out(&mut controller, TALL);
+    let others = layout.focus_hit(&controller.model, Focus::SideAction(0));
+    let Some(Hit::Side(SideAction::Others {
+        id: found,
+        group: 1,
+        clear: false,
+    })) = others
+    else {
+        panic!("no button for the group");
+    };
+    controller.command(Command::ToggleOtherCopies {
+        id: found,
+        group: 1,
+    });
+    until(&mut controller, |model| model.view.selection.count == 2);
+    let checked = (CheckState::Checked, false);
+    let now = checks(&controller.model);
+    assert_eq!(
+        now[1..5],
+        [
+            checked.clone(),
+            (CheckState::Empty, true),
+            checked.clone(),
+            checked
+        ]
+    );
+
+    // Its box says why it cannot be used, to the eye and to who listens.
+    let layout = laid_out(&mut controller, TALL);
+    let dpi = crate::metrics::Dpi::new(96);
+    let snapshot = accessible_picture(&controller.model, &layout, dpi, TALL);
+    let last = snapshot.node(AccessId::SideCheck(id, 2)).unwrap();
+    assert!(!last.enabled && last.detail.starts_with("This is the last copy"));
+    assert_eq!(last.check, CheckState::Empty);
+    let side = layout.side.as_ref().unwrap();
+    let mut measure = crate::gfx::Text::new().unwrap();
+    let point = crate::metrics::Point {
+        x: side.body.left + 34.0,
+        y: side.body.top + 2.5 * side.body.height() / f32::from(side.limit),
+    };
+    let help = side
+        .help_at(&controller.model, point, &mut measure)
+        .unwrap();
+    assert!(help.message.starts_with("This is the last copy"));
+    controller.check_side(id, 2);
+    controller.check_side(id, 4);
+    until(&mut controller, |model| model.view.selection.count == 1);
+    assert_eq!(checks(&controller.model)[2], (CheckState::Empty, false));
+}
+
+#[test]
+fn the_review_of_duplicates_offers_the_recycle_bin_alone() {
+    use unhoard_app::removal::RemovalMode;
+
+    let mut controller = duplicates_controller(Locale::En, Duration::ZERO);
+    let (id, _) = found_duplicates(&mut controller);
+    controller.check_side(id, 0);
+    until(&mut controller, |model| model.view.selection.count == 1);
+    controller.start_review(RemovalMode::Recycle, None);
+    assert!(controller.model.review.as_ref().unwrap().only_mode);
+    controller.leave_review();
+    controller.show_tab(Tab::Folders);
+    controller.start_review(RemovalMode::Recycle, None);
+    assert!(!controller.model.review.as_ref().unwrap().only_mode);
+}
+
+#[test]
+fn the_picture_is_that_of_the_current_copy() {
+    let mut controller = duplicates_controller(Locale::En, Duration::ZERO);
+    let (id, layout) = found_duplicates(&mut controller);
+    // The longest film is no image, and folders are not asked for.
+    assert!(
+        layout
+            .side
+            .as_ref()
+            .unwrap()
+            .preview(&controller.model)
+            .is_some()
+    );
+    controller.choose_side(id, 2);
+    let layout = laid_out(&mut controller, TALL);
+    assert!(
+        layout
+            .side
+            .as_ref()
+            .unwrap()
+            .preview(&controller.model)
+            .is_none()
+    );
+    // A closed group shows the copy that is proposed to stay.
+    controller.choose_side(id, 4);
+    laid_out(&mut controller, TALL);
+    until(&mut controller, |model| model.picture().is_some());
+    let picture = controller.model.picture().unwrap();
+    assert!(picture.width <= 180 && picture.height <= 180);
+    controller.move_side(unhoard_app::RowMove::Up);
+    assert!(controller.model.picture().is_none());
+}
+
+#[test]
+fn a_picture_is_drawn_over_what_is_behind_it() {
+    use crate::metrics::{Dpi, Rect};
+    use unhoard_app::duplicates::Picture;
+
+    let mut gfx = crate::gfx::Graphics::new(Default::default(), (6, 6), Dpi::new(96)).unwrap();
+    gfx.fill(
+        Rect::new(0.0, 0.0, 6.0, 6.0),
+        crate::theme::Color(0xFFFF_FFFF),
+    );
+    let picture = Picture {
+        width: 2,
+        height: 1,
+        // Half black, and a blue that hides what is behind.
+        pixels: vec![0, 0, 0, 128, 255, 0, 0, 255],
+    };
+    gfx.picture(&picture, Rect::new(1.0, 1.0, 5.0, 4.0));
+    let mut bmp = Vec::new();
+    gfx.write_bmp(&mut bmp).unwrap();
+    let pixels: Vec<&[u8]> = bmp[bmp.len() - 6 * 6 * 4..].chunks(4).collect();
+    let dark = pixels.iter().filter(|pixel| pixel[..3] == [127; 3]).count();
+    let blue = pixels
+        .iter()
+        .filter(|pixel| pixel[..3] == [255, 0, 0])
+        .count();
+    assert_eq!((dark, blue), (1, 1));
 }

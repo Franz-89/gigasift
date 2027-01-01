@@ -13,7 +13,7 @@ use crate::{
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, Model},
     review::{ReviewControl, ReviewLayout},
-    suggestions::{SuggestAction, SuggestionLayout},
+    side::{SideAction, SideLayout, Tab},
     theme::{Color, Theme},
     tooltip::Help,
     uia::scan_items,
@@ -28,20 +28,6 @@ const CARD_RADIUS: f32 = 12.0;
 const BUTTON_RADIUS: f32 = 8.0;
 const CARD_INSET: f32 = 14.0;
 const TAB: f32 = 30.0;
-/// Whether it shows the suggestions, and its name.
-const TABS: [(bool, TextKey); 2] = [
-    (false, TextKey::Folders),
-    (true, TextKey::Suggest(SuggestNote::Tab)),
-];
-
-fn tab_control(suggestions: bool) -> Focus {
-    if suggestions {
-        Focus::SuggestionsTab
-    } else {
-        Focus::FoldersTab
-    }
-}
-
 const SEPARATOR: &str = "  ·  ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,8 +45,8 @@ pub(crate) enum Hit {
     Review(ReviewControl),
     ConfirmReview(ReviewId),
     Drive(VolumeKey),
-    Tab(bool),
-    Suggest(SuggestAction),
+    Tab(Tab),
+    Side(SideAction),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -94,8 +80,8 @@ pub(crate) struct Layout {
     pub volume_height: f32,
     pub volume_limit: u16,
     pub grid: GridLayout,
-    tabs: Option<[Rect; 2]>,
-    pub suggestions: Option<SuggestionLayout>,
+    tabs: Option<[Rect; 3]>,
+    pub side: Option<SideLayout>,
     pub notices: Rect,
     pub status: Rect,
     clear_selection: Option<(Rect, u64)>,
@@ -120,8 +106,11 @@ impl Layout {
             controller.review_geometry(review.limit);
         } else {
             controller.geometry(layout.grid.limit, layout.volume_limit);
-            if let Some(suggestions) = &layout.suggestions {
-                controller.suggestion_geometry(suggestions.limit);
+            if let Some(side) = &layout.side {
+                controller.side_geometry(side.limit);
+                if let Some((of, size)) = side.preview(&controller.model) {
+                    controller.show_preview(of, size);
+                }
             }
         }
         if controller.model.view.error != error {
@@ -354,9 +343,9 @@ impl Layout {
         let tabs = model.folders().then(|| {
             let bar = line(top, content_top - top.top, TAB);
             let mut left = bar.left;
-            TABS.map(|(_, label)| {
+            Tab::ALL.map(|tab| {
                 let width = measure
-                    .styled_width(&text(model.locale, label), TextStyle::Center)
+                    .styled_width(&text(model.locale, tab.label()), TextStyle::Center)
                     .ceil()
                     + 32.0;
                 let rect = Rect::new(left, bar.top, left + width, bar.bottom);
@@ -370,8 +359,8 @@ impl Layout {
             top.right,
             content_bottom,
         );
-        let suggestions = (model.suggesting() && model.review.is_none())
-            .then(|| SuggestionLayout::new(page, dpi, model, measure));
+        let side = (model.beside() && model.review.is_none())
+            .then(|| SideLayout::new(page, dpi, model, measure));
         Self {
             dpi,
             top,
@@ -391,7 +380,7 @@ impl Layout {
             volume_limit,
             grid: GridLayout::new(page, dpi, model.locale, measure),
             tabs,
-            suggestions,
+            side,
             notices,
             status,
             clear_selection,
@@ -558,12 +547,12 @@ impl Layout {
             );
         }
         if let Some(tabs) = self.tabs {
-            for ((suggestions, key), rect) in TABS.into_iter().zip(tabs) {
-                let focus = tab_control(suggestions);
-                control(focus, Control(focus), rect, key, AccessKind::Tab);
+            for (tab, rect) in Tab::ALL.into_iter().zip(tabs) {
+                let focus = Focus::Tab(tab);
+                control(focus, Control(focus), rect, tab.label(), AccessKind::Tab);
             }
         }
-        if model.folders() && self.suggestions.is_none() {
+        if model.folders() && self.side.is_none() {
             for (column, rect) in crate::grid::COLUMNS.into_iter().zip(self.grid.columns) {
                 if let Some(rect) = rect {
                     let focus = Focus::Header(column);
@@ -585,7 +574,7 @@ impl Layout {
                 TextKey::Volumes,
                 AccessKind::List,
             );
-        } else if model.folders() && self.suggestions.is_none() {
+        } else if model.folders() && self.side.is_none() {
             control(
                 Focus::List,
                 list,
@@ -616,11 +605,11 @@ impl Layout {
             for node in &mut nodes {
                 if node.kind == AccessKind::Tab {
                     node.parent = AccessId::Tabs;
-                    node.current = node.tab == Some(tab_control(self.suggestions.is_some()));
+                    node.current = node.tab == Some(Focus::Tab(model.shown_tab()));
                 }
             }
             let area = Rect {
-                right: tabs[1].right,
+                right: tabs[2].right,
                 ..tabs[0]
             };
             let views = label(TextKey::Suggest(SuggestNote::Views));
@@ -631,7 +620,7 @@ impl Layout {
                 bounds(area, false),
             ));
         }
-        if let Some(suggestions) = &self.suggestions {
+        if let Some(side) = &self.side {
             // In the order of the Tab key, which goes on to the buttons of the selection.
             let after = |node: &AccessNode| {
                 matches!(
@@ -640,7 +629,7 @@ impl Layout {
                 )
             };
             let place = nodes.iter().position(after).unwrap_or(nodes.len());
-            let page = suggestions.access_nodes(model, |rect| bounds(rect, false));
+            let page = side.access_nodes(model, |rect| bounds(rect, false));
             nodes.splice(place..place, page);
         }
         let sort = model.displayed_sort();
@@ -738,7 +727,7 @@ impl Layout {
             ));
         }
         if model.folders()
-            && self.suggestions.is_none()
+            && self.side.is_none()
             && model
                 .pages
                 .shown
@@ -774,8 +763,11 @@ impl Layout {
                     first: model.volumes.first,
                     limit: self.volume_limit,
                 }
-            } else if self.suggestions.is_some() {
-                model.suggestions.viewport()
+            } else if let Some(scroll) = self.side.as_ref().and(model.side_scroll()) {
+                unhoard_app::Viewport {
+                    first: scroll.first,
+                    limit: scroll.limit,
+                }
             } else {
                 unhoard_app::Viewport {
                     first: model.pages.scroll.first,
@@ -789,10 +781,9 @@ impl Layout {
             row_height: dpi.pixels(self.grid.row_height),
             check_bounds: Some(bounds(self.grid.checkbox(0), false)),
             can_use_rows: model.can_use_rows(),
-            list_total: if self.suggestions.is_some() {
-                model.suggestions.scroll.total
-            } else {
-                model.volumes.total
+            list_total: match self.side.as_ref().and(model.side_scroll()) {
+                Some(scroll) => scroll.total,
+                None => model.volumes.total,
             },
             native_focus,
             search_hit: model.can_search().then(|| bounds(self.search, false)),
@@ -817,11 +808,7 @@ impl Layout {
         ]
         .into_iter()
         .flatten()
-        .chain(
-            self.tabs
-                .iter()
-                .flat_map(|_| TABS.map(|(suggestions, _)| tab_control(suggestions))),
-        )
+        .chain(self.tabs.iter().flat_map(|_| Tab::ALL.map(Focus::Tab)))
         .chain(
             crate::grid::COLUMNS
                 .into_iter()
@@ -837,21 +824,13 @@ impl Layout {
                     && model.view.error != Some(Problem::WorkerStopped))
             .then_some(Focus::List),
         )
-        .chain(
-            self.suggest_action()
-                .filter(|(_, _, enabled)| *enabled)
-                .map(|_| Focus::SuggestAction),
-        )
+        .chain(self.side.iter().flat_map(SideLayout::controls))
         .chain(self.clear_selection.map(|_| Focus::ClearSelection))
         .chain(
             (self.review_selection.is_some() && model.can_review())
                 .then_some(Focus::ReviewSelection),
         )
         .collect()
-    }
-
-    fn suggest_action(&self) -> Option<(SuggestAction, Rect, bool)> {
-        self.suggestions.as_ref()?.action
     }
 
     pub fn focus_hit(&self, model: &Model, focus: Focus) -> Option<Hit> {
@@ -863,12 +842,8 @@ impl Layout {
         }
         match focus {
             Focus::Back if !model.choose => Some(Hit::Back),
-            Focus::FoldersTab if self.tabs.is_some() => Some(Hit::Tab(false)),
-            Focus::SuggestionsTab if self.tabs.is_some() => Some(Hit::Tab(true)),
-            Focus::SuggestAction => self
-                .suggest_action()
-                .filter(|(_, _, enabled)| *enabled)
-                .map(|(action, ..)| Hit::Suggest(action)),
+            Focus::Tab(tab) if self.tabs.is_some() => Some(Hit::Tab(tab)),
+            Focus::SideAction(index) => self.side.as_ref()?.action(index).map(Hit::Side),
             Focus::ChooseFolder if self.choose_folder.is_some() && model.can_choose_folder() => {
                 Some(Hit::ChooseFolder)
             }
@@ -908,8 +883,8 @@ impl Layout {
             .cloned()
             .or_else(|| {
                 model.folders().then_some(())?;
-                match &self.suggestions {
-                    Some(suggestions) => suggestions.help_at(model, point, measure),
+                match &self.side {
+                    Some(side) => side.help_at(model, point, measure),
                     None => self.grid.help_at(model, point, measure),
                 }
             })
@@ -925,12 +900,9 @@ impl Layout {
             .tabs
             .and_then(|tabs| tabs.iter().position(|rect| rect.contains(point)))
         {
-            Some(Hit::Tab(TABS[slot].0))
-        } else if let Some((action, _, true)) = self
-            .suggest_action()
-            .filter(|(_, rect, _)| rect.contains(point))
-        {
-            Some(Hit::Suggest(action))
+            Some(Hit::Tab(Tab::ALL[slot]))
+        } else if let Some((_, action)) = self.side.as_ref().and_then(|side| side.hit(point)) {
+            Some(Hit::Side(action))
         } else if model.can_review()
             && self
                 .review_selection
@@ -1131,8 +1103,8 @@ pub(crate) fn paint(
     let hovered = pointer.point.and_then(|point| layout.hit(model, point));
     if model.choose {
         paint_volumes(gfx, layout, model, theme, hovered, pointer.pressed)?;
-    } else if let Some(suggestions) = &layout.suggestions {
-        suggestions.paint(gfx, model, theme, hovered, pointer.pressed)?;
+    } else if let Some(side) = &layout.side {
+        side.paint(gfx, model, theme, hovered, pointer.pressed)?;
     } else if model.folders() {
         layout.grid.paint(gfx, model, theme)?;
         if model
@@ -1150,15 +1122,15 @@ pub(crate) fn paint(
     } else if let Some(card) = layout.activity {
         paint_activity(gfx, card, model, theme)?;
     }
-    for ((suggestions, label), rect) in TABS.into_iter().zip(layout.tabs.into_iter().flatten()) {
-        let shown = suggestions == layout.suggestions.is_some();
+    for (tab, rect) in Tab::ALL.into_iter().zip(layout.tabs.into_iter().flatten()) {
+        let shown = tab == model.shown_tab();
         button_lines(
             gfx,
             rect,
-            &[text(model.locale, label)],
+            &[text(model.locale, tab.label())],
             theme,
-            Visual::new(Hit::Tab(suggestions), true, hovered, pointer.pressed),
-            model.focus_indicator(tab_control(suggestions)),
+            Visual::new(Hit::Tab(tab), true, hovered, pointer.pressed),
+            model.focus_indicator(Focus::Tab(tab)),
             if shown {
                 Emphasis::Default
             } else {

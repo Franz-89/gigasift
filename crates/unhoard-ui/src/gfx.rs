@@ -8,6 +8,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
 };
+use unhoard_app::duplicates::Picture;
 use windows::Win32::{
     Foundation::{COLORREF, E_FAIL, HWND},
     Graphics::{
@@ -391,6 +392,45 @@ impl Graphics {
             pixel(color),
             crisp,
         );
+    }
+
+    /// In the middle of `rect`, pixel by pixel.
+    pub(crate) fn picture(&mut self, picture: &Picture, rect: Rect) {
+        let room = self.to_pixels(rect);
+        let (width, height) = (picture.width as i32, picture.height as i32);
+        let left = room.left + (room.right - room.left - width) / 2;
+        let top = room.top + (room.bottom - room.top - height) / 2;
+        let all = PixelRect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        let area = all.intersect(room).intersect(self.dib.bounds());
+        if area.is_empty() {
+            return;
+        }
+        let mut surface = self.dib.surface();
+        let rows = picture.pixels.chunks_exact(picture.width as usize * 4);
+        for (row, y) in rows
+            .zip(top..)
+            .filter(|(_, y)| (area.top..area.bottom).contains(y))
+        {
+            let source = row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .skip((area.left - left) as usize);
+            let target = &mut surface.row(y)[area.left as usize..area.right as usize];
+            for (pixel, color) in target.iter_mut().zip(source) {
+                let rest = 255 - u32::from(color[3]);
+                let over = |shift: u32, color: u8| {
+                    let behind = (*pixel >> shift & 0xff) * rest + 127;
+                    (behind / 255 + u32::from(color)).min(255) << shift
+                };
+                *pixel = over(16, color[2]) | over(8, color[1]) | over(0, color[0]);
+            }
+        }
     }
 
     pub(crate) fn focus_ring(&mut self, rect: Rect, radius: f32, color: Color) {

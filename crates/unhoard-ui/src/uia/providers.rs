@@ -115,7 +115,7 @@ fn property(
             if matches!(
                 node.id,
                 AccessId::CheckBox(_)
-                    | AccessId::SuggestionCheck(..)
+                    | AccessId::SideCheck(..)
                     | AccessId::ReviewList
                     | AccessId::ReviewRow(..)
                     | AccessId::ResultRow(..)
@@ -451,16 +451,17 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
                 return runtime_id(&[prefix, kind, low, high, rank_low, rank_high]);
             }
             AccessId::Tabs => return runtime_id(&[prefix, 15]),
-            AccessId::SuggestionList => return runtime_id(&[prefix, 16]),
-            AccessId::SuggestionRow(found, rank) | AccessId::SuggestionCheck(found, rank) => {
-                let [low, high] = split(found.serial());
+            AccessId::SideList => return runtime_id(&[prefix, 16]),
+            AccessId::SideRow(found, rank) | AccessId::SideCheck(found, rank) => {
+                let (page, serial) = found.serial();
+                let [low, high] = split(serial);
                 let [rank_low, rank_high] = split(rank);
-                let kind = if matches!(self.id, AccessId::SuggestionRow(..)) {
+                let kind = if matches!(self.id, AccessId::SideRow(..)) {
                     17
                 } else {
                     18
                 };
-                return runtime_id(&[prefix, kind, low, high, rank_low, rank_high]);
+                return runtime_id(&[prefix, kind, page, low, high, rank_low, rank_high]);
             }
             AccessId::Drive(key) => {
                 let mut hash = DefaultHasher::new();

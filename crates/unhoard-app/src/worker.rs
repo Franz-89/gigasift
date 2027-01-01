@@ -31,7 +31,7 @@ use crate::session::{
     ViewportRequest, Warning,
 };
 use crate::suggest::{self, Found, Seen, Shown, SuggestId, Suggestions};
-use crate::text::{Locale, TextKey, covered_selection, text};
+use crate::text::{Locale, TextKey, covered_selection, format_date, text};
 
 const FIRST_PAGE: Viewport = Viewport {
     first: 0,
@@ -754,8 +754,9 @@ impl Worker<'_> {
         let within = match within {
             None => None,
             Some(row) => {
+                let found = self.search.as_ref().map(|search| search.node(row));
                 let (rows, tree) = self.live_rows();
-                match rows.node(tree, row) {
+                match found.unwrap_or_else(|| rows.node(tree, row)) {
                     Some(node) if duplicates::is_folder(tree, node) => Some(node),
                     _ => return self.emit(fail(Problem::RescanRequired)),
                 }
@@ -876,8 +877,14 @@ impl Worker<'_> {
         if let Some((_, found)) = self.duplicates.as_ref().filter(|(open, _)| *open == id)
             && let Some(outcome) = self.scan.as_ref().and_then(|scan| scan.outcome.as_ref())
         {
+            let date = |time| {
+                let known = (time != i64::MIN).then(|| self.host.local_date(time));
+                let local = known.flatten();
+                local.map_or_else(String::new, |local| format_date(self.locale, Some(local)))
+            };
             let shown = duplicates::Shown {
                 tree: &outcome.tree,
+                date: &date,
                 selection: self.selection.as_ref(),
                 locale: self.locale,
             };

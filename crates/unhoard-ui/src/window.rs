@@ -8,7 +8,7 @@ use crate::{
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, MenuRow, Model, RefreshTrigger, picker_result},
     review::{ReviewControl, review_intent},
-    suggestions::SuggestAction,
+    side::{SideAction, Tab},
     theme::Theme,
     tooltip::{self, Tooltip},
     uia::{self, AccessAction, AccessBounds, AccessSnapshot},
@@ -1186,7 +1186,7 @@ pub(crate) fn recover_focus(layout: &Layout, model: &mut Model) -> bool {
         });
     } else if matches!(
         focus,
-        Focus::ClearSelection | Focus::ReviewSelection | Focus::SuggestAction
+        Focus::ClearSelection | Focus::ReviewSelection | Focus::SideAction(_)
     ) && !order.contains(&focus)
     {
         model.focus = Focus::List;
@@ -1310,7 +1310,7 @@ fn set_focus(hwnd: HWND, state: &State, focus: Focus) {
     }
     if focus == Focus::Search {
         // It searches among the folders.
-        state.controller.borrow_mut().show_tab(false);
+        state.controller.borrow_mut().show_tab(Tab::Folders);
         update(hwnd, state);
         position_edit(hwnd, state, true);
     } else {
@@ -1430,9 +1430,9 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
                         controller.request_review_page();
                     }
                     moved
-                } else if controller.model.suggesting() {
-                    let moved = controller.model.suggestions.scroll.move_to(first);
-                    controller.request_suggestions();
+                } else if let Some(scroll) = controller.model.side_scroll_mut() {
+                    let moved = scroll.move_to(first);
+                    controller.request_side();
                     moved
                 } else if controller.model.choose {
                     controller.model.volumes.move_to(first)
@@ -1467,21 +1467,18 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
             state.controller.borrow_mut().sort(column);
             update(hwnd, state);
         }
-        InputIntent::SuggestRow(id, rank) => {
-            if state.controller.borrow_mut().choose_suggestion(id, rank) {
+        InputIntent::SideRow(id, rank) => {
+            if state.controller.borrow_mut().choose_side(id, rank) {
                 update(hwnd, state);
                 set_focus(hwnd, state, Focus::List);
             }
         }
-        InputIntent::SuggestCheck(id, rank) => {
-            state.controller.borrow_mut().check_suggestion(id, rank);
+        InputIntent::SideCheck(id, rank) => {
+            state.controller.borrow_mut().check_side(id, rank);
             update(hwnd, state);
         }
-        InputIntent::SuggestOpen(id, rank, open) => {
-            state
-                .controller
-                .borrow_mut()
-                .open_suggestion(id, rank, open);
+        InputIntent::SideOpen(id, rank, open) => {
+            state.controller.borrow_mut().open_side(id, rank, open);
             update(hwnd, state);
         }
         InputIntent::RowMenu(row) => show_menu(hwnd, state, row, screen),
@@ -1489,8 +1486,8 @@ fn apply_intent(hwnd: HWND, state: &State, intent: InputIntent, screen: Option<P
             state.controller.borrow_mut().move_review(movement);
             redraw(hwnd, state);
         }
-        InputIntent::Move(movement) if state.controller.borrow().model.suggesting() => {
-            state.controller.borrow_mut().move_suggestion(movement);
+        InputIntent::Move(movement) if state.controller.borrow().model.beside() => {
+            state.controller.borrow_mut().move_side(movement);
             // The text of the row can change the height of the list.
             update(hwnd, state);
         }
@@ -1517,14 +1514,20 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                 return apply_intent(hwnd, state, InputIntent::Sort(column), None);
             }
             Hit::Back => state.controller.borrow_mut().back(),
-            Hit::Tab(suggestions) => state.controller.borrow_mut().show_tab(suggestions),
-            Hit::Suggest(action) => {
+            Hit::Tab(tab) => state.controller.borrow_mut().show_tab(tab),
+            Hit::Side(action) => {
                 let mut controller = state.controller.borrow_mut();
                 match action {
-                    SuggestAction::Stop => controller.stop_suggesting(),
-                    SuggestAction::Search => controller.suggest(),
-                    SuggestAction::Zip(id, index) => controller.start_suggested_zip(id, index),
-                    SuggestAction::RecycleBin => {
+                    SideAction::Stop => controller.stop_seeking(),
+                    SideAction::Suggest => controller.suggest(),
+                    SideAction::Zip(id, index) => controller.start_suggested_zip(id, index),
+                    SideAction::Find(within) => controller.find_duplicates(within),
+                    SideAction::Others { id, group, .. } => {
+                        controller.command(Command::ToggleOtherCopies { id, group });
+                    }
+                    SideAction::NewSearch => controller.model.asking = true,
+                    SideAction::ToResults => controller.model.asking = false,
+                    SideAction::RecycleBin => {
                         let request = ShellRequest {
                             session: controller.model.view.session,
                             task: ShellTask::RecycleBin,
@@ -1642,7 +1645,7 @@ fn show_menu(hwnd: HWND, state: &State, row: Option<unhoard_app::RowKey>, screen
         let layout = state.layout.borrow();
         let controller = state.controller.borrow();
         let model = &controller.model;
-        if model.suggesting() {
+        if model.beside() {
             return;
         }
         let Some(key) = row.or(model.current).filter(|_| model.can_use_rows()) else {
@@ -1730,7 +1733,9 @@ fn hover_help(hwnd: HWND, state: &State, point: Option<Point>) {
             let controller = state.controller.borrow();
             let model = &controller.model;
             if model.pages.scroll.grab.is_some()
-                || model.suggestions.scroll.grab.is_some()
+                || model
+                    .side_scroll()
+                    .is_some_and(|scroll| scroll.grab.is_some())
                 || model.volumes.grab.is_some()
                 || model
                     .review
@@ -1768,12 +1773,10 @@ fn double_click(hwnd: HWND, state: &State, point: Point) {
         let layout = state.layout.borrow();
         let controller = state.controller.borrow();
         let model = &controller.model;
-        layout
-            .as_ref()
-            .and_then(|layout| match &layout.suggestions {
-                Some(suggestions) => suggestions.intent(model.suggestion_page()?, point, true),
-                None => layout.grid.row_intent(model, point, true),
-            })
+        layout.as_ref().and_then(|layout| match &layout.side {
+            Some(side) => side.intent(model, point, true),
+            None => layout.grid.row_intent(model, point, true),
+        })
     };
     if let Some(intent) = intent {
         apply_intent(hwnd, state, intent, None);
@@ -1804,10 +1807,9 @@ fn wheel(hwnd: HWND, state: &State, delta: i32) {
                 controller.request_review_page();
             }
             moved
-        } else if controller.model.suggesting() {
-            let list = &mut controller.model.suggestions;
-            let moved = list.scroll.wheel(delta, state.wheel_lines.get());
-            controller.request_suggestions();
+        } else if let Some(scroll) = controller.model.side_scroll_mut() {
+            let moved = scroll.wheel(delta, state.wheel_lines.get());
+            controller.request_side();
             moved
         } else if controller.model.choose {
             controller
@@ -1841,9 +1843,11 @@ fn click(hwnd: HWND, state: &State, point: Point) {
         if let Some(hit) = layout.hit(&controller.model, point) {
             controller.model.focus = match hit {
                 Hit::Back => Focus::Back,
-                Hit::Tab(false) => Focus::FoldersTab,
-                Hit::Tab(true) => Focus::SuggestionsTab,
-                Hit::Suggest(_) => Focus::SuggestAction,
+                Hit::Tab(tab) => Focus::Tab(tab),
+                Hit::Side(_) => {
+                    let side = layout.side.as_ref().and_then(|side| side.hit(point));
+                    side.map_or(Focus::List, |(focus, _)| focus)
+                }
                 Hit::ClearSelection(_) => Focus::ClearSelection,
                 Hit::ReviewSelection => Focus::ReviewSelection,
                 Hit::Review(control) => Focus::Review(control),
@@ -1870,7 +1874,7 @@ fn click(hwnd: HWND, state: &State, point: Point) {
         } else if controller.model.can_search() && layout.search.contains(point) {
             controller.model.focus = Focus::Search;
             // It searches among the folders.
-            controller.show_tab(false);
+            controller.show_tab(Tab::Folders);
             (false, true, None)
         } else {
             if controller.model.focus == Focus::Search {
@@ -1898,7 +1902,7 @@ fn click(hwnd: HWND, state: &State, point: Point) {
             SetCapture(hwnd);
         }
     }
-    if state.controller.borrow().model.suggesting() {
+    if state.controller.borrow().model.beside() {
         // The text below the list is of the row that was clicked.
         update(hwnd, state);
     }
@@ -1995,29 +1999,27 @@ fn click_body(controller: &mut Controller, layout: &Layout, point: Point) -> boo
     if !model.folders() {
         return false;
     }
-    if let Some(layout) = &layout.suggestions {
-        if let Some((track, thumb)) = model.suggestions.scroll.track(layout.body)
+    if let Some(layout) = &layout.side {
+        if let Some(scroll) = model.side_scroll_mut()
+            && let Some((track, thumb)) = scroll.track(layout.body)
             && track.contains(point)
         {
-            press_scrollbar(&mut model.suggestions.scroll, thumb, point);
-            let capture = model.suggestions.scroll.grab.is_some();
-            controller.request_suggestions();
+            press_scrollbar(scroll, thumb, point);
+            let capture = scroll.grab.is_some();
+            controller.request_side();
             return capture;
         }
-        let intent = match model.suggestion_page() {
-            Some(page) => layout.intent(page, point, false),
-            None => None,
-        };
+        let intent = layout.intent(model, point, false);
         if intent.is_some() {
             model.focus = Focus::List;
         }
         match intent {
-            Some(InputIntent::SuggestRow(id, rank)) => {
-                controller.choose_suggestion(id, rank);
+            Some(InputIntent::SideRow(id, rank)) => {
+                controller.choose_side(id, rank);
             }
-            Some(InputIntent::SuggestCheck(id, rank)) => controller.check_suggestion(id, rank),
-            Some(InputIntent::SuggestOpen(id, rank, open)) => {
-                controller.open_suggestion(id, rank, open);
+            Some(InputIntent::SideCheck(id, rank)) => controller.check_side(id, rank),
+            Some(InputIntent::SideOpen(id, rank, open)) => {
+                controller.open_side(id, rank, open);
             }
             _ => {}
         }
@@ -2070,10 +2072,11 @@ fn drag(hwnd: HWND, state: &State, point: Point) {
                 controller.request_review_page();
             }
             moved
-        } else if let Some(layout) = &layout.suggestions {
-            let list = &mut controller.model.suggestions;
-            let moved = list.scroll.drag(layout.body, point.y);
-            controller.request_suggestions();
+        } else if let (Some(layout), Some(scroll)) =
+            (&layout.side, controller.model.side_scroll_mut())
+        {
+            let moved = scroll.drag(layout.body, point.y);
+            controller.request_side();
             moved
         } else if controller.model.choose {
             controller.model.volumes.drag(layout.volumes, point.y)
@@ -2104,8 +2107,11 @@ fn stop_drag(hwnd: HWND, state: &State) -> bool {
             .review
             .as_mut()
             .is_some_and(|review| review.scroll.grab.take().is_some());
-        let suggestions = controller.model.suggestions.scroll.grab.take().is_some();
-        rows || volumes || review || suggestions
+        let side = controller
+            .model
+            .side_scroll_mut()
+            .is_some_and(|scroll| scroll.grab.take().is_some());
+        rows || volumes || review || side
     };
     if stopped {
         redraw(hwnd, state);

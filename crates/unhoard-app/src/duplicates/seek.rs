@@ -152,8 +152,9 @@ pub enum DuplicateRow {
         copy: u32,
         kind: Kind,
         path: String,
-        /// In Unix seconds. Of a folder, that of the newest file in it.
-        modified: i64,
+        /// The local date, or nothing if it is not known. Of a folder, that of the newest file in
+        /// it.
+        modified: String,
         bytes: u64,
         /// Why this is the copy proposed to stay.
         keep: Option<KeepReason>,
@@ -178,6 +179,8 @@ pub(crate) struct Found {
 /// What the rows are written from.
 pub(crate) struct Shown<'a> {
     pub tree: &'a Tree,
+    /// Writes the local date of a time in Unix seconds, or nothing if it is not known.
+    pub date: &'a dyn Fn(i64) -> String,
     pub selection: Option<&'a Selection>,
     pub locale: Locale,
 }
@@ -361,6 +364,7 @@ impl Found {
     fn row(&self, shown: &Shown<'_>, taken: &Taken, place: Place) -> Option<DuplicateRow> {
         let &Shown {
             tree,
+            date,
             selection,
             locale,
         } = shown;
@@ -398,7 +402,7 @@ impl Found {
                     copy: copy as u32,
                     kind: group.kind,
                     path: path.clone(),
-                    modified: tree.totals(*node).newest,
+                    modified: date(tree.totals(*node).newest),
                     bytes: tree.totals(*node).allocated,
                     keep: (*node == group.keep).then_some(group.reason),
                     check: selection.map_or(CheckState::Unavailable, |selection| {

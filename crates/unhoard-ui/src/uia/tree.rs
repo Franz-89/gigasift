@@ -2,13 +2,12 @@ use unhoard_app::{
     CheckState, Phase, RowKey, ScanProgress, ViewState, Viewport,
     host::VolumeKey,
     removal::ReviewId,
-    suggest::SuggestId,
     text::{Locale, TextKey, text},
 };
 
 use crate::grid::Scroll;
 
-use crate::input::{Focus, InputIntent};
+use crate::input::{Focus, InputIntent, PageId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccessBounds {
@@ -41,9 +40,9 @@ pub enum AccessId {
     ResultRow(ReviewId, u64),
     Text(u16),
     Tabs,
-    SuggestionList,
-    SuggestionRow(SuggestId, u64),
-    SuggestionCheck(SuggestId, u64),
+    SideList,
+    SideRow(PageId, u64),
+    SideCheck(PageId, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,9 +252,7 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                 nodes.extend(checkbox);
             }
         }
-        Some(
-            AccessId::List { drives: true, .. } | AccessId::ReviewList | AccessId::SuggestionList,
-        ) => {
+        Some(AccessId::List { drives: true, .. } | AccessId::ReviewList | AccessId::SideList) => {
             total = layout.list_total;
         }
         _ => {}
@@ -378,11 +375,11 @@ pub fn accessibility_intent(
         } else {
             crate::input::Focus::List
         }),
-        (Focus(_) | Select(_), SuggestionRow(id, rank)) => InputIntent::SuggestRow(id, rank),
-        (Open(_, open), SuggestionRow(id, rank)) if node.open.is_some() => {
-            InputIntent::SuggestOpen(id, rank, Some(open))
+        (Focus(_) | Select(_), SideRow(id, rank)) => InputIntent::SideRow(id, rank),
+        (Open(_, open), SideRow(id, rank)) if node.open.is_some() => {
+            InputIntent::SideOpen(id, rank, Some(open))
         }
-        (Toggle(_), SuggestionCheck(id, rank)) => InputIntent::SuggestCheck(id, rank),
+        (Toggle(_), SideCheck(id, rank)) => InputIntent::SideCheck(id, rank),
         (Select(_), _) if node.kind == AccessKind::Tab => InputIntent::Press(node.tab?),
         (Focus(_), Row(key)) => InputIntent::FocusRow(key),
         (Focus(_) | Select(_), ReviewRow(id, rank) | ResultRow(id, rank)) => {
@@ -406,14 +403,14 @@ pub fn accessibility_intent(
         }
         (Open(_, open), Row(key)) if node.open.is_some() => InputIntent::SetOpen { row: key, open },
         (Menu(_), Row(key)) => InputIntent::RowMenu(Some(key)),
-        (Scroll(_, percent), List { .. } | ReviewList | SuggestionList)
+        (Scroll(_, percent), List { .. } | ReviewList | SideList)
             if (0.0..=100.0).contains(&percent) =>
         {
             InputIntent::ScrollTo(
                 (snapshot.scroll().end() as f64 * (percent / 100.0)).round() as u64
             )
         }
-        (ScrollBy(_, amount), List { .. } | ReviewList | SuggestionList) => InputIntent::ScrollTo(
+        (ScrollBy(_, amount), List { .. } | ReviewList | SideList) => InputIntent::ScrollTo(
             snapshot
                 .viewport
                 .first

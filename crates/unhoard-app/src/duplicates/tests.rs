@@ -144,6 +144,7 @@ fn overlapping_groups_wait_for_the_next_search() {
     let groups = |found: &Found, selection: &Selection| -> Vec<_> {
         let shown = Shown {
             tree: &tree,
+            date: &|_| String::new(),
             selection: Some(selection),
             locale: Locale::En,
         };
