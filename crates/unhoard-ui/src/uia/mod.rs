@@ -288,6 +288,14 @@ impl Events {
         if snapshot.notices != old.notices && !snapshot.notices.is_empty() {
             messages.push(snapshot.notices.clone());
         }
+        // The arrows change a setting whose row keeps the focus.
+        if let Some(id @ AccessId::SettingsRow(_)) = snapshot.focused
+            && old.focused == Some(id)
+            && let (Some(before), Some(now)) = (old.node(id), snapshot.node(id))
+            && before.name != now.name
+        {
+            messages.push(now.name.clone());
+        }
         if snapshot.checked_count != old.checked_count && messages.is_empty() {
             messages.push(label(TextKey::SelectedItems(snapshot.checked_count)));
         }

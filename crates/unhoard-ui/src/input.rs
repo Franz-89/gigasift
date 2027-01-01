@@ -1,6 +1,7 @@
 use unhoard_app::{Command, PathAction, RowKey, RowMove, SortColumn, SortOrder, removal::ReviewId};
 
 pub use crate::review::ReviewControl;
+pub use crate::settings::{SettingsControl, Step};
 pub use crate::side::{PageId, Tab};
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -20,6 +21,9 @@ pub enum Focus {
     Tab(Tab),
     /// A button of a page beside the folders, from the first.
     SideAction(u8),
+    /// The button that opens the settings.
+    OpenSettings,
+    Settings(SettingsControl),
 }
 
 impl Focus {
@@ -38,6 +42,8 @@ impl Focus {
             Self::Review(control) => 14 + control.order(),
             Self::Tab(tab) => 40 + tab as u8,
             Self::SideAction(index) => 43 + index,
+            Self::OpenSettings => 120,
+            Self::Settings(control) => 121 + control as u8,
         }
     }
 }
@@ -106,11 +112,17 @@ pub enum InputIntent {
     SideCheck(PageId, u64),
     /// Turns it if not told which way.
     SideOpen(PageId, u64, Option<bool>),
+    SettingsRow(u64),
+    /// Changes the setting of a row, or else of the current one.
+    Setting(Option<u64>, Step),
 }
 
 impl InputIntent {
     pub(crate) fn accepts_repeat(self) -> bool {
-        matches!(self, Self::Move(_) | Self::Tab { .. })
+        matches!(
+            self,
+            Self::Move(_) | Self::Tab { .. } | Self::Setting(_, Step::Less | Step::More)
+        )
     }
 }
 
@@ -160,6 +172,7 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
                     | ReviewSelection
                     | Focus::Tab(_)
                     | SideAction(_)
+                    | OpenSettings
             ) || list && state.drives =>
         {
             Press(state.focus)

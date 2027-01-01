@@ -650,7 +650,10 @@ fn folder_scan_continues_during_a_prompt_and_can_start_after_refusal() {
         },
     );
     let model = &mut controller.model;
-    let intent = elevation_intent(ElevationState::FirstStart, ElevationInput::Shown);
+    let intent = elevation_intent(
+        ElevationState::FirstStart,
+        ElevationInput::Shown { ask: true },
+    );
     assert_eq!(intent.action, ElevationAction::Launch);
     model.elevation = intent.state;
     until(&mut controller, |model| model.listed);
@@ -1199,6 +1202,7 @@ fn picture_scenes(locale: Locale) -> Vec<(&'static str, Model)> {
     .chain(journals)
     .chain(suggestion_pictures(locale))
     .chain(duplicate_pictures(locale))
+    .chain(settings_pictures(locale))
     .collect()
 }
 
@@ -2643,7 +2647,10 @@ fn laid_out(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Lay
 
 fn found(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Layout {
     controller.show_tab(Tab::Suggestions);
-    until(controller, |model| model.suggestion_page().is_some());
+    // The safe items are selected just after the page is there.
+    until(controller, |model| {
+        model.suggestion_page().is_some() && model.view.selection.count > 0
+    });
     laid_out(controller, size)
 }
 
@@ -2803,7 +2810,7 @@ fn keys_move_open_and_check_the_suggestions() {
     });
     assert!(!controller.choose_side(id, 1));
     assert_eq!(before, 3);
-    assert_eq!(controller.model.view.selection.count, 4);
+    until(&mut controller, |model| model.view.selection.count == 4);
 }
 
 #[test]
@@ -3241,6 +3248,163 @@ fn the_button_of_a_group_is_right_with_its_row_out_of_sight() {
     // Pressed again before it changed, it does no more than it says.
     controller.choose_others(found, 1, false);
     controller.choose_others(found, 1, true);
-    until(&mut controller, |model| !clears(model));
-    assert_eq!(controller.model.view.selection.count, 0);
+    until(&mut controller, |model| {
+        !clears(model) && model.view.selection.count == 0
+    });
+}
+
+/// The settings over the folders, with the window as large as in this picture.
+fn open_settings(controller: &mut Controller, size: (u32, u32)) -> crate::chrome::Layout {
+    controller.open_settings();
+    laid_out(controller, size)
+}
+
+fn settings_pictures(locale: Locale) -> Vec<(&'static str, Model)> {
+    use unhoard_app::settings::{SettingChange, SettingsNotice};
+
+    let mut pictures = Vec::new();
+    for scene in ["settings", "settings-end", "settings-narrow"] {
+        let mut controller = controller_in(locale);
+        open(&mut controller);
+        for path in ["C:\\Studio\\Exports", "D:\\Archive\\Winter workshop"] {
+            controller.apply_setting(SettingChange::Ignore(path.into()));
+        }
+        controller.model.keyboard_focus = true;
+        let size = picture_size(scene, crate::metrics::Dpi::new(96));
+        open_settings(&mut controller, size);
+        if scene == "settings-end" {
+            let model = &mut controller.model;
+            let page = model.settings.as_mut().unwrap();
+            page.navigate(&model.view.settings, unhoard_app::RowMove::End);
+        } else if scene == "settings-narrow" {
+            controller.model.view.settings_notice = Some(SettingsNotice::NotSaved);
+        }
+        laid_out(&mut controller, size);
+        pictures.push((scene, controller.model.clone()));
+    }
+    pictures
+}
+
+#[test]
+fn the_settings_open_over_the_page_and_give_the_focus_back() {
+    use crate::chrome::Hit;
+    use crate::input::{SettingsControl, Step};
+    use crate::uia::AccessId;
+    use unhoard_app::{RowMove, settings::Theme};
+
+    let size = (1000, 900);
+    let mut controller = controller();
+    open(&mut controller);
+    controller.model.focus = Focus::OpenSettings;
+    let layout = laid_out(&mut controller, size);
+    let button = layout.focus_hit(&controller.model, Focus::OpenSettings);
+    assert!(button == Some(Hit::OpenSettings));
+
+    let layout = open_settings(&mut controller, size);
+    let model = &controller.model;
+    assert_eq!(model.focus, Focus::Settings(SettingsControl::List));
+    assert!(!model.can_search() && !model.can_seek());
+    assert!(!model.can_use_rows() && !model.can_open_journal());
+    // Nothing differs from the initial values.
+    let reset = Focus::Settings(SettingsControl::Reset);
+    assert!(!layout.focus_order(model).contains(&reset));
+
+    // The theme, by keys.
+    assert_eq!(model.view.settings.theme, Theme::System);
+    controller.change_setting(None, Step::Less);
+    assert_eq!(controller.model.view.settings.theme, Theme::System);
+    controller.change_setting(None, Step::More);
+    assert_eq!(controller.model.view.settings.theme, Theme::Light);
+    controller.change_setting(None, Step::More);
+    controller.change_setting(None, Step::More);
+    assert_eq!(controller.model.view.settings.theme, Theme::Dark);
+
+    // The question at the start, then over a heading to the duplicates.
+    let down = |controller: &mut Controller| {
+        let model = &mut controller.model;
+        let page = model.settings.as_mut().unwrap();
+        page.navigate(&model.view.settings, RowMove::Down);
+        page.rank
+    };
+    assert_eq!(down(&mut controller), 2);
+    controller.change_setting(None, Step::Act);
+    assert!(!controller.model.view.settings.ask_for_rights);
+    assert_eq!(down(&mut controller), 4);
+
+    let layout = laid_out(&mut controller, size);
+    let model = &controller.model;
+    assert!(layout.focus_order(model).contains(&reset));
+    let dpi = crate::metrics::Dpi::new(96);
+    let snapshot = accessible_picture(model, &layout, dpi, size);
+    assert_eq!(snapshot.focused, Some(AccessId::SettingsRow(4)));
+    let ask = snapshot.node(AccessId::SettingsStep(2, Step::Act)).unwrap();
+    assert_eq!(ask.check, CheckState::Empty);
+    let more = snapshot
+        .node(AccessId::SettingsStep(1, Step::More))
+        .unwrap();
+    assert!(!more.enabled, "dark is the last theme");
+
+    controller.reset_settings();
+    assert!(controller.model.view.settings.is_initial());
+    controller.close_settings();
+    assert_eq!(controller.model.focus, Focus::OpenSettings);
+    assert!(controller.model.can_search());
+}
+
+#[test]
+fn the_mouse_changes_the_setting_it_points_at() {
+    use crate::{
+        chrome::Hit,
+        input::Step,
+        metrics::Point,
+        uia::{AccessId, AccessKind},
+    };
+
+    let size = (1000, 900);
+    let mut controller = controller();
+    open(&mut controller);
+    let layout = open_settings(&mut controller, size);
+    let model = &controller.model;
+    let dpi = crate::metrics::Dpi::new(96);
+    let snapshot = accessible_picture(model, &layout, dpi, size);
+    let mut steps = 0;
+    for node in &snapshot.nodes {
+        let AccessId::SettingsStep(rank, step) = node.id else {
+            continue;
+        };
+        steps += 1;
+        let point = Point {
+            x: (node.bounds.left + node.bounds.right) as f32 / 2.0 + 390.0,
+            y: (node.bounds.top + node.bounds.bottom) as f32 / 2.0 - 240.0,
+        };
+        let hit = layout.hit(model, point);
+        let expected = node.enabled.then_some(Hit::Setting(rank, step));
+        assert!(hit == expected, "{:?}", node.id);
+        assert_eq!(node.kind == AccessKind::CheckBox, step == Step::Act);
+    }
+    // The theme and nine amounts, with two buttons each, and a box.
+    assert_eq!(steps, 21);
+}
+
+#[test]
+fn an_ignored_item_can_be_suggested_again() {
+    use crate::input::Step;
+    use unhoard_app::{RowMove, settings::SettingChange};
+
+    let size = (600, 450);
+    let mut controller = controller();
+    open(&mut controller);
+    controller.apply_setting(SettingChange::Ignore("C:\\Studio".into()));
+    open_settings(&mut controller, size);
+    let model = &mut controller.model;
+    let page = model.settings.as_mut().unwrap();
+    page.navigate(&model.view.settings, RowMove::End);
+    assert_eq!(page.scroll.first, page.scroll.end());
+    assert_eq!(page.rank, page.scroll.total - 1);
+    controller.change_setting(None, Step::Act);
+    assert!(controller.model.view.settings.ignored().is_empty());
+    // What says that nothing is ignored takes its place, and does nothing.
+    laid_out(&mut controller, size);
+    controller.change_setting(None, Step::Act);
+    assert!(controller.model.view.settings.is_initial());
 }

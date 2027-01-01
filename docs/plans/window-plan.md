@@ -705,9 +705,9 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 - **File** — Crea `crates/unhoard-ui/src/settings.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,theme,uia}.rs` e la demo.
 
-- [ ] **Passo 1:** Disegnare pagina, scelte, elenco degli ignorati e ritorno ai valori iniziali. Aggiungere `Ignora sempre` al menu delle righe e al dettaglio dei suggerimenti.
-- [ ] **Passo 2:** Verificare mouse, tastiera, UIA, temi, contrasto elevato, finestra stretta e scala `150%`. Il tema cambia senza riavviare.
-- [ ] **Passo 3:** Commit `Change the settings in the window`.
+- [x] **Passo 1:** Disegnare pagina, scelte, elenco degli ignorati e ritorno ai valori iniziali. Aggiungere `Ignora sempre` al menu delle righe e al dettaglio dei suggerimenti.
+- [x] **Passo 2:** Verificare mouse, tastiera, UIA, temi, contrasto elevato, finestra stretta e scala `150%`. Il tema cambia senza riavviare.
+- [x] **Passo 3:** Commit `Change the settings in the window`.
 
 ### Task 5.4: Dimensione del registro modifiche
 

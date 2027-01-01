@@ -788,6 +788,11 @@ impl WindowApp {
         self.view.settings_notice = (!sent).then_some(SettingsNotice::NotSaved);
     }
 
+    /// The user has seen it.
+    pub fn dismiss_settings_notice(&mut self) {
+        self.view.settings_notice = None;
+    }
+
     pub fn cancel(&mut self) {
         if !self.invalidate_review()
             && let Some((_, progress)) = &self.review

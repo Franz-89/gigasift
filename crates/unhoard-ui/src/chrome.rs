@@ -2,7 +2,10 @@ use unhoard_app::{
     Phase, Problem, SearchState, SortColumn,
     host::{ScanTarget, VolumeInfo, VolumeKey},
     removal::ReviewId,
-    text::{SuggestNote, TextKey, selection_status, space_status, text, volume_fill, volume_sizes},
+    text::{
+        SettingsNote, SuggestNote, TextKey, selection_status, space_status, text, volume_fill,
+        volume_sizes,
+    },
 };
 
 use crate::{
@@ -13,6 +16,7 @@ use crate::{
     metrics::{self as m, Dpi, Point, Rect},
     model::{Controller, Model},
     review::{ReviewControl, ReviewLayout},
+    settings::{self, SettingsControl, SettingsLayout, Step},
     side::{SideAction, SideLayout, Tab},
     theme::{Color, Theme},
     tooltip::Help,
@@ -28,6 +32,7 @@ const CARD_RADIUS: f32 = 12.0;
 const BUTTON_RADIUS: f32 = 8.0;
 const CARD_INSET: f32 = 14.0;
 const TAB: f32 = 30.0;
+const SETTINGS_SIGN: &str = "\u{2699}\u{fe0e}";
 const SEPARATOR: &str = "  ·  ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +52,9 @@ pub(crate) enum Hit {
     Drive(VolumeKey),
     Tab(Tab),
     Side(SideAction),
+    OpenSettings,
+    Settings(SettingsControl),
+    Setting(u64, Step),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -72,6 +80,7 @@ pub(crate) struct Layout {
     pub action: Rect,
     action_kind: Hit,
     action_enabled: bool,
+    open_settings: Rect,
     pub search: Rect,
     pub edit: Rect,
     volume_heading: Rect,
@@ -87,6 +96,7 @@ pub(crate) struct Layout {
     clear_selection: Option<(Rect, u64)>,
     review_selection: Option<Rect>,
     pub review: Option<ReviewLayout>,
+    pub settings: Option<SettingsLayout>,
     notice_lines: Vec<String>,
     status_lines: Vec<String>,
     help: Vec<Help>,
@@ -104,6 +114,10 @@ impl Layout {
         let mut layout = Self::new(size, dpi, &controller.model, measure);
         if let Some(review) = &layout.review {
             controller.review_geometry(review.limit);
+        } else if let (Some(layout), Some(page)) =
+            (&layout.settings, &mut controller.model.settings)
+        {
+            page.resize(layout.limit, &controller.model.view.settings);
         } else {
             controller.geometry(layout.grid.limit, layout.volume_limit);
             if let Some(side) = &layout.side {
@@ -132,10 +146,15 @@ impl Layout {
             controls.left + 82.0,
             controls.bottom,
         );
+        let open_settings = Rect {
+            left: controls.right - controls.height(),
+            ..controls
+        };
+        let toolbar_right = open_settings.left - GAP;
         let toolbar_action = Rect::new(
-            controls.right - 92.0,
+            toolbar_right - 92.0,
             controls.top,
-            controls.right,
+            toolbar_right,
             controls.bottom,
         );
         let search = Rect::new(
@@ -359,7 +378,8 @@ impl Layout {
             top.right,
             content_bottom,
         );
-        let side = (model.beside() && model.review.is_none())
+        let over = Rect::new(22.0, 15.0, width - 22.0, height - 14.0);
+        let side = (model.beside() && model.uncovered())
             .then(|| SideLayout::new(page, dpi, model, measure));
         Self {
             dpi,
@@ -371,6 +391,7 @@ impl Layout {
             action,
             action_kind,
             action_enabled,
+            open_settings,
             search,
             edit,
             volume_heading,
@@ -385,15 +406,12 @@ impl Layout {
             status,
             clear_selection,
             review_selection,
-            review: model.review.as_ref().map(|review| {
-                ReviewLayout::new(
-                    Rect::new(22.0, 15.0, width - 22.0, height - 14.0),
-                    dpi,
-                    model,
-                    review,
-                    measure,
-                )
-            }),
+            review: model
+                .review
+                .as_ref()
+                .map(|review| ReviewLayout::new(over, dpi, model, review, measure)),
+            settings: (model.settings.as_ref())
+                .map(|_| SettingsLayout::new(over, dpi, model, measure)),
             notice_lines,
             status_lines,
             help,
@@ -470,6 +488,27 @@ impl Layout {
                 },
             };
         }
+        if let (Some(layout), Some(page)) = (&self.settings, &model.settings) {
+            return AccessLayout {
+                locale: model.locale,
+                window,
+                nodes: layout.access_nodes(model, page, |rect| bounds(rect, false)),
+                focus: focus.then_some(model.focus),
+                viewport: unhoard_app::Viewport {
+                    first: page.scroll.first,
+                    limit: layout.limit,
+                },
+                row_bounds: bounds(layout.body, false),
+                row_height: 0,
+                check_bounds: None,
+                can_use_rows: false,
+                list_total: page.scroll.total,
+                native_focus: false,
+                search_hit: None,
+                status: label(TextKey::Settings(SettingsNote::Open)),
+                notices: settings::notice(model).unwrap_or_default(),
+            };
+        }
         let mut nodes = Vec::new();
         let order = self.focus_order(model);
         let list = List {
@@ -526,6 +565,13 @@ impl Layout {
             action_id,
             self.action,
             self.action_label(),
+            AccessKind::Button,
+        );
+        control(
+            Focus::OpenSettings,
+            Control(Focus::OpenSettings),
+            self.open_settings,
+            TextKey::Settings(SettingsNote::Open),
             AccessKind::Button,
         );
         if let Some(restart) = self.restart {
@@ -796,12 +842,16 @@ impl Layout {
         if let (Some(layout), Some(review)) = (&self.review, &model.review) {
             return layout.focus_order(review);
         }
+        if let Some(layout) = &self.settings {
+            return layout.focus_order();
+        }
         [
             (!model.choose).then_some(Focus::Back),
             (self.choose_folder.is_some() && model.can_choose_folder())
                 .then_some(Focus::ChooseFolder),
             model.can_search().then_some(Focus::Search),
             self.action_enabled.then_some(Focus::Action),
+            Some(Focus::OpenSettings),
             (self.restart.is_some() && model.elevation == ElevationState::Ready)
                 .then_some(Focus::Restart),
             (self.journal.is_some() && model.can_open_journal()).then_some(Focus::Journal),
@@ -840,7 +890,14 @@ impl Layout {
                 _ => None,
             };
         }
+        if let Some(layout) = &self.settings {
+            return match focus {
+                Focus::Settings(control) => layout.focus_hit(control),
+                _ => None,
+            };
+        }
         match focus {
+            Focus::OpenSettings => Some(Hit::OpenSettings),
             Focus::Back if !model.choose => Some(Hit::Back),
             Focus::Tab(tab) if self.tabs.is_some() => Some(Hit::Tab(tab)),
             Focus::SideAction(index) => self.side.as_ref()?.action(index).map(Hit::Side),
@@ -877,6 +934,15 @@ impl Layout {
         if let (Some(layout), Some(review)) = (&self.review, &model.review) {
             return layout.help(review, layout.rank_at(review, point)?);
         }
+        if let (Some(layout), Some(page)) = (&self.settings, &model.settings) {
+            return layout.help(model, page, point, measure);
+        }
+        if self.open_settings.contains(point) {
+            return Some(Help {
+                anchor: self.open_settings,
+                message: text(model.locale, TextKey::Settings(SettingsNote::Open)),
+            });
+        }
         self.help
             .iter()
             .find(|help| help.anchor.contains(point))
@@ -894,7 +960,12 @@ impl Layout {
         if let (Some(layout), Some(review)) = (&self.review, &model.review) {
             return layout.hit(review, point);
         }
-        if self.action.contains(point) && self.action_enabled {
+        if let (Some(layout), Some(page)) = (&self.settings, &model.settings) {
+            return layout.hit(model, page, point);
+        }
+        if self.open_settings.contains(point) {
+            Some(Hit::OpenSettings)
+        } else if self.action.contains(point) && self.action_enabled {
             Some(self.action_kind)
         } else if let Some(slot) = self
             .tabs
@@ -1100,6 +1171,9 @@ pub(crate) fn paint(
     if let (Some(layout), Some(review)) = (&layout.review, &model.review) {
         return layout.paint(gfx, model, review, theme, pointer);
     }
+    if let (Some(layout), Some(page)) = (&layout.settings, &model.settings) {
+        return layout.paint(gfx, model, page, theme, pointer);
+    }
     let hovered = pointer.point.and_then(|point| layout.hit(model, point));
     if model.choose {
         paint_volumes(gfx, layout, model, theme, hovered, pointer.pressed)?;
@@ -1199,6 +1273,14 @@ pub(crate) fn paint(
         theme,
         visual,
         model.focus_indicator(Focus::Action) && layout.action_enabled,
+    )?;
+    button(
+        gfx,
+        layout.open_settings,
+        SETTINGS_SIGN,
+        theme,
+        Visual::new(Hit::OpenSettings, true, hovered, pointer.pressed),
+        model.focus_indicator(Focus::OpenSettings),
     )?;
     if !model.choose {
         let visual = Visual::new(Hit::Back, true, hovered, pointer.pressed);
@@ -1749,8 +1831,11 @@ mod tests {
             let layout = Layout::new((675, 540), dpi, &model, &mut measure);
             let restart = layout.restart.expect("restart button");
             let order = layout.focus_order(&model);
-            assert_eq!(tab_focus(&order, Focus::Action, false), Focus::Restart);
-            assert_eq!(tab_focus(&order, Focus::Restart, true), Focus::Action);
+            assert_eq!(
+                tab_focus(&order, Focus::OpenSettings, false),
+                Focus::Restart
+            );
+            assert_eq!(tab_focus(&order, Focus::Restart, true), Focus::OpenSettings);
             model.focus = Focus::Restart;
             assert!(matches!(
                 layout.focus_hit(&model, model.focus),

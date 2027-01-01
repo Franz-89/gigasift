@@ -1,6 +1,7 @@
 //! Window labels and date formats.
 
 mod duplicates;
+mod settings;
 mod suggestion;
 
 use unhoard_actions::{
@@ -11,6 +12,7 @@ use unhoard_archive::Reason as ZipReason;
 use unhoard_core::scan::Method;
 
 pub use duplicates::{DupeNote, changed_on, find_in};
+pub use settings::{SettingsGroup, SettingsNote, will_ignore};
 pub use suggestion::{SuggestNote, SuggestionText, level_title, suggestion_text};
 
 use crate::display::{self, unattributed};
@@ -86,6 +88,7 @@ pub enum TextKey {
     Review,
     Suggest(SuggestNote),
     Dupes(DupeNote),
+    Settings(SettingsNote),
     ReviewBack,
     ReviewMode(RemovalMode),
     ReviewModeChoice,
@@ -123,6 +126,7 @@ pub fn text(locale: Locale, key: TextKey) -> String {
     let (it, en) = match key {
         TextKey::Suggest(note) => return suggestion::suggest_note(locale, note),
         TextKey::Dupes(note) => return duplicates::dupe_note(locale, note),
+        TextKey::Settings(note) => return settings::settings_note(locale, note),
         TextKey::AccessDescending(true) => ("ordine decrescente", "descending order"),
         TextKey::AccessDescending(false) => ("ordine crescente", "ascending order"),
         TextKey::AccessRefreshReady => ("Aggiornamento completato.", "Refresh complete."),

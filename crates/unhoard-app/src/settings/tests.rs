@@ -190,3 +190,28 @@ fn an_amount_stays_within_its_limits() {
     settings.change(SettingChange::Reset);
     assert_eq!(settings, Settings::default());
 }
+
+#[test]
+fn steps_go_through_round_values_within_the_limits() {
+    for amount in Amount::ALL {
+        let limits = amount.limits();
+        let mut value = amount.initial();
+        while let Some(less) = amount.step(value, false) {
+            assert!(less < value && limits.contains(&less), "{amount:?} {less}");
+            value = less;
+        }
+        let mut steps = 0;
+        let mut met = value == amount.initial();
+        while let Some(more) = amount.step(value, true) {
+            assert!(more > value && limits.contains(&more), "{amount:?} {more}");
+            value = more;
+            steps += 1;
+            met |= value == amount.initial();
+        }
+        assert!(met && steps > 5, "{amount:?}");
+    }
+    // From a value written by hand to the nearest round one.
+    assert_eq!(Amount::LargeFileDays.step(100, true), Some(120));
+    assert_eq!(Amount::LargeFileDays.step(100, false), Some(90));
+    assert_eq!(Amount::ProjectDays.step(30, false), None);
+}

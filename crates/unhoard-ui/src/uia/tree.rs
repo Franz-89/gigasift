@@ -7,7 +7,7 @@ use unhoard_app::{
 
 use crate::grid::Scroll;
 
-use crate::input::{Focus, InputIntent, PageId};
+use crate::input::{Focus, InputIntent, PageId, SettingsControl, Step};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccessBounds {
@@ -43,6 +43,9 @@ pub enum AccessId {
     SideList,
     SideRow(PageId, u64),
     SideCheck(PageId, u64),
+    SettingsList,
+    SettingsRow(u64),
+    SettingsStep(u64, Step),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,7 +255,12 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
                 nodes.extend(checkbox);
             }
         }
-        Some(AccessId::List { drives: true, .. } | AccessId::ReviewList | AccessId::SideList) => {
+        Some(
+            AccessId::List { drives: true, .. }
+            | AccessId::ReviewList
+            | AccessId::SideList
+            | AccessId::SettingsList,
+        ) => {
             total = layout.list_total;
         }
         _ => {}
@@ -372,6 +380,8 @@ pub fn accessibility_intent(
             crate::input::Focus::Review(ReviewControl::Close)
         } else if snapshot.node(ReviewList).is_some() {
             crate::input::Focus::Review(ReviewControl::Back)
+        } else if snapshot.node(SettingsList).is_some() {
+            crate::input::Focus::Settings(SettingsControl::List)
         } else {
             crate::input::Focus::List
         }),
@@ -380,6 +390,8 @@ pub fn accessibility_intent(
             InputIntent::SideOpen(id, rank, Some(open))
         }
         (Toggle(_), SideCheck(id, rank)) => InputIntent::SideCheck(id, rank),
+        (Focus(_) | Select(_), SettingsRow(rank)) => InputIntent::SettingsRow(rank),
+        (Invoke(_) | Toggle(_), SettingsStep(rank, step)) => InputIntent::Setting(Some(rank), step),
         (Select(_), _) if node.kind == AccessKind::Tab => InputIntent::Press(node.tab?),
         (Focus(_), Row(key)) => InputIntent::FocusRow(key),
         (Focus(_) | Select(_), ReviewRow(id, rank) | ResultRow(id, rank)) => {
@@ -403,20 +415,22 @@ pub fn accessibility_intent(
         }
         (Open(_, open), Row(key)) if node.open.is_some() => InputIntent::SetOpen { row: key, open },
         (Menu(_), Row(key)) => InputIntent::RowMenu(Some(key)),
-        (Scroll(_, percent), List { .. } | ReviewList | SideList)
+        (Scroll(_, percent), List { .. } | ReviewList | SideList | SettingsList)
             if (0.0..=100.0).contains(&percent) =>
         {
             InputIntent::ScrollTo(
                 (snapshot.scroll().end() as f64 * (percent / 100.0)).round() as u64
             )
         }
-        (ScrollBy(_, amount), List { .. } | ReviewList | SideList) => InputIntent::ScrollTo(
-            snapshot
-                .viewport
-                .first
-                .saturating_add_signed(amount)
-                .min(snapshot.scroll().end()),
-        ),
+        (ScrollBy(_, amount), List { .. } | ReviewList | SideList | SettingsList) => {
+            InputIntent::ScrollTo(
+                snapshot
+                    .viewport
+                    .first
+                    .saturating_add_signed(amount)
+                    .min(snapshot.scroll().end()),
+            )
+        }
         _ => return None,
     })
 }

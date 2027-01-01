@@ -31,7 +31,7 @@ fn with_window(test: impl FnOnce(Window, &State)) {
         &mut window,
         Box::<Fixture>::default(),
         Locale::En,
-        Theme::current(),
+        Theme::current(Default::default()),
         0,
         ElevationState::Elevated,
     )

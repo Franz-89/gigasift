@@ -98,7 +98,12 @@ fn property(
         AccessKind::Header => UIA_HeaderItemControlTypeId,
         AccessKind::List => UIA_ListControlTypeId,
         AccessKind::Tree => UIA_TreeControlTypeId,
-        AccessKind::Row if matches!(node.id, AccessId::ReviewRow(..) | AccessId::ResultRow(..)) => {
+        AccessKind::Row
+            if matches!(
+                node.id,
+                AccessId::ReviewRow(..) | AccessId::ResultRow(..) | AccessId::SettingsRow(_)
+            ) =>
+        {
             UIA_ListItemControlTypeId
         }
         AccessKind::Row => UIA_TreeItemControlTypeId,
@@ -462,6 +467,15 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
                     18
                 };
                 return runtime_id(&[prefix, kind, page, low, high, rank_low, rank_high]);
+            }
+            AccessId::SettingsList => return runtime_id(&[prefix, 19]),
+            AccessId::SettingsRow(rank) => {
+                let [low, high] = split(rank);
+                return runtime_id(&[prefix, 20, low, high]);
+            }
+            AccessId::SettingsStep(rank, step) => {
+                let [low, high] = split(rank);
+                return runtime_id(&[prefix, 21, step as i32, low, high]);
             }
             AccessId::Drive(key) => {
                 let mut hash = DefaultHasher::new();
