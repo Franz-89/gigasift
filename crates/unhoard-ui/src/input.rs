@@ -1,4 +1,8 @@
-use unhoard_app::{Command, PathAction, RowKey, RowMove, SortColumn, SortOrder, removal::ReviewId};
+use unhoard_app::{
+    Command, PathAction, RowKey, RowMove, SortColumn, SortOrder,
+    map::{MapCommand, Towards},
+    removal::ReviewId,
+};
 
 pub use crate::review::ReviewControl;
 pub use crate::settings::{SettingsControl, Step};
@@ -24,6 +28,8 @@ pub enum Focus {
     /// The button that opens the settings.
     OpenSettings,
     Settings(SettingsControl),
+    /// The folder so many levels above the one on the map.
+    MapUp(u8),
 }
 
 impl Focus {
@@ -44,6 +50,7 @@ impl Focus {
             Self::SideAction(index) => 43 + index,
             Self::OpenSettings => 120,
             Self::Settings(control) => 121 + control as u8,
+            Self::MapUp(levels) => 130 + levels,
         }
     }
 }
@@ -58,6 +65,7 @@ pub enum Key {
     Find,
     Escape,
     AltLeft,
+    Backspace,
     Refresh,
 }
 
@@ -72,6 +80,9 @@ pub struct InputState {
     /// The row of the list beside the folders, if that is what is shown.
     pub side_row: Option<(PageId, u64)>,
     pub side: bool,
+    pub map: bool,
+    /// What the current item of the map leads into.
+    pub map_folder: Option<RowKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +123,8 @@ pub enum InputIntent {
     SideCheck(PageId, u64),
     /// Turns it if not told which way.
     SideOpen(PageId, u64, Option<bool>),
+    Map(MapCommand),
+    MapMove(Towards),
     SettingsRow(u64),
     /// Changes the setting of a row, or else of the current one.
     Setting(Option<u64>, Step),
@@ -121,7 +134,10 @@ impl InputIntent {
     pub(crate) fn accepts_repeat(self) -> bool {
         matches!(
             self,
-            Self::Move(_) | Self::Tab { .. } | Self::Setting(_, Step::Less | Step::More)
+            Self::Move(_)
+                | Self::MapMove(_)
+                | Self::Tab { .. }
+                | Self::Setting(_, Step::Less | Step::More)
         )
     }
 }
@@ -139,6 +155,15 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
         Key::Escape if state.side => return None,
         Key::Escape if state.can_search || state.search => ClearSearch,
         Key::Refresh => Refresh,
+        Key::Backspace if state.map && list => Map(MapCommand::Up(1)),
+        Key::Move(movement) if list && state.map => MapMove(match movement {
+            RowMove::Left => Towards::Left,
+            RowMove::Right => Towards::Right,
+            RowMove::Up => Towards::Up,
+            RowMove::Down => Towards::Down,
+            _ => return None,
+        }),
+        Key::Enter if list && state.map => Map(MapCommand::Enter(state.map_folder?)),
         Key::Move(movement) if list && state.side => {
             let (id, rank) = state.side_row?;
             match movement {
@@ -151,7 +176,7 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
             let (id, rank) = state.side_row?;
             SideOpen(id, rank, None)
         }
-        Key::Space if list && state.side => {
+        Key::Space if list && state.side && !state.map => {
             let (id, rank) = state.side_row?;
             SideCheck(id, rank)
         }
@@ -173,6 +198,7 @@ pub fn key_intent(key: Key, state: InputState) -> Option<InputIntent> {
                     | Focus::Tab(_)
                     | SideAction(_)
                     | OpenSettings
+                    | MapUp(_)
             ) || list && state.drives =>
         {
             Press(state.focus)

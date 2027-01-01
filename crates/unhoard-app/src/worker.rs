@@ -1272,7 +1272,9 @@ impl Worker<'_> {
     }
 
     fn set_current(&mut self, row: RowKey) {
-        if let Some(search) = &mut self.search {
+        if self.map.is_some() {
+            self.change_map(MapCommand::Current(row));
+        } else if let Some(search) = &mut self.search {
             self.dirty |= search.set_current(row);
         } else {
             let (rows, tree) = self.live_rows();
@@ -1346,9 +1348,7 @@ impl Worker<'_> {
                 Ok(()) => {
                     self.dirty = true;
                     self.checks_changed = true;
-                    if make_current && self.map.is_some() {
-                        self.change_map(MapCommand::Current(row));
-                    } else if make_current {
+                    if make_current {
                         self.set_current(row);
                     }
                 }
@@ -1398,7 +1398,10 @@ impl Worker<'_> {
         let count = search.len();
         let state = search.advance(tree, BATCH);
         let changed = search.len() != count || search.visible_changed(self.search_viewport);
-        let current = search.current();
+        let mut current = search.current();
+        if self.map.is_some() {
+            current = self.rows.as_mut().unwrap().current(tree);
+        }
         if self.active(self.session) {
             if changed {
                 self.dirty = true;
@@ -1664,7 +1667,7 @@ impl Worker<'_> {
         let rows = self.rows.as_mut().expect("live rows");
         let scan = self.scan.as_ref().expect("open scan");
         let tree = &scan.outcome.as_ref().expect("live tree").tree;
-        let (mut page, current) = if let Some(search) = &mut self.search {
+        let (mut page, mut current) = if let Some(search) = &mut self.search {
             self.search_page_revision += u64::from(self.dirty);
             search.page(
                 tree,
@@ -1687,6 +1690,9 @@ impl Worker<'_> {
                 }
                 selection.summary(tree.totals(tree.root()).allocated)
             });
+        if self.map.is_some() {
+            current = rows.current(tree);
+        }
         self.dirty = false;
         self.publish_map();
         self.emit(Event::Page {

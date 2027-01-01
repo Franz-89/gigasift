@@ -6,7 +6,7 @@ use unhoard_app::{
     CheckState, RowKey, RowMove, Viewport,
     duplicates::{CopyId, DuplicatesId},
     suggest::SuggestId,
-    text::{DupeNote, SettingsNote, SuggestNote, TextKey, find_in, text},
+    text::{DupeNote, MapNote, SettingsNote, SuggestNote, TextKey, find_in, text},
 };
 
 use crate::{
@@ -44,16 +44,23 @@ const LEAST_WITH_PICTURE: f32 = 560.0;
 pub enum Tab {
     #[default]
     Folders,
+    Map,
     Suggestions,
     Duplicates,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 3] = [Self::Folders, Self::Suggestions, Self::Duplicates];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Folders,
+        Self::Map,
+        Self::Suggestions,
+        Self::Duplicates,
+    ];
 
     pub(crate) fn label(self) -> TextKey {
         match self {
             Self::Folders => TextKey::Folders,
+            Self::Map => TextKey::Map(MapNote::Tab),
             Self::Suggestions => TextKey::Suggest(SuggestNote::Tab),
             Self::Duplicates => TextKey::Dupes(DupeNote::Tab),
         }
@@ -336,7 +343,7 @@ pub(crate) struct SideText {
 
 fn side_text(model: &Model) -> SideText {
     match model.shown_tab() {
-        Tab::Folders => SideText::default(),
+        Tab::Folders | Tab::Map => SideText::default(),
         Tab::Suggestions => suggestions::side_text(model),
         Tab::Duplicates => duplicates::side_text(model),
     }
@@ -344,7 +351,7 @@ fn side_text(model: &Model) -> SideText {
 
 fn side_rows(model: &Model) -> Option<(PageId, u64, Vec<SideRow>)> {
     match model.shown_tab() {
-        Tab::Folders => None,
+        Tab::Folders | Tab::Map => None,
         Tab::Suggestions => {
             let page = model.suggestion_page()?;
             let rows = page

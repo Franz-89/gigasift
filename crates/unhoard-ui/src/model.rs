@@ -9,6 +9,7 @@ use unhoard_app::{
     Submit, ViewState, WindowApp,
     duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, Picture},
     host::ScanTarget,
+    map::{MapCommand, MapPage, Towards},
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     settings::SettingChange,
     suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
@@ -201,6 +202,8 @@ pub(crate) struct Model {
     /// The current row of the folders, if it is a folder, and its name.
     pub folder: Option<(RowKey, String)>,
     preview: Option<Preview>,
+    /// The size last asked for, and in which session. None while the map is not open.
+    map_asked: Option<(u64, f32, f32)>,
 }
 
 /// The picture last asked for, with the size it was to fit.
@@ -246,6 +249,7 @@ impl Model {
             asking: false,
             folder: None,
             preview: None,
+            map_asked: None,
         }
     }
 
@@ -256,6 +260,14 @@ impl Model {
         } else {
             Tab::Folders
         }
+    }
+
+    /// What is on the map, if that is what is shown.
+    pub fn map(&self) -> Option<&MapPage> {
+        self.view
+            .map
+            .as_deref()
+            .filter(|_| self.shown_tab() == Tab::Map)
     }
 
     /// A page is shown in place of the folders.
@@ -279,7 +291,7 @@ impl Model {
 
     pub fn side_scroll(&self) -> Option<&Scroll> {
         match self.shown_tab() {
-            Tab::Folders => None,
+            Tab::Folders | Tab::Map => None,
             Tab::Suggestions => Some(&self.suggestions.scroll),
             Tab::Duplicates => Some(&self.duplicates.scroll),
         }
@@ -287,7 +299,7 @@ impl Model {
 
     pub fn side_scroll_mut(&mut self) -> Option<&mut Scroll> {
         match self.shown_tab() {
-            Tab::Folders => None,
+            Tab::Folders | Tab::Map => None,
             Tab::Suggestions => Some(&mut self.suggestions.scroll),
             Tab::Duplicates => Some(&mut self.duplicates.scroll),
         }
@@ -295,7 +307,7 @@ impl Model {
 
     pub fn side_current(&self) -> Option<u64> {
         match self.shown_tab() {
-            Tab::Folders => None,
+            Tab::Folders | Tab::Map => None,
             Tab::Suggestions => Some(self.suggestions.current),
             Tab::Duplicates => Some(self.duplicates.current),
         }
@@ -303,7 +315,7 @@ impl Model {
 
     fn side_row(&self) -> Option<(PageId, u64)> {
         let (id, total) = match self.shown_tab() {
-            Tab::Folders => return None,
+            Tab::Folders | Tab::Map => return None,
             Tab::Suggestions => self.suggestion_page().map(|page| (page.id(), page.total))?,
             Tab::Duplicates => self.duplicates_page().map(|page| (page.id(), page.total))?,
         };
@@ -321,7 +333,7 @@ impl Model {
                 Duplicates::Found(page) => Some(act(&mut (&mut self.duplicates, page))),
                 _ => None,
             },
-            Tab::Folders => None,
+            Tab::Folders | Tab::Map => None,
         }
     }
 
@@ -479,7 +491,11 @@ impl Model {
                 && self.view.error != Some(Problem::WorkerStopped),
             search: self.search_active,
             can_search: self.can_search(),
-            can_use_rows: self.can_use_rows() && !self.beside(),
+            can_use_rows: self.can_use_rows() && (!self.beside() || self.map().is_some()),
+            map: self.map().is_some(),
+            map_folder: self
+                .map()
+                .and_then(|page| page.folder_at(page.current_tile()?)),
             current: self.current,
             side: self.beside(),
             side_row: self.side_row().filter(|_| !self.asking),
@@ -553,7 +569,7 @@ impl Model {
             .collect();
         let say = |key| text(self.locale, key);
         match self.shown_tab() {
-            Tab::Folders => {}
+            Tab::Folders | Tab::Map => {}
             Tab::Suggestions => {
                 let page = self.suggestion_page().into_iter();
                 messages.extend(page.flat_map(suggestions::notes).map(say));
@@ -635,6 +651,7 @@ impl Model {
         self.asking = false;
         self.folder = None;
         self.preview = None;
+        self.map_asked = None;
     }
 
     fn apply(&mut self, event: &Event, view: ViewState, now: Instant) -> bool {
@@ -1223,6 +1240,13 @@ impl Controller {
 
     pub fn show_tab(&mut self, tab: Tab) {
         self.model.tab = tab;
+        if tab != Tab::Map && self.model.map_asked.take().is_some() {
+            self.actions
+                .0
+                .retain(|command| !matches!(command, Command::Map(_)));
+            self.model.view.map = None;
+            self.command(Command::Map(MapCommand::Hide));
+        }
         self.model.asking = false;
         self.seek();
     }
@@ -1266,7 +1290,7 @@ impl Controller {
     /// Stops the search of the page that is shown.
     pub fn stop_seeking(&mut self) {
         match self.model.shown_tab() {
-            Tab::Folders => {}
+            Tab::Folders | Tab::Map => {}
             Tab::Suggestions => self.command(Command::CancelSuggest),
             Tab::Duplicates => self.command(Command::CancelDuplicates),
         }
@@ -1304,11 +1328,30 @@ impl Controller {
 
     pub fn side_geometry(&mut self, limit: u16) {
         match self.model.shown_tab() {
-            Tab::Folders => {}
+            Tab::Folders | Tab::Map => {}
             Tab::Suggestions => self.model.suggestions.resize(limit),
             Tab::Duplicates => self.model.duplicates.resize(limit),
         }
         self.request_side();
+    }
+
+    /// Asks for the map when it is opened, and again for each size it gets.
+    pub fn map_geometry(&mut self, width: f32, height: f32) {
+        let asked = Some((self.model.view.session, width, height));
+        let waiting = |command: &Command| matches!(command, Command::Map(MapCommand::Show { .. }));
+        if self.model.map_asked == asked || !self.model.can_use_rows() {
+            return;
+        }
+        self.actions.0.retain(|command| !waiting(command));
+        self.model.map_asked = asked;
+        self.command(Command::Map(MapCommand::Show { width, height }));
+    }
+
+    pub fn move_map(&mut self, towards: Towards) {
+        let tile = |page: &MapPage| page.tiles[page.next(towards)?].key;
+        if let Some(key) = self.model.map().and_then(tile) {
+            self.command(Command::Map(MapCommand::Current(key)));
+        }
     }
 
     pub fn move_side(&mut self, movement: RowMove) {

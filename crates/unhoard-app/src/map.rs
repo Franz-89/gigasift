@@ -91,6 +91,16 @@ impl MapPage {
         self.tiles.iter().rposition(|tile| tile.area.contains(x, y))
     }
 
+    /// The folder to enter from a tile: itself, or else the one that is drawn around it.
+    pub fn folder_at(&self, index: usize) -> Option<RowKey> {
+        let tile = &self.tiles[index];
+        if tile.kind == TileKind::Folder {
+            tile.key
+        } else {
+            self.tiles[tile.inside?].key
+        }
+    }
+
     pub fn current_tile(&self) -> Option<usize> {
         let (row, _) = self.current.as_ref()?;
         self.tiles.iter().position(|tile| tile.key == Some(row.key))

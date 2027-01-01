@@ -730,9 +730,9 @@ Un ramo e una PR per task verso `initial-development`. Le firme indicate in **Pr
 
 - **File** — Crea `crates/unhoard-ui/src/map.rs`. Modifica `crates/unhoard-ui/src/{chrome,input,model,window,theme,uia}.rs` e la demo.
 
-- [ ] **Passo 1:** Disegnare riquadri, legenda, dettaglio e percorso. Le frecce passano al riquadro vicino in quella direzione.
-- [ ] **Passo 2:** Verificare selezione e posizione comuni con `Cartelle`, UIA, contrasto dei testi su ogni colore, contrasto elevato, finestra stretta e scala `150%`.
-- [ ] **Passo 3:** Commit `Show the map of a folder`.
+- [x] **Passo 1:** Disegnare riquadri, legenda, dettaglio e percorso. Le frecce passano al riquadro vicino in quella direzione.
+- [x] **Passo 2:** Verificare selezione e posizione comuni con `Cartelle`, UIA, contrasto dei testi su ogni colore, contrasto elevato, finestra stretta e scala `150%`.
+- [x] **Passo 3:** Commit `Show the map of a folder`.
 
 ### Task 5.7: Verificare la tappa e provarla con l'utente
 

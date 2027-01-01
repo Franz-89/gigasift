@@ -1,6 +1,7 @@
 use unhoard_app::{
     CheckState, Phase, RowKey, ScanProgress, ViewState, Viewport,
     host::VolumeKey,
+    map::MapCommand,
     removal::ReviewId,
     text::{Locale, TextKey, text},
 };
@@ -40,6 +41,7 @@ pub enum AccessId {
     ResultRow(ReviewId, u64),
     Text(u16),
     Tabs,
+    Map,
     SideList,
     SideRow(PageId, u64),
     SideCheck(PageId, u64),
@@ -258,6 +260,7 @@ pub fn accessibility_snapshot(view: ViewState, layout: AccessLayout) -> AccessSn
         Some(
             AccessId::List { drives: true, .. }
             | AccessId::ReviewList
+            | AccessId::Map
             | AccessId::SideList
             | AccessId::SettingsList,
         ) => {
@@ -413,6 +416,10 @@ pub fn accessibility_intent(
         (Invoke(_), _) if matches!(node.kind, AccessKind::Button | AccessKind::Header) => {
             InputIntent::Press(node.tab?)
         }
+        (Open(_, true), Row(key)) if snapshot.node(Map).is_some() => {
+            InputIntent::Map(MapCommand::Enter(key))
+        }
+        (Open(_, false), Row(_)) if snapshot.node(Map).is_some() => return None,
         (Open(_, open), Row(key)) if node.open.is_some() => InputIntent::SetOpen { row: key, open },
         (Menu(_), Row(key)) => InputIntent::RowMenu(Some(key)),
         (Scroll(_, percent), List { .. } | ReviewList | SideList | SettingsList)
