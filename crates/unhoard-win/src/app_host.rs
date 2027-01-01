@@ -310,6 +310,15 @@ impl WinHost {
     }
 }
 
+/// Some drives let anyone read their change journal, but not change it.
+fn allowed() -> Result<(), JournalError> {
+    if volume::is_elevated() {
+        Ok(())
+    } else {
+        Err(JournalError::Denied)
+    }
+}
+
 impl Host for WinHost {
     fn volumes(&mut self) -> VolumeListing {
         let mut previous = std::mem::take(&mut self.choices);
@@ -524,6 +533,7 @@ impl Host for WinHost {
                     free: now.as_ref().map_or(0, |(volume, _)| volume.free),
                     journal: now
                         .map_err(|_| JournalError::Changed)
+                        .and_then(|found| allowed().map(|()| found))
                         .and_then(|(volume, _)| change_journal(&volume.root)),
                 }
             })
@@ -533,6 +543,7 @@ impl Host for WinHost {
     }
 
     fn enlarge_journal(&mut self, asked: &Enlargement) -> Result<ChangeJournal, JournalError> {
+        allowed()?;
         let (volume, _) = self
             .chosen_volume(asked.volume())
             .map_err(|_| JournalError::Changed)?;

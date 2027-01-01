@@ -1367,7 +1367,14 @@ fn the_change_journal_only_grows() {
     };
     if env::args().any(|argument| argument == AS_STANDARD_USER) {
         assert!(!is_elevated());
-        assert_eq!(shown().journal, Err(JournalError::Denied));
+        let shown = shown();
+        assert_eq!(shown.journal, Err(JournalError::Denied));
+        let forged = VolumeJournal {
+            journal: Ok(ChangeJournal { id: 1, limit: 1 }),
+            ..shown
+        };
+        let asked = forged.enlarge(64 << 20).unwrap();
+        assert_eq!(host.enlarge_journal(&asked), Err(JournalError::Denied));
         std::process::exit(PASSED as i32);
     }
 
