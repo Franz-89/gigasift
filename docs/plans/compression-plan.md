@@ -102,7 +102,7 @@ Alla fine `unhoard compress` e `unhoard decompress` funzionano su una cartella.
 - [x] **Passo 2:** Implementare e aggiornare la documentazione.
 - [x] **Passo 3:** Aggiungere ai dischi virtuali di GitHub `killed_halfway_every_file_is_whole`, `a_refresh_sees_what_was_compressed`, l'accordo tra indice e cartelle su file compressi, e il rifiuto su exFAT e ReFS.
 - [x] **Passo 4:** Misurare la lettura a freddo, normale e compressa, alternando le prove finché i numeri sono stabili. Scriverla nei documenti e usarla per il testo di avviso sui giochi.
-- [ ] **Passo 5:** PR, CI verde, unione. Dare all'utente i comandi per provare su una cartella scelta da lui.
+- [x] **Passo 5:** PR, CI verde, unione. Dare all'utente i comandi per provare su una cartella scelta da lui.
 
 ## Fase 2 — Finestra
 
