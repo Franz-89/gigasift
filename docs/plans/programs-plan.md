@@ -210,6 +210,6 @@ Alla fine la quinta scheda è completa.
 
 ### Task 3.5: Verificare e provare con l'utente
 
-- [ ] **Passo 1:** Controlli del workspace, macOS, `virtual-disk.yml` completo e `release-check.yml`. Misurare lettura dell'elenco (obiettivo 2 s) e fotogramma (16,7 ms).
-- [ ] **Passo 2:** Aggiornare README e `docs/window-verification.md`.
+- [x] **Passo 1:** Controlli del workspace, macOS, `virtual-disk.yml` completo e `release-check.yml`. Misurare lettura dell'elenco (obiettivo 2 s) e fotogramma (16,7 ms).
+- [x] **Passo 2:** Aggiornare README e `docs/window-verification.md`.
 - [ ] **Passo 3:** Provare con l'utente la demo, poi la disinstallazione vera di un programma scelto da lui, le cartelle rimaste e un'app dello Store.
