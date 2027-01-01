@@ -81,6 +81,8 @@ pub(crate) struct Fixture {
     /// How far the change journal of a drive can grow, for a window with administrator rights.
     journal: Option<u64>,
     map: bool,
+    /// So many folders, with as many files as a map shows in each.
+    crowd: u64,
 }
 
 impl Host for Fixture {
@@ -202,6 +204,19 @@ impl Host for Fixture {
         }
         if self.map {
             map::add_items(&mut builder);
+        }
+        for folder in 0..self.crowd {
+            let id = 800_000 + folder * 100;
+            let name = format!("Folder {folder:02}");
+            add(&mut builder, id, 1, name.as_bytes(), 0, true);
+            for file in 1..=40 {
+                let name = format!(
+                    "Recording {file:02}.{}",
+                    ["mp4", "jpg", "zip"][file as usize % 3]
+                );
+                let bytes = (2 << 30) + file * (30 << 20);
+                add(&mut builder, id + file, id, name.as_bytes(), bytes, false);
+            }
         }
         if let Some(count) = self.wide_rows {
             for id in 2..count + 2 {
@@ -2436,6 +2451,66 @@ fn scrolling_frame_time() {
         println!("{name} frame p50/p95/p99 {p:.3?} ms at 144 DPI");
         if std::env::var_os("UNHOARD_MEASURE").is_some() {
             assert!(p[1] <= 16.7, "frame p95 {:.3} ms exceeds 16.7 ms", p[1]);
+        }
+    }
+    map_frame_time();
+}
+
+/// As many tiles as a map has at most, on a large window.
+fn map_frame_time() {
+    use crate::chrome::{self, Layout};
+    use crate::gfx::{Graphics, Text};
+    use crate::theme::{Color, Theme};
+    use unhoard_app::map::Towards;
+    use windows::Win32::{Foundation::HWND, Graphics::Gdi::GdiFlush};
+
+    let (dpi, size) = (crate::metrics::Dpi::new(144), (2560, 1400));
+    let mut text = Text::new().unwrap();
+    let mut controller = create(
+        Locale::En,
+        Fixture {
+            crowd: 20,
+            ..Fixture::default()
+        },
+    );
+    open(&mut controller);
+    controller.show_tab(Tab::Map);
+    Layout::for_controller(size, dpi, &mut controller, &mut text);
+    until(&mut controller, |model| model.map().is_some());
+    let tiles = controller.model.map().unwrap().tiles.len();
+    assert!(tiles >= 700, "{tiles}");
+    let mut gfx = Graphics::new(HWND::default(), size, dpi).unwrap();
+    let theme = Theme::build(false, Color::rgb(0x0067c0), true, None);
+    let (mut times, mut answers) = (Vec::new(), Vec::new());
+    for sample in 0..500 {
+        let start = Instant::now();
+        let layout = Layout::for_controller(size, dpi, &mut controller, &mut text);
+        let pointer = Default::default();
+        chrome::paint(&mut gfx, &layout, &controller.model, theme, false, pointer).unwrap();
+        // SAFETY: Flush only affects this thread's GDI batch.
+        assert!(unsafe { GdiFlush() }.as_bool());
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        let current = controller.model.current;
+        let towards = if sample % 2 == 0 {
+            Towards::Down
+        } else {
+            Towards::Up
+        };
+        let start = Instant::now();
+        controller.move_map(towards);
+        until(&mut controller, |model| model.current != current);
+        answers.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    for (name, times) in [("frame", &mut times), ("answer to an arrow", &mut answers)] {
+        times.sort_unstable_by(f64::total_cmp);
+        let p = [249, 474, 494].map(|index| times[index]);
+        println!("Map {name} p50/p95/p99 {p:.3?} ms, {tiles} tiles at 144 DPI");
+        if std::env::var_os("UNHOARD_MEASURE").is_some() {
+            assert!(
+                p[1] <= 16.7,
+                "map {name} p95 {:.3} ms exceeds 16.7 ms",
+                p[1]
+            );
         }
     }
 }

@@ -18,6 +18,10 @@ thread, and checks that the search is still running at the end. The frame test m
 of the two pages at 1650 × 1000, where each frame lays out again the text of the current row. That
 of the duplicates has open groups and the picture of the current copy.
 
+Last, the frame test draws a map of 705 tiles, about as many as a map can have, at 2560 × 1400. It
+also times the answer to an arrow, from the key to the new current tile. Laying out a folder with
+300,000 files is timed on its own, without drawing, with a target of 50 ms.
+
 The page test checks 1,000 pages with 64 rows each, 64,000 formatted rows, zero extra wide orders
 and zero disk-facing host calls during scrolling. It counts wide orders by the allocation of their
 inverse positions. Debug builds and CI check the counters without timing.
@@ -29,6 +33,7 @@ targets of 8 ms per page and 16.7 ms per frame.
 $env:UNHOARD_MEASURE = '1'
 cargo test --release -p unhoard-ui --test scroll_scale -- --nocapture
 cargo test --release -p unhoard-ui --lib model::fixture::scrolling_frame_time -- --ignored --exact --nocapture
+cargo test --release -p unhoard-app --lib a_large_folder_is_laid_out_in_time -- --ignored --nocapture
 Remove-Item Env:UNHOARD_MEASURE
 ```
 
@@ -42,8 +47,12 @@ Remove-Item Env:UNHOARD_MEASURE
 | First frame after sorting by Name | 8.4 ms |
 | Suggestions frame p50 / p95 / p99 | 2.9 / 3.4 / 4.1 ms |
 | Duplicates frame p50 / p95 / p99 | 2.9 / 4.0 / 4.7 ms |
+| Map frame p50 / p95 / p99 | 4.0 / 4.8 / 5.2 ms |
+| Map, answer to an arrow p50 / p95 / p99 | 1.2 / 2.0 / 2.1 ms |
+| Map, layout of 300,000 files p50 / p95 | 4.7 / 7.4 ms |
 
-Measured on 2027-01-01, with the three tabs of stage 4 above the list.
+Measured on 2027-01-01, the map last. That day other runs on the same PC had peaks in the p95 of
+pages that had not changed, up to 22 ms for the list and 11 ms for the map, with the same medians.
 
 The live window was observed at 343 MB after a scan of 2.6 million files and a search for duplicates.
 
@@ -151,3 +160,19 @@ To be tried by the user with the demo, then on a dedicated temporary folder.
 | The copy proposed to stay and its reason are clear | Not tried yet |
 | The last copy cannot be selected and says why | Not tried yet |
 | Real program: one copy to the Bin | Not tried yet |
+
+### Stage 5, map and settings
+
+`the_change_journal_only_grows` enlarges a real change journal on a virtual disk of GitHub, never
+on a developer's PC. The developer tried the demo with the mouse and with the keyboard at 150%.
+To be tried by the user with the demo, then with the program.
+
+| Check | Result |
+| --- | --- |
+| Map: a click shows, the box or Ctrl and a click select, a double click enters | Not tried yet |
+| Map with the keyboard alone: arrows, Space, Enter, Backspace | Not tried yet |
+| Same place and same selection in Folders and in the map | Not tried yet |
+| Colors are easy to tell apart, in light and dark | Not tried yet |
+| A changed threshold changes the suggestions | Not tried yet |
+| `Always ignore`, then suggested again from the settings | Not tried yet |
+| The change journal is explained clearly (demo with `--admin`) | Not tried yet |

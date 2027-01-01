@@ -18,7 +18,14 @@ The program is then `target\release\unhoard.exe`. The examples below call it `un
 ## Window
 
 Run `cargo run --release -p unhoard-ui` on Windows. The window scans a drive or folder and lets
-you browse, sort, search and refresh the results. It is read only.
+you browse, sort, search and refresh the results, as a list or as a map where everything is as
+large as the space it takes up. It suggests what can go and finds duplicates.
+
+Select what you want to remove, then `Review and free` shows the list before anything happens.
+Items go to the Recycle Bin, or are zipped first. Deleting for good is always a separate question.
+
+The settings hold the theme, the thresholds of the suggestions, what is never suggested, and how
+far the change journal of Windows can grow. They do not change the commands below.
 
 Windows asks for administrator rights so Unhoard can read the file index on local NTFS drives.
 If you decline, the window stays open and scans folder by folder. It can only read folders your
