@@ -3,7 +3,7 @@
 - **Obiettivo** — Elencare i programmi installati con spazio, ultimo uso e data, indicare quelli poco usati e avviarne la disinstallazione, dalla finestra e dalla riga di comando. Dopo la disinstallazione, proporre le cartelle rimaste.
 - **Architettura** — Elenco, regole, ordinamento e stato stanno in `unhoard-app`, senza concetti di Windows, così il Mac li riusa. `unhoard-win` legge il registro, le app dello Store e le tracce d'uso e avvia i disinstallatori. CLI e finestra usano le stesse funzioni.
 - **Spec** — [Documento di progetto](../superpowers/specs/2026-12-27-unhoard-design.md), sezioni 8, 10 e 11. Le differenze sono nella sezione "Che cosa cambia rispetto al progetto".
-- **Per chi esegue** — Un task alla volta, un ramo e una PR per task verso `initial-development`. Le caselle si spuntano solo a passo verificato.
+- **Per chi esegue** — Un task alla volta, un commit o più per task, con PR verso `initial-development`. Le caselle si spuntano solo a passo verificato.
 
 ## Che cosa si è misurato
 
@@ -47,41 +47,41 @@ Alla fine `unhoard programs` mostra l'elenco, senza poter disinstallare.
 ### Task 1.1: Tipi comuni ed elenco
 
 - **File** — Nuovi `crates/unhoard-app/src/programs.rs` e `programs/tests.rs`. Aggiornare la sezione 10 del documento di progetto.
-- **Produce** — `Program { id: ProgramId, name, publisher, version, folder: Option<PathParts>, declared: Option<u64>, installed: Option<i64>, last_used: Option<i64>, kind: ProgramKind, removal: RemovalWay }`, `ProgramKind { Program, StoreApp, Component }`, `RemovalWay { Own, System, SettingsOnly }`, e `trait Programs: Send { fn list(&mut self, cancel: &AtomicBool) -> Result<Vec<Program>, HostError>; }` restituito da `Host::programs()`, vuoto per impostazione come `Host::suggester()`.
+- **Produce** — `Program { id: ProgramId, name, publisher, version, folder: Option<String>, declared: Option<u64>, installed: Option<i64>, last_used: Option<i64>, kind: ProgramKind, removal: RemovalWay }`, `ProgramKind { Program, StoreApp, Component }`, `RemovalWay { Own, System, SettingsOnly }`, e `trait Programs: Send { fn list(&mut self, cancel: &AtomicBool) -> Result<Vec<Program>, HostError>; }` restituito da `Host::programs()`, vuoto per impostazione come `Host::suggester()`.
 - **Decisioni** — `ProgramId` è opaco e comprende un'impronta della voce, per accorgersi se cambia. I nomi passano dalla stessa funzione che rende visibili i caratteri di controllo.
 
-- [ ] **Passo 1:** Scrivere i test `programs_sort_by_space_use_date_and_name`, con gli sconosciuti sempre in fondo, e `hidden_characters_in_a_program_name_are_shown`. Vederli fallire.
-- [ ] **Passo 2:** Implementare tipi, ordinamento e valore predefinito di `Host::programs()`. Test verdi anche su macOS.
-- [ ] **Passo 3:** Aggiornare il documento di progetto con le tre differenze di questo piano. Commit `Describe installed programs`.
+- [x] **Passo 1:** Scrivere i test `programs_sort_by_space_use_date_and_name`, con gli sconosciuti sempre in fondo, e `hidden_characters_in_a_program_name_are_shown`. Vederli fallire.
+- [x] **Passo 2:** Implementare tipi, ordinamento e valore predefinito di `Host::programs()`. Test verdi anche su macOS.
+- [x] **Passo 3:** Aggiornare il documento di progetto con le tre differenze di questo piano. Commit `Describe installed programs`.
 
 ### Task 1.2: Leggere i programmi da Windows
 
-- **File** — Nuovo `crates/unhoard-win/src/programs.rs` con `programs/registry.rs`, `programs/command.rs`, `programs/store_apps.rs`. Le funzioni `Key` e `each_subkey` di `act/places/system.rs` diventano `pub(crate)`.
+- **File** — Nuovo `crates/unhoard-win/src/programs.rs` con `programs/registry.rs`, `programs/command.rs`, `programs/store_apps.rs`. `Key` e `each_subkey` passano da `act/places/system.rs` al nuovo `registry.rs`.
 - **Produce** — `parse_command(text: &OsStr, exists: &dyn Fn(&Path) -> bool) -> Option<UninstallCommand>` con `UninstallCommand { Msi(GUID), File { path, arguments }, Address(String) }`.
 - **Decisioni** — Registro di tutti gli utenti, a 64 e 32 bit, e dell'utente corrente. Per MSI si usa sempre `msiexec /x` con il codice del prodotto. Senza virgolette si provano i tagli a ogni spazio: vale solo se un unico file esiste. Sono ammessi solo gli indirizzi `steam://uninstall/` seguiti da un numero. Le app dello Store si leggono con `PackageManager.FindPackagesByUserSecurityId` per l'utente corrente.
 
-- [ ] **Passo 1:** Scrivere i test di `parse_command`: con e senza virgolette, `an_ambiguous_command_is_not_run`, `msiexec /I{…}` che diventa rimozione, indirizzo ammesso e indirizzo rifiutato, testo vuoto.
-- [ ] **Passo 2:** Scrivere i test dell'elenco su un registro finto: doppioni tra viste a 64 e 32 bit, `SystemComponent`, `ParentKeyName`, voce senza comando, valore di tipo sbagliato che non ferma gli altri.
-- [ ] **Passo 3:** Implementare. Test verdi.
-- [ ] **Passo 4:** Confrontare sul PC di sviluppo il numero di voci con le Impostazioni di Windows, in sola lettura, e spiegare ogni differenza. Nel repository solo i conteggi. Commit `Read the installed programs`.
+- [x] **Passo 1:** Scrivere i test di `parse_command`: con e senza virgolette, `an_ambiguous_command_is_not_run`, `msiexec /I{…}` che diventa rimozione, indirizzo ammesso e indirizzo rifiutato, testo vuoto.
+- [x] **Passo 2:** Scrivere i test dell'elenco su un registro finto: doppioni tra viste a 64 e 32 bit, `SystemComponent`, `ParentKeyName`, voce senza comando, valore di tipo sbagliato che non ferma gli altri.
+- [x] **Passo 3:** Implementare. Test verdi.
+- [x] **Passo 4:** Confrontare sul PC di sviluppo il numero di voci con le Impostazioni di Windows, in sola lettura, e spiegare ogni differenza. Nel repository solo i conteggi. Commit `Read the installed programs`.
 
 ### Task 1.3: Cartella e spazio occupato
 
 - **File** — `crates/unhoard-app/src/programs/size.rs`, `crates/unhoard-win/src/programs/folder.rs`.
-- **Produce** — `Space { Measured(u64), Declared(u64), Unknown }` e `measure(programs: &[Program], tree: &Tree, root: &PathParts) -> Vec<Space>`.
+- **Produce** — `Space { Measured(u64), Declared(u64), Unknown }` e `measure(programs: &[Program], tree: &Tree) -> Vec<Space>`.
 - **Decisioni** — La cartella è quella dichiarata, altrimenti quella dell'icona o del disinstallatore, mai dentro `Windows`, `Package Cache` o le cartelle comuni degli installatori. Lo spazio è quello allocato nell'albero già analizzato, senza rileggere il disco. Un programma su un disco non analizzato mostra la dimensione dichiarata.
 
-- [ ] **Passo 1:** Scrivere i test `a_folder_too_general_is_not_measured`, `a_shared_folder_belongs_to_nobody`, `a_program_on_another_drive_keeps_its_declared_size` e quello di una cartella che non esiste più.
-- [ ] **Passo 2:** Implementare. Test verdi, anche su macOS per la parte comune. Commit `Measure the installed programs`.
+- [x] **Passo 1:** Scrivere i test `a_folder_too_general_is_not_measured`, `a_shared_folder_belongs_to_nobody`, `a_program_on_another_drive_keeps_its_declared_size` e quello di una cartella che non esiste più.
+- [x] **Passo 2:** Implementare. Test verdi, anche su macOS per la parte comune. Commit `Measure the installed programs`.
 
 ### Task 1.4: Ultimo uso
 
 - **File** — `crates/unhoard-win/src/programs/last_use.rs`.
-- **Decisioni** — Vale la data più recente tra tre tracce: `UserAssist` dell'utente (programmi, collegamenti del menu Start e app dello Store), `BAM` e nomi dei file di `Prefetch`, queste ultime due solo se leggibili. Un file di `Prefetch` conta solo se il nome appartiene a un unico programma. Disinstallatori, aggiornamenti e segnalatori di errori non contano come uso. Una data nel futuro o precedente all'installazione si scarta.
+- **Decisioni** — Vale la data più recente tra tre tracce: `UserAssist` dell'utente (programmi, collegamenti del menu Start e app dello Store), `BAM` e nomi dei file di `Prefetch`, queste ultime due solo se leggibili. Un file di `Prefetch` conta solo se il nome appartiene a un unico programma. Disinstallatori, aggiornamenti e segnalatori di errori non contano come uso. Una data nel futuro si scarta. Una precedente all'installazione si tiene: molti programmi scrivono lì il giorno dell'ultimo aggiornamento.
 
-- [ ] **Passo 1:** Scrivere i test su dati campione costruiti a mano: record `UserAssist` valido, troppo corto e con data zero; collegamento risolto; nome di `Prefetch` condiviso da due programmi; data futura; traccia illeggibile, che dà "non rilevato" e non un errore.
-- [ ] **Passo 2:** Implementare. Test verdi.
-- [ ] **Passo 3:** Contare sul PC di sviluppo quanti programmi hanno ora una data, contro i 20 su 82 della misura iniziale, e annotarlo in `docs/programs-decisions.md`. Commit `Tell when a program was last used`.
+- [x] **Passo 1:** Scrivere i test su dati campione costruiti a mano: record `UserAssist` valido, troppo corto e con data zero; collegamento risolto; nome di `Prefetch` condiviso da due programmi; data futura; traccia illeggibile, che dà "non rilevato" e non un errore.
+- [x] **Passo 2:** Implementare. Test verdi.
+- [x] **Passo 3:** Contare sul PC di sviluppo quanti programmi hanno ora una data, contro i 20 su 82 della misura iniziale, e annotarlo in `docs/programs-decisions.md`. Commit `Tell when a program was last used`.
 
 ### Task 1.5: Programmi poco usati
 

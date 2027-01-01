@@ -31,6 +31,7 @@ mod tests;
 use system::Walked;
 
 use crate::act::bin::is_taken_for_a_bin;
+use crate::registry::Written;
 use crate::volume::QuietErrors;
 use crate::walk::absolute;
 
@@ -123,14 +124,6 @@ struct Mount {
     root: PathBuf,
     /// A cloud service shown as a disk.
     cloud: bool,
-}
-
-/// A folder as some source names it.
-#[derive(Debug, PartialEq)]
-struct Written {
-    text: OsString,
-    /// The variables in it are meant to be expanded.
-    expands: bool,
 }
 
 /// What Windows says about one PC. The lists from the registry are as written

@@ -1621,15 +1621,15 @@ fn a_value_of_the_registry_that_is_not_text_is_not_silence() {
     use windows_sys::Win32::System::Registry::{REG_BINARY, REG_EXPAND_SZ, REG_SZ};
     let data: Vec<u16> = "C:\\x\0".encode_utf16().collect();
     assert_eq!(
-        super::system::value_text(REG_SZ, &data),
+        crate::registry::value_text(REG_SZ, &data),
         Ok(Some(plain(r"C:\x")))
     );
     assert_eq!(
-        super::system::value_text(REG_EXPAND_SZ, &data),
+        crate::registry::value_text(REG_EXPAND_SZ, &data),
         Ok(Some(expanding(r"C:\x")))
     );
-    assert_eq!(super::system::value_text(REG_BINARY, &data), Err(()));
-    assert_eq!(super::system::value_text(REG_BINARY, &[]), Ok(None));
+    assert_eq!(crate::registry::value_text(REG_BINARY, &data), Err(()));
+    assert_eq!(crate::registry::value_text(REG_BINARY, &[]), Ok(None));
 }
 
 #[test]

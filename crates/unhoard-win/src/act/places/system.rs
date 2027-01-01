@@ -13,9 +13,9 @@ use std::slice;
 
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_BAD_PATHNAME, ERROR_DIRECTORY,
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_MORE_DATA,
-    ERROR_NO_MEDIA_IN_DRIVE, ERROR_NO_MORE_ITEMS, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND,
-    ERROR_SUCCESS, ERROR_UNRECOGNIZED_VOLUME, FVE_E_LOCKED_VOLUME, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_NO_MEDIA_IN_DRIVE,
+    ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_UNRECOGNIZED_VOLUME, FVE_E_LOCKED_VOLUME, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -27,11 +27,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
-    REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 use windows_sys::Win32::UI::Shell::{
@@ -43,7 +40,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
-use super::{Mount, Pc, Source, Written};
+use super::{Mount, Pc, Source};
+use crate::registry::{Key, Written, each_subkey, expanded};
 use crate::reparse::is_link;
 use crate::store::Store;
 use crate::volume::volume_of;
@@ -412,10 +410,6 @@ pub(crate) fn is_absence(error: &io::Error) -> bool {
     code == FVE_E_LOCKED_VOLUME || absent.contains(&(code as u32))
 }
 
-fn wide(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain([0]).collect()
-}
-
 /// The `\\?\` spelling, which has no length limit.
 fn verbatim(path: &Path) -> Vec<u16> {
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -548,7 +542,7 @@ fn names_unset_variable(text: &OsStr) -> bool {
 /// `expands`. `Ok(None)`
 /// if it is empty or cannot be a path of this PC, and an error if it may be one
 /// that cannot be told from here.
-pub(super) fn cleaned(raw: &OsStr, expands: bool) -> Result<Option<PathBuf>, ()> {
+pub(crate) fn cleaned(raw: &OsStr, expands: bool) -> Result<Option<PathBuf>, ()> {
     let mut units: Vec<u16> = raw.encode_wide().take_while(|&unit| unit != 0).collect();
     let space = |unit: &u16| *unit == u16::from(b' ') || *unit == u16::from(b'\t');
     let Some(start) = units.iter().position(|unit| !space(unit)) else {
@@ -596,26 +590,6 @@ pub(super) fn cleaned(raw: &OsStr, expands: bool) -> Result<Option<PathBuf>, ()>
     Ok(Some(whole.components().collect()))
 }
 
-fn expanded(units: &[u16]) -> Option<Vec<u16>> {
-    let source: Vec<u16> = units.iter().copied().chain([0]).collect();
-    let mut buffer = vec![0u16; 512];
-    loop {
-        // SAFETY: `source` is null-terminated and `buffer` is writable for the length passed.
-        let needed = unsafe {
-            ExpandEnvironmentStringsW(source.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
-        } as usize;
-        // No path is longer than this.
-        if needed == 0 || needed > 1 << 16 {
-            return None;
-        }
-        if needed <= buffer.len() {
-            buffer.truncate(needed - 1);
-            return Some(buffer);
-        }
-        buffer.resize(needed, 0);
-    }
-}
-
 /// What the registry names, and the folder Windows names for OneDrive.
 pub(super) fn synced_folders(mut found: Vec<Written>, known: Option<PathBuf>) -> Vec<Written> {
     found.extend(known.map(|folder| Written {
@@ -642,7 +616,7 @@ pub(super) fn mounts(hops: &[PathBuf], windows: &Path) -> Vec<PathBuf> {
 /// This PC.
 pub(super) struct Windows;
 
-const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+pub(crate) const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 const SYNC_ROOTS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
 const ONEDRIVE: &str = r"SOFTWARE\Microsoft\OneDrive\Accounts";
@@ -802,156 +776,6 @@ pub(crate) fn known_folder(id: &GUID) -> io::Result<Option<PathBuf>> {
         None if none.contains(&result) => Ok(None),
         None => Err(io::Error::from_raw_os_error(result)),
     }
-}
-
-/// An open key of the registry.
-struct Key(HKEY);
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        // SAFETY: opened by `Key::open`, which is its only owner.
-        unsafe { RegCloseKey(self.0) };
-    }
-}
-
-fn registry_error(code: u32) -> io::Error {
-    io::Error::from_raw_os_error(code as i32)
-}
-
-impl Key {
-    /// `None` if there is no such key.
-    fn open(parent: HKEY, path: &OsStr, view: u32) -> io::Result<Option<Self>> {
-        let path = wide(path);
-        let mut key = ptr::null_mut();
-        // SAFETY: `parent` is open, `path` is null-terminated and `key` is writable.
-        let code = unsafe { RegOpenKeyExW(parent, path.as_ptr(), 0, KEY_READ | view, &mut key) };
-        match code {
-            ERROR_SUCCESS => Ok(Some(Self(key))),
-            ERROR_FILE_NOT_FOUND => Ok(None),
-            code => Err(registry_error(code)),
-        }
-    }
-
-    fn subkeys(&self) -> io::Result<Vec<OsString>> {
-        let mut names = Vec::new();
-        // The longest name of a key, with its null.
-        let mut name = [0u16; 256];
-        for index in 0.. {
-            let mut length = name.len() as u32;
-            // SAFETY: the key is open, `name` is writable for `length` and the
-            // other outputs are not wanted.
-            let code = unsafe {
-                RegEnumKeyExW(
-                    self.0,
-                    index,
-                    name.as_mut_ptr(),
-                    &mut length,
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            };
-            match code {
-                ERROR_SUCCESS => names.push(OsString::from_wide(&name[..length as usize])),
-                ERROR_NO_MORE_ITEMS => break,
-                code => return Err(registry_error(code)),
-            }
-        }
-        Ok(names)
-    }
-
-    /// A value that is text; `None` if there is none, and `InvalidData` if it is
-    /// of another type.
-    fn text(&self, name: &OsStr) -> io::Result<Option<Written>> {
-        let name = wide(name);
-        let mut data = vec![0u16; 512];
-        loop {
-            let mut kind = 0;
-            let mut size = (data.len() * 2) as u32;
-            // SAFETY: the key is open, `name` is null-terminated and `data` is
-            // writable for `size` bytes.
-            let code = unsafe {
-                RegQueryValueExW(
-                    self.0,
-                    name.as_ptr(),
-                    ptr::null(),
-                    &mut kind,
-                    data.as_mut_ptr().cast(),
-                    &mut size,
-                )
-            };
-            match code {
-                ERROR_SUCCESS => {
-                    return value_text(kind, &data[..size as usize / 2])
-                        .map_err(|()| io::ErrorKind::InvalidData.into());
-                }
-                ERROR_FILE_NOT_FOUND => return Ok(None),
-                ERROR_MORE_DATA => data.resize(size as usize / 2 + 1, 0),
-                code => return Err(registry_error(code)),
-            }
-        }
-    }
-
-    fn value_names(&self) -> io::Result<Vec<OsString>> {
-        let mut names = Vec::new();
-        // The longest name of a value, with its null.
-        let mut name = vec![0u16; 16_384];
-        for index in 0.. {
-            let mut length = name.len() as u32;
-            // SAFETY: the key is open, `name` is writable for `length` and the
-            // data is not wanted.
-            let code = unsafe {
-                RegEnumValueW(
-                    self.0,
-                    index,
-                    name.as_mut_ptr(),
-                    &mut length,
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            };
-            match code {
-                ERROR_SUCCESS => names.push(OsString::from_wide(&name[..length as usize])),
-                ERROR_NO_MORE_ITEMS => break,
-                code => return Err(registry_error(code)),
-            }
-        }
-        Ok(names)
-    }
-}
-
-/// The text of a value of the registry.
-pub(super) fn value_text(kind: u32, data: &[u16]) -> Result<Option<Written>, ()> {
-    if kind != REG_SZ && kind != REG_EXPAND_SZ {
-        return if data.is_empty() { Ok(None) } else { Err(()) };
-    }
-    let end = data.iter().position(|&unit| unit == 0);
-    let data = &data[..end.unwrap_or(data.len())];
-    Ok(Some(Written {
-        text: OsString::from_wide(data),
-        expands: kind == REG_EXPAND_SZ,
-    }))
-}
-
-/// Each key below `path`, if it is there.
-fn each_subkey(
-    hive: HKEY,
-    path: &str,
-    view: u32,
-    mut visit: impl FnMut(&Key) -> io::Result<()>,
-) -> io::Result<()> {
-    let Some(key) = Key::open(hive, path.as_ref(), view)? else {
-        return Ok(());
-    };
-    for name in key.subkeys()? {
-        if let Some(subkey) = Key::open(key.0, &name, view)? {
-            visit(&subkey)?;
-        }
-    }
-    Ok(())
 }
 
 /// The folders of the programs of all users and of this one.
