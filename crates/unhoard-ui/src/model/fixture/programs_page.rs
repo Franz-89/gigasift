@@ -28,7 +28,7 @@ fn controller(locale: Locale, step: Duration) -> Controller {
     controller
 }
 
-fn listed(locale: Locale) -> Controller {
+pub(super) fn listed(locale: Locale) -> Controller {
     let mut controller = controller(locale, Duration::ZERO);
     controller.show_tab(Tab::Programs);
     until(&mut controller, |model| {

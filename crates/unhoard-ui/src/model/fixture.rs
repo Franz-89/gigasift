@@ -2437,8 +2437,13 @@ fn scrolling_frame_time() {
     for rank in [5, 4, 1] {
         open_group(&mut duplicates, id, rank);
     }
+    let programs = programs_page::listed(Locale::En);
     let size = (1650, 1000);
-    for (name, mut controller) in [("Suggestions", suggestions), ("Duplicates", duplicates)] {
+    for (name, mut controller) in [
+        ("Suggestions", suggestions),
+        ("Duplicates", duplicates),
+        ("Programs", programs),
+    ] {
         let mut gfx = Graphics::new(HWND::default(), size, dpi).unwrap();
         let mut times = Vec::new();
         for sample in 0..1000 {
@@ -2450,6 +2455,8 @@ fn scrolling_frame_time() {
             let there = |model: &Model| {
                 let first = match model.shown_tab() {
                     Tab::Suggestions => model.suggestion_page().unwrap().first,
+                    // All of them are always there.
+                    Tab::Programs => return true,
                     _ => model.duplicates_page().unwrap().first,
                 };
                 first == model.side_scroll().unwrap().first

@@ -12,10 +12,11 @@ It warms up once, then times from the start of layout to the end of composition 
 1650 × 2565 off-screen bitmap, including `GdiFlush`. It also times the first frame after the Name
 sort arrives.
 
-Both tests then look at the suggestions and at the duplicates. The page test repeats the same
+Both tests then look at the suggestions and at the duplicates, and the frame test also at the
+programs. The page test repeats the same
 scrolling during each of the two searches, which read the whole tree without a pause on their own
 thread, and checks that the search is still running at the end. The frame test moves through each
-of the two pages at 1650 × 1000, where each frame lays out again the text of the current row. That
+of these pages at 1650 × 1000, where each frame lays out again the text of the current row. That
 of the duplicates has open groups and the picture of the current copy.
 
 Last, the frame test draws a map of 705 tiles, about as many as a map can have, at 2560 × 1400. It
@@ -47,6 +48,7 @@ Remove-Item Env:UNHOARD_MEASURE
 | First frame after sorting by Name | 8.4 ms |
 | Suggestions frame p50 / p95 / p99 | 2.9 / 3.4 / 4.1 ms |
 | Duplicates frame p50 / p95 / p99 | 2.9 / 4.0 / 4.7 ms |
+| Programs frame p50 / p95 / p99 | 4.0 / 5.6 / 7.8 ms |
 | Map frame p50 / p95 / p99 | 4.0 / 4.8 / 5.2 ms |
 | Map, answer to an arrow p50 / p95 / p99 | 1.2 / 2.0 / 2.1 ms |
 | Map, layout of 300,000 files p50 / p95 | 4.7 / 7.4 ms |
@@ -180,3 +182,22 @@ The list for the trial, with the demo, then with the program.
 | A changed threshold changes the suggestions | No fault reported |
 | `Always ignore`, then suggested again from the settings | No fault reported |
 | The change journal is explained clearly (demo with `--admin`) | No fault reported |
+
+### Programs
+
+The five real uninstalls and the two whole commands run only on GitHub, with `virtual-disk.yml` and
+`only=programs`: their programs are made by the tests. The tests of the window and its demo use
+invented programs, read no registry and start nothing. The developer tried the demo with the mouse
+and with the keyboard: the list, the question, the wait, the end, the review of the folders that
+were left, and the menu of a folder that leads to its program.
+The list for the trial, with the demo, then with a program chosen by the user.
+
+| Check | Result |
+| --- | --- |
+| List, order, search and components | To be tried |
+| A question answered with no, also with Esc | To be tried |
+| Demo: uninstall, freed space, folders that were left | To be tried |
+| Demo: the wait for an uninstaller is stopped | To be tried |
+| From the suggestions and from the menu of a folder to the programs | To be tried |
+| Real program uninstalled | To be tried |
+| Real Store app uninstalled | To be tried |
