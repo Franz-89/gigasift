@@ -39,10 +39,12 @@ windows-sys = { workspace = true, features = [
 
 [build-dependencies]
 embed-manifest = "1.5.1"
+embed-resource = "3.0.12"
 
 [target.'cfg(windows)'.dev-dependencies]
 gigasift-actions.workspace = true
 gigasift-archive.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [lints]
 workspace = true

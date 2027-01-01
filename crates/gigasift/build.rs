@@ -17,5 +17,29 @@ fn main() {
             .supported_os(SupportedOS::Windows10..=SupportedOS::Windows10)
             .long_path_aware(Setting::Enabled);
         embed_manifest(manifest).expect("failed to embed the Gigasift manifest");
+        embed_version("gigasift", "Gigasift command line");
     }
+}
+
+/// Gives the program its version, its name and its description, which Windows shows.
+fn embed_version(name: &str, description: &str) {
+    println!("cargo:rerun-if-changed=../../assets/program.rc");
+    let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
+    let numbers: Vec<&str> = version
+        .split(['.', '-', '+'])
+        .take(3)
+        .chain(["0"])
+        .collect();
+    embed_resource::compile(
+        "../../assets/program.rc",
+        [
+            format!("VERSION_NUMBERS={}", numbers.join(",")),
+            format!("VERSION_TEXT=\"{version}\""),
+            format!("PROGRAM_NAME=\"{name}\""),
+            format!("PROGRAM_FILE=\"{name}.exe\""),
+            format!("PROGRAM_DESCRIPTION=\"{description}\""),
+        ],
+    )
+    .manifest_required()
+    .expect("failed to embed the version of the program");
 }
