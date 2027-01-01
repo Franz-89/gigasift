@@ -898,7 +898,13 @@ impl Worker<'_> {
     }
 
     /// Of one copy, or of all but the one proposed to stay.
-    fn toggle_copies(&mut self, id: DuplicatesId, group: u32, copy: Option<u32>) {
+    fn toggle_copies(
+        &mut self,
+        id: DuplicatesId,
+        group: u32,
+        copy: Option<u32>,
+        clear: Option<bool>,
+    ) {
         let (Some((found_id, found)), Some(selection), Some(scan)) =
             (&mut self.duplicates, &mut self.selection, &self.scan)
         else {
@@ -910,7 +916,7 @@ impl Worker<'_> {
         let tree = &outcome.tree;
         let around = match copy {
             Some(copy) => found.toggle(tree, selection, group, copy),
-            None => found.toggle_others(tree, selection, group),
+            None => found.toggle_others(tree, selection, group, clear),
         };
         self.show_toggled(around.err());
     }
@@ -1036,10 +1042,10 @@ impl Worker<'_> {
             }
             Command::Preview { of, width, height } => self.preview(of, width, height),
             Command::ToggleCopy { id, group, copy } if self.active(action.session) => {
-                self.toggle_copies(id, group, Some(copy));
+                self.toggle_copies(id, group, Some(copy), None);
             }
-            Command::ToggleOtherCopies { id, group } if self.active(action.session) => {
-                self.toggle_copies(id, group, None);
+            Command::ToggleOtherCopies { id, group, clear } if self.active(action.session) => {
+                self.toggle_copies(id, group, None, clear);
             }
             Command::SuggestPage { id, viewport } => self.emit_suggestions(id, viewport),
             Command::ToggleSuggestion { id, index, item } if self.active(action.session) => {

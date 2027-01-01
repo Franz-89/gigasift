@@ -89,6 +89,11 @@ pub(crate) trait SidePage {
     fn total(&self) -> u64;
     fn rows(&self) -> &[Self::Row];
 
+    /// A row that holds the first one, if it is not among the rows.
+    fn above(&self) -> Option<&Self::Row> {
+        None
+    }
+
     /// The index of a row that holds others.
     fn group(row: &Self::Row) -> Option<u32>;
 
@@ -142,7 +147,7 @@ impl<P: SidePage> SideList<P> {
         self.scroll.total = page.total();
         self.scroll.move_to(self.scroll.first);
         self.current = self.current.min(page.total().saturating_sub(1));
-        for row in page.rows() {
+        for row in page.rows().iter().chain(page.above()) {
             if let Some(index) = P::group(row) {
                 self.groups.insert(index, row.clone());
             }

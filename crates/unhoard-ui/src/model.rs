@@ -7,7 +7,7 @@ use std::{
 use unhoard_app::{
     CheckState, Command, Event, PathAction, Phase, Problem, RowKey, RowMove, SortColumn, SortOrder,
     Submit, ViewState, WindowApp,
-    duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesPage, Picture},
+    duplicates::{CopyId, DuplicateRow, Duplicates, DuplicatesId, DuplicatesPage, Picture},
     host::ScanTarget,
     removal::{FollowUp, RemovalError, RemovalMode, ReviewId, ReviewKind},
     suggest::{SuggestId, SuggestionPage, SuggestionRow, Suggestions},
@@ -342,6 +342,18 @@ impl Model {
         }
     }
 
+    /// The buttons changed, and a key meant for one of them must not press another.
+    fn leave_side_button(&mut self) {
+        if matches!(self.focus, Focus::SideAction(_)) {
+            self.focus = Focus::List;
+        }
+    }
+
+    fn show_results(&mut self) {
+        self.asking = false;
+        self.leave_side_button();
+    }
+
     /// Whether suggestions or duplicates can be looked for now.
     pub fn can_seek(&self) -> bool {
         self.review.is_none()
@@ -644,8 +656,12 @@ impl Model {
             Event::Suggestions { .. } => {
                 if let Suggestions::Found(page) = &self.view.suggestions {
                     let first = self.suggestions.receive(page);
-                    if first && page.summary.preselected > 0 {
-                        let note = SuggestNote::Preselected(page.summary.preselected);
+                    let preselected = page.summary.preselected;
+                    if first {
+                        self.leave_side_button();
+                    }
+                    if first && preselected > 0 {
+                        let note = SuggestNote::Preselected(preselected);
                         self.selection_notice = Some(text(self.locale, TextKey::Suggest(note)));
                     }
                 }
@@ -654,7 +670,7 @@ impl Model {
                 if let Duplicates::Found(page) = &self.view.duplicates
                     && self.duplicates.receive(page)
                 {
-                    self.asking = false;
+                    self.show_results();
                 }
             }
             Event::Preview { of, picture } => {
@@ -1122,6 +1138,16 @@ impl Controller {
         }
     }
 
+    /// Chooses again where to look for duplicates, or goes back to those that were found.
+    pub fn ask_where(&mut self, asking: bool) {
+        if asking {
+            self.model.asking = true;
+            self.model.focus = Focus::SideAction(0);
+        } else {
+            self.model.show_results();
+        }
+    }
+
     /// Stops the search of the page that is shown.
     pub fn stop_seeking(&mut self) {
         match self.model.shown_tab() {
@@ -1182,6 +1208,13 @@ impl Controller {
         chosen == Some(true)
     }
 
+    /// Does what the button of a group says, and shows the row that it is of.
+    pub fn choose_others(&mut self, id: DuplicatesId, group: u32, clear: bool) {
+        let clear = Some(clear);
+        self.command(Command::ToggleOtherCopies { id, group, clear });
+        self.choose_side(PageId::Duplicates(id), self.model.duplicates.current);
+    }
+
     pub fn check_side(&mut self, id: PageId, rank: u64) {
         if !self.model.can_use_rows() || !self.choose_side(id, rank) {
             return;
@@ -1202,9 +1235,11 @@ impl Controller {
             PageId::Duplicates(id) => {
                 let row = model.duplicates_page().and_then(|page| page.row_at(rank));
                 match row {
-                    Some(&DuplicateRow::Group { index, .. }) => {
-                        Command::ToggleOtherCopies { id, group: index }
-                    }
+                    Some(&DuplicateRow::Group { index, .. }) => Command::ToggleOtherCopies {
+                        id,
+                        group: index,
+                        clear: None,
+                    },
                     Some(&DuplicateRow::Copy { group, copy, .. }) => {
                         Command::ToggleCopy { id, group, copy }
                     }

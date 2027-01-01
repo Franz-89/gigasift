@@ -1522,11 +1522,11 @@ fn press(hwnd: HWND, state: &State, hit: Hit) {
                     SideAction::Suggest => controller.suggest(),
                     SideAction::Zip(id, index) => controller.start_suggested_zip(id, index),
                     SideAction::Find(within) => controller.find_duplicates(within),
-                    SideAction::Others { id, group, .. } => {
-                        controller.command(Command::ToggleOtherCopies { id, group });
+                    SideAction::Others { id, group, clear } => {
+                        controller.choose_others(id, group, clear);
                     }
-                    SideAction::NewSearch => controller.model.asking = true,
-                    SideAction::ToResults => controller.model.asking = false,
+                    SideAction::NewSearch => controller.ask_where(true),
+                    SideAction::ToResults => controller.ask_where(false),
                     SideAction::RecycleBin => {
                         let request = ShellRequest {
                             session: controller.model.view.session,

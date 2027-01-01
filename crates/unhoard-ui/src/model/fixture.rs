@@ -3015,8 +3015,11 @@ fn duplicates_are_looked_for_only_on_request_and_where_asked() {
         "Only in \u{201c}Duplicate samples\u{201d}"
     );
 
+    controller.model.focus = Focus::SideAction(1);
     controller.find_duplicates(Some(folder));
     until(&mut controller, |model| model.duplicates_page().is_some());
+    // The key that began the search cannot choose copies.
+    assert_eq!(controller.model.focus, Focus::List);
     let page = controller.model.duplicates_page().unwrap();
     assert_eq!(page.summary.groups, 7);
     assert!(!page.summary.notes.internals_left_out);
@@ -3024,8 +3027,13 @@ fn duplicates_are_looked_for_only_on_request_and_where_asked() {
     assert_eq!(action(&mut controller, 1), Some(SideAction::NewSearch));
 
     // Choosing where to search again leaves the results at hand.
-    controller.model.asking = true;
+    controller.model.focus = Focus::SideAction(1);
+    controller.ask_where(true);
+    assert_eq!(controller.model.focus, Focus::SideAction(0));
     assert_eq!(action(&mut controller, 2), Some(SideAction::ToResults));
+    controller.ask_where(false);
+    assert_eq!(controller.model.focus, Focus::List);
+    controller.ask_where(true);
     controller.show_tab(Tab::Folders);
     controller.show_tab(Tab::Duplicates);
     assert!(!controller.model.asking);
@@ -3078,10 +3086,7 @@ fn a_group_gives_all_its_copies_but_one() {
     else {
         panic!("no button for the group");
     };
-    controller.command(Command::ToggleOtherCopies {
-        id: found,
-        group: 1,
-    });
+    controller.choose_others(found, 1, false);
     until(&mut controller, |model| model.view.selection.count == 2);
     let checked = (CheckState::Checked, false);
     let now = checks(&controller.model);
@@ -3193,4 +3198,38 @@ fn a_picture_is_drawn_over_what_is_behind_it() {
         .filter(|pixel| pixel[..3] == [255, 0, 0])
         .count();
     assert_eq!((dark, blue), (1, 1));
+}
+
+#[test]
+fn the_button_of_a_group_is_right_with_its_row_out_of_sight() {
+    use crate::side::SideAction;
+
+    let mut controller = duplicates_controller(Locale::En, Duration::ZERO);
+    let (id, _) = found_duplicates(&mut controller);
+    open_group(&mut controller, id, 1);
+    let PageId::Duplicates(found) = id else {
+        unreachable!();
+    };
+    controller.choose_side(id, 4);
+    // Room for two rows, the last two copies.
+    controller.side_geometry(2);
+    until(&mut controller, |model| {
+        model.duplicates_page().unwrap().rows.len() == 2
+    });
+    assert_eq!(controller.model.duplicates_page().unwrap().first, 3);
+    let clears = |model: &Model| {
+        let actions = crate::duplicates::side_text(model).actions;
+        match actions[0].0 {
+            SideAction::Others { clear, .. } => clear,
+            _ => panic!("no button for the group"),
+        }
+    };
+    assert!(!clears(&controller.model));
+    controller.choose_others(found, 1, false);
+    until(&mut controller, |model| clears(model));
+    // Pressed again before it changed, it does no more than it says.
+    controller.choose_others(found, 1, false);
+    controller.choose_others(found, 1, true);
+    until(&mut controller, |model| !clears(model));
+    assert_eq!(controller.model.view.selection.count, 0);
 }

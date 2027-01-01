@@ -33,6 +33,10 @@ impl SidePage for DuplicatesPage {
         &self.rows
     }
 
+    fn above(&self) -> Option<&DuplicateRow> {
+        self.above.as_ref()
+    }
+
     fn group(row: &DuplicateRow) -> Option<u32> {
         match row {
             DuplicateRow::Group { index, .. } => Some(*index),

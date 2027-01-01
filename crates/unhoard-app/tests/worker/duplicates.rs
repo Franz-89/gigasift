@@ -270,7 +270,11 @@ fn the_last_copy_cannot_be_checked() {
     let all = checked(&mut h, open(id, 0, true));
     assert_eq!(all, vec![(Empty, None); 4]);
 
-    let other = Command::ToggleOtherCopies { id, group: 0 };
+    let other = Command::ToggleOtherCopies {
+        id,
+        group: 0,
+        clear: None,
+    };
     let one_left = vec![
         (Checked, None),
         (Empty, Some(Blocked::LastCopy)),
@@ -307,7 +311,11 @@ fn the_last_copy_cannot_be_checked() {
 fn the_groups_of_the_chosen_copies_reach_the_engine() {
     let mut h = ready(1);
     let id = find(&mut h, None).id;
-    h.submit(Command::ToggleOtherCopies { id, group: 0 });
+    h.submit(Command::ToggleOtherCopies {
+        id,
+        group: 0,
+        clear: None,
+    });
     found(&mut h);
     // Also when the copy that was to stay is checked elsewhere.
     in_folders(&mut h, "first");
