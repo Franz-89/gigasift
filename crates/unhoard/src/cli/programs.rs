@@ -1,5 +1,4 @@
-//! `unhoard programs`: what is installed, how much space it takes and when it was last used. It
-//! reads only.
+//! `unhoard programs`: what is installed, how much space it takes and when it was last used.
 
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::AtomicBool;
