@@ -4,7 +4,7 @@ What the design and the plan left open, each with why and with what it costs. Th
 those in which the decisions were taken; the gaps are decisions on how the work was organised. A
 decision that a later one replaced or narrowed is told as it holds now.
 
-What the commands do and how to use them is in the [README](../README.md), and what `--json`
+What the commands do and how to use them is in [the command line](command-line.md), and what `--json`
 prints in [json.md](json.md). Neither is repeated here. What was decided about the actions
 themselves is in [windows-actions-decisions.md](windows-actions-decisions.md).
 
@@ -63,7 +63,7 @@ themselves is in [windows-actions-decisions.md](windows-actions-decisions.md).
 
 ## Exit codes and JSON
 
-- **B22** The codes are told by one table, in the [README](../README.md#exit-codes). All paths
+- **B22** The codes are told by one table, in [the command line](command-line.md#exit-codes). All paths
   missing is 1, also without a terminal; nothing done is 1, also if all was only set aside; a
   question declined with nothing done is 4; all done although Ctrl+C came during the last item is
   0 — cost: a script reads the table and does not guess.

@@ -77,8 +77,8 @@
 - **File:** `.github/workflows/release.yml`, `docs/release.md`, `CHANGELOG.md`.
 
 - [x] **Passo 1:** Da un'etichetta, GitHub esegue tutte le prove e prepara una bozza con pacchetti e impronte. Una versione diversa da `Cargo.toml` fallisce.
-- [ ] **Passo 2:** Prova completa fino alla bozza, senza pubblicare; poi la bozza di prova si elimina.
-- [ ] **Passo 3:** PR, CI verde, unione.
+- [x] **Passo 2:** Prova completa fino alla bozza, senza pubblicare; poi la bozza di prova si elimina.
+- [x] **Passo 3:** PR, CI verde, unione.
 
 ## Fase 3 — Prima versione pubblica
 
@@ -86,7 +86,7 @@
 
 - **File:** `README.md`, `docs/images/`, `SECURITY.md`, `docs/window-verification.md`.
 
-- [ ] **Passo 1:** README per chi scarica: che cosa fa, schermate della demo, come si installa e che cosa fare con l'avviso di Windows, impronte, come si aggiorna, che cosa il programma non tocca, che non va in rete. Le istruzioni per compilare vanno in fondo.
+- [x] **Passo 1:** README per chi scarica: che cosa fa, schermate della demo, come si installa e che cosa fare con l'avviso di Windows, impronte, come si aggiorna, che cosa il programma non tocca, che non va in rete. Le istruzioni per compilare vanno in fondo.
 - [ ] **Passo 2:** Prove dell'utente ancora aperte: programmi da disinstallare e compressione sul posto.
 - [ ] **Passo 3:** Prove chieste dal progetto: un PC con Windows 11, un disco meccanico, un utente senza diritti di amministratore. Quelle che non si possono fare si dichiarano nel README.
 - [ ] **Passo 4:** L'utente installa, usa, aggiorna e disinstalla la versione di prova.

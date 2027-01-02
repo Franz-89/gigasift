@@ -5,7 +5,7 @@ result as one JSON object.
 
 - Standard output has the object and nothing else. Lists, questions, warnings and progress go to
   standard error.
-- The exit code goes with the object: see the [exit codes](../README.md#exit-codes). Read it first.
+- The exit code goes with the object: see the [exit codes](command-line.md#exit-codes). Read it first.
 - There is no object if the command line was wrong (exit 2), if `scan`, `duplicates`, `suggest` or
   `log` could not give a result, or if one of the first three was stopped. The reason is on
   standard error.

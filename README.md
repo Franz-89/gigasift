@@ -1,361 +1,134 @@
-# Gigasift
+<p align="center"><img src="assets/gigasift.svg" width="96" alt=""></p>
+<h1 align="center">Gigasift</h1>
+<p align="center">Finds out what fills your disk, and helps you get the space back.<br>
+Free and open source, for Windows 10 and 11.</p>
+<p align="center"><a href="https://github.com/Franz-89/gigasift/releases/latest"><b>Download</b></a></p>
 
-Gigasift is a disk space analyzer: it shows what takes up the space on a disk and helps you get it
-back. It moves things to the Recycle Bin, can zip folders, and finds files with the same content.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/map-dark.png">
+  <img src="docs/images/map-light.png" alt="The map of a folder: each file is as large as the space it takes">
+</picture>
 
-**Status: in development.** Gigasift runs on Windows. Build it from source.
+- **Fast.** As administrator it reads the file index of an NTFS drive instead of opening every
+  folder. A system drive with 2.5 million entries took [about 10 seconds](docs/bench.md).
+- **Says what can go, and why.** Temporary files, caches, old downloads, files that a project can
+  build again. What is surely safe is kept apart from what only you can judge.
+- **Careful.** It shows the whole list and asks before it touches anything. Things go to the Recycle
+  Bin, and deleting for good is always a separate question.
+- **Private.** It never connects to the internet: no account, no statistics, no advertising.
 
-## Build
+## What it does
 
-You need Windows and Rust. The Rust version is pinned in `rust-toolchain.toml`.
+| | |
+|---|---|
+| **Folders and map** | Browse, sort and search what takes up the space, as a list or as a map |
+| **Suggestions** | What could be removed, zipped or made smaller, with the reason |
+| **Duplicates** | Files and folders with the same content, wherever they are, whatever their name |
+| **Programs** | What is installed, how much space it takes, when it was last used, and its uninstaller |
+| **Compress** | Makes programs and games smaller where they are. They go on working as before |
+| **Zip** | Zips a folder, checks the zip, and only then moves the folder to the Recycle Bin |
+
+### Suggestions
+
+Each one says why it is there and what happens when it goes. Nothing is removed until you confirm.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/suggestions-dark.png">
+  <img src="docs/images/suggestions-light.png" alt="The suggestions, with the safe ones apart">
+</picture>
+
+### Duplicates
+
+One copy of each group is proposed to stay, and the last one can never be selected.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/duplicates-dark.png">
+  <img src="docs/images/duplicates-light.png" alt="A group of duplicates, with a preview and the copy proposed to stay">
+</picture>
+
+### Programs
+
+What is large and has not been used for a while comes first.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/programs-dark.png">
+  <img src="docs/images/programs-light.png" alt="The installed programs, with those that are little used first">
+</picture>
+
+## Install
+
+Get a file from the [latest release](https://github.com/Franz-89/gigasift/releases/latest):
+
+| File | For |
+|---|---|
+| `Gigasift-…-setup.exe` | Most people. It is right for every processor |
+| `Gigasift-…-portable-x64.zip` | Running it without installing: unpack it and open `gigasift-ui.exe` |
+| `Gigasift-…-portable-arm64.zip` | The same, for PCs with an ARM processor |
+
+**Windows may say that it protected your PC.** The files are not signed, as a certificate costs money
+every year, and Windows warns about programs it does not know. If you got the file from the page
+above, choose `More info`, then `Run anyway`. When it asks for
+administrator rights, Windows calls the publisher unknown, for the same reason. To be sure that it is the file published there, compare
+what this prints in PowerShell with its line in `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\Gigasift-*-setup.exe
+```
+
+**To update**, download the new version and install it over the old one. Your settings stay.
+Gigasift does not look for new versions: to hear of them, choose `Watch` > `Custom` > `Releases`
+at the top of this page.
+
+**To remove it**, use the settings of Windows. It asks whether to remove the saved scans and the
+settings too. The log of what was removed from your disks stays.
+
+## Administrator rights
+
+Gigasift asks for them when it starts, because Windows gives the file index of a drive only to
+administrators. If you say no it works all the same, but it goes folder by folder, which takes longer,
+and sees only what your account can open. The settings have a switch to stop the question.
+
+## What it never removes
+
+Windows itself, installed programs (their own uninstaller does that), the folders of other users,
+whole drives, and its own data. Folders such as Documents, Desktop and Downloads stay, while
+what is in them may go. In a synced folder it warns you, because what you remove there
+disappears from the cloud too. The full list is under [Safety](docs/command-line.md#safety).
+
+Everything it does is written in a log, which you open with `Operations journal` on the first page.
+
+## Command line
+
+`gigasift` does the same from a terminal, and answers in JSON for scripts:
+
+```text
+> gigasift suggest C:\
+> gigasift duplicates D:\photos
+> gigasift delete D:\old --dry-run
+```
+
+See [the command line](docs/command-line.md) and [its JSON](docs/json.md).
+
+## Good to know
+
+- The languages are English and Italian. The window follows the language of Windows.
+- It scans network folders and every kind of drive. The quick scan and compressing in place need an
+  NTFS drive of this PC.
+- It is a young program. The tests run on Windows Server 2022 and 2025 and on Windows 11 on ARM, and
+  it was tried by hand on Windows 10. If something goes wrong, please
+  [open an issue](https://github.com/Franz-89/gigasift/issues).
+
+## Build it yourself
+
+You need Windows, Rust, and the C++ build tools of Visual Studio with the Windows SDK. The version of
+Rust is pinned in `rust-toolchain.toml`.
 
 ```sh
+cargo run --release -p gigasift-ui
 cargo build --release -p gigasift
 ```
 
-The program is then `target\release\gigasift.exe`. The examples below call it `gigasift`.
-
-## Window
-
-Run `cargo run --release -p gigasift-ui` on Windows. The window scans a drive or folder and lets
-you browse, sort, search and refresh the results, as a list or as a map where everything is as
-large as the space it takes up. It suggests what can go, finds duplicates, and lists the installed
-programs with the space they take and when they were last used.
-
-Select what you want to remove, then `Review and free` shows the list before anything happens.
-Items go to the Recycle Bin, or are zipped first. Deleting for good is always a separate question.
-
-A program is removed by its own uninstaller, one at a time, and only after you confirm. The window
-waits for it, then says how much space it freed and lists the folders it left, if any.
-
-The settings hold the theme, the thresholds of the suggestions and of the little-used programs, what
-is never suggested, and how far the change journal of Windows can grow. They do not change the
-commands below.
-
-`Compress…`, in the menu of a folder and on the page of the programs, makes files smaller where they
-are, without removing anything. The suggestions name the programs for which that is worth it. It
-always asks first, with the space it expects to free, and `Restore to normal size…` brings the files back.
-
-Windows asks for administrator rights so Gigasift can read the file index on local NTFS drives.
-If you decline, the window stays open and scans folder by folder. It can only read folders your
-account can access.
-
-## Commands
-
-`gigasift --help` lists every command and option. Most commands take `--json`: see
-[docs/json.md](docs/json.md). The outputs below are shortened.
-
-A path must name one file or folder: `*` and `?` are not expanded.
-
-### volumes
-
-Lists the drives and how full they are.
-
-```text
-> gigasift volumes
-ROOT  LABEL   FILE SYSTEM  KIND   DISK      TOTAL       FREE
-C:\   System  NTFS         fixed  SSD   500.0 GiB  120.0 GiB
-D:\   Data    NTFS         fixed  HDD     2.0 TiB  800.0 GiB
-```
-
-### scan
-
-Measures a drive or a folder and lists what takes the most space. The scan is saved, so that the
-next one of the same drive can be faster; `--no-save` turns that off, and `--full` ignores what
-was saved. Only `scan` has these two: `suggest` and `duplicates` use a saved scan and save theirs.
-
-```text
-> gigasift scan D:\demo --top 3
-Scanned D:\demo in 0.0 s
-
-Method        folder by folder
-Size on disk  18.7 MiB
-File sizes    18.7 MiB
-Files         10
-Folders       6
-
-Largest entries:
-     8.7 MiB  D:\demo\backup
-     5.0 MiB  D:\demo\site
-     5.0 MiB  D:\demo\videos
-```
-
-### suggest
-
-Tells what could be removed and why. It removes nothing. For each suggestion it names the 5 largest
-paths, or as many as `--top` says. On a cloud drive nothing is suggested, as deleting there also
-deletes from the cloud; `duplicates` searches such a drive like any other.
-
-What is synced is never proposed as safe, only for you to judge: deleting it here deletes it on your
-other devices too. Nothing is proposed that `delete` or `zip` would refuse, and no zip where one
-with the name of the folder is already there. Of a temporary folder only what lies directly in it
-counts as temporary files: a folder further down that you look at is judged like any other. The
-estimates of the zips have one minute together, and what was not estimated is counted.
-
-On the NTFS disks of this PC it then names the folders of programs and games of at least 1 GiB that
-`compress` would make at least 15% smaller. They go on working, and nothing is removed, so they are
-in no sum. These estimates have one more minute together.
-
-```text
-> gigasift suggest D:\demo
-Only this folder was looked at, not a whole volume: temporary files, the Recycle Bin, caches and the like outside it are not judged.
-
-Safe to delete: 5.0 MiB
-
-  files a project can build again, 5.0 MiB
-    folders that can be built again, not in Git, of a Node project unchanged for more than 30 days, with its versions pinned or needing none, last changed 348 days ago
-    goes to the Recycle Bin, free once you empty it; build or install again before working on the project
-      D:\demo\site\node_modules
-
-Nothing was removed.
-To delete what is proposed for deletion:
-  gigasift delete <path>
-To look for copies of the same content:
-  gigasift duplicates <drive or folder>
-```
-
-### duplicates
-
-Finds files and folders with the same content. In each group one copy is proposed to stay, marked
-with `*`. Files under 1 MiB are left out unless `--min-size` says otherwise, and the 20 groups that
-give back the most are listed unless `--top` does. What tools keep inside projects, such as
-`node_modules`, build folders and `.git`, is not searched, unless it is the folder you give or one
-inside it.
-
-```text
-> gigasift duplicates D:\demo
-1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
-  * D:\demo\backup\holiday.mp4  (proposed to stay: it lies in the fewest folders, or has the shortest name, or comes first by name)
-    D:\demo\videos\holiday.mp4
-
-2 groups, at most 5.0 MiB recoverable in all
-```
-
-### duplicates --delete
-
-Asks which copy of each group stays, then lists the others and asks before it moves them to the
-Recycle Bin. It needs a terminal, as a person chooses: `--yes` is refused. It asks about the groups
-that would be listed. A copy that may not be removed stays, and says why. A group that lies in or
-around what was already chosen is left for a further run.
-
-```text
-> gigasift duplicates D:\demo --delete
-1. 2 files of 3.0 MiB each, at most 3.0 MiB recoverable
-  1  D:\demo\backup\holiday.mp4  (proposed to stay: ...)
-  2  D:\demo\videos\holiday.mp4
-
-Which copy stays? Type its number, Enter to skip this group, or q to choose no more.
-```
-
-### delete
-
-Moves files and folders to the Recycle Bin. It first lists what it would move and asks you to type
-`yes`.
-
-```text
-> gigasift delete D:\demo\videos D:\demo\nothing C:\Windows --dry-run
-To the Recycle Bin:
-     5.0 MiB       2 files  D:\demo\videos
-
-Left as it is:
-  D:\demo\nothing
-      there is nothing by this path
-  C:\Windows
-      it is, or is inside, a protected system file or folder
-
-1 item, 5.0 MiB to the Recycle Bin. This frees no space until the Recycle Bin is emptied.
-Dry run: nothing was done.
-```
-
-### zip
-
-Makes a zip beside each folder, checks it, and only then moves the folder to the Recycle Bin. A
-file that already has the name of the zip is never replaced. A zip does not keep owners,
-permissions, or whether a file is read-only or hidden. A folder with something a zip cannot keep
-is refused. So is every folder on a network drive, and on a disk that keeps no time of the last
-change of a file, such as exFAT or FAT32: there a folder cannot be checked against its zip.
-
-Where the zip was written and the folder stayed, it says whether the zip can be relied on. It gives
-the command to remove the folder only where the zip was checked against it and only the Recycle
-Bin did not take it.
-
-```text
-> gigasift zip D:\demo\backup --dry-run
-To zip. Each folder goes to the Recycle Bin after its zip has been checked:
-     8.7 MiB       5 files  D:\demo\backup
-                            zip: D:\demo\backup.zip, about 6.2 MiB, saves about 2.5 MiB
-
-1 item, 8.7 MiB. About 6.2 MiB of zips will be written. The folders go to the Recycle Bin, so their space is free only once it is emptied.
-A zip does not keep owners, permissions, or whether a file is read-only or hidden.
-Dry run: nothing was done.
-```
-
-### Compressing in place
-
-`gigasift compress` makes files smaller where they are. Windows gives whoever opens them what was
-there before, so programs and games go on working. It suits what is large and seldom changes: a
-file that a program writes to goes back to its full size.
-
-```text
-> gigasift compress D:\demo\app
-To compress where it is:
-  D:\demo\app
-      2888 files, 808.0 MiB on the disk: about 464.5 MiB once compressed, 343.5 MiB less
-      left as they are: 3286 too small
-Compress these files? They open as before. Type yes to go on.
-```
-
-`gigasift decompress` brings them back. Folders of Windows, synced folders and whole disks are
-refused, and only NTFS disks of this PC can do it. See
-[what Gigasift decided](docs/compression-decisions.md), with the sizes and speeds measured.
-
-### programs
-
-Lists the installed programs and Store apps with the space they take and when they were last used.
-It reads only. `--little-used` lists those of at least 500 MiB last used 90 days ago or more, and
-`--components` adds what other programs need, such as shared libraries and drivers.
-
-The space is measured on the folder of each program. Where that is not known, or is shared, it is
-what the program says. The last use comes from traces that Windows keeps for itself, so many
-programs have none, and that does not mean they were never used.
-
-```text
-> gigasift programs --top 3
-              SPACE  LAST USED     PROGRAM
-            3.0 GiB  2026-06-15    Lantern 2.1, Kite Works
-   declared 1.0 GiB  not detected  Atelier 4.0, North Pier
-          200.5 MiB  2026-12-31    Harbour 1.3, Kite Works
-and 40 more
-```
-
-#### programs uninstall
-
-Starts the uninstaller of a program, by its whole name, and waits until the program is gone. It
-always asks first, so it needs a terminal. The uninstaller shows its own windows and decides what
-goes. It starts with your normal rights, also when Gigasift runs as administrator, and asks for more
-if it needs them. Store apps are removed by Windows, with their data.
-
-An uninstaller that is closed tells nobody: press Ctrl+C to stop waiting. At the end, folders that
-only that program used are named with the command that moves them to the Recycle Bin. It ends with
-`0` if the program is gone, `3` if it is still installed and `4` if it was not confirmed.
-
-### log
-
-Lists what Gigasift did, the newest first.
-
-```text
-> gigasift log
-2026-12-29 15:08     1.0 MiB  D:\demo\old.iso
-    delete for good from the Recycle Bin, which cannot be undone: deleted for good
-2026-12-29 15:05     1.0 MiB  D:\demo\old.iso
-    move to the Recycle Bin: moved to the Recycle Bin, its space is not free yet
-```
-
-## Safety
-
-`delete`, `zip` and `duplicates --delete` follow the same rules.
-
-- **The list comes first.** Everything that will happen is listed before the question.
-- **The Recycle Bin is the default.** What is there can be restored as usual. Its space is free
-  only once the Recycle Bin is emptied.
-- **What the Recycle Bin cannot take stays where it is**, for example because it is too large or
-  only in the cloud.
-- **`--permanently`** moves to the Recycle Bin first. Then it asks whether to delete for good what
-  is there from this command, and, but for `zip`, what the Recycle Bin did not take. Each answer
-  must be `delete forever`. It needs a terminal.
-  On some disks, such as exFAT, what goes to the Recycle Bin cannot be found there again. It does
-  not ask about that: the list and the results say that it stays there, and emptying the Recycle
-  Bin frees it. The command then exits with 3, and so does its dry run.
-- **`--dry-run`** shows the list and does nothing.
-- **`--yes`** asks nothing. It does nothing at all if a path is missing or refused, if something
-  has a warning (a synced folder, content that may be only in the cloud), or if a drive lacks room
-  for the zips. It cannot be used with `--permanently` or with `duplicates --delete`.
-- **Without a terminal and without `--yes`**, nothing is done.
-- **Ctrl+C** stops as soon as it can. What was already done stays done.
-
-Never removed:
-
-- the root of a drive or of a volume;
-- the files of Windows, but for what is in its `Temp`, `Minidump` and `LiveKernelReports`, and
-  `MEMORY.DMP`;
-- installed programs under `Program Files`: their uninstaller removes them;
-- folders of other users;
-- the Recycle Bin and the other folders Windows keeps for itself on a drive;
-- Gigasift and its data.
-
-Some folders stay while what is in them may go: among them `Users`, your profile, `AppData`,
-`ProgramData`, `Program Files`, Desktop, Documents, Downloads, Pictures, Music and Videos. What
-holds something protected is refused too. For a link, only the link is removed, never its target.
-
-Synced folders are not protected: you get a warning, as removing there also removes from the cloud.
-
-The handling of the Recycle Bin is tested on Windows Server 2022 and 2025 and on Windows 11 on
-ARM. On Windows 10 it has had only a short trial by hand, on a local NTFS drive: see
-[docs/recycle-bin.md](docs/recycle-bin.md).
-
-## Names that end in a dot or a space
-
-Windows reads `D:\old.` as `D:\old`, so Gigasift takes no name that ends in a dot or a space as it
-is typed: it says so instead of choosing one of the two. `scan`, `suggest` and `duplicates` read such
-a name written with `\\?\` before the whole path, as in `\\?\D:\old.`. `delete`, `zip` and
-`duplicates --delete` do not remove or zip anything by such a name, nor what lies in a folder with
-one, however it is written: most of Windows drops the ending and finds another file by it. `suggest`
-proposes none of it, and `duplicates --delete` shows such a copy as one that stays, which cannot be
-the copy that the others are compared with. A path that the Windows Gigasift runs on would read as
-another one, as with such a name or, in some versions, that of a device such as `CON`, is printed with
-`\\?\` in front.
-
-## With and without administrator rights
-
-Gigasift runs without them. Run as administrator, on a local NTFS drive, it reads the file index
-of the drive instead of going folder by folder.
-
-| On one system drive of about 2.5 million entries | As administrator | Without |
-|---|---|---|
-| Full scan | 9.85 s (median of six) | 17.8 s (one run) |
-| Folders and files that could not be read | not given | 607 |
-| Used space that no entry accounts for | 0.74% | 5% |
-
-These numbers come from [docs/bench.md](docs/bench.md), which says how they were measured.
-
-Without the file index, or if something could not be read, Gigasift cannot know every name of a
-file. What `duplicates` says can be recovered, the question about deleting for good and the sum
-of what was freed then say "at most".
-
-## Exit codes
-
-| Code | Meaning |
-|---|---|
-| 0 | Done. |
-| 1 | Failed: there is no result, or nothing was done. |
-| 2 | The command line was wrong. |
-| 3 | Partly done. |
-| 4 | Not confirmed, or stopped with Ctrl+C. |
-
-Not every command uses every code:
-
-| Command | 0 | 1 | 2 | 3 | 4 |
-|---|---|---|---|---|---|
-| `volumes`, `log` | yes | yes | yes | | |
-| `scan`, `suggest`, `duplicates` | yes | yes | yes | | stopped |
-| `delete`, `zip`, `duplicates --delete` | yes | yes | yes | yes | yes |
-
-For `delete`, `zip` and `duplicates --delete`:
-
-A dry run exits as the real run would if all of it went well, so `--dry-run --yes` exits with 1 or
-4 where `--yes` would not go on.
-
-| Code | When |
-|---|---|
-| 0 | All that was asked was done, also if a question about deleting for good was answered with no. A dry run of such a run. |
-| 1 | Nothing was done: every item failed, was refused, was not taken by the Recycle Bin or is missing. `--yes` with something missing or refused. A dry run with nothing on its list. |
-| 2 | Also: `--permanently` without a terminal (not with `--dry-run`), `--yes` with `--permanently`, `*` or `?` in a path (also for `scan`, `suggest` and `duplicates`), `duplicates --delete` without a terminal. |
-| 3 | Some was done and some not, or the log lacks some of it. A dry run that lists something, with something else missing or refused. |
-| 4 | The answer was not `yes`, there is no terminal to answer at, `--yes` met a warning or too little room for the zips, nothing was moved and the question about deleting for good was answered with no, or Ctrl+C left something undone. |
-
-`duplicates` exits with 0 also if some files could not be read; it says how many.
-
-## Develop
+To work on it:
 
 ```sh
 cargo test --workspace
@@ -373,9 +146,11 @@ git config core.hooksPath .githooks
 
 ## Documents
 
+- [docs/command-line.md](docs/command-line.md): every command, the rules it follows and its exit codes.
 - [docs/json.md](docs/json.md): the JSON output, for scripts.
 - [docs/bench.md](docs/bench.md): speed and memory.
 - [docs/recycle-bin.md](docs/recycle-bin.md): how the Recycle Bin of Windows behaves.
+- [docs/release.md](docs/release.md): how a version comes out.
 
 ## License
 
