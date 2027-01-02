@@ -93,7 +93,7 @@
 
 ### Task 3.2: Uscita
 
-- [ ] **Passo 1:** Dopo il sì dell'utente, etichetta e pubblicazione della 0.9.0.
+- [x] **Passo 1:** Dopo il sì dell'utente, etichetta e pubblicazione della 0.9.0.
 - [ ] **Passo 2:** Scaricare il file pubblicato e controllare impronta e aggiornamento dalla versione di prova.
 - [ ] **Passo 3:** Dopo un altro sì, richiesta a winget.
 - [ ] **Passo 4:** Archiviare il piano.
