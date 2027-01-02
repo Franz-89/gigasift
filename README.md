@@ -115,7 +115,8 @@ See [the command line](docs/command-line.md) and [its JSON](docs/json.md).
 - It scans network folders and every kind of drive. The quick scan and compressing in place need an
   NTFS drive of this PC.
 - It is a young program. The tests run on Windows Server 2022 and 2025 and on Windows 11 on ARM, and
-  it was tried by hand on Windows 10. If something goes wrong, please
+  it was tried by hand on Windows 10. Nobody has yet tried by hand the window on Windows 11, a
+  mechanical drive, or an account that is not an administrator. If something goes wrong, please
   [open an issue](https://github.com/Franz-89/gigasift/issues).
 
 ## Build it yourself
