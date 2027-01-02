@@ -77,8 +77,8 @@
 - **File:** `.github/workflows/release.yml`, `docs/release.md`, `CHANGELOG.md`.
 
 - [x] **Passo 1:** Da un'etichetta, GitHub esegue tutte le prove e prepara una bozza con pacchetti e impronte. Una versione diversa da `Cargo.toml` fallisce.
-- [ ] **Passo 2:** Prova completa fino alla bozza, senza pubblicare; poi la bozza di prova si elimina.
-- [ ] **Passo 3:** PR, CI verde, unione.
+- [x] **Passo 2:** Prova completa fino alla bozza, senza pubblicare; poi la bozza di prova si elimina.
+- [x] **Passo 3:** PR, CI verde, unione.
 
 ## Fase 3 — Prima versione pubblica
 
